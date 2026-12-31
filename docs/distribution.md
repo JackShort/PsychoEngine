@@ -4,7 +4,7 @@ The [install guide](install.md) describes the agent workflow and the intended re
 
 ## Verified release CLI (`engine`)
 
-`./scripts/release.sh` dispatches the `engine` release workflow (omitting the subcommand defaults to `engine` for backward compatibility). It supports `--dry-run` (zero Git commits, zero pushes, zero GitHub uploads and zero mutated tracked files) and requires explicit interactive confirmation before any real push or upload. First-party plugins are compiled directly as Rust workspace crates (`plugins/*`) and ship inside the engine binaries and WebGPU player.
+`./scripts/release.sh` dispatches the `engine` release workflow (omitting the subcommand defaults to `engine` for backward compatibility). It supports `--dry-run` (zero Git commits, zero pushes, zero GitHub uploads and zero mutated tracked files) and requires explicit interactive confirmation before any real push or upload. First-party plugins are compiled directly as Venom packages (`plugins/*`) and ship inside the engine binaries and WebGPU player.
 
 | Command | Purpose |
 | --- | --- |
@@ -14,22 +14,22 @@ The [install guide](install.md) describes the agent workflow and the intended re
 
 The version argument is optional:
 
-- Pass an explicit version (e.g. `./scripts/release.sh engine 0.3.0`), pass `--bump patch|minor|major` to compute the next release from `origin`'s latest `vX.Y.Z` tag (falling back to `Cargo.toml` before the first tag), or omit both in an interactive TTY to choose from suggested patch/minor/major bumps.
-- On a real release where the target version is newer than `Cargo.toml`, the driver automatically updates `[workspace.package].version` in `Cargo.toml`, refreshes `Cargo.lock` offline, verifies `--locked`, and commits and pushes the bump before building, signing and tagging—keeping `Cargo.toml` in sync with Git tags without manual edits.
-- On `--dry-run`, `Cargo.toml`, `Cargo.lock` and Git history remain untouched: the driver stamps compiled binaries via the `PSYCHOENGINE_BUILD_VERSION` compile-time override in `crates/engine/build.rs` so the bumped version is verified and locally installed end-to-end with zero file or Git mutations.
+- Pass an explicit version (e.g. `./scripts/release.sh engine 0.3.0`), pass `--bump patch|minor|major` to compute the next release from `origin`'s latest `vX.Y.Z` tag (falling back to `ENGINE_VERSION` in `packages/engine/src/lib.blood` before the first tag), or omit both in an interactive TTY to choose from suggested patch/minor/major bumps.
+- On a real release where the target version is newer than `ENGINE_VERSION`, the driver automatically updates that line, checks `packages/engine` and `targets/pe`, and commits and pushes the bump before building, signing and tagging—keeping `ENGINE_VERSION` in sync with Git tags without manual edits.
+- On `--dry-run`, `ENGINE_VERSION` and Git history remain untouched: the driver sets the version with `PSYCHOENGINE_BUILD_VERSION`, so the bumped version is verified and locally installed end-to-end with zero file or Git mutations.
 
 ## Rehearse locally
 
-Use a checkout with Rust and the Wasm tools in [the build instructions](../README.md), Node, Python 3.9 or newer, OpenSSL, Clang and the [cross-build prerequisites](cross-build.md). Keep the locked crates in the local Cargo cache. The commands below create independent directories and leave the running games untouched.
+Use a checkout with Venom and the Wasm tools in [the build instructions](../README.md), Node, Python 3.9 or newer, OpenSSL, Clang and the [cross-build prerequisites](cross-build.md). The commands below create independent directories and leave the running games untouched.
 
 ```sh
 ./scripts/release.sh engine --bump minor --dry-run --target macos-arm64 --output target/one-platform
-./scripts/release.sh engine 0.1.0 --dry-run --output target/four-platforms
+./scripts/release.sh engine 0.1.0 --dry-run --output target/all-platforms
 ```
 
-The second command includes both Mac architectures and the Linux and Windows x64 targets. Add `--bootstrap` once to fetch missing Rust standard libraries pinned by the release Mac's installed compiler. Use `--prerelease` on a dry run to check the prerelease path. The dry run signs with an ephemeral RSA key. Its installers only accept files from an explicit local release directory. The dry path never creates a tag, draft or upload.
+The second command includes Apple Silicon and the Linux and Windows x64 targets. Use `--prerelease` on a dry run to check the prerelease path. The dry run signs with an ephemeral RSA key. Its installers only accept files from an explicit local release directory. The dry path never creates a tag, draft or upload.
 
-The driver runs the source privacy checks, Rust and JavaScript suites, toolchain tests, native and Wasm builds, archive creation and signature verification. On a native target it installs the actual archive into a fresh test home and checks the CLI with no developer tools on PATH. Standard output identifies the local folder. Its contents include the following items.
+The driver runs the source privacy checks, Venom and JavaScript suites, toolchain tests, native and Wasm builds, archive creation and signature verification. On a native target it installs the actual archive into a fresh test home and checks the CLI with no developer tools on PATH. Standard output identifies the local folder. Its contents include the following items.
 
 | File | What it verifies |
 |---|---|
@@ -42,7 +42,7 @@ A current kit includes one precomputed transfer record for the exact packaged We
 
 Only the files under `v0.1.0/` are release assets. These include `install.sh`, `install.ps1`, `signing-public.pem`, the platform archives, `SHA256SUMS` and `SHA256SUMS.sig`. The other folders are local working data. A cross-linked binary still requires testing on its target OS. See [third-party notices](release-licenses.md) for the exact meaning of the license fields.
 
-Each platform archive carries the engine's MIT license, a target-specific inventory and the corresponding Symphonia sources. Check the extracted files against the [reviewed inputs](release-licenses.md) before signing. The exported player carries its own notices. Keep the review materials and local trial receipts private.
+Each platform archive carries the engine's MIT license and a target-specific inventory. Check the extracted files against the [reviewed inputs](release-licenses.md) before signing. The exported player carries its own notices. Keep the review materials and local trial receipts private.
 
 ### Historical local run on December 17 (dry03)
 
@@ -58,7 +58,7 @@ python3 -B tests/e2e/distribution.py prepare target/test-releases "$CACHE" targe
 python3 -B tests/e2e/distribution.py browser target/test-releases "$CACHE" target/install-proof --previous 0.1.0-rc.1
 ```
 
-The tests create an empty home, initialize MCP, create a blank game, sample a wave of the Ocean plugin, build a small interactive scene through Psychoscript, simulate it and export a standalone game. The browser check sends real input, compares the presented frame and simulation tick, rolls back while the game is running, attaches to the same instance, then tests the standalone export for development endpoints. It uses managed Node, Playwright and Chrome from the selected cache. Keep any session IDs, development captures and machine paths in the local proof folder.
+The tests create an empty home, initialize MCP, create a blank game, sample a wave of the Ocean plugin, build a small interactive scene through an authoring script, simulate it and export a standalone game. The browser check sends real input, compares the presented frame and simulation tick, rolls back while the game is running, attaches to the same instance, then tests the standalone export for development endpoints. It uses managed Node, Playwright and Chrome from the selected cache. Keep any session IDs, development captures and machine paths in the local proof folder.
 
 The negative checks cover a missing project version, malformed selector, altered checksum, signature or archive and a damaged rollback target. The previous active version must survive each failure.
 
@@ -66,10 +66,10 @@ The negative checks cover a missing project version, malformed selector, altered
 
 Publication requires an explicit decision by the repository owner. Verify the intended commit on `main`, tested platforms and final [license inventory](release-licenses.md). Obtain a reviewed RSA public key in `scripts/release/signing-public.pem` and keep its matching private key outside the repository with owner-only permissions. Set `PSYCHOENGINE_SIGNING_KEY` to that absolute file path in the maintainer's shell. Key contents never belong in the source, archives, development session or agent configuration.
 
-For an authorized publication, use `./scripts/release.sh engine --bump patch` (or `./scripts/release.sh engine 0.3.0-rc.1 --prerelease` for a preview). The driver checks the repository and signing identity, requires interactive confirmation and rebuilds locally. Production packaging fails on unresolved notice checks. It bumps and pushes `Cargo.toml`/`Cargo.lock` when advancing the version, verifies the exact clean Git revision again, tags that revision, pushes only the tag, asks GitHub CLI to create the release and downloads the assets into a new folder. It verifies the signed set against the local public pin and original checksums. A prerelease leaves the latest stable selection unchanged.
+For an authorized publication, use `./scripts/release.sh engine --bump patch` (or `./scripts/release.sh engine 0.3.0-rc.1 --prerelease` for a preview). The driver checks the repository and signing identity, requires interactive confirmation and rebuilds locally. Production packaging fails on unresolved notice checks. It bumps and pushes `ENGINE_VERSION` when advancing the version, verifies the exact clean Git revision again, tags that revision, pushes only the tag, asks GitHub CLI to create the release and downloads the assets into a new folder. It verifies the signed set against the local public pin and original checksums. A prerelease leaves the latest stable selection unchanged.
 
 If publication is interrupted after a tag push, inspect the tag and remote assets before taking further action. The driver refuses to move an existing tag. Keep the original receipts and signed files intact.
 
 ## Source checks
 
-Run `python3 -B scripts/check-privacy.py --all` to check every reachable commit. The checker also reads the contents of ZIP, tar and gzip files. During a release rehearsal, the same check runs on every generated platform archive before signing. The repository includes optional pre-commit and pre-push checks. Enable them for a new checkout with `git config --local core.hooksPath scripts/git-hooks` after checking for existing custom hooks. Reference media, marketplace downloads, project state and signing credentials stay outside the distribution. See [PLUGINS.md](../PLUGINS.md) for the compiled Rust plugin crate architecture.
+Run `python3 -B scripts/check-privacy.py --all` to check every reachable commit. The checker also reads the contents of ZIP, tar and gzip files. During a release rehearsal, the same check runs on every generated platform archive before signing. The repository includes optional pre-commit and pre-push checks. Enable them for a new checkout with `git config --local core.hooksPath scripts/git-hooks` after checking for existing custom hooks. Reference media, marketplace downloads, project state and signing credentials stay outside the distribution. See [PLUGINS.md](../PLUGINS.md) for how the plugins are built.

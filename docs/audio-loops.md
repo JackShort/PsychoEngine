@@ -1,12 +1,12 @@
 # Cut a measured, beat-length loop
 
-[Audio loop](../examples/programs/audio-loop.psy) is an authoring program that uses the [Audio plugin](../plugins/audio/README.md). It keeps the requested duration and first retained frame, uses the preceding sound as a crossfade handle and compares stereo power **inside** the overlap. A low click at the wrap can hide a large level dip just before it. The program renders a conventional smooth repair alongside its selection so an agent can audition both.
+[Audio loop](../examples/programs/audio-loop.venom) is an authoring program that uses the [Audio plugin](../plugins/audio/README.md). It keeps the requested duration and first retained frame, uses the preceding sound as a crossfade handle and compares stereo power **inside** the overlap. A low click at the wrap can hide a large level dip just before it. The program renders a conventional smooth repair alongside its selection so an agent can audition both.
 
 Run it with `script.run`. The game gets an ordinary stereo WAV.
 
 ## Make a preview
 
-Import a WAV. Send the text of the program as `source` to `script.run` and put these fields in `input`.
+Import a WAV with `asset.import` and a `settings.cue`. Send the text of the program as `source` to `script.run` and put these fields in `input`.
 
 ```json
 {
@@ -41,15 +41,15 @@ Listen to both WAVs. Then write `products.result.base64` to a file and import it
 ```sh
 python3 - <<'PY'
 import base64, json, subprocess
-source = open("examples/programs/audio-loop.psy").read()
+source = open("examples/programs/audio-loop.venom").read()
 request = json.dumps({"source": source, "input": json.load(open("input.json")), "requestKey": "loop-1"})
-reply = subprocess.run(["engine", "--session", "SESSION", "script.run", "--args", "-"],
+reply = subprocess.run(["pe", "--session", "SESSION", "script.run", "--args", "-"],
                        input=request, capture_output=True, text=True, check=True)
 open("looped.wav", "wb").write(base64.b64decode(json.loads(reply.stdout)["result"]["products"]["result"]["base64"]))
 PY
 ```
 
-Import `looped.wav` with `asset.import`. The [live preview workflow](live-audio.md) can play it in the running game and restore the earlier sound.
+Move `looped.wav` to the `assets/` folder of the project. Import it with `asset.import` and `"settings":{"cue":"looped"}`. The [live preview workflow](live-audio.md) can play it in the running game and restore the earlier sound.
 
 For a score reader, supply the new file to `audio.arrange` under its asset ID and set the stem source to `{"type":"sample","file":"looped","beats":2}`. When `grid.fitRate` is true, the nearest frame is slightly off the exact rational period. Either change the beat grid or explicitly opt into `fitRate:true` on the reader and inspect the returned pitch and duration change. The kit never silently changes the reader rate.
 

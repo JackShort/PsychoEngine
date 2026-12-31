@@ -36,11 +36,11 @@ A graph works with any model that has the clips it names. Inspect the clip names
 
 `animation.inspect` lists stored graphs, or checks an inline `value` without storing it. Add `model` to verify a graph against one model's clips.
 
-```js
-const report = await call("animation.inspect", {revision:ctx.revision, id:"hero", model:"walker"})
-if (report.verdict !== "ok") throw new Error("Missing clips: " + report.graphs[0].missing.join(", "))
-return report.graphs[0].states.map(s => [s.state, s.clip, s.seconds, s.to])
+```sh
+pe --session "$SID" animation.inspect --id hero --model walker
 ```
+
+`verdict` is `ok` or `missing_clips`. Each row of `graphs` lists its `missing` clips and its `states` with `state`, `clip`, `seconds` and `to`.
 
 | Graph field | Meaning |
 |---|---|
@@ -65,22 +65,27 @@ A transition needs at least one condition or an exit time. The first listed tran
 
 ## Drive it from gameplay
 
-Use a `Driver` or `Body` with a direct top-level model `Visual`. Send `animation.graph` with the graph `id` once, then only what changes. The request persists like any other animation control.
+The engine stores a graph and checks it against a model. The simulation does not play graphs for scripts yet: a gameplay script that sets `animation.graph` changes nothing. See [the status of the port](port-status.md). Until then keep the state in the script, and choose the clip and the `fade` of each change yourself. This module does what the graph above describes, for a driven entity `hero`.
 
-```js
-function step(f) {
-  const hero = f.actors.hero
-  const graph = hero.animation ? hero.animation.graph : null
-  const speed = f.input.move ? 1.2 : 0
-  const request = {id:"hero", set:{speed, grounded:!!hero.grounded}, fire:f.pressed.jump ? ["jump"] : []}
-  const landed = graph && graph.state === "idle" && graph.since === f.tick - 1
-  return {
-    state:{landings:(f.state.landings || 0) + (landed ? 1 : 0)},
-    actors:{hero:{animation:{graph:request}}}
-  }
+```venom
+@derive(std.Json)
+pub struct State { pub jump: u32 = 0u32 }
+
+@derive(std.Json)
+struct Change { fade: f32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if s.jump > 0u32 { s.jump -= 1u32 }
+    // The jump clip lasts half a second
+    if f.pressed("jump") { s.jump = 30u32 }
+    let walking = f.input("moveY") != 0.0f32
+    let clip = if s.jump > 0u32 { "jump" } else if walking { "walk" } else { "idle" }
+    f.set_field("hero", "animation", Change { fade: if clip == "jump" { 0.1f32 } else { 0.2f32 } })
+    f.set_clip("hero", clip)
 }
-return {step}
 ```
+
+The rest of this section describes the request and the cursor of a graph. Both belong to a `Driver` or `Body` with a direct top-level model `Visual`.
 
 | Request field | Meaning |
 |---|---|
@@ -168,19 +173,6 @@ Gameplay receives events on the next tick in two forms. `f.actors.<id>.markers` 
 | `at` | Position inside the tick, above 0 and up to 1. The marker passed at `tick − 1 + at` ticks, which places a sound or an impact between two simulation steps. |
 | `weight` | The clip's share of the pose at the end of the tick. |
 
-```js
-function step(f) {
-  const hero = f.actors.hero
-  const events = hero.animation && hero.animation.graph ? hero.animation.graph.events || [] : []
-  const sounds = events
-    .filter(e => (e.name === "footL" || e.name === "footR") && e.weight > 0.3)
-    .map(e => ({cue:"step", at:hero.translation}))
-  const hits = (f.state.hits || 0) + hero.markers.filter(n => n === "hit").length
-  return {state:{hits}, sounds, actors:{hero:{animation:{graph:{id:"hero"}}}}}
-}
-return {step}
-```
-
 Timing is exact and never duplicated.
 
 - Intervals are half open in playback direction. A marker on a tick boundary fires on the tick that reaches it, with `at` equal to 1, and not again on the next. A marker at 0.25 s on a clip that starts on tick 1 fires on tick 16.
@@ -199,7 +191,7 @@ Events are part of the saved cursor for one tick. A seek or a restored snapshot 
 
 ## Ragdoll blending
 
-A ragdoll is a physics pose blended over the animated one. This engine splits it in two. Physics simulates bodies and constraints and reports where each bone is. The animation side, described here, blends those bones in, holds them when the simulation lets go, and blends back out through a get-up state of the graph. The animation side is tested with synthetic poses. A physics ragdoll listed under `game.play.physics.ragdolls` feeds it through [this contract](#what-physics-provides), as [the physics guide](physics.md#switch-an-animated-character-into-its-ragdoll) describes. Gameplay can also supply the bones itself.
+A ragdoll is a physics pose blended over the animated one. This engine splits it in two. Physics simulates bodies and constraints and reports where each bone is. The animation side, described here, blends those bones in, holds them when the simulation lets go, and blends back out through a get-up state of the graph. The animation side is tested with synthetic poses. [The rules between the two](#what-physics-provides) are below, and [the physics guide](physics.md#switch-an-animated-character-into-its-ragdoll) describes the ragdolls under `game.play.physics.ragdolls`. The simulation does not start this blend yet, and a script that sets `animation.ragdoll` changes nothing.
 
 A physics pose is a list of bones in world space.
 
@@ -261,23 +253,6 @@ Gameplay reads the blend in `f.actors.<id>.animation.ragdoll`. The bones themsel
 
 The ragdoll leaves the actor's state on the tick after its weight reaches zero.
 
-```js
-function step(f) {
-  const hero = f.actors.hero
-  const ragdoll = hero.animation ? hero.animation.ragdoll : null
-  const animation = {graph:{id:"hero"}}
-  const down = f.state.down || 0
-  if (f.state.hit) animation.ragdoll = {active:true}
-  if (ragdoll && ragdoll.phase === "simulated" && down > 90)
-    animation.ragdoll = {active:false, blendOut:0.5, getUp:{node:"hips", up:"rise", down:"roll"}}
-  // Stand the actor where the body came to rest before the clip moves it.
-  const rest = ragdoll && ragdoll.recovery ? ragdoll.recovery.position : null
-  const translation = rest ? [rest[0], 0, rest[2]] : hero.translation
-  return {state:{down:ragdoll ? down + 1 : 0}, actors:{hero:{translation, animation}}}
-}
-return {step}
-```
-
 Three rules keep the result predictable.
 
 - The physics pose applies last, after layers, look targets, IK and joint writes. At full weight a supplied bone sits where physics put it. The blend is a shortest-arc rotation and a straight line for position, in the frame of the bone's final parent.
@@ -288,27 +263,15 @@ The supplied pose is part of the actor's saved state. A seek, a restored snapsho
 
 ### What physics provides
 
-The hookup is one trait and one call. Both live in `crates/world/src/visual/ragdoll.rs`, which has no dependency on the physics module.
+The simulation does not connect the two sides yet. The physics half is in `packages/world/src/physics/ragdoll.blood`, which builds the bodies and joints, and `packages/world/src/physics/ragdoll_link.blood`, which starts them from a pose, drives them and reads the bones back.
 
-```rust
-pub trait PoseSource {
-    /// Write this tick's bones for `actor` into `out` and return true.
-    /// Return false to leave the actor's last supplied pose in place.
-    fn bones(&self, actor: &str, out: &mut Vec<Bone>) -> bool;
-}
-pub fn supply(poses: &mut BTreeMap<String, Presentation>, source: &dyn PoseSource, locks: &Locks) -> Result<usize>;
-pub fn capture(rig: &Rig, pose: &Pose, model: Mat4, nodes: impl IntoIterator<Item = &str>, out: &mut Vec<Bone>) -> usize;
-```
+The pose that physics hands over follows these rules.
 
-The physics side has to do five things.
-
-1. Implement `PoseSource` for its ragdoll set. For each simulated bone report the rig node, the world rotation of the node's frame and the world position of the node's origin. A body's frame is rarely the node's frame, so multiply by the fixed body-to-node offset recorded when the bodies were created. The position is the node origin, not the centre of mass. Report the root bone with a position. The others may omit it to keep bone lengths exact under joint drift. Rotations must be unit quaternions within 1 percent, positions within ±100000, at most 128 bones, each node once. Return `false` for an actor with no bodies.
-2. Call `supply(&mut game.poses, &source, &locks)?` once per tick in `script_tick` in `crates/world/src/arcade.rs`, after `step_bodies` and before `stage.timelines.locomote`. It writes only to actors whose ragdoll is in the `simulated` phase and are not frozen. An error names the actor and leaves its stored pose alone.
-3. Create the bodies when `animation.ragdoll.active` turns true, from the animated pose. `capture` converts an evaluated `Pose` and the actor's model matrix to the same world-space bones, so the first physics pose equals the animated one. Two captures one tick apart give starting velocities. The simulation host already evaluates final poses in `crates/world/src/visual/bones.rs`.
-4. Remove or disable the bodies when the ragdoll's `phase` becomes `recovering` or the ragdoll is gone. The animation side holds the last pose by itself.
-5. Keep the bones a deterministic result of the physics step. They are stored in state and hashed with it.
-
-`physics::ragdoll::Link` and `physics::ragdoll::Bones` implement this for ragdolls listed in `game.play.physics.ragdolls`. For step 3 the simulation evaluates the actor's model through its pose binding (`plugin.animation.bind`) on the tick the ragdoll starts and on the tick before, so the bodies start on the animated bones with their velocities. A model without a binding starts the bodies from the skeleton's rest pose.
+1. For each simulated bone it names the rig node, the world rotation of the node's frame and the world position of the node's origin. A body's frame is rarely the node's frame, so it is multiplied by the fixed body-to-node offset recorded when the bodies were created. The position is the node origin, not the centre of mass. The root bone has a position. The others may omit it to keep bone lengths exact under joint drift. Rotations must be unit quaternions within 1 percent, positions within ±100000, at most 128 bones, each node once.
+2. It goes only to actors whose ragdoll is in the `simulated` phase and are not frozen.
+3. The bodies start from the animated pose when `animation.ragdoll.active` turns true. Two poses one tick apart give the starting velocities.
+4. The bodies go when the ragdoll's `phase` becomes `recovering` or the ragdoll is gone. The animation side holds the last pose by itself.
+5. The bones are a deterministic result of the physics step. They are stored in state and hashed with it.
 
 Model scale must be uniform, and bone scale is never driven. Entity-level ragdoll defaults can also be authored directly on the scene entity under `components.Ragdoll` (with `drive`, `weights`, `impactTrigger`, `blendIn` and `blendOut`) as described in [the physics guide](physics.md#active-powered-ragdolls-partial-body-blending-and-impact-triggers).
 
@@ -389,10 +352,12 @@ Each rule (`<= 4096` per rig/actor) combines `1..=32` inputs (`from`, `to`, `cur
 
 The evaluator folds samples in order, each by its share of the running total. That is a weighted mean for translation and scale, and a sequence of shortest-arc interpolations for rotation. Between two ticks the renderer moves each clock back by the unused part of `step` and each weight toward its previous value, so a wrapped loop and a starting fade stay smooth at any display rate.
 
-Freezing animation or one actor with `run.intervene` holds the cursor and reports no root motion until it resumes. The graph uses only addition, multiplication, division, floor and comparison on IEEE numbers, and the ragdoll blend adds a square root. Native and WebAssembly builds therefore produce the same state bits, which [a parity run](#checks) confirms.
+Freezing animation or one actor with `run.intervene` holds the cursor and reports no root motion until it resumes. The graph uses only addition, multiplication, division, floor and comparison on IEEE numbers, and the ragdoll blend adds a square root. Native and WebAssembly builds therefore produce the same state bits.
 
 ## Checks
 
-Run `cargo test --locked -p world --features compiler --lib graph` for validation, exact transition ticks, interrupted fades, the evaluator blend, subframe sampling, a scripted run with seek and restore, and the animation freeze. The same filter covers blend weights at and between children, the shared phase through parameter changes and fades, and a scripted blend replayed after a seek. For events alone use `cargo test --locked -p world --features compiler --lib graph::tests::events`: boundary and seam markers, sub-tick positions, rate changes, transitions, jumps, blend modes, and one delivery per event through seek, restore and freeze. Run `cargo test --locked -p world --features compiler --lib ragdoll` for ragdoll requests and their errors, exact blend ticks, the get-up choice, world-space bones through the evaluator under a moved and turned actor, the capture round trip, a synthetic `PoseSource`, and a scripted fall that recovers through the graph and replays after seek and restore. Run `cargo test --locked -p engine --lib animation::` for the authoring commands.
+`packages/engine/src/world_reads_tests.blood` tests that a graph is checked, shown and compared with the clips of a model. `packages/world/src/animation_tests.blood` tests fades, look targets and reach in a scripted run. `packages/world/src/world_parity_tests.blood` tests blending, inertialization, IK and the ragdoll blend, and `packages/world/src/physics_parity_tests.blood` tests how a physics ragdoll is built, entered, driven and left.
 
-Run `scripts/animation-parity.sh` to compare native and WebAssembly. It runs `crates/world/examples/animation_parity.rs` natively and as a `wasm32-unknown-unknown` module under Node, and requires byte-identical reports. The example steps one actor for 300 ticks through a state machine with both crossfade and `inertialize` transitions, a 1D blend at a changing rate, graph events, multi-effector FBIK with pelvis shift/twist and bone limits, all five post-pose rig constraints, corrective and arc-preserving facial expressions, and an active partial-body ragdoll with `drive`, `weights`, `impactTrigger` and get-up recovery. At 19 checkpoints it hashes the saved actor state, evaluated skeleton matrices, morph weights and evaluator stats at three points of the frame, and the skeleton once more from [packed clips](models.md#packed-clips). It then restores four saved snapshots (ticks 40, 95, 160 and 200) and replays each to the same hashes. It needs Node and the `wasm32-unknown-unknown` target, and no `wasm-bindgen`. The example makes the same calls per actor as the simulation tick but does not run a gameplay script, because the script runtime needs browser glue for its clock. Scripted runs are covered natively by the tests above.
+```sh
+./scripts/with-env venom test --release packages/world/src/animation_tests.blood
+```

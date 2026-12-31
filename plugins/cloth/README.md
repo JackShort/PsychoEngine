@@ -5,12 +5,12 @@ Flags, sails, curtains and garments. Sheets and panels are simulated on the CPU 
 ## Use it
 
 - `cloth.configure` turns the plugin on for a project and `cloth.clear` removes it. `cloth.create` starts a panel from a preset, `cloth.edit` changes it and `cloth.compile` returns the component records to put on an entity.
-- Every command is listed by `engine api`. `sdk.types` lists the methods of the game script with their arguments.
-- In the game script, `f.plugin("cloth").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
+- Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
+- In the game script, `f.plugin("cloth")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
 ## Examples
 
-- [use.psy](examples/use.psy) hangs a sheet on a rail in the wind.
+- [use.venom](examples/use.venom) hangs a sheet on a rail in the wind.
 
 Run it with `script.run` in a blank project.
 
@@ -33,7 +33,7 @@ Local mesh coordinates use metres. Apply Fabric orientation and offset before th
 
 ## Gameplay
 
-Queries read the prior committed post-physics sample. Queued commands take a unique result key and return acceptance in `f.results[key]` on the following tick.
+Queries read the prior committed post-physics sample. Queued commands take a unique result key and return acceptance in `f.result(key)` on the following tick.
 
 | Method | Operation |
 | --- | --- |
@@ -62,7 +62,7 @@ Edits to constraint, material and anchor controls report `accepted`, `changed` a
 
 ### Dynamics and limits
 
-* The [XPBD implementation](src/surface.rs) partitions each rest triangle's area equally over its corners, then multiplies by each corner's areal density in kg/m². Pinning removes inverse mass during projection while preserving reported material mass. A seam already has two independent edge chains. Opening a stitch removes its constraint, preserving mass. Cause 1 is a requested cut. Cause 2 follows the authored consecutive break-load ticks. Use event pages for exact per-segment state. The 32-bit legacy mask saturates its last lane for higher indexed stitches.
+* The [XPBD implementation](src/surface.blood) partitions each rest triangle's area equally over its corners, then multiplies by each corner's areal density in kg/m². Pinning removes inverse mass during projection while preserving reported material mass. A seam already has two independent edge chains. Opening a stitch removes its constraint, preserving mass. Cause 1 is a requested cut. Cause 2 follows the authored consecutive break-load ticks. Use event pages for exact per-segment state. The 32-bit legacy mask saturates its last lane for higher indexed stitches.
 * The solver uses compliance in m/N. An ideal linear spring with stiffness k in N/m uses compliance 1/k. Zero is rigid. For each physical substep of length h, XPBD uses compliance divided by h². Link compliance weights weft, warp and shear by the fourth powers and mixed square of the rotated UV edge direction. Bending constrains signed distance from the adjacent triangle. These are discrete panel parameters and depend on chosen resolution.
 * `Surface.authority` defaults to true. It forces authored physical density and iterations independently of the camera, visibility and rendering profile. A false value disables gameplay reaction transfer, hides physical measurements and permits an explicitly selected cheaper solver. Inspect availability via `budget`. The camera may adjust the Wardrobe GPU batch. A GPU history never drives a gameplay result.
 
@@ -72,10 +72,10 @@ Set `Surface.continuous` for a fast prop. A shared support plane moves the inter
 
 The first time a support appears there may be no earlier pose. Attach `SupportStart` to that support if it must cross fabric on that first tick. Supply the tick being integrated and the pre-integration transform in metres, in the same origin as the committed pose. The rotation uses XYZW order. For example, a projectile launched at 24 m/s crosses 40 cm on the first 60 Hz step.
 
-```js
-const projectile = {
-  SupportStart: {tick: 1, translation: [.125, 2.63, -.2], rotation: [0, 0, 0, 1]},
-  ReactionBody: {accept: true}
+```json
+{
+  "SupportStart": {"tick":1, "translation":[0.125,2.63,-0.2], "rotation":[0,0,0,1]},
+  "ReactionBody": {"accept":true}
 }
 ```
 
@@ -155,7 +155,7 @@ The probe tests the supplied geometry, supports, motion and environment over the
 
 ### Two fast capsule supports
 
-Sequential contact corrections can move a vertex back across a neighbouring support. [The paired contact pass](src/coupled.rs) handles two nearby capsules moving together towards one side of a sheet. It runs after the individual continuous tests. The contact sweep supplies the affected vertices. The pass tests their faces against both capsules in a shared moving frame. Conservative transverse and slanted bounds include both endpoint triangles and the rotating spines. Tests along the rounded shoulders and tips can rule out false contact candidates near the capsule corners. A correction along a common forward direction leaves the two transverse coordinates unchanged. The guard runs on the final substep only, while there is contact capacity. Fixed vertices remain fixed. Every additional correction counts against the same panel budget.
+Sequential contact corrections can move a vertex back across a neighbouring support. [The paired contact pass](src/coupled.blood) handles two nearby capsules moving together towards one side of a sheet. It runs after the individual continuous tests. The contact sweep supplies the affected vertices. The pass tests their faces against both capsules in a shared moving frame. Conservative transverse and slanted bounds include both endpoint triangles and the rotating spines. Tests along the rounded shoulders and tips can rule out false contact candidates near the capsule corners. A correction along a common forward direction leaves the two transverse coordinates unchanged. The guard runs on the final substep only, while there is contact capacity. Fixed vertices remain fixed. Every additional correction counts against the same panel budget.
 
 Inspect these fields on the committed `contacts` result.
 

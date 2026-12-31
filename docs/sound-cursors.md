@@ -1,6 +1,6 @@
 # Sound playback cursors
 
-A named sound has a simulation-owned clock. It advances at 60 Hz in the original source's PCM sample frames. A mono frame and a stereo frame each advance that counter by one. Use this clock for synchronization across Psychoscript, headless runs, saves and films. It cannot measure speaker latency or indicate whether the player has enabled audio.
+A named sound has a simulation-owned clock. It advances at 60 Hz in the original source's PCM sample frames. A mono frame and a stereo frame each advance that counter by one. Use this clock for synchronization across scripts, headless runs, saves and films. It cannot measure speaker latency or indicate whether the player has enabled audio.
 
 ## Start and inspect
 
@@ -14,21 +14,40 @@ Add this cue to `play.audio` with `scene.patch` and `game.set`. Keep gameplay cu
 
 With `play.sdk.version=1`, a world or entity behavior can control a voice and inspect its clock.
 
-```js
-return {step(f){
-  const voice=f.soundCursor("narrator")
-  if(f.tick===1)f.sound("line",{instance:"narrator"})
-  if(f.tick===32)f.soundControl("narrator","pause")
-  if(f.tick===40)f.soundControl("narrator","seek",{sourceSample:22050})
-  if(f.tick===46)f.soundControl("narrator","resume")
-  if(f.tick===65)f.soundControl("narrator","rate",{rate:1.5})
-  return {state:{seconds:voice?(voice.sourceSample+voice.sourceFraction)/voice.sourceRate:0}}
-}}
+```venom
+@derive(std.Json)
+pub struct State { pub seconds: f64 = 0.0 }
+
+@derive(std.Json)
+struct Start { instance: str }
+
+@derive(std.Json)
+struct Seek { sourceSample: u32 }
+
+@derive(std.Json)
+struct Rate { rate: f64 }
+
+@derive(std.Json)
+struct Cursor {
+    sourceSample: f64
+    sourceFraction: f64
+    sourceRate: f64
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let voice = f.sound_cursor<Cursor>("narrator")
+    if f.tick == 1u32 { f.sound("line", Start { instance: "narrator" }) }
+    if f.tick == 32u32 { f.sound_control("narrator", "pause", pe.Plain {}) }
+    if f.tick == 40u32 { f.sound_control("narrator", "seek", Seek { sourceSample: 22050u32 }) }
+    if f.tick == 46u32 { f.sound_control("narrator", "resume", pe.Plain {}) }
+    if f.tick == 65u32 { f.sound_control("narrator", "rate", Rate { rate: 1.5 }) }
+    s.seconds = if voice is .Some(v) { (v.sourceSample + v.sourceFraction) / v.sourceRate } else { 0.0 }
+}
 ```
 
 This example uses a recording longer than two seconds at 22.05 kHz. The seek at tick 40 lands one second from the start without resuming early.
 
-A direct game `step` can read the same `f.soundCursor` and return commands as ordinary sound entries. For example, `sounds:[{cue:"line",instance:"narrator"}]` starts playback and `sounds:[{instance:"narrator",action:"seek",sourceSample:22050}]` seeks. Without an instance, existing one-shot cues, preset layers, music and ambience work as before.
+A script with `step(state: str, input: str)` finds the same cursors under `soundCursors` in its input and returns commands as ordinary sound entries in its JSON. For example, `"sounds":[{"cue":"line","instance":"narrator"}]` starts playback and `"sounds":[{"instance":"narrator","action":"seek","sourceSample":22050}]` seeks. Without an instance, existing one-shot cues, preset layers, music and ambience work as before.
 
 | Operation | Contract |
 |---|---|
@@ -42,7 +61,7 @@ Treat IDs as stable names. There are at most 32 active or paused instances. Stop
 
 ## Tick order and persistence
 
-The previous interval finishes before the tick's scripts run. Each script reads an independent copy of this snapshot via `f.soundCursor(id)`, `c.soundCursor(id)` or the batch frame. Missing instances return `null`. Commands commit after script evaluation. `play.inspect` observes committed controls at the same tick. The command `run.events` filtered to `kind:"audio"` shows each applied control and its immediate cursor. `play.inspect.soundCursors` and the HUD expose the latest map, including progress between controls. In a streamed world, `at` in events and in the HUD counts [from where the level opened](streaming.md#floating-frame).
+The previous interval finishes before the tick's scripts run. Each script reads an independent copy of this snapshot via `f.sound_cursor<T>(instance)`, also in a batch. Missing instances return `.None`. Commands commit after script evaluation. `play.inspect` observes committed controls at the same tick. The command `run.events` filtered to `kind:"audio"` shows each applied control and its immediate cursor. `play.inspect.soundCursors` and the HUD expose the latest map, including progress between controls. In a streamed world, `at` in events and in the HUD counts [from where the level opened](streaming.md#floating-frame).
 
 Each record has `tick`, `instance`, `cue`, `generation`, `revision`, `sourceSample`, `sourceFraction`, `sampleRemainder`, `sourceRate`, `frames`, `rate`, `loop`, `status`, `playing`, `paused`, `ended`, `frozen`, `gain` and optional `at` and `bus`. The precise source position equals `sourceSample + sampleRemainder / 60000000`. The increment per tick in those units is `sourceRate * round(rate * 1000000)`. Integer accumulation prevents drift. Save, restore, seek and replay preserve that phase. A simulation audio freeze suspends advancement and suppresses controls until release. Muting the local device leaves the game clock untouched.
 

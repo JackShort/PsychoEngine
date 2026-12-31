@@ -30,7 +30,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | --- | --- |
 | [geometry.md](geometry.md) | Procedural curves, sweeps, polygons, indexed meshes, PCG graphs, walkable interiors, and collision fitting. |
 | [scene-graph.md](scene-graph.md) | Reusable nested multi-entity prefabs with per-node overrides, 3-way propagation, and tree traversal. |
-| [district.md](district.md) | Parametric streets, parcels, buildings, walls, and planting plans with the `district.psy` library. |
+| [district.md](district.md) | Check a versioned recipe for a site and plan its streets, lots, walls, and gates with the `district.venom` library. |
 | [levels.md](levels.md) | Partition a scripted game into independent scenes with deterministic level transitions and carried state. |
 | [cells.md](cells.md) | World cell grids with local coordinates, preloading, and scheduled simulation while unloaded. |
 | [cell-collision.md](cell-collision.md) | Continuous physical crossings across world cell boundaries (`cells.collision`). |
@@ -44,9 +44,9 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 
 | Document | Summary |
 | --- | --- |
-| [sdk.md](sdk.md) | Fixed-step 60 Hz Psychoscript gameplay SDK: behaviors, custom components, events, pools, timers, and state migration. |
-| [libraries.md](libraries.md) | Register and invoke shared Psychoscript gameplay libraries (`play.sdk.libraries`, `useLibrary`, `sdk.invoke`). |
-| [kits.md](kits.md) | Install, bundle, generate from, and migrate versioned local Psychoscript SDK kits (`kit.*`). |
+| [sdk.md](sdk.md) | Fixed-step 60 Hz gameplay scripts in Venom: `step(state, frame)`, behaviors, custom components, events, pools, timers, and state migration. |
+| [libraries.md](libraries.md) | Share Venom code between the scripts of a game (`route.at(i)` calls the script `route`, `play.sdk.libraries`, `sdk.invoke`), and the limits of scripts and state. |
+| [kits.md](kits.md) | Install, bundle, generate from, and migrate versioned local Venom SDK kits (`kit.*`). |
 | [progress.md](progress.md) | What a player keeps from one run and version to the next: unlocks, coins, records. |
 | [saves.md](saves.md) | Versioned named save slots stored deterministically inside game state via the `saves` kit. |
 | [inventory.md](inventory.md) | Item stacks, weight/capacity limits, equipment slots, and holder transfers via the `inventory` kit. |
@@ -54,12 +54,12 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [dialogue.md](dialogue.md) | Branching conversations with condition checks and inventory/quest effects via the `dialogue` kit. |
 | [npc.md](npc.md) | NPC vision/hearing/proximity perception, typed fact memory, declarative state/utility policies, and claimable spots. |
 | [navigation.md](navigation.md) | Baked 3D navmeshes, agent profiles, dynamic blocker rebaking, jump/drop/climb & fly/swim links, and crowd avoidance. |
-| [scene-queries.md](scene-queries.md) | Synchronous in-tick `c.scene` queries for rays, overlaps, sweeps, terrain, water, atmosphere, routes, bone/hit-region reads, and scored spots. |
+| [scene-queries.md](scene-queries.md) | Synchronous in-tick `f.scene` queries for rays, overlaps, sweeps, terrain, water, atmosphere, routes, bone/hit-region reads, and scored spots. |
 | [hit-regions.md](hit-regions.md) | Gameplay-accessible animated skeletal hit regions (`PhysicsConfig.hitRegions`, `filter.hitRegions`, `Hit.region`/`Hit.bone`) and direct bone queries. |
 | [camera-collision.md](camera-collision.md) | Runtime presentation-only spring arm (`camera.arm`) with mesh collision avoidance and multi-subject framing. |
-| [cutscenes.md](cutscenes.md) | Start, skip and stop camera sequences from a game's scripts (`game.play.sequences`, `playSequence`, `onSequence`). |
+| [cutscenes.md](cutscenes.md) | Start, skip and stop camera sequences from a game's scripts (`game.play.sequences`, `f.play_sequence`, `on_sequence`). |
 | [camera-arm.md](camera-arm.md) | Offline camera arm planning and obstruction analysis with `view.arm`. |
-| [qualification.md](qualification.md) | Gameplay isolation, determinism, and replay qualification checks in Psychoscript. |
+| [qualification.md](qualification.md) | Gameplay isolation, determinism, and replay qualification checks. |
 
 ## Physics & collision
 
@@ -106,9 +106,9 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | --- | --- |
 | [audio.md](audio.md) | Deterministic 48 kHz procedural sound graphs, cues, buses, voice limits, convolution/algorithmic reverb, and `audio.render`. |
 | [spatial-audio.md](spatial-audio.md) | 3D positional audio (`graphMix.spatial`): binaural HRTF, distance curves, air absorption, Doppler, physics occlusion, diffraction, reverb zones, and portals. |
-| [continuous-audio.md](continuous-audio.md) | Continuous streaming DSP graphs, real-time audio parameters (`soundParameter`), and `moveSound`/`stopSound`. |
+| [continuous-audio.md](continuous-audio.md) | Continuous streaming DSP graphs, real-time audio parameters (`f.sound_parameter`), and `f.move_sound`/`f.stop_sound`. |
 | [sample-reader.md](sample-reader.md) | Play imported PCM16 WAV and streamed ADPCM/FLAC assets inside procedural audio graphs via `sample` nodes. |
-| [sound-cursors.md](sound-cursors.md) | Deterministic simulation-owned playback cursors (`soundCursor`, `soundControl`) with seek, pause, and rate control. |
+| [sound-cursors.md](sound-cursors.md) | Deterministic simulation-owned playback cursors (`f.sound_cursor`, `f.sound_control`) with seek, pause, and rate control. |
 | [audio-loops.md](audio-loops.md) | Author seamless beat-length music and ambience loops with the Audio plugin package. |
 | [live-audio.md](live-audio.md) | Inspect, tap, and audition audio on a running development game (`runtime.audio`, `runtime.audioCapture`, `runtime.audition`). |
 
@@ -116,7 +116,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 
 | Document | Summary |
 | --- | --- |
-| [portable-ui.md](portable-ui.md) | Portable Psychoscript JSX + CSS UI, accessibility, rich controls, drag-and-drop, world billboards, and diegetic 3D `surface={...}` panels. |
+| [portable-ui.md](portable-ui.md) | Portable JSX + CSS UI (`ui/game.jsx`), accessibility, rich controls, drag-and-drop, world billboards, and diegetic 3D `surface={...}` panels. |
 | [planar.md](planar.md) | Single-pass orthographic 2D sprite rendering and UI-only screens (`plane` UI configuration). |
 | [multi-view.md](multi-view.md) | Multiple gamepads, haptics/rumble, split-screen multi-view cameras, and stereo WebXR with 3D hand/ray interaction. |
 | [presentation.md](presentation.md) | Compatibility reference for legacy `game.play.ui` presets and older scripted presentation layouts. |
@@ -154,11 +154,12 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 
 | Document | Summary |
 | --- | --- |
+| [hot-reload.md](hot-reload.md) | Edit a game and see the change in the running desktop player in under a second, on macOS and Linux. |
 | [live.md](live.md) | Launch/attach live dev sessions (`runtime.open`, `pe play --edit`), live hot-swaps (`runtime.apply`), F1 GPU debugger, Sun cache, HDR sampling, and Studio Activity Feed. |
 | [visual-diagnostics.md](visual-diagnostics.md) | Native headless (and browser parity) `view.diagnose`, lossless numeric `view.buffer` channels, overlays, `view.records`, and `view.compare`. |
-| [debug-draw.md](debug-draw.md) | Presentation-only 3D world debug lines, boxes, spheres, points, and labels returned from gameplay `step`. |
+| [debug-draw.md](debug-draw.md) | Presentation-only 3D world debug lines, boxes, spheres, points, and labels that a game script draws with `f.debug`. |
 | [profiling.md](profiling.md) | WebGPU frame timing, startup/transfer metrics, sun cache budgeting, `profile.measure`, `profile.forward`, and `profile.triage`. |
-| [instrumentation.md](instrumentation.md) | Native replay profiling (`run.profile`), custom `c.span`/`c.gauge`/`c.counter` marks, spike isolation, and Perfetto traces. |
+| [instrumentation.md](instrumentation.md) | Native replay profiling (`run.profile`), custom `f.span_begin`/`f.gauge`/`f.counter` marks, spike isolation, and Perfetto traces. |
 | [shared-state.md](shared-state.md) | How ticks, forks and snapshots share one game state until someone writes to it, and what that asks of a plug-in. |
 | [parallel-simulation.md](parallel-simulation.md) | Multi-core counterfactual simulation sweeps (`run.sweep`) with deterministic probes across any number of variants. |
 | [qa.md](qa.md) | Headless static preflight audits (`qa.check`) and multi-seed autonomous playtesting with minimal reproducers (`qa.playtest`). |
@@ -191,5 +192,5 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 
 | Document | Summary |
 | --- | --- |
-| [PLUGINS.md](../PLUGINS.md) | Two-tier plugin architecture: compiled Rust plugin crates (`plugins/*`), core sim/render/author traits, kits (`kits/*`), and zero-leak checks. |
+| [PLUGINS.md](../PLUGINS.md) | Two-tier plugin architecture: compiled Venom plugin packages (`plugins/*`), core sim/render/author traits, kits (`kits/*`), and zero-leak checks. |
 | [plugins.md](plugins.md) | Hooks of `AuthorPlugin` for compiled plugins. |

@@ -31,33 +31,58 @@ The following `level.configure` value assumes shared roots `camera` and `hero`. 
 }
 ```
 
-Agents can issue `level.configure` through CLI, MCP or Psychoscript. For CLI usage pass the catalog as `value` alongside the session, current `base` and a new `requestKey`. To change the list of cells, update the scene definitions and origin table together in one call. The [authoring fixture](../tests/fixtures/levels_cells.psy) constructs a complete project on a blank template.
+Agents can issue `level.configure` through the CLI, MCP or an authoring script. For CLI usage pass the catalog as `value` alongside the session, current `base` and a new `requestKey`. To change the list of cells, update the scene definitions and origin table together in one call. The [authoring fixture](../tests/fixtures/levels_cells.venom) constructs a complete project on a blank template.
 
 ## Preserve position across a boundary
 
 Every scene has one distinct XYZ cell address of signed 32-bit integers. `size` is an integer from 8 to 2048 metres. Each centre defines the local origin. Actors, cameras and authored geometry continue to use local metres. An address has the form `{cell:[i,j,k],local:[x,y,z]}` with each local coordinate in the half-open interval `[-size/2,size/2)`. The canonical cell of an actor can differ from the loaded origin while a crossing is pending.
 
-`level.members` reports the effective local `translation` and canonical `address` for each selected member, including inherited transforms and terrain height. At runtime inspect `f.level.cell.focus` for the tracked actor or camera. The Rust adapter exposes `world::levels::cells::Address::new`, `Address::relative` and `Grid::rebase`. Subtract integer cell indices before converting to local metres. This preserves small steps even at very large addresses.
+At runtime the `cell.focus` of `f.level<T>()` has the address of the tracked actor or camera. In the engine, `CellGrid` in [`levels.blood`](../packages/world/src/levels.blood) has `find_origin` and `rebase_point`. Subtract integer cell indices before converting to local metres. This preserves small steps even at very large addresses.
 
 A script can wait for a mission condition and transfer a moving character across the next boundary.
 
-```js
-function step(f) {
-  const {id,pending,distant,cell}=f.level
-  if(id==="shore" && !pending && distant.delivery.completedAt!==null &&
-     cell.focus.local[0] > 15) {
-    return {level:{to:"ridge",carry:{entities:["hero"],camera:true,rebase:true}}}
-  }
-  return {}
+```venom
+@derive(std.Json)
+struct Address { local: [f32; 3] }
+
+@derive(std.Json)
+struct Focus { focus: Address }
+
+@derive(std.Json)
+struct Track { completedAt: Option<u32> = .None }
+
+@derive(std.Json)
+struct Tracks { delivery: Track }
+
+@derive(std.Json)
+struct Pending { to: str }
+
+@derive(std.Json)
+struct Level { id: str, pending: Option<Pending> = .None, distant: Tracks, cell: Focus }
+
+@derive(std.Json)
+struct Carry { entities: Vec<str>, camera: bool, rebase: bool }
+
+@derive(std.Json)
+struct Travel { to: str, carry: Carry }
+
+@derive(std.Json)
+pub struct State {}
+
+pub fn step(mut _s: State, mut f: pe.Frame) {
+    let .Some(level) = f.level<Level>() else { return }
+    let ready = level.pending is .None && level.distant.delivery.completedAt is .Some(_)
+    if level.id == "shore" && ready && level.cell.focus.local[0] > 15.0f32 {
+        f.level_to(Travel { to: "ridge", carry: Carry { entities: ["hero"], camera: true, rebase: true } })
+    }
 }
-return {step}
 ```
 
 `carry.rebase:true` changes the coordinate basis of carried actors and a carried camera. The actor retains velocity, handle and rotation. Explicit `place[id].translation` wins over rebasing for that actor. Use a local placement for a distant jump and select the destination camera. A rebased point outside the 10,000 m local working range fails the transition. The outgoing world remains available. Ordinary carried state fields are game data. Convert any local points they contain explicitly. The engine never guesses which arrays are positions.
 
 ## Stream a local landscape
 
-Enable either or both of the following optional settings inside `cells`. Give a group of static roots the `landmark` tag and place those roots in their owning levels. The [authoring fixture](../tests/fixtures/levels_cells.psy) uses existing level tags as the selection.
+Enable either or both of the following optional settings inside `cells`. Give a group of static roots the `landmark` tag and place those roots in their owning levels. The [authoring fixture](../tests/fixtures/levels_cells.venom) uses existing level tags as the selection.
 
 ```json
 {
@@ -74,7 +99,7 @@ Use flat, hills or island ground. Define local elevation, fields, brushes, palet
 
 The optional `relief` adds 0–32 metres of procedural variation after sampling the authored ground. `ridges` adds 0–64 metres of broad hills on periods of two, four and eight cells, for landscapes that read from a distance. It defaults to 0. The noise uses signed integer lattice coordinates and `seed`, which defaults to 83. Both continue across cells even at extreme cell addresses. Use `relief:0` to keep hand-shaped surfaces exact at lattice vertices. Elevation remains within ±80 m. Each rendered quad uses the same diagonal and triangle interpolation as collision, navigation and `geometry.sample`. Terrain queries beyond the patch's outer border clamp to the last sample. For distant ground checks, choose the corresponding `level`.
 
-Choose 8, 16, 32, 64 or 128 `segments` per edge. The default is 32. Spacing equals `size / segments` and must be 0.25–128 m. Select a sufficiently fine spacing for narrow trails and sharp height changes. In a 32 m cell with 64 segments the ground spans 96 m, at 0.5 m intervals. The active mesh uses 73,728 triangles and 144 culling clusters. `level.inspect` reports `terrainWindow` with spacing, owners, seam sample count, maximum gap, vertex and triangle costs, and raw height bytes. That byte count excludes path samples, GPU buffers and level assets.
+Choose 8, 16, 32, 64 or 128 `segments` per edge. The default is 32. Spacing equals `size / segments` and must be 0.25–128 m. Select a sufficiently fine spacing for narrow trails and sharp height changes. In a 32 m cell with 64 segments the ground spans 96 m, at 0.5 m intervals. The active mesh uses 73,728 triangles and 144 culling clusters.
 
 Water bodies, weather, detailed surface bindings and lights still belong to the active level. Coordinate them across matching exits. Use tagged static visuals for individual plants and landmarks. This mode replaces the fixed landscape generator, including its automatic vegetation. Navigation bounds remain explicit. A navigation goal can name a place in another cell with `toLevel`. The follower walks to the boundary and reports which level to load. See [destinations in another level](navigation.md#destinations-in-another-level).
 
@@ -82,7 +107,7 @@ Water bodies, weather, detailed surface bindings and lights still belong to the 
 
 `cells.visibility.tags` matches any of 1–32 tags on level-owned roots in the 26 neighboring cells. With tiled ground enabled, only the eight horizontal neighbors share the same terrain layer. A root and its descendants stay together. Selection favors the nearest root to the active cell center, then stable ID. The total entity `limit` defaults to 256 and accepts 1–1024. A hierarchy that would exceed it is skipped whole. Drivers, moving bodies, player objects, formations and explicitly animated visuals disqualify the group. The renderer receives only transforms, Visual and Prop data. The ordinary detail system can refine meshes once their pages arrive.
 
-`level.inspect` reports `standins` with root and entity counts, skipped groups and a sample mapping up to 64 visible root IDs to owners. Their visual assets and placements enter the viewing cell's visual dependencies. Changing one tagged gate therefore invalidates the visual digest in both the owner and its viewing neighbor. A stand-in never adds a collider, light, live handle or interaction. `level.members`, geometry origin selection and `play.actors` continue to use authoritative membership. The exported Wasm `levelHeader()` separates `ids` from `standins`.
+Their visual assets and placements enter the viewing cell's visual dependencies. Changing one tagged gate therefore invalidates the visual digest in both the owner and its viewing neighbor. A stand-in never adds a collider, light, live handle or interaction. `level.members`, geometry origin selection and `play.actors` continue to use authoritative membership. The exported Wasm `levelHeader()` separates `ids` from `standins`.
 
 For an elevated road or wall near a boundary, enable [static collision across cells](cell-collision.md) with `cells.collision`. The active physics world then includes a bounded selection of neighboring solids. Casts, contact events, controller support and walk surfaces use these bodies. Their actor references remain unloaded until their owner activates. The physical selection is independent of the visual budget.
 
@@ -90,21 +115,17 @@ Use `carry:{entities:["hero"],camera:true,rebase:true}` for a continuous adjacen
 
 ### Inspect a segment
 
-The following Psychoscript call measures a path from the origin of `shore` along its local X axis.
+The following command measures a path from the origin of `shore` along its local X axis.
 
-```js
-const result=await call("level.inspect",{
-  id:"shore",
-  segment:{from:[0,1,0],to:[80,1,0]}
-})
-return result.scenes[0].segment
+```sh
+pe --session "$SID" level.inspect '{"id":"shore","segment":{"from":[0,1,0],"to":[80,1,0]}}'
 ```
 
-`from` and `to` are distinct XYZ points in the named frame, each component within ±10,000 m. `intervals` gives the intersected cells in traversal order, with owner or null, normalized start and end, length in metres, and midpoint ground height when represented by the prepared patch. `unownedMetres` measures gaps in authored coverage. A corner crossing has one split. A point exactly on a boundary uses the same half-open address convention as `level.members`. At most 512 cell-plane crossings are accepted. The query uses the resident directory and never requests another level or advances gameplay.
+`from` and `to` are XYZ points in the named frame. The scene's row has a `segment` with the `length` in metres and `cells`, the intersected cells in traversal order with index and name. A point exactly on a boundary belongs to the cell that begins there. The query uses the resident directory and never requests another level or advances gameplay.
 
 ## Advance a distant mission
 
-A track belongs to one entity in one nonshared scene. The engine stores up to 64 such clocks in the run and saves them with the replay. A track carries only its declared integer activity. An unloaded actor has no active Body, behavior or navigation agent. `f.level.refs[id]` continues to report `unloaded` while a track associated with that entity can progress.
+A track belongs to one entity in one nonshared scene. The engine stores up to 64 such clocks in the run and saves them with the replay. A track carries only its declared integer activity. An unloaded actor has no active Body, behavior or navigation agent. The entry in `refs` continues to report `unloaded` while a track associated with that entity can progress.
 
 | Field | Meaning |
 |---|---|
@@ -117,7 +138,7 @@ The resident schedule runs each tick. Neighbors settle in batches of `neighborTi
 
 At a batch boundary the engine applies all earned increments together. It retains partial periods. A terminal deadline always gets its own exact tick. A level switch settles all partial batches through the last outgoing tick before the new script frame runs. The visible value of an unfinished distant track can lag by up to one batch between updates. Gameplay input on a tick reads the last committed state. For example, a delivery completing on tick 57 is available to the script at tick 58.
 
-Read `f.level.distant[id]` or the same path under `play.inspect.level`. Each row identifies the entity, owning level, mode, cadence, value, target, phase, last settled tick, next due tick, update count, paused and running status, and `completedAt`. Use `level.trackCompleted` in event assertions. Return `{distant:{power:"pause"}}`, `{distant:{power:"resume"}}` or `{distant:{power:"restart"}}` to control a track. The current tick settles first. Resume keeps accumulated progress. Restart starts an active clock at its original value. Controls emit separate recorded events. An unknown track rejects the whole tick. Game rules decide whether an earned reward unlocks a route, changes a visual or updates a quest.
+Read `distant` of `f.level<T>()` or the same path under `play.inspect.level`. Each row identifies the entity, owning level, mode, cadence, value, target, phase, last settled tick, next due tick, update count, paused and running status, and `completedAt`. Use `level.trackCompleted` in event assertions. The world script controls a track with `f.distant(…)`, a value that has the track as a field and `"pause"`, `"resume"` or `"restart"` in it. The current tick settles first. Resume keeps accumulated progress. Restart starts an active clock at its original value. Controls emit separate recorded events. An unknown track rejects the whole tick. Game rules decide whether an earned reward unlocks a route, changes a visual or updates a quest.
 
 ## Prefetch and unload
 
@@ -144,7 +165,7 @@ The deterministic `cell.warm` field is a **hint**. Actual residency and timing a
 
 ## Trace dependencies
 
-`level.inspect` exposes the grid, scheduling policy and track definitions. Each scene row includes `origin`, `neighbors`, `tracks` and `dependencies`. Source digests help identify whether a change affects visuals, terrain, collision, navigation, audio or gameplay. The agent test repaints one gate and checks that only its scene's visual digest changes. `level.members` pages through exact membership, addresses, owner IDs and track assignments.
+`level.inspect` exposes the grid with its origins, scheduling policy and track definitions under `cells`. Each scene row counts entities, roots, actors and bodies and lists assets and scripts. `level.members` pages through exact membership and owner IDs.
 
 The sealed `levels.json` contains `cells.shared` and `cells.packages`. Shared dependencies include `world.json` for authoritative definitions, `orders.venom` for gameplay and any declared audio files. Each cell lists its foundation files, byte cost, optional detail pages and track IDs. `build.verify` reconstructs the index and verifies that referenced packages and shared files exist.
 
@@ -158,14 +179,14 @@ With `cells.stream`, the ground patch of the live region spans every live cell o
 
 ## Reproduce the proof
 
-Run the following commands from the engine directory with an existing native CLI, trace executable and player build.
+Run the following command from the engine directory with an existing native CLI.
 
 ```sh
-cargo test -p world --features compiler --lib levels
+python3 tests/e2e/levels_cells.py
 ```
 
-Supply `--engine` and `--trace` if using different native binaries. Omit `--client target/client --browser` for an authoring and native-only check. The fixture covers three cells. A delivery completes at tick 57 with its associated actor unloaded. The script permits travel at tick 60. At tick 64 a neighboring scene reuses its speculative package and rebases the actor exactly across the boundary. A deliberate loading delay holds tick 159 until the third package arrives. The browser check reads colors from the presented frames. The replay test compares all 241 states including tick zero across native Rust and WebAssembly.
+Supply `--engine` if using a different native binary. Add `--client target/client` to compare every state with the exported player. The fixture covers three cells. A delivery completes at tick 57 with its associated actor unloaded. The script permits travel at tick 60. At tick 64 a neighboring scene reuses its speculative package and rebases the actor exactly across the boundary. The test seeks back to tick 58 and compares the replay. It runs with a script in each form, `levels_cells.game.venom` and `levels_cells.typed.venom`.
 
-The second run enables tiled ground and reciprocal static landmarks. It compares 697 projected samples across the two frames, checks five fractional camera positions during a crossing and traces owned and empty regions through CLI, MCP and Psychoscript. Browser checks require both red and blue landmarks on either side of the handoff. The distant third scene has neither stand-in.
+The second run of each script enables tiled ground and reciprocal static landmarks.
 
-For streamed grids, run `./scripts/with-env cargo test --locked -p world --features compiler --lib levels::stream` and see [streamed worlds](streaming.md#tests).
+For streamed grids, run `python3 tests/e2e/levels_stream.py` and see [streamed worlds](streaming.md#tests).

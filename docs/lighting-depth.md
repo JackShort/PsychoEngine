@@ -209,7 +209,7 @@ The blend keeps the scene straight behind, scaled by what the glass lets through
 
 Both broad sides of a thin pane get the same light, because the normal of the far side is turned to the eye. So the near side draws what the two add up to, and the far side is dropped before it is lit. From the place of a pixel on the pane, the shader works out where the view ray leaves the glass. Where it enters or leaves through the narrow rim, both faces draw as before.
 
-The player finds these panes itself when the level loads (`crates/art/src/visual/pane.rs`), so a project has nothing to set. A pane is a closed mesh with two equal, parallel rectangles across one of its axes. It is at most 5 cm deep, at least 12 times as wide as that, and has at most 12 percent of its surface in its rim. A unit box that the scene stretches into a window counts. Where a piece has several [bodies](#from-back-to-front), each can be a pane. Everything else still draws both of its sides:
+The player finds these panes itself when the level loads (`packages/render/src/glass_measure.blood`), so a project has nothing to set. A pane is a closed mesh with two equal, parallel rectangles across one of its axes. It is at most 5 cm deep, at least 12 times as wide as that, and has at most 12 percent of its surface in its rim. A unit box that the scene stretches into a window counts. Where a piece has several [bodies](#from-back-to-front), each can be a pane. Everything else still draws both of its sides:
 
 * a single sheet, a bent, round or arched pane, a thick block, and a pane that stands askew in its own axes
 * glass with a texture, changing vertex colours, a second layer, a custom material or a skin, and glass that a simulation or a morph bends
@@ -263,7 +263,7 @@ Most of the frame with the full-screen pane is the shading of the glass itself, 
 
 ### From back to front
 
-Glass draws from back to front. The panes of a lantern, or all windows of a house, are often one piece, so the player splits the mesh of a glass piece into its bodies when the level loads (`crates/art/src/visual/bodies.rs`). A body is what hangs together by shared points, along with anything inside its bounds, such as the inner wall of a bottle. The bodies are sorted by their middles, among each other and with all other glass. A body that draws both of its sides draws the faces that look away from the eye first and the others over them. In a small lantern whose four panes are one piece, the light of the glass was 1 to 8 percent off before, and is now within 0.2 percent of a lantern with four pieces.
+Glass draws from back to front. The panes of a lantern, or all windows of a house, are often one piece, so the player splits the mesh of a glass piece into its bodies when the level loads (`packages/render/src/glass_measure.blood`). A body is what hangs together by shared points, along with anything inside its bounds, such as the inner wall of a bottle. The bodies are sorted by their middles, among each other and with all other glass. A body that draws both of its sides draws the faces that look away from the eye first and the others over them. In a small lantern whose four panes are one piece, the light of the glass was 1 to 8 percent off before, and is now within 0.2 percent of a lantern with four pieces.
 
 For a model with a page of its own in a cell of a [streamed world](streaming.md), the cook puts the triangles of each body in one run (`bodies::arrange`). Such a page comes and goes, and has no room for a second list of them.
 
@@ -281,9 +281,13 @@ Only the opaque scene is refracted. Another transparent surface, a particle or w
 
 A `Decal` component turns its entity into a box that paints the surfaces inside it. Its colour replaces the base colour of lit opaque and blended surfaces before any light reaches them, so a decal is lit, shadowed and occluded like the surface it covers.
 
-```js
-entity("tag",[0,.05,4],{Decal:{size:[2,1,2],color:"#c02010",shape:"disc",edge:.3,roughness:.2}})
+```sh
+pe --session "$SID" scene.patch --base "$REV" --key tag-1 --ops '[
+  {"op":"create","id":"tag","at":[0,0.05,4],"components":{"Decal":
+    {"size":[2,1,2],"color":"#c02010","shape":"disc","edge":0.3,"roughness":0.2}}}]'
 ```
+
+`REV` is the current revision, the `revision` that `session.attach` or the last edit returned.
 
 | Field | Range | Default | Meaning |
 | --- | --- | --- | --- |
@@ -311,8 +315,10 @@ The box projects along local −Y. On a wall, rotate the brush so its +Y points 
 
 **Textured decals.** `texture` names a surface asset, imported as a PNG or a map archive with `settings.kind:"surface"`. The texture spans the box: its top edge toward the box's −Z and its left toward −X, before the entity's rotation. Its opacity multiplies the decal's, its normal map bends the covered surface's normal in the box's own frame, scaled by `normal`, and its roughness and metalness replace the surface's unless `roughness` or `metallic` is set. `emissive` adds light from a second surface, times `color` and `emission`; without it, `emission` makes the decal's own colour glow. The mip level comes from how the box's coordinates change across the pixel, worked out from the surface's position, not from a difference between neighbouring pixels, so the level holds right up to the decal's edge and where the box crosses a corner. A decal whose surface is missing paints its flat colour, and `missingSurfaces` names it.
 
-```js
-entity("sign",[0,.04,4],{Decal:{size:[1.6,1,1.6],color:"#ffffff",texture:"hazard-sign",emissive:"hazard-glow",emission:4}})
+```sh
+pe --session "$SID" scene.patch --base "$REV" --key sign-1 --ops '[
+  {"op":"create","id":"sign","at":[0,0.04,4],"components":{"Decal":
+    {"size":[1.6,1,1.6],"color":"#ffffff","texture":"hazard-sign","emissive":"hazard-glow","emission":4}}}]'
 ```
 
 Decals follow their entities. A running game moves, hides and fades a decal with the presented pose of its entity, parents included, and its `opacity` multiplies the entity's own. Where decals overlap, a later one in scene order paints over an earlier one.
@@ -348,14 +354,13 @@ A decal's texture is one surface stretched across its box: there is no tiling, a
 ## Verification
 
 ```sh
-cargo test --locked -p render quality
-cargo test --locked -p render clusters
-cargo test --locked -p render cascades
-cargo test --locked -p render decals
-cargo test --locked -p render --test material_detail
-cargo test --locked -p render --test wgsl
-python3 scripts/author.py tests/fixtures/lighting-depth.psy --out target/lighting-depth
+./scripts/with-env venom test --release packages/render/src/painter_parity_tests.blood
+./scripts/with-env venom test --release packages/render/src/lamp_grid_tests.blood
+./scripts/with-env venom test --release packages/render/src/cascades_tests.blood
+./scripts/with-env venom test --release packages/render/src/decal_rows_tests.blood
+./scripts/with-env venom test --release packages/render/src/render_tests.blood
+python3 scripts/author.py tests/fixtures/lighting-depth.venom --out target/lighting-depth
 node tests/e2e/lighting-depth.mjs target/lighting-depth
 ```
 
-The Rust checks cover profile settings, per-draw overrides, decal packing, cell lists and scene validation, and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. A crease seen through a half-opaque glass pane must lose less than 70 percent of what the same bare crease loses. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed both 12 cm and 2.5 times the base at the tip. For refraction, bright bars stand behind a glass ball, a flat pane, a rough pane and a red pane. The ball must change the bars behind it and the pane must not. The rough pane must cut their contrast by at least 40 percent, and the red pane must keep less than 75 percent of their light. Pixels outside glass must not change by more than 0.5 percent, and a bright post in front of the ball must not appear in the glass beside it. For decals the fixture reads base colour and roughness through the diagnostic views, so light does not enter the result. A box decal must replace the floor colour inside its footprint, and a disc must fade over its soft edge and leave the corners of its footprint. A half-opaque decal must mix with the floor and with the top of a crate inside its box, and none may paint a wall or crate side that runs along its axis. A decal turned toward the wall must paint the wall and end at its box. Surfaces outside every decal must not change by more than 0.5 percent, and a decal with a roughness must change the roughness under it and nothing else. A fifth, textured decal on the floor paints a striped sign from the surface asset `decal-sign`, with a green ring of light from `decal-glow`; both come from `tests/fixtures/lighting-depth.assets`, written by `tests/fixtures/material_depth_assets.py`. It is drawn three ways: textured, with `decalMaps: false` and with `decals: false`. Its dark border must keep its own colour right up to the decal's edge, where a mip level taken from neighbouring pixels can go wrong, its clear corners must leave the floor unchanged, and its stripes must keep their full contrast. Metalness and roughness must follow the texture's, its normal map must bend the floor's normal, and the ring must glow where the rest of the decal does not. With its maps off it must paint its flat white across the box. It writes `lighting-depth.json` to the output directory and screenshots of each feature to its `lighting-depth-standard` and `lighting-depth-compact` folders. Use a fresh output directory on each run.
+The Venom tests cover per-draw overrides, the lists of lamps, the cascades, decal rows and cell lists, and the shaders. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. A crease seen through a half-opaque glass pane must lose less than 70 percent of what the same bare crease loses. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed both 12 cm and 2.5 times the base at the tip. For refraction, bright bars stand behind a glass ball, a flat pane, a rough pane and a red pane. The ball must change the bars behind it and the pane must not. The rough pane must cut their contrast by at least 40 percent, and the red pane must keep less than 75 percent of their light. Pixels outside glass must not change by more than 0.5 percent, and a bright post in front of the ball must not appear in the glass beside it. For decals the fixture reads base colour and roughness through the diagnostic views, so light does not enter the result. A box decal must replace the floor colour inside its footprint, and a disc must fade over its soft edge and leave the corners of its footprint. A half-opaque decal must mix with the floor and with the top of a crate inside its box, and none may paint a wall or crate side that runs along its axis. A decal turned toward the wall must paint the wall and end at its box. Surfaces outside every decal must not change by more than 0.5 percent, and a decal with a roughness must change the roughness under it and nothing else. A fifth, textured decal on the floor paints a striped sign from the surface asset `decal-sign`, with a green ring of light from `decal-glow`; both come from `tests/fixtures/lighting-depth.assets`, written by `tests/fixtures/material_depth_assets.py`. It is drawn three ways: textured, with `decalMaps: false` and with `decals: false`. Its dark border must keep its own colour right up to the decal's edge, where a mip level taken from neighbouring pixels can go wrong, its clear corners must leave the floor unchanged, and its stripes must keep their full contrast. Metalness and roughness must follow the texture's, its normal map must bend the floor's normal, and the ring must glow where the rest of the decal does not. With its maps off it must paint its flat white across the box. It writes `lighting-depth.json` to the output directory and screenshots of each feature to its `lighting-depth-standard` and `lighting-depth-compact` folders. Use a fresh output directory on each run.

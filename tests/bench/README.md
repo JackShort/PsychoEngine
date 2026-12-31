@@ -1,6 +1,6 @@
 # PsychoEngine 15-Subsystem Performance Parity Benchmark Suite
 
-A permanent, reproducible cross-engine benchmark suite comparing **Rust (`origin/main`)** against **Venom (`origin/venom`)** across **native CLI**, **desktop player**, and **WebAssembly** execution under the Performance Parity Charter.
+A permanent, reproducible cross-engine benchmark suite comparing **Rust (`origin/rust`)** against **Venom (`origin/main`)** across **native CLI**, **desktop player**, and **WebAssembly** execution under the Performance Parity Charter.
 
 ---
 
@@ -16,7 +16,7 @@ python3 -B tests/bench/run.py --dry-run --rust-home /tmp/pe-rust-main
 # 3. Fast Venom-only smoke run against existing release CLI + Wasm artifacts
 python3 -B tests/bench/run.py --subsystems audio,assets,physics --only venom --quick --out target/bench-smoke
 
-# 4. Full cross-engine ABBA parity run (Rust origin/main vs Venom origin/venom)
+# 4. Full cross-engine ABBA parity run (Rust origin/rust vs Venom origin/main)
 python3 -B tests/bench/run.py \
   --subsystems all \
   --rust-home /tmp/pe-rust-main \
@@ -46,7 +46,7 @@ python3 -B tests/bench/run.py --subsystems frame_budget --only venom --quick --o
 ## Methodology & Statistical Noise Rules
 
 1. **Identical Inputs & Release Configurations Only**
-   - Both Rust (`origin/main`) and Venom (`origin/venom`) receive byte-identical JSON worlds, procedural meshes/textures, audio fixtures (`tests/fixtures/spatial-audio.json`), navigation obstacle layouts, and terrain specs.
+   - Both Rust (`origin/rust`) and Venom (`origin/main`) receive byte-identical JSON worlds, procedural meshes/textures, audio fixtures (`tests/fixtures/spatial-audio.json`), navigation obstacle layouts, and terrain specs.
    - Where scripted gameplay is exercised (`destruction`, `gameplay`, `native_vs_wasm`), semantically identical scripts in each engine's native language (`.psy` for Rust, `.venom` for Venom) are validated against identical state transitions and deterministic output digests.
    - All artifact SHA-256 digests, git commits/branches, host OS/CPU count, and binary sizes are embedded in `report.json` and `report.md`.
 
@@ -88,7 +88,7 @@ python3 -B tests/bench/run.py --subsystems frame_budget --only venom --quick --o
 | 01 | `rendering` | Rendering | `frame_or_capture_p50` (`ms`) | WebGPU Browser (`--browser`) + Native Headless `render.capture` + Desktop | `tests/e2e/city_parity.py`, `tests/e2e/city-parity.mjs`, `tests/e2e/scene_speed.py` |
 | 02 | `physics` | Physics | `falling_1000_p50_ms` (`ms`) | Wasm (1,000-body stationary/sparse/falling + 180-body contacts) + Native `physics.query` | `tests/e2e/city-worker.mjs`, `suites/js/physics_wasm.mjs` |
 | 03 | `animation` | Animation | `pose_cli_p50_ms` (`ms`) | Native CLI (`models.prepare`, `models.match`, `models.pose` IK/look/layers/foot-plant) | `tests/plugins/model_locomotion.py`, `tests/plugins/visual_diagnostics.py` |
-| 04 | `destruction` | Destruction | `collapse_ms_per_tick` (`ms/tick`) | Native CLI (`destruction.breakable` masonry cook + deterministic collapse `run.step`) | `tests/plugins/destruction_pause.py`, `plugins/destruction/examples/breakable.game.psy` |
+| 04 | `destruction` | Destruction | `collapse_ms_per_tick` (`ms/tick`) | Native CLI (`destruction.breakable` masonry cook + deterministic collapse `run.step`) | `tests/plugins/destruction_pause.py`, `plugins/destruction/examples/breakable.game.venom` |
 | 05 | `particles` | Particle & volumetric effects | `emitters_tick_p50_ms` (`ms`) | Wasm (256–512 world-space emitters) + Native CLI (`particles.inspect` + `PEGAS001` gas) | `tests/e2e/threaded-player.mjs`, `tests/e2e/gas_volume.py`, `tests/plugins/particles.mjs` |
 | 06 | `lighting` | Lighting | `ddgi_capture_p50_ms` (`ms`) | Native Headless WebGPU (32–96 local lights + sun cascades + DDGI bounce) + Browser GI trial | `tests/e2e/baked_light.py`, `tests/e2e/light-profile.mjs`, `scripts/lighting_trial.py` |
 | 07 | `terrain` | Terrain & geometry | `terrain_build_ms` (`ms`) | Native CLI (`terrain.plan`, `terrain.build`, `terrain.sample3d` + clustered GLB import) | `tests/e2e/dense_geometry.py`, `tests/e2e/cluster-measure.mjs` |

@@ -165,21 +165,21 @@ Automatic exposure reads the traced picture.
 
 ## How it works
 
-The frame is drawn as usual once. While its draws are encoded, `path_capture.wgsl` runs the renderer's vertex functions in compute and keeps each triangle's corners in world space, and `path_tracer/scene.rs` builds one hierarchy over all of them with a binned surface area heuristic. `path_trace.wgsl` then runs one sample a pixel per dispatch. At each hit it asks one lamp, chosen by its unshadowed power, and the sun. In air it asks one lamp for each stretch of a ray, at a place drawn by the angle the lamp sees it under. Then it picks a direction from the surface's lobes. Light found both ways is weighed by the balance heuristic. Sample points come from a scrambled Sobol sequence. Rays carry a width, so textures keep the mip that the distance calls for. Paths end by Russian roulette in proportion to what they still carry.
+The frame is drawn as usual once. While its draws are encoded, `path_capture.wgsl` runs the renderer's vertex functions in compute and keeps each triangle's corners in world space, and `plugins/path-tracer/src/path_tracer_scene.blood` builds one hierarchy over all of them with a binned surface area heuristic. `path_trace.wgsl` then runs one sample a pixel per dispatch. At each hit it asks one lamp, chosen by its unshadowed power, and the sun. In air it asks one lamp for each stretch of a ray, at a place drawn by the angle the lamp sees it under. Then it picks a direction from the surface's lobes. Light found both ways is weighed by the balance heuristic. Sample points come from a scrambled Sobol sequence. Rays carry a width, so textures keep the mip that the distance calls for. Paths end by Russian roulette in proportion to what they still carry.
 
 `path_surface.wgsl` is the only file that knows materials. The path loop asks it two things: how much passes straight through a triangle, and how a surface answers light. It relies on these parts of the renderer:
 
-- `Planner::extract` in `visual.rs`, which hands over the committed draws.
-- `visual`, `scenery` and `character`, the vertex functions of `main.wgsl`, and their `Varying`. `path_tracer.rs` turns them into plain functions by replacing exact lines, and stops with an error if a line has changed.
+- `VisualPlanner.extract` in `packages/render/src/visual_planner.blood`, which hands over the committed draws.
+- `visual`, `scenery` and `character`, the vertex functions of `main.wgsl`, and their `Varying`. `plugins/path-tracer/src/path_tracer_pace.blood` turns them into plain functions by replacing exact lines, and stops with an error if a line has changed.
 - `eval_surface_material` and `SurfaceState`, `coating`, `model_alpha` and `card_alpha` in `main.wgsl`.
 
-A project's material runs in compute, where a shader has no screen derivatives. `path_tracer/slopes.rs` gives them: a material that asks for one runs at the hit and at a point one pixel beside it along each axis, and the differences answer.
+A project's material runs in compute, where a shader has no screen derivatives. `plugins/path-tracer/src/path_tracer_slopes.blood` gives them: a material that asks for one runs at the hit and at a point one pixel beside it along each axis, and the differences answer.
 
 It does not use the diagnostic replay or any G-buffer.
 
 ### Volumes of a plugin
 
-A render plugin with smoke, fire or fog of its own implements `trace` of `RenderPluginInstance`, which exists only with the feature `path-tracer`. It returns WGSL and the buffers, textures and samplers that this reads. The WGSL names its inputs `@group(2) @binding(0)` and up, in their order, and holds three functions that begin with the plugin's id:
+A render plugin with smoke, fire or fog of its own gives the path tracer a `PathTracedPlugin`, which `plugins/path-tracer/src/path_tracer_volumes.blood` declares. It holds WGSL and the buffers, textures and samplers that this reads. The authoring player in `targets/author-worker` collects it. That host asks the fluids plugin, so another plugin needs its own lines there. The WGSL names its inputs `@group(2) @binding(0)` and up, in their order, and holds three functions that begin with the plugin's id:
 
 ```wgsl
 // How many volumes there are.
@@ -199,20 +199,24 @@ fn fluids_at(k:u32,p:vec3f,straight:bool)->TracedPoint
 - Glow counts only in a stretch with a `step`. There the glow and the absorption are read once in every step along the whole stretch, so a thin flame has little noise. Give what a flame's soot swallows as absorption and only what scatters as extinction, or the soot ends paths by chance and the flame gets grainy. The mean is right at any step.
 - A stretch can be a whole box, or one brick of a sparse grid whose table holds a bound for each brick. Volumes may overlap.
 - Everything else the WGSL declares is renamed, so it cannot meet a name of the renderer.
-- The surfaces of a liquid or another clear solid go into `meshes`: closed triangles in world space with an index of refraction, a roughness and the share that foam covers. `TracedMesh` says how. What light loses inside belongs to a volume of the same plugin.
+- The surfaces of a liquid or another clear solid go into `meshes`: closed triangles in world space with an index of refraction, a roughness and the share that foam covers. `TraceTriangleGpu` in `plugins/fluids/src/render.blood` says how. What light loses inside belongs to a volume of the same plugin.
 - What the plugin returns takes the place of all it draws in that frame. `left_out` names what is still missing, for `notTraced`. A plugin that returns nothing is drawn over the picture and named there.
 
 **Bindings.** The path tracer reads up to 8 storage buffers, 10 textures and 4 samplers of its own with every extra of a project in use. Eight storage buffers are what every device grants, so a plugin's come on top of that. The authoring player asks its device for all it has. Where that is not enough for a plugin's buffers, the plugin is drawn over the picture and named in `notTraced`. Put everything into one storage buffer: the fluids plugin needs one, with two textures and one sampler. Surfaces take none, because they join the triangles of the scene.
 
-`plugins/fluids/src/trace.rs` is an example. Before each picture it finds the bound of every brick on the graphics card.
+`plugins/fluids/src/trace.blood` is an example. Before each picture it finds the bound of every brick on the graphics card.
 
 ## What it costs a game
 
-Nothing. No game has it: not the web player, not the native player that ships, and not what `pe build --custom` makes. It is the feature `path-tracer` of `crates/render`, off by default, and only the authoring player in `crates/desktop` turns it on. Leaving it out takes 208 KB from the smallest web player, 67 KB compressed.
+Nothing. No game has it: not the web player, not the native player that ships, and not what `pe build --custom` makes. It is the plugin `plugins/path-tracer`, and only the authoring player in `targets/author-worker` links it. Leaving it out takes 208 KB from the smallest web player, 67 KB compressed.
 
 Three checks hold that. `scripts/wasm.sh`, `scripts/native.sh` and `pe build --custom --compile` each search the finished file for a line of the path tracer's shader and fail if it is there, and `export.native` refuses to pack an authoring player. They hold it for every tool of the authoring player: a tool puts the line `// pe-authoring-only: NAME` into its shaders, and the checks look for that too.
 
-The renderer's own tests always include the path tracer, so a change of `main.wgsl` that no longer fits fails `scripts/check.sh` whatever is switched on.
+The tests of the plugin put the path tracer together from the renderer's own `main.wgsl`, so a change there that no longer fits fails them:
+
+```sh
+./scripts/with-env venom test --release plugins/path-tracer/src/path_tracer_tests.blood
+```
 
 ## Time
 
@@ -246,7 +250,7 @@ python3 tests/e2e/path_tracer_world.py
 python3 tests/e2e/path_tracer_smoke.py
 ```
 
-The first holds pictures against answers known without them: a room of one brightness in which nothing may show, the falloff of a lamp, the edge of a panel's shadow, the light through a pane, metal and part-clear glass beside the real-time picture, which things cast a shadow and what colour glass gives it, what a ball of glass and a mirror show, a skinned pose, and the controls. Bounced light in a coloured room is held against `tests/fixtures/path_tracer_reference.mjs`, a small solver that shares no code with the engine: eleven spots agree within 3 percent, most within 1. The second line runs that and the fall of the noise in under a minute. The third checks film: repeatable frames, moving things, stopping and going on, and a player that ends in the middle of a frame. `surface_views.py` reads every pass of a mesh with a fault of each kind, from both renderers. `path_tracer_world.py` holds a streamed world against the real-time picture. The light of its ground agrees within 4 percent on open meadows, in five bands from the horizon to the foot of the picture, and within 10 percent between trees. `path_tracer_smoke.py` does the same for detailed smoke and looks for the light of a campfire and the surface of water. The renderer's own tests hold an even box of smoke, one of uneven fire, a slab and a thin rod of one liquid and the shade of smoke against their exact answers, and the plugin's own check its bounds and that its liquids are closed and hold their volume.
+The first holds pictures against answers known without them: a room of one brightness in which nothing may show, the falloff of a lamp, the edge of a panel's shadow, the light through a pane, metal and part-clear glass beside the real-time picture, which things cast a shadow and what colour glass gives it, what a ball of glass and a mirror show, a skinned pose, and the controls. Bounced light in a coloured room is held against `tests/fixtures/path_tracer_reference.mjs`, a small solver that shares no code with the engine: eleven spots agree within 3 percent, most within 1. The second line runs that and the fall of the noise in under a minute. The third checks film: repeatable frames, moving things, stopping and going on, and a player that ends in the middle of a frame. `surface_views.py` reads every pass of a mesh with a fault of each kind, from both renderers. `path_tracer_world.py` holds a streamed world against the real-time picture. The light of its ground agrees within 4 percent on open meadows, in five bands from the horizon to the foot of the picture, and within 10 percent between trees. `path_tracer_smoke.py` does the same for detailed smoke and looks for the light of a campfire and the surface of water. The path tracer's own tests hold an even box of smoke, one of uneven fire, a slab and a thin rod of one liquid and the shade of smoke against their exact answers, and those of the fluids plugin check its bounds and that its liquids are closed and hold their volume.
 
 ## Papers
 

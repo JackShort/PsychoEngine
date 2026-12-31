@@ -27,7 +27,7 @@ Configure `--root` and `--grants` on the daemon. A client that passes `--socket`
 One service answers for all projects of its user. `session.open` names the folder with its full path, and from then on the session tells which project a request is about, so no other request has to name it:
 
 ```sh
-pe --socket /tmp/pe/engine.sock session.open '{"project":"/work/games/island"}'
+pe --socket /tmp/pe/engine.sock session.open '{"project":"/work/games/island","requestKey":"island"}'
 pe --socket /tmp/pe/engine.sock project.inspect '{"session":"ID"}'
 ```
 
@@ -159,7 +159,7 @@ A single command such as `pe run.step` ends after its call, and a large world ta
 - It ends five minutes after its last call. `pe daemon` and `pe mcp` close a world that long after its last use too.
 - You can end it at any time. On macOS and Linux its number is in `/tmp/pe-<user id>/*.lock`, and on Windows it is the program `engine-resident.exe`. A command that was waiting runs by itself then, and one that was already saved gives its receipt. A command also runs by itself if the process answers with a general error, such as a folder that it may not read.
 - A command that is stopped while it waits leaves its run as it was, unless the step was already saved.
-- `ENGINE_RESIDENT=0` keeps every command in its own process. `ENGINE_RESIDENT=1` starts the process after quick commands too. Tests that `cargo test` starts have 0.
+- `ENGINE_RESIDENT=0` keeps every command in its own process. `ENGINE_RESIDENT=1` starts the process after quick commands too.
 
 The host of a [live game](live.md) sends all its calls to this process, because starting an engine takes longer than most of them. `engine __stay` starts the process if there is none and prints where it listens and what each request has to bring. If it is gone, the host runs the call as a command of its own and looks for a new one meanwhile.
 
@@ -184,7 +184,7 @@ The named pipe ran on Windows 11 on 2026-12-21, with a build made there with MSV
 - a project outside the daemon's `--root` being refused
 - `tests/e2e/agent.py --socket --browser` through the pipe
 
-The process that stays between commands was checked on 2026-12-24. It inherits no handle of its caller, shows no window, leaves the engine free to be built anew, ends when it is alone in a job that it cannot leave, and `Start-Process -Wait` returned after 2.2 s in PowerShell 5.1 and 2.5 s in 7. A command that is stopped leaves its run as it was. `crates/pe/tests/resident.rs` repeats all but the window and PowerShell.
+The process that stays between commands was checked on 2026-12-24. It inherits no handle of its caller, shows no window, leaves the engine free to be built anew, ends when it is alone in a job that it cannot leave, and `Start-Process -Wait` returned after 2.2 s in PowerShell 5.1 and 2.5 s in 7. A command that is stopped leaves its run as it was.
 
 Not checked: that a second Windows account is refused, commands of an elevated prompt, which neither use nor leave such a process, a daemon and a client at different integrity levels (elevated and not), and the binary cross-compiled from a Mac. To check the second account, start the daemon with the `bat` line above and run the client line as another user. It must fail.
 
@@ -207,7 +207,7 @@ One connection carries one request and one response. Each is a single line of JS
 - A connection that sends nothing, sends more than 64 MiB or sends something other than JSON gets `{"error":"invalid envelope"}`.
 - The daemon serves 128 connections at once. It drops further connections without answering. A worker gives up on a read or a write after 30 seconds. A client waits up to 720 seconds for the response.
 
-The protocol is `crates/engine/src/transport/protocol.rs`. It is written against `Read + Write` and names no socket and no pipe: `serve` is the daemon half of a connection and `exchange` is the client half. `transport/unix.rs` and `transport/pipe.rs` only bind, accept and connect, then pass their stream to those two functions. The protocol tests run both halves against an in-memory stream, including one byte per read and write, so they need no operating system endpoint.
+The protocol is `packages/engine/src/transport.blood`. It works on text and names no socket and no pipe: `encode_framed_line` and `decode_framed_line` make and read a line, and `handle_daemon_envelope` answers a request. `targets/pe/src/daemon.blood` binds, accepts and connects a Unix socket, and `targets/pe/src/pipe_channel.blood` a named pipe. So the test of the protocol needs no operating system endpoint.
 
 ## Who can connect
 
@@ -232,30 +232,30 @@ A pipe name has no path separators or control characters, and the full address i
 
 ## Tests
 
-The protocol, the connection cap, the pipe address check and the descriptor text, plus the host's own endpoint end to end:
+The protocol, the pipe address check and the descriptor text, then the named pipe:
 
 ```sh
-./scripts/with-env cargo test --locked -p engine --lib transport::
+./scripts/with-env venom test --release packages/engine/src/engine_tests.blood
+./scripts/with-env venom test --release targets/pe/src/pipe_channel_tests.blood
 ```
 
 Cross-compile the Windows CLI and inspect the result without running it (see [cross-build](cross-build.md)):
 
 ```sh
 ./scripts/with-env python3 -B scripts/cross_build.py \
-  --target windows-x64 --output target/windows-x64/pe.exe --jobs 2 --bootstrap
+  --target windows-x64 --output target/windows-x64/pe.exe
 ./scripts/with-env python3 -B tests/unit/cross_build.py --inspect windows-x64 target/windows-x64/pe.exe
 ```
 
-The caller flow over a real Unix socket, against a built CLI. It builds a web game, so it needs the web player first, and it waits at most 65 seconds per build, which a debug engine does not meet:
+The caller flow over a real Unix socket, against a built CLI. It builds a web game, so it needs the web player too, which `build.sh` makes, and it waits at most 65 seconds per build:
 
 ```sh
-./scripts/with-env scripts/wasm.sh web
-./scripts/with-env cargo build --locked --release -p pe
+./scripts/build.sh
 ./scripts/with-env python3 tests/e2e/agent.py --socket --engine target/release/engine
 ```
 
 Full workspace:
 
 ```sh
-./scripts/with-env cargo test --locked --workspace --no-fail-fast
+./scripts/check.sh
 ```

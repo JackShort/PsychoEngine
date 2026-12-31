@@ -25,12 +25,24 @@ Import the source with `asset.import`. Use the resulting asset ID for `file`. Ke
 
 Set this as `play.audio` in `scene.patch`. With the Gameplay SDK enabled, a behavior controls the instance.
 
-```js
-return {step(f) {
-  if (f.tick === 1) f.sound("pad", {instance:"leaf", offsetSamples:31})
-  if (f.tick === 24) f.soundParameter("speed", 2, 235)
-  if (f.tick === 52) f.stopSound("leaf", 42)
-}}
+```venom
+@derive(std.Json)
+pub struct State { pub started: bool = false }
+
+@derive(std.Json)
+struct Start {
+    instance: str
+    offsetSamples: u32
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.tick == 1u32 {
+        f.sound("pad", Start { instance: "leaf", offsetSamples: 31u32 })
+        s.started = true
+    }
+    if f.tick == 24u32 { f.sound_parameter("speed", 2.0, 235u32) }
+    if f.tick == 52u32 { f.stop_sound("leaf", 42u32) }
+}
 ```
 
 To play a finite source, set a graph `duration` in seconds, omit `continuous` and use a constant or keyed rate. A nonlooping reader becomes silent at `end`. Later processors can still emit a tail. A continuous voice stays allocated until stopped or stolen.
@@ -49,7 +61,7 @@ To play a finite source, set a graph `duration` in seconds, omit `continuous` an
 
 `audio.inspect` returns `samples.files` keyed by the asset ID after DSP expansion. Inspect `sourceRate`, `frames`, `channels`, `pcmBytes` and encoded `bytes`. A build reports these costs under `graphSamples`. During play, `runtime.audio` exposes active reader positions at `mixer.graphs.continuous.state.active[].readers`. Each row gives the next source frame, fractional position, source rate, wrap count and completion flag.
 
-A [version 1 DSP library](continuous-audio.md) may embed readers and expose rate as a control. It cannot open a file itself. A consuming graph resolves the input from its project and requires the normal `audio.dsp` grant. For a low-level host, inspect a compiled `Bank` and bind each required WAV once with Rust `bind_sample(id, bytes)` or Wasm `bindSample(id, bytes)`. Bind all inputs before starting a voice.
+A [version 1 DSP library](continuous-audio.md) may embed readers and expose rate as a control. It cannot open a file itself. A consuming graph resolves the input from its project. For a low-level host, compile a `GraphBank` and bind each required WAV once with `bind_sample(id, bytes)` in [bank_graph_samples.blood](../packages/sound/src/bank_graph_samples.blood). Bind all inputs before starting a voice.
 
 The fixture authors one stereo signal with loud guard samples outside its crop. It tests exact loop boundaries, a bad crop, missing data, a DSP library, rate automation, 137-frame stream packets, the film mixer, a 44.1 kHz device context and rejection of a changed delivery file.
 
@@ -59,5 +71,5 @@ The 184b run matched native and Wasm PCM16 hashes. Packetized output and the off
 
 ## Audition another recording
 
-With an authorized control attachment, [try one or more revision-owned WAV files](live-audio.md#try-another-recording-in-a-graph) on the running graph. Supply the logical file IDs and the replacement asset IDs and SHA-256 pins in `runtime.audition.sampleBindings`. A successful substitution applies only to new starts of the selected cue. Other cues reading the original file are unaffected. The [A/B authoring program](../examples/programs/audio-graph-ab.psy) compares three captures and restores the binding. Use the [beat-length edit program](audio-loops.md) to prepare an alternate clip with a matching period.
+With an authorized control attachment, [try one or more revision-owned WAV files](live-audio.md#try-another-recording-in-a-graph) on the running graph. Supply the logical file IDs and the replacement asset IDs and SHA-256 pins in `runtime.audition.sampleBindings`. A successful substitution applies only to new starts of the selected cue. Other cues reading the original file are unaffected. The same page shows how to [compare three captures and restore the binding](live-audio.md#compare-two-revisions). Use the [beat-length edit program](audio-loops.md) to prepare an alternate clip with a matching period.
 

@@ -6,18 +6,19 @@ A scene can animate hundreds of separate `Visual` entities from the same importe
 
 Set a clip and a phase in seconds on each actor. A script can choose phases independently or distribute many actors among a few distinct phases. Actors can leave a group by changing their clock or adding controls at any tick. The engine never rounds time to create a match.
 
-```js
-function step(f) {
-  if (f.tick !== 1) return {}
-  return {
-    actors: {
-      first:  {clip: "wave", seconds: 0},
-      second: {clip: "wave", seconds: 0},
-      third:  {clip: "wave", seconds: 0.25}
-    }
-  }
+```venom
+@derive(std.Json)
+pub struct State {}
+
+pub fn step(mut _s: State, mut f: pe.Frame) {
+    if f.tick != 1 { return }
+    f.set_clip("first", "wave")
+    f.set_seconds("first", 0.0f32)
+    f.set_clip("second", "wave")
+    f.set_seconds("second", 0.0f32)
+    f.set_clip("third", "wave")
+    f.set_seconds("third", 0.25f32)
 }
-return {step}
 ```
 
 The script assumes three entities with a `Driver` and a `Visual` bound to the same model. Available clips come from the model. A scene may also use an imported clip without a scripted driver.
@@ -59,7 +60,7 @@ For 500 walking characters of 81 joints and 81 boxes, 22 to 58 metres away, this
 
 ## Exercise the public route
 
-This creates a blank project, prepares two articulated models, places 240 independent drivers, sets eight phases per rig through Psychoscript, converges them, hides and restores one actor, and separates the phases again. It checks two native replays, verifies a web export, and compares nine checkpoints in Standard and Compact with native simulation. The browser test also restores the first save and repeats the route.
+This creates a blank project, prepares two articulated models, places 240 independent drivers, sets eight phases per rig through a game script, converges them, hides and restores one actor, and separates the phases again. It checks two native replays, verifies a web export, and compares nine checkpoints in Standard and Compact with native simulation. The browser test also restores the first save and repeats the route.
 
 For a direct A/B check, put two players and a sealed asset directory beneath one private test root. `reference` and `candidate` each contain `player.js` and `player_bg.wasm`.
 

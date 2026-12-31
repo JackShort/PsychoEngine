@@ -1,4 +1,4 @@
-# PsychoEngine Plugin Developer Guide (Venom v4)
+# PsychoEngine Plugin Developer Guide
 
 First-party plugins in this repository use the [MIT license](LICENSE) (Copyright (c) 2026 John Osman-Short) and ship compiled directly inside PsychoEngine's Venom workspace ([`workspace.blood`](workspace.blood)).
 
@@ -79,16 +79,16 @@ Hard architectural invariants enforced across the workspace:
 | --- | --- | --- |
 | Simulation | `pe_plugin` (`sim.blood`, `state.blood`, `ids.blood`) | `SimPlugin<S>`, `PluginState`, `PluginStateStore`, `SimRegistry`, `SimTickCtx`, `SimPhase` (`PrePhysics`, `Animation`, `PostPhysics`), `CarryInfo`, `PluginId`, `WorldPos`, `shift_place` |
 | Cross-domain services (5) | `pe_plugin` (`services.blood`) | Typed traits + zero-coupling effect services: `WaterField` / `WaterService`, `AtmosphereField` / `AtmosphereService`, `LightFeed` / `LightService`, `NavProvider` / `NavService`, `PoseProvider` / `PoseService` |
-| Compiler attributes & derives | Venom v4 (`compiler/pe_ext/`) | `@deterministic`, `--fp-strict`, `--fuel`, `@component`, `@state`, `@world_coord`, `@pod`, `@gpu_layout(std140 \| std430)`, `@derive(abi.C, abi.Wgsl)`, `@derive(std.SoA4)` + `std.sync.SimPool` |
+| Compiler attributes & derives | Venom compiler (pinned in [`scripts/venom.pin`](scripts/venom.pin)) | `@deterministic`, `--fp-strict`, `--fuel`, `@component`, `@state`, `@world_coord`, `@pod`, `@gpu_layout(std140 \| std430)`, `@derive(abi.C, abi.Wgsl)`, `@derive(std.SoA4)` + `std.sync.SimPool` |
 | Rendering | `pe_plugin` (`render.blood`) + `pe_gpu_abi` | `RenderPlugin<S, R>`, `RenderStage` (`0..=8`), `FrameView`, `RenderPassCtx`, `RenderRegistry` over unified native `wgpu` / 36-opcode Wasm WebGPU command stream |
 | Authoring | `pe_plugin` (`author.blood`) | `AuthorPlugin`, `CommandDef`, `CommandEffect`, `CommandRegistry`, `SchemaDef`, `SchemaRegistry`, `AuthorCtx`, `Grant` / `GrantSet` (`Read`, `Stage`, `Commit`, `Execute`, `Acquire`, `Native`) + static `GrantRead`..`GrantNative` services |
 
 ### Simulation (`SimPlugin<S>`, `PluginState`, `@deterministic`)
 
 - **`SimPlugin<S>`**: Declares `id(p) -> PluginId`, hard `dependencies()` and soft `optional_dependencies()`, `init(p, seed, config_json) -> S`, fixed 60 Hz hooks (`pre_physics`, `animation`, `post_physics`), level transition `carry(...)`, and floating-origin `shift_frame(mut state, delta)`.
-- **`@deterministic`, `--fp-strict`, and `SimPool`**: Every simulation tick path carries `@deterministic`. The Venom v4 compiler statically rejects nondeterministic capabilities (`Clock`, `Rng`, `Fs`, `Net`, unordered maps) and compiles with `--fp-strict` (strict IEEE-754 left-associative order, `fp-contract=off` — zero FMA divergence across `macos-arm64`, `linux-x64/arm64`, `windows-x64`, and `wasm32`) over Blood's pure-Venom `std.math`. Multi-threaded 60 Hz inner loops use `std.sync.SimPool` (spin-then-park with serial `wasm32` fallback) and `@derive(std.SoA4)` tables with zero `unsafe`.
+- **`@deterministic`, `--fp-strict`, and `SimPool`**: Every simulation tick path carries `@deterministic`. The Venom compiler statically rejects nondeterministic capabilities (`Clock`, `Rng`, `Fs`, `Net`, unordered maps) and compiles with `--fp-strict` (strict IEEE-754 left-associative order, `fp-contract=off` — zero FMA divergence across `macos-arm64`, `linux-x64/arm64`, `windows-x64`, and `wasm32`) over Blood's pure-Venom `std.math`. Multi-threaded 60 Hz inner loops use `std.sync.SimPool` (spin-then-park with serial `wasm32` fallback) and `@derive(std.SoA4)` tables with zero `unsafe`.
 - **`PluginState` & `@state`**: Deterministic typed runtime state stored inside simulation state. Implements canonical `snapshot(s) -> Vec<u8>`, `restore(mut s, bytes)`, and `digest(s) -> str` (64-char hex BLAKE3) for checkpoints, saves, rollback, and cross-platform replay proofs. Annotate standard state structs with `@state` to synthesize canonical binary `snapshot`/`restore`/`digest`, or implement `PluginState` directly for compact hot-path buffers. `PluginStateStore` manages sorted active plugin snapshots with atomic `restore_atomic` and Base64 JSON encoding.
-- **Component metadata (`@component`)**: Annotate per-entity component structs with `@component` to synthesize canonical JSON Schema, docstrings, bounds validation, and MCP/SDK schema descriptors directly from Venom types (retiring the legacy `crates/pe-macros` proc-macro crate).
+- **Component metadata (`@component`)**: Annotate per-entity component structs with `@component` to synthesize canonical JSON Schema, docstrings, bounds validation, and MCP/SDK schema descriptors directly from Venom types.
 
 ### All 5 cross-domain services (`pe_plugin/src/services.blood`)
 
@@ -106,13 +106,13 @@ The origin of a [streamed world](docs/streaming.md#floating-frame) moves to the 
 
 - Tag world-space coordinate fields with **`@world_coord`** (or store `pe_plugin.WorldPos`) so the compiler checks and synthesizes `shift_frame(mut state, delta)` coverage across every world-space position held by your plugin state, moving points by `delta` metres (`WorldPos.shift`, `shift_place`, `shift_world_positions`) at the end of the tick before rendering. Also move cached draw packets and prior-frame motion positions; leave out directions and entity-relative offsets.
 - For immutable authored places (`pluginConfigs`, cooked plans, or spatial wave/noise functions), accumulate the total origin shift `origin: pe_math.Vec3` in `PluginState` (included in `snapshot()` so restored runs keep it; omit when zero so non-streaming worlds keep identical digests).
-- Every `RenderPlugin` receives the cumulative shift in `FrameView.origin`, and WGSL shaders receive it in `f.origin` (`global.wgsl::Frame` offset `38720`). Use `FrameView.origin_delta(prev_origin)` to rebase persistent GPU positions between frames (accounting for multiple moves, seeks, or rollbacks; a move alone sets neither `reset` nor `camera_cut`).
+- Every `RenderPlugin` receives the cumulative shift in `FrameView.origin`, and WGSL shaders receive it in `f.origin` (`global.wgsl::Frame` offset `38800`). Use `FrameView.origin_delta(prev_origin)` to rebase persistent GPU positions between frames (accounting for multiple moves, seeks, or rollbacks; a move alone sets neither `reset` nor `camera_cut`).
 - In WGSL shaders, subtract `f.origin` from world positions for spatial patterns, wrapping to the pattern period first (`origin_phase` for waves, `anchored_noise` for noise, `opening_place` for non-periodic patterns) so distant coordinates retain full float32 precision and non-moving worlds remain bit-identical.
 - A world-space point handed in by a script arrives in the current tick's frame; if stored beside authored places, track its own zero-initialized origin sum.
 
 ### GPU ABI & WGSL lockstep (`@pod`, `@gpu_layout`, `@derive(abi.Wgsl)`)
 
-All **234 `.wgsl` shaders** remain preserved in place (`58` core shaders in `packages/render/shaders/`, `packages/world/shaders/stdlib.wgsl`, and `175` plugin shaders under `plugins/*/`). Instead of Rust `#[repr(C)]`, `bytemuck::Pod`, and per-plugin `naga` test dependencies, Venom locks host uniform/storage structs to WGSL at compile time with zero `std.Unsafe`:
+The engine has **256 `.wgsl` shaders** (`55` core shaders in `packages/render/shaders/`, `3` in `packages/world/shaders/`, and `198` plugin shaders under `plugins/*/`). Venom locks host uniform/storage structs to WGSL at compile time with zero `std.Unsafe`:
 
 ```blood
 @repr(C, nopad)
@@ -127,7 +127,7 @@ pub struct WaveParamsGpu {
 ```
 
 - **`@pod`** guarantees safe zero-copy byte serialization (`std.pod.*`) with no padding holes or `unsafe` casts.
-- **`@gpu_layout(std140 | std430)`** + **`@derive(abi.C, abi.Wgsl)`** verifies exact alignment, stride, and field offsets against `@group(0)` (`packages/render/shaders/global.wgsl`, `Frame` = `38,752 B`) and plugin `.wgsl` buffers during `venom check`.
+- **`@gpu_layout(std140 | std430)`** + **`@derive(abi.C, abi.Wgsl)`** verifies exact alignment, stride, and field offsets against `@group(0)` (`packages/render/shaders/global.wgsl`, `Frame` = `38,848 B`) and plugin `.wgsl` buffers during `venom check`.
 - **`RenderPlugin<S, R>`** declares its `RenderStage` hook points (`PreCompute`, `VertexDeform`, `PreShadow`, `Opaque`, `SkyAndAtmosphere`, `Water`, `Translucent`, `PostLinear`, `Overlay`), uploads typed uniforms in `prepare(...)`, and records compute/render passes in `encode(...)` against `pe_gpu_abi.CommandEncoder` — executing identically on native `wgpu` (`player-desktop`) and the 36-opcode linear-memory WebGPU command stream (`player-web` + `web/player.mjs`).
 
 ### Authoring (`AuthorPlugin` & typed `Grant` capabilities)
@@ -175,20 +175,20 @@ The custom player resolves the `pe-mesh-patches` capability in [custom_runtime.b
 
 The following IDs come from the [CLI registry](targets/pe/src/plugin_catalog.blood). Count IDs when checking a selection. Some packages under `plugins/` support other features without a separate menu entry, including [voice chat](plugins/voip/) and [offline path tracing](plugins/path-tracer/).
 
-#### Group A — Simulation, rendering & authoring plugins (12)
+#### Group A — Simulation, rendering & authoring plugins (13)
 
 | Package | Venom Source | Plugin ID | Preserved WGSL | Cmds / Schemas | Services & Domain |
 | --- | --- | --- | --- | ---: | --- |
 | `pe-ocean` | `plugins/ocean` | `ocean` | `plugins/ocean/` (`15`) | `12 / 4` | **`WaterField`**: spectral waves, hydrodynamics, bounded hydrology, buoyancy, wakes, spray, WebGPU water |
-| `pe-atmosphere` | `plugins/atmosphere` | `atmosphere` | `plugins/atmosphere/` (`19`) | `12 / 4` | **`AtmosphereField`**, **`LightFeed`**: physical sky, weather regions, volumetric clouds, wind, precipitation, lightning |
-| `pe-vfx` | `plugins/vfx` | `vfx` | `plugins/vfx/` (`22`) | `24 / 3` | **`LightFeed`**: deterministic particles, VIR1/WGSL module compiler, flipbook baker, GPU particles |
+| `pe-atmosphere` | `plugins/atmosphere` | `atmosphere` | `plugins/atmosphere/` (`20`) | `12 / 4` | **`AtmosphereField`**, **`LightFeed`**: physical sky, weather regions, volumetric clouds, wind, precipitation, lightning |
+| `pe-vfx` | `plugins/vfx` | `vfx` | `plugins/vfx/` (`23`) | `24 / 3` | **`LightFeed`**: deterministic particles, VIR1/WGSL module compiler, flipbook baker, GPU particles |
 | `pe-cloth` | `plugins/cloth` | `cloth` | `plugins/cloth/` (`8`) | `9 / 16` | XPBD textiles, garments, sails, hair-strand groom, deformation bindings, WebGPU cloth |
 | `pe-fluids` | `plugins/fluids` | `fluids` | `plugins/fluids/` (`66`) | `10 / 5` | **`LightFeed`**: grid gas, shallow water, FLIP liquids, thermal light, 3D GPU fire/smoke/water/mud |
-| `pe-vegetation` | `plugins/vegetation` | `vegetation` | `plugins/vegetation/` (`5`) | `11 / 3` | Plot ecology, species trait profiles, seasons, wind/trampling/bend response, GPU foliage |
+| `pe-vegetation` | `plugins/vegetation` | `vegetation` | `plugins/vegetation/` (`9`) | `11 / 3` | Plot ecology, species trait profiles, seasons, wind/trampling/bend response, GPU foliage |
 | `pe-audio` | `plugins/audio` | `audio` | — | `8 / 5` | Adaptive score clock, room/portal/Doppler acoustics, DSP library, real-time & offline 48 kHz synthesis |
-| `pe-animation` | `plugins/character-animation` | `character-animation` (`animation`) | — | `9 / 25` | **`PoseProvider`**: animation graphs, rig IK/FBIK, motion matching, attention, physical puppet, facial speech |
+| `pe-animation` | `plugins/character-animation` | `character-animation` (`animation`) | — | `9 / 27` | **`PoseProvider`**: animation graphs, rig IK/FBIK, motion matching, attention, physical puppet, facial speech |
 | `pe-vehicles` | `plugins/vehicles` | `vehicles` | — | `9 / 6` | Modular powertrains, suspension, tires, propulsion, aerofoils, hover, detachable modules |
-| `pe-destruction` | `plugins/destruction` | `destruction` | `plugins/destruction/` (`4`) | `17 / 10` | Structural fracture graphs, support paths, rigid-body handoff, cosmetic debris |
+| `pe-destruction` | `plugins/destruction` | `destruction` | `plugins/destruction/` (`5`) | `17 / 10` | Structural fracture graphs, support paths, rigid-body handoff, cosmetic debris |
 | `pe-sdf` | [plugins/sdf](plugins/sdf) | `sdf` | — | `0 / 0` | Object-local distance fields, skinned surface extraction and segment queries |
 | `pe-deformer` | [plugins/deformer](plugins/deformer) | `deformer` | — | `0 / 0` | [Dual-quaternion skinning](docs/models.md#dual-quaternion-skinning), soft body surfaces and ML deformation on selected figures |
 | `pe-crowds` | `plugins/crowds` | `crowds` | `plugins/crowds/` (`4`) | `9 / 2` | Crowd steering, formations, flow fields, reservation queues, pedestrian districts, GPU crowds |
@@ -202,19 +202,21 @@ The following IDs come from the [CLI registry](targets/pe/src/plugin_catalog.blo
 | `pe-ui` | `plugins/ui` | `ui` | Yes (optional via `--plugins`) | `7 / 1` | Portable JSX/CSS layout (`interface`), typography, world billboards, 3D diegetic panels (`packages/render/shaders/{ui,ui-surface}.wgsl`) |
 | `pe-network` | `plugins/network` | `network` | Stock runtime (`pe-network` client/room protocol; host/relay in `pe`) | `27 / 2` | Lockstep & server-projected multiplayer rooms, spatial sharding, relays, and dedicated `pe host` servers |
 
-#### Group C — Authoring-only plugins (7 — `0 B` in shipped web/desktop players)
+#### Group C — Authoring-only plugins (9 — `0 B` in shipped web/desktop players)
 
 | Package | Venom Source | Plugin ID | Preserved WGSL | Cmds / Schemas | Required Deps & Domain |
 | --- | --- | --- | --- | ---: | --- |
 | `pe-terrain` | `plugins/terrain` | `terrain` (`mesh-terrain`) | `plugins/terrain/` (`1`) | `5 / 5` | Partitioned 3D Mesh Terrain: landforms, hydraulic/thermal GPU erosion, 3D SDF caves/arches/overhangs, pads/roads/rivers/lakes, triplanar PBR, topo audits |
-| `pe-pcg` | `plugins/pcg` | `pcg` | — | `21 / 6` | Curves, sweeps, 2D boolean polygons, 3D terrain-aware scatter/PCG graphs, walkable interiors, collision fitting |
+| `pe-pcg` | `plugins/pcg` | `pcg` | `plugins/pcg/` (`1`) | `21 / 6` | Curves, sweeps, 2D boolean polygons, 3D terrain-aware scatter/PCG graphs, walkable interiors, collision fitting |
 | `pe-importers` | `plugins/importers` | `importers` | — | `28 / 3` | Interchange glTF/FBX/USD/OBJ/STL/PLY/KTX2/Draco importers, character assembly, Fab provenance |
 | `pe-cinema` | `plugins/cinema` | `cinema` | — | `21 / 5` | Offline multi-shot timelines, lens/optics, focus solving, actor direction, OpenEXR/MP4/WebM/WAV delivery |
-| `pe-modeler` | `plugins/modeler` | `modeler` | — | `9 / 6` | Requires `importers`, `pcg`: procedural 3D model construction, bevels, boolean parts, measurements, surface inspection |
-| `pe-fluid-studio` | `plugins/fluid-studio` | `fluid-studio` | `plugins/fluid-studio/` (`31`) | `4 / 1` | Offline authoring solver & recipe bakery for smoke, fire, steam, and explosion simulations |
+| `pe-modeler` | `plugins/modeler` | `modeler` | — | `10 / 0` | Requires `importers`, `pcg`: procedural 3D model construction, bevels, boolean parts, measurements, surface inspection |
+| `pe-fluid-studio` | `plugins/fluid-studio` | `fluid-studio` | `plugins/fluid-studio/` (`32`) | `4 / 1` | Offline authoring solver & recipe bakery for smoke, fire, steam, and explosion simulations |
 | `pe-light-baker` | `plugins/light-baker` | `light-baker` | — | `2 / 1` | Offline `PELIGHT1` path-traced bounce light baking, probe wall-distance marching, worst-tile inspection |
+| `pe-physics-debugger` | `plugins/physics-debugger` | `physics-debugger` | — | `2 / 0` | Recordings of a physics run (`CVD1`): body, contact, joint and query telemetry, and the first difference between two runs |
+| `pe-insights` | `plugins/insights` | `insights` | — | `2 / 0` | Frame profiler panel: percentiles, hitches, allocation hot spots, Chrome/Perfetto trace export |
 
-The **24 registered plugins** provide **266 plugin commands** and **120 component schemas**. No commands or MCP tools share a name.
+The **26 registered plugins** provide **271 plugin commands** and **116 component schemas**. No commands or MCP tools share a name.
 
 ---
 

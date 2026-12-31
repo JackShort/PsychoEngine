@@ -10,7 +10,7 @@ The graphics card reads the vertices and triangles of models in a packed form. N
 
 ## The format
 
-`crates/art/src/visual/pack.rs` writes it and `model_vertex` in `crates/render/src/shaders/global.wgsl` reads it.
+`packages/art/src/visual_pack_groups.blood` writes it and `model_vertex` in `packages/render/shaders/global.wgsl` reads it.
 
 * **Vertices** come in groups of up to 1,024 and in blocks of 256 bytes. A group starts at a block with a header of 16 words: the least value and the width in bits of each channel. Every vertex then holds how far each of its channels is above the least. A channel that is the same in the whole group, such as the joints of a wall, takes no room. All records of a group have the same length, so a shader goes straight to the one it needs.
 * **Triangles of a clustered page** take one word each: three numbers of 10 bits. Every 256 triangles share one vertex group, and the word in front of the page's triangles that names the group is all that changes when a page moves in memory.

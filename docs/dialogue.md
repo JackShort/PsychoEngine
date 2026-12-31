@@ -1,10 +1,10 @@
 # Dialogue
 
-The `dialogue` kit runs branching conversations. A node holds a line and its choices. A choice can carry a condition and effects, and both can reach an [inventory](inventory.md) and a [quest](quests.md) journal as well as the conversation's own flags and counters. It is a Psychoscript [library](libraries.md) named `dialogue.rules`. It draws nothing. `view` returns the current line as data, and a UI sends back the ID of a choice.
+The `dialogue` kit runs branching conversations. A node holds a line and its choices. A choice can carry a condition and effects, and both can reach an [inventory](inventory.md) and a [quest](quests.md) journal as well as the conversation's own flags and counters. It is a [library](libraries.md) named `dialogue.rules`. It draws nothing. `view` returns the current line as data, and a UI sends back the ID of a choice.
 
 ## Install
 
-Apply [saves](../kits/saves/1.1.0.json), [inventory](../kits/inventory/1.0.0.json), [quest](../kits/quest/1.0.0.json) and then [the dialogue manifest](../kits/dialogue/1.0.0.json) with `kit.apply`. Run `python3 kits/dialogue/bundle.py` after editing [rules.psy](../kits/dialogue/rules.psy).
+Apply [saves](../kits/saves/1.1.0.json), [inventory](../kits/inventory/1.0.0.json), [quest](../kits/quest/1.0.0.json) and then [the dialogue manifest](../kits/dialogue/1.0.0.json) with `kit.apply`. Run `python3 kits/dialogue/bundle.py` after editing [rules.venom](../kits/dialogue/rules.venom).
 
 ## Catalog
 
@@ -85,21 +85,28 @@ A node or choice takes up to 64 effects. They run in order against copies of the
 
 ### Checking a catalog
 
-`inspect(book,{inventory,quests})` returns `{ok,issues}` with a `code` and `path` per fault. With the two other catalogs it also checks every holder, item, equipment slot, quest, stage and objective a condition or effect names. Codes are `version`, `count`, `identifier`, `dialogue`, `entry`, `node`, `choice`, `target`, `locale`, `flag`, `counter`, `condition`, `effect`, `holder`, `item`, `slot`, `quantity`, `quest`, `status`, `stage`, `objective`, `signal`, `unreachable` and `no_exit`. `unreachable` marks a node no entry leads to. `no_exit` marks a node from which no path ends the conversation. Both are reported only once every link resolves. `inspect` follows links, not conditions, so it cannot prove a choice ever becomes available. Check live paths with routes.
+`inspect(book,Others)` returns `{ok,issues}` with a `code` and `path` per fault. With the two other catalogs in `Others`, as `inventory` and `quests`, it also checks every holder, item, equipment slot, quest, stage and objective a condition or effect names. Codes are `version`, `count`, `identifier`, `dialogue`, `entry`, `node`, `choice`, `target`, `locale`, `flag`, `counter`, `condition`, `effect`, `holder`, `item`, `slot`, `quantity`, `quest`, `status`, `stage`, `objective`, `signal`, `unreachable` and `no_exit`. `unreachable` marks a node no entry leads to. `no_exit` marks a node from which no path ends the conversation. Both are reported only once every link resolves. `inspect` follows links, not conditions, so it cannot prove a choice ever becomes available. Check live paths with routes.
 
 The other calls assume a catalog that passed `inspect`, so run it when the catalog changes, not every tick.
 
 ## State and the world
 
-`initial(book)` returns `dialogue`, `node`, `turn`, `flags`, `counters`, a visit count per node and a `history` of the last 32 choices. `schema(book)` returns the closed typed-state schema. One state serves every dialogue in the catalog, and one conversation is open at a time.
+`initial(book)` returns `dialogue`, `node`, `turn`, `flags`, `counters`, a visit count per node and a `history` of the last 1,024 choices. `schema(book)` returns the closed typed-state schema. One state serves every dialogue in the catalog, and one conversation is open at a time.
 
-Calls that test conditions or apply effects take a `world`.
+Calls that test conditions or apply effects take a `WorldContext`.
 
-```js
-const world={tick:f.tick,inventory:{book:items,state:s.inventory},quests:{book:tasks,state:s.quests}}
+```venom
+let world = dialogue_rules.WorldContext {
+    tick: f.tick.to_u64()
+    inv_book: .Some(items.clone()), inv_state: .Some(s.inventory.clone())
+    quest_book: .Some(tasks.clone()), quest_state: .Some(s.quests.clone())
+}
+let reply = dialogue_rules.command(book, mut s.talk, request, mut world)
+if world.inv_state is .Some(next) { s.inventory = next.clone() }
+if world.quest_state is .Some(next) { s.quests = next.clone() }
 ```
 
-Either part may be left out. A condition or effect that needs a missing part answers `world`. The inventory and quest states are edited in place, like every other kit call.
+Either part may be left out. A condition or effect that needs a missing part answers `world`. The inventory and quest states in the context are edited in place, so take them back after the call.
 
 ## Commands
 
@@ -109,19 +116,19 @@ Either part may be left out. A condition or effect that needs a missing part ans
 | `view(book,s,locale,world)` | The current line: `dialogue`, `node`, `turn`, `speaker`, `name`, `key`, `text` and `choices`. |
 | `choose(book,s,choice,turn,world)` | Takes a choice by ID. `turn` must be the turn from the view the player saw. |
 | `close(book,s)` | Ends the conversation without choosing. |
-| `command(book,s,cmd,world)` | Dispatches `{kind:"open",dialogue}`, `{kind:"choose",choice,turn}` and `{kind:"close"}`. |
+| `command(book,s,cmd,world)` | Dispatches on `cmd.kind`: `open` with `dialogue`, `choose` with `choice` and `turn`, and `close`. |
 
 A row in `choices` holds `id`, `key`, `label`, `enabled`, `reason` and `detail`. A disabled choice names what is missing, for example `{reason:"stage",detail:"lamp"}` or `{reason:"insufficient",detail:"coin"}`. `key` is the locale key, for a UI that keeps its own strings. `view` tests each choice against copies, so what it reports as enabled is what `choose` accepts in the same tick.
 
 `turn` rises on every open, choice and close. A choice sent for an earlier turn answers `stale`, so a double click cannot take two steps. A player request carries only IDs. The catalog decides every cost and grant.
 
-Replies are `{ok:true,...,events}` or `{ok:false,reason,id}`, and a rejected call changes nothing. Rejection reasons of the kit itself are `dialogue`, `busy`, `entry`, `stale`, `choice`, `closed`, `locale`, `world`, `command` and the condition names. Refused effects pass through the inventory and quest reasons.
+A `Reply` has `ok` and the `events`, or a `reason` and an `id` when `ok` is false. A rejected call changes nothing. Rejection reasons of the kit itself are `dialogue`, `busy`, `entry`, `stale`, `choice`, `closed`, `locale`, `world`, `command` and the condition names. Refused effects pass through the inventory and quest reasons.
 
-A reply from `open` or `choose` lists `rewards` from any quest the effects completed, as `{quest,reward}`. The kit does not interpret them. The [example game](../kits/dialogue/example.psy) pays them into the pack.
+A reply from `open` or `choose` lists `rewards` from any quest the effects completed, as `{quest,reward}`. The kit does not interpret them. The [example game](../kits/dialogue/example.venom) pays them into the pack.
 
 ## Events
 
-`publish(f,reply)` forwards the events of a reply as game events and SDK messages. A reply also carries the `inventory.*` and `quest.*` events of its effects, in the order they happened.
+`publish(mut f, reply.events)` forwards the events of a reply as game events and SDK messages. A reply also carries the `inventory.*` and `quest.*` events of its effects, in the order they happened.
 
 | Event | Detail |
 | --- | --- |
@@ -137,16 +144,26 @@ A reply from `open` or `choose` lists `rewards` from any quest the effects compl
 
 The example writes all three kits to one slot and takes all three back or none.
 
-```js
-saves.command(s.saves,e,{tick:f.tick,
-  sections:{inventory:bag.save(s.inventory),quest:quests.save(s.quests),dialogue:talks.save(s.talk)},
-  contract:{inventory:bag.contract(),quest:quests.contract(),dialogue:talks.contract()}})
-const parts=[bag.restore(items,reply.sections.inventory),quests.restore(tasks,reply.sections.quest),
-  talks.restore(book,reply.sections.dialogue)]
-if(parts.every(part=>part.ok)){
-  s.inventory=parts[0].state
-  s.quests=parts[1].state
-  s.talk=parts[2].state
+```venom
+let sections = std.Map.new<str, saves_slots.Section>()
+let _ = sections.insert("inventory", inventory_rules.save(s.inventory))
+let _ = sections.insert("quest", quest_rules.save(s.quests))
+let _ = sections.insert("dialogue", dialogue_rules.save(s.talk))
+let contract = std.Map.new<str, saves_slots.SectionContract>()
+let _ = contract.insert("inventory", inventory_rules.contract())
+let _ = contract.insert("quest", quest_rules.contract())
+let _ = contract.insert("dialogue", dialogue_rules.contract())
+let reply = saves_slots.command(mut s.saves, request, saves_slots.CommandContext { tick: f.tick.to_u64(), sections, contract: .Some(contract) })
+if reply.ok && request.kind == "load" {
+    let none = saves_slots.Section {}
+    let bag = inventory_rules.restore(items, (try reply.sections.get("inventory")).ok() ?? none.clone())
+    let quests = quest_rules.restore(tasks, (try reply.sections.get("quest")).ok() ?? none.clone())
+    let talk = dialogue_rules.restore(book, (try reply.sections.get("dialogue")).ok() ?? none.clone())
+    if bag.ok && quests.ok && talk.ok {
+        if bag.state is .Some(next) { s.inventory = next.clone() }
+        if quests.state is .Some(next) { s.quests = next.clone() }
+        if talk.state is .Some(next) { s.talk = next.clone() }
+    }
 }
 ```
 
@@ -161,8 +178,10 @@ Measured with `sdk.invoke` on the example catalogs: `view` about 4,100 steps for
 ## Tests
 
 ```sh
-./scripts/with-env cargo test --locked -p engine --lib kit::gameplay
+./scripts/with-env venom test --release packages/pe-kits/src/kits_tests.blood -k dialogue
+./scripts/with-env venom test --release packages/pe-script/src/sdk_invoke_tests.blood
+./scripts/with-env venom test --release packages/engine/src/service_runs_tests.blood -k dialogue
 ./scripts/with-env python3 tests/plugins/dialogue.py --browser
 ```
 
-The Rust tests cover entry conditions, stale and unknown choices, hidden and disabled choices, every condition kind, a choice whose second effect fails leaving all three states untouched, quest rewards, walking away, the typed-state schema, catalog faults, rejected sections, and one save slot restoring inventory, quests and dialogue in a run that replays by recording and by seeking and in a second run that receives the slot as a document. The Python check sends 21 requests through `sdk.invoke`, plays the same requests through the example game on the native and browser runners with a save and a load in the middle, and carries the slot between two CLI runs. It needs `target/release/engine` and the WebAssembly player from `scripts/build.sh`.
+The first command tests the same rules as part of the engine, in [`dialogue.blood`](../packages/pe-kits/src/dialogue.blood): entry conditions, stale choices, hidden choices, locales, a choice whose second effect fails leaving all states untouched, quest rewards and catalog faults. The second runs the kit's own rules through `sdk.invoke`. The third plays the example game with one save slot that restores inventory, quests and dialogue, and replays it from its recording. The Python check sends 21 requests through `sdk.invoke`, plays the same requests through the example game on the native and browser runners with a save and a load in the middle, and carries the slot between two CLI runs. It needs `target/release/engine` and, for `--browser`, the WebAssembly player from `scripts/build.sh`.

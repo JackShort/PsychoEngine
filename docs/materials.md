@@ -20,19 +20,32 @@ To control how much a surface reacts to global rain wetness (`weather.wetness`),
 
 ## Dynamic per-instance material overrides
 
-Gameplay scripts and SDK behaviors can adjust individual material slots on any actor instance at 60 Hz via `actors.<id>.materials` without splitting actors or duplicating assets. This works identically across world actors, first-person viewmodels, shadows, GI proxies and the visibility buffer.
+Gameplay scripts and SDK behaviors can adjust individual material slots on any actor instance at 60 Hz via `f.set_field(id, "materials", ...)` without splitting actors or duplicating assets. This works identically across world actors, first-person viewmodels, shadows, GI proxies and the visibility buffer.
 
-```js
-return {
-  actors: {
-    playerHands: {
-      materials: {
-        hands: { tint: "#aa1818", wetness: 0.9, roughness: 0.25 },
-        screen: { emissionColor: "#22ff66", emission: 3.5, uvOffset: [0, scrollV] },
-        "*": { metallic: 0.1 }
-      }
-    }
-  }
+```venom
+@derive(std.Json)
+pub struct State { pub scroll: f32 = 0.0f32 }
+
+@derive(std.Json)
+struct Skin { tint: str, wetness: f32, roughness: f32 }
+@derive(std.Json)
+struct Screen { emissionColor: str, emission: f32, uvOffset: [f32; 2] }
+@derive(std.Json)
+struct Slots { hands: Skin, screen: Screen }
+@derive(std.Json)
+struct Metal { metallic: f32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.scroll = std.f32.fract(s.scroll + 0.25f32 * f.dt)
+    f.set_field("playerHands", "materials", Slots {
+        hands: Skin { tint: "#aa1818", wetness: 0.9f32, roughness: 0.25f32 }
+        screen: Screen { emissionColor: "#22ff66", emission: 3.5f32, uvOffset: [0.0f32, s.scroll] }
+    })
+
+    // A name such as "*" can't be a field. A map takes it.
+    let all = std.Map.new<str, Metal>()
+    let _ = all.insert("*", Metal { metallic: 0.1f32 })
+    f.set_field("tray", "materials", all)
 }
 ```
 
@@ -57,11 +70,10 @@ Slot keys resolve in priority order: `"*"` (wildcard) < piece index (`"0"`..`"31
 
 All numeric override fields interpolate smoothly between simulation ticks and round-trip deterministically through snapshots, recordings, seek and replay.
 
-```js
-const stage = {
-  kind: "model", asset: "facade",
-  shading: {family:"clearcoat",weight:0.64,roughness:0.19,ior:1.49}
-}
+```json
+{"op":"component.set","entity":"stage","component":"Visual","value":{
+  "kind":"model","asset":"facade",
+  "shading":{"family":"clearcoat","weight":0.64,"roughness":0.19,"ior":1.49}}}
 ```
 
 | Family | Response |
@@ -84,17 +96,15 @@ glTF scalar `KHR_materials_clearcoat`, `KHR_materials_transmission` and `KHR_mat
 
 Beyond choosing one base `family`, `shading` accepts optional vertically stacked slabs that compose with energy conservation (`base -> sheen -> coat`), packed into the existing dynamic model delta table with zero extra texture or storage buffer bindings:
 
-```js
-const velvetCar = {
-  kind: "model", asset: "seat",
-  shading: {
-    family: "fabric", weight: 0.7, roughness: 0.55,
-    sheen: { weight: 0.65, roughness: 0.4, color: [0.9, 0.85, 0.7] },
-    coat: { weight: 0.85, roughness: 0.08, ior: 1.55, tint: [1.0, 0.25, 0.2], normalScale: 0.15 },
-    blendMask: { mode: "heightSlope", contrast: 0.8, slopeBias: 0.5, slopeSharpness: 0.8, heightBias: -0.1 },
-    displacementScale: 0.04, displacementFrequency: 6.0
-  }
-}
+```json
+{"op":"component.set","entity":"velvet-car","component":"Visual","value":{
+  "kind":"model","asset":"seat",
+  "shading":{
+    "family":"fabric","weight":0.7,"roughness":0.55,
+    "sheen":{"weight":0.65,"roughness":0.4,"color":[0.9,0.85,0.7]},
+    "coat":{"weight":0.85,"roughness":0.08,"ior":1.55,"tint":[1.0,0.25,0.2],"normalScale":0.15},
+    "blendMask":{"mode":"heightSlope","contrast":0.8,"slopeBias":0.5,"slopeSharpness":0.8,"heightBias":-0.1},
+    "displacementScale":0.04,"displacementFrequency":6.0}}}
 ```
 
 - **Top coat (`coat`)**: `{ weight, roughness, ior, tint?, normalScale? }` sits over any base family (`standard`, `fabric`, `skin`, `foliage`, `hair`). Underlying direct, indirect GI, diffuse tint, and specular lobes are attenuated by energy-conserving Fresnel transmittance `(1 - weight * F_coat) * mix(1, tint, weight)` before adding coat specular, reflections, and indirect G-buffer weights for separated SSR & SSGI. `normalScale` blends the coat normal from the smooth geometric normal (`0`) to the mapped base normal (`1`, default).
@@ -298,7 +308,7 @@ The texture must be centred on the iris and laid out so that U and V turn the no
 
 Relief maps, anisotropy, eyes, the two-layer blend, skin's own maps, wrinkle maps and vertex tangents are on in every profile. The standard profile marches parallax and traces its shadow; the compact profile takes the single offset and no shadow. The Mobile profile renders with the compact settings at a lower resolution. Each can be switched off for one draw, as above.
 
-A piece draws with one of five forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, `living` for skin, `hair` for hair and `coat` for any other piece under a clear coat. A coat reflects the lamps and the surroundings a second time. The mere code for it slowed every surface down: a room without a coat takes 14.4 ms a frame at 1080p on an M2 Max without that code, and took 17.4 ms with it. A game compiles `coat` when a level has a coated piece, and ahead of time when a script contains the word `coat`, as it can set `coatWeight` on any model. A material program holds the code for its own coat. Only `deep` runs the relief, anisotropy, eye and second-layer code; `living` reads skin's relief map and wrinkle maps. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures, which `cargo test --locked -p render --test material_detail` checks.
+A piece draws with one of five forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, `living` for skin, `hair` for hair and `coat` for any other piece under a clear coat. A coat reflects the lamps and the surroundings a second time. The mere code for it slowed every surface down: a room without a coat takes 14.4 ms a frame at 1080p on an M2 Max without that code, and took 17.4 ms with it. A game compiles `coat` when a level has a coated piece, and ahead of time when a script contains the word `coat`, as it can set `coatWeight` on any model. A material program holds the code for its own coat. Only `deep` runs the relief, anisotropy, eye and second-layer code; `living` reads skin's relief map and wrinkle maps. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures.
 
 See-through pieces have two programs: `transparent_plain` for glass and for faded pieces that `plain` would draw if they were opaque, and `transparent` for the rest. Both show the same picture. With a clear pane that fills a 1080p picture at a slant, a frame takes 30 ms on an M2 Max, and took 39 ms when one program drew everything. On the compact profile it takes 22 instead of 32 ms. A piece of glass without the lean program at hand draws with the other one.
 
@@ -653,7 +663,7 @@ A bend volume presses foliage down under an object, such as a pack set on the gr
 Put a `BendVolume` on the object's entity:
 
 ```json
-{"op":"set","entity":"pack","component":"BendVolume","value":{"size":[1.1,0.9,0.7]}}
+{"op":"component.set","entity":"pack","component":"BendVolume","value":{"size":[1.1,0.9,0.7]}}
 ```
 
 The volume is a box. Its position is the centre of its underside and it reaches `size[1]` metres up from there. Leaves inside end up just below the underside, along the box's own -Y axis, so a tilted object presses along its tilt.
@@ -673,19 +683,12 @@ The volume is a box. Its position is the centre of its underside and it reaches 
 
 The volume follows the nearest actor at or above its entity. When an actor disappears the leaves rise where it last stood. An enabled body can still press with its own mesh hidden, for example a foot below a skinned character. Disable the body to release it. An authored volume starts fully pressed, so nothing moves as a level opens.
 
-PsychoScript adds, changes and removes volumes with `bends`. An authored volume has its entity's ID.
-
-```js
-return {bends:{set:{pack:{attach:"pack-base",translation:[0,0,0],size:[1.1,0.9,0.7]}}}}
-return {bends:{remove:["pack"]}}
-```
-
-Without `attach`, `translation` and `rotation` are in world space. `remove` and `clear` ease out in place. A volume that jumps farther than its own footprint in one tick eases in at the new place while the old leaves rise. Position, rotation and the ease are interpolated between ticks; a change of `size`, `edge`, `strength` or `flex` applies at once.
+Game scripts move a volume by moving its actor. They can't add volumes or change their fields yet. A volume that jumps farther than its own footprint in one tick eases in at the new place while the old leaves rise. Position, rotation and the ease are interpolated between ticks.
 
 ### Limits
 
-- A level holds 4,096 volumes, authored and scripted, active or not. One more is a scene issue (`bendVolume.capacity`) or fails the tick with `bends: at most 4096 volumes`. A picture bends leaves for the 64 of them that matter most around the camera.
-- Authored volumes are read when a level starts. Entities of a streamed cell that loads later need `bends.set`.
+- A level holds 4,096 volumes. One more is a scene issue (`bendVolume.capacity`). A picture bends leaves for the 64 of them that matter most around the camera.
+- Volumes are read when a level starts, and those of a streamed cell when it loads.
 - The effect is visual. Bodies, queries and navigation do not see it. Volumes are part of the saved state and ease by tick, so a pause holds the leaves and a replay repeats them. A game without volumes keeps its state digest.
 - Colour, depth, motion vectors, sun and lamp shadows, both levels of detail and clustered geometry use the same displacement. Culling boxes grow by the press, and cached shadows are redrawn while a volume eases or moves.
 - Surfaces inside a volume, and up to 0.35 m past its soft edge, keep less temporal history while it eases or moves. Pressed leaves uncover ground at almost their own depth, and without this they would leave an after-image. Edges there are a little less smooth for those frames.
@@ -698,7 +701,7 @@ Without `attach`, `translation` and `rotation` are in world space. `remove` and 
 Read `metrics.graphics.surfaceFamilies` on the presented player. Counts refer to submitted pieces. `models.inspect` with `table:"pieces"` shows imported factors. Use the indirect, specular, base colour, normal and material passes to isolate contributions.
 
 ```sh
-python3 scripts/author.py tests/fixtures/shading.psy --out target/light-stage --browser
+python3 scripts/author.py tests/fixtures/shading.venom --out target/light-stage --browser
 REPORT=target/light-stage FRAMES=target/light-stage-view W=1280 H=720 node tests/e2e/shading.mjs
 ```
 
@@ -709,6 +712,6 @@ It then opens the same build in the test harness, in both profiles, and draws th
 Scenery's normal map frames have a fixture of their own, which [Scenery and terrain](#scenery-and-terrain) describes:
 
 ```sh
-python3 scripts/author.py tests/fixtures/normal-frames.psy --out target/normal-frames --browser
+python3 scripts/author.py tests/fixtures/normal-frames.venom --out target/normal-frames --browser
 node tests/e2e/normal-frames.mjs target/normal-frames
 ```

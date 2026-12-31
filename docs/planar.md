@@ -2,7 +2,7 @@
 
 Add `plane` to the portable interface configuration. The presence of this object selects a single WebGPU atlas pass in the browser. With `"plane": {}`, the game can run a full-screen interface without a 3D scene. A blank project still has a Camera entity for its simulation contract. The planar renderer does not initialize geometry, shadows, postprocessing or GI. The distribution retains shared Wasm code and scene metadata for compatibility. GPU allocations include the shared atlas and an unused four-byte depth binding. The measurement excludes browser-managed surfaces.
 
-The authoring example in [tests/fixtures/plane.ui](../tests/fixtures/plane.ui/config.json) maps an imported SVG sheet to a staggered tile strip, a moving animated marker and fixed reference points. Its complete scripts are in [plane.psy](../tests/fixtures/plane.psy) and [plane.game.psy](../tests/fixtures/plane.game.psy). The fixture is diagnostic geometry.
+The authoring example in [tests/fixtures/plane.ui](../tests/fixtures/plane.ui/config.json) maps an imported SVG sheet to a staggered tile strip, a moving animated marker and fixed reference points. Its complete scripts are in [plane.venom](../tests/fixtures/plane.venom) and [plane.game.venom](../tests/fixtures/plane.game.venom). The fixture is diagnostic geometry.
 
 ```json
 {
@@ -31,5 +31,5 @@ The authoring example in [tests/fixtures/plane.ui](../tests/fixtures/plane.ui/co
 Use `ui.test` with `run` and `alpha` to query the camera center, ordered sprites, screen positions, projected hit points and culled counts. The first 256 visible sprites have individual rows. A live attachment supplies actual draw and GPU records. For a reproducible test, choose a new target folder and use the same path throughout.
 
 ```sh
-python3 scripts/author.py tests/fixtures/plane.psy --out target/plane-example --browser
+python3 scripts/author.py tests/fixtures/plane.venom --out target/plane-example --browser
 ```

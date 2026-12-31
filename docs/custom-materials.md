@@ -19,7 +19,7 @@ Run `pe guide materials` for a quick interactive summary, or `pe describe materi
 
 ## Authoring commands
 
-All material authoring operations are available through `pe`, MCP (`material_*`), and Psychoscript `call(...)`. Edits accept `base`, `requestKey`, and optional `dryRun` / `stage`, and can be batched atomically in `scene.patch`.
+All material authoring operations are available through `pe`, MCP (`material_*`), and the `calls` of a Venom script. Edits accept `base`, `requestKey`, and optional `dryRun` / `stage`, and can be batched atomically in `scene.patch`.
 
 | Operation | Role |
 | --- | --- |
@@ -34,75 +34,48 @@ All material authoring operations are available through `pe`, MCP (`material_*`)
 
 ### End-to-end authoring example
 
-```js
-// 1. Define a reusable WGSL helper function
-const fnRes = await call("material.function", {
-  base: ctx.revision,
-  id: "patina_band",
-  requestKey: "mat-fn-patina-1",
-  function: {
-    params: [
-      { name: "p", type: "vec3f" },
-      { name: "scale", type: "f32" }
-    ],
-    returns: "f32",
-    body: "return smoothstep(0.35, 0.72, oe_fbm3(p * scale, 4u));",
-    description: "World-space patina mask in [0, 1]."
-  }
-})
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    let surface = std.json.encode(r#"
+        var o = oe_surface(p);
+        let mask = patina_band(p.position, params.noise_scale) * params.patina_amount;
+        o.base = mix(params.metal_color, params.patina_color, mask);
+        o.roughness = mix(0.28, 0.86, mask);
+        o.metallic = mix(0.92, 0.05, mask);
+        o.normal_tangent = oe_bump_height(mask, p.uv, 0.18);
+        return o;
+    "#)
+    let bronze = r##"{
+        "blend":"opaque", "roughness":0.34, "metallic":0.9, "functions":["patina_band"],
+        "params":{
+          "metal_color":{"kind":"color","default":"#b87a3d"},
+          "patina_color":{"kind":"color","default":"#3d7a68"},
+          "patina_amount":{"kind":"scalar","default":0.35,"min":0,"max":1},
+          "noise_scale":{"kind":"scalar","default":1.8,"min":0.1,"max":32}
+        },
+        "surface":SURFACE
+    }"##.replace("SURFACE", surface)
 
-// 2. Define a Master Material and preflight it before committing
-const bronzeMaster = {
-  blend: "opaque",
-  roughness: 0.34,
-  metallic: 0.9,
-  functions: ["patina_band"],
-  params: {
-    metal_color: { kind: "color", default: "#b87a3d" },
-    patina_color: { kind: "color", default: "#3d7a68" },
-    patina_amount: { kind: "scalar", default: 0.35, min: 0.0, max: 1.0 },
-    noise_scale: { kind: "scalar", default: 1.8, min: 0.1, max: 32.0 }
-  },
-  surface: `
-    var o = oe_surface(p);
-    let mask = patina_band(p.position, params.noise_scale) * params.patina_amount;
-    o.base = mix(params.metal_color, params.patina_color, mask);
-    o.roughness = mix(0.28, 0.86, mask);
-    o.metallic = mix(0.92, 0.05, mask);
-    o.normal_tangent = oe_bump_height(mask, p.uv, 0.18);
-    return o;
-  `
+    .Ok(r##"{"calls":[
+      {"op":"material.function","args":{"id":"patina_band","function":{
+        "params":[{"name":"p","type":"vec3f"},{"name":"scale","type":"f32"}], "returns":"f32",
+        "body":"return smoothstep(0.35, 0.72, oe_fbm3(p * scale, 4u));",
+        "description":"World-space patina mask in [0, 1]."}}},
+      {"op":"material.validate","args":{"id":"weathered_bronze","material":BRONZE}},
+      {"op":"scene.patch","when":"$calls.1.valid","args":{"ops":[
+        {"op":"material.set","id":"weathered_bronze","material":BRONZE},
+        {"op":"material.instance","id":"aged_statue_bronze","instance":{
+          "parent":"weathered_bronze","params":{"patina_amount":0.82,"patina_color":"#2f6b5c"}}},
+        {"op":"create","id":"statue_plinth","at":[0,0.5,0],"components":{
+          "Visual":{"kind":"box","size":[1.5,1,1.5],"material":"aged_statue_bronze"}}}
+      ]}}
+    ],"return":{"revision":"$revision","valid":"$calls.1.valid",
+      "opsPerPixel":"$calls.1.operationsPerPixel","layout":"$calls.1.paramLayout"}}"##.replace("BRONZE", bronze))
 }
-
-const check = await call("material.validate", { id: "weathered_bronze", material: bronzeMaster })
-if (!check.valid) throw new Error("Material validation failed")
-
-// 3. Commit master + zero-compile child instance + entity binding atomically in scene.patch
-const patched = await call("scene.patch", {
-  base: fnRes.revision,
-  requestKey: "mat-bronze-commit-1",
-  ops: [
-    { op: "material.set", id: "weathered_bronze", material: bronzeMaster },
-    {
-      op: "material.instance",
-      id: "aged_statue_bronze",
-      instance: {
-        parent: "weathered_bronze",
-        params: { patina_amount: 0.82, patina_color: "#2f6b5c" }
-      }
-    },
-    {
-      op: "create",
-      id: "statue_plinth",
-      components: {
-        Transform: { translation: [0, 0.5, 0] },
-        Visual: { kind: "box", size: [1.5, 1.0, 1.5], material: "aged_statue_bronze" }
-      }
-    }
-  ]
-})
-return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layout: check.paramLayout }
 ```
+
+Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze.venom --key bronze-1`. The first call defines a reusable WGSL helper. The second checks the Master Material. If it is valid, the third commits the Master, a zero-compile child instance and an entity that uses it in one edit.
 
 ### Schema reference
 
@@ -154,18 +127,12 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | Static UV-space procedural textures (bricks, stone masonry, wood planks, fabric weaves, painted tiles, leaf cutout cards). | Animated materials reading `p.seconds` or WPO `vertex` hooks (`v.seconds`, `v.wind`) for ripples, flags, magma heave, or pulsing meshes (`material.bake` evaluates fragment `surface`/`mask` in UV space only). |
 | You want zero runtime ALU overhead, Mobile/Compact parity, or 4K virtual-texture tile streaming. | View-dependent effects reading `p.view_dir` (Fresnel energy rims, iridescence, grazing sheen shifts). |
 | You want to reduce per-Master shader count or first-launch compile cost once look-dev is finalized. | World-space / triplanar materials reading `p.position`, `p.geo_normal`, or `p.vertex_color` (slope moss, height grime, seamless world-scale rock). |
-| The baked surface will be shared across terrain layers, decals, and static meshes as a standard `"surface"` asset. | Materials driven dynamically at 60 Hz from gameplay via `materialParams` or `actors.<id>.materials.<slot>.params`. |
+| The baked surface will be shared across terrain layers, decals, and static meshes as a standard `"surface"` asset. | Materials driven dynamically at 60 Hz from gameplay via `f.material_params` or the `materials` field of an actor. |
 
-```js
-// Bake a customized MaterialInstance into a 2K virtually streamed surface asset
-const baked = await call("material.bake", {
-  base: ctx.revision,
-  id: "courtyard_brick_tex",
-  material: "dark_brick_inst",
-  edge: 2048,
-  virtual: true,
-  requestKey: "bake-courtyard-brick-1"
-})
+```sh
+# Bake a customized MaterialInstance into a 2K virtually streamed surface asset
+pe --session "$SID" material.bake --base "$REV" --id courtyard_brick_tex --material dark_brick_inst \
+  --edge 2048 --virtual true --key bake-courtyard-brick-1
 ```
 
 Once baked, assign `"courtyard_brick_tex"` anywhere a `"surface"` asset is accepted — `Visual.material`, `Terrain.surfaces`, decals, or another material's `baseSurface` / `surface` parameter.
@@ -256,37 +223,42 @@ Terrain tile roles (`ground`, `trail`, `variation`, `rock`, `shore`) accept any 
 
 ### 60 Hz gameplay overrides
 
-Gameplay scripts (`game.play` `step(f)`) can animate custom material parameters deterministically at 60 Hz in two ways:
+Gameplay scripts can animate custom material parameters deterministically at 60 Hz in two ways:
 
-1. **Shared material/instance overrides (`materialParams`):** Updates declared named parameters on any `Material` or `MaterialInstance` across all surfaces using it.
-2. **Per-actor / per-slot overrides (`actors.<id>.materials.<slot>.params`):** Specializes named parameters on a single actor or material slot alongside standard PBR/slab overrides (`tint`, `roughness`, `coatWeight`, `uvOffset`, etc.).
+1. **Shared material/instance overrides (`f.material_params`):** Updates declared named parameters on any `Material` or `MaterialInstance` across all surfaces using it.
+2. **Per-actor / per-slot overrides (the actor's `materials` field):** Specializes named parameters on a single actor or material slot alongside standard PBR/slab overrides (`tint`, `roughness`, `coatWeight`, `uvOffset`, etc.).
 
-```js
-return {
-  // Update named parameters on a Material or MaterialInstance globally
-  materialParams: {
-    shield_holo_inst: {
-      intensity: 1.5 + 2.0 * charge,
-      glow_color: alarm ? "#ff3b30" : "#22d3ee",
-      albedo_surface: damaged ? "cracked_hex" : "clean_hex"
-    }
-  },
-  // Specialize one actor's material slot independently (null resets a single param)
-  actors: {
-    reactor_core: {
-      materials: {
-        GlassShield: {
-          params: { intensity: coreHeat * 6.0, pulse_speed: null }
-        }
-      }
-    }
-  }
+```venom
+@derive(std.Json)
+struct Shared { shield_holo_inst: Holo }
+@derive(std.Json)
+struct Holo { intensity: f32, glow_color: str }
+
+@derive(std.Json)
+struct Slots { GlassShield: Slot }
+@derive(std.Json)
+struct Slot { params: Glass }
+@derive(std.Json)
+struct Glass { intensity: f32, pulse_speed: Option<f32> }
+
+fn show_charge(mut f: pe.Frame, charge: f32, alarm: bool, core_heat: f32) {
+    // Update named parameters on a Material or MaterialInstance globally
+    f.material_params(Shared { shield_holo_inst: Holo {
+        intensity: 1.5f32 + 2.0f32 * charge
+        glow_color: if alarm { "#ff3b30" } else { "#22d3ee" }
+    } })
+    // Specialize one actor's material slot independently (.None resets a single param)
+    f.set_field("reactor_core", "materials", Slots { GlassShield: Slot { params: Glass {
+        intensity: core_heat * 6.0f32, pulse_speed: .None
+    } } })
 }
 ```
 
+For one number, `f.set_material_param("reactor_core", "GlassShield", "intensity", value)` does the same without text.
+
 - **Validation & determinism:** `materialParams` validates every key and value atomically against the target material's declared `ParamSpec` (type, `min`/`max` bounds, and surface asset existence); an invalid edit aborts the tick cleanly without mutating state. Both paths canonicalize `-0.0` to `+0.0` and round-trip deterministically through snapshots, recordings, seek, replay, and hot-reload pruning.
 - **Interpolation:** Numeric (`scalar`, `vec2`, `vec3`, `vec4`) and `color` overrides interpolate smoothly between 60 Hz simulation ticks (`color` interpolates in linear RGB); `surface` bindings snap cleanly on tick boundaries.
-- **Clearing:** Pass `null` for an individual parameter name to revert it to its authored default; pass `null` for an entire slot under `actors.<id>.materials` to clear that slot's override.
+- **Clearing:** Pass `null` for an individual parameter name to revert it to its authored default; pass `null` for an entire slot of the actor's `materials` to clear that slot's override.
 
 ### Zero-commit preview sweeps (`candidate.materialParams` & `candidate.materialInstances`)
 
@@ -295,33 +267,21 @@ Iterate on material look-dev in `render.capture` or `render.sweep` without commi
 - **`candidate.materialParams`** (up to 64 materials, up to 16 params each): overrides declared parameter values on existing `MaterialInstance`s or Master `Material` defaults temporarily in the private preview worker. Every override is validated against the master's `ParamSpec` (type, `min`/`max`, and cooked `"surface"` asset existence).
 - **`candidate.materialInstances`** (up to 64 instances): overlays data fields on an existing `MaterialInstance` (`color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `maxDisplacementMeters`, `shading`, `baseSurface`, `blend`, `cutoff`, `twoSided`, `unlit`, and key-by-key `params` where `null` clears an override back to the parent default; `parent` cannot change), or defines a temporary preview instance by supplying `parent` referencing an existing Master `Material`. WGSL fields (`surface`, `mask`, `vertex`, `functions`) are not accepted in preview candidates so every trial stays on the zero-compile `ReloadTier::Materials` uniform-only fast path.
 
-```js
-const { render } = studio()
-
-// Sweep patina intensity and instance properties with zero commits and zero shader recompiles
-const variants = [0.15, 0.5, 0.9]
-const shots = []
-for (const patina of variants) {
-  const cap = await render.capture({
-    camera: "hero_cam",
-    resolution: [640, 360],
-    candidate: {
-      materialParams: {
-        weathered_bronze: { noise_scale: 2.4 },
-        aged_statue_bronze: { patina_amount: patina }
-      },
-      materialInstances: {
-        aged_statue_bronze: {
-          roughness: 0.35 + patina * 0.45,
-          params: { patina_color: null } // revert patina_color to parent default
-        }
-      }
-    }
-  })
-  shots.push({ patina, image: cap.image.id, candidate: cap.candidate })
-}
-return { shots }
+```sh
+# Try a patina intensity and instance properties with zero commits and zero shader recompiles.
+# "patina_color": null reverts it to the parent default.
+pe --session "$SID" render.capture --camera hero_cam --resolution '[640,360]' --key patina-15 --candidate '{
+  "materialParams": {
+    "weathered_bronze": {"noise_scale": 2.4},
+    "aged_statue_bronze": {"patina_amount": 0.15}
+  },
+  "materialInstances": {
+    "aged_statue_bronze": {"roughness": 0.42, "params": {"patina_color": null}}
+  }
+}'
 ```
+
+Repeat it with other values and keys, for example 0.5 and 0.9. `image.id` in the answer names the picture and `candidate` the trial.
 
 ## WGSL authoring contract
 
@@ -407,60 +367,45 @@ struct VertexOutput {
 - **Shadows & dynamic cache invalidation:** Shadow caster vertex passes (`visual_near`, `visual_far`, and local shadow atlas passes) run the same WPO offset so displaced silhouettes cast accurate animated shadows, and active WPO objects automatically invalidate dynamic shadow caches so stale shadows never linger.
 - **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_triplanar`, `oe_bump_height`, `oe_depth_fade`, `oe_near_fade`, `oe_bend_scene`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
 
-```js
+```venom
 // Author a swaying cloth banner with WPO + zero-compile instance override
-const bannerMaster = {
-  blend: "opaque",
-  twoSided: true,
-  roughness: 0.82,
-  maxDisplacementMeters: 0.45,
-  params: {
-    cloth_color: { kind: "color", default: "#b8292f" },
-    amplitude: { kind: "scalar", default: 0.22, min: 0.0, max: 1.0 },
-    speed: { kind: "scalar", default: 4.0, min: 0.0, max: 20.0 }
-  },
-  vertex: `
-    var o = oe_vertex(v);
-    let pin = clamp(v.uv.x, 0.0, 1.0);
-    let phase = v.uv.x * 16.0 - v.seconds * params.speed * max(0.35, v.wind);
-    let ripple = sin(phase) * params.amplitude * pin * pin;
-    o.offset = normalize(v.normal + vec3f(0.0, 0.0, 1e-6)) * ripple;
-    return o;
-  `,
-  surface: `
-    var o = oe_surface(p);
-    o.base = params.cloth_color * (0.9 + 0.1 * oe_fbm2(p.uv * 8.0, 3u));
-    o.sheen_weight = 0.35;
-    o.sheen_roughness = 0.65;
-    return o;
-  `
-}
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    let vertex = std.json.encode(r#"
+        var o = oe_vertex(v);
+        let pin = clamp(v.uv.x, 0.0, 1.0);
+        let phase = v.uv.x * 16.0 - v.seconds * params.speed * max(0.35, v.wind);
+        let ripple = sin(phase) * params.amplitude * pin * pin;
+        o.offset = normalize(v.normal + vec3f(0.0, 0.0, 1e-6)) * ripple;
+        return o;
+    "#)
+    let surface = std.json.encode(r#"
+        var o = oe_surface(p);
+        o.base = params.cloth_color * (0.9 + 0.1 * oe_fbm2(p.uv * 8.0, 3u));
+        o.sheen_weight = 0.35;
+        o.sheen_roughness = 0.65;
+        return o;
+    "#)
+    let banner = r##"{
+        "blend":"opaque", "twoSided":true, "roughness":0.82, "maxDisplacementMeters":0.45,
+        "params":{
+          "cloth_color":{"kind":"color","default":"#b8292f"},
+          "amplitude":{"kind":"scalar","default":0.22,"min":0,"max":1},
+          "speed":{"kind":"scalar","default":4,"min":0,"max":20}
+        },
+        "vertex":VERTEX, "surface":SURFACE
+    }"##.replace("VERTEX", vertex).replace("SURFACE", surface)
 
-const vcheck = await call("material.validate", { id: "storm_banner", material: bannerMaster })
-if (!vcheck.valid || !vcheck.hasVertex) throw new Error("WPO validation failed")
-
-// Commit master + zero-compile storm variant overriding amplitude & maxDisplacementMeters
-const res = await call("scene.patch", {
-  base: ctx.revision,
-  requestKey: "mat-banner-wpo-1",
-  ops: [
-    { op: "material.set", id: "storm_banner", material: bannerMaster },
-    {
-      op: "material.instance",
-      id: "gale_banner",
-      instance: {
-        parent: "storm_banner",
-        maxDisplacementMeters: 0.8,
-        params: { amplitude: 0.55, speed: 7.5, cloth_color: "#1e4d8c" }
-      }
-    }
-  ]
-})
-return {
-  revision: res.revision,
-  vertexOps: vcheck.operationsPerVertex,
-  pixelOps: vcheck.operationsPerPixel,
-  fingerprint: vcheck.shaderFingerprint
+    .Ok(r##"{"calls":[
+      {"op":"material.validate","args":{"id":"storm_banner","material":BANNER}},
+      {"op":"scene.patch","when":"$calls.0.hasVertex","args":{"ops":[
+        {"op":"material.set","id":"storm_banner","material":BANNER},
+        {"op":"material.instance","id":"gale_banner","instance":{
+          "parent":"storm_banner","maxDisplacementMeters":0.8,
+          "params":{"amplitude":0.55,"speed":7.5,"cloth_color":"#1e4d8c"}}}
+      ]}}
+    ],"return":{"revision":"$revision","vertexOps":"$calls.0.operationsPerVertex",
+      "pixelOps":"$calls.0.operationsPerPixel","fingerprint":"$calls.0.shaderFingerprint"}}"##.replace("BANNER", banner))
 }
 ```
 
@@ -700,19 +645,19 @@ Programmable materials compile through a decoupled material/lighting pipeline an
 
 ### Chromium WebGPU browser E2E (`wasm32`)
 
-The browser smoke test (`tests/fixtures/custom-materials.psy` + `tests/e2e/custom-materials.mjs`) authors a scene covering deferred opaque PBR, masked alpha cutouts (`blend: "masked"`), animated World Position Offset (`vertex` WPO), true `unlit: true` (zero dielectric Fresnel leak), and translucent (`blend: "translucent"`) custom materials, then verifies rendering, animation, zero WebGPU validation errors, and deferred/forward telemetry in Chromium's `wasm32` WebGPU runtime across both `standard` and `compact` profiles:
+The browser smoke test (`tests/fixtures/custom-materials.venom` + `tests/e2e/custom-materials.mjs`) authors a scene covering deferred opaque PBR, masked alpha cutouts (`blend: "masked"`), animated World Position Offset (`vertex` WPO), true `unlit: true` (zero dielectric Fresnel leak), and translucent (`blend: "translucent"`) custom materials, then verifies rendering, animation, zero WebGPU validation errors, and deferred/forward telemetry in Chromium's `wasm32` WebGPU runtime across both `standard` and `compact` profiles:
 
 ```sh
-python3 scripts/author.py tests/fixtures/custom-materials.psy --out target/custom-materials --browser
+python3 scripts/author.py tests/fixtures/custom-materials.venom --out target/custom-materials --browser
 node tests/e2e/custom-materials.mjs target/custom-materials
 ```
 
 ### Per-Master compile benchmark & Windows D3D12 DXIL cache
 
-`measure_per_master_pipeline_compile_time` (`crates/render/src/custom_material_tests.rs`) benchmarks cold vs warm compilation across 1, 5, and 10 distinct Masters (opaque, masked, translucent, and WPO), selective 1-of-10 hot-reload, and 0 ms in-memory LRU undo:
+`packages/render/src/game_material_programs_tests.blood` checks that an edit compiles one Master and that taking it back compiles none:
 
 ```sh
-cargo test --locked -p render --lib measure_per_master_pipeline_compile_time -- --nocapture
+./scripts/with-env venom test --release packages/render/src/game_material_programs_tests.blood
 ```
 
-To benchmark Windows Direct3D 12 cold-vs-warm DXIL disk caching (`PSYCHOENGINE_SHADER_CACHE=off` vs the default `%LOCALAPPDATA%\PsychoEngine\dxil-cache`) on a Windows MSVC host, or to run the macOS `windows-x64` compile check for `crates/render/src/dxil_cache.rs`, follow the exact procedure in [Windows Direct3D 12 DXIL cold-vs-warm benchmark](platform-checks.md#windows-direct3d-12-dxil-cold-vs-warm-benchmark). Live Direct3D 12 numbers require a Windows host with `dxcompiler.dll` and are not produced by macOS cross-checks.
+[Windows Direct3D 12 DXIL cold-vs-warm benchmark](platform-checks.md#windows-direct3d-12-dxil-cold-vs-warm-benchmark) has compile times that were measured on a Windows PC with and without a DXIL disk cache.

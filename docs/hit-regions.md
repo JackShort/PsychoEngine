@@ -2,7 +2,7 @@
 
 Attach primitive hit volumes (`sphere`, `capsule`, `box`, `cylinder`) directly to animated skeletal bones so deterministic 60 Hz gameplay rays, sweeps, and overlaps test against where a character's head, torso, limbs, or weak spots actually are on screen — without spawning extra physics bodies or running GPU readbacks.
 
-The simulation reuses the same deterministic CPU skeletal evaluator (`world::visual::evaluator`) as rendering and active ragdolls, including clips, crossfades, animation graphs, layers, look targets, two-bone IK, FBIK, rig constraints, and ragdoll blends.
+The simulation reuses the same deterministic CPU skeletal evaluator as rendering and active ragdolls, including clips, crossfades, animation graphs, layers, look targets, two-bone IK, FBIK, rig constraints, and ragdoll blends.
 
 ## Author hit regions on `game.play.physics.hitRegions`
 
@@ -61,8 +61,8 @@ List up to 256 actors under `game.play.physics.hitRegions`. Each link maps one a
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `name` | Required | Unique per-link hit region identifier (`1–64` ASCII alphanumeric/`-`/`_`/`.`, e.g. `"head"`, `"torso"`, `"weakspot"`). Reported on `Hit.region`. |
-| `bone` | Required | Rig node/bone name (`1–128` bytes, e.g. `"mixamorig:Head"` or `"#4"`) in the actor's bound model, or `"root"` on actors without a pose binding. Reported on `Hit.bone`. |
+| `name` | Required | Unique per-link hit region identifier (`1–64` ASCII alphanumeric/`-`/`_`/`.`, e.g. `"head"`, `"torso"`, `"weakspot"`). Reported as `region` of a hit. |
+| `bone` | Required | Rig node/bone name (`1–128` bytes, e.g. `"mixamorig:Head"` or `"#4"`) in the actor's bound model, or `"root"` on actors without a pose binding. Reported as `bone` of a hit. |
 | `shape` | Required | Primitive shape in metres, unscaled unless `inheritScale` is set: `sphere`, `capsule`, `box`, or `cylinder`. `mesh`, `compound`, `convex`, and `cone` are rejected to keep queries fast and bounded. Planar (`plane: "xy" \| "xz"`) worlds support `sphere`, `box`, and `capsule`. |
 | `offset` | `[0, 0, 0]` | Bone-local translation in metres (within ±1,000 m), rotated by the bone's world orientation. Unscaled unless `inheritScale` is set. |
 | `rotation` | `[0, 0, 0, 1]` | Bone-local unit XYZW quaternion applied after the bone's world orientation. |
@@ -78,7 +78,7 @@ A bone follows its actor's scale, but by default a region's `offset` and `shape`
 { "name": "head", "bone": "head", "shape": { "type": "sphere", "radius": 0.145 }, "offset": [0, 0.067, -0.046], "inheritScale": true }
 ```
 
-The scale is the actor's current `Transform` or `actors[id].scale`, including any parent's. It is read with the pose, so a change applies to the next tick's queries. `Visual.scale`, `Visual.size` and import scaling fit the model to the actor and do not count.
+The scale is the actor's current `Transform`, also as set by `f.set_scale`, including any parent's. It is read with the pose, so a change applies to the next tick's queries. `Visual.scale`, `Visual.size` and import scaling fit the model to the actor and do not count.
 
 With a uniform scale, everything is multiplied by it. When the three axes differ:
 
@@ -101,64 +101,103 @@ Skeletal bone evaluation requires the actor's model asset to carry a determinist
 
 Existing ray, sweep, and overlap queries default `filter.hitRegions` to `false`, preserving 100% backwards compatibility. Pass `filter: { hitRegions: true }` to include active (visible and enabled) animated hit regions:
 
-```js
-function step(f) {
-  const hits = f.scene({
-    type: "ray",
-    origin: f.camera.eye,
-    direction: aimDir,
-    distance: 60,
-    filter: { ignore: "player", hitRegions: true, limit: 1 }
-  })
-  if (hits.length) {
-    const h = hits[0]
-    // h.id      -> "guard" (or "wall" if a solid wall stood in front)
-    // h.region  -> "head" | "torso" | "leftArm" (omitted on body/terrain hits)
-    // h.bone    -> "mixamorig:Head" (omitted on body/terrain hits)
-    // h.surface -> "bone" | "armor" | "flesh" (region -> link -> body)
-    const mult = h.region === "head" ? 2.5 : h.region === "torso" ? 1.0 : 0.6
-  }
-  return {}
+```venom
+@derive(std.Json)
+pub struct State { pub harm: f32 = 0.0f32, pub target: str = "" }
+
+@derive(std.Json)
+struct Lens { eye: [f32; 3], target: [f32; 3] }
+
+@derive(std.Json)
+struct Filter { ignore: str, hitRegions: bool, limit: u32 }
+
+@derive(std.Json)
+struct Shot { r#type: str, origin: [f32; 3], direction: [f32; 3], distance: f32, filter: Filter }
+
+@derive(std.Json)
+struct Hit { id: str, r#region: Option<str> = .None, bone: Option<str> = .None, surface: Option<str> = .None }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let .Some(lens) = f.camera_was<Lens>() else { return }
+    let aim: [f32; 3] = [lens.target[0] - lens.eye[0], lens.target[1] - lens.eye[1], lens.target[2] - lens.eye[2]]
+    let shot = Shot {
+        r#type: "ray", origin: lens.eye, direction: aim, distance: 60.0f32
+        filter: Filter { ignore: "player", hitRegions: true, limit: 1u32 }
+    }
+    if f.scene<Shot, Vec<Hit>>(shot) is .Some(hits) && hits.len() > 0u64 {
+        let hit = hits[0]
+        // hit.id      -> "guard" (or "wall" if a solid wall stood in front)
+        // hit.region  -> "head" | "torso" | "leftArm" (.None on body/terrain hits)
+        // hit.bone    -> "mixamorig:Head" (.None on body/terrain hits)
+        // hit.surface -> "bone" | "armor" | "flesh" (region -> link -> body)
+        let zone = hit.r#region ?? ""
+        s.target = hit.id.clone()
+        s.harm = if zone == "head" { 2.5f32 } else if zone == "torso" { 1.0f32 } else { 0.6f32 }
+    }
 }
 ```
 
 - **Occlusion with `replaceBody: true`**: When `replaceBody` is `true`, a ray/sweep/overlap with `filter.hitRegions: true` skips the actor's coarse movement capsule so shots pass cleanly through gaps between limbs and strike exact animated head/torso/limb volumes — while static walls, terrain, props, and other actors' bodies still occlude normally.
 - **Ignoring self**: `filter.ignore` excludes both an actor's physics body and all of its hit regions.
 - **Visibility & enabled state**: Disabled physics bodies (`enabled: false`) and hidden actors (`visible: false`) are excluded from hit-region queries.
-- **All query entry points**: `filter.hitRegions: true` works in synchronous `f.scene` / `c.scene`, deferred `f.request` / `c.request`, world `queries`, and CLI/MCP `physics.query`.
+- **All query entry points**: `filter.hitRegions: true` works in synchronous `f.scene`, deferred `f.request`, `f.queries` of the world script, and CLI/MCP `physics.query`.
 
 ## Direct bone and hit-region queries
 
-Two lightweight read-only scene queries expose animated bone transforms and world-space hit regions directly to Psychoscript:
+Two lightweight read-only scene queries expose animated bone transforms and world-space hit regions directly to scripts:
 
 ### `{ type: "bone", actor, bone }`
 
-Samples any rig bone or socket on any actor whose model carries a pose binding (`plugin.animation.bind`), returning a `BoneTransform` or `null` if the actor is unbound or lacks that bone:
+Samples any rig bone or socket on any actor whose model carries a pose binding (`plugin.animation.bind`), returning its place or `null` if the actor is unbound or lacks that bone:
 
-```js
-const muzzle = f.scene({ type: "bone", actor: f.ref("player"), bone: "socket.muzzle" })
-if (muzzle && muzzle.visible) {
-  // muzzle.translation -> [x, y, z] in world metres
-  // muzzle.rotation    -> [x, y, z, w] unit quaternion
-  // muzzle.matrix      -> 16-float column-major world matrix
-  // muzzle.visible     -> boolean (visual + body enabled)
-  // muzzle.socket      -> true for socket.* nodes
+```venom
+@derive(std.Json)
+pub struct State { pub muzzle: [f32; 3] = [0.0f32; 3] }
+
+@derive(std.Json)
+struct AskBone { r#type: str, actor: str, bone: str }
+
+@derive(std.Json)
+struct BoneAt { translation: [f32; 3], rotation: [f32; 4], visible: bool, socket: bool }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let ask = AskBone { r#type: "bone", actor: "player", bone: "socket.muzzle" }
+    if f.scene<AskBone, Option<BoneAt>>(ask) is .Some(.Some(muzzle)) && muzzle.visible {
+        // muzzle.translation -> [x, y, z] in world metres
+        // muzzle.rotation    -> [x, y, z, w] unit quaternion
+        // muzzle.matrix      -> 16-float column-major world matrix
+        // muzzle.visible     -> bool (visual + body enabled)
+        // muzzle.socket      -> true for socket.* nodes
+        s.muzzle = muzzle.translation
+    }
 }
 ```
 
-In SDK behaviors, `{ type: "bone" }` requires only `Transform` read permission (no `Body` read needed).
+In behaviors, `{ type: "bone" }` requires only `Transform` read permission (no `Body` read needed).
 
 ### `{ type: "hitRegions", actor }`
 
-Returns all configured hit regions for `actor` evaluated in current world space as `PosedHitRegion[]` (`{ name, bone, surface?, layer, translation, rotation, shape }`), or `[]` if the actor has no hit-region link. Useful for AI weak-spot targeting, debug-draw visualization, and hit-volume verification:
+Returns all configured hit regions for `actor` evaluated in current world space as a list of `{ name, bone, surface?, layer, translation, rotation, shape }`, or `[]` if the actor has no hit-region link. Useful for AI weak-spot targeting, debug-draw visualization, and hit-volume verification:
 
-```js
-const zones = f.scene({ type: "hitRegions", actor: "guard" })
-const head = zones.find(z => z.name === "head")
-// head.translation, head.rotation, head.shape, head.surface, head.layer
+```venom
+@derive(std.Json)
+pub struct State { pub head: [f32; 3] = [0.0f32; 3] }
+
+@derive(std.Json)
+struct AskZones { r#type: str, actor: str }
+
+@derive(std.Json)
+struct Zone { name: str, bone: str, layer: u32, translation: [f32; 3], rotation: [f32; 4] }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let ask = AskZones { r#type: "hitRegions", actor: "guard" }
+    if f.scene<AskZones, Vec<Zone>>(ask) is .Some(zones) {
+        for zone in zones { if zone.name == "head" { s.head = zone.translation } }
+    }
+}
 ```
 
-In SDK behaviors, `{ type: "hitRegions" }` requires `Transform` and `Body` read permissions. Returned regions count toward the per-tick 512-hit budget.
+In behaviors, `{ type: "hitRegions" }` requires `Transform` and `Body` read permissions.
 
 ## Per-tick caching and determinism
 

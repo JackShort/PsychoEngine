@@ -2,18 +2,20 @@
 
 Use `Light.shadow` to select a visibility method in a scene edit or project program. Omitting the field selects `"proxy"`, the same occlusion hierarchy used by indirect lighting. Choose `"map"` when a source casts a recognizable silhouette, especially from an animated character, an opening or alpha-tested foliage. Use `"none"` for an unshadowed fill. `Light.source` gives the light a size and shape. A size softens mapped shadows with distance from the caster, and a rectangle or tube also lights as an area light.
 
-```js
-entity("window", [2, 3, 1], {
-  Driver: {},
-  Light: {
-    shadow: "map", color: "#ffdeb4", lumens: 390, radius: 7,
-    source: {kind: "sphere", radius: 0.05},
-    spot: {direction: [-2, -3, -1], inner: 21, outer: 35}
-  }
-})
+```sh
+pe --session "$SID" scene.patch --base "$REV" --key window-1 --ops '[
+  {"op":"create","id":"window","at":[2,3,1],"components":{
+    "Driver":{},
+    "Light":{
+      "shadow":"map","color":"#ffdeb4","lumens":390,"radius":7,
+      "source":{"kind":"sphere","radius":0.05},
+      "spot":{"direction":[-2,-3,-1],"inner":21,"outer":35}
+    }}}]'
 ```
 
-The [complete project](../tests/fixtures/shadows.psy) uses the `scene` helper, a small game program, a moving caster and both kinds of light. A spot uses one perspective view. A point light uses up to six. The direct surface and participating medium shaders compare receiver depth to the same cached depth images. Diffuse bounce and reflection-probe transport retain the proxy hierarchy. The selection and the source are part of project data and its build identity. They stay out of script observations and driven state hashes.
+`REV` is the current revision, the `revision` that `session.attach` or the last edit returned.
+
+The [complete project](../tests/fixtures/shadows.venom) uses a small game script, a moving caster and both kinds of light. A spot uses one perspective view. A point light uses up to six. The direct surface and participating medium shaders compare receiver depth to the same cached depth images. Diffuse bounce and reflection-probe transport retain the proxy hierarchy. The selection and the source are part of project data and its build identity. They stay out of script observations and driven state hashes.
 
 ## Light sources
 
@@ -52,7 +54,7 @@ A resize happens at the start of a frame, before any view binds the atlas. The r
 
 A [film](cinema.md) takes the largest atlas that its lamps can fill before its first exposure and keeps it. Every exposure hands out the tiles anew. Otherwise the first frame of a film would have other shadow maps than the same frame after others.
 
-In the [local depth fixture](../tests/fixtures/local-depth.psy), 144 point-light faces seen from afar want 64-texel tiles, 589,824 texels in all, and take a 1024 atlas (4 MiB) in both profiles. Moving the camera close to eight of the lights grows the standard profile's atlas to 4096 (64 MiB) and the compact profile's to 2048 (16 MiB), each on the second frame. Every close face held a tile from the 19th and 20th frame. Back at the far view, both returned to 1024 after 121 and 122 frames, with all 144 faces carried over and cached and none falling back to proxies. Before this change, the atlas was sized once at load, and these faces kept a 4096 atlas in the standard profile and a 2048 atlas in the compact one whatever the view. The [shadow fixture](../tests/fixtures/shadows.psy) has 13 faces and keeps a 2048 atlas (16 MiB) in the standard profile and a 1024 atlas (4 MiB) in the compact one.
+In the [local depth fixture](../tests/fixtures/local-depth.venom), 144 point-light faces seen from afar want 64-texel tiles, 589,824 texels in all, and take a 1024 atlas (4 MiB) in both profiles. Moving the camera close to eight of the lights grows the standard profile's atlas to 4096 (64 MiB) and the compact profile's to 2048 (16 MiB), each on the second frame. Every close face held a tile from the 19th and 20th frame. Back at the far view, both returned to 1024 after 121 and 122 frames, with all 144 faces carried over and cached and none falling back to proxies. Before this change, the atlas was sized once at load, and these faces kept a 4096 atlas in the standard profile and a 2048 atlas in the compact one whatever the view. The [shadow fixture](../tests/fixtures/shadows.venom) has 13 faces and keeps a 2048 atlas (16 MiB) in the standard profile and a 1024 atlas (4 MiB) in the compact one.
 
 A face that lies outside the camera's view is culled and draws nothing. A face that is no longer requested is parked: it keeps its tile and depth, so it returns without being drawn again, until its space is needed. Allocation falls back to a smaller tile, then evicts the parked face seen longest ago, then takes the tile of the least important request. A face without a tile uses proxy visibility.
 
@@ -142,11 +144,7 @@ The key spot's tile was 1024 texels. The widths are measured with the camera 1.3
 
 Diffuse light from a rectangle is the exact irradiance of its polygon, clipped to the receiver's horizon. Light from a tube is the exact line integral of its axis.
 
-Highlights integrate the engine's own specular lobe over the source as a linearly transformed cosine (Heitz et al. 2016). A table of 24 × 24 cells, roughness against view angle, holds the transform, the lobe's reflectance, the part of it that Schlick's Fresnel term weights, and the reflectance under the lobe's clamp. [`fit_area_lobe`](../crates/render/examples/fit_area_lobe.rs) fits the table to `specular()` in `main.wgsl`, capped peak included. Run it again whenever that function changes:
-
-```sh
-cargo run --release -p render --example fit_area_lobe > crates/render/src/area_lobe_table.rs
-```
+Highlights integrate the engine's own specular lobe over the source as a linearly transformed cosine (Heitz et al. 2016). A table of 24 × 24 cells, roughness against view angle, holds the transform, the lobe's reflectance, the part of it that Schlick's Fresnel term weights, and the reflectance under the lobe's clamp. The table in [`area_lobes.blood`](../packages/render/src/area_lobes.blood) was fitted to `specular()` in `main.wgsl`, capped peak included. A change of that function needs a new fit, and the repository has no tool for it.
 
 The table is stored as half floats in the lamp tables, a uniform at binding 46 that is written once and also holds the light profile gains. It adds no texture. The tables take 9,344 bytes and the shadow view book 44,032, each under three quarters of a uniform binding's 65,536 bytes: see [binding budget](binding-budget.md).
 
@@ -175,7 +173,7 @@ The remaining 2 percent past the rectangle's end comes from the Fresnel weight o
 
 The compact profile measured the same energies within 0.1 percent. On the smooth floor the rectangle's mirror image is 321 pixels wide, and the highlight spans 324. The representative point drew it 396 pixels wide with 44 percent of its energy, because its normalization assumes a lobe whose peak rises as roughness falls, and the capped lobe's peak does not.
 
-The [shading fixture](../tests/fixtures/shading.psy)'s brushed sphere compares each lamp's highlight energy with anisotropy on and off. The squeezed transform keeps 0.89 of it for a tube along either axis and 0.88 for a rectangle, against 0.51, 0.73 and 0.46 with the representative point. A point lamp keeps 1.00.
+The [shading fixture](../tests/fixtures/shading.venom)'s brushed sphere compares each lamp's highlight energy with anisotropy on and off. The squeezed transform keeps 0.89 of it for a tube along either axis and 0.88 for a rectangle, against 0.51, 0.73 and 0.46 with the representative point. A point lamp keeps 1.00.
 
 ## Switch a feature off for one draw
 
@@ -230,20 +228,19 @@ The local depth fixture took 67.2 MiB and 16.5 MiB in every view when the atlas 
 ## Verification
 
 ```sh
-cargo test --locked -p render shadows
-cargo test --locked -p render quality
-cargo test --locked -p render --test wgsl
-cargo test --locked -p world illumination
-cargo test --locked -p art scene
-python3 scripts/author.py tests/fixtures/shadows.psy --out target/shadow-study --browser
+./scripts/with-env venom test --release packages/render/src/lamp_plan_tests.blood
+./scripts/with-env venom test --release packages/render/src/lamp_light_tests.blood
+./scripts/with-env venom test --release packages/render/src/render_tests.blood
+./scripts/with-env venom test --release packages/world/src/light_specs_tests.blood
+python3 scripts/author.py tests/fixtures/shadows.venom --out target/shadow-study --browser
 node tests/plugins/shadows.mjs target/shadow-study
-python3 scripts/author.py tests/fixtures/local-depth.psy --out target/local-depth --browser
+python3 scripts/author.py tests/fixtures/local-depth.venom --out target/local-depth --browser
 node tests/e2e/local-depth.mjs target/local-depth
 ```
 
-The Rust checks cover the allocator's splits and merges, coverage sizing and culling, growing and shrinking the atlas with tiles carried over, reuse, turns among swaying faces, changed casters and moving casters over held depth, films, moving casters over the static cache and at rest, priority under pressure, spot, override and parking cases, rectangle faces, plugin layers, source validation, editing, interpolation and packing, the highlight table against quadrature, and shader validation. The shadow fixture measures linear light at the centre of a panel. Its moving mesh has `gi: false`, so the transport hierarchy cannot supply its silhouette. It checks reuse after a colour change, updates after moves, and that all 13 faces hold tiles larger than the earlier layers.
+The Venom tests cover the allocator's splits and merges, coverage sizing and culling, growing and shrinking the atlas with tiles carried over, reuse, turns among swaying faces, changed casters and moving casters over held depth, films, moving casters over the static cache, spot, override and parking cases, rectangle faces, plugin layers, the rows of the lamps, the fields of a light and the shaders. The shadow fixture measures linear light at the centre of a panel. Its moving mesh has `gi: false`, so the transport hierarchy cannot supply its silhouette. It checks reuse after a colour change, updates after moves, and that all 13 faces hold tiles larger than the earlier layers.
 
-The [local depth fixture](../tests/fixtures/local-depth.psy) runs in both profiles against controls with one feature switched off. Twenty-four mapped point lights each stand beside a post with `gi: false`. Every post must cast its own shadow with maps and none without them, every face must hold a tile, and the atlas must fill at its update budget. It moves the camera close to eight of the lights and back, and requires the atlas to grow by the second frame and every close face to hold a tile once it settles. Back at the far view the atlas must return to the far view's size within four frames after its delay, with no face falling back to proxies around the shrink and every post still shadowed. The penumbra and area rows are described above. They require a soft edge within 35 percent of the ray-cast reference plus the fixed comparison's width, diffuse light within 5 percent of quadrature, and highlight energy within 10 percent of quadrature on all three floors. It writes `local-depth.json` and screenshots to `local-depth-standard` and `local-depth-compact` in the output directory. Use a fresh output directory on each run.
+The [local depth fixture](../tests/fixtures/local-depth.venom) runs in both profiles against controls with one feature switched off. Twenty-four mapped point lights each stand beside a post with `gi: false`. Every post must cast its own shadow with maps and none without them, every face must hold a tile, and the atlas must fill at its update budget. It moves the camera close to eight of the lights and back, and requires the atlas to grow by the second frame and every close face to hold a tile once it settles. Back at the far view the atlas must return to the far view's size within four frames after its delay, with no face falling back to proxies around the shrink and every post still shadowed. The penumbra and area rows are described above. They require a soft edge within 35 percent of the ray-cast reference plus the fixed comparison's width, diffuse light within 5 percent of quadrature, and highlight energy within 10 percent of quadrature on all three floors. It writes `local-depth.json` and screenshots to `local-depth-standard` and `local-depth-compact` in the output directory. Use a fresh output directory on each run.
 
 ## Rotated supports and thin panels
 
@@ -254,7 +251,7 @@ The proxy hierarchy evaluates 12 spatial bins over leaf centroids along each axi
 Each qualifying leaf may use one spare 48-byte row in the existing 196,608-row hierarchy allocation. Ordinary nodes take priority. Compare `geometry.visuals.orientedCandidates` with `lighting.orientedLeaves` and `lighting.orientedFallbacks`. Under pressure, the remaining leaves still provide their original world bounds. Skinned, masked, blended and deformed shapes continue through the existing proxy paths. Individual boxes approximate the original surface. Choose a depth map when the silhouette inside a box is important.
 
 ```sh
-python3 scripts/author.py tests/fixtures/beam.psy --out target/tilted-support
+python3 scripts/author.py tests/fixtures/beam.venom --out target/tilted-support
 ```
 
 The fixture compares an inclined beam with a clear light path, a distant control, a real obstruction and a return to the first pose. It samples the direct term in both graphics profiles.

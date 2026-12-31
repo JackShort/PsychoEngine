@@ -4,20 +4,13 @@ A project can assign a grade to `environment.grade`. A `Camera` component, a scr
 
 ## Inspect before editing
 
-```js
-const grade = {
-  curve:"neutral", stops:0.35, whiteBalance:[1.03,1,0.95],
-  saturation:0.92, contrast:1.03, bloom:0.08, vignette:0.65
-}
-const optics = {focusMeters:4, aperture:2.8, sensorHeightMm:24}
-const sample = await call("grade.inspect", {
-  grade, optics, fov:38, height:1080,
-  samples:[
-    {rgb:[0.18,0.18,0.18],depthMeters:4},
-    {rgb:[2.1,1.8,0.5],uv:[0.1,0.9],depthMeters:1.2}
-  ]
-})
-return sample.rows
+```sh
+pe --session "$SID" grade.inspect --fov 38 --height 1080 \
+  --grade '{"curve":"neutral","stops":0.35,"whiteBalance":[1.03,1,0.95],
+            "saturation":0.92,"contrast":1.03,"bloom":0.08,"vignette":0.65}' \
+  --optics '{"focusMeters":4,"aperture":2.8,"sensorHeightMm":24}' \
+  --samples '[{"rgb":[0.18,0.18,0.18],"depthMeters":4},
+              {"rgb":[2.1,1.8,0.5],"uv":[0.1,0.9],"depthMeters":1.2}]'
 ```
 
 The input is scene-linear sRGB with D65 white. One scene unit is one metre. `uv` ranges from the upper left `[0,0]` to the lower right `[1,1]`. Depth is positive along the optical axis. Supply a camera ID to inherit its settings. Use `level` to select another scene. Supply `exposure` when comparing a time-varying environment. Omitting samples returns a four-point gray ramp.
@@ -43,14 +36,23 @@ For calibration use `curve:"linear", bloom:0, sharpen:0, vignette:0, grain:0` wi
 
 ## Real-time optics
 
-A scripted step can return a lens with its own grade and focus settings.
+A script can set a camera with its own grade and focus settings.
 
-```js
-return {camera:{
-  eye:[0,1.4,4], target:[0,1.4,0], fov:38,
-  grade:{curve:"neutral", bloom:0.09},
-  optics:{focusMeters:4, aperture:2.8, sensorHeightMm:24, maxRadiusPx:10}
-}}
+```venom
+@derive(std.Json)
+struct Lens { eye: [f32; 3], target: [f32; 3], fov: f32, grade: Grade, optics: Optics }
+@derive(std.Json)
+struct Grade { curve: str, bloom: f32 }
+@derive(std.Json)
+struct Optics { focusMeters: f32, aperture: f32, sensorHeightMm: f32, maxRadiusPx: f32 }
+
+pub fn step(mut _s: State, mut f: pe.Frame) {
+    f.camera(Lens {
+        eye: [0.0f32, 1.4f32, 4.0f32], target: [0.0f32, 1.4f32, 0.0f32], fov: 38.0f32
+        grade: Grade { curve: "neutral", bloom: 0.09f32 }
+        optics: Optics { focusMeters: 4.0f32, aperture: 2.8f32, sensorHeightMm: 24.0f32, maxRadiusPx: 10.0f32 }
+    })
+}
 ```
 
 The circle of confusion uses vertical field of view, output resolution, sensor height, aperture and depth. `focusMeters` ranges from 0.05 to 10,000 and must exceed the focal length. `aperture` ranges from f/0.5 to f/128. Sensor height accepts 1–100 mm and defaults to 24. The gather radius is capped at `maxRadiusPx`, 0–24 output pixels, with a default of 10. Real-time defocus samples nearby pixels and can show holes or halos at silhouettes. It cannot see hidden detail. Without `optics` the existing `focus` effect remains available.
@@ -68,7 +70,7 @@ On a display with headroom above SDR white, the player can present highlights br
 ## Reproduce
 
 ```sh
-python3 scripts/author.py tests/fixtures/grading.psy --out target/grade-study --browser
+python3 scripts/author.py tests/fixtures/grading.venom --out target/grade-study --browser
 node tests/e2e/grading.mjs target/grade-study
 python3 tests/e2e/grading.py target/grade-study
 python3 tests/e2e/grade-film.py target/grade-study

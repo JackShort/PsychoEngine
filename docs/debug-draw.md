@@ -6,22 +6,22 @@ Debug draw is presentation only. It is never part of the simulation, a save, a r
 
 ## Return it from `step`
 
-```js
-export function step(state, f) {
-  return {
-    state,
-    debug: {
-      lines:   [{from: [0, 1, 0], to: [4, 1, 0], color: "#ff5533", width: 2}],
-      boxes:   [{center: [4, 1, 0], size: [2, 2, 2], rotation: [0, 0.3827, 0, 0.9239], color: [0.2, 0.8, 1]}],
-      spheres: [{center: [0, 1, 0], radius: 1.5, xray: true}],
-      points:  [{at: [4, 2.2, 0], size: 8}],
-      labels:  [{at: [4, 2.4, 0], text: "goal 4.0 m", size: 2}]
-    }
-  }
+```venom
+pub fn step(mut s: pe.Plain, mut f: pe.Frame) {
+    let marks = std.json.Value.parse(r##"{
+        "lines":   [{"from":[0,1,0], "to":[4,1,0], "color":"#ff5533", "width":2}],
+        "boxes":   [{"center":[4,1,0], "size":[2,2,2], "rotation":[0,0.3827,0,0.9239], "color":[0.2,0.8,1]}],
+        "spheres": [{"center":[0,1,0], "radius":1.5, "xray":true}],
+        "points":  [{"at":[4,2.2,0], "size":8}],
+        "labels":  [{"at":[4,2.4,0], "text":"goal 4.0 m", "size":2}]
+    }"##) catch { _ => return }
+    f.debug(marks)
 }
 ```
 
-The value is replaced on every step. Leave `debug` out, or return `null`, and nothing is drawn for that step. The types are `DebugDraw`, `DebugStyle` and `DebugColor` in the script type declarations.
+A script with `step(state: str, input: str)` returns the same value as `debug` in its JSON.
+
+The value is replaced on every step. Leave the call or `debug` out, or give `null`, and nothing is drawn for that step. The types are `DebugDraw`, `DebugStyle` and `DebugColor` in the script type declarations.
 
 Positions are world metres. Line widths, point sizes and label sizes are screen pixels, so a mark keeps its size at any distance.
 
@@ -83,26 +83,23 @@ or, for a session, `export.web` with `"debugDraw": true`. This writes `"debugDra
 
 | Part | File |
 | --- | --- |
-| Holder kept out of state and digests | `crates/world/src/debug_draw.rs` |
-| Parser, font, pass and renderer switch | `crates/render/src/debug_draw.rs` |
-| Shader | `crates/render/src/shaders/debug_draw.wgsl` |
-| Shader validation | `crates/render/tests/debug_draw.rs` |
-| Export opt-in | `debug_draw_requested` and `mark_debug_draw` in `crates/engine/src/pack.rs` |
-
-The hook into the shared render path is three edits in `crates/render/src/render.rs`: one field on `Renderer`, its default in the constructor, and one call in `draw` after the scene has been recorded. `crates/render/src/lib.rs` gains the `mod debug_draw;` line.
+| Holder kept out of state and digests | `DebugDrawBuffer` in `packages/world/src/world_places.blood` |
+| Font and pass | `packages/render/src/debug_draw.blood` |
+| Parser | `packages/render/src/debug_draw_json.blood` |
+| Shader | `packages/render/shaders/debug_draw.wgsl` |
+| Tests | `packages/render/src/debug_draw_tests.blood` |
+| Export opt-in | `debug_draw_requested` in `packages/engine/src/pack.blood` and `mark_debug_draw_dir` in `packages/engine/src/web_export_copy.blood` |
 
 ## Tests
 
 ```sh
-./scripts/with-env cargo test --locked -p world --lib debug_draw
-./scripts/with-env cargo test --locked -p render debug_draw
-./scripts/with-env cargo test --locked -p engine --lib pack::tests
-./scripts/with-env cargo check --locked -p player --target wasm32-unknown-unknown
-./scripts/with-env scripts/wasm.sh web
-./scripts/with-env cargo build --locked -p pe
+./scripts/with-env venom test --release packages/world/src/venom_script_module_tests.blood
+./scripts/with-env venom test --release packages/render/src/debug_draw_tests.blood
+./scripts/with-env venom test --release packages/engine/src/export_pack_tests.blood
+./scripts/build.sh
 ./scripts/with-env python3 -B tests/e2e/debug_draw.py --engine target/release/engine
 ```
 
-The first checks that a script's `debug` value reaches the holder, is replaced each step, and leaves the state digest, the serialized state and a rewind unchanged. The second covers the parser, limits, the font and shader validation. The third covers the export flag. The pass itself only compiles for the browser target, which the fourth command type-checks.
+The first checks that a script's `debug` value reaches the holder and leaves the state digest unchanged. The second covers the parser, limits, the font and the layout that the shader reads. The third covers the export flag.
 
-The last three build the web player and the engine, then run the pass in a real WebGPU browser through `render.capture`. That check captures the same tick without the option, with it, and without it again. It requires that the two plain images contain none of the debug colours, that every primitive kind appears in the marked one, that a point behind a wall is hidden unless it is x-ray, and that the state digest is the same in all three. It then exports the build with and without `debugDraw` and requires that the manifests differ only by that flag.
+The last two build the web player and the engine, then run the pass in a real WebGPU browser through `render.capture`. That check captures the same tick without the option, with it, and without it again. It requires that the two plain images contain none of the debug colours, that every primitive kind appears in the marked one, that a point behind a wall is hidden unless it is x-ray, and that the state digest is the same in all three. It then exports the build with and without `debugDraw` and requires that the manifests differ only by that flag.

@@ -37,4 +37,4 @@ Models that ask for clusters and can't have them are also [warnings of `build.cr
 
 `visuals.refinement.waiting` lists the models behind `detail_waiting` with their missing pages, and `errorScaleCause` is `"pool"` or `"output"` while `errorScale` is above 1.
 
-`crates/render/src/notices.rs` makes the sentences from the finished report and nothing else. A new limit needs its number in the report and a few lines there.
+`packages/render/src/notices.blood` makes the sentences from the finished report and nothing else. A new limit needs its number in the report and a few lines there.

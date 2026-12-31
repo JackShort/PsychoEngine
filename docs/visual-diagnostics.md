@@ -2,39 +2,37 @@
 
 Use `view.diagnose` to inspect one committed tick in a private WebGPU player (defaulting to `backend: "auto"` on the warm native headless `psychoengine-player` worker directly from `revision`, or pass `build` / `backend: "browser"` for browser parity). Select an entity to see it alone and in its scene. The renderer holds one pose, camera, light field, shadow maps, material set and submitted geometry across both observations. The player leaves the authored camera, source run and project revision untouched.
 
-The CLI, Psychoscript and MCP use the same registry. Run `engine describe '{"name":"view.diagnose"}'` for current options, units and an example. Use `engine mcp --tools view` to expose names such as `view_diagnose` and `view_buffer`. The CLI and MCP take a session ID on project operations. Psychoscript binds the session. Captures and contact sheets require the execute grant and a stable `requestKey`. Buffer queries, report tables, image comparisons and artifact reads require read access.
+The CLI, authoring scripts and MCP use the same registry. Run `pe describe view.diagnose` for current options, units and an example. Use `pe mcp --tools view` to expose names such as `view_diagnose` and `view_buffer`. The CLI and MCP take a session ID on project operations. In a script the session is filled in. Captures and contact sheets require the execute grant and a stable `requestKey`. Buffer queries, report tables, image comparisons and artifact reads require read access.
 
 For an imported static scene, inspect [cluster selection and streaming](clustered-geometry.md). Set `delayPages` to simulate unloaded detail, then read `pages` and `clusters` in `view.records`. Use `geometry.residency` for the parent, partial and fully loaded comparisons.
 
 ## Find an obstruction
 
-Supply a build, an ordinary recorded run and an entity ID in `ctx.input` to this `script.run` body. The optional camera is a temporary inspection position in world metres. Choose coordinates that frame the subject.
+Supply `build`, `run` and `entity` in the input of this `script.run` source: a build, an ordinary recorded run and an entity ID. The optional camera is a temporary inspection position in world metres. Choose coordinates that frame the subject.
 
-```js
-const sample = await call("view.diagnose", {
-  build:ctx.input.build, run:ctx.input.run, entity:ctx.input.entity,
-  camera:{eye:[0.85,1.61,4.34],target:[0,1.078,0],fov:32},
-  passes:["color","ids","depth","normals","material","wireframe","cost"],
-  overlays:["bounds","colliders","skeleton","joints","navigation"],
-  navigation:{center:[0,0],size:[5,4],samples:[33,25],radius:0.22},
-  requestKey:ctx.task+"/paired"
-})
-if (sample.verdict !== "pass") return sample
-const joints = await call("view.records", {
-  evidence:sample.evidence, table:"joints", limit:16
-})
-const comparison = await call("view.compare", {
-  left:sample.captures["context-color"],
-  right:sample.captures["isolated-color"], threshold:0
-})
-const point = sample.visibility.firstHiddenPixel
-const blocker = point ? await call("view.buffer", {
-  artifact:sample.buffers.context.sight, points:[point]
-}) : null
-return {frame:sample.frameStamp, coverage:sample.visibility,
-  blockers:sample.occluders, blocker, joints,
-  gap:sample.groundGap, matched:comparison.conditionsMatch,
-  presentation:sample.captures.presented, evidence:sample.evidence}
+```venom
+@deterministic
+pub fn run(_s: str, _i: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[
+  {"op":"view.diagnose","args":{
+    "build":"$input.build","run":"$input.run","entity":"$input.entity",
+    "camera":{"eye":[0.85,1.61,4.34],"target":[0,1.078,0],"fov":32},
+    "passes":["color","ids","depth","normals","material","wireframe","cost"],
+    "overlays":["bounds","colliders","skeleton","joints","navigation"],
+    "navigation":{"center":[0,0],"size":[5,4],"samples":[33,25],"radius":0.22},
+    "requestKey":"$task/paired"}},
+  {"op":"view.records","args":{"evidence":"$calls.0.evidence","table":"joints","limit":16}},
+  {"op":"view.compare","args":{"left":"$calls.0.captures.context-color","right":"$calls.0.captures.isolated-color","threshold":0}},
+  {"op":"view.buffer","when":"$calls.0.visibility.firstHiddenPixel",
+    "args":{"artifact":"$calls.0.buffers.context.sight","points":["$calls.0.visibility.firstHiddenPixel"]}}
+],"return":{
+  "verdict":"$calls.0.verdict","reason":"$calls.0.reason",
+  "frame":"$calls.0.frameStamp","coverage":"$calls.0.visibility",
+  "blockers":"$calls.0.occluders","blocker":"$calls.3","joints":"$calls.1",
+  "gap":"$calls.0.groundGap","matched":"$calls.2.conditionsMatch",
+  "presentation":"$calls.0.captures.presented","evidence":"$calls.0.evidence"
+}}"#)
+}
 ```
 
 `visibility.projected` counts pixels covered by the subject in isolation. `visible` counts those pixels where the same tag is frontmost in context. Both `visibleFraction` and each occluder's `coveredFraction` use the projected count as denominator. An entirely obscured subject with projected coverage has a measured fraction of zero. A subject without projected coverage returns a null fraction and an unavailable reason. A positive `minimum` optionally turns insufficient visibility into a failed check. The top 16 blockers appear in the summary. Page the full `occluders` table for all tags.
@@ -142,24 +140,55 @@ Budget accounting includes the merged byte ranges actually read back. If the des
 
 `material.measure` gives display RGB, luma, linear light, contrast, color cast and clipping for any region of a retained PNG or of one in the project. `measurements.context.tone` and `measurements.isolated.tone` use visible subject pixels in the color previews. For linear physical references, query `albedo` and `material` buffers.
 
-The reusable [diagnostics library](../examples/programs/lib/diagnostics.psy) supplies `checkMaterialReference` and `previewLights`. Prepend it to a `script.run` body, or start an authoring program with `// @use diagnostics` when using `scripts/author.py`. Supply your own reference values and tolerances.
+This `script.run` source shows a subject under two lights. Its input is `build`, `run`, `entity` and the camera's `eye` and `target`. The sheet has a row for each light. The `frames` have to agree in their digest, tick and recording.
 
-```js
-return await previewLights({
-  build:ctx.input.build, run:ctx.input.run, entity:ctx.input.entity,
-  camera:ctx.input.camera
-}, [
-  {label:"Morning",sun:[-0.7,1,0.9],strength:3.5},
-  {label:"Rim",sun:[0.8,0.4,-0.6],strength:5,
-    lights:[{pos_radius:[-1.5,1.7,1,5],color_watts:[1,0.21,0.06,30]}]}
-], {
-  columns:["color","direct","indirect","specular"],
-  reference:{tests:[
-    {buffer:"material",channel:"roughness",minimum:0.15,maximum:0.5},
-    {buffer:"material",channel:"metallic",target:0.2,tolerance:0.08}
-  ]}
-})
+```venom
+@deterministic
+pub fn run(_s: str, _i: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[
+  {"op":"view.diagnose","args":{
+    "build":"$input.build","run":"$input.run","entity":"$input.entity",
+    "camera":{"eye":"$input.eye","target":"$input.target","sun":[-0.7,1,0.9],"strength":3.5},
+    "passes":["color","direct","indirect","specular","material"],"overlays":[],"requestKey":"$task/morning"}},
+  {"op":"view.diagnose","args":{
+    "build":"$input.build","run":"$input.run","entity":"$input.entity",
+    "camera":{"eye":"$input.eye","target":"$input.target","sun":[0.8,0.4,-0.6],"strength":5,
+      "lights":[{"pos_radius":[-1.5,1.7,1,5],"color_watts":[1,0.21,0.06,30]}]},
+    "passes":["color","direct","indirect","specular","material"],"overlays":[],"requestKey":"$task/rim"}},
+  {"op":"view.buffer","args":{"artifact":"$calls.0.buffers.isolated.material","selection":"subject"}},
+  {"op":"view.sheet","args":{"columns":4,"tiles":[
+    {"label":"Morning color","artifact":"$calls.0.captures.isolated-color"},
+    {"label":"Morning direct","artifact":"$calls.0.captures.isolated-direct"},
+    {"label":"Morning indirect","artifact":"$calls.0.captures.isolated-indirect"},
+    {"label":"Morning specular","artifact":"$calls.0.captures.isolated-specular"},
+    {"label":"Rim color","artifact":"$calls.1.captures.isolated-color"},
+    {"label":"Rim direct","artifact":"$calls.1.captures.isolated-direct"},
+    {"label":"Rim indirect","artifact":"$calls.1.captures.isolated-indirect"},
+    {"label":"Rim specular","artifact":"$calls.1.captures.isolated-specular"}],
+    "requestKey":"$task/sheet"}}
+],"return":{
+  "verdict":"$calls.0.verdict","sheet":"$calls.3.image",
+  "buffers":{"material":{"artifact":"$calls.0.buffers.isolated.material","stats":"$calls.2.stats"}},
+  "frames":["$calls.0.frameStamp","$calls.1.frameStamp"]
+}}"#)
+}
 ```
+
+The [diagnostics library](../examples/programs/lib/diagnostics.venom) holds the measured buffers against a reference. Run it with `script.run` as it is. Pass the `verdict` and the `buffers` of the result above, and your own reference values and tolerances:
+
+```json
+{
+  "op": "checkMaterialReference",
+  "verdict": "pass",
+  "buffers": {"material": {"artifact": "ARTIFACT", "stats": {}}},
+  "rules": [
+    {"buffer": "material", "channel": "roughness", "minimum": 0.15, "maximum": 0.5},
+    {"buffer": "material", "channel": "metallic", "target": 0.2, "tolerance": 0.08}
+  ]
+}
+```
+
+It answers `pass` and one row in `checks` for each rule. A channel that `stats` lacks is an error.
 
 `view.sheet` accepts up to 36 `{artifact,label}` PNG tiles and preserves source handles, frame keys and rectangles. `view.compare` compares same-sized PNGs, optionally within a region. The default threshold is two display codes per channel. It reports mismatch fields for camera, replay, pose, input, hardware, build, profile and sample conditions. Isolation is an intentional paired scope difference. A paired result can have matched conditions and different pixels. Diagnostic comparisons include alpha in the changed count and report separate RGB and alpha means. Changing the light setup deliberately changes capture conditions.
 
@@ -189,9 +218,9 @@ Require `conditionsMatch` before you apply a tolerance. For sweep tiles it cover
 Use a matching browser player and CLI build. The browser harness needs Node, Playwright and WebGPU. Run from the engine workspace.
 
 ```sh
-cargo test --locked -p engine diagnostics
-cargo test --locked -p render --test diagnostics
-python3 tests/plugins/visual_diagnostics.py --engine target/release/engine --out target/inspection-check
+./scripts/with-env venom test --release packages/engine/src/diagnostics_tests.blood
+./scripts/with-env venom test --release targets/author-worker/src/gpu_diagnose_tests.blood
+python3 tests/plugins/visual_diagnostics.py --engine ./pe --out target/inspection-check
 ```
 
-The test authors and animates a skinned character behind a foreground screen in a new blank project. It verifies the occluder and projected denominator with raw depth and ID samples, audits joint positions and navigation, checks an authored ground gap, tests mismatched ticks, and compares the retained state and camera before and after capture. It exercises MCP pixel reads and a Psychoscript light study with passing and deliberately failing material references. Review `proof.json`, `sheet.png` and `lights.png` in the chosen output directory. These are private test outputs and stay outside the exported game.
+The test authors and animates a skinned character behind a foreground screen in a new blank project. It verifies the occluder and projected denominator with raw depth and ID samples, audits joint positions and navigation, checks an authored ground gap, tests mismatched ticks, and compares the retained state and camera before and after capture. It exercises MCP pixel reads and a scripted light study with passing and deliberately failing material references. Review `proof.json`, `sheet.png` and `lights.png` in the chosen output directory. These are private test outputs and stay outside the exported game.

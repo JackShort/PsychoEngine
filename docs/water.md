@@ -29,25 +29,27 @@ Apply these `scene.patch` operations to a blank project, adding a `script.set` f
 ]
 ```
 
-```js
-function step(f) {
-  const sensor = {type:"water", point:[2,-0.5,1]}
-  f.request("pool", sensor)
-  const last = f.results.pool
-  if (last) {
-    f.state.depth = last.depth
-    f.state.matches = last.height === f.hits.pool.height
-  }
-  return {queries:{pool:sensor}}
+```venom
+@derive(std.Json)
+pub struct State { pub depth: f64 = 0.0 }
+
+@derive(std.Json)
+struct Sensor { r#type: str, point: [f32; 3] }
+
+@derive(std.Json)
+struct Water { depth: f64 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    f.request("pool", Sensor { r#type: "water", point: [2.0, -0.5, 1.0] })
+    if f.result<Option<Water>>("pool") is .Some(.Some(last)) { s.depth = last.depth }
 }
-return {step}
 ```
 
-A request sent on tick `n` samples the frame's completed state at `(n−1)/60` seconds. Read the SDK result under `f.results` or the direct query result under `f.hits` on the next tick. Plain scripts can use `queries` without enabling the SDK. Dry points return `null`. A query sees the whole batch before any changes to actors that tick.
+A request sent on tick `n` samples the frame's completed state at `(n−1)/60` seconds. Read the answer with `f.result` on the next tick. A dry point answers `null`, so ask for an `Option`. A query sees the whole batch before any changes to actors that tick.
 
 ## Authoring and inspection
 
-Use the same command names through the CLI or Psychoscript `call`. The MCP surface replaces the dot with an underscore. For example, `water.sample` is `water_sample`.
+Use the same command names through the CLI or in a script. The MCP surface replaces the dot with an underscore. For example, `water.sample` is `water_sample`.
 
 | Operation | Input | Result |
 | --- | --- | --- |
@@ -91,4 +93,4 @@ An ocean wave observed along its crest can retain high contrast all the way to t
 
 ## Repeat the checks
 
-Run `cargo test -p pe-ocean --locked --features render,author --lib` for water sampling, buoyancy, authoring and shader checks. After building the release CLI and web player, run `scripts/with-env node tests/e2e/bounded-water.mjs`. It creates a river, exports the project and checks that Chromium presents a frame using WebGPU. The [atmosphere guide](atmosphere.md#recorded-check) has older measurements of temporal stability across an open sea.
+Run `./scripts/with-env venom test --release plugins/ocean/src/ocean_tests.blood` for water sampling, buoyancy, authoring and shader checks, and `plugins/ocean/src/world_plugin_tests.blood` in the same way for water in a running game. After building the release CLI and web player, run `scripts/with-env node tests/e2e/bounded-water.mjs`. It creates a river, exports the project and checks that Chromium presents a frame using WebGPU. The [atmosphere guide](atmosphere.md#recorded-check) has older measurements of temporal stability across an open sea.

@@ -2,28 +2,27 @@
 
 When a camera flies over a subject, a small change in its bearing can put the world vertical almost parallel to the line of sight. A view built from those two axes can spin abruptly even though the camera moves smoothly. Choose a horizon per shot before reviewing the shutters.
 
-## A vertical move in Psychoscript
+## A vertical move
 
-Use this in a regular `script.run` program with a completed build. The target stays fixed while the camera crosses directly overhead. The final tilt around the lens axis is deliberate.
+Use this with a completed build. The target stays fixed while the camera crosses directly overhead. The final tilt around the lens axis is deliberate.
 
-```js
-const {film}=studio()
-const cut=film.sequence([{
-  id:"overhead", camera:"camera", tick:0, duration:1,
-  stabilization:{version:1,mode:"transport",up:[0,0,-1]},
-  tracks:{
-    eye:{keys:[
-      {frame:0,value:[-.6,4,0]},
-      {frame:23,value:[.6,4,0]}
-    ]},
-    target:[0,1,0], focalMm:32,
-    roll:{keys:[{frame:0,value:0},{frame:23,value:.09}]}
-  }
-}], {build:ctx.input.build,fps:24,resolution:[640,400]})
-return await cut.preview({frames:[0,11,12,23]})
+```sh
+pe --session "$SID" film.direct --action preview --build "$BUILD" --fps 24 --resolution '[640,400]' \
+  --frames '[0,11,12,23]' --key overhead-1 --shots '[{
+    "id":"overhead","camera":"camera","tick":0,"duration":1,
+    "stabilization":{"version":1,"mode":"transport","up":[0,0,-1]},
+    "tracks":{
+      "eye":{"keys":[
+        {"frame":0,"value":[-0.6,4,0]},
+        {"frame":23,"value":[0.6,4,0]}
+      ]},
+      "target":[0,1,0],"focalMm":32,
+      "roll":{"keys":[{"frame":0,"value":0},{"frame":23,"value":0.09}]}
+    }
+  }]'
 ```
 
-The [runnable program](../examples/programs/cinema-motion.psy) accepts `build`, optional `center` in world metres and `render`. It returns camera poses and a cost estimate. Set `render` to true for a preview. A single `film.shot` can set `stabilization` beside `camera`. With `film.sequence`, put it inside each participating shot. The same field works in version 1 timelines for `sequence.create`, `sequence.patch`, `sequence.sample`, `film.plan`, `film.preview` and `film.direct`. Use `engine describe film.direct` or the equivalent MCP schema to discover the choices.
+Set `--action estimate` for the cost alone. A `film.direct` with one `camera` can set `stabilization` beside it. With `shots`, put it inside each participating shot. The same field works in version 1 timelines for `sequence.create`, `sequence.patch`, `sequence.sample`, `film.plan`, `film.preview` and `film.direct`. Use `pe describe film.direct` or the equivalent MCP schema to discover the choices.
 
 ## Which mode to use
 
@@ -49,7 +48,7 @@ Rendering a stabilized shot requires a player with `filmStabilizationVersion()`.
 
 ## Reproducible camera study
 
-The CLI fixture makes a new project with a dial, asymmetric hands and one gold marker. A seven-frame hold moves the lens 18 cm along a horizontal rail 3 m above the dial. A separate take follows a moving sphere forward and backward. The fixture uses the public Psychoscript example, short-form direction, a version 1 sequence, the offline WebGPU renderer, headless inspection and native and in-browser stereo.
+The CLI fixture makes a new project with a dial, asymmetric hands and one gold marker. A seven-frame hold moves the lens 18 cm along a horizontal rail 3 m above the dial. A separate take follows a moving sphere forward and backward. The fixture uses the public example, short-form direction, a version 1 sequence, the offline WebGPU renderer, headless inspection and native and in-browser stereo.
 
 | Legacy shutter at frame 2 | Transport at frame 2 |
 | --- | --- |

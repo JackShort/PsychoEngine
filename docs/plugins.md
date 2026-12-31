@@ -1,83 +1,76 @@
 # Plugins
 
-[PLUGINS.md](../PLUGINS.md) explains how a compiled plugin crate (`plugins/*`) is laid out, its simulation and render traits, and portable kits (`kits/*`). This page lists what such a plugin can add to the authoring tool.
+[PLUGINS.md](../PLUGINS.md) explains how a compiled plugin (`plugins/*`) is laid out, its simulation and render traits, and portable kits (`kits/*`). This page lists what such a plugin can add to the authoring tool.
 
 ## Hooks for authoring
 
-A plugin is self-contained. The core (`crates/`) names none, so whatever a plugin needs from the core goes through `engine::plugin::AuthorPlugin`. Every method but `id` has a default that does nothing. Implement the ones you need.
+A plugin is self-contained. The core (`packages/`) imports none, so whatever a plugin needs from the core goes through `pe_plugin.AuthorPlugin` in [author.blood](../packages/pe-plugin/src/author.blood). The two methods in the middle have a default that adds nothing.
 
 | Method | What it is for |
 | --- | --- |
-| `requires` | Plugins that this one cannot work without. The host registers those first. If one is missing, registration stops and names both. |
-| `register_commands` | Its commands. Also tells which of them work in `scene.patch` (`in_patch`) and which can answer with pictures (`with_pictures`). |
+| `id` | The ID of the plugin. |
+| `register_commands` | Its commands. |
 | `register_schemas` | Its component schemas. |
-| `enrich_input_schema`, `enrich_output_schema`, `enrich_example` | More detail in what `describe` says about its commands. |
-| `complete_args` | Fills in what follows from the arguments of its own command, before they are checked. |
-| `patch_op`, `patch_op_value` | Runs its edits inside `scene.patch`. |
-| `validate_project` | Checks its part of a project. |
-| `before_terrain_edit`, `after_terrain_edit`, `stale_collision_fits` | Moves what stands on the terrain when it changes, and tells which collision shapes no longer fit their models. |
-| `topics`, `guide` | Topics of `guide` and their text. The first topic is the way in, which every guide lists. |
-| `search_words` | Words that lead a search to its commands and topics. |
-| `job` | Runs the background jobs of its own command. |
-| `merge` | Joins what it owns in `branch.merge` and `revision.revert`. |
-| `read_kit`, `verify_kit`, `try_kit`, `describe_kit` | Makes a kit of a file that is no manifest, checks its part of a kit, tries the kit once on `kit.apply` and adds fields to `kit.list`. |
-| `cook` | Writes files for a build. |
+| `enrich_input_schema` | More detail in what `describe` says about the arguments of its commands. |
+| `execute_command` | Runs one of its commands. |
+
+The host is [plugins.blood](../targets/pe/src/plugins.blood) in `targets/pe`. It registers each plugin and fills in the fields of `EnginePluginHost` ([plugin.blood](../packages/engine/src/plugin.blood)) that a plugin supplies:
+
+| Field | What it is for |
+| --- | --- |
+| `guides` | Topics of `guide`, their text, and the words that lead a search to them. |
+| `merge_hook` | Joins what a plugin owns in `branch.merge` and `revision.revert`. |
+| `kit_library_hook` | Checks and packs a kit that is a library of model parts. |
+| `model_reader` | Turns an imported file into a model. |
+| `terrain_reader` | The heights of a mesh terrain, for placing things on it. |
+| `dsp_library` | Sound effects for the audio plugin. |
+| `validate_project_hook` | Checks its part of a project. |
 
 ### Commands
 
-```rust
-fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
-    reg.register(sew())?;
-    reg.register(trim())?;
-    reg.in_patch(&["sails.trim"])?;
-    reg.with_pictures(&["sails.sew"])
+```venom
+fn register_commands(_p: SailsAuthor, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+    reg.register(pe_plugin.CommandDef {
+        name: "sails.trim", domain: "sails", grant: .Some(.Stage), effect: .Edit
+        signature: "session base id angle:number requestKey", result: "id revision"
+        summary: "Turn a sail."
+    })?
 }
 ```
 
-`scene.patch` offers exactly the edits named by `in_patch`, and `patch_op` or `patch_op_value` has to handle each of them. A test in `crates/pe/tests/every_plugin.rs` compares the two for every plugin. Leave out an edit that builds, imports or cooks something, because it can only run on its own.
+A command that changes something names the `Grant` that it needs, or it is refused. Two commands may not have the same name, also not after the dots became underscores for MCP.
 
-Hosts show the pictures in `thumbnails` and `previews` of an answer next to its text, for the commands named by `with_pictures`.
+`execute_command` gets the name, the arguments as JSON text and an `AuthorCtx`. It does not touch files. It asks the context, and the host answers ([ask.blood](../packages/pe-plugin/src/ask.blood)):
+
+- `ctx.record(path)` reads a record of the project, such as `game.json`. `ctx.file(path)` and `ctx.file_bytes(path)` read a file in the project's folder, and `ctx.stored(digest, format)` a stored one.
+- `ctx.script(library, source, input)` runs a script in the words of a library.
+- `ctx.write(path, text)` and `ctx.remove(path)` change records. The host checks them and saves all changes of a command as one revision.
+- `ctx.keep(format, bytes)` stores a file and returns its digest.
+
+Until the host has an answer, the question fails with `PluginError.Waiting`. Pass that on with `?`. The host then runs the command again from the start, so a command must do the same each time.
+
+`scene.patch` offers the edits listed in [plugin_patch_ops.blood](../packages/engine/src/plugin_patch_ops.blood), and `packages/engine/src/edit_ops.blood` runs them. Tests in `packages/engine/src/edit_tests.blood` put them in a patch. Leave out an edit that builds, imports or cooks something, because it can only run on its own.
+
+Hosts show the pictures in `thumbnails` and `previews` of an answer next to its text, for the commands named in [author_media.blood](../packages/engine/src/author_media.blood).
 
 ### Background jobs
 
-The command queues the job with `engine::jobs::submit`, and `job` says how to run it.
+The operations that can run in the background are the `JobKind`s in [jobs.blood](../packages/engine/src/jobs.blood). A new one needs a kind there, with its operation, its module and what to do after a failure. The worker in [job_worker.blood](../targets/pe/src/job_worker.blood) runs it in a process of its own.
 
-```rust
-let job = NewJob {
-    operation: "sails.sew",
-    revision: &session.head,
-    args: json!({"seams": 8}),
-    answer: json!({}),
-    check: &|_| Ok(()),
-};
-jobs::submit(db, session, args, job)
-```
-
-```rust
-fn job(&self, operation: &str) -> Option<JobKind> {
-    (operation == "sails.sew").then_some(JobKind {
-        run: |db, session, args, report| sew_all(db, session, args, report),
-        module: "sails",
-        recovery: "Thread the needle and sew again",
-    })
-}
-```
-
-- `answer` adds fields to what the command returns. `check` looks at the other jobs in the same transaction, for example to refuse a second one for the same thing.
-- Call `report` with an object as the work goes on. `job.status` shows it. If `report` returns an error, the job was cancelled or replaced, so return that error.
-- If the job fails, its error has `module`, `recovery` and the last report.
-- If arguments are slow to work out, call `jobs::queued` first. It returns the answer of the same request made before.
+- `job.status` shows the progress as the work goes on.
+- If the job fails, its error has `module`, `recovery` and the last progress.
+- A request with the same `requestKey` gets the job that it made before.
 
 ### Guides and searches
 
-Topics that start with the same word are a family, such as `sails`, `sails knots` and `sails canvas`. A search puts no more than three of a family before the other results, so that they do not hide the commands. A topic that the core or another plugin has already is refused.
+Topics that start with the same word are a family, such as `sails`, `sails knots` and `sails canvas`. A search puts no more than three of a family before the other results, so that they do not hide the commands. Give a topic a name that the core does not have, because the text of the plugin is shown in place of the core's.
 
 ### Merges
 
-`merge` gets the base and both sides. Return copies of the two sides in which everything the plugin owns is equal. The core then lets the other plugins do the same, and merges the rest field by field. Last it calls `finish` with the project that came out. The fields that `finish` returns go into `details` of the answer.
+`join` of the `merge_hook` gets the base and both sides, and returns the project that came out and a JSON object that describes the result. It can ask the `AuthorCtx` like a command. Without a hook, the core merges field by field.
 
 ### Files beside an asset
 
-An asset often needs files that the game does not, such as the pictures a model was made from. Store them with `engine::assets::persist` and list them in the asset as `settings.files`, each as `<digest>.<format>`. The project then keeps them in every checkout and copy, and `library.add` takes them along. A build leaves them out.
+An asset often needs files that the game does not, such as the pictures a model was made from. Store them with `ctx.keep` and list them in the asset as `settings.files`, each as `<digest>.<format>`. The project then keeps them in every checkout and copy, and `library.add` takes them along. A build leaves them out.
 
 This is data and not a hook on purpose. A `pe` built without the plugin still knows which files belong to the project. It keeps settings that it does not understand, and reports a conflict if both sides of a merge changed them.

@@ -83,24 +83,13 @@ A first response contains the metrics, checks and `evidence` ID. Use `artifact.r
 
 ## Automated perf triage & spike root-cause analysis (`profile.triage`)
 
-`profile.triage` turns raw profiling data into an actionable root-cause report. It accepts any of:
-
-- A committed headless `run` (replayed with full native instrumentation via `run.profile`),
-- A retained `profile.measure` JSON evidence ID (`evidence`),
-- A retained `runtime.trace` gzipped Perfetto/Chrome trace evidence ID (`evidence`), or
-- A `baseline` + `target` pair (any combination of `run` or evidence IDs) for structured regression diffing.
+`profile.triage` plays the session's current revision from the start for 60 ticks and counts the work. It judges nothing: to find what a slow tick spent its time on, use [`run.profile`](instrumentation.md).
 
 ```sh
-./pe --session "$SID" profile.triage '{"run": "run_abc123", "budgetMs": 16.667}'
-./pe --session "$SID" profile.triage '{"baseline": "ev_before", "target": "ev_after"}'
+./pe --session "$SID" profile.triage
 ```
 
-Each response contains:
-
-1. **`callTree` and `flamegraph`**: Hierarchical call-tree JSON and folded flamegraph stacks aggregated across CPU stages (`cpu.tick`, `cpu.physics`, `cpu.queries`, `cpu.navigation`, `cpu.locomotion`, `cpu.perception`), Psychoscript module VM vs host marshaling (`hostPrepareMs`, `inputBytes`, `outputBytes`, `queryVisits`, `heapGrowthBytes`, nested `span.*`), Wasm extension phases (`extension.<id>.<phase>`), and GPU pass timings (`gpu.frame` / `gpu.*` when browser evidence is supplied).
-2. **`bottlenecks`**: Ranked list sorted by weighted frame/tick impact and spike correlation, reporting exclusive `selfMs`, `% of frame/tick budget` (`budgetPct`), `spikeCorrelation`, `spikeSharePct`, conservative `estimatedSavingsMs`, supporting counters (`evidence`), and concrete engine-specific `remediation` advice (such as narrowing `sdk.actorView`, switching behaviors to `batch: true` / `onBatch`, staggering NPC `senseEvery`/`decideEvery`, trimming `queryVisits`, or isolating offending GPU passes).
-3. **`spikes`**: Top spike ticks/frames with their primary contributing stage or pass.
-4. **`regression`** (when `baseline` is supplied): Overall mean/p95 deltas, verdict (`"regressed"`, `"improved"`, `"unchanged"`), ranked regressions and improvements, and per-bottleneck counter deltas (`inputBytes`, `queryVisits`, `heapGrowthBytes`, `instructions`, `hostPrepareMs`).
+The response has the `revision`, the number of `ticks`, the `finalDigest`, `eventsEmitted` and `fuelStepsCharged`.
 
 For the submitted pass order, logical texture lifetimes, physical slots and an image-equivalence check, see [WebGPU passes](graphics.md#allocation-and-measurement).
 
@@ -159,14 +148,11 @@ A game may expose `command("output",{mode:"hdr"})` in JSX to choose `auto`, `sdr
 
 Use `profile.measure` with `frameLimit` to hold the presentation target at 30, 40, 60, 90 or 120 Hz for a portable UI game. Leave it out to exercise automatic pacing. Each trial opens a fresh context. It uses the same local frame cap setting the game reads. A check compares the requested cap with the actual player mode. A fixed cap sets a ceiling and cannot guarantee that frame rate.
 
-```js
-const measurement = await call("profile.measure", {
-  session, build, requestKey, profile: "standard",
-  warm: true, seconds: 30, frameLimit: 90, scale: 0.88
-})
-return measurement.pacing
+```sh
+pe --session "$SID" profile.measure --build "$BUILD" --profile standard \
+  --warm true --seconds 30 --frame-limit 90 --scale 0.88 --key pacing/90
 ```
 
-`pacing.groups` splits the measured window by the target at submission. Each group includes frame count, elapsed interval sum, average rate and timing distributions in milliseconds. `displayMs` estimates the browser refresh interval. `submitDelay` starts at the animation callback timestamp and ends when the player has collected inputs. `receipt` covers the worker round trip. `inputGap` measures spacing between consecutive input samples. `replyGap` measures spacing between corresponding worker replies. Both omit the first sample, changes of target, gaps in the sequence and missing observations. `busyCallbacks` counts callbacks during an outstanding frame. `heldCallbacks` counts callbacks the scheduler skipped when the worker was idle. Some busy callbacks would also have been early. Neither count establishes missed scanouts. GPU timestamps match by frame ID. Ambiguous and missing rows count toward `unmatchedGpu`. A player without the extra columns reports `pacing.available: false` and retains its overall measurements.
+`BUILD` is a sealed build with a web player. In the result `pacing.groups` splits the measured window by the target at submission. Each group includes frame count, elapsed interval sum, average rate and timing distributions in milliseconds. `displayMs` estimates the browser refresh interval. `submitDelay` starts at the animation callback timestamp and ends when the player has collected inputs. `receipt` covers the worker round trip. `inputGap` measures spacing between consecutive input samples. `replyGap` measures spacing between corresponding worker replies. Both omit the first sample, changes of target, gaps in the sequence and missing observations. `busyCallbacks` counts callbacks during an outstanding frame. `heldCallbacks` counts callbacks the scheduler skipped when the worker was idle. Some busy callbacks would also have been early. Neither count establishes missed scanouts. GPU timestamps match by frame ID. Ambiguous and missing rows count toward `unmatchedGpu`. A player without the extra columns reports `pacing.available: false` and retains its overall measurements.
 
 Repeat tests at a fixed cap and scale to separate scheduling differences from GPU work. A comparison that changes one environment filter without moving the camera describes that specific scene and hardware, and cannot replace the complete route protocol.

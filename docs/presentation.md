@@ -1,6 +1,6 @@
 # Compatibility reference for older scripted worlds
 
-New projects use [portable Psychoscript and JSX interfaces](portable-ui.md) and can choose [orthographic rendering](planar.md). The fixed browser layouts and `game.play.ui` presets below describe the compatibility player for projects without a packaged interface. Current gameplay, audio, controls and committed input concepts also apply to portable projects.
+New projects use [portable JSX interfaces](portable-ui.md) and can choose [orthographic rendering](planar.md). The fixed browser layouts and `game.play.ui` presets below describe the compatibility player for projects without a packaged interface. Current gameplay, audio, controls and committed input concepts also apply to portable projects.
 
 A project with a `game.play` object uses the scripted WebGPU player. A scene needs an opening `Camera`. The engine sends the script’s camera to the renderer, resolves physical controls to normalized inputs, and keeps menus, audio and accessibility on the page. The same script runs headlessly. This player has no project editing connection.
 
@@ -38,18 +38,44 @@ Set these optional fields inside `game.play` through the project API. Each of `u
 }
 ```
 
-Return the changing display values in the script’s `step` result. The simulation retains the last `ui` object if omitted and replaces it as a whole when supplied. Keep `camera` and `sounds` at the top level. The host adds the lens to `hud.play.camera` and emits committed audio events. The example assumes a script that defines `energy`, `echoes`, `secondsLeft` and `peak`.
+Set the changing display values with `f.ui` in the script’s `step`. The simulation retains the last `ui` object if omitted and replaces it as a whole when supplied. Set the camera with `f.camera` and play sounds with `f.sound`. The host adds the lens to `hud.play.camera` and emits committed audio events. The example counts pulses and the time that is left.
 
-```js
-return {
-  camera: {eye: [0, 2, 5], target: [0, 1, 0], fov: 60},
-  ui: {
-    stats: {power: energy, echoes: echoes, time: secondsLeft},
-    markers: [{id: "peak", position: peak, label: "Relay", distance: true}],
-    prompt: {label: "Send pulse", action: "pulse"},
-    tension: 1 - energy / 100
-  },
-  sounds: f.pressed.pulse ? [{cue: "echo", at: peak}] : []
+```venom
+@derive(std.Json)
+pub struct State { pub energy: f32 = 80.0f32, pub echoes: u32 = 0u32, pub secondsLeft: f32 = 90.0f32 }
+
+@derive(std.Json)
+struct Lens { eye: [f32; 3], target: [f32; 3], fov: f32 }
+
+@derive(std.Json)
+struct Stats { power: f32, echoes: u32, time: f32 }
+
+@derive(std.Json)
+struct Marker { id: str, position: [f32; 3], label: str, distance: bool }
+
+@derive(std.Json)
+struct Prompt { label: str, action: str }
+
+@derive(std.Json)
+struct Display { stats: Stats, markers: Vec<Marker>, prompt: Prompt, tension: f32 }
+
+@derive(std.Json)
+struct At { at: [f32; 3] }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let peak: [f32; 3] = [0.0f32, 3.0f32, -20.0f32]
+    s.secondsLeft = s.secondsLeft - f.dt
+    if f.pressed("pulse") {
+        s.echoes += 1u32
+        f.sound("echo", At { at: peak })
+    }
+    f.camera(Lens { eye: [0.0f32, 2.0f32, 5.0f32], target: [0.0f32, 1.0f32, 0.0f32], fov: 60.0f32 })
+    f.ui(Display {
+        stats: Stats { power: s.energy, echoes: s.echoes, time: s.secondsLeft }
+        markers: [Marker { id: "peak", position: peak, label: "Relay", distance: true }]
+        prompt: Prompt { label: "Send pulse", action: "pulse" }
+        tension: 1.0f32 - s.energy / 100.0f32
+    })
 }
 ```
 
@@ -64,14 +90,18 @@ Choose `precision`, `bold`, `classic` or `noir` for `ui.style`. Override its HUD
 
 ## Input
 
-WASD and the left stick generate `moveX` positive right and `moveY` positive forward. Set `move: false` to omit them. With `look: true`, arrows, drag and the right stick generate `lookX` positive right and `lookY` positive up. Otherwise arrows move. Multiply rates by `f.dt`. Input levels are in −1 through 1, with absent channels at zero. Read `f.pressed` and `f.released` for edges. The worker records resolved input changes.
+WASD and the left stick generate `moveX` positive right and `moveY` positive forward. Set `move: false` to omit them. With `look: true`, arrows, drag and the right stick generate `lookX` positive right and `lookY` positive up. Otherwise arrows move. Multiply rates by `f.dt`. Input levels are in −1 through 1, with absent channels at zero. Read `f.pressed(name)` and `f.released(name)` for edges. The worker records resolved input changes.
 
 For first-person aiming, set `controls: {cursor: "captured", look: true, lookDelta: true}`. While captured, the mouse sends displacement on `lookDX` (right) and `lookDY` (up) on the next committed tick. Apply the displacement once, independent of `f.dt`. Keep using the rates above for arrows, unlocked drag, touch and the right stick. For example:
 
-```js
-const input = f.input
-yaw += (input.lookDX || 0) * 2.5 + (input.lookX || 0) * 2.25 * f.dt
-pitch += (input.lookDY || 0) * 2.5 + (input.lookY || 0) * 1.33 * f.dt
+```venom
+@derive(std.Json)
+pub struct State { pub yaw: f32 = 0.0f32, pub pitch: f32 = 0.0f32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.yaw += f.input("lookDX") * 2.5f32 + f.input("lookX") * 2.25f32 * f.dt
+    s.pitch += f.input("lookDY") * 2.5f32 + f.input("lookY") * 1.33f32 * f.dt
+}
 ```
 
 Each unit represents 1,000 pointer counts after `sensitivity` and `invertY`. Each axis saturates at ±1 per tick. Fractional counts carry into later motion. Releasing capture clears pending motion. These two names are reserved for seat one when enabled. The default leaves captured movement on the original rate channels.
@@ -86,7 +116,7 @@ Escape or controller Start pauses. Use Controls to rebind keys, set the dead zon
 
 Audio starts on a player gesture. After the first one, `command('audio', {sound: true})` starts it at once while the page is visible. Music presets are `cinematic`, `pulse`, `groove` and `tension`. Music objects accept `bpm`, `transpose` in semitones and `gain`. Ambience accepts one or up to four layers from `rain`, `wind`, `crowd`, `hum`. A layer object accepts `preset`, `gain` and `rise` to vary its level with the script’s `ui.tension` from 0 to 1. The level swells with a time constant of 0.31 s, so it takes about a second to follow a sudden change. Films, clips and `audio.render` swell the same way.
 
-Use a sound name or `{cue, at, gain, pitch}` in the script’s `sounds` array. Position is in world metres. Gain and pitch are multipliers. The mixer applies distance attenuation, stereo pan, rear filtering and optional room reverb. Define aliases with `audio.cues`. Each definition may set `preset`, `gain`, `pitch`, `range`, `priority`, `caption`, `captionMs`, `duck` and a `bus` from `music`, `ambient`, `effects`, `dialogue`, `ui`. Dialogue ducks music. Captions work when muted. A `caption` is a text or one for each language, such as `{"en":"A bell","de":"Eine Glocke"}`. It shows for `captionMs`, 2,000 if you leave that out, and goes at once if a script stops the [named sound](sound-cursors.md) that it came with.
+Call `f.sound(cue, options)` in the script. The options are `at`, `gain` and `pitch`. Position is in world metres. Gain and pitch are multipliers. The mixer applies distance attenuation, stereo pan, rear filtering and optional room reverb. Define aliases with `audio.cues`. Each definition may set `preset`, `gain`, `pitch`, `range`, `priority`, `caption`, `captionMs`, `duck` and a `bus` from `music`, `ambient`, `effects`, `dialogue`, `ui`. Dialogue ducks music. Captions work when muted. A `caption` is a text or one for each language, such as `{"en":"A bell","de":"Eine Glocke"}`. It shows for `captionMs`, 2,000 if you leave that out, and goes at once if a script stops the [named sound](sound-cursors.md) that it came with.
 
 Built-in cues include `zap`, `burst`, `impact`, `boom`, `boost`, `charge`, `shield`, `warning`, `beep`, `ping`, `pickup`, `chime`, `score`, `win`, `lose`, `bounce`, `swish`, `rim`, `step`, `squeak`, `breath`, `heartbeat`, `creak`, `door`, `knock`, `click`, `rumble`, `whoosh`, `rustle` and `bell`. A custom cue can provide up to 12 `layers` with `wave` from `sine`, `triangle`, `square`, `sawtooth`, `noise`, start and end frequencies `hz` and `end`, `start`, `attack` and `duration` in seconds, `gain`, `pan` and noise filter `q`.
 

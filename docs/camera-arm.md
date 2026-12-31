@@ -4,17 +4,18 @@ Use [gameplay camera collision](camera-collision.md) to react to the world durin
 
 Use `view.arm` to test a requested follow camera against a sealed build before committing a shot. It returns proposed eye positions, first contacts and remaining conflicts. It is a read-only, CPU-side planner for one authored level. It uses future samples to anticipate obstacles. The command leaves the running game, web export, simulation and timeline unchanged.
 
-```js
-const path = await call("view.arm", {
-  build: ctx.input.build,
-  radius: 0.45, padding: 0.2, minimum: 1, rate: 5,
-  samples: [
-    {seconds:0,   eye:[3,2,0], target:[0,1,0]},
-    {seconds:0.1, eye:[3,2,1], target:[0,1,1]}
+```sh
+pe --session "$SID" view.arm '{
+  "build": "'"$BUILD"'",
+  "radius": 0.45, "padding": 0.2, "minimum": 1, "rate": 5,
+  "samples": [
+    {"seconds": 0,   "eye": [3,2,0], "target": [0,1,0]},
+    {"seconds": 0.1, "eye": [3,2,1], "target": [0,1,1]}
   ]
-})
-return {summary:path.summary, first:path.rows[0], source:path.manifestSha256}
+}'
 ```
+
+`BUILD` is the ID of the sealed build, which `build.list` shows. The answer has a `summary`, one of the `rows` for each sample and the `manifestSha256` of the build.
 
 Use `describe` for the full schema. `samples` takes 1–256 items with strictly increasing seconds and world-space coordinates in metres. Use `level` for another authored level. Supply `ignore` to omit one subject entity from every query. Ignore by exact entity ID. A separate collision body or attached entity remains eligible unless it has that same ID.
 
@@ -37,8 +38,6 @@ For every sample, the planner combines the body and terrain sphere sweeps used b
 
 The model uses authored poses. Animated scenery is evaluated at rest, alpha cutouts are treated as solid surfaces, and dynamic motion, generated runtime attachments, moving crowds and actual streamed silhouette changes require separate review. Use `physics.query` for current bodies in a running game. Use `view.diagnose` or `view.visibility` at the matching ticks and inspect the images from both camera paths. The command does not establish visual approval.
 
-The [Psychoscript recipe](../examples/programs/camera-arm.psy) converts a clean, continuous shot to linear eye and target tracks. Input frames carry `frame`, `eye` and `target` with a shared `fps`. Apply corrected tracks only to an absolute camera. With a relative follow rig, convert the corrected eyes to the rig's frame first. A conflict returns no tracks.
+The [recipe](../examples/programs/camera-arm.venom) turns the frame numbers of one continuous shot into the `seconds` of the samples. Its input has `build`, `fps` and `frames`, each with a `frame`. It refuses a cut. Add `eye` and `target` of each frame before you call `view.arm`. Apply corrected tracks only to an absolute camera. With a relative follow rig, convert the corrected eyes to the rig's frame first.
 
-For a regression test, use a [real gameplay recording](gameplay-recording.md) with an obstructed camera in one continuous shot. Open the session containing its sealed build, then run this test using that same state directory.
-
-The test checks the take's timeline digest and build pin, exact preservation of the pivot and sight direction, rate limits, a deliberately impossible minimum, and rejected malformed input. It requires a track with at least one hit and a feasible correction. Mixed camera modes should be separated before planning.
+The test `camera arm envelope preserves cut resets and retracts cleanly around static boxes` in `plugins/cinema/src/cinema_tests.blood` checks cuts and the retraction. Mixed camera modes should be separated before planning.

@@ -4,7 +4,11 @@ A camera can now follow an animated hand, focus through a lantern attached to it
 
 ## Direct a prepared rig
 
-Run [cinema-attach.psy](../examples/programs/cinema-attach.psy) through `script.run` using the project that owns the rig. This example uses the generated actor in film-actors.py. Replace the build ID and supply names from your project.
+Run [cinema-attach.venom](../examples/programs/cinema-attach.venom) through `script.run` using the project that owns the rig. Replace the build ID and supply names from your project. Save the input as `attach.json`.
+
+```sh
+pe --session "$SID" script.run examples/programs/cinema-attach.venom --input "$(cat attach.json)" --key attach-1
+```
 
 ```json
 {
@@ -32,7 +36,7 @@ Run [cinema-attach.psy](../examples/programs/cinema-attach.psy) through `script.
 }
 ```
 
-The program returns the timeline, replay identity and a measurement artifact. Read it with `artifact.read`. An optional `inspect` array selects arbitrary destination frames. Supply a fresh request key as `preview` to render the selected frames and calculate visibility masks. A rig can also be used directly from a timeline.
+The program validates the timeline and returns the answer of `sequence.sample` with the `take`, its hashes, the `measures` and the `rows`. An optional `inspect` array selects arbitrary destination frames. Supply a fresh request key as `preview` to render the selected frames and calculate visibility masks. A rig can also be used directly from a timeline.
 
 ```json
 {
@@ -105,25 +109,16 @@ Clip layers, morphs, look and IK currently require one primary articulated Visua
 
 ## Check attachment and IK error
 
-Use [cinema-contact.psy](../examples/programs/cinema-contact.psy) to measure a hand against its reach target, two prop mounts against their intended separation or a planted foot against a socket on a moving support. Bind each subject in the timeline. The program takes a `source` object accepted by `sequence.sample` and up to eight checks.
+Use `sequence.sample` to measure a hand against its reach target, two prop mounts against their intended separation or a planted foot against a socket on a moving support. Bind each subject in the timeline and name the bindings as `subjects`.
 
-```json
-{
-  "source": {
-    "build": "BUILD_ID",
-    "sequence": "passing-light",
-    "width": 400, "height": 224, "range": [0, 6]
-  },
-  "checks": [
-    {"from": "grip", "to": "lamp", "distanceMeters": 0.226, "toleranceMeters": 0.0001},
-    {"from": "reach", "to": [-0.72, 1.47, 0.062], "shot": "layer", "toleranceMeters": 0.002}
-  ]
-}
+```sh
+pe --session "$SID" sequence.sample --build "$BUILD" --sequence passing-light \
+  --width 400 --height 224 --range '[0,6]' --subjects '["grip","lamp","reach"]'
 ```
 
-`to` can be another binding or a fixed world point in metres. The defaults are zero separation and one centimetre of tolerance. The report includes the worst absolute error, first failure, number tested and missing count. A requested shot with no matching views fails the check. Both views of a dissolve count unless you select one shot. For a range, verify that coverage is exhaustive before drawing conclusions about every frame. These measurements check posed anchor geometry and do not establish a physical contact force.
+`rows[].views[].separation` has a row for each pair of subjects, with their `distance` in metres. Compare it with the separation that you intend. For a fixed target take the distance from the `worldAnchor` of a subject to that point. `shot` names the view, and both views of a dissolve have their own rows. For a range, verify that `exhaustive` is true before drawing conclusions about every frame. These measurements check posed anchor geometry and do not establish a physical contact force.
 
-The 189 contact fixture kept a 22.6 cm offset within 0.0000001 m over six frames. The wrist met its keyframed target within 0.00000005 m. The same program detected a deliberately wrong 12 cm separation in every frame and an unmatched shot.
+The 189 contact fixture kept a 22.6 cm offset within 0.0000001 m over six frames. The wrist met its keyframed target within 0.00000005 m. The same check detected a deliberately wrong 12 cm separation in every frame and an unmatched shot.
 
 ## Reconstruct the prior exposure
 
@@ -134,17 +129,15 @@ A player advertising `filmMotionVersion()` supports motion pairs version 1. Hist
 
 ## Test camera clearance
 
-Add `"meshClearance"` to `measures` in `sequence.sample`, `film.preview` or `film.plan`. The first can test a shot before starting the renderer. This example reads a range in the [Under the Arch](../examples/programs/cinema-arch.psy) timeline. Use the build, take and revision returned when recording your own run.
+Add `"meshClearance"` to `measures` in `sequence.sample`, `film.preview` or `film.plan`. The first can test a shot before starting the renderer. This example reads a range in the [Under the Arch](../examples/programs/cinema-arch.venom) timeline. Use the build, take and revision returned when recording your own run.
 
-```js
-const review = await call("sequence.sample", {
-  ...ctx.input.source, width:640, height:360, range:[336,352],
-  subjects:["oak-rider"], measures:["meshClearance","focus"], radius:0.15
-})
-return {artifact:review.artifact, measures:review.measures}
+```sh
+pe --session "$SID" sequence.sample --build "$BUILD" --revision "$REV" --take "$TAKE" --sequence valley \
+  --width 640 --height 360 --range '[336,352]' \
+  --subjects '["oak-rider"]' --measures '["meshClearance","focus"]' --radius 0.15
 ```
 
-Read `rows[].views[].clearance` from the result or its `artifact.read` payload. `contact.frame` gives the first hit along the straight segment connecting the previous and current camera centers. A cut starts a fresh segment. `minimumMeters` is the closest surface gap after subtracting the camera radius. `nearestSource` and `blockerSource` distinguish triangles, terrain and fallback bounds. The separate `nearPlane` reports what crosses the finite viewing rectangle at the current frame. Each subject's `sightLine` tests the ray to its animated anchor. A clear ray can coincide with partial occlusion elsewhere on the same subject. For silhouette coverage and pixel-level occluders, add `visibility` to an actual frame render.
+Read `rows[].views[].clearance` from the result or, if it is large, from its `artifact.read` payload. `contact.frame` gives the first hit along the straight segment connecting the previous and current camera centers. A cut starts a fresh segment. `minimumMeters` is the closest surface gap after subtracting the camera radius. `nearestSource` and `blockerSource` distinguish triangles, terrain and fallback bounds. The separate `nearPlane` reports what crosses the finite viewing rectangle at the current frame. Each subject's `sightLine` tests the ray to its animated anchor. A clear ray can coincide with partial occlusion elsewhere on the same subject. For silhouette coverage and pixel-level occluders, add `visibility` to an actual frame render.
 
 The host reads sealed scene pages and walks each finest available geometry hierarchy. Static props and Visuals use triangle trees shared across placements. The sphere sweeps consider faces, edges and vertices. Consistently oriented closed meshes up to 250,000 triangles also support interior tests. Open and nonmanifold surfaces remain two-sided. The review limits input to 256 MiB of pages and 1.6 million unique triangles. Keep `clearance` for a cheaper bounds-only check.
 
@@ -158,7 +151,7 @@ Run these against a matching native engine, web player and local Chromium. Add `
 | --- | --- |
 | Actor attachment | Six WebGPU frames each at 24 and 60 fps. The lamp socket moved 18.46 cm during a hold. Its absolute location agreed with independent forward kinematics within 0.00000018 m. Rendered emission centroids stayed within 2.83 pixels of the projected anchor. Motion differed from projection by at most 0.212 pixels. Out-of-order seeks, state hashes and event hashes agreed. |
 | Mesh geometry with open and blocked rays | The mesh sweep passed an opening incorrectly flagged by coarse bounds. The wall contact was frame 3.95, the rounded edge contact was 6.486266, and a near miss left 2.5 cm. Four ID passes contained 164, 792, 2,240 and zero visible target pixels. |
-| Four Banners collision | Replayed the separate camera paths from [cinema-review.psy](../examples/programs/cinema-review.psy) in a private copy of build `7370824ac42db53b494e`. The test covered 487,904 placed triangles in 69 instances. The arch proxy hit at 336.347, while its triangle surface hit at 336.751. The triangle near-plane test reported only the arch. A separate ray hit `tree_8` through frames 336–345, agreeing with the dominant occluder in the earlier [G11 masks](cinema.md#g11-acceptance-record). Its rest surface also intersected the deliberate camera sweep at frames 341, 342 and 345. All four queries retained one replay, state and event hash. |
+| Four Banners collision | Replayed the separate camera paths from [cinema-review.venom](../examples/programs/cinema-review.venom) in a private copy of build `7370824ac42db53b494e`. The test covered 487,904 placed triangles in 69 instances. The arch proxy hit at 336.347, while its triangle surface hit at 336.751. The triangle near-plane test reported only the arch. A separate ray hit `tree_8` through frames 336–345, agreeing with the dominant occluder in the earlier [G11 masks](cinema.md#g11-acceptance-record). Its rest surface also intersected the deliberate camera sweep at frames 341, 342 and 345. All four queries retained one replay, state and event hash. |
 
 The 189 signed-time check verified canonical OpenEXR attribute order on beauty and geometry passes. The 13-frame motion film exercised forward, fractional, reverse and held times, animated camera moves and cuts. Maximum vector error was 0.0078125 pixels. Extracting reverse frame 5 alone produced the same motion pixels and the same complete EXR SHA-256. Earlier builds could write two custom header attributes in either order. Sorting those attributes before sealing the file leaves compressed pixel data untouched. This does not imply that all radiance samples are identical across devices.
 

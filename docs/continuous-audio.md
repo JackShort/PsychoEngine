@@ -21,15 +21,24 @@ Supply the following `play.audio` object to `game.set`. The continuous source ha
 }
 ```
 
-With `play.sdk` version 1, an authored behavior can drive it directly.
+With `play.sdk` version 1, a game script can drive it directly.
 
-```js
-return {step(f) {
-  if (f.tick === 1) f.sound("motor", {instance:"tractor", offsetSamples:38})
-  if (f.tick === 42) f.soundParameter("rpm", 1, 213)
-  if (f.tick === 92) f.stopSound("tractor", 20)
-  return {state:{rpm:f.soundValue("rpm")}}
-}}
+```venom
+@derive(std.Json)
+pub struct State { pub rpm: f64 = 0.0 }
+
+@derive(std.Json)
+struct Start {
+    instance: str
+    offsetSamples: u32
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.tick == 1u32 { f.sound("motor", Start { instance: "tractor", offsetSamples: 38u32 }) }
+    if f.tick == 42u32 { f.sound_parameter("rpm", 1.0, 213u32) }
+    if f.tick == 92u32 { f.stop_sound("tractor", 20u32) }
+    s.rpm = f.sound_value("rpm") ?? 0.0
+}
 ```
 
 A tick contains 800 samples. Within a tick `offsetSamples` ranges from 0 to 799. A parameter update at sample s takes the previous ramp's exact value at s. It reaches its new target after `round(smoothMs × 48)` samples. Zero smoothing takes effect at s. The default scale is one and the default bias is zero. The compiler verifies that the entire declared parameter interval maps to a legal input range. Commands address global parameters and named voice instances independently.
@@ -61,7 +70,7 @@ A plugin of the build can offer DSP nodes. The Audio plugin has [six of them](..
 
 Before it compiles a graph, the engine replaces each such node by the plain nodes of its definition. Native rendering, the browser, films and `audio.render` all do that, so they play the same samples. No code of the plugin runs on the audio thread. The expanded graph may have 48 nodes. A node of a plugin that the build does not have is an error that names both.
 
-To offer nodes from your own crate, return a library from `SimPlugin::dsp_library`. Its format is that of [dsp.json](../plugins/audio/dsp.json): `version` 1 and `nodes` by name, each with `inputs`, `controls`, up to 24 body `nodes` and the `output`. A body refers to its inputs by name and to a control with `{"control":"level"}`. It must use every control, and it can use neither plugin nodes nor samples. See [PLUGINS.md](../PLUGINS.md) for the rest of the trait.
+To offer nodes from your own plugin, give the host a `pe_plugin.DspLibraryProvider`, as `dsp_library_provider` in [util.blood](../plugins/audio/src/util.blood) does. Its `lookup` returns the library for the id of the plugin. The format of a library is that of [dsp.json](../plugins/audio/dsp.json): `version` 1 and `nodes` by name, each with `inputs`, `controls`, up to 24 body `nodes` and the `output`. A body refers to its inputs by name and to a control with `{"control":"level"}`. It must use every control, and it can use neither plugin nodes nor samples. See [PLUGINS.md](../PLUGINS.md) for the rest of a plugin.
 
 ## Clock diagnostics
 
@@ -86,9 +95,10 @@ Browsers start sound only after a click, tap or key press. A menu's own sound sw
 - Use named starts for sustained sound. Automatic ambient and music beds, clip playback cursors and random seeking require finite sources.
 - The stream has its own bounded pool using `graphMix.voices` (1–4096, 64 by default). `limits` in the stream report shows the limits in use. Partitioned convolution `reverb` nodes (`ir` preset, procedural config, or bound WAV/stream) cost 12 units per sample and 8,192 delay frames, and `sample` nodes accept both PCM16 WAVs and block-streamed IMA-ADPCM/FLAC assets via a bounded two-block cache. [Voices that nobody hears](spatial-audio.md#voices-that-nobody-hears) take almost no time, but count towards the limit. Lower-priority voices can be stolen. Equal priority preserves the earlier voice. The stream report includes clipping, starts, stops, steals, drops, parameters and per-instance age.
 - The Wasm `SoundBank` offers `stream(json,frames)`, `streamBuses(json,frames)`, `resetStream()` and `streamInspect()`. Under [`graphMix.spatial`](spatial-audio.md#reverb) `streamBuses` returns ten stereo lanes a frame instead of five. Schedule absolute 48 kHz samples for a maximum of 4,096 outstanding commands. Render 1–4,096 frames at a time. Separate lanes are frame-major stereo pairs in music, ambient, effects, dialogue and UI order.
-- Live playback requires AudioWorklet on a secure origin, including localhost. It waits for sound activation. Film uses the same Rust stream in bounded offline packets routed directly to Web Audio buses. Device playback never enters authoritative simulation.
+- Live playback requires AudioWorklet on a secure origin, including localhost. It waits for sound activation. Film uses the same stream in bounded offline packets routed directly to Web Audio buses. Device playback never enters authoritative simulation.
 
 ```sh
-cargo test -p world audio::
+./scripts/with-env venom test --release packages/sound/src/graph_tests.blood
+./scripts/with-env venom test --release packages/sound/src/bank_parity_tests.blood
 python3 -B tests/plugins/audio.py --engine target/release/engine --client target/client --browser
 ```

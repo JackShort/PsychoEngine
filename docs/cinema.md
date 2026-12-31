@@ -8,7 +8,7 @@ See the [G11 acceptance record](#g11-acceptance-record) for the local Four Banne
 
 ## Current scope
 
-A local Rust worker runs the build's verified simulation and drives the engine's WebGPU renderer inside headless Chromium. Supported outputs are opaque RGB PNG, opaque RGBA beauty EXR, separate EXR passes and stereo PCM16 WAV. Each pass has its own file and checksum. The GPU must hold the full image. Readback stripes bound transfer size. Rendering a sequence with transparent backgrounds, multilayer EXRs or a resolution beyond the configured device limits requires additional work.
+A local native worker runs the build's verified simulation and drives the engine's WebGPU renderer inside headless Chromium. Supported outputs are opaque RGB PNG, opaque RGBA beauty EXR, separate EXR passes and stereo PCM16 WAV. Each pass has its own file and checksum. The GPU must hold the full image. Readback stripes bound transfer size. Rendering a sequence with transparent backgrounds, multilayer EXRs or a resolution beyond the configured device limits requires additional work.
 
 Camera direction includes lens and crop, a tracked focus plane, keyframed rails, automatic framing and cut-aware sampling. Visibility masks measure rasterized pixels. Use [actor direction and camera clearance](cinema-actors.md) to animate individual joints, layer clips, steer IK, aim at rig attachments or test camera paths against static mesh triangles. Driven and deformed surfaces still use bounds for geometric clearance. Free-form render graph nodes and independent controls for every atmospheric or reflection algorithm remain outside this implementation.
 
@@ -24,49 +24,47 @@ The [color and focus guide](grading.md) covers project grades, shot overrides an
 
 ## First shot
 
-Use the same operation names through the CLI, MCP or Psychoscript. Obtain a session with execute access to a project and its completed browser build. For direct MCP schemas, select the `sequence` and `film` domains with `engine mcp --session <id> --tools sequence,film`. Authoring a persistent timeline also requires editing access. The following Psychoscript body accepts a build and a recording, for example the inner `recording` object returned by `run.recording`. For a project with a saved route, replace `recording` with `take: "route-name"`.
+Use the same operation names through the CLI, MCP or a Venom script. Obtain a session with execute access to a project and its completed browser build. For direct MCP schemas, select the `sequence` and `film` domains with `pe mcp --session "$SID" --tools sequence,film`. Authoring a persistent timeline also requires editing access. Save this timeline as `arrival.json`.
 
-```js
-const source = {
-  build: ctx.input.build,
-  recording: ctx.input.recording,
-  sequence: {
-    version: 1,
-    title: "Arrival",
-    sensorMm: 36, aspect: [16, 9], fps: [24, 1], shutter: 180,
-    shots: [
-      { id: "follow", range: [0, 24], camera: "game" },
-      { id: "wide", range: [24, 48], tracks: {
-        eye: { interpolation: "cubic", keys: [
-          { frame: 24, value: [0, 3, 12] },
-          { frame: 48, value: [7, 5, 9] }
-        ] },
-        target: [0, 1, 0],
-        focalMm: 35, aperture: 4.0
-      } }
-    ]
-  }
+```json
+{
+  "version": 1,
+  "title": "Arrival",
+  "sensorMm": 36, "aspect": [16, 9], "fps": [24, 1], "shutter": 180,
+  "shots": [
+    { "id": "follow", "range": [0, 24], "camera": "game" },
+    { "id": "wide", "range": [24, 48], "tracks": {
+      "eye": { "interpolation": "cubic", "keys": [
+        { "frame": 24, "value": [0, 3, 12] },
+        { "frame": 48, "value": [7, 5, 9] }
+      ] },
+      "target": [0, 1, 0],
+      "focalMm": 35, "aperture": 4.0
+    } }
+  ]
 }
-const valid = await call("sequence.validate", source)
-const preview = await call("film.preview", {
-  ...source, frames: [0, 23, 24, 47],
-  contactSheet: { columns: 2, width: 320, labels: ["shot", "frame", "timecode"] },
-  requestKey: ctx.task + "/proof"
-})
-return { valid, source, artifact: preview.artifact, tiles: preview.tiles }
+```
+
+`BUILD` is the ID of the build and `RECORDING` the inner `recording` object that `run.recording` returns. For a project with a saved route, replace `--recording "$RECORDING"` with `--take route-name`.
+
+```sh
+pe --session "$SID" sequence.validate --build "$BUILD" --recording "$RECORDING" --sequence "$(cat arrival.json)"
+pe --session "$SID" film.preview --build "$BUILD" --recording "$RECORDING" --sequence "$(cat arrival.json)" \
+  --frames '[0,23,24,47]' --key arrival-proof \
+  --contact-sheet '{"columns":2,"width":320,"labels":["shot","frame","timecode"]}'
 ```
 
 This example assumes a take spanning at least two seconds and a subject near the origin. The first shot requires a scripted game and uses its recorded camera. Adapt the second shot's coordinates to the game. For a camera-only test, call `sequence.sample` with the same source and frame list. It runs on the CPU and does not open a GPU worker.
 
 Pin `revision` alongside `build` when reopening a project. With no explicit revision, the sequence and named take come from the current session head. The engine checks actor, lamp and camera references against that source and the sealed build. A reference that exists in the build alone can fail validation on a different branch. A camera-only revision may be newer than the game build.
 
-The command line accepts a JSON object on standard input, including the session and source. For example, `engine sequence.sample - < sample.json`. A stored sequence can be referenced by its name and revision instead of an inline object. Use `sequence.create` with `base`, `sequence`, `timeline` and a stable `requestKey`. Read it with `sequence.read`. Change it through `sequence.patch` on a new base revision. Keep the source revision explicit when comparing alternatives.
+The command line accepts a JSON object on standard input, including the session and source. For example, `pe sequence.sample - < sample.json`. A stored sequence can be referenced by its name and revision instead of an inline object. Use `sequence.create` with `base`, `sequence`, `timeline` and a stable `requestKey`. Read it with `sequence.read`. Change it through `sequence.patch` on a new base revision. Keep the source revision explicit when comparing alternatives.
 
 A multiplayer authority can provide the same film source. Ask `network.recording` for `lossless: true` and give `sequence.validate`, `sequence.sample`, `film.preview` or `film.plan` its `recordingText` alongside the original sealed build. Use one of `take`, `recording` or `recordingText`. Passing the exact text avoids a JavaScript conversion of a numeric token such as `1.0` to `1` that could otherwise change the command digest. New recordings never hold `1.0`, and the engine restores the spelling of an older player recording when that gives back its recorded digest, so only other sources need the exact text. The engine still verifies the entire replay.
 
-### Select a build in Psychoscript
+### Select a build
 
-`studio().film.sequence(shots, options)` and `film.shot(options)` retain the revision at construction. Without an explicit target, later scene edits leave these bound shots on that revision. Unbound `film.estimate` and `film.preview` use the current studio revision. An explicit `build` on either a shot or a call selects its own revision. Setting both `revision` and `build` asks the engine to verify the pair. A mismatch fails before rendering. `render.capture` and `render.sweep` follow the same rule for explicit builds. See the two-revision test.
+`film.direct` and `film.preview` use the current revision of the session unless you name a `revision` or a `build`. Later scene edits therefore change what the next call shows. To keep several calls on one state of the scene, give all of them the same `build`. `render.capture` and `render.sweep` follow the same rule for explicit builds.
 
 ## Time and tracks
 
@@ -128,20 +126,14 @@ A `contactSheet` accepts 1–8 columns, tile `width` from 128 to 720, up to 64 s
 
 ## Render a master
 
-The same source can be passed to any of the following operations in a second script. Leave long jobs in the engine's queue and collect them with `job.wait` from the host.
+The same source can be passed to the following operations. `PLAN` is the `id` that `film.plan` returns and `JOB` the `id` that `film.render` returns. Leave long jobs in the engine's queue and collect them with `job.wait`.
 
-```js
-const plan = await call("film.plan", {
-  ...ctx.input.source,
-  preset: "review",
-  graph: { id: "film-v1", stems: ["effects"] },
-  outputs: ["png", "exr", "wav"],
-  passes: ["direct", "indirect", "depth", "motion", "objectId"],
-  requestKey: ctx.task + "/plan"
-})
-if (!ctx.input.submit) return { plan }
-const job = await call("film.render", { plan: plan.id, requestKey: ctx.task + "/go" })
-return { plan, job }
+```sh
+pe --session "$SID" film.plan --build "$BUILD" --recording "$RECORDING" --sequence "$(cat arrival.json)" \
+  --preset review --graph '{"id":"film-v1","stems":["music"]}' --outputs '["png","exr","wav"]' \
+  --passes '["direct","indirect","depth","motion","objectId"]' --key arrival-plan
+pe --session "$SID" film.render --plan "$PLAN" --key arrival-render
+pe --session "$SID" job.wait --job "$JOB"
 ```
 
 Each mutating request takes its own key. Reuse a key for an identical retry only. The returned plan identifies the sealed build, source revision, input take, renderer and mixer hashes, output selection, settings and comparison tolerances. Plans live in `.engine/films/film_<digest>/`. A preview cannot be promoted or counted as a completed master. A read-only build and a new camera revision can share the same take.
@@ -210,34 +202,30 @@ The interface runs from tick 0, one frame per tick, and is drawn at the frame's 
 
 Use `film.audio` with a plan after its PCM receipt is committed. The operation checks both the WAV files and cue ledger before reading the samples. It works while image rendering is in progress. Choose a frame, frame list, range or shot and optionally a `stem` such as `effects`. The default stem is `master`.
 
-```js
-const scan = await call("film.audio", {
-  plan: ctx.input.plan, shot: "rail", view: "cues", cue: "hoof", limit: 8
-})
-return { first: scan.rows[0], count: scan.total, levels: scan.selection.pcm }
+```sh
+pe --session "$SID" film.audio --plan "$PLAN" --shot rail --view cues --cue hoof --limit 8
 ```
+
+The events are in `rows`, their number in `total` and the levels in `selection.pcm`.
 
 * In `view: "frames"`, the default, rows follow the requested order, including repeats. Each row covers `[startSample, endSample)` and reports channel peaks, RMS, signed stereo correlation, the first nonzero peak position and counts of full-scale integer codes. Correlation is the normalized stereo dot product and is null for a silent channel. An integer code at the limit may have come from rounding. The mixer's `clipped` count measures actual over-range components before quantization across the complete file.
 * In `view: "cues"`, rows follow trigger order. Each event appears once. `sample` locates the trigger in the film, `fileSample` in the selected WAV and `inFrame` within its frame. Each index counts stereo sample frames starting at zero. The trigger is the scheduled playback time. A recording may start with silence or a slow attack. The `cue` filter applies to event counts and cue rows. A stem selects the PCM being measured. All stems share the same event ledger.
 * The summary includes each selected frame once. Use `offset` and `limit` for pages of up to 64 rows, or `limit: 0` for summary alone. `preRollCues` counts triggers before the WAV origin. Their tails may still be audible. For a contiguous extract the mixer reconstructs earlier playback, evaluates the next gain key, and ranks footstep voices across the complete final 100 ms window before trimming to the requested samples.
 
-Run `examples/programs/cinema-cues.psy` with `input.plan` and optionally `input.shot`, `input.cue`, `input.offset` or `input.stem`. It checks the selected event against its PCM window. Set `input.images: true` to inspect the corresponding PNG once available.
+To check an event against its PCM window, ask for the `frame` of its row again without `view`. `startSample` plus the `inFrame` of the cue is its `sample`. `film.inspect` with the same `frame` and `channels: ["png"]` shows the corresponding PNG once available.
 
 ### Check a plan before starting or resuming
 
-`film.preflight` is a read-only check on a saved plan. In a script, ask for a summary before scheduling a long job. When a full UHD scan would exceed the script host's time budget, use a smaller frame selection or invoke the operation from CLI or MCP.
+`film.preflight` is a read-only check on a saved plan. Ask for a summary before scheduling a long job. In a script, a full UHD scan can exceed the time budget of the script host. Use a smaller frame selection there or invoke the operation from CLI or MCP.
 
-```js
-const plan = ctx.input.plan
-const ready = await call("film.preflight", { plan, verify: true, probe: true, limit: 0 })
-if (!ready.queueEligible) return { blockers: ready.blockers, queue: ready.queue,
-  changed: ready.dependencies.runtime.changedFiles, next: ready.recommendation }
-if (ready.hasManifest && ready.images.firstIncompleteFrame === null &&
-    (!ready.audio.required || ready.audio.filesVerified)) {
-  const audit = await call("film.verify", { plan })
-  if (audit.valid) return { plan, audit }
-}
-return await call("film.resume", { plan, requestKey: ctx.task + "/resume" })
+```sh
+pe --session "$SID" film.preflight --plan "$PLAN" --verify true --probe true --limit 0
+```
+
+If `queueEligible` is false, read `blockers`, `queue` and `dependencies`. If `images.firstIncompleteFrame` is null and `audio` is committed or not requested, `film.verify` tells whether the film is complete. Otherwise render what is missing:
+
+```sh
+pe --session "$SID" film.resume --plan "$PLAN" --key arrival-resume
 ```
 
 * `compatible` covers the engine version, sealed build, distribution flags on the pinned build revision, authoritative replay and exact renderer and mixer fingerprints. Check `blockers` and `dependencies` for a changed runtime, unavailable build or failed replay. Existing images remain readable when a runtime change prevents new renders.
@@ -261,16 +249,12 @@ Use `film.schedule` with `plan`, `frame` and an optional `channel` to reconstruc
 
 Before committing a new cut, use `film.diff` with an original `left` plan and proposed `right` plan. It returns half-open replacement ranges by pass, changed global settings, mix and stem invalidations, and whether delivery depends on an affected output. `replaceMovie: null` means a movie is unavailable or a partial selection cannot establish that the whole movie is still valid. Compare smaller selections if the target exceeds 1,024 frames or 131,072 combined samples. The result describes planned dependencies. Use the file verifier for actual file integrity.
 
-Use `film.metrics` for a fast scan of frame receipts during or after the job. It works without a GPU. For example, to find large changes in exposure-adjusted luminance and chart probe coverage over a shot, run this Psychoscript.
+Use `film.metrics` for a fast scan of frame receipts during or after the job. It works without a GPU. For example, to find large changes in exposure-adjusted luminance and chart probe coverage over a shot, run this command.
 
-```js
-return await call("film.metrics", {
-  plan: ctx.input.plan,
-  shot: ctx.input.shot,
-  fields: ["luminance", "lightChangeStops", "indirect", "/reports/beauty/irradiance/resolved/valid"],
-  test: { field: "lightChangeStops", op: "gt", value: 0.25 },
-  limit: 16
-})
+```sh
+pe --session "$SID" film.metrics --plan "$PLAN" --shot wide --limit 16 \
+  --fields '["luminance","lightChangeStops","indirect","/reports/beauty/irradiance/resolved/valid"]' \
+  --test '{"field":"lightChangeStops","op":"gt","value":0.25}'
 ```
 
 Each metric reports the sample count, first and last values, extrema with frame numbers, mean and missing count. `uncommitted` and `invalid` count unavailable receipts separately. An absent measurement is null. Measured zero remains zero. Fields may be JSON pointers to numeric or Boolean values in a receipt, where false and true measure as 0 and 1. The defaults include byte counts, sample count, clipping, exposure, mean linear luminance after exposure, peak linear RGB before exposure and mean irradiance before and after GI integration. `lightChangeStops` and `exposureChangeStops` are absolute changes in stops. They require positive values on consecutive selected frames and reset across cuts or gaps.
@@ -279,17 +263,15 @@ For a subject, pass its stable binding name in `subject`. The engine looks up th
 
 With `subject`, the default fields are `anchorX`, `anchorY`, `anchorDistancePx`, `motionPxPerSecond`, `headroom`, `minimumSafeMargin`, `occupiedFraction`, `depthMeters`, `focusErrorMeters`, `absoluteFocusErrorMeters`, `visibleFraction`, `visiblePixels` and `isolatedPixels`. For a plan with `depthOfField`, request `defocusPx`, `boundsDefocusPx` or `minimumFNumber` explicitly. Motion is the magnitude of the measured two-dimensional velocity. The three visibility fields need a preview that rendered masks. For example, to locate intervals with less than half of one rider's silhouette visible in a two-subject preview, use this call.
 
-```js
-return await call("film.metrics", {
-  plan: ctx.input.preview, subject: "oak-rider", shot: "rail",
-  fields: ["visibleFraction", "minimumSafeMargin", "absoluteFocusErrorMeters"],
-  test: { field: "visibleFraction", op: "lt", value: 0.5 }
-})
+```sh
+pe --session "$SID" film.metrics --plan "$PREVIEW" --subject oak-rider --shot rail \
+  --fields '["visibleFraction","minimumSafeMargin","absoluteFocusErrorMeters"]' \
+  --test '{"field":"visibleFraction","op":"lt","value":0.5}'
 ```
 
 A test accepts `lt`, `le`, `gt`, `ge`, `eq` or `ne`. `matches.ranges` lists the first 128 half-open intervals where the test passed, with `more` if truncated. Statistics count each distinct frame once in time order. Paged rows preserve the request order and duplicates. Use the returned `next` as `offset` or set `limit: 0` for the summary alone. Receipt scans check metadata. Use `film.verify` to detect deleted or changed media.
 
-Run `examples/programs/cinema-monitor.psy` with `input.plan` and optionally `input.shot` or `input.range`. It finds the first, minimum, maximum and last measured frames. Use `input.images: true` to generate an inspection sheet. It defaults to `lightChangeStops` and shows both sides of each change. Supply `input.field` to measure another signal and `input.channels` to select image passes. Pass `input.subject` to default to `visibleFraction` and optionally `input.viewShot` to pick a contributing shot.
+Run `examples/programs/cinema-monitor.venom` with `input.plan` and optionally `input.shot` or `input.range`. Its `summary` has the first, minimum, maximum and last measured frames. It defaults to `lightChangeStops`. Supply `input.field` to measure another signal. Pass `input.subject` to default to `visibleFraction` and optionally `input.viewShot` to pick a contributing shot. Give the frames to `film.inspect` for an inspection sheet, and with `lightChangeStops` also the frame before each one to see both sides of the change.
 
 Run `film.verify` with `plan`. Its counts and issues are meaningful for partial runs too. By default it checks up to three frames in parallel and reports issues in frame order. Use the host variable `ENGINE_CINEMA_VERIFY_THREADS` from 1 through 8 to set a different cap. A single frame can never start more than one checker. Then inspect committed files using `film.inspect` with `plan`, a selection of up to 64 frames, optional `channels` and `tileWidth`. Choose `png`, `beauty` or a pass name. The tool reads back actual files and validates channel storage, extent and color metadata. It emits a contact sheet and per-channel statistics, including linear luminance, extrema, coverage and integer ID counts where applicable. Use smaller groups when a sheet would exceed 8192 pixels per side or 16 megapixels.
 
@@ -301,13 +283,21 @@ When both plans have PNG frames of the same aspect ratio, add `sheet: true` to `
 
 Use `samplingSeed` on `film.plan`, `film.preview` or `film.direct`. Choose an integer from 0 through 4,294,967,295. Zero is a valid lock. Omitting the field retains the recording-integrity key of existing plans. A preview promotion inherits its seed and rejects a conflicting value.
 
-Run [cinema-sampling.psy](../examples/programs/cinema-sampling.psy) through `script.run` with `build`, `sequence` and an array `recordings` holding two values from `run.recording`. The program locks the seed to zero unless you supply one. Optional `frame` and `settings` choose the destination frame, dimensions and optical sampling. The result lists both plan IDs, takes, first film shifts and full schedule digests. It does not start a renderer.
+To see that two recordings of one build get the same sampling, plan both with one seed and compare their schedules. `FIRST` and `SECOND` are two recordings from `run.recording`, and `PLAN` is the `id` of one plan. This does not start a renderer.
+
+```sh
+pe --session "$SID" film.plan --build "$BUILD" --recording "$FIRST" --sequence "$(cat arrival.json)" \
+  --preset preview --temporal 3 --spatial 1 --sampling-seed 0 --key seed-first
+pe --session "$SID" film.plan --build "$BUILD" --recording "$SECOND" --sequence "$(cat arrival.json)" \
+  --preset preview --temporal 3 --spatial 1 --sampling-seed 0 --key seed-second
+pe --session "$SID" film.schedule --plan "$PLAN" --frame 3 --limit 1
+```
 
 With an explicit seed the rotation depends on the seed, shot ID and absolute destination frame. A different command label, idle suffix, package lock or transfer stripe cannot change that pattern. The four digit-reversed sequences use bases 2 and 3 for the image plane and 5 and 7 for the pupil. The shutter time, weights and simulation seed do not change. At one total sample the camera stays centered. A geometric pass such as depth uses the dominant central view independently of jitter.
 
 The plan, preflight, schedule, manifest and verification expose `samplingSeed` and `sampling.mode`. In a signed explicit frame, `sample.sampling.views` lists each shot and resolved rotation. The numeric `seed` on a shutter sample is this derived value. Take integrity, replay hashes, build and command receipts stay attached to their respective plans. Two different takes may have identical sampled cameras and pixels while `film.compare.sameTake` and its strict top-level `match` remain false. Use `rows[].channels.png.sameSchedule` and `equalPixels` to inspect the camera and image comparisons separately.
 
-The 189 sampling check used a static striped scene with a future command renamed from `shotA` to `shotB`. With seed zero, all three subframe cameras and all 122,880 decoded RGB values matched across a queued render and a separate preview. Extending the recording by one idle tick also retained the same schedule. Changing only the seed moved image edges by subpixel amounts. The largest RGB8 difference was 124 levels and depth stayed identical. The two takes retained distinct provenance. CLI, MCP and Psychoscript all exercised the lock.
+The 189 sampling check used a static striped scene with a future command renamed from `shotA` to `shotB`. With seed zero, all three subframe cameras and all 122,880 decoded RGB values matched across a queued render and a separate preview. Extending the recording by one idle tick also retained the same schedule. Changing only the seed moved image edges by subpixel amounts. The largest RGB8 difference was 124 levels and depth stayed identical. The two takes retained distinct provenance. CLI, MCP and a script all exercised the lock.
 
 The backward-compatibility check used the 189 host on five plans created by host 187 without `samplingSeed`. All 203 checked files and 18 sampled channel schedules matched their receipts. Recreating a 13-frame plan with the original player and inputs yielded the same plan ID byte for byte.
 
@@ -361,17 +351,13 @@ A checkpoint belongs to one build of the engine, one version of the game, one se
 
 Set a local free-space reserve in whole GiB with `ENGINE_CINEMA_RESERVE_GIB`, default 1. At UHD keep additional room for the readback buffer, temporary writes and platform swap. For timing tests `ENGINE_CINEMA_DELAY_MS` can add up to 250 milliseconds per sample without changing frame times. Resolution, geometry, take length, GPU limits and readback all affect throughput.
 
-These checks use a private Periastron workspace. Set `CINEMA_BUILD` to reuse a particular local build, `ENGINE_BIN` for a different worker executable, and `CINEMA_REPORT` to retain the result. The CPU check drives the public CLI, `examples/programs/cinema-check.psy` and MCP with `--tools sequence,film`. The browser check also renders a scripted actor override, checks a rational frame clock and all pass formats, verifies local sound and a separate stem, compares a one-frame stereo extract across a gain ramp with the same samples in the full mix, temporarily withholds one test pass, resumes, compares an isolated frame and exercises an unavailable encoder. Its generated private timeline makes the repair test independent of a user's masters. For a short delivery preflight, `--uhd-codec` renders four 3840 × 2160 frames with one sample each, delivers an MP4 at full size and a 1280 × 720 WebM, then checks both decoded copies against the original audio clock.
+For a short check, run `examples/programs/cinema-check.venom` through `script.run` with `input.build` in a session of the Periastron project. It validates a four-frame timeline at a rational frame rate and samples its cameras on the CPU. Set `input.preview: true` to render the frames as well.
 
 An interruption test, since removed, cancelled a private four-frame job during the third pass, checked its first two staged passes through MCP and damaged one staged image without changing its size. Resume kept the intact beauty files and PCM without rewriting them, and a changed renderer was identified before launch.
 
-For the Four Banners acceptance film, run `examples/programs/cinema-arch.psy` with `input.build` in a private workspace. Preserve the returned `source`. Run `cinema-sheet.psy` with `input.source`, then `cinema-review.psy` with the same source, `input.masks: true` and `input.renderRail: true` for the ordered cut samples, separate camera revisions, visibility, collision and fit tests. Return to the original source for `cinema-render.psy`. Without `input.queue: true` that program only creates the full 24-second UHD plan.
+The programs of the Four Banners acceptance film are in `examples/programs`: `cinema-arch.venom` has its timeline, `cinema-sheet.venom` the ordered cut samples, `cinema-review.venom` the visibility, collision and fit tests, and `cinema-render.venom` the full 24-second UHD plan. They are written for the Four Banners project, which is not in the repository.
 
-The fixture runner drives those same programs from a private session. Start with planning or inspection. The last command launches a complete offline job.
-
-Use `CINEMA_PROJECT`, `CINEMA_REVISION` and `CINEMA_BUILD` together to target a particular project snapshot. The fixture uses a new camera and take ID for each run. Preview checks 192 two-subject rail frames, an infeasible variation, a controlled obstruction and a separate collision. It decodes the masks and checks the original sheet and repeated time samples. Each run writes its output under `target/cinema-arch/`. The browser check writes `preview.html` and the master adds `index.html` for local review. Use `CINEMA_REPORT` for an extra report copy.
-
-The master test is resource intensive. At 3840 × 2160 it renders 576 full frames, each with 32 subframe samples per integrated pass, plus independent frames for comparison. Budget hours of GPU time and tens of GiB of free storage in addition to the worker reserve and system swap. The test cancels after frame 351, moves one earlier pass aside within the test workspace, checks the incomplete plan and requests repair. It verifies all filenames, ledgers, event and camera timing, paired frames, linear passes, the stereo WAV and a decoded viewing copy. Choose `--mp4` or `--webm` for movie delivery. The MCP check resubmits the original request key and verifies that the engine returns the original job and receipt. It also samples repeated frames and audits the first cut. The final check simulates a missing external encoder and opens the master again.
+The master is resource intensive. At 3840 × 2160 it renders 576 full frames, each with 32 subframe samples per integrated pass, plus independent frames for comparison. Budget hours of GPU time and tens of GiB of free storage in addition to the worker reserve and system swap.
 
 ## G11 acceptance record
 
@@ -379,7 +365,7 @@ The master test is resource intensive. At 3840 × 2160 it renders 576 full frame
 
 | Check | Observed result |
 | --- | --- |
-| Direction | The [Psychoscript programs](../examples/programs/cinema-arch.psy) ran through the public CLI. The MCP retry returned the original job and receipt. Two evaluations of frame 364 around a seek to frame 143 returned the same pose. All eight preview samples matched the master's pose and clock, including both sides of each cut. The preview queued zero master jobs. |
+| Direction | The [programs](../examples/programs/cinema-arch.venom) ran through the public CLI. The MCP retry returned the original job and receipt. Two evaluations of frame 364 around a seek to frame 143 returned the same pose. All eight preview samples matched the master's pose and clock, including both sides of each cut. The preview queued zero master jobs. |
 | Separate camera revision | Both riders fit the requested 5% safe rectangle at 50 mm for all 192 frames at 640 × 360. Constraining the rail produced 192 infeasible frames. The worker decoded 400 paired masks. A green standard reduced the companion's visible silhouette to 11.6% at frame 185. Framing alone does not guarantee visibility. |
 | Deliberate obstruction | The masks showed that `tree_8` obscured part or all of the rider in 336, 347). It was the dominant occluder in [336, 346). A separate camera collision test reported contact with the arch proxy near frame 336.35. The final master used the original camera revision. |
 | Images | 576 PNGs at 3840 × 2160 and 24 fps. Each frame also has linear half-float beauty, direct and indirect EXRs. The two diffuse passes precede atmospheric and display effects. The verifier checked 2,889 files totaling 48,153,069,925 bytes. |
@@ -413,12 +399,12 @@ A new engine, player, camera or build changes the plan fingerprint. Compare the 
 
 Repeat audits used three subsequent CLI builds against the original production. They verified the same 3,747 files totaling 48,259,739,879 bytes across four plans and independently replayed all 1,441 authoritative states with zero differences. The master accounted for 2,889 files. The other plans supplied the 192-frame two-rider rail, 16-frame obstruction test and eight cut samples. The audit decoded 400 paired masks again. Both riders met the 5% framing margin, all 192 constrained frames reported an infeasible fit, and the shot comparison matched all eight original poses. It also checked 154 timed hoof cues in the rail, played both original viewing copies and checked the 25 local review links.
 
-The original private job records show interruptions after 91, 111 and 352 complete frames. The last resume retained 351 frames and the existing audio. It generated 225 frames and 673 passes including the single withheld indirect pass. A separate four-frame Periastron test exercised current queue, repair, CLI, MCP, Psychoscript, MP4 and WebM delivery without changing the original UHD frames. Each movie decoded to four frames and 8,008 stereo sample frames.
+The original private job records show interruptions after 91, 111 and 352 complete frames. The last resume retained 351 frames and the existing audio. It generated 225 frames and 673 passes including the single withheld indirect pass. A separate four-frame Periastron test exercised current queue, repair, CLI, MCP, scripts, MP4 and WebM delivery without changing the original UHD frames. Each movie decoded to four frames and 8,008 stereo sample frames.
 
 The audit script has since been removed. A verified archive remains readable when its original worker is unavailable. Repairing missing media still requires the matching renderer and mixer fingerprints.
 
 ### Pass-level repair on a later worker
 
-A later release host ran the interruption test on a Periastron build. The GPU probe attested 12 simulation states. The job stopped while rendering indirect light on frame zero. MCP saw two staged passes and zero committed frames. A one-byte change to the direct pass left its size intact. The SHA-256 scan identified the changed file. Psychoscript called `film.preflight` and `film.resume` in one program. The worker reused the beauty pass and all 8,008 PCM sample frames, rendered the remaining 15 passes and verified all four frames. A separate render with a different stripe height matched the decoded PNG, linear beauty and direct pixels exactly on that device.
+A later release host ran the interruption test on a Periastron build. The GPU probe attested 12 simulation states. The job stopped while rendering indirect light on frame zero. MCP saw two staged passes and zero committed frames. A one-byte change to the direct pass left its size intact. The SHA-256 scan identified the changed file. A script called `film.preflight` and `film.resume` in one program. The worker reused the beauty pass and all 8,008 PCM sample frames, rendered the remaining 15 passes and verified all four frames. A separate render with a different stripe height matched the decoded PNG, linear beauty and direct pixels exactly on that device.
 
 The same host sampled the archived Four Banners frames `[364, 143, 364]`. It checked all six distinct pass schedules, 185,925,307 image bytes, 1,441 replay states and the original mix. The preflight identified changed worker files and marked the plan ineligible for repair with the new runtime. It left the original manifest untouched. This compatibility check used no GPU worker for the archive.

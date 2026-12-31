@@ -5,48 +5,32 @@ Plants that live. Each plant is a plot with a species, an age and its share of l
 ## Use it
 
 - `vegetation.configure` turns the plugin on for a project and `vegetation.clear` removes it. `vegetation.create` resolves the recipe of a species or a biome, and `vegetation.compile` turns it into a growth profile or a scatter of plants. `vegetation.site` tells how well a place suits each kind of plant.
-- Every command is listed by `engine api`. `sdk.types` lists the methods of the game script with their arguments.
-- In the game script, `f.plugin("vegetation").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
+- Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
+- In the game script, `f.plugin("vegetation")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
 ## Examples
 
-- [use.psy](examples/use.psy) plants one oak and reads its plot.
-- [grove.psy](examples/grove.psy) builds four species and lets a clearing pass through the seasons.
+- [use.venom](examples/use.venom) plants one oak and reads its plot.
 
-Run `use.psy` with `script.run` in a blank project. The others are whole scenes. This builds one, plays its routes and opens a preview.
-
-```sh
-./scripts/with-env python3 scripts/author.py plugins/vegetation/examples/grove.psy --out target/scene --preview
-```
+Run it with `script.run` in a blank project.
 
 ## Build the model of a plant
 
-[plants.psy](examples/lib/plants.psy) is a library that turns a recipe into a model. Put its text before your program, or write `// @use plants` when you build with `scripts/author.py`.
+A recipe describes a species. It is not a model yet. This program reads one and samples the size of the plant by age.
 
-```js
-const {source}=await call("vegetation.create",{preset:"valley-oak",patch:{bark:{map:null},leaves:{map:null}}})
-const plant=vegetation.generate(source,{age:.5,variant:2,detail:.5,slope:[.12,-.06],light:[.4,1,.2],
-  obstacles:[{min:[3,0,-4],max:[7,9,4]}]})
-const made=await vegetation.prepare(plant,{base:ctx.revision,id:"oak"})
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[
+      {"op":"vegetation.create","args":{"preset":"valley-oak","patch":{"bark":{"map":null},"leaves":{"map":null}}}},
+      {"op":"vegetation.sample","args":{"source":"$last.source"}}
+    ],"return":"$last"}"#)
+}
 ```
 
-`made.refs` has a `visual` for the wood, the crown and the flowers. The patch asks for plain colors. To use textures, keep the names in `map` and pass `surfaces` to `prepare`: a map from each name to a surface of the project. Large trees at full `detail` need more steps than `script.run` allows. Lower `detail` or use `script.submit`.
+The patch asks for plain colors. `samples.growth` has the length of the stem and the radius of the trunk and the crown in metres for each age, where `age` goes from 0 to 1. `season` has the leaves and flowers for each day. The same species, seed and variant always give the same plant.
 
-Positions use metres. An angle with the suffix `Deg` uses degrees. `slope` is the fall of the ground along X and Z. Each obstacle is a box that branches must avoid. `age` goes from 0 to 1. `vegetation.summary(plant)` returns the size, the wind joints, the trunk collider and the mesh cost. The same species, seed and variant always give the same plant.
-
-### Conifer branch tips
-
-Use the optional `needles` leaf shape on a conifer for hanging side sprays with a short upward turn at the end of each bough. The last card's centre vein crosses the branch tip. Its width scales down toward the upper crown. The same recipe with `shape:"frond"` retains the original fan arrangement. The spruce preset still uses that arrangement.
-
-The option shares the existing frond material, wind rig, collision shapes and growth profile. An exclusion can prevent a spray from fitting. The generator skips that spray.
-
-At two requested sprays per branch, the generator adds one more to retain both side sprays and a tip. Other counts retain the requested number. A two-spray spruce can therefore cost more triangles at low detail. Camera inspection is still needed to assess alpha coverage and simplified geometry.
-
-### Close detail
-
-Use `premium:true` at detail 0.75 or higher for shaped tree collars and curled broadleaf sprays. The default is `premium:false` and detail 1. For upright stems, the lowest rim is clamped to at least 9% of the local stem radius below the supplied ground plane at all detail levels. This adds no vertices or triangles. Pass a local slope for individual sloping sites. A model shared across different terrain samples has one ground plane.
-
-A collar samples the stem surface and follows the bark coordinates into the branch. The root flare follows the original paths on eligible single stems. Tight attachments and short roots fall back to the simpler geometry. Supplied obstacles disable this extra shaping to respect swept clearances. A tilted base still extends down to the local ground when close detail is requested. If that extension or the trunk is obstructed, generation rejects the build. The generator retains the same seed streams, branches, wind rig, leaf anchors and collision proxies between the two detail choices.
+Any model of a tree works for the picture. Make one with `model.build` or import one with `asset.import`, and scale it by the sampled size. `vegetation.compile` turns the recipe into the growth profile of living plots.
 
 ## Live plots
 

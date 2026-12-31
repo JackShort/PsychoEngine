@@ -12,16 +12,20 @@ Turn a recording into a loop, design a new instrument, compare two clips on one 
 
 This program renders a glass chord. Run it with `script.run`. The project does not change.
 
-```js
-const recipe = (await call("audio.describe",{})).examples.generated
-const check = await call("audio.validate",{args:recipe})
-const take = await call("audio.edit",{args:recipe,includeBase64:true})
-return {plan:check.plan, metrics:take.report.after, wav:take.products.result.base64}
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[
+      {"op":"audio.describe","args":{}},
+      {"op":"audio.validate","args":{"args":"$calls.0.examples.generated"}},
+      {"op":"audio.edit","args":{"args":"$calls.0.examples.generated","includeBase64":true}}
+    ],"return":{"plan":"$calls.1.plan","metrics":"$calls.2.report.after","wav":"$calls.2.products.result.base64"}}"#)
+}
 ```
 
-`products.result` is the stereo WAV. `waveform` and `spectrogram` are PNGs, `source` is the complete recipe and `before` is the dry chord. Without `includeBase64` each product only has its type, size and SHA-256. The recipe is [chord.json](examples/chord.json).
+The product `result` is the stereo WAV. `waveform` and `spectrogram` are PNGs, `source` is the complete recipe and `before` is the dry chord. Without `includeBase64` each product only has its type, size and SHA-256. The recipe is [chord.json](examples/chord.json).
 
-[hall.psy](examples/hall.psy) is a whole example with a game: a walk from a street into a hall with music. Run it with `script.run` in a blank project.
+[Install a score](arrangements.md#install-a-score) shows a whole example with a game: a walk from a street into a hall with music.
 
 `audio.configure` sets the mix rules, music and rooms that the plugin applies by itself while the game runs, and `audio.clear` removes them.
 

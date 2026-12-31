@@ -21,17 +21,15 @@ For first import the same option belongs in `settings.clustered.nearSupportKiB`.
 
 Use `canopySupportKiB` on a prepared mixed prototype when the camera can see gaps between branches or through the crown from above. The default is zero. For example, this request keeps other options and allows up to 8 KiB of extra source geometry across all copies of that tree.
 
-```js
-const base = ctx.revision
-const id = ctx.input.id
-const {asset} = await call("asset.inspect", {id, revision:base, verify:true})
-const old = asset.settings?.clustered
-const keep = old && typeof old === "object" ? old : {}
-return await call("models.refinement", {
-  base, id, digest:asset.digest, mode:"on",
-  settings:{...keep, canopySupportKiB:8},
-  requestKey:ctx.task+"/branches"
-})
+```venom
+@deterministic
+pub fn run(_s: str, _i: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[
+  {"op":"asset.inspect","args":{"id":"$input.id","revision":"$revision","verify":true}},
+  {"op":"models.refinement","args":{"base":"$revision","id":"$input.id","digest":"$calls.0.asset.digest","mode":"on",
+    "settings":{"$spread":"$calls.0.asset.settings.clustered","canopySupportKiB":8},"requestKey":"$task/branches"}}
+]}"#)
+}
 ```
 
 The option accepts an integer from 0 through 8. At import, set `settings.clustered.canopySupportKiB`. For an existing asset, save and rebuild after changing the option. The receipt confirms the requested policy. Actual selection depends on the geometry, surface permissions and remaining space.
@@ -42,15 +40,13 @@ The cooker uses the existing dense canopy survey. It needs one masked layer, a r
 
 For a verified leaf cutout surface, `mode:"on"` accepts exactly one setting, `nearSupportKiB`. The sheet must carry both the alpha and leaves flags in every prepared level. A procedural mesh that reads its fallback policy from this sheet can consume the request. Other uses of the texture are unaffected. The command never re-encodes the sheet.
 
-```js
-const id = ctx.input.id
-const base = ctx.revision
-const {asset} = await call("asset.inspect", {id, revision:base, verify:true})
-return await call("models.refinement", {
-  base, id, digest:asset.digest, mode:"on",
-  settings:{nearSupportKiB:4}, requestKey:ctx.task+"/canopy"
-})
+```sh
+pe --session "$SID" asset.inspect --id "$ID" --revision "$REV" --verify true
+pe --session "$SID" models.refinement --base "$REV" --id "$ID" --digest "$DIGEST" --mode on \
+  --settings '{"nearSupportKiB":4}' --key canopy
 ```
+
+`REV` is the `revision` of `session.attach`, and `DIGEST` is `asset.digest` in the first answer.
 
 Use `mode:"off"` to disable the extra faces and `mode:"auto"` to remove the project override. Either operation omits `settings`. The receipt reports the effective value, including a default inherited from the import recipe.
 

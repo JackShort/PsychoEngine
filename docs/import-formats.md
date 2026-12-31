@@ -8,15 +8,13 @@ Every reader works on bytes already in memory. It opens no host path or URL, bou
 
 Import a bare `.obj`, or a ZIP holding the OBJ, its `.mtl` libraries and their textures. A ZIP is the only way to bring materials with maps, since a bare file cannot reach its library.
 
-```js
-const result = await call("asset.import", {
-  base:ctx.revision, id:"crate", path:"assets/source/crate.zip",
-  author:ctx.input.author, license:ctx.input.license,
-  distribute:ctx.input.distribute, requestKey:"crate-source",
-  settings:{file:"crate/crate.obj", metresPerUnit:0.01, up:"Z", pivot:"floor"}
-})
-return result.details.report
+```sh
+pe --session "$SID" asset.import --base "$REV" --id crate --path assets/source/crate.zip \
+  --author "Studio" --license "CC0-1.0" --distribute true --key crate-source \
+  --settings '{"file":"crate/crate.obj","metresPerUnit":0.01,"up":"Z","pivot":"floor"}'
 ```
+
+`REV` is the `revision` of `session.attach`. The file has to be in the project's `assets/` folder. Read `details.report` in the answer.
 
 An OBJ carries no unit or up axis. The importer assumes metres and Y up. Set `metresPerUnit` and `up` when the exporter used another convention. When a ZIP holds a GLB, glTF or FBX beside an OBJ copy, the importer keeps choosing the GLB, glTF or FBX. Name the OBJ in `settings.file` to select it.
 
@@ -40,7 +38,7 @@ Lines, points, curves and free-form surfaces are skipped with a warning. Specula
 Limits: 1 MiB per logical line, 200 million entries per `v`, `vt` and `vn` list, 4,096 objects and groups, and the shared limits of 100 million triangles and 200 million vertices. Errors name the line, for example `OBJ line 812: face index 9 is outside the 8 elements defined so far`.
 
 ```sh
-cargo test --locked -p engine --lib model::pipeline::tests::obj
+./scripts/with-env venom test --release plugins/importers/src/importers_tests.blood
 ```
 
 ## Compressed and quantized glTF
@@ -55,25 +53,23 @@ A GLB or glTF that uses any of these extensions is expanded in memory before the
 
 Not supported: Draco point clouds and triangle strips, sparse accessors with integer geometry, and `KHR_meshopt_compression`. A file that marks another unsupported extension as required is still rejected by name.
 
-The meshopt decoders are the ones in the bundled meshoptimizer library. Draco streams decode with the pure-Rust `draco-core` crate under explicit ceilings: the shared triangle and vertex budgets, and 384 MiB for all buffers of one file after expansion. Stride, count, mode and filter are checked before a decoder runs. A stream that fails to decode reports its buffer view or its mesh and primitive.
+The decoders are `plugins/importers/src/meshopt_codec.blood` and `plugins/importers/src/draco.blood`. They work under explicit ceilings: the shared triangle and vertex budgets, and 384 MiB for all buffers of one file after expansion. Stride, count, mode and filter are checked before a decoder runs. A stream that fails to decode reports its buffer view or its mesh and primitive.
 
 ```sh
-cargo test --locked -p engine --lib model::pipeline::tests::compressed
+./scripts/with-env venom test --release plugins/importers/src/gltf_expand_tests.blood
 ```
 
 ## Universal Scene Description
 
 Import a `.usda` text layer, a `.usdc` binary crate, a `.usd` file holding either, a `.usdz` package, or a ZIP holding layers and their textures. A package's root is its first member. A ZIP with several layers needs `settings.file`.
 
-```js
-const result = await call("asset.import", {
-  id: "kiosk", path: "assets/kiosk.usdz",
-  author: "Studio", license: "CC-BY-4.0", distribute: true,
-  settings: { fitHeight: 2.4, clips: ["Wave"] }
-});
+```sh
+pe --session "$SID" asset.import --base "$REV" --id kiosk --path assets/kiosk.usdz \
+  --author "Studio" --license "CC-BY-4.0" --distribute true --key import-kiosk \
+  --settings '{"fitHeight":2.4,"clips":["Wave"]}'
 ```
 
-USD is a large format. The [`openusd`](https://crates.io/crates/openusd) crate parses the layers and composes them, and the importer reads this subset of the composed stage:
+USD is a large format. The importer (`plugins/importers/src/usd*.blood`) parses the layers, composes them and reads this subset of the composed stage:
 
 | Area | Read | Left out |
 |---|---|---|
@@ -89,15 +85,13 @@ Texture files resolve against the layer that names them, then by the usual archi
 
 Limits: 64 layers and 256 MiB of them per archive, 64 MiB per text layer, 256 layers in one composed layer stack, 65,536 composed prims nested at most 64 deep, 4,096 nodes and joints together, 1,024 materials and 1,024 subsets per mesh, and the shared triangle, vertex, key and clip budgets. Before a binary crate is opened its header, section table and every value are checked: versions 0.4 to 0.12, at most 1,048,576 entries in a table, 256 MiB for one decoded array and 256 MiB for all samples of one attribute. A count that exceeds these is refused before anything is allocated for it. USD composes a sublayer once for every path that reaches it, so in an archive of several layers each layer stack is counted that way before the stage is composed. The text parser stops at 256 nested prims or dictionaries and runs on its own stack. A parse error is reported as one line without an excerpt of the file.
 
-The `openusd` crate is MIT licensed and carries OpenUSD schema definitions under the Tomorrow Open Source Technology License 1.0, whose text and notice are in its archive. [Third-party inventory](release-licenses.md) lists it for review.
-
 ```sh
-cargo test --locked -p engine --lib model::pipeline::tests::usd
+./scripts/with-env venom test --release plugins/importers/src/importers_tests.blood
 ```
 
 ## KTX2 and Basis Universal textures
 
-A `.ktx2` file is accepted wherever a PNG, JPEG, TGA or WebP texture is: as a named surface, as a map in a ZIP, as an FBX, OBJ or USD material texture, and as a glTF image. Only the base level is decoded, to RGBA8. It then follows the ordinary path through `crates/art`, so the cooked tiles, sizes and budgets are the same as for a PNG of the same pixels.
+A `.ktx2` file is accepted wherever a PNG, JPEG, TGA or WebP texture is: as a named surface, as a map in a ZIP, as an FBX, OBJ or USD material texture, and as a glTF image. Only the base level is decoded, to RGBA8. It then follows the ordinary path through `packages/art`, so the cooked tiles, sizes and budgets are the same as for a PNG of the same pixels.
 
 | Content | Support |
 |---|---|
@@ -110,23 +104,20 @@ Colour values keep the encoding they were stored with, as they do for PNG, so th
 
 Not supported: mip levels other than the base, array, cube and 3D textures, video, float and packed formats, GPU block formats stored directly (BC1 to BC7, ETC2, ASTC), UASTC HDR and the newer Basis codecs, and KTX version 1. Each is rejected by name, for example `unsupported KTX2 texture: ... (vkFormat 145)`. A bare `.basis` file is not a texture source either: a named surface refuses it with the list of accepted formats. Give the same data a KTX2 container instead, for example with `basisu -ktx2`.
 
-Limits: 8,192 texels per edge, 14 levels in the index and 256 MiB of decoded pixels. Every offset and length in the header, level index, data format descriptor and metadata must lie inside the file, and a level must have exactly the size its dimensions imply before and after inflation. Basis Universal data decodes with the pure-Rust `basisu` crate, Zstandard with `ruzstd`.
+Limits: 8,192 texels per edge, 14 levels in the index and 256 MiB of decoded pixels. Every offset and length in the header, level index, data format descriptor and metadata must lie inside the file, and a level must have exactly the size its dimensions imply before and after inflation. `plugins/importers/src/basisu.blood` decodes Basis Universal data and `plugins/importers/src/zstd.blood` Zstandard.
 
 ```sh
-cargo test --locked -p engine --lib ktx
+./scripts/with-env venom test --release plugins/importers/src/ktx_tests.blood
 ```
 
 ## Streamed long audio
 
 The player decodes a sound imported whole into memory before it plays: a minute of 48 kHz stereo takes 22 MiB. A project can limit such files in `game.budgets.assets`. For long music, dialogue, ambience or high-fidelity recordings, import with `settings.stream:true` on `asset.import`, `media.import` or `fab.import` (lifting the 90-second whole-sound trim cap on `media.import` and `fab.import`). The file is decoded in independent blocks at import and again at playback, and is never held as whole PCM on either side.
 
-```js
-const result = await call("asset.import", {
-  base:ctx.revision, id:"theme", path:"assets/theme.flac",
-  author:"Composer", license:"Commissioned work", distribute:true,
-  settings:{stream:true, codec:"flac"}
-})
-return result.result.report
+```sh
+pe --session "$SID" asset.import --base "$REV" --id theme --path assets/theme.flac \
+  --author "Composer" --license "Commissioned work" --distribute true --key import-theme \
+  --settings '{"stream":true,"codec":"flac"}'
 ```
 
 A streamed asset works uniformly across `play.audio`: as looping `music` / `ambient` beds, one-shot `cues`, [sound cursors](sound-cursors.md), procedural graph `sample` nodes (finite or continuous), and imported convolution `reverb` impulse responses.
@@ -135,23 +126,19 @@ A streamed asset works uniformly across `play.audio`: as looping `music` / `ambi
 |---|---|
 | Import | The source is a WAV, FLAC, Ogg Vorbis or MP3 file of up to 1 GiB, with 1 to 8 channels at 8 to 96 kHz. Sources with more than two channels (such as quad, 5.1 or 7.1) fold deterministically to stereo (or mono with `settings.mono:true`) using ITU-R BS.775 speaker weights normalized by the largest channel sum to prevent clipping. `settings.start` and `settings.seconds` (up to 3,600 s) select a span, `settings.gain` (0 to 8) scales it and `settings.codec` selects `"adpcm"` (default, alias `"ima-adpcm"`) or lossless `"flac"`. |
 | Storage | Both codecs keep asset format `wav` and export as `audio/<id>.wav` with sealed `settings.stream` metadata. `"adpcm"` stores 4-bit IMA ADPCM in 2,041-frame independent blocks (~4:1 compression, 30–46 dB SNR). `"flac"` stores standard RFC 9639 lossless 16-bit FLAC with a `SEEKTABLE` and 2,048-frame independent blocks (~1.6–3× compression, bit-exact 16-bit lossless / >96 dB SNR). |
-| Playback | The player fetches the file once, checks its length and SHA-256 against the build manifest and keeps only the encoded bytes resident. In `web/audio.mjs`, looping beds, finite one-shot cues and seeking sound cursors decode half-second windows ahead of the device clock with 64-frame complementary overlap ramps. In `crates/world/src/audio` (native and Wasm `SoundBank`), graph `sample` nodes use a bounded 2-block LRU cache (`<= 16 KiB` decoded) for sample-identical interpolation across block boundaries. |
+| Playback | The player fetches the file once, checks its length and SHA-256 against the build manifest and keeps only the encoded bytes resident. In `web/audio.mjs`, looping beds, finite one-shot cues and seeking sound cursors decode half-second windows ahead of the device clock with 64-frame complementary overlap ramps. In `packages/sound` (native and Wasm `SoundBank`), graph `sample` nodes use a bounded 2-block LRU cache (`<= 16 KiB` decoded) for sample-identical interpolation across block boundaries. |
 
 The report gives `codec`, `rate`, `channels`, `frames`, `seconds`, `blocks`, `encodedBytes`, `sourceBytes`, `peakBeforeClipping`, and `sourceChannels` / `folded:true` when a multi-channel source was folded down. `audio.inspect.files` marks the row with `stream:true`, reports `codec`, and adds `streamBytes` and the stream limits.
 
 Limits: by default the size of a cooked stream is not limited. A project can set `game.budgets.assets.maxFileBytes`, 24 MiB in the `web` profile. In IMA ADPCM that is about 8 minutes 42 seconds of 48 kHz stereo (9 minutes 28 seconds at 44.1 kHz, twice as long in mono); in lossless FLAC capacity depends on signal compressibility (typically 3–5 minutes of 48 kHz stereo). A source that exceeds 24 MiB fails with an actionable error. A project can limit all its streams together with `game.budgets.assets.maxAudioStreamBytes` (48 MiB in the `web` profile). Each stream counts three seconds of decoded samples against `maxAudioDecodedBytes`.
 
-Before decoding, every `RIFF....WAVE` header in the source is walked the way the decoder will walk it. The decoder picks a container by its content, not by the file's name, so this happens whatever the source is called, and `media.import` and `fab.import` do the same for their sounds. A header is refused if it states a sample rate of 0, holds ADPCM samples, has more than 4,096 chunks before its samples, has chunk sizes adding up to more than 4 GiB, or has an INFO entry that runs past the end of the file. A source with more than 16 such headers is also refused.
-
-The decoding itself runs in a child process. `media.import`, `fab.import` and a streamed import start the running engine binary again with the internal argument `__audio`, pass it the sound or its path on standard input and read the result back. The decoders come from symphonia 0.5.5, which panics on some damaged Ogg Vorbis setup headers and packets, and a release build aborts on any panic, so in the child a panic ends only the child. The import then fails with `the recording stopped the audio decoder: it is damaged or uses a feature the decoder cannot read`. Errors the decoder reports itself, such as an unreadable or unsupported file, come back unchanged.
+A WAV source that holds ADPCM samples or has a chunk that runs past the end of the file is refused before decoding. A damaged file fails with the reason that the decoder gives, for example `OGG Vorbis stream missing required header packets`.
 
 Remaining limits: sources with more than 8 channels are refused, and lossless FLAC streams are stored at 16-bit depth. A `sample` file in a sound graph follows [the limits in `game.budgets.assets`](sample-reader.md#clocks-and-limits).
 
 ```sh
-cargo test --locked -p engine --lib audio::stream
-cargo test --locked -p engine --lib audio::isolated
-cargo test --locked -p engine --lib audio::budget
-cargo test --locked -p world --features compiler --lib audio::sample
+./scripts/with-env venom test --release packages/engine/src/asset_imports_tests.blood
+./scripts/with-env venom test --release packages/sound/src/bank_parity_tests.blood
 node tests/unit/audio-stream.mjs
 node tests/unit/pcm-source.mjs
 ```

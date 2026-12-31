@@ -4,31 +4,24 @@ The fixed-step simulation can read the bones and sockets of an animated model be
 
 ## Bind the model
 
-This example uses the `guide` model on `pilot`. Change those two names to the model asset and scene entity in the project. It is a Psychoscript `script.run` body. Each operation is also available through CLI and MCP.
+This example uses the `guide` model on `pilot`. Change those two names to the model asset and scene entity in the project. `$SID` is the session and `$REV` its current revision. Each operation is also available through MCP and in scripts.
 
-```js
-const mesh = await call("models.mesh", {
-  revision:ctx.revision, id:"guide", table:"nodes", limit:256
-})
-const matches = mesh.rows.filter(x => x.name === "socket.grip")
-if (matches.length !== 1) throw new Error("Choose one socket by its cooked node index")
-const pin = await call("plugin.animation.bind", {
-  base:ctx.revision, asset:mesh.asset, meshId:mesh.meshId, requestKey:ctx.task+"/pin"
-})
-const parts = await call("plugin.animation.inspect", {
-  revision:pin.revision, entity:"pilot", asset:mesh.asset
-})
-return {revision:pin.revision,socket:matches[0].name,parts}
+```sh
+pe --session "$SID" models.mesh --id guide --table nodes --limit 256
 ```
 
-A pin belongs to one exact model file. To change a clip on a model that is already pinned, import it again with `rebind:true`:
+Find the socket, here `socket.grip`, in `rows`. If several rows have that name, choose one by its cooked node index. `MESH` is the `meshId` of the same answer.
 
-```js
-return await call("asset.import", {
-  base:ctx.revision, id:"guide", path:"assets/source/guide.glb", rebind:true,
-  settings:{visual:true}, author:ctx.input.author, license:ctx.input.license,
-  distribute:ctx.input.distribute, requestKey:ctx.task+"/clip"
-})
+```sh
+pe --session "$SID" plugin.animation.bind --base "$REV" --asset guide --mesh-id "$MESH" --key guide-pin
+pe --session "$SID" plugin.animation.inspect --entity pilot --asset guide
+```
+
+A pin belongs to one exact model file. To change a clip on a model that is already pinned, import it again with `rebind:true`. `REV` is now the `revision` that the last edit returned.
+
+```sh
+pe --session "$SID" asset.import --base "$REV" --id guide --path assets/source/guide.glb --rebind true \
+  --settings '{"visual":true}' --author "Your name" --license CC0-1.0 --distribute true --key guide-clip
 ```
 
 This stores the new model and its pin in one revision, so hit regions, ragdolls and bone queries never see an unpinned rig. If a hit region names a bone that the new rig does not have, the import fails and names the bone, and the project stays as it was. With `dryRun:true` the same checks run and nothing is stored. `details.binding` has the new `meshId`, `rigId` and node counts. Its `lostNodes` lists the bones and sockets of the old rig that are gone. Scripts look those up by name while the game runs, so check the list for names your scripts use.

@@ -1,12 +1,12 @@
 # Deliver a web player
 
-A static export is a self-contained game directory. The entry point is `index.html`. `manifest.json` identifies a versioned `app-BUILD/` directory with the Wasm player, scripts, interface, world, compiled Psychoscript, scene pages and prepared assets. Standalone games have no path to the authoring service. Networked players are an explicit separate [export](network.md).
+A static export is a self-contained game directory. The entry point is `index.html`. `manifest.json` identifies a versioned `app-BUILD/` directory with the Wasm player, scripts, interface, world, compiled scripts, scene pages and prepared assets. Standalone games have no path to the authoring service. Networked players are an explicit separate [export](network.md).
 
 Choose an unused location beneath the project's `dist/`. In an agent session call `build.create`, wait for a successful `job.wait`, check `build.verify` and call `export.web` with that build ID. The [example authoring client](../scripts/author.py) does this with `--browser` and retains an `author.json` receipt after each stage. A preview is deliberately distinguishable from an exported player. When the interface would [lose text](portable-ui.md#text-lost-to-full-pages), the build still succeeds and `result.warnings` says which screens and why.
 
 ```sh
-./engine verify /absolute/path/to/game/dist/web
-./engine serve /absolute/path/to/game/dist/web --port 4178
+./pe verify /absolute/path/to/game/dist/web
+./pe serve /absolute/path/to/game/dist/web --port 4178
 ```
 
 An export prepares its files in a folder named `cook-<process>-<time>` in the system's temporary directory and removes it at the end. If the engine is killed before that, the next export removes the folder. It leaves the folders of engines that still run.
@@ -56,7 +56,7 @@ Three places warn when a scene exceeds the baseline, unless `game.budgets.target
 - `surfaces` are imported `surface` assets, which each hold a fixed slot.
 - With [levels](levels.md) each level has slots of its own. The report covers the fullest level, names it in `level` and gives the totals of the others in `levels`.
 
-Lists stop at 32 rows, `shared` names at most 8 models per layer, and `omitted`, `omittedModels` and `omittedShared` count the rest. The report runs the same preparation and pooling as export, so it takes a few seconds on a large project. Export can also place one derived [leaf cluster](foliage.md) layer in a slot that is still free. That layer is not in the count and does not exceed the limit.
+Lists stop at 32 rows, `shared` names at most 8 models per layer, and `omitted`, `omittedModels` and `omittedShared` count the rest. The report runs the same preparation and pooling as export, so it takes a few seconds on a large project.
 
 An export over either limit fails with the five largest contributors in the message.
 
@@ -126,14 +126,14 @@ A queued `build.create` can reuse unchanged encoded payloads from the most recen
 
 The optimization applies to files at least 32 KiB in size. The copy may use filesystem cloning when available. An exported game stays independent of the original directory. Replacing or editing one copy leaves the others intact. Disk savings depend on the filesystem.
 
-Inspect `job.wait` at `result.reuse`. The build ID under `source` names the prior manifest, `files` counts logical files, `inputBytes` counts matching uncompressed bytes and `outputBytes` includes the copies in each encoding. `failedCopies` counts fallback attempts after a match. The rebuild check compares two unchanged builds, a private scene change and a rebuild of the original revision. The [native test](../crates/engine/src/pack_reuse.rs) also changes individual raw, gzip and Brotli bytes and checks recovery.
+Inspect `job.wait` at `result.reuse`. The build ID under `source` names the prior manifest, `files` counts logical files, `inputBytes` counts matching uncompressed bytes and `outputBytes` includes the copies in each encoding. `failedCopies` counts fallback attempts after a match. The rebuild check compares two unchanged builds, a private scene change and a rebuild of the original revision. The [test of exports](../packages/engine/src/export_pack_tests.blood) also damages a stored file and checks recovery.
 
 ## Collect multiple independent exports
 
 Use the same player binary and scripts for a collection. The optional [collection specification](../examples/collection.json) supplies title, category, control text and the name of an in-play screenshot for each game. Provide one `author.json` folder per project and its matching `-device` folder. A device test logs actual player actions and captures. A screenshot may be taken between two worker results, so the test records the tick and frame numbers on both sides of the screenshot. Use [live capture](live.md) when you need the GPU frame paired with one exact simulation observation.
 
 ```sh
-./scripts/with-env python3 scripts/author.py examples/programs/periastron.psy \
+./scripts/with-env python3 scripts/author.py examples/programs/periastron.venom \
   --session SESSION --out target/flight --browser
 ```
 
@@ -143,7 +143,7 @@ That example assumes a session on the local project with its licensed assets ava
 set -- target/four-banners12 target/periastron16 target/after-hours10 target/witchlight08 target/low-signal06
 out="target/review-games"
 python3 scripts/collection.py --spec examples/collection.json --out "$out" "$@"
-./engine verify "$out"
+./pe verify "$out"
 ./scripts/with-env node tests/e2e/delivery.mjs "$out" target/review-launch
 python3 scripts/catalog.py --fab-only --out target/review-sources "$@"
 ```
@@ -155,14 +155,17 @@ python3 scripts/release.py --collection "$out" --browser target/review-launch/de
   --provenance target/review-sources.json --out target/review-tests.json "$@"
 ```
 
-The collection builder checks source build IDs, native and browser route verdicts, capture digests, recorded actions, engine manifests and compressed files. It copies only the current game's versioned paths. The launcher is a static page of links. Each game opens independently and uses its own portable interface. `engine verify` checks the collection index, covers, both manifests for each player, bytes, SHA-256 hashes and decompressed streams. Checksums detect mismatches. They do not establish the identity of a publisher.
+The collection builder checks source build IDs, native and browser route verdicts, capture digests, recorded actions, engine manifests and compressed files. It copies only the current game's versioned paths. The launcher is a static page of links. Each game opens independently and uses its own portable interface. `pe verify` checks the collection index, covers, both manifests for each player, bytes, SHA-256 hashes and decompressed streams. Checksums detect mismatches. They do not establish the identity of a publisher.
 
 The delivery test launches the actual CLI server, measures overflow at three viewport sizes, checks keyboard navigation and credits and starts each player. It checks that simulation advances and standalone pages and workers have no development hooks. The shipping check exercises missing resources, unavailable WebGPU, WebGPU device replacement, interrupted persistence, file recovery and incompatible recordings. `scripts/release.py` also compares the original sealed native and browser recordings, receipts, assertions and end states. Keep these private test files outside the public web directory.
 
 ## Test a change without editing the working checkout
 
-The script for this example has since been removed. It created a private project branch at the supplied receipt, applied a Psychoscript patch, exported a new build and checked that the original revision stayed current. The example makes a very short match where all four rosters are still equal when time expires. Its result describes the fixture only. It never changes the normal time limit.
+The script for this example has since been removed. It created a private project branch at the supplied receipt, applied a patch, exported a new build and checked that the original revision stayed current. The example makes a very short match where all four rosters are still equal when time expires. Its result describes the fixture only. It never changes the normal time limit.
+
+`REV` is the current revision, which `session.attach` returns as `revision`.
 
 ```sh
-  '[{"op":"game.set","field":"tickLimit","value":90}]'
+pe --session "$SID" scene.patch --base "$REV" --key short-match \
+  --ops '[{"op":"game.set","field":"tickLimit","value":90}]'
 ```

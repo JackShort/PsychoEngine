@@ -2,24 +2,33 @@
 
 For moving loads or part separation, edit a body's mass distribution independently of its collision shape. Its transform origin, orientation and attachments stay fixed at the instant of the edit. The caller manages separate actors.
 
-## Psychoscript
+## From a script
 
-Read `mass`, `inertia`, `inertiaOrientation`, `autoInertia` and `centerOfMass` from an actor or SDK `Body`. `worldCenterOfMass` also needs transform access. `play.actors` exposes all six. Write with `actors[id]` or SDK `Body` access.
+Read `mass`, `inertia`, `inertiaOrientation`, `autoInertia` and `centerOfMass` from the `Body` component. `worldCenterOfMass` also needs `Transform` access in a behavior. `play.actors` exposes all six. Writing needs `Body` access.
 
-```js
-function step(f) {
-  const load = f.actors.load
-  if (f.tick === 1) return {actors:{load:{mass:900}}}
-  if (f.tick === 2) return {actors:{load:{inertia:[600,650,630]}}}
-  if (f.tick === 3) return {actors:{load:{massProperties:{
-    mass:800, inertia:[515,560,550], centerOfMass:[0.1,0,0], keep:"velocity"
-  }}}}
-  return {state:{mass:load.mass, inertia:load.inertia, center:load.centerOfMass}}
+```venom
+@derive(std.Json)
+pub struct State { pub load: Option<Load> = .None }
+
+@derive(std.Json)
+pub struct Load { pub mass: f32, pub inertia: [f32; 3], pub centerOfMass: [f32; 3] }
+
+@derive(std.Json)
+struct Properties { mass: f32, inertia: [f32; 3], centerOfMass: [f32; 3], keep: str }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.load = f.read<str, Load>("load", "Body")
+    if f.tick == 1u32 { f.set_mass("load", 900.0f32) }
+    if f.tick == 2u32 { f.set_field("load", "inertia", [600.0f32, 650.0f32, 630.0f32]) }
+    if f.tick == 3u32 {
+        f.set_field("load", "massProperties", Properties {
+            mass: 800.0f32, inertia: [515.0f32, 560.0f32, 550.0f32], centerOfMass: [0.1f32, 0.0f32, 0.0f32], keep: "velocity"
+        })
+    }
 }
-return {step}
 ```
 
-Supply direct fields together, one `massProperties` object, or one `{type:"massProperties",value:{...}}` action. Transform edits run first, then mass, then other actions. A second writer on the same body in a tick causes rollback. Fresh pool generations use the authored definition.
+Supply direct fields together with `f.change(who, fields)`, one `massProperties` object, or one `{type:"massProperties",value:{...}}` action. Transform edits run first, then mass, then other actions. A second writer on the same body in a tick causes rollback. Fresh pool generations use the authored definition.
 
 - `mass` is in kg, from 0.001 to 1,000,000.
 - `inertia` gives principal moments about the new center. The three moments are in kg·m², range from 10⁻¹² to 10¹³ and must satisfy the triangle inequalities.

@@ -6,11 +6,11 @@ Positions use right-handed metres with Y up and local forward along −Z. Rotati
 
 Use [two-dimensional physics](physics-planar.md) for side-view or top-down motion. In a 3D world, [navigation](navigation.md) can drive the same character controller through a route and report contact and support at every step.
 
-Use [synchronous gameplay queries](scene-queries.md) for read-only casts and movement previews inside Psychoscript callbacks.
+Use [synchronous gameplay queries](scene-queries.md) for read-only casts and movement previews inside gameplay callbacks.
 
 ## Try a crossing, a wall and a bouncing ball
 
-Start with a blank project and its opening camera. Include the following operations in a `scene.patch` batch. Add a `script.set` operation to the same batch with `id` set to the project’s `game.rules` and `source` set to the Psychoscript module below.
+Start with a blank project and its opening camera. Include the following operations in a `scene.patch` batch. Add a `script.set` operation to the same batch with `id` set to the project’s `game.rules` and `source` set to the Venom module below.
 
 ```json
 [
@@ -30,31 +30,43 @@ Start with a blank project and its opening camera. Include the following operati
 ]
 ```
 
-```js
-function step(f) {
-  const runner = f.actors.runner
-  const dx = (f.input.moveX || 0) * 3 * f.dt
-  const move = {type:"moveAndSlide", value:{displacement:[dx,0,0]}}
-  const ahead = {type:"ray", origin:runner.translation, direction:[1,0,0], distance:5,
-                 filter:{ignore:"runner", limit:1}}
-  const barriers = f.hits.ahead || []
-  const entries = f.contacts.filter(c => c.sensor && c.phase === "begin")
-  return {
-    actors:{runner:{actions:[move]}, ball:f.tick === 1 ? {impulse:[0,3,0]} : {}},
-    queries:{ahead},
-    state:{entries:(f.state.entries || 0) + entries.length,
-           barrier:barriers.length ? barriers[0].id : "",
-           blocked:runner.movement ? runner.movement.blocked : false}
-  }
+```venom
+@derive(std.Json)
+pub struct State { pub entries: u32 = 0u32, pub barrier: str = "", pub blocked: bool = false }
+
+@derive(std.Json)
+struct Move { displacement: [f32; 3] }
+
+@derive(std.Json)
+struct Action { r#type: str, value: Move }
+
+@derive(std.Json)
+struct Movement { blocked: bool }
+
+@derive(std.Json)
+struct Mover { movement: Option<Movement> = .None }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let at = f.translation("runner")
+    let dx = f.input("moveX") * 3.0f32 * f.dt
+    let actions: Vec<Action> = [Action { r#type: "moveAndSlide", value: Move { displacement: [dx, 0.0f32, 0.0f32] } }]
+    f.set_field("runner", "actions", actions)
+    if f.tick == 1u32 { f.impulse("ball", [0.0f32, 3.0f32, 0.0f32]) }
+
+    let ahead = pe.Ray { origin: at, direction: [1.0f32, 0.0f32, 0.0f32], distance: 5.0f32, ignore: .Some(f.ref("runner")), limit: 1u32 }
+    s.barrier = match f.ray_first(ahead) { .Some(hit) => f.name(hit.id()), .None => "" }
+    for hit in f.contacts() {
+        if hit.sensor && hit.phase == pe.PHASE_BEGIN { s.entries += 1u32 }
+    }
+    if f.read<str, Mover>("runner", "Body") is .Some(body) && body.movement is .Some(way) { s.blocked = way.blocked }
 }
-return {step}
 ```
 
 Start the revision with `run.start` and seat 0. Submit `{"action":"input","id":"right","input":{"moveX":1}}` as the `command` in `run.input`. Step 60 ticks. The sensor records one crossing. The capsule stops with its centre at approximately X = 1.65 m, one radius from the near face of the wall. `play.inspect` reports `entries`, `barrier` and `blocked` under `state`. The ball receives one upward impulse and bounces under gravity.
 
 ```sh
-engine --session "$SESSION" play.actors --run "$RUN" --id runner --fields translation,grounded,support,movement
-engine --session "$SESSION" physics.query --run "$RUN" --query '{"type":"ray","origin":[0,0.75,0],"direction":[1,0,0],"distance":5,"filter":{"ignore":"runner","limit":1}}'
+pe --session "$SID" play.actors --run "$RUN" --id runner --fields translation,grounded,support,movement
+pe --session "$SID" physics.query --run "$RUN" --query '{"type":"ray","origin":[0,0.75,0],"direction":[1,0,0],"distance":5,"filter":{"ignore":"runner","limit":1}}'
 ```
 
 The MCP `call` tool takes these arguments for the same ray. Replace the session and run placeholders with their IDs.
@@ -118,9 +130,9 @@ Primitive dimensions range from 0.001 to 1,000 m. A capsule may have zero `halfH
 
 ## Motion and contacts
 
-A gameplay tick reads the last committed actors, searches and contacts. It returns an `actors` map keyed by stable ID. Direct changes include `velocity`, `angularVelocity`, `impulse`, `force`, `torque` and `enabled`. A kinematic `translation` or `rotation` requests one tick of continuous motion unless `snap:true` is set. A dynamic `translation` teleports the body. Velocity and accumulated forces persist through an explicit teleport. Setting `visible` changes rendering independently of `enabled`.
+A gameplay tick reads the last committed actors, searches and contacts. It changes actors by stable ID. Direct changes are `f.set_velocity`, `f.set_angular_velocity`, `f.impulse`, `f.force`, `f.torque` and `f.set_enabled`. On a kinematic body `f.set_translation` or `f.set_rotation` requests one tick of continuous motion unless `f.set_snap(who, true)` is called too. On a dynamic body `f.set_translation` teleports. Velocity and accumulated forces persist through an explicit teleport. `f.set_visible` changes rendering independently of `f.set_enabled`.
 
-For precise ordering, supply an `actions` array. The host applies explicit transforms, a single optional [mass property change](mass-properties.md), remaining array entries in order, then the direct physical changes. A later velocity, teleport or target replaces a pending motion request. A change can include up to 32 physical actions.
+For precise ordering, supply a list of actions with `f.set_field(who, "actions", list)`, as in the example above. The host applies explicit transforms, a single optional [mass property change](mass-properties.md), remaining array entries in order, then the direct physical changes. A later velocity, teleport or target replaces a pending motion request. A change can include up to 32 physical actions.
 
 | Action `type` | `value` | Effect |
 | --- | --- | --- |
@@ -140,7 +152,7 @@ For precise ordering, supply an `actions` array. The host applies explicit trans
 
 `play.actors` exposes the authoritative position, rotation, velocities, `enabled`, `sleeping`, `grounded` and `support`. Static bodies participate in contacts and queries but default to exclusion from the gameplay input map. Set `Driver.receive` to true to read one every tick.
 
-`play.inspect.contacts` and the next script frame’s `contacts` contain one observation per pair touched during the tick. Each carries `a`, `b`, `phase`, `sensor`, `point`, `normal`, `penetration` and `impulse`, plus optional rich impact metadata omitted when zero or absent: `tangentImpulse` (cumulative tangential friction impulse magnitude in N·s), `closingSpeed` (pre-solve closing speed along the normal in m/s), `tangentSpeed` (pre-solve tangential slip speed in m/s), `partA`/`partB` (zero-based compound part indices), and `surfaceA`/`surfaceB` (resolved physical surface identifiers on each body or `@terrain`). Body IDs are sorted. Ground is always `b = "@terrain"`. The normal points from B toward A. The point lies midway between the deepest contact witnesses. Impulse sums normal response across the tick.
+`play.inspect.contacts` contains one observation per pair touched during the tick. Each carries `a`, `b`, `phase`, `sensor`, `point`, `normal`, `penetration` and `impulse`, plus optional rich impact metadata omitted when zero or absent: `tangentImpulse` (cumulative tangential friction impulse magnitude in N·s), `closingSpeed` (pre-solve closing speed along the normal in m/s), `tangentSpeed` (pre-solve tangential slip speed in m/s), `partA`/`partB` (zero-based compound part indices), and `surfaceA`/`surfaceB` (resolved physical surface identifiers on each body or `@terrain`). Body IDs are sorted. Ground is always `b = "@terrain"`. The normal points from B toward A. The point lies midway between the deepest contact witnesses. Impulse sums normal response across the tick. The next call of a script has the same contacts in `f.contacts()`, as a list of `pe.Contact`. There `me` is the actor of a behavior, or A in the world script, and `other` is the one it touches.
 
 `begin` means newly touched, `stay` means also touched during the preceding tick, and `end` means the first tick with no touch. A fast sensor traversal can therefore begin and end on consecutive ticks. `run.events` records `contact.begin`, `contact.end`, `trigger.begin` and `trigger.end`. Static pairs are skipped. Resting contacts have a 0.25 mm tolerance. The solver suppresses bounce below a closing speed of 0.5 m/s.
 
@@ -170,9 +182,9 @@ Input, `f.dt`, timers, audio and animation clocks stay at their usual rates. Adv
 
 ## Queries and movement
 
-For repeated native queries against one snapshot, build a borrowed `Physics::query_index()` once. It caches enabled body bounds in a tree and shares the same narrow phase, filtering and result order as `Physics::query`. Terrain sampling, placement and perception can reuse this path.
+For repeated queries of engine code against one snapshot, build a `Physics.query_index()` once. It caches enabled body bounds in a tree and shares the same narrow phase, filtering and result order as `Physics.query`. Terrain sampling, placement and perception can reuse this path.
 
-`physics.query` reads committed state immediately. A gameplay `queries` map runs before applying that tick’s actor changes. Read the results by key in `f.hits` on the next call. Rays normalize the direction and use a distance in metres. A sweep uses a world displacement and holds its supplied orientation fixed. An overlap needs only a shape and pose. Both accept convex or compound shapes and default to identity rotation.
+`physics.query` reads committed state immediately. In a script, `f.ray`, `f.ray_first` and `f.scene` answer at once. See [gameplay queries](scene-queries.md). The world script can also ask by name with `f.queries(…)`, a value with one query in each field. The next call has the hits of all of them in `f.hits<T>()`, where `id` is the name of the query. Rays normalize the direction and use a distance in metres. A sweep uses a world displacement and holds its supplied orientation fixed. An overlap needs only a shape and pose. Both accept convex or compound shapes and default to identity rotation.
 
 ```json
 {
@@ -190,7 +202,7 @@ For repeated native queries against one snapshot, build a borrowed `Physics::que
 
 A hit has `id`, `sensor`, `point` on the hit surface, outward `normal`, `distance`, `fraction` along the path and `penetration` at the start, plus optional metadata omitted when absent: `surface` (resolved physical surface identifier), `triangle` (zero-based mesh triangle index), `part` (zero-based compound part index), `section` (zero-based mesh section/piece index), `uv` (barycentric-interpolated `[u, v]` on meshes with `uvs`), and for animated hit-region hits `region` (hit region name) and `bone` (rig bone name). Results contain one hit per collider (and per struck hit region when `filter.hitRegions` is true), ordered by distance, then descending penetration, stable ID, region and bone. `filter` accepts `layer` and `mask` (all bits), `ignore` (one ID), `terrain` (true), `sensors` (false), `hitRegions` (false) and `limit` (64, up to 4,097). Starting inside or touching a collider returns distance zero. A horizontal clearance test should ignore or clear the supporting surface. On the edge of a box, a ray reports the face it comes in through, never a side it runs along.
 
-`moveAndSlide` uses world displacement for one tick. Its defaults are `stepHeight: 0.3` m, `snapDistance: 0.08` m, `maxSlopeDegrees: 50`, `carry: true` and `maxSlides: 5`. Supply vertical displacement for jumping or falling. Combining a kinematic `rotation` with `moveAndSlide` sets the facing for the entire sweep and lets the controller determine the position. The controller probes for support, inherits a moving platform’s translation and rotation, resolves initial overlap, steps up, slides along blocking planes and probes for ground again. To step up it rises by `stepHeight`, moves ahead and comes down on a walkable tread. If something overhead stops that, it rises only to the height of the tread instead, so a step under a low ceiling works if the character fits at the height of the tread, both in front of the step and on it. Only a character standing on the ground steps up. The actor’s `movement` report includes the achieved displacement, hits, `normal`, `support`, `grounded`, `blocked` and `stepped`. Rust callers can preview the same request with `Physics::move_and_slide`. Simultaneous character requests read a shared pre-step state with pending platform targets.
+`moveAndSlide` uses world displacement for one tick. Its defaults are `stepHeight: 0.3` m, `snapDistance: 0.08` m, `maxSlopeDegrees: 50`, `carry: true` and `maxSlides: 5`. Supply vertical displacement for jumping or falling. Combining a kinematic `rotation` with `moveAndSlide` sets the facing for the entire sweep and lets the controller determine the position. The controller probes for support, inherits a moving platform’s translation and rotation, resolves initial overlap, steps up, slides along blocking planes and probes for ground again. To step up it rises by `stepHeight`, moves ahead and comes down on a walkable tread. If something overhead stops that, it rises only to the height of the tread instead, so a step under a low ceiling works if the character fits at the height of the tread, both in front of the step and on it. Only a character standing on the ground steps up. The actor’s `movement` report includes the achieved displacement, hits, `normal`, `support`, `grounded`, `blocked` and `stepped`. A script can preview the same request with a [`previewMove` query](scene-queries.md), and engine code with `Physics.move_and_slide`. Simultaneous character requests read a shared pre-step state with pending platform targets.
 
 At a steep edge the controller discards horizontal input into the slope before it slides. During a fall it uses the actual contact plane so a rounded foot can slip down past the lip and reach the floor. The slope and headroom checks still govern whether a step can be climbed.
 
@@ -260,29 +272,42 @@ Limits are one-sided stops. A body reaches a stop without bouncing, and a motor 
 
 Jointed bodies sleep as a group once all are quiet, provided the group contains a supported or immovable body. A moving kinematic partner or a retuned joint wakes them. Jointed bodies sleep on a slightly looser test than free ones: a limb also counts as quiet when its spin moves no point on it faster than 2.5 cm/s. A jointed body inside the contact skin is allowed to close the remaining gap, so limbs settle onto a surface instead of hovering at the skin's edge. Worlds without joints step exactly as before.
 
-The gameplay frame lists named joints under `joints` from the first tick on, with or without `play.sdk`. With `play.sdk`, `f.joint(id)` reads one of them, or `null` when there is none. Each has `separation`, the distance between its two anchors, optional `enabled` (when `false`), and one or more of `angle`, `travel`, `swing` and `twist`. Return `joints` to create, retune, suspend, or remove named joints at runtime:
+`f.joints()` lists the named joints from the first tick on, with or without `play.sdk`. `f.joint<T>(id)` reads one of them, or is `.None` when there is none. Each has `separation`, the distance between its two anchors, optional `enabled` (when `false`), and one or more of `angle`, `travel`, `swing` and `twist`. Create, retune, suspend, or remove named joints at runtime:
 
-- Setting `joints.<id>` to an existing joint patch merges `kind` fields (`motorSpeed`, `limits`, `spring`, `target`, etc.) and optional joint-level fields (`enabled`, `anchorA`, `anchorB`, `contacts`, `breakForce`, `breakTorque`, or full `kind`). Setting an optional field to `null` clears it.
-- Setting `joints.<id>` to an object containing `a` and `b` when `<id>` does not exist creates a new named joint dynamically.
-- Setting `joints.<id>` to `null` removes that named joint.
-- Setting `breakForce` (N) and/or `breakTorque` (N·m) on a joint automatically disables the joint (`enabled: false`) when solved constraint force or torque exceeds the limit, waking both endpoints, delivering `f.jointBreaks` (`[{id, index, a, b, force, torque}]`) on the next frame, and emitting a deterministic `joint.break` event in `run.events`.
+- `f.tune_joint(id, patch)` merges `kind` fields (`motorSpeed`, `limits`, `spring`, `target`, etc.) and optional joint-level fields (`enabled`, `anchorA`, `anchorB`, `contacts`, `breakForce`, `breakTorque`, or full `kind`). Setting an optional field to `null` clears it.
+- `f.add_joint(id, spec)` creates a new named joint dynamically. The value contains `a` and `b`, as in a scene.
+- `f.remove_joint(id)` removes that named joint.
+- Setting `breakForce` (N) and/or `breakTorque` (N·m) on a joint automatically disables the joint (`enabled: false`) when solved constraint force or torque exceeds the limit, waking both endpoints, delivering `f.joint_breaks<T>()` (`id`, `index`, `a`, `b`, `force` and `torque` of each) on the next frame, and emitting a deterministic `joint.break` event in `run.events`.
 
-```js
-function step(f) {
-  const door = f.joints.door
-  const open = f.input.open ? 1.6 : 0
-  return {joints: {
-    door: {spring: {stiffness: 6, damping: 1.2, rest: open}},
-    lift: {motorSpeed: door.angle > 1 ? 0.8 : -0.8}
-  }}
+```venom
+@derive(std.Json)
+pub struct State { pub angle: f64 = 0.0 }
+
+@derive(std.Json)
+struct Spring { stiffness: f64, damping: f64, rest: f64 }
+
+@derive(std.Json)
+struct Door { spring: Spring }
+
+@derive(std.Json)
+struct Lift { motorSpeed: f64 }
+
+@derive(std.Json)
+struct Reading { angle: f64 = 0.0 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let rest = if f.input("open") > 0.0f32 { 1.6 } else { 0.0 }
+    if f.joint<Reading>("door") is .Some(door) { s.angle = door.angle }
+    f.tune_joint("door", Door { spring: Spring { stiffness: 6.0, damping: 1.2, rest } })
+    f.tune_joint("lift", Lift { motorSpeed: if s.angle > 1.0 { 0.8 } else { -0.8 } })
 }
 ```
 
-Components use `c.joint(id)` to read and `c.tuneJoint(id, change)`, `c.addJoint(id, spec)`, and `c.removeJoint(id)` to mutate joints. A write needs Body write permission and one component may write a joint per tick. A tick accepts 256 joint changes. `Physics::add_joint`, `remove_joint`, `remove_joint_by_id`, `set_joint_enabled`, `set_joint_anchors`, `set_joint_break`, `retune`, `tune`, `apply_joint_edit`, `joint_reading`, `named_joints` and `broken_joints` are the Rust equivalents.
+Behaviors use the same functions. A write needs Body write permission and one component may write a joint per tick. A tick accepts 256 joint changes. `Physics.add_joint`, `remove_joint`, `remove_joint_by_id`, `set_joint_enabled`, `set_joint_anchors`, `set_joint_break`, `retune`, `tune`, `apply_joint_edit`, `joint_reading` and `named_joints` do the same in the engine.
 
 ## Ragdolls
 
-`world::physics::ragdoll` builds a ragdoll from a skeleton. Give it bones with names, parents and rest poses in model space. It recognises the usual humanoid names of common rigs, such as Mixamo, Blender and Biped, or takes an explicit `regions` map from bone name to `pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin` or `foot`. Map a bone to `null` to leave it out. A full humanoid becomes 16 capsules on 15 joints. A partial skeleton becomes whatever chain it describes.
+[`ragdoll.blood`](../packages/world/src/physics/ragdoll.blood) builds a ragdoll from a skeleton. Give it bones with names, parents and rest poses in model space. It recognises the usual humanoid names of common rigs, such as Mixamo, Blender and Biped, or takes an explicit `regions` map from bone name to `pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin` or `foot`. Map a bone to `null` to leave it out. A full humanoid becomes 16 capsules on 15 joints. A partial skeleton becomes whatever chain it describes.
 
 | Joint | Kind | Limits |
 | --- | --- | --- |
@@ -345,18 +370,18 @@ The [animation side](animation-graph.md#ragdoll-blending) then decides when the 
 
 Starting from the animated pose needs the actor's model to carry a pose binding, which `plugin.animation.bind` pins. The simulation evaluates it as plugins read bones: through the actor's clip, graph, layers, look targets and IK, at the actor's transform and the model's size and correction. Joint writes from plugins are not applied. Every linked node must be in the bound rig, or the run stops on its first tick. Ensemble actors have no single rig. For them, and for a model without a binding, the parts start from the skeleton's rest pose under the actor's transform and move with the actor's body. Use `blendIn` to ease over the difference.
 
-From Rust, an animation system uses these calls and keeps ownership of the skeleton.
+In the engine, an animation system uses these calls of [`ragdoll_link.blood`](../packages/world/src/physics/ragdoll_link.blood) and keeps ownership of the skeleton.
 
 | Call | Purpose |
 | --- | --- |
-| `Ragdoll::assemble(bones, options)` | Plain data: parts and joints. `Bone::from_rig` converts a visual rig and `Bone::from_local` converts parent-relative poses. |
-| `install(world, translation, rotation, enabled)` | Insert the bodies and joints, usually disabled. |
-| `enter(world, pose, previous)` | Enable the parts at the current world-space bone poses. With the previous tick's poses, each part inherits its bone's linear and angular velocity. |
+| `Ragdoll.assemble(bones, options)` | Plain data: parts and joints. The poses of the bones are in model space. |
+| `install(mut world, translation, rotation, enabled)` | Insert the bodies and joints, usually disabled. |
+| `enter(mut world, pose, previous)` | Enable the parts at the current world-space bone poses. With the previous tick's poses, each part inherits its bone's linear and angular velocity. |
 | `pose(world)` | Read back each part's bone index, world-space bone pose and velocities. |
-| `drive(world, Some((pose, drive)))` | Pull every joint toward a target pose with springs given as a natural `frequency` in Hz, a `dampingRatio` and an optional `maxAcceleration`. `None` returns the body to limp. |
-| `exit(world)` | Disable the parts again. |
+| `drive(mut world, .Some((pose, drive)))` | Pull every joint toward a target pose with springs given as a natural `frequency` in Hz, a `dampingRatio` and an optional largest acceleration. `.None` returns the body to limp. |
+| `exit(mut world)` | Disable the parts again. |
 
-An animation system written in Rust can drive the parts directly. It has `pose` for the simulated bones, `drive` and `drive_profile` for powered ragdolls with per-region/per-bone strength, `enter` with velocities for a seamless switch, and named joints (`<prefix>.<bone>.joint`) for per-joint tuning. `Ragdoll::link` builds the link (including per-part region, parent, joint name, inertia, rest angle and damping metadata) and `physics::ragdoll::Bones` is the `PoseSource` that the game tick passes to the animation side. The [character-animation plugin](../plugins/character-animation) keeps its own physical-motion solver for now.
+An animation system can drive the parts directly. It has `pose` for the simulated bones, `drive` and `drive_profile` for powered ragdolls with per-region/per-bone strength, `enter` with velocities for a seamless switch, and named joints (`<prefix>.<bone>.joint`) for per-joint tuning. `Ragdoll.link` builds the link (including per-part region, parent, joint name, inertia, rest angle and damping metadata). The [character-animation plugin](../plugins/character-animation) keeps its own physical-motion solver for now.
 
 ### Active (powered) ragdolls, partial-body blending and impact triggers
 
@@ -388,7 +413,7 @@ Active ragdolls, per-bone/per-region physics weights and deterministic impact tr
 }
 ```
 
-- **Powered motor springs (`drive`)**: On every tick while `phase` is `simulated`, the simulation evaluates the actor's pure animated pose (without the ragdoll overlay) and calls `Link::drive`, tuning each linked ragdoll joint's implicit angular spring (`frequency` in Hz `0..=30`, `dampingRatio` `0..=100`, optional `maxAcceleration` in rad/s² `0..=1000000`) to track that animated pose dynamically. Per-region (`pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin`, `foot`) and per-bone overrides allow hit reactions or limp limbs while the rest of the body fights gravity. Set `"drive": null` to go completely limp.
+- **Powered motor springs (`drive`)**: On every tick while `phase` is `simulated`, the simulation evaluates the actor's pure animated pose (without the ragdoll overlay) and calls `RagdollLink.drive`, tuning each linked ragdoll joint's implicit angular spring (`frequency` in Hz `0..=30`, `dampingRatio` `0..=100`, optional `maxAcceleration` in rad/s² `0..=1000000`) to track that animated pose dynamically. Per-region (`pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin`, `foot`) and per-bone overrides allow hit reactions or limp limbs while the rest of the body fights gravity. Set `"drive": null` to go completely limp.
 - **Partial-body physics blend (`weights`)**: Multiplies the ragdoll's overall blend weight per region or bone (`0..=1`) during pose evaluation. Legs can remain 100% animated (`default: 0`) while an upper body or injured arm blends into simulated physics (`regions: {"upperArm": 1.0}`).
 - **Deterministic impact triggers (`impactTrigger`)**: When an entity carries `components.Ragdoll` or arms `animation.ragdoll.impactTrigger` (with `phase:"armed"`), the simulation inspects every contact after `step_bodies`. If a non-sensor contact on the actor (or any linked ragdoll part matching `regions`/`bones`) exceeds `impulse` N·s (`0.001..=1000000`), the simulation automatically activates the ragdoll from the actor's animated pose with inherited bone velocities, applies the impact impulse scaled by `impulseScale` (`0..=2`) to the nearest hit part, records `lastImpact` in actor state, and emits a deterministic `ragdoll.impact` event (`{actor, other, impulse, region, node, point, normal}`) visible in `run.events`. All active drive, weight and impact state is stored in actor snapshots for bit-for-bit seek, restore and native/Wasm replay.
 
@@ -422,7 +447,7 @@ Ray, sweep, overlap, `moveAndSlide`, and `wheel` hits report optional surface an
 
 ## Replays and limits
 
-The current Rust backend uses double-precision intermediate calculations with `glam` scalar math and portable `libm` trigonometry. A uniform-grid broad phase reports exactly the pairs an exhaustive scan would and feeds contact manifolds in stable ID order. It searches once a tick with padded bounds, and every solve filters that list with the exact ones. A body that leaves its padding starts another search. Contact generation for pairs that moved runs on worker threads in native builds once a pass holds enough work to pay for them. A pair with a box, hull, mesh or compound counts as sixteen pairs of spheres and capsules, and each worker needs the equivalent of 128 round pairs. Each contact patch is a pure function of two poses, so the thread count changes speed and never a result. For the same reason, pairs that did not move keep their patch from tick to tick. Bodies connected by contacts and joints form an island, and islands are solved independently on all threads. One island is solved in order on one thread. `world::physics::set_threads` sets the count for the process and zero, the default, uses up to sixteen threads. WebAssembly always uses one thread and produces the same state. An iterative impulse solver treats friction, restitution and joints together. Separate position corrections prevent penetration cleanup from adding bounce. The integrator transports angular momentum as the body rotates. Tick outputs use a 2⁻²⁰ grid for position and velocity and 2⁻²³ for quaternion components, subject to f32 precision. Explicit targets preserve the submitted endpoints.
+The solver uses double-precision intermediate calculations and portable trigonometry. A uniform-grid broad phase reports exactly the pairs an exhaustive scan would and feeds contact manifolds in stable ID order. It searches once a tick with padded bounds, and every solve filters that list with the exact ones. A body that leaves its padding starts another search. Contact generation for pairs that moved runs on worker threads in native builds once a pass holds enough work to pay for them. A pair with a box, hull, mesh or compound counts as sixteen pairs of spheres and capsules, and each worker needs the equivalent of 128 round pairs. Each contact patch is a pure function of two poses, so the thread count changes speed and never a result. For the same reason, pairs that did not move keep their patch from tick to tick. Bodies connected by contacts and joints form an island, and islands are solved independently on all threads. One island is solved in order on one thread. The number of threads is that of the engine's worker pool, `std.sync.SimPool`. WebAssembly always uses one thread and produces the same state. An iterative impulse solver treats friction, restitution and joints together. Separate position corrections prevent penetration cleanup from adding bounce. The integrator transports angular momentum as the body rotates. Tick outputs use a 2⁻²⁰ grid for position and velocity and 2⁻²³ for quaternion components, subject to f32 precision. Explicit targets preserve the submitted endpoints.
 
 A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pending actions and contacts used to initialize the next solve. The fixed-step API publishes only after every substep succeeds. A bad action leaves its target unchanged. A failed gameplay tick discards the staged script, physics and event changes together.
 
@@ -430,7 +455,7 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
 - A box or hull rests on hills with the corners of its lowest face. Where the ground rises more than 0.25 mm into the middle of that face, it stands on that point instead of its highest corner. Uneven ground gives a stack less hold than a flat slope. In a test with 1 m boxes on hills with a relief of 3 m and a wavelength of 19 m, a stack falls in theory at 18° with three boxes, at 14° with four and at 11° with five. On flat slopes every stack stood up to about 1° below that. On the hills 36 of 322 slid or fell. In 27 of these places the slope came within 4° of that angle, and in most of the others the ground rose or sank by 1 to 3 cm under the bottom of the stack.
 - Continuous collision detection uses bounded conservative advancement, with up to 48 iterations per 3D convex cast, 128 when a solid polyhedron is present and a body rotates, or 96 per planar cast. Compound shapes apply the cap separately to each candidate part pair. Angular motion is estimated over each free-flight interval. Increase substeps for thin, rapidly tumbling objects. The number of bodies, joints and impacts has no limit of its own.
 - Bodies in one spot make a pair of every two of them, and each pair takes about 4 kB. A tick ends with an error when more than 64 pairs for every body overlap, or more than 524,288 in a world of up to 8,192 bodies. That is 1,024 bodies in one place, usually spawned there by mistake, and the error names one of them. The world stays as it was before the tick. In a pile of 4,096 bodies each one touches 1 to 4 others on average, so piles of any size stay far below it. `game.budgets.world.pairs` sets another limit.
-- The caps were raised as far as the solver benchmark ran cleanly. On one 16-core Apple M3 Max shared with other builds, the median tick for 4,096 resting boxes fell from 19.4 ms to 6.5 ms on one thread and 4.6 ms on eight. 8,192 boxes took 10.3 ms on eight threads. 2,048 spheres in a pit fell from 31.4 ms to 20.1 ms. 4,096 spheres, which the old solver rejected at its contact budget, take about 45 ms. 4,096 chained links took 15 ms and 128 ragdolls 35 ms, when joints were still solved in one place. Every scene produced the same digest before and after the change and at one and eight threads. Run `cargo run --release -p world --example physics_bench` for the full table and set `PHYSICS_THREADS` to fix the thread count. A list such as `1,8,16` with `PHYSICS_RUNS=4` alternates the counts and reports the quickest run of every tick, which helps on a busy computer.
+- The caps were raised as far as the solver benchmark ran cleanly. On one 16-core Apple M3 Max shared with other builds, the median tick for 4,096 resting boxes fell from 19.4 ms to 6.5 ms on one thread and 4.6 ms on eight. 8,192 boxes took 10.3 ms on eight threads. 2,048 spheres in a pit fell from 31.4 ms to 20.1 ms. 4,096 spheres, which the old solver rejected at its contact budget, take about 45 ms. 4,096 chained links took 15 ms and 128 ragdolls 35 ms, when joints were still solved in one place. Every scene produced the same digest before and after the change and at one and eight threads.
 - The table shows a later change on Windows, on a laptop with an i9-13950HX (8 fast and 16 slow cores), in milliseconds a tick, before → after. Old and new build took turns while other work kept the processor at 12 to 55%, and its clock was limited to 2.3 GHz, so compare the columns and not the absolute times with other computers. The figures are the median of two runs, four for 1,024 boxes, from the start of the scene: falling and first contact cost most.
 
   | Scene | Ticks | 1 thread | 8 threads | 16 threads |
@@ -472,8 +497,6 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
   | 4,096 boxes | 16 | 12.8 → 10.3 | 5.68 → 0.07 |
   | 8,192 boxes | 16 | 22.7 → 24.2 | 10.9 → 0.24 |
 
-  `physics_bench` prints both means as `awake` and `asleep`.
-
   The next table shows ticks in which a few balls roll while most boxes sleep, before → after sleeping groups were left out. It holds the median of four alternating runs over the last 60 of 400 ticks, on the same laptop with the same limit and other work on it. `roller` is one ball that rolls past stacks of boxes. In `skittles`, 32 balls roll among separate boxes and knock against some. Ticks in which every body is awake take as long as before.
 
   | Scene | 1 thread | 16 threads |
@@ -495,13 +518,13 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
   | 200 characters between 4,096 sleeping boxes | 4.14 → 1.15 | 2.67 → 0.92 |
 
   A powered ragdoll gives its joints a new target in every tick. Eight of them beside 4,096 sleeping boxes took 24 to 26 ms a tick on 16 threads, most of it for copies of the whole world, and now take about 2.1 ms. Without the boxes they take about 2.0 ms.
-- Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive`, [named fields](sdk.md#choose-the-world-actor-view) and query limits to control these costs.
-- Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The joint and ragdoll tests check every joint kind against its limits, replay and restore it bit for bit, and compare digests at 1, 2, 3 and 8 contact threads. The [verification map](physics-navigation-verification.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
+- Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive` and query limits to control these costs.
+- Run `./scripts/with-env venom test --release packages/world/src/physics_parity_tests.blood packages/world/src/world_tests.blood` for the main tests. They cover thin obstacles, meshes and their surfaces, joints, ragdolls, suspension, water, checkpoint restores and fifteen scenes whose digests are compared at 1, 2, 4 and 8 threads. Sleep and wake are in `physics_groups_tests.blood`, queries in `physics_queries_tests.blood` and character movement in `physics_walk_tests.blood` in the same folder. The [verification map](physics-navigation-verification.md) lists more. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
 
 
 ## Local moving reference frames (`frame`)
 
-Attach dynamic or kinematic bodies to a moving, spinning, or tilted vehicle/ship/lift interior by setting `Body.frame` to the frame body's ID (or dynamically via `actors[id].frame = "ship"` / `BodyAction::Frame(Some("ship"))`, and `null` / `Frame(None)` to disembark back into world space while preserving momentum).
+Attach dynamic or kinematic bodies to a moving, spinning, or tilted vehicle/ship/lift interior by setting `Body.frame` to the frame body's ID (or dynamically with `f.set_field(who, "frame", "ship")`, and with `f.set_field(who, "frame", pe.nothing())` to disembark back into world space while preserving momentum).
 
 - **Local SE(3) transport**: Kinematic characters (`moveAndSlide`) and dynamic rigid bodies inside a frame are rigidly transported with the frame's translation and rotation every tick — even while airborne mid-jump — eliminating centrifugal drift and bulkhead lag at high ship speeds.
 - **Frame-local gravity & sleep**: Dynamic bodies inside a frame integrate gravity in the frame's local basis (`frame.rotation * gravity`), damp velocities relative to the frame, and enter sleep cleanly while resting on a moving or banked deck.

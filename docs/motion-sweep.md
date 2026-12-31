@@ -8,18 +8,14 @@ The scripts of this sweep have since been removed, so the tables below are a rec
 
 Use a `view.diagnose` evidence ID to page the tables below. A return value of zero visible pixels can be investigated with a matched isolated capture and `table:"occluders"`. The top-level `rosterSummary` reports expected and submitted IDs, duplicates, missing and unexpected entries.
 
-```js
-const shot = await call("view.diagnose", {
-  build:ctx.input.build, run:ctx.input.run, tick:188, entity:"87",
-  camera:ctx.input.camera, width:512, height:320, requestKey:"check-rider",
-  passes:["color","ids","velocity","cost"], overlays:["skeleton","joints"]
-})
-const evidence = shot.evidence
-const ledger = await call("view.records", {evidence,table:"roster",tag:87})
-const rider = ledger.rows[0]
-const hooves = await call("view.records", {evidence,table:"contacts",tag:rider.mount})
-return {summary:shot.rosterSummary, visibility:shot.visibility, rider, hooves:hooves.rows}
+```sh
+pe --session "$SID" view.diagnose --build "$BUILD" --run "$RUN" --tick 188 --entity 87 --camera "$CAMERA" \
+  --width 512 --height 320 --passes '["color","ids","velocity","cost"]' --overlays '["skeleton","joints"]' --key check-rider
+pe --session "$SID" view.records --evidence "$EVIDENCE" --table roster --tag 87
+pe --session "$SID" view.records --evidence "$EVIDENCE" --table contacts --tag "$MOUNT"
 ```
+
+`EVIDENCE` is the `evidence` of the first answer, and `MOUNT` the `mount` of the rider in the second.
 
 | Table | Interpretation |
 |---|---|

@@ -49,9 +49,9 @@ At 1280 × 720 on a busy M2 Max, the median of six runs in turn: the light pass 
 
 A probe averages its samples until it holds 40 of them, then rests. A resting field updates 162 of its 20,736 probes a frame, about 1,900 rays. Its light stands still: 0 of 10,000 pixels change by more than 2 levels in the median frame after the camera stops in a street, where it was 8 and at times 143. The grids it replaces traced 27,500 rays a frame for ever. The processor decides which probes to update from what changed. It reads nothing back from the graphics card, so the same run always gives the same picture.
 
-A resting probe is still traced once in 128 frames, which slowly corrects what no rule foresaw, and goes on to hold 56 samples. The few rays of each turn move its light a little. So a probe that nothing has woken for about two minutes holds up to 166 samples. In the room of `tests/fixtures/lighting-depth.psy`, two and a half minutes after a cut, 24 pictures 64 frames apart differed from their mean by 0.34 percent on Standard and 0.36 on Compact. Now both differ by 0.13, with the same rays, the same brightness and the same distance from the path tracer. A change that no rule foresaw takes a minute and a half to show there instead of half a minute. All others wake the probes as before.
+A resting probe is still traced once in 128 frames, which slowly corrects what no rule foresaw, and goes on to hold 56 samples. The few rays of each turn move its light a little. So a probe that nothing has woken for about two minutes holds up to 166 samples. In the room of `tests/fixtures/lighting-depth.venom`, two and a half minutes after a cut, 24 pictures 64 frames apart differed from their mean by 0.34 percent on Standard and 0.36 on Compact. Now both differ by 0.13, with the same rays, the same brightness and the same distance from the path tracer. A change that no rule foresaw takes a minute and a half to show there instead of half a minute. All others wake the probes as before.
 
-A probe whose light changed stays at 8 samples for 20 updates before it goes on to 40, in the fine and the coarse grid. Every new sample keeps the same share there, so the old light of a closed room goes through its many bounces and fades. A new probe has no old light and averages straight on. While both waited, at 12 samples and for up to 32 updates, the light of a still picture swung with the few samples for ten seconds after a cut. On a wall that a small lit box lights, in `tests/fixtures/lighting-depth.psy`, the root mean square distance from the light at rest was and is:
+A probe whose light changed stays at 8 samples for 20 updates before it goes on to 40, in the fine and the coarse grid. Every new sample keeps the same share there, so the old light of a closed room goes through its many bounces and fades. A new probe has no old light and averages straight on. While both waited, at 12 samples and for up to 32 updates, the light of a still picture swung with the few samples for ten seconds after a cut. On a wall that a small lit box lights, in `tests/fixtures/lighting-depth.venom`, the root mean square distance from the light at rest was and is:
 
 | Frames after the cut | Standard, before | now | Compact, before | now |
 | --- | --- | --- | --- | --- |
@@ -101,9 +101,9 @@ Stills used to be taken after 16 frames, when many probes had hardly any light y
 
 | Scene | Standard, before | now | Compact, before | now |
 | --- | --- | --- | --- | --- |
-| `lighting-depth.psy`, a room with lamps | 0.6, 2% | 0.1, 0% | 1.0, 1% | 0.1, 0% |
-| `highland.psy`, open country | 0.7, 1% | 0.1, 0% | 1.2, 0% | 0.2, 0% |
-| `bench-courtyard.psy`, shaded walls | 3.5, 23% | 0.5, 0% | 12.3, 64% | 0.7, 0% |
+| `lighting-depth.venom`, a room with lamps | 0.6, 2% | 0.1, 0% | 1.0, 1% | 0.1, 0% |
+| `highland.venom`, open country | 0.7, 1% | 0.1, 0% | 1.2, 0% | 0.2, 0% |
+| `bench-courtyard.venom`, shaded walls | 3.5, 23% | 0.5, 0% | 12.3, 64% | 0.7, 0% |
 
 On a busy M2 Max at 960 × 540 a still of the courtyard takes 1.6 to 2.1 s on Standard and 0.8 s on Compact, and one of the room 1.5 to 1.8 s and 0.7 to 1.1 s. When other work took more of the computer, the room took 2.6 to 3.4 s and 1.8 to 2.2 s, against 0.6 to 1.2 s and 0.5 to 1.0 s with a `warmup` of 7, which doesn't wait.
 
@@ -326,7 +326,9 @@ The moving planes, the sleeping probes and the blend at grid edges follow [Scali
 ## Verification
 
 ```sh
-cargo test --locked -p render lighting
+./scripts/with-env venom test --release packages/render/src/probe_grid_tests.blood
+./scripts/with-env venom test --release packages/render/src/probe_wakes_tests.blood
+./scripts/with-env venom test --release ffi/wgpu/bounced_light_tests.blood
 ```
 
-The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 13 percent of the old light remains around the focus half a second after a change, that no frame traces more rays than the limit and no probe waits for ever, that a slow change never restarts the probes, that only probes with old light hold back, and that only probes near a change wake. Four run the shaders' own code on the graphics card: level ground, a slope and a wall under a bright horizon must get the light that falls on them within 4 percent, a probe must light its room up to the corners and nothing past a wall, also over the edge of a roof, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.
+The first two check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 13 percent of the old light remains around the focus half a second after a change, that no frame traces more rays than the limit and no probe waits for ever, that a slow change never restarts the probes, that only probes with old light hold back, and that only probes near a change wake. The third draws on the graphics card: a red wall in the sun must colour the floor beside it, a flash at the edge of the grids must not light the country beyond, a lamp that comes on or goes out must change the shade beside it evenly, and a bright lamp close to a floor or a wall must give each the light that is due.

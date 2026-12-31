@@ -6,7 +6,7 @@ All vertices use the same body-local coordinates in metres. Bake offsets and rot
 
 ## Inspect the geometry before placing it
 
-Submit this request to `geometry.compound` over CLI, MCP or Psychoscript. The two tetrahedra share the triangle in the XY plane.
+Submit this request to `geometry.compound` over the CLI, MCP or an authoring script. The two tetrahedra share the triangle in the XY plane.
 
 ```json
 {
@@ -50,33 +50,72 @@ Use `geometry.query` against an authored revision, `physics.query` against a run
 
 The following example places the doorway at `[-6,0,0]`. A kinematic capsule starts at `[-6,0,2]`. The ray looks for the right post while the capsule moves 4 m through the opening in 32 ticks. A separate dynamic assembly named `sample` at `[8,3,0]` is a second body to push. An impulse above its geometric centre on tick 5 both spins and translates it. The fixture also tests two stacked walkways in a single static body at x = 30. A second actor named `courier` navigates the lower deck. Specifying y = 3 selects the upper deck and crossing between them requires a connection.
 
-```js
-function step(f) {
-  const clear = {type:"sweep", shape:{type:"capsule",radius:0.18,halfHeight:0.6},
-                 translation:[-6,0,2], displacement:[0,0,-4], filter:{ignore:"walker",terrain:false}}
-  const post = {type:"ray", origin:[-4.5,0,2], direction:[0,0,-1], distance:4, filter:{terrain:false}}
-  const [opening,side] = f.scene([clear,post])
-  const state = {blockers:opening.length, post:side[0].id, distance:side[0].distance}
-  const move = {type:"moveAndSlide",value:{displacement:[0,0,-0.125]}}
-  const actors = {}
-  if (f.tick <= 32) actors.walker = {actions:[move]}
-  if (f.tick === 5) {
-    const value = {point:[8,4.5,0], impulse:[0,0,2]}
-    actors.sample = {actions:[{type:"impulseAt",value}]}
-  }
-  if (f.actors.courier) {
-    actors.courier = {navigate:{to:[34.25,0,0.25],speed:5}}
-    state.route = f.actors.courier.navigation?.status || "start"
-    state.support = f.actors.courier.movement?.support || ""
-  }
-  return {state,actors}
+```venom
+@derive(std.Json)
+pub struct State { pub blockers: u64 = 0u64, pub post: str = "", pub distance: f32 = 0.0f32, pub support: str = "" }
+
+@derive(std.Json)
+struct Capsule { r#type: str, radius: f32, halfHeight: f32 }
+
+@derive(std.Json)
+struct Filter { ignore: str, terrain: bool }
+
+@derive(std.Json)
+struct Sweep { r#type: str, shape: Capsule, translation: [f32; 3], displacement: [f32; 3], filter: Filter }
+
+@derive(std.Json)
+struct Hit { id: str }
+
+@derive(std.Json)
+struct Displacement { displacement: [f32; 3] }
+
+@derive(std.Json)
+struct Move { r#type: str, value: Displacement }
+
+@derive(std.Json)
+struct Push { point: [f32; 3], impulse: [f32; 3] }
+
+@derive(std.Json)
+struct Impulse { r#type: str, value: Push }
+
+@derive(std.Json)
+struct Standing { support: Option<str> = .None }
+
+@derive(std.Json)
+struct Goal { to: [f32; 3], speed: f32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let clear = Sweep {
+        r#type: "sweep", shape: Capsule { r#type: "capsule", radius: 0.18f32, halfHeight: 0.6f32 }
+        translation: [-6.0f32, 0.0f32, 2.0f32], displacement: [0.0f32, 0.0f32, -4.0f32]
+        filter: Filter { ignore: "walker", terrain: false }
+    }
+    if f.scene<Sweep, Vec<Hit>>(clear) is .Some(hits) { s.blockers = hits.len() }
+    let post = pe.Ray {
+        origin: [-4.5f32, 0.0f32, 2.0f32], direction: [0.0f32, 0.0f32, -1.0f32], distance: 4.0f32, terrain: false
+    }
+    if f.ray_first(post) is .Some(side) {
+        s.post = f.name(side.id())
+        s.distance = side.distance
+    }
+    if f.tick <= 32u32 {
+        let stride: Vec<Move> = [Move { r#type: "moveAndSlide", value: Displacement { displacement: [0.0f32, 0.0f32, -0.125f32] } }]
+        f.set_field("walker", "actions", stride)
+    }
+    if f.tick == 5u32 {
+        let push: Vec<Impulse> = [Impulse { r#type: "impulseAt", value: Push { point: [8.0f32, 4.5f32, 0.0f32], impulse: [0.0f32, 0.0f32, 2.0f32] } }]
+        f.set_field("sample", "actions", push)
+    }
+    if f.find("courier") is .Some(courier) {
+        f.set_field(courier, "navigate", Goal { to: [34.25f32, 0.0f32, 0.25f32], speed: 5.0f32 })
+        if f.read<pe.Id, Standing>(courier, "Body") is .Some(body) && body.support is .Some(floor) { s.support = floor }
+    }
 }
-return {step}
 ```
 
 ## Verification
 
-Run `cargo test -p world --features compiler --lib compound`. It exercises touching at different scales, invalid geometry, mass and water calculations, seams, angular casts, sensors and support on terrain and triangle meshes.
+Run `./scripts/with-env venom test --release packages/world/src/physics_hulls_tests.blood`. It exercises parts that touch and overlap, invalid geometry, mass and water calculations, rays and sweeps, and contacts of flat faces.
 
 Native 201 and web 200 passed all 11 state checks through tick 140, with 10 restore continuations in Node and Chromium. The courier arrived on the lower deck, the upper deck had its own route, and a cross-deck path failed as expected. The moving frame’s centre of mass stayed within 0.000005 m of the calculated position. These are development builds. The earlier sealed core 197 supports individual convex solids. Use a build that advertises `geometry.compound` for assemblies.
 

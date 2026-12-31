@@ -5,20 +5,14 @@ Groups of people, birds or fish that keep formations, follow shared routes, queu
 ## Use it
 
 - `crowds.configure` turns the plugin on for a project and `crowds.clear` removes it. `crowds.create` starts a group recipe, `crowds.plan` checks its capacity and `crowds.query` reads a run.
-- Every command is listed by `engine api`. `sdk.types` lists the methods of the game script with their arguments.
-- In the game script, `f.plugin("crowds").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
-- With hundreds of members, name the actor fields that the game script reads. The engine then prepares no others. See [the world actor view](../../docs/sdk.md#choose-the-world-actor-view).
+- Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
+- In the game script, `f.plugin("crowds")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
 ## Examples
 
-- [use.psy](examples/use.psy) sends a small group to a place.
-- [crowd.psy](examples/crowd.psy) gives several groups orders in turn.
+- [use.venom](examples/use.venom) sends a small group to a place.
 
-Run `use.psy` with `script.run` in a blank project. The others are whole scenes. This builds one, plays its routes and opens a preview.
-
-```sh
-./scripts/with-env python3 scripts/author.py plugins/crowds/examples/crowd.psy --out target/scene --preview
-```
+Run it with `script.run` in a blank project.
 
 ## Neighbours across levels
 

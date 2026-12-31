@@ -19,26 +19,27 @@ This rotates the first axis 45° around local Z. The resulting tensor in body ax
 
 ## Read and change at a committed tick
 
-Psychoscript sees the principal triple and its orientation on `f.actors[id]` or the SDK `Body` component. Include `inertiaOrientation` if `play.sdk.actorView.fields` selects individual fields. Reading `worldCenterOfMass` in a behavior also requires `Transform` access. Use `play.actors` with the same field names for CLI or MCP inspection.
+A script reads the principal triple and its orientation from the `Body` component. Reading `worldCenterOfMass` in a behavior also requires `Transform` access. Use `play.actors` with the same field names for CLI or MCP inspection.
 
-```js
-function step(f) {
-  const b = f.actors.load
-  const state = {
-    readMass:b.mass,
-    moments:b.inertia,
-    axes:b.inertiaOrientation,
-    center:b.worldCenterOfMass
-  }
-  if (f.tick === 1) {
-    return {state, actors:{load:{
-      inertia:[400,500,650],
-      inertiaOrientation:[0,0.25881905,0,0.96592583]
-    }}}
-  }
-  return {state}
+```venom
+@derive(std.Json)
+pub struct State { pub load: Option<Load> = .None }
+
+@derive(std.Json)
+pub struct Load { pub mass: f32, pub inertia: [f32; 3], pub inertiaOrientation: [f32; 4], pub worldCenterOfMass: [f32; 3] }
+
+@derive(std.Json)
+struct Frame { inertia: [f32; 3], inertiaOrientation: [f32; 4] }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.load = f.read<str, Load>("load", "Body")
+    if f.tick == 1u32 {
+        f.change("load", Frame {
+            inertia: [400.0f32, 500.0f32, 650.0f32]
+            inertiaOrientation: [0.0f32, 0.25881905f32, 0.0f32, 0.96592583f32]
+        })
+    }
 }
-return {step}
 ```
 
 The same fields work in a combined `massProperties` change or a mass action. Supply `inertia` together with a new orientation. Specifying moments alone selects the identity basis. Omitting both leaves the basis unchanged. Setting `autoInertia:true` resets both to the shape-derived model. `centerOfMass` remains in body axes, measured in metres from the entity origin. Primitive shapes use identity axes for automatic inertia. A [convex solid](convex.md) or [compound assembly](compound.md) computes the principal basis from its volume distribution and the chosen `centerOfMass`.
@@ -63,4 +64,4 @@ The pair test constructed ten independent assemblies from two cuboids each. It c
 
 The control drops the off-diagonal entries when authoring the combined body. Eight control cases exceeded the angular tolerance of 0.03 kg·m²/s. All ten full frames passed. The aligned control's final digest matched the preceding host. These numbers describe the tested masses, spins and offsets. They do not bound errors for arbitrary inertia ratios or contact loads.
 
-The script of this comparison has since been removed. Run `cargo test -p world --features compiler --lib physics` for the current checks of rotated frames, mass edits and restores.
+The script of this comparison has since been removed. Run `./scripts/with-env venom test --release packages/world/src/physics_changes_tests.blood packages/world/src/physics_joints_tests.blood` for the current checks of mass edits and tilted principal axes.

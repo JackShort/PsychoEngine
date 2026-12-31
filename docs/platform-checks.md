@@ -2,7 +2,7 @@
 
 Everything this week ran only on a Mac (Apple M3 Max, Metal) and in Chromium's WebGPU on that Mac. This page records what was done for Windows and Linux from that Mac, and what a person must check on a real machine.
 
-**"Compiles" and "ran" are different claims.** "Type-checks" means the Rust compiler accepted the code for the target. "Built and linked" means it also produced an executable with every symbol resolved. Neither starts a window, a GPU driver, an audio device or a controller. The cross-built binaries have not run, and nothing has run on Linux. An MSVC build has run on one Windows PC, described next.
+**"Compiles" and "ran" are different claims.** "Type-checks" means the compiler accepted the code for the target. "Built and linked" means it also produced an executable with every symbol resolved. Neither starts a window, a GPU driver, an audio device or a controller. The cross-built binaries have not run, and nothing has run on Linux. An MSVC build has run on one Windows PC, described next.
 
 ## Results from a Windows PC
 
@@ -21,7 +21,7 @@ Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, o
 | Clipboard | Its unit tests pass. The player calls Windows itself and starts no helper program, so there is none to stop. |
 | Sound | A streamed FLAC track and a streamed ADPCM bed played together on the sound device. The dumped mix holds both tones. |
 | `pe fork` | The whole cycle works: an edited renderer was built, compared, pinned, run and rolled back. A fork had left out the engine's icon, so `build` had failed on every system. |
-| Plugins | First-party plugins (`plugins/*`) are compiled Rust workspace crates tested via `cargo test --workspace` (see [PLUGINS.md](../PLUGINS.md)). |
+| Plugins | First-party plugins (`plugins/*`) are packages of the workspace with tests of their own (see [PLUGINS.md](../PLUGINS.md)). |
 | Backend chosen | Vulkan, with BC7, half precision and hardware ray queries in use. |
 | `tests/e2e/desktop_backends.py` | Passed: an export plays on Direct3D 12 and on Vulkan with nothing added by hand, each gives way to the other when it fails, and the player stops with every reason when none is left. Each launch is scripted. |
 | Direct3D 12 with the `dxcompiler.dll` of the export | Rendered correctly, with half precision and ray queries. |
@@ -43,7 +43,7 @@ The card changes its clock with the load, so GPU times differ between launches m
 
 **Stack.** Windows gives a program's main thread 1 MiB of stack, where a Mac gives 8 MiB. The player overflowed it before opening its menu. Every Windows build of the engine and player now asks for 8 MiB, and the build scripts refuse a finished file with less ([cross-building](cross-build.md)). The player cross-built with Zig asks for 8 MiB too, read from its header.
 
-**Background work.** A Windows child process inherits its parent's output pipe. A program that captured the output of `build.create` therefore waited until the build ended. The engine now keeps its output from its workers, and `crates/pe/tests/background_job.rs` checks it. Live sessions (`pe play`, `runtime.open`) gave Chrome 30 seconds to show the first frame, which the shader compile above exceeds. They now allow 150. With other builds running on the PC, one cold start passed that too.
+**Background work.** A Windows child process inherits its parent's output pipe. A program that captured the output of `build.create` therefore waited until the build ended. The engine now keeps its output from its workers. Live sessions (`pe play`, `runtime.open`) gave Chrome 30 seconds to show the first frame, which the shader compile above exceeds. They now allow 150. With other builds running on the PC, one cold start passed that too.
 
 **Laptop and display.** A menu on a 60 Hz display uses 0.14 of a core, and used 0.7 to 1.9 before the player slept between frames. A minimized game pauses and uses 0.02. Leaving exclusive fullscreen for another window minimizes the game, and returning restores it. A display scale of 125% is honored. The player recovers from a graphics device that is lost, twice in a row, and reopens a sound device that is lost. Both losses were made inside the player, by a step of its test script.
 
@@ -134,20 +134,20 @@ Built with Rust 1.99.1 and Zig 0.17.1 through `scripts/cross_build.py` ([cross-b
 
 Two link fixes made the Windows player link. rustc passes a DLL's export list as `-Wl,<file>.def`, and the `windows` and `winapi` crates name their import libraries with `-l`. The Zig wrapper now passes both as files. No Rust code needed changing for either target.
 
-**Shader translation.** wgpu translates WGSL at run time: to HLSL on Direct3D 12 and to SPIR-V on Vulkan. `crates/render/tests/backend_translation.rs` runs that translation on any host. It covers every module the renderer builds, the half-precision and ray-query forms, and Standard's forward pass with detail layers and virtual tiles. It writes HLSL at shader models 5.1 (FXC) and 6.0 (DXC) and SPIR-V 1.0, after resolving `override` constants as wgpu does. All 320 translations succeeded. The drivers' own compilers, FXC, DXC and the Vulkan driver, did not run.
+**Shader translation.** The graphics library translates WGSL at run time: to HLSL on Direct3D 12 and to SPIR-V on Vulkan. A test ran that translation on the Mac. It covered every module the renderer built then, the half-precision and ray-query forms, and Standard's forward pass with detail layers and virtual tiles. It wrote HLSL at shader models 5.1 (FXC) and 6.0 (DXC) and SPIR-V 1.0. All 320 translations succeeded. The drivers' own compilers, FXC, DXC and the Vulkan driver, did not run. [render_tests.blood](../packages/render/src/render_tests.blood) checks today that every shader module links, with its entry points and bindings.
 
-**Validation.** The native device requests only timestamp queries, half precision, one block-compression format and ray queries, with wgpu's default limits. wgpu checks every other resource against the WebGPU core rules on every backend. So formats, bindings and limits that pass on Metal also pass validation on Direct3D 12 and Vulkan. A driver can still behave differently.
+**Validation.** The native device requests only timestamp queries, half precision, one block-compression format and ray queries, with the default limits. The graphics library checks every other resource against the WebGPU core rules on every backend. So formats, bindings and limits that pass on Metal also pass validation on Direct3D 12 and Vulkan. A driver can still behave differently.
 
 ## How the player chooses on Windows and Linux
 
 Read from the code. On Windows the backend, block compression and ray queries matched it:
 
-* **Backend.** The player enables Vulkan, Metal and Direct3D 12, with no OpenGL. wgpu lists Vulkan adapters first, and its sort by device type keeps that order. With both drivers installed, Windows gets Vulkan. Direct3D 12 is used without a Vulkan driver, when Vulkan fails, or with `WGPU_BACKEND=dx12`. If the first backend cannot open its device or compile the shaders, the player [tries the other](native-player.md#graphics-backends). Linux without a Vulkan driver has no adapter, and the player cannot start.
+* **Backend.** The player enables Vulkan, Metal and Direct3D 12, with no OpenGL. It tries Vulkan first ([backend_selection.blood](../targets/player-desktop/src/backend_selection.blood)). With both drivers installed, Windows gets Vulkan. Direct3D 12 is used without a Vulkan driver, when Vulkan fails, or with `WGPU_BACKEND=dx12`. If the first backend cannot open its device or compile the shaders, the player [tries the other](native-player.md#graphics-backends). Linux without a Vulkan driver has no adapter, and the player cannot start.
 * **Direct3D 12 shaders.** They need Microsoft's DXC, which [the export carries](native-player.md#direct3d-12-and-its-shader-compiler). FXC, the compiler in Windows, does not work for a 3D game. In a test of 72 shader entry points on this PC, FXC rejected three composition shaders (`contact_half`, `compose_lit` and `compose`) and had not finished the four surface shaders after 100 seconds each. The probe shader `update_probes` had not finished either, once its rejected statement was rewritten. So the player does not try FXC there.
 * **SDR surface.** `Bgra8Unorm`, or `Rgba8Unorm`, as on the Mac. The present pass encodes sRGB itself.
 * **HDR surface.** Direct3D 12 and most Vulkan drivers offer `Rgba16Float` only in linear extended sRGB (scRGB). There the player writes linear values. On Windows it scales them by the desktop's SDR white level over 80 nits, because scRGB 1.0 is 80 nits there. The report gives `colorSpace: "extended-srgb-linear"` and the scale as `surfaceWhite`. On this Mac the same path ran with `PSYCHOENGINE_HDR_ENCODING=linear` ([HDR output](hdr-output.md)).
-* **Display range and headroom.** wgpu reads them from DXGI on Windows, on both backends. On Linux it reports neither. So `auto` gives SDR there, and `hdr` assumes a headroom of 3.
-* **Ray queries.** They are requested where the adapter offers wgpu's experimental feature, except [on a Mac](mesh-tracing.md#ray-queries-on-a-mac). On Vulkan that needs `VK_KHR_ray_query` and acceleration structures. On Direct3D 12 it needs shader model 6.5, so DXC. If device creation, the probe pipeline or an acceleration-structure build fails with them requested, the renderer falls back to the software walk and says why in `device.rayQueryPath`. `PSYCHOENGINE_RAY_QUERY=off` selects the walk from the start.
+* **Display range and headroom.** The player reads them from DXGI on Windows, on both backends. On Linux it reports neither. So `auto` gives SDR there, and `hdr` assumes a headroom of 3.
+* **Ray queries.** They are requested where the graphics library offers them. The current one offers them nowhere, so `device.rayQueryPath` says `not offered` and light is traced in software ([mesh tracing](mesh-tracing.md)). The results above come from an earlier library. On Vulkan that needs `VK_KHR_ray_query` and acceleration structures. On Direct3D 12 it needs shader model 6.5, so DXC. If device creation, the probe pipeline or an acceleration-structure build fails with them requested, the renderer falls back to the software walk and says why in `device.rayQueryPath`. `PSYCHOENGINE_RAY_QUERY=off` selects the walk from the start.
 * **Block compression.** BC7 where the device offers BC, which every desktop GPU does. Otherwise ASTC 4×4, then ETC2, then RGBA8. The tile cache and arrays take whichever was chosen. Tiles are 136 texels, a multiple of the 4-texel block. The BC7 cache is 42 × 42 slots, 5,712 texels on a side, inside the default 8,192 limit.
 * **Shadow atlases** use only WebGPU core formats, the same on every backend.
 
@@ -158,7 +158,7 @@ On this PC a GPU test sometimes fails for no reason of its own: its picture read
 * **Seen.** Seven errors on 2026-12-22, and each matched one failed GPU test of the `player` suite. The driver was 621.47 on an RTX 4090 Laptop GPU with Windows 11 build 26300. Four more that day were not matched to a test. Older entries go back to 22 December 2025, before this work.
 * **When.** Every time, a game player ran on Vulkan next to a `player` test suite. It also happened with builds of `main`. No player reported a lost device. Eleven suites without errors either ran alone or overlapped a Vulkan player only in part. Suites next to Direct3D 12 players had none, but those were fewer runs, so that is a hint and not proof.
 * **Not the cause.** No single test, no resize of a memory pool and no camera movement is needed. One failing test draws only 240 × 96 pixels.
-* **Not known.** Whether the driver or our use of Vulkan is at fault. Vulkan's validation layers are not installed on this PC, so nothing has checked that use. wgpu's own validation reports nothing.
+* **Not known.** Whether the driver or our use of Vulkan is at fault. Vulkan's validation layers are not installed on this PC, so nothing has checked that use. The graphics library's own validation reports nothing.
 
 When a GPU test fails at random, compare its time with the log:
 
@@ -197,10 +197,10 @@ Custom opaque and masked Masters (`Program::Plain`, including first-person viewm
 
 ### Mac-side checks (Chromium WebGPU & `windows-x64` cross-check)
 
-- **Browser WebGPU E2E smoke test (`wasm32`):** `tests/fixtures/custom-materials.psy` + `tests/e2e/custom-materials.mjs` verify deferred opaque, masked cutout, animated WPO (`vertex`), true `unlit`, and translucent custom materials across both `standard` and `compact` profiles in Chromium WebGPU:
+- **Browser WebGPU E2E smoke test (`wasm32`):** `tests/fixtures/custom-materials.venom` + `tests/e2e/custom-materials.mjs` verify deferred opaque, masked cutout, animated WPO (`vertex`), true `unlit`, and translucent custom materials across both `standard` and `compact` profiles in Chromium WebGPU:
 
   ```sh
-  python3 scripts/author.py tests/fixtures/custom-materials.psy --out target/custom-materials --browser
+  python3 scripts/author.py tests/fixtures/custom-materials.venom --out target/custom-materials --browser
   node tests/e2e/custom-materials.mjs target/custom-materials
   ```
 
@@ -214,14 +214,14 @@ Custom opaque and masked Masters (`Program::Plain`, including first-person viewm
   | Displaced panel, change of its upper band in 0.5 s | 0.91 | 0.89 |
   | Bump map, spread of the normals (over 0.015) | 0.71 | 0.71 |
 
-- **Windows compile verification of `dxil_cache.rs` from macOS:** Type-checks the `desktop` player and Windows-only `crates/render/src/dxil_cache.rs` against `x86_64-pc-windows-gnu` without linking or running on Windows:
+- **Windows check from macOS:** Type-checks the desktop player for `x86_64-pc-windows-gnu` without linking or running on Windows:
 
   ```sh
   python3 -B scripts/cross_build.py --target windows-x64 --package desktop \
-    --output target/windows-x64/psychoengine-player.exe --check --bootstrap
+    --output target/windows-x64/psychoengine-player.exe --check
   ```
 
-  As above, a passing `--check` proves only that `dxil_cache.rs` compiles for Windows; it does **not** run DXC or Direct3D 12 on macOS.
+  As above, a passing `--check` proves only that the code compiles for Windows; it does **not** run DXC or Direct3D 12 on macOS.
 
 ### Windows Direct3D 12 DXIL cold-vs-warm benchmark
 
@@ -240,30 +240,7 @@ The first number of each pair comes from one program file for all three runs. In
 
 The counters of another pair of runs: with an empty folder 0 hits, 151 misses and 87 s of DXC time over all threads. With the filled folder 144 hits, 0 misses and 0.6 s of reading. `unsignedSkipped` was 0 in both. The counters of an exported game were not read.
 
-To repeat it, use a PC with the MSVC toolchain and `dxcompiler.dll` (version 1.6+, plus `dxil.dll` for versions before 1.8.2505) on `PATH` or beside the test program. `scripts/native.sh` puts both into `target/native`. Do not set `WGPU_DX12_COMPILER`, which bypasses `dxil_cache.rs`.
-
-`crates/desktop/build.rs` exports `DxcCreateInstance` for MSVC builds of the desktop player, so that `dxil_cache.rs` intercepts wgpu's DXC calls. The test program of `render` needs the same linker option. Pass it with `cargo rustc`, which gives it to that program alone. In `RUSTFLAGS` it also reaches the build scripts, which then fail to link with `LNK2001: unresolved external symbol DxcCreateInstance`.
-
-```powershell
-cargo rustc --locked -p render --lib --profile test -- -C link-arg=/EXPORT:DxcCreateInstance
-$test = (Get-ChildItem target/debug/deps/render-*.exe | Sort-Object LastWriteTime)[-1].FullName
-$env:PATH = "$PWD\target\native;$env:PATH"
-$env:WGPU_BACKEND = "dx12"
-$env:RUST_MIN_STACK = "8388608" # As in .cargo/config.toml, which only cargo reads.
-
-# 1. Without the cache.
-$env:PSYCHOENGINE_SHADER_CACHE = "off"
-& $test measure_per_master_pipeline_compile_time --nocapture
-
-# 2. Into an empty folder. Leave %LOCALAPPDATA%\PsychoEngine\shader-cache alone: it belongs to the games on this PC.
-$env:PSYCHOENGINE_SHADER_CACHE = "$PWD\target\shader-cache-trial"
-& $test measure_per_master_pipeline_compile_time --nocapture
-
-# 3. Again, in a new process that finds the shaders there.
-& $test measure_per_master_pipeline_compile_time --nocapture
-```
-
-Record the Windows version, GPU, DXC version, the `Cold` lines and the last line, which has the cache's counters. `unsignedSkipped` must be 0, and the third run must have hits and no misses.
+The measuring program has since been removed. The player now keeps compiled shaders in the [cache of the graphics library](native-player.md#direct3d-12-and-its-shader-compiler).
 
 ## Checks for a person with the machine
 
@@ -275,7 +252,7 @@ Each check names what to look at. "Report" means `metrics.graphics` in a desktop
 2. `metrics.graphics.device`: `backend`, `name`, `bc7Enabled`, `f16Enabled`, `rayQueries` and `textureCompression`. Note which backend was chosen.
 3. Run the desktop parity check (`route.play --runner desktop`, in [checking parity](native-player.md#checking-parity)) and `tests/e2e/virtual_texturing.py --desktop` with the machine's player. Compare their figures with the Mac figures in [the desktop player](native-player.md) and [virtual texturing](virtual-texturing.md).
 4. Start with `PSYCHOENGINE_RAY_QUERY=off`, then without it, on a GPU that offers ray queries. Compare `metrics.graphics.meshTracing` and the frame time. Read `device.rayQueryPath` for the path in use, its state and the reason. If ray queries could not be used, the player should still start and report the walk.
-5. Watch stderr for wgpu validation errors. The player prints uncaptured device errors there.
+5. Watch stderr for validation errors of the graphics library. The player prints uncaptured device errors there.
 
 ### Windows
 

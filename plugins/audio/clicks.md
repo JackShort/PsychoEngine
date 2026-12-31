@@ -2,22 +2,19 @@
 
 A loop can have a clean seam and a sharp click halfway through. `audio.analyze` with `scanClicks:true` finds such clicks, and the step `repairClicks` of `audio.edit` replaces the frames that you name. The project does not change.
 
-```js
-const files=[{id:"take",asset:"motor"}]
-const scan=await call("audio.analyze",{args:{scanClicks:true},files})
-return scan.report.after.clicks
+```sh
+./pe --session "$SID" audio.analyze '{"args":{"scanClicks":true},"files":[{"id":"take","asset":"motor"}]}'
 ```
 
-Each entry of `candidates` has a channel and a range of frames. A drum attack can look like a defect, so listen and look at the waveform before you choose. This repairs one frame on the left and four on the right. The positions belong to one recording. Take them from your own.
+The result is in `report.after.clicks`. Each entry of `candidates` has a channel and a range of frames. A drum attack can look like a defect, so listen and look at the waveform before you choose. This repairs one frame on the left and four on the right. The positions belong to one recording. Take them from your own.
 
-```js
-const take=await call("audio.edit",{files:[{id:"take",asset:"motor"}],includeBase64:true,
-  args:{revision:"clean",compare:"take",output:"clean",steps:[{id:"clean",op:"repairClicks",input:"take",regions:[
-    {channel:"left",start:7392,end:7393},{channel:"right",start:16512,end:16516}]}]}})
-return {difference:take.report.difference,wav:take.products.result.base64}
+```sh
+./pe --session "$SID" audio.edit '{"files":[{"id":"take","asset":"motor"}],"includeBase64":true,
+  "args":{"revision":"clean","compare":"take","output":"clean","steps":[{"id":"clean","op":"repairClicks","input":"take","regions":[
+    {"channel":"left","start":7392,"end":7393},{"channel":"right","start":16512,"end":16516}]}]}}'
 ```
 
-Listen to the products `before` and `result`, and compare the waveforms. To keep the result, write it to a WAV file and import it with `asset.import` under a new ID. [clicks.json](examples/clicks.json) is a full recipe.
+`report.difference` compares the two sounds, and `products.result.base64` is the repaired WAV. Listen to the products `before` and `result`, and compare the waveforms. To keep the result, write it to a WAV file and import it with `asset.import` under a new ID. [clicks.json](examples/clicks.json) is a full recipe.
 
 To check a running game, record a bus with `runtime.audioCapture` and pass that WAV to `audio.analyze`. The positions in such a recording belong to the mix, so do not use them to edit a file. Voices, filters and quiet playback can hide a click.
 

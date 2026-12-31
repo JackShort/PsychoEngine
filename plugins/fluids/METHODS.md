@@ -4,19 +4,39 @@
 
 Use metres, seconds, one-based committed ticks at 60 Hz, world XYZ with +Y up and yaw quaternions in XYZW order. Velocities are m/s. Regions carry their contents when moved and keep world gravity. `move` also reports the translational frame velocity over that tick. Terrain regions are fixed. `center` on a target-bound input is a local offset. Without a target it is a world point.
 
-`fluids.compile` maps the names in a recipe to nonzero 24-bit IDs, rejects collisions and orders the commands. Keep the numeric IDs with saves. `f.plugin("fluids").methods` exposes typed queries on the input snapshot and queued commands. Call commands with a unique key per tick. The result arrives under `f.results[key]` on the next tick. See [use.psy](examples/use.psy) for a request and its answer. Script time `t` normally reads committed tick `t-1`. Query `tick` and `age` identify the actual solver sample when updating less frequently.
+`fluids.compile` maps the names in a recipe to nonzero 24-bit IDs, rejects collisions and orders the commands. Keep the numeric IDs with saves. `f.plugin("fluids")` has queries on the input snapshot and queued commands. Send commands through `call` with a unique key per tick. The result arrives in `f.result(key)` on the next tick. See [use.venom](examples/use.venom) for a request and its answer. Script time `t` normally reads committed tick `t-1`. Query `tick` and `age` identify the actual solver sample when updating less frequently.
 
-```js
-const water=f.plugin("fluids").methods
-const point=water.sample({region:1,point:[0,.2,0]})
-if((point.available&4) && point.depthM>=.5 && !f.state.requested){
-    water.setFlow("close",{region:1,source:1,flowM3s:0})
-    f.state.requested=f.tick
-}
-const ack=f.results.close
-if(ack){
-    f.state.closed=ack.accepted && water.inspect({region:1,source:1}).flowM3s===0
-    if(!ack.accepted)f.state.error=ack
+```venom
+@derive(std.Json)
+pub struct State { pub requested: u32 = 0u32, pub closed: bool = false, pub error: u32 = 0u32 }
+
+@derive(std.Json)
+struct Probe { r#region: u32, point: [f32; 3] }
+@derive(std.Json)
+struct Sample { available: u32, depthM: f32 }
+@derive(std.Json)
+struct Flow { r#region: u32, source: u32, flowM3s: f32 }
+@derive(std.Json)
+struct Pick { r#region: u32, source: u32 }
+@derive(std.Json)
+struct Source { flowM3s: f32 }
+@derive(std.Json)
+struct Receipt { accepted: bool, code: u32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let water = f.plugin("fluids")
+    if water.query<Probe, Sample>(mut f, "sample", Probe { r#region: 1u32, point: [0.0f32, 0.2f32, 0.0f32] }) is .Some(p) {
+        if p.available & 4u32 != 0u32 && p.depthM >= 0.5f32 && s.requested == 0u32 {
+            water.call(mut f, "close", "setFlow", Flow { r#region: 1u32, source: 1u32, flowM3s: 0.0f32 })
+            s.requested = f.tick
+        }
+    }
+    if f.result<Receipt>("close") is .Some(ack) {
+        if !ack.accepted { s.error = ack.code }
+        if water.query<Pick, Source>(mut f, "inspect", Pick { r#region: 1u32, source: 1u32 }) is .Some(now) {
+            s.closed = ack.accepted && now.flowM3s == 0.0f32
+        }
+    }
 }
 ```
 
@@ -68,14 +88,34 @@ The fixed persistent state is 40,960 bytes. The channels reserve 38,016 bytes in
 
 Lighting is optional per region and off by default. The plugin publishes at most two lights, one per combined gas layer. Use the same setup argument names in a project recipe under `regions[i].radiator`, with an explicit boolean `enabled`. `fluids.compile` supplies the region ID. A game script can also issue `radiator` after `create` and inspect the last completed tick through `radiation`.
 
-```js
-const gas = f.plugin("fluids").methods
-if (f.tick === 2) gas.radiator("heat", {
-  region: 1, enabled: true, ambientK: 300, fullHeatK: 2110,
-  areaPerM3: 0.0032, emissivity: 0.75, cutoffLux: 1.2,
-  maxRadius: 5.5, scattering: 0.3, priority: 11
-})
-if (f.tick > 2) f.state.flux = gas.radiation({region: 1}).lumens
+```venom
+@derive(std.Json)
+pub struct State { pub flux: f32 = 0.0f32 }
+
+@derive(std.Json)
+struct Radiator {
+    r#region: u32, enabled: bool, ambientK: f32, fullHeatK: f32
+    areaPerM3: f32, emissivity: f32, cutoffLux: f32
+    maxRadius: f32, scattering: f32, priority: i32
+}
+@derive(std.Json)
+struct Region { r#region: u32 }
+@derive(std.Json)
+struct Light { lumens: f32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let gas = f.plugin("fluids")
+    if f.tick == 2u32 {
+        gas.call(mut f, "heat", "radiator", Radiator {
+            r#region: 1u32, enabled: true, ambientK: 300.0f32, fullHeatK: 2110.0f32
+            areaPerM3: 0.0032f32, emissivity: 0.75f32, cutoffLux: 1.2f32
+            maxRadius: 5.5f32, scattering: 0.3f32, priority: 11i32
+        })
+    }
+    if f.tick > 2u32 {
+        if gas.query<Region, Light>(mut f, "radiation", Region { r#region: 1u32 }) is .Some(light) { s.flux = light.lumens }
+    }
+}
 ```
 
 An acknowledged command replaces the full configuration. Use `enabled: false` to extinguish the light. For combined gas, a source may continue glowing as the simulated field cools after inflow closes. Disable any authored light that represents the same source. The fireplace example drops both static lamps when thermal emission is enabled.

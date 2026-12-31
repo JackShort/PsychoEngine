@@ -1,6 +1,6 @@
 # Listening to a running game
 
-Use [live attachment](live.md) to hear a change in context. `runtime.audio` reads the current game's mixer. `runtime.audioCapture` taps the live Web Audio render graph. `runtime.audition` can trigger cues, temporarily replace one cue and restore it. Each operation is available through the CLI, MCP and Psychoscript.
+Use [live attachment](live.md) to hear a change in context. `runtime.audio` reads the current game's mixer. `runtime.audioCapture` taps the live Web Audio render graph. `runtime.audition` can trigger cues, temporarily replace one cue and restore it. Each operation is available through the CLI, MCP and Venom scripts.
 
 The tap is scoped to the game. It never opens a microphone, records another tab, changes device settings or unblocks sound on its own. An ordinary exported game has no privileged attachment or preview route.
 
@@ -8,17 +8,12 @@ The tap is scoped to the game. It never opens a microphone, records another tab,
 
 Open a development instance with `controls:true` when testing interactions. A read attachment can inspect the clock, listener and routing. A separate `access:"control"` attachment plus the session's execute grant is required for a capture or an audition. Use the normal in-game sound and start controls. If sound has yet to be activated, the observer reports why it is unavailable.
 
-```js
-const watch = await call("runtime.attach", {
-  instance:ctx.input.instance, requestKey:ctx.input.id + "/watch"
-})
-const info = await call("runtime.audio", {attachment:watch.attachment})
-return {
-  ready:info.available, reason:info.unavailable, rate:info.sampleRate,
-  at:info.clock.sample, pose:info.listener, routes:info.routing,
-  finite:info.voices, continuous:info.mixer?.graphs?.continuous?.state?.active
-}
+```sh
+pe --session "$SID" runtime.attach --instance "$INSTANCE" --key watch-1
+pe --session "$SID" runtime.audio --attachment "$ATTACHMENT"
 ```
+
+`INSTANCE` is the `instance` that `runtime.open` or `runtime.list` returned, and `ATTACHMENT` is the `attachment` in the reply of `runtime.attach`. In the reply of `runtime.audio`, `available` tells whether sound runs and `unavailable` why not. Read `sampleRate`, `clock.sample`, `listener`, `routing`, `voices` for finite sounds and `mixer.graphs.continuous.state.active` for continuous ones.
 
 The current listener ID is `camera`. A missing spatial pose is explicit in `listener.spatial`. Unknown listeners report `available:false`. The mixer also reports loaded files, tracked and virtual voices, decoder memory, event history, declines and errors. Parameter values and [reader cursors](sample-reader.md) live under the continuous stream state. Monitor `previewStream` separately during a graph audition.
 
@@ -28,19 +23,14 @@ The game context defines the output clock. Use integer stereo frame numbers at t
 
 Omit `events` to capture gameplay untouched. Supply ordered events when comparing the same triggers at the same point in each capture. The event `offset` is in output frames relative to the requested start. This differs from a simulation event's `offsetSamples`, which counts 48 kHz samples within a tick.
 
-```js
-const link = await call("runtime.attach", {
-  instance:ctx.input.instance, access:"control", requestKey:ctx.input.id + "/control"
-})
-const attachment = link.attachment
-const info = await call("runtime.audio", {attachment})
-if (!info.available) return info
-const take = await call("runtime.audioCapture", {
-  attachment, listener:"camera", buses:["effects","dialogue"],
-  frames:2 * info.sampleRate, leadSamples:7000, requestKey:ctx.input.id + "/take"
-})
-return {attachment, take}
+```sh
+pe --session "$SID" runtime.attach --instance "$INSTANCE" --access control --key control-1
+pe --session "$SID" runtime.audio --attachment "$ATTACHMENT"
+pe --session "$SID" runtime.audioCapture --attachment "$ATTACHMENT" --listener camera \
+  --buses '["effects","dialogue"]' --frames 96000 --leadSamples 7000 --key take-1
 ```
+
+Here `ATTACHMENT` is the one with control. Capture only when `runtime.audio` reports `available`. The 96,000 frames are two seconds at a `sampleRate` of 48,000.
 
 * `["master"]` taps the game's stereo output after master volume, sends and compressor.
 * Select any subset of `music`, `ambient`, `effects`, `dialogue` and `ui` for a dry post-fader sum. Music includes ducking. The sum excludes room returns and master processing. Duplicate names and combinations with master are rejected.
@@ -51,34 +41,24 @@ An AudioWorklet reads only those nodes. Its extra output is silent, so tapping a
 
 Supply the existing WAV cue, the proposed revision, the replacement's immutable WAV asset ID and optionally its SHA-256. The original build and current project head stay unchanged. Applying a recipe or changing authored bindings is a separate project edit.
 
-```js
-const {attachment, id, revision, cue, asset, sha256} = ctx.input
-const info = await call("runtime.audio", {attachment})
-if (!info.available) return info
-const spec = {
-  attachment, listener:"camera", buses:["dialogue"],
-  leadSamples:7000, frames:3 * info.sampleRate,
-  events:[{cue, bus:"dialogue", offset:2400, repeat:2}]
+```sh
+take() {
+  pe --session "$SID" runtime.audioCapture --attachment "$ATTACHMENT" --listener camera \
+    --buses '["dialogue"]' --leadSamples 7000 --frames 144000 \
+    --events '[{"cue":"'"$CUE"'","bus":"dialogue","offset":2400,"repeat":2}]' --key "$1"
 }
-const take = suffix => call("runtime.audioCapture", {...spec, requestKey:id + suffix})
-const before = await take("/a")
-if (!before.complete) return before
-const change = await call("runtime.audition", {
-  attachment, action:"preview", cue, revision, asset, sha256, requestKey:id + "/bind"
-})
-if (!change.preview) return change
-let after
-try {
-  after = await take("/b")
-} finally {
-  await call("runtime.audition", {
-    attachment, action:"restore", preview:change.preview.preview, requestKey:id + "/undo"
-  })
-}
-return {before, after, restored:await take("/a2")}
+take trial-1/a
+pe --session "$SID" runtime.audition --attachment "$ATTACHMENT" --action preview --cue "$CUE" \
+  --revision "$REVISION" --asset "$ASSET" --sha256 "$SHA256" --key trial-1/bind
+take trial-1/b
+pe --session "$SID" runtime.audition --attachment "$ATTACHMENT" --action restore \
+  --preview "$PREVIEW" --key trial-1/undo
+take trial-1/a2
 ```
 
-Use a fresh `id` per comparison. Set the duration to include both repetitions and the release. Compare the same pose, channel layout and bus selection. Capturing while the listener moves is valid, but the change in pose can influence the result. Stamps give the observed eye, target, roll, tick, displayed frame, sample and voice count over the measurement interval.
+`PREVIEW` is `preview.preview` in the reply of the `preview` action. Go on only if the first take is `complete`. Restore the cue even if the second take fails.
+
+Use fresh keys per comparison. Set the duration to include both repetitions and the release. Compare the same pose, channel layout and bus selection. Capturing while the listener moves is valid, but the change in pose can influence the result. Stamps give the observed eye, target, roll, tick, displayed frame, sample and voice count over the measurement interval.
 
 For graph revisions, supply `graph` instead of `asset`. The existing cue must already address a graph. Parameters on a continuous replacement need compatible declarations. Omitted graph inputs keep the running build's original source bytes. To audition [repaired loops](audio-loops.md) or new WAVs on the running cue, explicitly bind the revised samples as shown below.
 
@@ -86,17 +66,16 @@ Only one substitution may be active. The owner can undo it by token. Detaching t
 
 ### Try another recording in a graph
 
-The following program fragment replaces the sample named `recorded` inside the graph `pad` with the WAV asset `looped` from the selected project revision. The recording can have been imported or baked after the game started. Run [the complete A/B program](../examples/programs/audio-graph-ab.psy) through `script.run` to capture the original, preview and restored signals.
+The following commands replace the sample named `recorded` inside the graph `pad` with the WAV asset `looped` from the selected project revision. The recording can have been imported or baked after the game started. Put the second command in the place of the `preview` action [above](#compare-two-revisions) to capture the original, preview and restored signals.
 
-```js
-const {attachment,revision}=ctx.input
-const {sha256}=await call("asset.inspect",{id:"looped",revision,verify:true})
-const candidate=await call("runtime.audition",{
-  attachment,action:"preview",revision,cue:"pad",graph:"pad",
-  sampleBindings:{recorded:{asset:"looped",sha256}},
-  requestKey:ctx.task+"/preview"
-})
+```sh
+pe --session "$SID" asset.inspect --id looped --revision "$REVISION" --verify true
+pe --session "$SID" runtime.audition --attachment "$ATTACHMENT" --action preview \
+  --revision "$REVISION" --cue pad --graph pad \
+  --sampleBindings '{"recorded":{"asset":"looped","sha256":"'"$SHA256"'"}}' --key pad-1/preview
 ```
+
+`SHA256` is the `sha256` that `asset.inspect` returned.
 
 Bind by the `file` ID after DSP expansion. Every matching reader in the selected graph uses those bytes. Another graph sharing that file retains its own input. New cue starts receive the preview. Sustained instances already playing are not retimed. Stop and restart the instance to hear the new attack. The `preview` receipt lists the verified binding under `sampleBindings.recorded` and the effective frame count, channel count and source rate under `samples.files.recorded`. The top-level preview `sha256` identifies the complete graph packet. It can pin a later identical request. Each inner hash identifies one original WAV.
 
@@ -104,7 +83,7 @@ Every replacement requires its own asset ID and exact SHA-256 from the selected 
 
 The temporary packet, including graph data, pinned identities and replacement bytes, must also fit 8 MiB. Unknown bindings, unverified or missing assets, invalid intervals, read-only attachments and incorrect restore tokens fail. The host loads revision-owned assets and verifies the selected bank before sending any data. The development page verifies the packet and individual WAV bytes before installing the replacement. A shipped game has no development control endpoint.
 
-For the A/B program supply `attachment`, `cue`, `graph`, `sampleBindings`, `frames`, `buses` and `events` in `input`. `revision` defaults to the current authoring revision. Capture offsets use the reported output rate. For instance, on a 48 kHz device try `frames:62400`, `buses:["effects"]` and `events:[{cue:"pad",instance:"trial",offset:1920},{stop:"trial",offset:59040}]`. Check `complete`, `listenerMatched`, `changed` and `exactRestore` along with the three WAV, float and image artifact IDs. Natural changes in a playing scene can prevent exact PCM restoration even when the binding is correctly restored. If the host or script stops during the trial, inspect `runtime.audio` and restore the token or detach the owner.
+Capture offsets use the reported output rate. For instance, on a 48 kHz device try `--frames 62400`, `--buses '["effects"]'` and `--events '[{"cue":"pad","instance":"trial","offset":1920},{"stop":"trial","offset":59040}]'`. Check that all three takes are `complete`, had the same `listener`, and that the first and the last have the same `artifact.metadata.sha256`. Natural changes in a playing scene can prevent exact PCM restoration even when the binding is correctly restored. If the host or script stops during the trial, inspect `runtime.audio` and restore the token or detach the owner.
 
 ### Schedule a control
 
@@ -158,7 +137,7 @@ For example, `lateListenerCommands:1` with `lateTransportCommands:0` means one p
 
 The 182 run authored a fresh game through public commands, including MCP. Nine complete 48 kHz live taps covered two synthesized test WAVs, substitution and restore, continuous parameter edits, simultaneous sample and graph voices, a graph revision, an absolute post-limiter interval and two keyboard-driven captures of the same sustained voice. The restored PCM16 hash matched the original. Read-only access, a wrong digest, an invalid control and restoration by the wrong attachment were rejected. The original export contained no development audio hook.
 
-A separate private regression in live-game-loop.py used an authorized recorded game source and a loop repair. Three complete stereo takes of 127,200 frames each were observed at 48 kHz. Restoring the original cue reproduced the first playable PCM16 hash. The tested repair lowered the measured source seam residual from 0.01144 to 0.000244. Its licensed media, project and capture artifacts stay private.
+A separate private regression used an authorized recorded game source and a loop repair. Three complete stereo takes of 127,200 frames each were observed at 48 kHz. Restoring the original cue reproduced the first playable PCM16 hash. The tested repair lowered the measured source seam residual from 0.01144 to 0.000244. Its licensed media, project and capture artifacts stay private.
 
 Charts use machine-readable axes. Source newer than 182 also prints calibrated labels around the same sample-bearing pixels. The rendering test uses a synthesized antiphase signal to guard against accidental mono cancellation in the spectrum.
 

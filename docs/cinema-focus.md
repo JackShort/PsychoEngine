@@ -4,24 +4,12 @@ Two actors 0.5 m apart can both be sharp in a wide shot and visibly blur in a cl
 
 ## Review a shot
 
-```js
-const request={
-  build:ctx.input.build,sequence:ctx.input.sequence,
-  subjects:["rider","companion"],focusTolerancePx:1,
-  frame:ctx.input.frame,width:3840,height:2160
-}
-const result=await call("sequence.sample",request)
-const view=result.views[0]
-return {
-  interval:view.depthOfField.clippedRangeMeters,
-  proposal:view.depthOfField.anchors,
-  actors:view.subjects.map(s=>({
-    id:s.id,depth:s.depthMeters,defocus:s.depthOfField
-  }))
-}
+```sh
+pe --session "$SID" sequence.sample --build "$BUILD" --sequence arrival --frame 48 \
+  --subjects '["rider","companion"]' --focus-tolerance-px 1 --width 3840 --height 2160
 ```
 
-Use the [runnable Psychoscript example](../examples/programs/cinema-focus.psy) with a build, an eye position, a target and a list of subject IDs. It computes a shared focus, tries the result on an inline shot and requests a pinned estimate. Set `coverBounds:true` to cover the whole depth of the estimated boxes. The program declines a proposal if any selected subject is missing from the requested range or if the aperture would exceed f/128. It leaves the saved camera, recording and scene unchanged.
+Each entry of `views` has the interval in `depthOfField.clippedRangeMeters` and the proposal in `depthOfField.anchors`. Its `subjects` have `depthMeters` and `depthOfField`. To try a proposal, put its focus and f-number into `tracks` of an inline `sequence` and sample again. This leaves the saved camera, recording and scene unchanged.
 
 You can also use `measures:["depthOfField"]` for the 1 px default. `focusTolerancePx` accepts 0.01–4096 pixels and enables the measure on its own. It is independent of `measures:["focus"]`, which reports absolute axial focus error in metres.
 
@@ -45,7 +33,7 @@ The summary reports the worst anchor diameter, first violation, number of violat
 
 ## From a pinhole preview to a master
 
-The same inputs work with `film.plan`, `film.preview`, `film.direct` and the `studio().film` options. In `film.direct`, include them at the render level. A preview promoted with the same criterion uses the final resolution for its measurements. Doubling the output dimensions doubles each diameter. If matching preview and master quality by eye, choose proportionally scaled pixel limits.
+The same inputs work with `film.plan`, `film.preview`, `film.direct`. In `film.direct`, include them at the render level. A preview promoted with the same criterion uses the final resolution for its measurements. Doubling the output dimensions doubles each diameter. If matching preview and master quality by eye, choose proportionally scaled pixel limits.
 
 The response and frame receipt include `apertureSampling`. The `film.schedule` command reports it under `center` for the requested pass.
 
@@ -69,7 +57,7 @@ The estimate is for the center of a shutter. It does not predict motion blur, oc
 
 ## Verified shot
 
-The trial used native host 202, WebGPU player 200 and a blank game containing five simple objects. It checked CLI discovery, the MCP `sequence_sample` tool, a Psychoscript focus proposal, actual render schedules, a two-frame film and receipt metrics. These are development binaries. The native and MCP view reports agreed. Repeating the CPU checks in a second, newly created project returned the same projections, rack focus results and proposed tracks. The test reprojected three anchors through sixteen pairs of actual f/1.25 and f/16 pupil samples in a cropped, banked camera. Subtracting matching jitter samples recovered the predicted diameters within 0.00000001 px. A second calculation from sensor width agreed at all 108 anchor positions across 36 combinations of focal length, aperture and focus distance.
+The trial used native host 202, WebGPU player 200 and a blank game containing five simple objects. It checked CLI discovery, the MCP `sequence_sample` tool, a focus proposal from a script, actual render schedules, a two-frame film and receipt metrics. These are development binaries. The native and MCP view reports agreed. Repeating the CPU checks in a second, newly created project returned the same projections, rack focus results and proposed tracks. The test reprojected three anchors through sixteen pairs of actual f/1.25 and f/16 pupil samples in a cropped, banked camera. Subtracting matching jitter samples recovered the predicted diameters within 0.00000001 px. A second calculation from sensor width agreed at all 108 anchor positions across 36 combinations of focal length, aperture and focus distance.
 
 At 256 × 160 with a 35 mm lens, all three anchors met a one-pixel criterion after the script set focus to 1.39535 m at f/5.372. Including their full boxes required 1.32673 m and f/5.704. In a separate focus pull from 0.75 to 3 m, both anchors reached 2.178 px at the reciprocal midpoint of 1.2 m. The report correctly found two violating frames at a 2.4 px threshold even when the request included a repeated frame and reversed the order.
 

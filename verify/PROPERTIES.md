@@ -1,43 +1,44 @@
 # PsychoEngine Verification Properties (`verify/`)
 
-Every property-based test (`P-*`) and stateful model-based test (`M-*`) in the isolated `verify/` Cargo workspace carries a stable property ID. Failures emit deterministic shrinking output, a minimal counterexample, and a replay seed saved under `verify/tests/*.proptest-regressions`.
+Every property-based test (`P-*`) and stateful model-based test (`M-*`) in `packages/pe-verify` carries a stable property ID, which the test names in `packages/pe-verify/src/verify_tests.blood` show. Each one draws its cases from a fixed seed. Failures emit deterministic shrinking output, a minimal counterexample, and a replay token.
 
 ## Running
 
 ```sh
-# Standard PR profile (default proptest cases)
+# Everything in pe-verify, pe-examples and pe-kits, and the soak tests of the workspace
 ./scripts/check.sh --verify
 
-# Stress / nightly profile
-PROPTEST_CASES=512 ./scripts/with-env cargo test --locked --manifest-path verify/Cargo.toml
+# Only the property and model tests: those on this page, and those of assets, world, UI, cinema and more
+./scripts/with-env venom test --release packages/pe-verify/src/verify_tests.blood
 
 # Prove stateful models actually catch injected bugs (negative controls)
-VERIFY_PLANT_BUG=store-drop-conflict ./scripts/with-env cargo test --locked --manifest-path verify/Cargo.toml --test mbt_store -- --nocapture
-VERIFY_PLANT_BUG=net-stale-gen ./scripts/with-env cargo test --locked --manifest-path verify/Cargo.toml --test mbt_network -- --nocapture
+python3 scripts/check-faults.py --list
+python3 scripts/check-faults.py --filter store-drop-conflict
+python3 scripts/check-faults.py --filter net-stale-gen
 ```
 
 ## P: Native Property-Based Tests
 
-### `tests/pbt_patch.rs` — `scene.patch` Atomicity, Validation & Planning
-- **P-PATCH-1**: Randomized valid `scene.patch` batches (entity create/move/reparent/tags/component set/remove) agree between `scene.plan` (preview diff + invalidation) and `scene.patch` (committed diff), and preserve `project.validate` verdict `pass`.
-- **P-PATCH-2**: Injecting a single invalid operation at any index in a batch (duplicate entity ID, missing entity, invalid negative sphere radius, reparent cycle) rejects the entire batch atomically — head revision and `world::fingerprint` are unchanged, and every `validation_failed` rule ID resolves in `rule.explain`.
-- **P-PATCH-3**: `change::diff` algebra invariants across random edits: `diff(p, p)` is empty; `diff(a, b)` is the inverse of `diff(b, a)` (`add` ↔ `remove`, `before` ↔ `after`).
+### `mbt_store_project.blood` — `scene.patch` Atomicity, Validation & Planning
+- **P-PATCH-1**: Randomized valid `scene.patch` batches (entity create/move/reparent/tag/sphere radius/remove, and fog) agree between the planned diff and the committed diff, planning leaves the project untouched, and the result still validates. The batches run on `StoreProject`, a small project in the test package, not on the engine's own `scene.patch`.
+- **P-PATCH-2**: Injecting a single invalid operation at any index in a batch (duplicate entity ID, missing entity, invalid negative sphere radius, reparent cycle) rejects the entire batch atomically — the fingerprint of the project is unchanged, and every rule ID resolves in `explain_validation_rule`.
+- **P-PATCH-3**: `diff_projects` algebra invariants across random edits: `diff(p, p)` is empty; `diff(a, b)` is the inverse of `diff(b, a)` (`add` ↔ `remove`, `before` ↔ `after`).
 
-### `tests/pbt_parsers.rs` — Shrinking Parser & Framing Fuzzers
-- **P-PARSE-1**: Random byte mutations, bit flips, truncations, and splices on `.usda`, `.usdc`, `.glb`, and `.obj` seeds never panic in `model::pipeline` (and never report an unexpected worker panic).
-- **P-PARSE-2**: Random byte streams fed in arbitrary chunk boundaries to `network::rfc6455::FrameParser` (both masked client and unmasked server modes) never panic and reject oversized or RSV-bit frames cleanly.
-- **P-PARSE-3**: Random byte buffers and mutations fed to `ktx::rgba` and `transport::protocol::frame` never panic; valid JSON envelopes under `REQUEST_LIMIT` round-trip bit-exactly, and lines over `REQUEST_LIMIT` fail closed.
+### `pbt_parsers_assets.blood` — Shrinking Parser & Framing Fuzzers
+- **P-PARSE-1**: Random byte mutations, bit flips, truncations, and splices on `.usda`, `.usdc`, `.glb`, `.obj`, and `.stl` seeds never panic in the parsers of `plugins/importers`, and never run past a fixed amount of fuel.
+- **P-PARSE-2**: Random byte streams fed in arbitrary chunk boundaries to `pe_network.WsFrameParser` (both masked client and unmasked server modes) never panic and reject oversized or RSV-bit frames cleanly.
+- **P-PARSE-3**: Random byte buffers fed to `pe_importers.decode_ktx2_rgba` and `decode_protocol_frame` never panic; valid JSON envelopes under `REQUEST_LIMIT` round-trip to the same canonical hash, and lines over `REQUEST_LIMIT` fail closed.
 
 ## M: Stateful Model-Based Tests
 
-### `tests/mbt_store.rs` — Session, Patch, Branch, Merge & Revert State Machine
-- **M-STORE-1**: Interleaved multi-actor `scene.patch`, `tx.stage`/`tx.commit`, `branch.fork`, `branch.merge`, and `revision.revert` transitions preserve optimistic concurrency: stale bases fail with `revision_conflict` without modifying branch heads.
-- **M-STORE-2**: Replaying any committed mutation with the same `requestKey` and canonical request returns the exact original receipt; reusing the same `requestKey` with different arguments fails with `request_key_mismatch` and leaves heads untouched.
-- **M-STORE-3**: Reverting an unconflicted revision restores the exact pre-edit entity/fog/state snapshot; reverting across a conflicting later edit fails with `merge_conflict` and preserves the branch head.
-- **M-STORE-4**: Negative control (`VERIFY_PLANT_BUG=store-drop-conflict`) proves the reference model catches silent lost-update regressions.
+### `mbt_store.blood` — Session, Patch, Branch, Merge & Revert State Machine
+- **M-STORE-1**: Interleaved multi-actor `scene.patch`, `tx.stage`/`tx.commit`, `branch.fork`, `branch.merge`, and `revision.revert` transitions preserve optimistic concurrency: stale bases fail with `revision_conflict` without modifying branch heads. The store is a model over `StoreProject` too; the network tests below run the real `pe_network.Room`.
+- **M-STORE-2**: Replaying the last committed mutation with the same `requestKey` and canonical request returns the original revision; reusing the same `requestKey` with different arguments is a mismatch and leaves heads untouched.
+- **M-STORE-3**: Reverting the latest revision restores the exact pre-edit entity/fog snapshot; reverting across a conflicting later edit fails with `merge_conflict` and preserves the branch head.
+- **M-STORE-4**: Negative control (`store-drop-conflict`) proves the reference model catches silent lost-update regressions.
 
-### `tests/mbt_network.rs` — Multiplayer Rollback, Seat Ownership & Impairment Room
+### `mbt_network.blood` — Multiplayer Rollback, Seat Ownership & Impairment Room
 - **M-NET-1**: Randomized `join`, `reconnect`, `disconnect`, seat contention, inputs, ticks, and `Impairment` (packet loss, jitter, latency, reordering) never violate exclusive seat ownership (`seat_occupied`).
-- **M-NET-2**: Reconnecting increments client generation; stale generations are fenced and rejected on `network.input` / `network.disconnect`.
-- **M-NET-3**: After arbitrary impaired inputs and reconnects, settling the room (`network.advance { settle: true }`) converges every connected peer's committed simulation state to the unimpaired authoritative server digest.
-- **M-NET-4**: Negative control (`VERIFY_PLANT_BUG=net-stale-gen`) proves the model catches generation-fencing regressions.
+- **M-NET-2**: Reconnecting increments client generation; input from a disconnected client is rejected, and the model never accepts input with a stale generation.
+- **M-NET-3**: After arbitrary impaired inputs and reconnects, settling the room (`Room.advance` with `settle`) converges every connected peer's committed simulation state to the unimpaired authoritative server digest.
+- **M-NET-4**: Negative control (`net-stale-gen`) proves the model catches generation-fencing regressions.

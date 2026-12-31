@@ -5,28 +5,39 @@ A score can keep two stems in phase while the player changes rooms. A source in 
 ## Install a score
 
 1. Read [hall.json](examples/hall.json). It plays two procedural stems and an oscillator. It needs no WAVs. The optional wall is the physical body `partition`.
-2. Pass the arrangement to `audio.arrange` as `args`. The project does not change. `report.install` has the text of a library, `source`, and the graphs and parameters, `audio`. The report also has the workload.
-3. Put both into the project with one `scene.patch`: `script.set` with the ID `install.script` and the text `install.source`, and `game.set` of `play.audio` with `install.audio`. If the game has sound already, merge the graphs and parameters into it.
-4. Call the library once per tick from the game script. [hall.psy](examples/hall.psy) does all of this in an empty project.
+2. Pass the arrangement to `audio.arrange` as `args`. The project does not change. `report.install.audio` has the graphs and parameters. The report also has the workload.
+3. Set `play.audio` to `install.audio` with a `game.set` in `scene.patch`. If the game has sound already, merge the graphs and parameters into it.
+4. Give `music` and `acoustics` of the arrangement to `audio.configure` as `value`. Replace the `source` of each stem and emitter by its `voice`. This is the name of its graph: `hall_m_drone` for the stem `drone` and `hall_s_organ` for the emitter `organ`. For a pulse, also set `pulseFrames` to the length of its sample at 48 kHz.
+5. The plugin now plays the score by itself. The game script moves the listener and changes portals and sections.
 
-```js
-return {step(f){
-  const hall = useLibrary("hall")
-  const inside = f.tick >= 180
-  const audio = hall.step(f, f.state.audio, {
-    listener:{at:inside?[2,1,0]:[-2,1,0],room:inside?"nave":"street"},
-    portals:{gate:f.tick>=90},
-    section:inside?"crossing":"waiting"
-  })
-  return {state:{...f.state,audio}}
-}}
+```venom
+@derive(std.Json)
+pub struct State { pub audio: std.json.Value = std.json.Value.Null }
+@derive(std.Json)
+struct Listener { at: [f32; 3], room: str }
+@derive(std.Json)
+struct Portal { id: str, open: bool }
+@derive(std.Json)
+struct Music { section: str }
+@derive(std.Json)
+struct Nothing {}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let audio = f.plugin("audio")
+    let inside = f.tick >= 180u32
+    let at: [f32; 3] = if inside { [2.0f32, 1.0f32, 0.0f32] } else { [-2.0f32, 1.0f32, 0.0f32] }
+    audio.call(mut f, "ear", "setListener", Listener { at: at, room: if inside { "nave" } else { "street" } })
+    if f.tick == 90u32 { audio.call(mut f, "gate", "setPortal", Portal { id: "gate", open: true }) }
+    if f.tick == 180u32 { audio.call(mut f, "score", "setSection", Music { section: "crossing" }) }
+    if audio.query<Nothing, std.json.Value>(mut f, "status", Nothing {}) is .Some(now) { s.audio = now }
+}
 ```
 
-Inspect `play.inspect.state.audio` to see the pending beat, last transition, probe hits, selected routes, attenuations and in-flight arrivals. The controller uses caller-owned serializable state. Restoring a game checkpoint retains that state. A changed arrangement has a distinct digest, so initialize it with an empty prior state.
+The query `status` has the pending beat and the last transition under `score`. The query `emitter` with an `id` has the probe hits, the selected route, the attenuation and the arrivals in flight. The plugin keeps the state of the score, and restoring a game checkpoint restores it.
 
 ## Authoring contract
 
-`audio.arrange` accepts a version 1 document with `name`, `revision` and at least one of `music` and `acoustics`. Library, room, portal, stem, section and emitter names use up to 32 ASCII letters, digits and underscores and begin with a letter. Avoid object prototype names. Project asset and body IDs use normal engine IDs. The command returns the full arrangement as the product `source` and the code and graphs under `report.install`. The generated library consists of bounded data and a fixed Psychoscript implementation.
+`audio.arrange` accepts a version 1 document with `name`, `revision` and at least one of `music` and `acoustics`. Library, room, portal, stem, section and emitter names use up to 32 ASCII letters, digits and underscores and begin with a letter. Avoid object prototype names. Project asset and body IDs use normal engine IDs. The command returns the full arrangement as the product `source` and the graphs under `report.install`.
 
 When a graph reads project audio, submit the WAVs in `files`. Use entries such as `{"id":"drone","asset":"drone"}`. IDs must match. Supply `sha256` to check a specific file before compilation. The arrangement pins all loaded bytes. To change an arrangement later, pass the kept `source` as `{"id":"recipe","json":{...}}` in `files` and only a new `revision` and the changed `music` or `acoustics` in `args`. It refuses different bytes under an ID that stays. Choose a new ID for other audio. At most thirty-two files fit in one call, including the recipe.
 
@@ -50,25 +61,25 @@ When a graph reads project audio, submit the WAVs in `files`. Use entries such a
 
 A sample stem declares `beats` from 1 to 256. At 120 BPM, two beats occupy exactly one second. Both 44,100 source frames at 44.1 kHz and 48,000 at 48 kHz meet that requirement. Repairing a loop shortens it by the crossfade. Account for that duration when trimming. Off-tempo samples are refused unless `fitRate:true` explicitly allows playback-rate and pitch changes. The `readers` report gives playback rate, semitone change and per-loop timing error. Stretch offline for constant pitch. Prefer exact lengths for long scores.
 
-The controller computes each boundary from the original sample anchor and integer milli-BPM. It rounds the absolute beat location once, avoiding the drift of summing rounded beat lengths. Call `sampleAt(beat,anchor)` or `boundary(now,anchor,quantum)` on the library to preview the clock. For the supplied example the first active tick is 1, the anchor is 917 and the next boundary is 24,917. A transition requested on tick 8 therefore changes gains on tick 31 at offset 117. The 0.25 beat ramp ends at sample 30,917.
+The controller computes each boundary from the original sample anchor and integer milli-BPM. It rounds the absolute beat location once, avoiding the drift of summing rounded beat lengths. Use the queries `sampleAt` with `beat` and `anchor` or `boundary` with `now`, `anchor` and `quantizeBeats` to preview the clock. For the supplied example the first active tick is 1, the anchor is 917 and the next boundary is 24,917. A transition requested on tick 8 therefore changes gains on tick 31 at offset 117. The 0.25 beat ramp ends at sample 30,917.
 
-Send `section` to change the pending destination or repeat the current section to cancel it. Optional `quantizeBeats` overrides the quantum for a new destination. `music:false` stops all stems and clears pending transitions. `music:true` restarts them on a new common anchor. The simulation and film share a 48 kHz timeline. The browser schedules ahead on its own output clock. Inspect late commands, clock rebases and actual voice starts when comparing wall-clock playback.
+Call `setSection` with a `section` to change the pending destination or repeat the current section to cancel it. Optional `quantizeBeats` overrides the quantum for a new destination. `music:false` stops all stems and clears pending transitions. `music:true` restarts them on a new common anchor. The simulation and film share a 48 kHz timeline. The browser schedules ahead on its own output clock. Inspect late commands, clock rebases and actual voice starts when comparing wall-clock playback.
 
 ## Acoustic routing
 
 Define one to sixteen `rooms` with `send` in 0–1 and either `size` in 0–1 or a convolution reverb preset `ir` (`"room"`, `"chamber"`, `"hall"`, `"cathedral"`, `"plate"`, `"vault"` or `"cavern"`). `size` blends a short damped algorithmic return and a larger, brighter algorithmic return with equal-power weights; `ir` routes the room through a deterministic zero-latency partitioned stereo convolution `reverb` node. `send` sets the wet level. When the listener enters a new room the wet gains ramp over `roomMs`. Both outgoing and incoming processors remain active, preserving their reverb tails.
 
-Supply `listener.at` in metres and `listener.room` on every tick. The listener's `right` direction defaults to +X. Give `listener.body` to exclude its collision body. Choose the room from gameplay state or triggers. The library uses those explicit poses. For a camera-following mix, supply the camera pose in the same coordinate system.
+Call `setListener` with `at` in metres and `room` on every tick. The listener's `right` direction defaults to +X. Give `body` to exclude its collision body. Choose the room from gameplay state or triggers. The plugin uses those explicit poses. For a camera-following mix, supply the camera pose in the same coordinate system.
 
 Each of one to sixteen `emitters` needs a `source`, `room` and position `at`. `body` excludes the source's own collider. Adjust `gain` in 0–2, apparent `radius` in 0–50 m, `range` in 0.1–10,000 m and `reference` from 0.05 m to the range. Gain follows inverse distance beyond the reference distance and fades smoothly to zero at the range.
 
-- A sustained source defaults to `enabled:true`. Change `sources.organ.enabled`, `at` or `room` on step. Changes persist.
-- A pulse needs a sample source and `pulse:true`. Set `sources.organ.trigger:true` for a single tick. Its non-looping reader stops after the sample and `tailMs` for the returns, by default 1,200 ms and at most 10,000 ms. Re-triggering reuses the emitter's voice. Use separate emitters for overlapping events.
-- `sources.organ.offsetSamples` can place an edge 0–799 frames into its tick. The controller delays each start and stop by the selected path's length divided by `speedMps`, 343 by default, with a range of 50–3,000. A pulse sent at sample 3,199 over 2 m arrives at sample 3,479. Up to 32 arrivals may be in flight per source. To keep changed paths from reordering edges, the queue emits at most one edge per tick. `adjustment` records any extra delay.
+- A sustained source defaults to `enabled:true`. Change `enabled`, `at` or `room` with `setEmitter`. Changes persist.
+- A pulse needs a sample source and `pulse:true`. Call `trigger` with its `id`. Its non-looping reader stops after the sample and `tailMs` for the returns, by default 1,200 ms and at most 10,000 ms. Re-triggering reuses the emitter's voice. Use separate emitters for overlapping events.
+- `offsetSamples` of `trigger` and `stop` can place an edge 0–799 frames into its tick. The controller delays each start and stop by the selected path's length divided by `speedMps`, 343 by default, with a range of 50–3,000. A pulse sent at sample 3,199 over 2 m arrives at sample 3,479. Up to 32 arrivals may be in flight per source. To keep changed paths from reordering edges, the queue emits at most one edge per tick. `adjustment` records any extra delay.
 
 Use `barriers` keyed by physical entity ID, including `@terrain` when applicable. Each material has `lossDb` and `cutoffHz`. `unknown` describes unlisted hits and defaults to 18 dB and 1,250 Hz. `mask` selects collision layers. `terrain` defaults to true. Set `rays` to 1, 3 or 5 for direct or area probes. Hits attenuate successive layers of each ray. The fan combines transmitted powers, so partial cover gives intermediate levels. Each ray keeps up to eight results. Check `facts.hitLimit` and refine the scene mask if necessary.
 
-A `portal` connects two rooms in either direction. Supply `from`, `to`, a waypoint `at`, optional initial `open`, `lossDb` and `cutoffHz`. The compiler enumerates simple paths up to four hops, with at most thirty-two portals and three alternative paths per room pair. Set `portals.gate` to a boolean to change its state. If the direct path is obstructed, the controller tests open routes that might be louder. It checks individual segments against the physical scene and uses the loudest transmitted path. The first waypoint supplies the apparent direction. A closed portal still allows transmission through materials on the direct path.
+A `portal` connects two rooms in either direction. Supply `from`, `to`, a waypoint `at`, optional initial `open`, `lossDb` and `cutoffHz`. The compiler enumerates simple paths up to four hops, with at most thirty-two portals and three alternative paths per room pair. Call `setPortal` with its `id` and `open` to change its state. If the direct path is obstructed, the controller tests open routes that might be louder. It checks individual segments against the physical scene and uses the loudest transmitted path. The first waypoint supplies the apparent direction. A closed portal still allows transmission through materials on the direct path.
 
 Probes run every `everyTicks` ticks, default 3 and range 1–60. Room, portal and gate changes can force a fresh reading. `motionMs` smooths direct controls over 0–1,000 ms, default 45. `roomMs` allows 0–10,000 ms, default 220. The reported `budget` includes graph units, sample bytes, parameters, voices, script bytes (up to 128 KiB) and a conservative ray count. Existing game logic shares the scene query allowance and the 384-unit continuous processor budget (128 global parameters). Check `audio.inspect`, `run.profile` and runtime voice counts after linking.
 
@@ -89,19 +100,19 @@ For an imported loop, set `source` to `{"type":"sample","file":"motor"}` and sup
 
 An oscillator shifts its frequency. The reed and glass patches shift oscillator frequencies and modulation depth together, the reed cutoff follows the tone, and the air patch shifts its resonance. The compiler checks every affected control across the full declared range. If it rejects a source near a limit, adjust that control or narrow `maxRatio`.
 
-Supply both positions in metres on each 60 Hz tick. A source position holds until changed. For a teleport, include `cut:true` in that tick's source or listener options. A cut forces a new probe and targets unity pitch for one tick. The initial observation, coincident endpoints closer than 1 mm, and steps at or above 95% of the configured sound speed also target unity. Ramps still apply.
+Supply both positions in metres on each 60 Hz tick. A source position holds until changed. For a teleport, include `cut:true` in that tick's `setEmitter` or `setListener`. A cut forces a new probe and targets unity pitch for one tick. The initial observation, coincident endpoints closer than 1 mm, and steps at or above 95% of the configured sound speed also target unity. Ramps still apply.
 
-```js
-const audio = useLibrary("flyby").step(f, f.state.audio, {
-  listener:{at:ear, room:"terrace", cut:cameraJump},
-  sources:{motor:{at:vehicle}, wake:{at:vehicle}}
-})
+```venom
+let audio = f.plugin("audio")
+audio.call(mut f, "ear", "setListener", Listener { at: ear, room: "terrace", cut: camera_jump })
+audio.call(mut f, "motor", "setEmitter", Source { id: "motor", at: vehicle })
+audio.call(mut f, "wake", "setEmitter", Source { id: "wake", at: vehicle })
 ```
 
-Inspect `play.inspect.state.audio.sources.motor.doppler` when storing the returned state under `audio`. The record contains the committed tick, source `at`, listener `ear`, target `ratio`, `limited` flag and `reason`. Direct and portal observations include `sourceAwayMps`, `listenerTowardMps` and the `unclamped` ratio. Inspect the actual graph parameter ending in `_rate` with `runtime.audio` for the smoothed playback value. An inactive source keeps its last pose and sends no update.
+The answer of the query `emitter` with `id` `motor` has the record `doppler`. The record contains the committed tick, source `at`, listener `ear`, target `ratio`, `limited` flag and `reason`. Direct and portal observations include `sourceAwayMps`, `listenerTowardMps` and the `unclamped` ratio. Inspect the actual graph parameter ending in `_rate` with `runtime.audio` for the smoothed playback value. An inactive source keeps its last pose and sends no update.
 
 The ratio is `(speedMps + listenerTowardMps) / (speedMps + sourceAwayMps)`. On a direct path, both velocities project onto the direction from the listener to the source. For a portal path, the listener uses the direction to the first waypoint and the source uses the direction away from the last waypoint. Opening a stationary door alone causes no pitch swing. Motion updates every tick using the most recently probed route, with no extra rays for velocity. A cut can trigger a probe earlier than `everyTicks`.
 
 The model assumes stationary air and fixed portal locations. It estimates velocity from consecutive poses and uses current endpoint directions. It preserves the existing propagation delay for gate edges. It does not reconstruct the source pose at the earlier emission time, simulate sonic booms or propagate multiple paths at once.
 
-Each moving voice adds one graph parameter and at most one extra command per tick. With Doppler enabled, the returned `audio.commands` counts the arrangement's commands on this tick. The controller gives existing starts, stops, room controls and score changes priority over new pitch targets. If the arrangement reaches 128 commands, `doppler.deferred` flags a deferred pitch change. On the next tick the controller tests the latest target again. The counter covers only this arrangement. Leave space for other gameplay events when composing controllers.
+Each moving voice adds one graph parameter and at most one extra command per tick. With Doppler enabled, `commands` in the answer of `status` counts the arrangement's commands on this tick. The controller gives existing starts, stops, room controls and score changes priority over new pitch targets. If the arrangement reaches 128 commands, `doppler.deferred` flags a deferred pitch change. On the next tick the controller tests the latest target again. The counter covers only this arrangement. Leave space for other gameplay events when composing controllers.

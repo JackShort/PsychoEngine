@@ -2,14 +2,16 @@
 
 A level can use a sky image for visible background, glossy reflections and diffuse ambient illumination. An omitted sky selects the procedural environment. A sky with only a tint and no asset supplies a constant background. The sun, local lights, atmospheric effects, live indirect light and camera exposure have separate controls.
 
-```js
-const sky = {
-  asset:"skyline", yaw:1.7, brightness:0.92, ambient:1.54,
-  tint:"#ffffff", filter:"ggx"
-}
+```sh
+pe --session "$SID" scene.patch --base "$REV" --key skyline-1 --ops '[
+  {"op":"game.set","field":"environment.sky","value":{
+    "asset":"skyline", "yaw":1.7, "brightness":0.92, "ambient":1.54,
+    "tint":"#ffffff", "filter":"ggx"
+  }}
+]'
 ```
 
-Set this object as `environment.sky` in a project edit. Yaw is in radians. Brightness and ambient are multipliers. Ambient affects illumination without brightening the visible sky. For the complete authored setup see [Witchlight](../examples/programs/witchlight.psy). Its second level rotates the same imported environment, shifts its color and reduces its energy.
+`REV` is the `revision` of `session.attach`, and `skyline` is the ID of an imported sky asset. Yaw is in radians. Brightness and ambient are multipliers. Ambient affects illumination without brightening the visible sky. For the complete authored setup see [Witchlight](../examples/programs/witchlight.venom). Its second level rotates the same imported environment, shifts its color and reduces its energy.
 
 Outdoor landscapes, cliffs, caves, and roads are authored as [Partitioned 3D Mesh Terrain](terrain.md) (`pe-terrain`).
 
@@ -19,38 +21,29 @@ The default `ggx` cook preserves both sharp backdrop levels. It integrates the l
 
 The packaged image uses the DME2 format. The optional `box` filter retains the DME1 source for comparisons. The player can load either. Switching back requires the original asset. A cooked convolution discards information. The background, image allocation and project source do not change when the cook filter changes. Stored bytes and illumination can change.
 
-```js
-return await call("sky.inspect", {
-  revision:ctx.revision,
-  directions:[[1,0,0],[0,1,0],[0,0,-1]], roughness:0.25
-})
+```sh
+pe --session "$SID" sky.inspect --directions '[[1,0,0],[0,1,0],[0,0,-1]]' --roughness 0.25
 ```
 
-Use `./engine describe sky.inspect` for the CLI or the same operation through MCP. Provide 1 to 128 nonzero vectors. The result identifies the cooked bytes, levels, orientation, tint and resolved `clouds` state (`resolved`, `overcastFactor`, `meanTransmittance`). The rows are linear RGB before exposure, visibility and direct lighting. Diffuse is irradiance divided by π. They sample decoded colors on the CPU. WebGPU interpolates the logarithmic representation, so compare with a tolerance. [Procedural skies](atmosphere.md) and constant tints also report direction samples. Supply `eye`, `seconds` and a `profile` to preview procedural lighting before any plugins run. When procedural sky and planet-scale volumetric clouds are both active, the renderer composites the cloud deck into a 128 × 64 (64 × 32 Compact) equirectangular HDR sky reflection dome (`sky.cloudSkyBytes`) and projects overcast sky bounce into three diffuse spherical-harmonic bands (`sky.diffuseBands = 3`), so water, glossy PBR surfaces and DDGI probes reflect live clouds while authored panoramas remain unchanged unless `clouds.enabled: true` is set. For a measurement in context use the renderer’s `specular`, `indirect` and `cloud` diagnostics.
+`pe describe sky.inspect` shows all fields. The same operation works through MCP and in a Venom script. Provide 1 to 128 nonzero vectors. The result identifies the cooked bytes, levels, orientation, tint and resolved `clouds` state (`resolved`, `overcastFactor`, `meanTransmittance`). The rows are linear RGB before exposure, visibility and direct lighting. Diffuse is irradiance divided by π. They sample decoded colors on the CPU. WebGPU interpolates the logarithmic representation, so compare with a tolerance. [Procedural skies](atmosphere.md) and constant tints also report direction samples. Supply `eye`, `seconds` and a `profile` to preview procedural lighting before any plugins run. When procedural sky and planet-scale volumetric clouds are both active, the renderer composites the cloud deck into a 128 × 64 (64 × 32 Compact) equirectangular HDR sky reflection dome (`sky.cloudSkyBytes`) and projects overcast sky bounce into three diffuse spherical-harmonic bands (`sky.diffuseBands = 3`), so water, glossy PBR surfaces and DDGI probes reflect live clouds while authored panoramas remain unchanged unless `clouds.enabled: true` is set. For a measurement in context use the renderer’s `specular`, `indirect` and `cloud` diagnostics.
 
 ## Compare a build
 
-The scripts of this comparison have since been removed. The browser check alternates box, GGX, GGX and box on the same WebGPU device. It holds the simulation digest and camera fixed, reads actual linear specular pixels, stores captures and timestamp samples and tries a truncated replacement. The previous map must keep rendering. The host check compares Psychoscript, CLI and MCP responses with the actual packaged image digest.
+The scripts of this comparison have since been removed. The browser check alternates box, GGX, GGX and box on the same WebGPU device. It holds the simulation digest and camera fixed, reads actual linear specular pixels, stores captures and timestamp samples and tries a truncated replacement. The previous map must keep rendering. The host check compares script, CLI and MCP responses with the actual packaged image digest.
 
 ## Box-projected local reflections
 
-A window or polished surface can reflect an object behind the camera. Add up to four volumes to `environment.reflectionProbes` per level. They can overlap. Use the same project operation from Psychoscript, CLI or MCP. This example updates the existing environment without replacing the other weather and sky fields.
+A window or polished surface can reflect an object behind the camera. Add up to four volumes to `environment.reflectionProbes` per level. They can overlap. Use the same project operation from CLI, MCP or a Venom script. This example updates the existing environment without replacing the other weather and sky fields.
 
-```js
-const {game} = await call("project.inspect",{revision:ctx.revision})
-const hall = {
-  id:"hall",center:[0,1.65,2.8],halfExtents:[4.5,2.2,3.2],
-  capture:[1.1,1.65,2.8],fade:0.25,strength:0.8
-}
-const value = {...game.environment,reflectionProbes:[hall]}
-const edit = await call("scene.patch",{
-  base:ctx.revision,ops:[{op:"game.set",field:"environment",value}],
-  requestKey:ctx.task+"/hall"
-})
-return await call("reflection.inspect",{
-  revision:edit.revision,profile:"standard",
-  samples:[{point:[0,1.65,0],direction:[0,0,1],roughness:0.08}]
-})
+```sh
+pe --session "$SID" scene.patch --base "$REV" --key hall-1 --ops '[
+  {"op":"game.set","field":"environment.reflectionProbes","value":[{
+    "id":"hall","center":[0,1.65,2.8],"halfExtents":[4.5,2.2,3.2],
+    "capture":[1.1,1.65,2.8],"fade":0.25,"strength":0.8
+  }]}
+]'
+pe --session "$SID" reflection.inspect --profile standard \
+  --samples '[{"point":[0,1.65,0],"direction":[0,0,1],"roughness":0.08}]'
 ```
 
 - Use world metres and a unique ID. `center` and `halfExtents` describe an axis-aligned box. Put the capture in open space inside the box. Its default is the center. A point inside an opaque object can lose the reflected scene.
@@ -67,7 +60,7 @@ In a level with [baked light](baked-light.md#polished-surfaces) a bake replaces 
 ### Reproduce the occlusion check
 
 ```sh
-./scripts/with-env python3 scripts/author.py tests/fixtures/reflections.psy --out target/hall --browser
+./scripts/with-env python3 scripts/author.py tests/fixtures/reflections.venom --out target/hall --browser
 ```
 
-The [test scene](../tests/fixtures/reflections.psy) reflects a red light source and a blue one, both outside the view, then passes a shutter between the source and panel. It checks actual ID coverage, the first rendered response, the local and specular terms and a no-source control. The API test compares predictions from all three host interfaces, rejects invalid input and reads a center pixel through `view.buffer`. The edge study records the top edge of a straight reflected source across the middle of the screen. It keeps raw pixel rows and GPU samples alongside the build and simulation digest.
+The [test scene](../tests/fixtures/reflections.venom) reflects a red light source and a blue one, both outside the view, then passes a shutter between the source and panel. It checks actual ID coverage, the first rendered response, the local and specular terms and a no-source control. The API test compares predictions from all three host interfaces, rejects invalid input and reads a center pixel through `view.buffer`. The edge study records the top edge of a straight reflected source across the middle of the screen. It keeps raw pixel rows and GPU samples alongside the build and simulation digest.

@@ -198,11 +198,10 @@ A film finds the tiles of each exposure first. The worker draws every shutter sa
 ## Tests
 
 ```sh
-cargo test --locked -p art material::tiled
-cargo test --locked -p engine virtual_
-cargo test --locked -p render --lib materials::tiles
-cargo test --locked -p render --test material_detail
-cargo test --locked -p render --lib tile_feedback
+./scripts/with-env venom test --release packages/art-cook/src/landscape_parity_tests.blood
+./scripts/with-env venom test --release packages/render/src/virtual_tiles_tests.blood
+./scripts/with-env venom test --release packages/render/src/film_tiles_tests.blood
+./scripts/with-env venom test --release packages/render/src/texture_tests.blood
 node --test tests/unit/virtual-pages.test.mjs
 python3 -B tests/e2e/virtual_texturing.py
 python3 -B tests/e2e/virtual_texturing.py --desktop
@@ -210,4 +209,4 @@ python3 -B tests/e2e/virtual_texturing.py --levels --desktop
 python3 -B tests/e2e/virtual_texturing.py --swap
 ```
 
-The Rust tests cover the layouts and page validation, relief pages, wrapped borders, cutout coverage across tiled levels, emissive and relief pages beside colour, ancestor and relief requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/e2e/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/e2e/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. `--levels` builds the level-change game instead, plays it in Chromium with `tests/e2e/virtual-levels.mjs` and, with `--desktop`, in the desktop player, and writes `levels.json`. `--swap` builds the two swap projects and swaps them live in Chromium through the development host, and writes `swap.json`. Run `node tests/e2e/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.
+The Venom tests cover the layouts and page validation, relief pages, wrapped borders, the page table, eviction, budgets, film pages and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/e2e/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/e2e/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. `--levels` builds the level-change game instead, plays it in Chromium with `tests/e2e/virtual-levels.mjs` and, with `--desktop`, in the desktop player, and writes `levels.json`. `--swap` builds the two swap projects and swaps them live in Chromium through the development host, and writes `swap.json`. Run `node tests/e2e/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.
