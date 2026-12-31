@@ -93,7 +93,7 @@ pub enum Listener {
 
 priv linear struct Beater {
     listener: Listener
-    waiting: Vec<i32>
+    waiting: std.VecDeque<i32>
     /// Goes with the player when it ends itself.
     folder: str
     end: std.sync.Shared<std.sync.WaitFlag>
@@ -102,16 +102,16 @@ priv linear struct Beater {
 /// The thread that reports while this one works.
 pub linear struct Heartbeat {
     end: std.sync.Shared<std.sync.WaitFlag>
-    thread: Option<std.sys.Thread<Vec<i32>>>
-    waiting: Vec<i32>
+    thread: Option<std.sys.Thread<std.VecDeque<i32>>>
+    waiting: std.VecDeque<i32>
 }
 
-pub fn Heartbeat.start(listener: Listener, move waiting: Vec<i32> = Vec.new<i32>(), folder: str = "") -> Heartbeat
+pub fn Heartbeat.start(listener: Listener, move waiting: std.VecDeque<i32> = std.VecDeque.new<i32>(), folder: str = "") -> Heartbeat
 needs { std.sys.Threads, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, pe.ffi.wgpu.WgpuRaw } {
     let end = std.sync.Shared.new(std.sync.WaitFlag.new())
     let job = Beater { listener, waiting: move waiting, folder: folder.clone(), end: end.share() }
     match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("heartbeat") }, keep_beating) {
-        .Ok(thread) => Heartbeat { end: move end, thread: .Some(move thread), waiting: Vec.new<i32>() }
+        .Ok(thread) => Heartbeat { end: move end, thread: .Some(move thread), waiting: std.VecDeque.new<i32>() }
         .Err(failed) => {
             // The work is done without a word, and the engine is as patient as it is with silence
             let std.sys.Thread.SpawnError { arg, .. } = move failed
@@ -122,8 +122,8 @@ needs { std.sys.Threads, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, s
     }
 }
 
-/// No line follows, so the answer can be written. Returns the clients that wait.
-pub fn Heartbeat.stop(move h: Heartbeat) -> Vec<i32> {
+/// No line follows, so the answer can be written. Returns the clients that wait, the first caller in front.
+pub fn Heartbeat.stop(move h: Heartbeat) -> std.VecDeque<i32> {
     let Heartbeat { end, thread, waiting } = move h
     end.with { f => f.notify_all() }
     let out = match move thread {
@@ -134,7 +134,7 @@ pub fn Heartbeat.stop(move h: Heartbeat) -> Vec<i32> {
     move out
 }
 
-priv fn keep_beating(move b: Beater) -> Vec<i32>
+priv fn keep_beating(move b: Beater) -> std.VecDeque<i32>
 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, pe.ffi.wgpu.WgpuRaw } {
     let Beater { listener, waiting, folder, end } = move b
     loop {
@@ -155,22 +155,23 @@ needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, p
 }
 
 /// Lets in whoever calls at `door`, and forgets those that have gone.
-priv fn tell_waiting(door: i32, move waiting: Vec<i32>) -> Vec<i32>
+priv fn tell_waiting(door: i32, move waiting: std.VecDeque<i32>) -> std.VecDeque<i32>
 needs { std.sys.Net, std.sys.Poll, pe.ffi.wgpu.WgpuRaw } {
     loop {
         let .Some(raw) = let_in(door) else { break }
-        waiting.push(raw)
+        waiting.push_back(raw)
     }
     let line = queued_line()
-    let here = Vec.with_capacity<i32>(waiting.len())
-    for i in 0u64..waiting.len() {
-        if send_whole(waiting[i], std.bytes.of_str(line).view_of()) {
-            here.push(waiting[i])
+    // Once around: who is still there goes to the back again, so the order stays.
+    for _ in 0u64..waiting.len() {
+        let .Some(raw) = waiting.pop_front() else { break }
+        if send_whole(raw, std.bytes.of_str(line).view_of()) {
+            waiting.push_back(raw)
         } else {
-            std.sys.Net.close_quiet(std.os.from_raw(waiting[i]))
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
         }
     }
-    move here
+    move waiting
 }
 
 /// Lets in a client that has called at `door`.
