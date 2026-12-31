@@ -176,33 +176,32 @@ class CachePrunerTests(unittest.TestCase):
             lock_busy = cache / "v1/locks/bbbb.lock"
             lock_busy.write_bytes(b"")
 
-            busy_fh = lock_busy.open("a+b")
-            self.addCleanup(busy_fh.close)
-            if os.name != "nt":
-                import fcntl
-                fcntl.flock(busy_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-            # Dry-run reports freed bytes without deleting files
-            with mock.patch.object(release_env, "resolve_venom", return_value=("/nonexistent/venom", "/nonexistent/std")):
-                dry = release_env.prune_blood_cache(cache, max_gb=0.000001, dry_run=True)
-                self.assertTrue(dry["pruned"])
-                self.assertGreater(dry["freedBytes"], 0)
-                self.assertTrue((ws_free / "k2-cache/sub/close-cache/m-1.bin").is_file())
-
-                real = release_env.prune_blood_cache(cache, max_gb=0.000001, dry_run=False)
-                self.assertTrue(real["pruned"])
-                self.assertIn("k2-store-prune", real["method"])
-                self.assertFalse((ws_free / "k2-cache/sub/close-cache/m-1.bin").exists())
-                self.assertFalse((ws_free / "k2-tests/bundle/cohort/c1.bin").exists())
-                self.assertFalse((ws_free / "k2-objects/scratch-999/tmp.o").exists())
-                self.assertTrue(lock_free.is_file())
-                self.assertTrue(lock_busy.is_file())
+            with lock_busy.open("a+b") as busy_fh:
                 if os.name != "nt":
-                    self.assertTrue(busy_file.is_file())
+                    import fcntl
+                    fcntl.flock(busy_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-                # Auto-prune skips immediately while stamp is fresh
-                skipped = release_env.prune_blood_cache(cache, max_gb=0.000001, auto=True)
-                self.assertEqual(skipped["skipped"], "recent")
+                # Dry-run reports freed bytes without deleting files
+                with mock.patch.object(release_env, "resolve_venom", return_value=("/nonexistent/venom", "/nonexistent/std")):
+                    dry = release_env.prune_blood_cache(cache, max_gb=0.000001, dry_run=True)
+                    self.assertTrue(dry["pruned"])
+                    self.assertGreater(dry["freedBytes"], 0)
+                    self.assertTrue((ws_free / "k2-cache/sub/close-cache/m-1.bin").is_file())
+
+                    real = release_env.prune_blood_cache(cache, max_gb=0.000001, dry_run=False)
+                    self.assertTrue(real["pruned"])
+                    self.assertIn("k2-store-prune", real["method"])
+                    self.assertFalse((ws_free / "k2-cache/sub/close-cache/m-1.bin").exists())
+                    self.assertFalse((ws_free / "k2-tests/bundle/cohort/c1.bin").exists())
+                    self.assertFalse((ws_free / "k2-objects/scratch-999/tmp.o").exists())
+                    self.assertTrue(lock_free.is_file())
+                    self.assertTrue(lock_busy.is_file())
+                    if os.name != "nt":
+                        self.assertTrue(busy_file.is_file())
+
+                    # Auto-prune skips immediately while stamp is fresh
+                    skipped = release_env.prune_blood_cache(cache, max_gb=0.000001, auto=True)
+                    self.assertEqual(skipped["skipped"], "recent")
 
 
 class WasmSpeedupTests(unittest.TestCase):
