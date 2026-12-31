@@ -122,7 +122,6 @@ fn virtual_shift(v:Varying,height:f32,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec2
 // tiles, or zero. Decals map their surface once across the box. Match
 // decals() in main.wgsl.
 fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->u32{
-    if f.decal.w==0u{ return 0u; }
     var level=0u;
     for(;level+1u<f.decal.x;level++){
         let g=f.decal_grid[level];
@@ -240,7 +239,10 @@ fn virtual_ground(v:Varying,role:u32,dx:vec3f,dy:vec3f)->u32{
 // terrain asks for its layers, and a fixed surface for its own tile.
 fn virtual_request_grad_local(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,ldx:vec3f,ldy:vec3f)->u32{
     let role=(u32(v.pos.x)&1u)|((u32(v.pos.y)&1u)<<1u);
-    if role==2u&&f.decal.w!=0u{
+    // Bit 3 of shading.y means every active decal is in the ordinary
+    // texture array. Still request the receiver's own layer below.
+    let stream_paint=select(f.decal.w,0u,(f.shading.y&8u)!=0u);
+    if role==2u&&stream_paint!=0u{
         // Match the lit receiver, including the reverse side of thin fabric.
         let family=select(0u,coating(v.props.w).family,v.props.z>=64u);
         let sheet=family==5u||family==6u||(family==4u&&v.dye.w>=0.)||v.props.z==20u

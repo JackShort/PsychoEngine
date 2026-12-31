@@ -882,6 +882,38 @@ fn model_coordinate(word:u32,data:u32,at:u32)->f32{
   if n==0u{return f32(least);}
   return f32(least+bitcast<i32>(model_bits(data,at,n)));
 }
+// Most packed positions fit two aligned words, with Y crossing their
+// boundary. Align once, then split the channels in registers. The last
+// physical load stays in the record even at the very end of a page.
+fn model_xyz(words:vec3u,width:vec3u,data:u32,at:u32)->vec3f{
+  let xy=width.x+width.y;
+  let total=xy+width.z;
+  if xy>=32u&&total>32u&&total<=64u{
+    let k=data+(at>>5u);
+    let s=at&31u;
+    let a=model_words[k];
+    let b=model_words[k+1u];
+    let c=model_words[k+select(1u,2u,s+total>64u)];
+    let aligned=(vec2u(a,b)>>vec2u(s))|
+      select(vec2u(0u),vec2u(b,c)<<vec2u((32u-s)&31u),s!=0u);
+    let yhi=xy-32u;
+    let x=extractBits(aligned.x,0u,width.x);
+    let y=(aligned.x>>width.x)|(extractBits(aligned.y,0u,yhi)<<(32u-width.x));
+    let z=extractBits(aligned.y,yhi,width.z);
+    let least=extractBits(bitcast<vec3i>(words),0u,24u);
+    return vec3f(least+bitcast<vec3i>(vec3u(x,y,z)));
+  }
+  return vec3f(model_coordinate(words.x,data,at),model_coordinate(words.y,data,at+width.x),
+               model_coordinate(words.z,data,at+xy));
+}
+fn model_uv(words:vec2u,width:vec2u,data:u32,at:u32)->vec2f{
+  let total=width.x+width.y;
+  if total>32u{return vec2f(model_coordinate(words.x,data,at),model_coordinate(words.y,data,at+width.x));}
+  let least=extractBits(bitcast<vec2i>(words),0u,24u);
+  if total==0u{return vec2f(least);}
+  let packed=model_bits(data,at,total);
+  return vec2f(least+bitcast<vec2i>(vec2u(extractBits(packed,0u,width.x),packed>>width.x)));
+}
 // Up to four bytes at once: their least values, and widths of four bits each.
 fn model_bytes(least:u32,widths:u32,data:u32,at:u32)->vec4u{
   let w=(vec4u(widths)>>vec4u(0u,4u,8u,12u))&vec4u(15u);
@@ -928,26 +960,53 @@ fn model_decode(index:u32,uv_color:bool,normal:bool,tangent:bool,skinned:bool)->
   let nx=(px>>24u)&31u;
   let ny=(py>>24u)&31u;
   let nz=(pz>>24u)&31u;
-  v.pos=vec3f(model_coordinate(px,data,at),model_coordinate(py,data,at+nx),model_coordinate(pz,data,at+nx+ny))*unit;
-  if !uv_color&&!normal&&!skinned{return v;}
+  v.pos=model_xyz(vec3u(px,py,pz),vec3u(nx,ny,nz),data,at)*unit;
+  // PackHead guarantees a stride equal to the sum of all channel widths.
+  // Count back from the record end so skinned depth and caster vertices
+  // need no UV, color, normal or tangent headers to find their weights.
+  if skinned{
+    let skin=model_words[head+13u];
+    let j=(vec4u(skin)>>vec4u(0u,5u,10u,15u))&vec4u(31u);
+    let j01=model_words[head+11u];
+    let j23=model_words[head+12u];
+    v.joints=vec4u(j01&65535u,j01>>16u,j23&65535u,j23>>16u);
+    let w=(vec3u(skin)>>vec3u(20u,24u,28u))&vec3u(15u);
+    let l=model_words[head+14u];
+    var share=vec3u(l&255u,(l>>8u)&255u,(l>>16u)&255u);
+    if skin!=0u{
+      let end=at+(format>>16u);
+      // On rigidly articulated parts only the first joint varies.
+      if skin<32u{
+        v.joints.x+=model_bits(data,end-j.x,j.x);
+      }else{
+        let weights=end-(w.x+w.y+w.z);
+        let joints=weights-(j.x+j.y+j.z+j.w);
+        v.joints+=model_channels(data,joints,j);
+        share+=model_channels(data,weights,vec4u(w,0u)).xyz;
+      }
+    }
+    v.weights=vec4f(vec3f(share),255.-f32(share.x+share.y+share.z))/255.;
+  }
+  if !uv_color&&!normal&&(!tangent||!skinned){return v;}
   at+=nx+ny+nz;
   let tx=model_words[head+5u];
   let ty=model_words[head+6u];
   let nu=(tx>>24u)&31u;
+  let nv=(ty>>24u)&31u;
   if uv_color{
-    v.uv=vec2f(model_coordinate(tx,data,at),model_coordinate(ty,data,at+nu))*bitcast<f32>((((format>>8u)&255u)-1u)<<23u);
+    v.uv=model_uv(vec2u(tx,ty),vec2u(nu,nv),data,at)*bitcast<f32>((((format>>8u)&255u)-1u)<<23u);
   }
-  at+=nu+((ty>>24u)&31u);
+  at+=nu+nv;
   let widths=model_words[head+9u];
   if uv_color{v.color=vec4f(model_bytes(model_words[head+7u],widths,data,at))/255.;}
-  if !normal&&!skinned{return v;}
+  if !normal&&(!tangent||!skinned){return v;}
   at+=nibbles(widths);
   var turned:vec4i;
   if normal{
     turned=vec4i(model_bytes(model_words[head+8u],widths>>16u,data,at))-vec4i(128);
     v.norm=max(vec4f(turned)/127.,vec4f(-1.));
   }
-  if !tangent&&!skinned{return v;}
+  if !tangent{return v;}
   at+=nibbles(widths>>16u);
   let side=model_words[head+10u];
   let ns=(side>>16u)&15u;
@@ -967,27 +1026,6 @@ fn model_decode(index:u32,uv_color:bool,normal:bool,tangent:bool,skinned:bool)->
       v.tangent=vec4f(vec3f(1.+s*n.x*n.x*a,s*b,-s*n.x)*cos(angle)+vec3f(b,s+n.y*n.y*a,-n.y)*sin(angle),select(1.,-1.,((turn-1u)&1u)!=0u));
     }
   }
-  if !skinned{return v;}
-  at+=ns;
-  let skin=model_words[head+13u];
-  let j=(vec4u(skin)>>vec4u(0u,5u,10u,15u))&vec4u(31u);
-  let j01=model_words[head+11u];
-  let j23=model_words[head+12u];
-  v.joints=vec4u(j01&65535u,j01>>16u,j23&65535u,j23>>16u);
-  let w=(vec3u(skin)>>vec3u(20u,24u,28u))&vec3u(15u);
-  let l=model_words[head+14u];
-  var share=vec3u(l&255u,(l>>8u)&255u,(l>>16u)&255u);
-  if skin!=0u{
-    // On rigidly articulated parts only the first joint varies.
-    if skin<32u{
-      v.joints.x+=model_bits(data,at,j.x);
-    }else{
-      v.joints+=model_channels(data,at,j);
-      at+=j.x+j.y+j.z+j.w;
-      share+=model_channels(data,at,vec4u(w,0u)).xyz;
-    }
-  }
-  v.weights=vec4f(vec3f(share),255.-f32(share.x+share.y+share.z))/255.;
   return v;
 }
 fn model_vertex(index:u32)->ModelVertex{

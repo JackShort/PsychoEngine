@@ -23,6 +23,8 @@ pub struct Signals {
     pub material_ids: bool = false
     /// Cloth and hair that the card moves. They need no target.
     pub presentation_sim: bool = false
+    /// Only link the skip over empty sparse target groups when a table exists.
+    pub indexed_targets: bool = false
     /// Diffuse light on skin, kept apart for the filter that spreads it
     pub scatter: bool = false
     /// The tile of a streamed material that each pixel needs. The lit shader then also reads the
@@ -232,9 +234,45 @@ priv fn SignalText.add(mut t: SignalText, name: str, kind: str, handed: str) {
     t.at += 1u32
 }
 
+// Morph header word 2 belongs to the slab when bit 31 is set. Otherwise
+// bit 30 can point at one occupancy word per 64 vertices. The trailing
+// selection mask, if present, maps original targets to the ordered rows
+// written for this exposure. Shaders without this lookup see the same rows.
+priv const TARGET_GROUP: str = r#"
+    let group_tag=model_deltas[head+2u];
+    var chosen=0u;
+    var pending=0u;
+    if (group_tag&0xc0000000u)==0x40000000u {
+        chosen=0xffffffffu;
+        if (group_tag&0x20000000u)!=0u {chosen=model_deltas[head+4u*(count+1u)];}
+        let block=(group_tag&0x1fffffffu)*4u+(vertex>>6u);
+        pending=chosen&model_deltas[block];
+    }
+"#
+
+priv const TARGET_NEXT: str = r#"
+        if chosen!=0u {
+            if pending==0u {break;}
+            let next=pending&(pending-1u);
+            let below=(pending^next)-1u;
+            i=countOneBits(chosen&below);
+            pending=next;
+        }
+"#
+
+/// Both the custom depth and the ordinary picture use these two shape readers.
+fn Signals.with_targets(s: Signals, source: str) -> str fails { ShaderError } {
+    let text = source.clone()
+    if s.indexed_targets && count_marks(text, "/*OE_TARGET_GROUP*/") == 2u64 {
+        text = put_code(text, "/*OE_TARGET_GROUP*/", TARGET_GROUP, 2u64)?
+        text = put_code(text, "/*OE_TARGET_NEXT*/", TARGET_NEXT, 2u64)?
+    }
+    move text
+}
+
 /// The shader that lights surfaces, with the code for these targets.
 pub fn Signals.link(s: Signals, source: str) -> str fails { ShaderError } {
-    let text = source.clone()
+    let text = s.with_targets(source)?
     if s.presentation_sim { text = link_streamed(text)? }
     if s.baked { text = link_baked(text)? }
     let out = SignalText { fields: std.bytes.Bytes.new(), handed: std.bytes.Bytes.new(), at: 2u32 }

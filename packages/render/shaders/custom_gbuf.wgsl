@@ -147,7 +147,9 @@ fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
     let vertex=index-model_deltas[head];
     let count=model_deltas[head+1u];
     result.wrinkle=model_deltas[head+3u];
+    /*OE_TARGET_GROUP*/
     for(var i=0u;i<count;i++){
+        /*OE_TARGET_NEXT*/
         let base=head+(i+1u)*4u;
         let first=morph_address(model_deltas[base],vertex);
         if first==0u {continue;}
@@ -176,7 +178,9 @@ fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
     let head=(row-1u)*4u;
     let vertex=index-model_deltas[head];
     let count=model_deltas[head+1u];
+    /*OE_TARGET_GROUP*/
     for(var i=0u;i<count;i++){
+        /*OE_TARGET_NEXT*/
         let base=head+(i+1u)*4u;
         // The row can be active solely for the preceding pose.
         let weight=bitcast<f32>(model_deltas[base+2u]);
