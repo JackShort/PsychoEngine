@@ -329,7 +329,43 @@ fn lamp_soft(index:u32,v_idx:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:
     let step_r=reach/f32(search);
     var far=.5*step_r;
 
-    for(var k=0u;k<search;k++){
+
+
+
+
+    let wide_search=select(0u,search & ~3u,whole);
+    for(var k=0u;k<wide_search;k+=4u){
+        let f0=far;
+        let o0=turn*f0;
+        turn=golden_turn(turn);far+=step_r;
+        let f1=far;
+        let o1=turn*f1;
+        turn=golden_turn(turn);far+=step_r;
+        let f2=far;
+        let o2=turn*f2;
+        turn=golden_turn(turn);far+=step_r;
+        let f3=far;
+        let o3=turn*f3;
+        turn=golden_turn(turn);far+=step_r;
+        let z0=textureLoad(local_depth,vec2i((middle+o0*stride)*side),0,0);
+        let z1=textureLoad(local_depth,vec2i((middle+o1*stride)*side),0,0);
+        let z2=textureLoad(local_depth,vec2i((middle+o2*stride)*side),0,0);
+        let z3=textureLoad(local_depth,vec2i((middle+o3*stride)*side),0,0);
+        let z=fma(vec4f(z0,z1,z2,z3),vec4f(neg_scale),vec4f(per_near));
+        let surface=plane_ndc+vec4f(dot(plane.xy,o0),dot(plane.xy,o1),dot(plane.xy,o2),dot(plane.xy,o3));
+        let hit=select(vec4f(0.),vec4f(1.),z>clamp(surface,vec4f(half_inv),vec4f(two_inv)));
+        let inside=max(vec4f(0.),vec4f(f0,f1,f2,f3)-free_base)*cone;
+        let direct=select(vec4f(0.),hit,z>inverse+inside);
+        let grazing=select(vec4f(0.),hit-direct,z>inverse+.5*inside);
+        covered+=dot(hit,vec4f(1.));
+        found+=dot(direct,vec4f(1.));
+        passed+=dot(grazing,vec4f(1.));
+        let a=z*direct;
+        let b=z*grazing;
+        near+=a.x;near+=a.y;near+=a.z;near+=a.w;
+        aside+=b.x;aside+=b.y;aside+=b.z;aside+=b.w;
+    }
+    for(var k=wide_search;k<search;k++){
         let o=turn*far;
         turn=golden_turn(turn);
         var tap=vec3f(middle+o*stride,1.);
@@ -411,7 +447,33 @@ fn lamp_soft(index:u32,v_idx:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:
     var lit=0.;
     turn=start;
     let per=1./f32(taps);
-    for(var k=0u;k<taps;k++){
+
+
+    let wide_filter=select(0u,taps & ~3u,whole&&!hair);
+    for(var k=0u;k<wide_filter;k+=4u){
+        let r0=disk_reach(k,per)*disk;
+        let r1=disk_reach(k+1u,per)*disk;
+        let r2=disk_reach(k+2u,per)*disk;
+        let r3=disk_reach(k+3u,per)*disk;
+        let o0=turn*r0;
+        turn=golden_turn(turn);
+        let o1=turn*r1;
+        turn=golden_turn(turn);
+        let o2=turn*r2;
+        turn=golden_turn(turn);
+        let o3=turn*r3;
+        turn=golden_turn(turn);
+        let surface=plane_ndc+vec4f(dot(plane.xy,o0),dot(plane.xy,o1),dot(plane.xy,o2),dot(plane.xy,o3));
+        let threshold=inverse+max(vec4f(0.),vec4f(r0,r1,r2,r3)-free)*cone;
+        let edge=max(clamp(surface,vec4f(least),vec4f(most)),threshold);
+        let z=fma(edge,vec4f(depth_near),vec4f(depth));
+        let l0=textureSampleCompareLevel(local_depth,local_filter,middle+o0*stride,0,z.x);
+        let l1=textureSampleCompareLevel(local_depth,local_filter,middle+o1*stride,0,z.y);
+        let l2=textureSampleCompareLevel(local_depth,local_filter,middle+o2*stride,0,z.z);
+        let l3=textureSampleCompareLevel(local_depth,local_filter,middle+o3*stride,0,z.w);
+        lit+=l0;lit+=l1;lit+=l2;lit+=l3;
+    }
+    for(var k=wide_filter;k<taps;k++){
         let r_k=disk_reach(k,per)*disk;
         let o=turn*r_k;
         turn=golden_turn(turn);
