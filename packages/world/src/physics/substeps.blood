@@ -139,7 +139,9 @@ priv fn begin_island(
     hertz: f64,
     damping_ratio: f64,
     contact_speed: f64,
+    // #if pe-contact-witnesses
     witness_layers: u32,
+    // #endif pe-contact-witnesses
     rules: TickRules,
     first: bool,
 ) {
@@ -148,9 +150,11 @@ priv fn begin_island(
         all.slot.view_of(), all.island_bodies.view_of(), all.island_touches.view_of(), all.island_links.view_of(),
         impulses_push, impulses_twist, hertz, damping_ratio, contact_speed, rules.h,
     )
+    // #if pe-contact-witnesses
     if witness_layers != 0u32 {
         capture_contact_witnesses(witness_layers, bodies, g.sc.moving.view_of(), mut g.sc.contacts, mut g.out.witnesses)
     }
+    // #endif pe-contact-witnesses
     g.assemblies = divide_small_joints(g.sc)
     start_small_solve(mut g.sc, mut g.assemblies, joints, links, rules.h, rules.tick_dt, first)
     solve_small_bias(mut g.sc, mut g.assemblies, 1.0 / rules.h, rules.bias_iters, rules.joint_passes)
@@ -234,7 +238,9 @@ priv struct SubstepParams {
     hertz: f64
     damping_ratio: f64
     contact_speed: f64
+    // #if pe-contact-witnesses
     witness_layers: u32
+    // #endif pe-contact-witnesses
 }
 
 @inline(never)
@@ -322,7 +328,11 @@ priv fn run_substep_after_kick(
         std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
             begin_island(
                 mut chunk[0u64], b_ro, j_ro, links, p_ro, t_ro, c_ro, all, push_ro, twist_ro,
-                sp.hertz, sp.damping_ratio, sp.contact_speed, sp.witness_layers, sp.rules, s == 0u64,
+                sp.hertz, sp.damping_ratio, sp.contact_speed,
+                    // #if pe-contact-witnesses
+                    sp.witness_layers,
+                    // #endif pe-contact-witnesses
+                    sp.rules, s == 0u64,
             )
         })
     } else {
@@ -330,14 +340,22 @@ priv fn run_substep_after_kick(
             begin_island(
                 mut groups[k], bodies.view_of(), w.config.joints.view_of(), links, patches.view_of(), touches.view_of(),
                 cache.view_of(), all, impulses_push.view_of(), impulses_twist.view_of(),
-                sp.hertz, sp.damping_ratio, sp.contact_speed, sp.witness_layers, sp.rules, s == 0u64,
+                sp.hertz, sp.damping_ratio, sp.contact_speed,
+                    // #if pe-contact-witnesses
+                    sp.witness_layers,
+                    // #endif pe-contact-witnesses
+                    sp.rules, s == 0u64,
             )
         }
     }
     for k in 0u64..ng { take_speeds(groups[k], mut bodies.slice_mut(0u64, nb_all)) }
 
     if sp.any_ccd {
-        if !travel_islands(mut w, sp.rules, terrain, sp.is_partial, links, excluded, mut bodies.slice_mut(0u64, nb_all), mut unseen, mut finds.witnesses)? {
+        if !travel_islands(mut w, sp.rules, terrain, sp.is_partial, links, excluded, mut bodies.slice_mut(0u64, nb_all), mut unseen,
+            // #if pe-contact-witnesses
+            mut finds.witnesses,
+            // #endif pe-contact-witnesses
+        )? {
             return .Ok(false)
         }
     } else {
@@ -375,9 +393,13 @@ priv fn run_substep_after_kick(
             if st.peak_twist > peak_twist[li] { peak_twist[li] = st.peak_twist }
         }
         for i in 0u64..groups[k].out.obs_outs.len() {
-            let obs = groups[k].out.obs_outs[i].1
-            obs.collect_witness(groups[k].out.witnesses.view_of(), mut finds.witnesses)
-            unseen.push(obs)
+            unseen.push(groups[k].out.obs_outs[i].1)
+            // #if pe-contact-witnesses
+            if sp.witness_layers != 0u32 {
+                let tail = unseen.len() - 1u64
+                unseen[tail].collect_witness(groups[k].out.witnesses.view_of(), mut finds.witnesses)
+            }
+            // #endif pe-contact-witnesses
         }
         for i in 0u64..groups[k].out.mf_outs.len() { next.push(groups[k].out.mf_outs[i].1.clone()) }
         for i in 0u64..groups[k].out.dyn_supports.len() {
@@ -471,7 +493,9 @@ fn solve_substeps<W: pe_plugin.WaterField>(
         hertz: w.config.contact_hertz.to_f64()
         damping_ratio: w.config.contact_damping_ratio.to_f64()
         contact_speed: w.config.contact_speed.to_f64()
+        // #if pe-contact-witnesses
         witness_layers: w.config.contact_witness_layers
+        // #endif pe-contact-witnesses
     }
     let cache = init_substep_cache(w, is_partial)
     let decks = if rules.water_tick is .Some(_) { find_decks(w, field, is_partial) } else { Vec.new<Deck>() }

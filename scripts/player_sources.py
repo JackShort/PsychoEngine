@@ -117,11 +117,13 @@ def names(root=ROOT, package=PLAYER):
     return sorted(found, key=str.encode)
 
 
-def digest(root=ROOT, package=PLAYER):
+def digest(root=ROOT, package=PLAYER, *, observe=None):
     """SHA-256 over the path and content of each source. Times, line ends and rebuilds do not count."""
     state = hashlib.sha256()
     for name in names(root, package):
         raw = (Path(root) / name).read_bytes()
+        if observe is not None:
+            observe(name, raw)
         # The compiler preserves CRLF inside raw strings. A player built from
         # a converted shader table cannot specialize the same multiline marks
         # as its LF counterpart. Reject it before giving it the same stamp.
