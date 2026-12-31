@@ -22,9 +22,6 @@ import struct
 import subprocess
 import sys
 import uuid
-import zipfile
-
-import native_libraries
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORD = ROOT / "licenses/shader-compiler.json"
@@ -111,6 +108,8 @@ def usable(path):
 
 def unpack_archive(zip_path, dest_dir, arch, expected_sha=None):
     """Verify and unpack dxcompiler.dll + upstream license files from a DXC release zip."""
+    import zipfile
+
     member, member_sha = ARCHIVE["files"][arch]
     if expected_sha is None:
         member_sha = None
@@ -150,6 +149,8 @@ def unpack_archive(zip_path, dest_dir, arch, expected_sha=None):
 
 def cached_release(arch, offline=False, cache_root=None):
     """Resolve the pinned self-signing DXC release from local cache or download it into ffi/.archives."""
+    import native_libraries
+
     env_cache = os.environ.get("PSYCHOENGINE_DXC_CACHE")
     if cache_root is None and env_cache:
         cache_root = Path(env_cache)
@@ -161,7 +162,7 @@ def cached_release(arch, offline=False, cache_root=None):
         search_dirs = [cache_root]
     else:
         lib_dir = os.environ.get("PSYCHOENGINE_LIBRARIES")
-        search_dirs = ([Path(lib_dir)] if lib_dir else []) + [native_libraries.tools_beside_checkout(), kept, native_libraries.main_checkout() / "ffi/.archives"]
+        search_dirs = ([Path(lib_dir)] if lib_dir else []) + native_libraries.archive_folders()
 
     zip_path = None
     for folder in search_dirs:

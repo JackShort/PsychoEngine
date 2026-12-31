@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,7 +42,6 @@ class Libraries(unittest.TestCase):
         for name, value in dict(
             ROOT=self.root,
             ARCHIVES={"here": [self.entry]},
-            tools_beside_checkout=lambda: Path(temp.name) / "none",
             main_checkout=lambda: Path(temp.name) / "none",
             meshoptimizer=built,
             codecs_vendor=built,
@@ -102,10 +102,10 @@ class Libraries(unittest.TestCase):
         (self.given / "deeper/thing.zip").unlink()
         kept = self.root / "ffi/.archives"
         for raw, code in ((b"a page that says no", 1), (self.raw, 0)):
-            with unittest.mock.patch.object(libs.urllib.request, "urlopen", lambda *_, **__: io.BytesIO(raw)):
+            with unittest.mock.patch.object(urllib.request, "urlopen", lambda *_, **__: io.BytesIO(raw)):
                 self.assertEqual(self.run_tool()[0], code)
             self.assertEqual([p.name for p in kept.iterdir()], [] if code else ["thing.zip"])
-        with unittest.mock.patch.object(libs.urllib.request, "urlopen", side_effect=AssertionError("it is here already")):
+        with unittest.mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("it is here already")):
             (self.vendor / "lib/f.lib").unlink()
             self.assertEqual(self.run_tool()[0], 0)
 
@@ -117,7 +117,7 @@ class Libraries(unittest.TestCase):
             both.wait(10)
             return io.BytesIO(self.raw)
 
-        with unittest.mock.patch.object(libs.urllib.request, "urlopen", answer), ThreadPoolExecutor(2) as pool, \
+        with unittest.mock.patch.object(urllib.request, "urlopen", answer), ThreadPoolExecutor(2) as pool, \
                 contextlib.redirect_stderr(io.StringIO()):
             paths = list(pool.map(lambda _: libs.download(self.entry, kept, "thing.zip"), range(2)))
         self.assertEqual([p.read_bytes() for p in paths], [self.raw] * 2)

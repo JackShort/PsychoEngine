@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for local build-time, cache, Wasm direct-build, parallel C++, and fast test-lane speedups."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -685,11 +687,20 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
 
     def test_answers_for_the_shell_have_no_windows_line_ends(self):
         with tempfile.TemporaryDirectory() as folder:
-            plan = Path(folder) / "plan.json"
-            plan.write_text(json.dumps({"lintFiles": ["a.blood", "b.blood"], "checkShaders": True}), encoding="utf-8")
             said = lambda script, *args: subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / script), *args], capture_output=True, check=True).stdout
-            self.assertEqual(said("changed_targets.py", "--read-plan", str(plan), "--field", "lintFiles"), b"a.blood\nb.blood\n")
-            self.assertEqual(said("changed_targets.py", "--read-plan", str(plan), "--field", "checkShaders"), b"1\n")
+            answer = said("changed_targets.py", "--base", "HEAD", "--for-shell", folder)
+            plan = Path(folder) / "plan.json"
+            names = [line.split(b"=")[0].decode() for line in answer.splitlines()]
+            self.assertNotIn(b"\r", answer + plan.read_bytes())
+            for name in ("resolved_base", "changed_count", "target_count", "lint_count", "unit_count", "check_pin", "check_particle_shaders", "check_play"):
+                self.assertIn(name, names)
+
+            asked = {"base": "a b", "changedFiles": ["x"], "testTargets": ["p", "q"], "lintFiles": [], "unitTests": ["t.py"], "checkPin": True}
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                changed_targets.write_for_shell(asked, Path(folder))
+            self.assertEqual(out.getvalue(), "resolved_base='a b'\nchanged_count=1\ntarget_count=2\nlint_count=0\nunit_count=1\ncheck_pin=1\n")
+            self.assertEqual((Path(folder) / "target.txt").read_bytes(), b"p\nq\n")
+            self.assertEqual(json.loads(plan.read_bytes()), asked)
             self.assertEqual(said("player_sources.py", "compare", str(plan)), b"none\n")
 
     def test_changed_targets_mapping_and_check_sh_tag_wiring(self):

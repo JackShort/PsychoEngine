@@ -19,7 +19,6 @@ Visual Studio prompt. That needs a computer of the platform itself.
 Exit status: 0 everything is there. 1 something is missing, different or failed.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -28,10 +27,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import tarfile
-import tempfile
-import urllib.request
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RECEIPT = "libraries.json"
@@ -84,14 +79,18 @@ def main_checkout():
     return Path(git).parent
 
 
-def tools_beside_checkout():
-    """PsychoEngine-tools lies beside the main checkout, also when this is another worktree of it."""
-    return main_checkout().parent / "PsychoEngine-tools"
+def archive_folders():
+    """PsychoEngine-tools beside the main checkout, then the archives that this checkout and the main one have loaded."""
+    main = main_checkout()
+    return list(dict.fromkeys([main.parent / "PsychoEngine-tools", ROOT / "ffi/.archives", main / "ffi/.archives"]))
 
 
 def download(entry, kept, name, timeout=60):
     """Fetch a pinned archive into the folder `kept`. build.sh, native.sh and wasm.sh may start side by side in a
     fresh checkout, so each writes to a file of its own, and the first complete one stays."""
+    import tempfile
+    import urllib.request
+
     kept.mkdir(parents=True, exist_ok=True)
     print("downloading " + entry["url"], file=sys.stderr)
     handle, part = tempfile.mkstemp(prefix=name + ".", suffix=".part", dir=kept)
@@ -117,8 +116,7 @@ def archive(entry, given, offline):
     name = entry.get("filename") or url_name
     names = (name,) if name == url_name else (name, url_name)
     kept = ROOT / "ffi/.archives"
-    # Another worktree of this checkout need not load again what the main one has
-    for folder in ([given] if given else []) + [tools_beside_checkout(), kept, main_checkout() / "ffi/.archives"]:
+    for folder in ([given] if given else []) + archive_folders():
         if not folder.is_dir():
             continue
         for candidate in names:
@@ -154,6 +152,8 @@ def place(target, wanted, contents, receipt=RECEIPT):
 
 
 def unpack(entry, path):
+    import zipfile
+
     contents = {}
     with zipfile.ZipFile(path) as box:
         members = dict(entry["files"])
@@ -252,6 +252,9 @@ def codecs_vendor(name, check):
         ("ufbx", codecs_root / "vendor/ufbx/ufbx.c", "ufbx.lib" if windows else "libufbx.a"),
         ("miniaudio", codecs_root / "c/miniaudio_impl.c", "miniaudio.lib" if windows else "libminiaudio.a"),
     ]
+    from concurrent.futures import ThreadPoolExecutor
+    import tempfile
+
     with tempfile.TemporaryDirectory(prefix="codecs-vendor-") as folder:
         work = Path(folder)
 
@@ -301,6 +304,9 @@ def meshoptimizer(name, check):
     else:
         flags += ["-fPIC"]
     library = "meshoptimizer.lib" if windows else "libmeshoptimizer.a"
+    from concurrent.futures import ThreadPoolExecutor
+    import tempfile
+
     with tempfile.TemporaryDirectory(prefix="meshoptimizer-") as folder:
         work = Path(folder)
         cpp_sources = sorted(source.glob("*.cpp"))
@@ -341,6 +347,10 @@ def brotli(name, check, source, offline):
         raise ValueError("no archiver beside " + cc)
     visual = Path(cc).stem.lower() == "cl"
     prefix = BROTLI["prefix"] + "/"
+    from concurrent.futures import ThreadPoolExecutor
+    import tarfile
+    import tempfile
+
     with tempfile.TemporaryDirectory(prefix="brotli-") as folder:
         work = Path(folder)
         src_root = work / "src"

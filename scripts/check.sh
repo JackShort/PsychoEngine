@@ -247,33 +247,18 @@ run_changed() {
   changed_dir=$(mktemp -d "$ROOT/target/check-changed-XXXXXX")
   plan_json="$changed_dir/plan.json"
   list_out="$changed_dir/list.txt"
-  targets_tmp="$changed_dir/targets.txt"
+  targets_tmp="$changed_dir/target.txt"
   lint_tmp="$changed_dir/lint.txt"
   unit_tmp="$changed_dir/unit.txt"
   trap 'rm -rf "$changed_dir"' EXIT INT TERM
 
+  # It says resolved_base, the counts and what else to check, and writes the lists named above
   if [ -n "$base_ref" ]; then
-    python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --base "$base_ref" --json > "$plan_json"
+    plan=$(python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --base "$base_ref" --for-shell "$changed_dir")
   else
-    python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --json > "$plan_json"
+    plan=$(python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --for-shell "$changed_dir")
   fi
-
-  resolved_base=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field base)
-  python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field testTargets > "$targets_tmp"
-  python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field lintFiles > "$lint_tmp"
-  python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field unitTests > "$unit_tmp"
-  changed_count=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field changedFiles | wc -l | tr -d ' ')
-  target_count=$(wc -l < "$targets_tmp" | tr -d ' ')
-  lint_count=$(wc -l < "$lint_tmp" | tr -d ' ')
-  unit_count=$(wc -l < "$unit_tmp" | tr -d ' ')
-
-  check_pin=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkPin)
-  toolchain_changed=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field toolchainChanged)
-  check_shaders=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkShaders)
-  check_particle_shaders=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkParticleShaders)
-  check_recipes=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkRecipes)
-  check_projects=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkProjects)
-  check_play=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkPlay)
+  eval "$plan"
 
   skip_soaks=1
   if [ "$all_tags" -eq 1 ] || [ "${PE_INCLUDE_SOAKS:-0}" = "1" ]; then
