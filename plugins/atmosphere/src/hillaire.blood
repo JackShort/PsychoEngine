@@ -239,7 +239,7 @@ priv fn hil_unproject_ndc(inv_clip: pe_math.Mat4, x: f32, y: f32, z: f32) -> Opt
 }
 
 @deterministic
-priv fn hil_is_identity_mat4(m: pe_math.Mat4) -> bool {
+pub fn hil_is_identity_mat4(m: pe_math.Mat4) -> bool {
     let a = m.to_cols_array()
     let id = pe_math.Mat4.identity().to_cols_array()
     for i in 0u64..16u64 {
@@ -248,6 +248,47 @@ priv fn hil_is_identity_mat4(m: pe_math.Mat4) -> bool {
         }
     }
     true
+}
+
+/// Analytic 4x4 matrix inverse (cofactor expansion) for Reverse-Z `inv_clip`.
+@deterministic
+pub fn hil_mat4_inverse(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let a = m.to_cols_array()
+    let m00 = a[0u64]; let m01 = a[1u64]; let m02 = a[2u64]; let m03 = a[3u64]
+    let m10 = a[4u64]; let m11 = a[5u64]; let m12 = a[6u64]; let m13 = a[7u64]
+    let m20 = a[8u64]; let m21 = a[9u64]; let m22 = a[10u64]; let m23 = a[11u64]
+    let m30 = a[12u64]; let m31 = a[13u64]; let m32 = a[14u64]; let m33 = a[15u64]
+    let c00 = m22 * m33 - m32 * m23; let c02 = m12 * m33 - m32 * m13; let c03 = m12 * m23 - m22 * m13
+    let c04 = m21 * m33 - m31 * m23; let c06 = m11 * m33 - m31 * m13; let c07 = m11 * m23 - m21 * m13
+    let c08 = m21 * m32 - m31 * m22; let c10 = m11 * m32 - m31 * m12; let c11 = m11 * m22 - m21 * m12
+    let c12 = m20 * m33 - m30 * m23; let c14 = m10 * m33 - m30 * m13; let c15 = m10 * m23 - m20 * m13
+    let c16 = m20 * m32 - m30 * m22; let c18 = m10 * m32 - m30 * m12; let c19 = m10 * m22 - m20 * m12
+    let c20 = m20 * m31 - m30 * m21; let c22 = m10 * m31 - m30 * m11; let c23 = m10 * m21 - m20 * m11
+    let i00 =  (m11 * c00 - m12 * c04 + m13 * c08)
+    let i01 = -(m01 * c00 - m02 * c04 + m03 * c08)
+    let i02 =  (m01 * c02 - m02 * c06 + m03 * c10)
+    let i03 = -(m01 * c03 - m02 * c07 + m03 * c11)
+    let i10 = -(m10 * c00 - m12 * c12 + m13 * c16)
+    let i11 =  (m00 * c00 - m02 * c12 + m03 * c16)
+    let i12 = -(m00 * c02 - m02 * c14 + m03 * c18)
+    let i13 =  (m00 * c03 - m02 * c15 + m03 * c19)
+    let i20 =  (m10 * c04 - m11 * c12 + m13 * c20)
+    let i21 = -(m00 * c04 - m01 * c12 + m03 * c20)
+    let i22 =  (m00 * c06 - m01 * c14 + m03 * c22)
+    let i23 = -(m00 * c07 - m01 * c15 + m03 * c23)
+    let i30 = -(m10 * c08 - m11 * c16 + m12 * c20)
+    let i31 =  (m00 * c08 - m01 * c16 + m02 * c20)
+    let i32 = -(m00 * c10 - m01 * c18 + m02 * c22)
+    let i33 =  (m00 * c11 - m01 * c19 + m02 * c23)
+    let det = ((m00 * i00 + m10 * i01) + m20 * i02) + m30 * i03
+    if std.f32.abs(det) < 1.0e-20f32 { return pe_math.Mat4.identity() }
+    let inv_det = 1.0f32 / det
+    pe_math.Mat4.from_cols_array([
+        i00 * inv_det, i01 * inv_det, i02 * inv_det, i03 * inv_det,
+        i10 * inv_det, i11 * inv_det, i12 * inv_det, i13 * inv_det,
+        i20 * inv_det, i21 * inv_det, i22 * inv_det, i23 * inv_det,
+        i30 * inv_det, i31 * inv_det, i32 * inv_det, i33 * inv_det,
+    ])
 }
 
 /// Extracts the exact live camera frustum (`forward`, `right`, `up`, `tan_half_fov_x`,
@@ -277,7 +318,7 @@ pub fn HillaireFrustum.from_frame_view(
         }
         return HillaireFrustum { max_distance_km: max_d, ..def }
     }
-    let inv = if has_inv { frame.inverse_clip } else { pe_render.mat4_inverse(frame.clip) }
+    let inv = if has_inv { frame.inverse_clip } else { hil_mat4_inverse(frame.clip) }
     // Try mid-depth z = 0.5 first (strictly inside (0, 1) for both Reverse-Z and Standard-Z);
     // fall back to z = 0.2 if near plane degenerates at 0.5.
     let probes: [f32; 2] = [0.5f32, 0.2f32]
@@ -420,7 +461,7 @@ priv fn hil_step_scatter(s: pe_math.Vec3, ext: pe_math.Vec3, tr: pe_math.Vec3, d
 
 @deterministic
 @inline
-priv fn hil_sun_horiz_basis(sun_dir: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+pub fn hil_sun_horiz_basis(sun_dir: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
     let sx = world.sky_normalize_or(pe_math.Vec3.new(sun_dir.x, 0.0f32, sun_dir.z), pe_math.Vec3.unit_x())
     let sz = pe_math.Vec3.unit_y().cross(sx)
     (sx, sz)

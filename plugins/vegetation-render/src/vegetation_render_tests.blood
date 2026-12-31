@@ -1,0 +1,185 @@
+/// GPU render tests for `pe-vegetation-render`:
+/// 1. WGSL `@pod` + `@gpu_layout(std140|std430)` + `abi.C` + `abi.Wgsl` lockstep (all 6 structs)
+/// 2. `VegetationRenderPlugin` 3-stage WebGPU pipeline (`.PreCompute`, `.PreShadow`, `.Opaque`) & growth
+/// 3. Linked WGSL shader verification (`all_linked_shaders`)
+/// 4. Contact bend program installation (`install_contacts`)
+/// 5. Wasm GPU session native smoke test
+namespace pe_vegetation_render
+
+priv fn f32_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "wgsl_gpu_layout_lockstep_all_6_structs" {
+    // 1. VegUniformGpu (`common.wgsl::VegUniform`, std140, 128 B, align 16)
+    assert std.GpuLayout.gpu_size<VegUniformGpu>() == 128u64
+    assert std.GpuLayout.gpu_align<VegUniformGpu>() == 16u64
+    assert std.mem.size_of<VegUniformGpu>() == 128u64
+
+    // 2. GpuFoliageInstance (`common.wgsl::VegSourceInstance`, std430, 64 B, align 16)
+    assert std.GpuLayout.gpu_size<pe_vegetation.GpuFoliageInstance>() == 64u64
+    assert std.GpuLayout.gpu_align<pe_vegetation.GpuFoliageInstance>() == 16u64
+    assert std.mem.size_of<pe_vegetation.GpuFoliageInstance>() == 64u64
+
+    // 3. VegVisibleInstanceGpu (`common.wgsl::VegVisibleInstance`, std430, 64 B, align 16)
+    assert std.GpuLayout.gpu_size<VegVisibleInstanceGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<VegVisibleInstanceGpu>() == 16u64
+    assert std.mem.size_of<VegVisibleInstanceGpu>() == 64u64
+
+    // 4. GpuBendSource (`common.wgsl::VegBendSource`, std430, 32 B, align 16)
+    assert std.GpuLayout.gpu_size<pe_vegetation.GpuBendSource>() == 32u64
+    assert std.GpuLayout.gpu_align<pe_vegetation.GpuBendSource>() == 16u64
+    assert std.mem.size_of<pe_vegetation.GpuBendSource>() == 32u64
+
+    // 5. VegDrawIndirectArgsGpu (`clear_indirect.wgsl` / `cull_compact.wgsl`, std430, 16 B, align 4)
+    assert std.GpuLayout.gpu_size<VegDrawIndirectArgsGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<VegDrawIndirectArgsGpu>() == 4u64
+    assert std.mem.size_of<VegDrawIndirectArgsGpu>() == 16u64
+
+    // 6. VegBladePointGpu (`common.wgsl::VegBladePoint`, std430, 48 B, align 16)
+    assert std.GpuLayout.gpu_size<VegBladePointGpu>() == 48u64
+    assert std.GpuLayout.gpu_align<VegBladePointGpu>() == 16u64
+    assert std.mem.size_of<VegBladePointGpu>() == 48u64
+
+    // Exact `@pod` byte packing strides
+    let insts: [pe_vegetation.GpuFoliageInstance; 3] = [pe_vegetation.GpuFoliageInstance.zero(); 3]
+    assert pe_vegetation.pack_gpu_instances_pod_bytes(insts).len() == 192u64
+    let bends: [pe_vegetation.GpuBendSource; 4] = [pe_vegetation.GpuBendSource.zero(); 4]
+    assert pe_vegetation.pack_gpu_bends_pod_bytes(bends).len() == 128u64
+
+    // CPU mirror kinematics sanity check
+    let tr = pe_vegetation.veg_trample_bend_cpu([0.0f32, 0.0f32], [0.0f32, -1.0f32, 0.0f32, 1.0f32], [1.0f32, 1.0f32, 0.0f32, 1.0f32])
+    assert f32_near(tr[0u64], 0.0f32, 1.0e-5f32)
+    assert f32_near(tr[1u64], 1.0f32, 1.0e-5f32)
+}
+
+test "render_plugin_lifecycle_dormancy_passes_and_growth" {
+    let rp = VegetationRenderPlugin.new()
+    let stages = pe_plugin.RenderPlugin.stages(rp)
+    assert stages.len() == 3u64
+    assert stages[0u64] == .PreCompute
+    assert stages[1u64] == .PreShadow
+    assert stages[2u64] == .Opaque
+
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev) catch { _ => { assert false; return } }
+    let frame = pe_plugin.FrameView.default()
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 128u32, height: 72u32, origin: pe_math.Vec3.zero(),
+    }
+
+    // 1. Dormant / zero-instance state -> 0 compute dispatches & 0 draws!
+    let dormant = pe_vegetation.VegetationState.default()
+    assert dormant.gpu_instances.view().is_empty()
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)).is_ok()
+    assert !inst.active
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc0, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreShadow, mut enc0, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc0, pass_ctx)).is_ok()
+    assert enc0.stream.compute_dispatches == 0u32
+    assert enc0.stream.draw_calls == 0u32
+    assert inst.passes_encoded == 0u64
+
+    // 2. Active scene -> 2 compute dispatches (`clear_indirect` + `cull_compact`) + 2 indirect draws (`shadow_cast` + `foliage_draw`)!
+    let active_sim = pe_vegetation.build_demo_vegetation_state()
+    assert !active_sim.gpu_instances.view().is_empty()
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, active_sim, frame)).is_ok()
+    assert inst.active
+    assert (try pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 256u32, 144u32)).is_ok()
+    assert inst.extent[0u64] == 256u32 && inst.extent[1u64] == 144u32
+
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreShadow, mut enc1, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc1, pass_ctx)).is_ok()
+    assert enc1.stream.compute_dispatches == 2u32
+    assert enc1.stream.draw_calls == 2u32
+    assert inst.passes_encoded == 4u64
+    assert pe_gpu_abi.validate_command_words(enc1.stream.cmds.view_of()) is .Some(_)
+
+    // 3. Dynamic growth past 4,096 default instances (20,000) & 16 bends (32)
+    let sample_inst = active_sim.gpu_instances.view()[0u64]
+    let grown = active_sim.gpu_instances.edit()
+    while grown[0u64].len() < 20_000u64 {
+        grown[0u64].push(sample_inst)
+    }
+    active_sim.gpu_instances_generation += 1u64
+    active_sim.gpu_bend_sources.clear()
+    for i in 0u32..32u32 {
+        let fi = i.to_f32()
+        active_sim.gpu_bend_sources.push(pe_vegetation.GpuBendSource {
+            segment: std.simd.f32x4.from_array([fi, 0.0f32, fi + 0.5f32, 0.0f32])
+            params: std.simd.f32x4.from_array([1.0f32, 0.8f32, 1.0f32, 0.0f32])
+        })
+    }
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, active_sim, frame)).is_ok()
+    assert inst.capacity >= 20_000u32
+    assert inst.bend_capacity >= 32u32
+    assert inst.source_count == 20_000u32
+    assert inst.bend_count == 32u32
+
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc2, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreShadow, mut enc2, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc2, pass_ctx)).is_ok()
+    assert inst.passes_encoded == 8u64
+    assert pe_gpu_abi.validate_command_words(enc2.stream.cmds.view_of()) is .Some(_)
+}
+
+test "all_5_wgsl_shaders_link_cleanly" {
+    let linked = all_linked_shaders()
+    assert linked.len() == 5u64
+    // clear_indirect is standalone `@group(0)`
+    assert linked[1u64].1.contains("struct VegUniform")
+    assert linked[1u64].1.contains("@group(0) @binding(0) var<uniform> veg: VegUniform")
+    assert linked[1u64].1.contains("fn cs_main")
+    // cull_compact linked with core `@group(0)` Frame (`f: Frame`) + `@group(1)` vegetation
+    assert linked[2u64].1.contains("var<uniform> f: Frame")
+    assert linked[2u64].1.contains("@group(1) @binding(0) var<uniform> veg: VegUniform")
+    assert linked[2u64].1.contains("veg_wind_offset")
+    assert linked[2u64].1.contains("veg_trample_bend")
+    // shadow_cast linked with core `@group(0)` Frame (`f.sun_near`) + vertex-only `vs_main`
+    assert linked[3u64].1.contains("var<uniform> f: Frame")
+    assert linked[3u64].1.contains("f.sun_near")
+    assert linked[3u64].1.contains("fn vs_main")
+    // foliage_draw linked with core `@group(0)` lighting (`umbra`, `cloud_shadow`, `lamp_list`, `aerial_transmittance`)
+    assert linked[4u64].1.contains("var<uniform> f: Frame")
+    assert linked[4u64].1.contains("fn umbra(")
+    assert linked[4u64].1.contains("fn aerial_transmittance(")
+    assert linked[4u64].1.contains("textureSampleCompareLevel")
+    assert linked[4u64].1.contains("fn fs_main")
+}
+
+test "install_contacts_enables_bend_program_only_when_vegetation_enabled" {
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,15]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 28u64)
+
+    let t_off = world.ProjectTexts.new(r#"{"schema":1,"id":"idle","name":"Idle","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{}}"#)
+    let _ = t_off.scenes.insert("main", scene.clone())
+    let _ = t_off.scripts.insert("game", "")
+    let r_off = world.read_project(t_off)
+    install_contacts(mut k, r_off.project)
+    assert k.bend_program is .None
+
+    let t_on = world.ProjectTexts.new(r#"{"schema":1,"id":"veg","name":"Veg","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":{}}}"#)
+    let _ = t_on.scenes.insert("main", scene.clone())
+    let _ = t_on.scripts.insert("game", "")
+    let r_on = world.read_project(t_on)
+    install_contacts(mut k, r_on.project)
+    assert k.bend_program is .Some(_)
+}
+
+test "wasm_session_native_smoke_and_frame_header_check" {
+    let handle = vegetation_session_open(1280u32, 720u32)
+    assert handle != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert vegetation_session_frame(handle, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert hdr[0u64] == pe_gpu_abi.ABI_VERSION
+    assert hdr[5u64] == 2u32 // 2 draw_indirect calls (shadow_cast + foliage_draw)
+    assert hdr[6u64] == 2u32 // 2 compute dispatches (clear_indirect + cull_compact)
+    let sd: [u8; 64] = [0u8; 64]
+    assert vegetation_session_state_digest(handle, mut sd) == 64u32
+    assert vegetation_session_close(handle)
+}

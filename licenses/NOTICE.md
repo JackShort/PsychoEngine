@@ -8,10 +8,10 @@ Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, e
 
 ## Architecture Summary
 
-- **Venom Workspace (`workspace.blood`):** 89 packages (zero `wasm-bindgen`). Desktop and CLI targets use Dawn and Tint for WebGPU and WGSL.
-- **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 42 packages (16 core, 22 runtime plugins, vendored `pkg/{abi,brotli,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
-- **Desktop Player (`player-desktop`):** 58 packages (21 core, 28 runtime plugins, vendored `pkg/*`, 4 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
-- **Native CLI & MCP Daemon (`pe`):** 60 packages (25 core, 25 plugins, vendored `pkg/{abi,brotli,gpu}`, 5 isolated `ffi/*` shims + `pe-script` dynamic loader).
+- **Venom Workspace (`workspace.blood`):** 96 packages (zero `wasm-bindgen`). Desktop and CLI targets use Dawn and Tint for WebGPU and WGSL.
+- **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 49 packages (16 core, 29 runtime plugins, vendored `pkg/{abi,brotli,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
+- **Desktop Player (`player-desktop`):** 65 packages (21 core, 35 runtime plugins, vendored `pkg/*`, 4 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
+- **Native CLI & MCP Daemon (`pe`):** 57 packages (23 core, 24 plugins, vendored `pkg/{abi,brotli,gpu}`, 5 isolated `ffi/*` shims + `pe-script` dynamic loader).
 - **Complete Combined Notice:** [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 ## Review Status

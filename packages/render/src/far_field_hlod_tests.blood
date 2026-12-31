@@ -1,0 +1,101 @@
+/// W12 FarField Cooked HLOD Consumption Test:
+/// Verifies `FarField.install_data` -> `pack_hlod_clusters` -> `prepare_cells`
+/// using exact cooked stream manifest, far catalogue page, and inline cell JSON
+/// matching `packages/engine/src/stream_cells.blood` & `stream_looks.blood`.
+namespace pe_render
+
+test "w12 FarField installs cooked manifest, page, and cell JSON into FarHlodCluster and prepares HLOD draws" {
+    // Exact inline cell JSON matching `export_cook` (`stream/cells/c1_0_0.json`) for a
+    // `geometry.hlod.ridge_forest` cluster + static shrine visual in cell `[1, 0, 0]`.
+    let cell_json = r##"{"cell":[1,0,0],"name":"c1_0_0","size":64,"segments":4,"heights":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":1,"navigation":null,"visuals":[{"entity":"shrine","kind":"box","translation":[0,2,0],"rotation":[0,0,0,1],"boundsHalf":[2,2,2],"color":"#8c8276","roughness":0.72,"metallic":0,"emission":0,"opacity":1,"staticPlacement":true}],"assets":{"hlod/ridge_forest/c1_0_hlod1_deadbeef00112233.vmd1":{"role":"hlod_mesh","format":"vmd1","digest":"deadbeef00112233445566778899aabb","instances":1},"hlod/ridge_forest/c1_0_hlod2_deadbeef00112233.imp":{"role":"hlod_impostor","format":"imp","digest":"deadbeef00112233445566778899aabb","instances":1}},"hlod":{"boundsMin":[-16,0,-14],"boundsMax":[16,12,14],"radius":22.4,"staticVisuals":2,"dynamicVisuals":0,"modelVisuals":1,"clusters":[{"id":"q3","boundsMin":[-16,0,-14],"boundsMax":[16,12,14],"center":[0,6,0],"radius":22.4,"visualCount":2,"modelCount":1,"assets":["hlod/ridge_forest/c1_0_hlod1_deadbeef00112233.vmd1","hlod/ridge_forest/c1_0_hlod2_deadbeef00112233.imp"],"dominantColor":"#3b7a42","roughness":0.64,"metallic":0.08,"hlod1Asset":"hlod/ridge_forest/c1_0_hlod1_deadbeef00112233.vmd1","hlod1Triangles":420,"impostorAsset":"hlod/ridge_forest/c1_0_hlod2_deadbeef00112233.imp","impostorCardCount":24,"cookedDigest":"deadbeef00112233445566778899aabb"}]}}"##
+    let cell_raw: [u8] = cell_json
+    let cell_sha = pe_codec.sha256(cell_raw)
+
+    // Exact catalogue page JSON matching `stream_looks.blood` (`stream/pages/p0_0_0.json`).
+    let pb = std.json.Writer.new()
+    pb.begin_object()
+    pb.key("page"); pb.begin_array(); pb.i64(0i64); pb.i64(0i64); pb.end_array()
+    pb.field_i64("y", 0i64)
+    pb.field_u64("size", 64u64)
+    pb.field_i64("segments", 4i64)
+    pb.field_i64("stride", 32i64)
+    pb.field_i64("side", 3i64)
+    pb.key("origin"); pb.begin_array(); pb.i64(0i64); pb.i64(0i64); pb.end_array()
+    pb.key("heights"); pb.begin_array(); for _ in 0u64..9u64 { pb.i64(0i64) }; pb.end_array()
+    pb.key("colors"); pb.begin_array(); for _ in 0u64..9u64 { pb.u64(0x5c7a3du64) }; pb.end_array()
+    pb.key("cells"); pb.begin_array()
+    for cz in 0i64..3i64 {
+        for cx in 0i64..3i64 {
+            let is_c1 = cx == 1i64 && cz == 0i64
+            let cname = if cx == 0i64 && cz == 0i64 { "start" } else { "c${cx}_0_${cz}" }
+            pb.begin_object()
+            pb.key("cell"); pb.begin_array(); pb.i64(cx); pb.i64(0i64); pb.i64(cz); pb.end_array()
+            pb.field_str("name", cname)
+            pb.field_u64("entities", if is_c1 { 1u64 } else { 0u64 })
+            pb.key("proxies"); pb.begin_array(); pb.end_array()
+            pb.key("hlod"); pb.begin_object()
+            pb.key("boundsMin"); pb.begin_array()
+            if is_c1 { pb.f64(-16.0); pb.f64(0.0); pb.f64(-14.0) } else { pb.f64(0.0); pb.f64(0.0); pb.f64(0.0) }
+            pb.end_array()
+            pb.key("boundsMax"); pb.begin_array()
+            if is_c1 { pb.f64(16.0); pb.f64(12.0); pb.f64(14.0) } else { pb.f64(0.0); pb.f64(0.0); pb.f64(0.0) }
+            pb.end_array()
+            pb.field_f64("radius", if is_c1 { 22.4 } else { 0.0 })
+            pb.field_u64("staticVisuals", if is_c1 { 2u64 } else { 0u64 })
+            pb.field_u64("modelVisuals", if is_c1 { 1u64 } else { 0u64 })
+            pb.end_object()
+            pb.end_object()
+        }
+    }
+    pb.end_array()
+    pb.end_object()
+    let page_json = pb.finish()
+    let page_raw: [u8] = page_json
+    let page_sha = pe_codec.sha256(page_raw)
+
+    // Exact per-page manifest JSON matching `stream_looks.blood` (`stream/manifests/p0_0_0.json`).
+    let manifest_json = "{\"version\":1,\"mode\":\"inline\",\"page\":[0,0],\"y\":0,\"name\":\"p0_0_0\",\"pageFile\":{\"path\":\"stream/pages/p0_0_0.json\",\"bytes\":${page_raw.len()},\"sha256\":\"${page_sha}\"},\"cellCount\":1,\"cells\":{\"c1_0_0\":{\"cell\":[1,0,0],\"name\":\"c1_0_0\",\"bytes\":${cell_raw.len()},\"sha256\":\"${cell_sha}\",\"entities\":1,\"models\":1,\"assets\":[\"hlod/ridge_forest/c1_0_hlod1_deadbeef00112233.vmd1\",\"hlod/ridge_forest/c1_0_hlod2_deadbeef00112233.imp\"],\"path\":\"stream/cells/c1_0_0.json\"}}}"
+
+    // 1. Install manifest, catalogue page, and cell pack into `FarField` with SHA-256 verification.
+    let ff = FarField.new()
+    assert ff.install_data(manifest_json) is .Ok(_)
+    assert ff.install_data(page_json) is .Ok(_)
+    assert ff.install_data(cell_json) is .Ok(_)
+
+    // 2. Verify `FarField.pack_hlod_clusters([1, 0, 0])` decoded cooked `FarHlodCluster` fields verbatim.
+    let target_cell = world.CellCoord.new(1i32, 0i32, 0i32)
+    let hlod_clusters = ff.pack_hlod_clusters(target_cell)
+    assert !hlod_clusters.is_empty()
+    let found_cooked = false
+    for ci in 0u64..hlod_clusters.len() {
+        let cl = hlod_clusters[ci]
+        if cl.hlod1_asset == .Some("hlod/ridge_forest/c1_0_hlod1_deadbeef00112233.vmd1") {
+            found_cooked = true
+            assert cl.hlod1_triangles == 420u32
+            assert cl.impostor_asset == .Some("hlod/ridge_forest/c1_0_hlod2_deadbeef00112233.imp")
+            assert cl.impostor_cards == 24u32
+            assert cl.cooked_digest == .Some("deadbeef00112233445566778899aabb")
+            assert std.f32.abs(cl.roughness - 0.64f32) < 0.01f32
+            assert std.f32.abs(cl.metallic - 0.08f32) < 0.01f32
+            assert cl.dominant_color == "#3b7a42"
+        }
+    }
+    assert found_cooked
+
+    // 3. Prepare far-field draw data for a distant camera (cell `[0, 0, 0]` live, `[1, 0, 0]` far)
+    //    and confirm `FarField` consumes the cooked HLOD cluster (`cooked_hlod_clusters_drawn >= 1`).
+    let grid = world.CellGrid.new(64u32)
+    assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+    let cfg = world.StreamConfig.default()
+    cfg.extent = .Some(world.StreamExtent { min: world.CellCoord.new(0i32, 0i32, 0i32), max: world.CellCoord.new(2i32, 0i32, 2i32) })
+    cfg.far.cells = 16u32
+    cfg.far.standins = 512u32
+
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let live: [world.CellCoord; 1] = [world.CellCoord.zero()]
+    let poses = world.Poses.new()
+    // Place camera at `-80` X so cell `[1, 0, 0]` center (`x=64`) is 144m away (well inside HLOD band).
+    let prep: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), live, pe_math.Vec3.new(-80.0f32, 12.0f32, 0.0f32), poses, 1.0f32)
+    assert prep is .Some(_)
+    assert ff.cooked_hlod_clusters_drawn() >= 1u64
+}

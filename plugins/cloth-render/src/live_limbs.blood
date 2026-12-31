@@ -1,0 +1,97 @@
+/// Fit the wearer's skinned pieces once per mesh. A second copy attached
+/// to a different character needs a different pose, but the same fit.
+namespace pe_cloth_render
+
+priv fn is_worn_cloth(p: art.Piece, cfg: LiveAsset, shading: Option<world.Shading>, clustered: bool) -> bool {
+    if clustered || cfg.cloth_disabled || cfg.explicit_surfaces || !(p.morph is .None) || p.count < 24u32 { return false }
+    if cfg.cloth is .Some(_) { return true }
+    let finish: Option<world.Shading> = if shading is .Some(f) { .Some(f) } else { p.material.shading }
+    finish is .Some(shade) && shade.family == .Fabric &&
+        p.material_name is .Some(name) && pe_cloth.is_cloth_name(name)
+}
+
+priv fn fitted_skins(m: art.Model, slot: u64, stream: art.VisualStream, cfg: LiveAsset, shading: Option<world.Shading>,
+    clusters: std.Map<(u64,u64),bool>) -> Vec<pe_cloth.LimbShape> {
+    let first = stream.vertices.len()
+    let end = 0u64
+    let indices = Vec.new<u32>()
+    let pieces = Vec.new<pe_cloth.LimbPiece>()
+    for i in 0u64..m.pieces.len() {
+        let p: view art.Piece = m.pieces[i]
+        if i < cfg.surfaces.len() && cfg.surfaces[i] is .Some(_) { continue }
+        if p.tress is .Some(_) || p.skin is .None || is_worn_cloth(p,cfg,shading,clusters.lookup((slot,i)) is .Some(_)) { continue }
+        let at = p.first.to_u64()
+        let last = at+p.count.to_u64()
+        if last > stream.indices.len() { continue }
+        pieces.push(pe_cloth.LimbPiece { first: indices.len().to_u32(),count: p.count,skin: p.skin })
+        for k in at..last {
+            let v = stream.indices[k]
+            first = std.num.min(first,v.to_u64())
+            end = std.num.max(end,v.to_u64()+1u64)
+            indices.push(v)
+        }
+    }
+    if end <= first || end > stream.vertices.len() { return [] }
+    for i in 0u64..indices.len() { indices[i] -= first.to_u32() }
+    let verts = Vec.with_capacity<pe_cloth.LimbVertex>(end-first)
+    for i in first..end {
+        let v = stream.vertices[i]
+        let n = [v.normal[0u64].to_f32()/127.0f32,v.normal[1u64].to_f32()/127.0f32,v.normal[2u64].to_f32()/127.0f32]
+        verts.push(pe_cloth.LimbVertex { pos: v.pos,normal: n,joints: v.joints,weights: v.weights })
+    }
+    pe_cloth.fit_limbs(verts,indices,pieces)
+}
+
+@inline(never)
+fn LiveSurfaces.find_limbs(mut m: LiveSurfaces, p: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue,
+    stream: art.VisualStream, cfg: [LiveAsset], clusters: std.Map<(u64,u64),bool>) {
+    if m.fabric.is_empty() { return }
+    let fitted = Vec.filled<Option<Vec<pe_cloth.LimbShape>>>(cat.models.len(),.None)
+    let shown = [a.id.clone() for a in cast.shown]
+    let changed = pe_cloth.limb_wearers(p,shown.view_of())
+    for i in 0u64..m.fabric.len() {
+        if !m.fabric[i].allow_limbs { continue }
+        let key = m.bindings[m.fabric[i].index]
+        let driver = m.fabric[i].driver
+        let local = cast.actors[key.actor].parts[key.part].local
+        let sim: view pe_cloth.XpbdClothSim = m.fabric[i].surface.sim
+        let free = Vec.new<pe_math.Vec3>()
+        let dressed = key.bone is .Some(_) || m.fabric[i].anchored
+        if dressed {
+            for j in 0u64..sim.rest_positions.len() {
+                if sim.inv_masses[j] > 0.0f32 { free.push(sim.rest_positions[j]) }
+            }
+        }
+        let limbs = Vec.new<pe_cloth.Limb>()
+        for r in 0u64..cast.actors.len() {
+            if r != key.actor {
+                let .Some(name) = driver else { continue }
+                if cast.shown[r].id != name && !(changed[r] is .Some(other) && other == name) { continue }
+            }
+            for j in 0u64..cast.actors[r].parts.len() {
+                let part: view pe_render.ActorPart = cast.actors[r].parts[j]
+                let slot = part.model.to_u64()
+                if part.held || slot >= cat.models.len() || cat.models[slot].rig.skins.is_empty() { continue }
+                if fitted[slot] is .None {
+                    let shading = cast.shown[r].parts[j].finish.shading
+                    fitted[slot] = .Some(fitted_skins(cat.models[slot],slot,stream,cfg[slot],shading,clusters))
+                }
+                let .Some(shapes) = fitted[slot] else { continue }
+                let beneath = r == key.actor && dressed
+                let to = if beneath { pe_render.mat4_inverse(local).mul_mat4(part.local) } else { pe_math.Mat4.identity() }
+                let back = if beneath { pe_render.mat4_inverse(to) } else { pe_math.Mat4.identity() }
+                for shape in shapes {
+                    let s = shape
+                    if beneath {
+                        let .Some(fit) = pe_cloth.limb_beneath(shape.capsule.transform(to),free,sim.params.thickness) else { continue }
+                        s.capsule = fit.transform(back)
+                    }
+                    limbs.push(pe_cloth.Limb { root: r,part: j,shape: s })
+                }
+            }
+        }
+        pe_cloth.keep_largest_limbs(mut limbs)
+        for limb in limbs { m.fabric[i].surface.sim.colliders.push(limb.shape.capsule) }
+        m.fabric[i].limbs = move limbs
+    }
+}

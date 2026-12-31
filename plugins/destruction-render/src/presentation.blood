@@ -1,0 +1,609 @@
+namespace pe_destruction_render
+
+/// Device + `@group(0)` `plugin_frame_layout` cache key for shared `DebrisPrograms`.
+@derive(Copy, Eq, Show)
+priv struct DebrisProgramKey {
+    device_gen: u64
+    frame_id: u32
+    frame_lease: gpu.ResourceId
+}
+
+priv struct CachedDebrisPrograms {
+    key: DebrisProgramKey
+    programs: DebrisPrograms
+}
+
+priv fn debris_program_key(d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout) -> DebrisProgramKey {
+    DebrisProgramKey { device_gen: d.device_gen, frame_id: frame.id, frame_lease: frame.lease }
+}
+
+priv fn copy_debris_programs(p: DebrisPrograms) -> DebrisPrograms {
+    DebrisPrograms {
+        pose_pipe: p.pose_pipe
+        shade_pipe: p.shade_pipe
+        draw_pipe: p.draw_pipe
+        pose_bgl: p.pose_bgl
+        shade_bgl: p.shade_bgl
+        draw_bgl: p.draw_bgl
+    }
+}
+
+priv fn debris_programs_live(d: pe_gpu_abi.GpuDevice, p: DebrisPrograms) -> bool {
+    d.leases.is_live(p.pose_pipe.lease) && d.leases.is_live(p.shade_pipe.lease) && d.leases.is_live(p.draw_pipe.lease)
+        && d.leases.is_live(p.pose_bgl.lease) && d.leases.is_live(p.shade_bgl.lease) && d.leases.is_live(p.draw_bgl.lease)
+}
+
+/// Keep compiled `DebrisPrograms` cached by `(device, plugin_frame_layout)` across
+/// `replace_scene` / level switches so debris pipelines compile once per layout and
+/// require zero packet buffers until the first debris packet arrives.
+/// When `gpu_debris_32k` is enabled (`DestructionConfig.gpuDebris32k: true`), upgrades
+/// seamlessly to `GpuDebrisSim32k` (`debris_sim_32k.wgsl`) with up to 32,768 colliding
+/// rigid debris chunks and exposes `instance_buffer()` / `indirect_buffer()` for rendering.
+pub struct DestructionPresentation {
+    cached: Vec<CachedDebrisPrograms> = []
+    active_key: Option<DebrisProgramKey> = .None
+    instances: Vec<DestructionRenderInst> = []
+    fault: Option<str> = .None
+    pub active: bool = false
+    pub compile_count: u64 = 0u64
+    pub gpu_debris_32k: bool = false
+    pub max_debris: u32 = pe_destruction.DEFAULT_MAX_DEBRIS
+    pub sim32k: Option<GpuDebrisSim32k> = .None
+    last_hf_sig: u64 = 0u64
+    last_collider_sig: u64 = 0u64
+    pub synced_heightfield_samples: u32 = 0u32
+    pub synced_colliders: u32 = 0u32
+}
+
+priv const DEBRIS_HF_GRID: u32 = 33u32
+priv const DEBRIS_HF_CELL_M: f32 = 2.0f32
+
+@overflow(wrap)
+priv fn debris_env_hash_u64(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x9e3779b97f4a7c15u64)
+    x ^ (x >> 32u64)
+}
+
+@inline
+priv fn debris_env_hash_f32(h: u64, v: f32) -> u64 {
+    let clean = if v == 0.0f32 { 0.0f32 } else { v }
+    debris_env_hash_u64(h, std.f32.to_bits(clean).to_u64())
+}
+
+priv fn debris_focus_center(packets: [pe_destruction.DebrisPacket], fallback: [f32; 3]) -> [f32; 3] {
+    if packets.is_empty() { return fallback }
+    let sx = 0.0f32; let sy = 0.0f32; let sz = 0.0f32
+    let count = 0u32
+    for i in 0u64..packets.len() {
+        let r0 = packets[i].rows[0u64]
+        if std.f32.is_finite(r0[0u64]) && std.f32.is_finite(r0[1u64]) && std.f32.is_finite(r0[2u64]) {
+            sx += r0[0u64]; sy += r0[1u64]; sz += r0[2u64]
+            count += 1u32
+        }
+    }
+    if count == 0u32 { return fallback }
+    let inv = 1.0f32 / count.to_f32()
+    [sx * inv, sy * inv, sz * inv]
+}
+
+priv fn debris_collect_box_colliders(
+    boxes: [art.BoxProxy],
+    mut out: Vec<GpuDebrisCollider>,
+) {
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        let lx = b.min[0u64]; let ly = b.min[1u64]; let lz = b.min[2u64]
+        let hx = b.max[0u64]; let hy = b.max[1u64]; let hz = b.max[2u64]
+        if !std.f32.is_finite(lx) || !std.f32.is_finite(ly) || !std.f32.is_finite(lz)
+            || !std.f32.is_finite(hx) || !std.f32.is_finite(hy) || !std.f32.is_finite(hz)
+        {
+            continue
+        }
+        let ex = 0.5f32 * (hx - lx)
+        let ey = 0.5f32 * (hy - ly)
+        let ez = 0.5f32 * (hz - lz)
+        if ex < 0.01f32 || ey < 0.01f32 || ez < 0.01f32 { continue }
+        // Giant thin ground slabs are already represented with slope normals by the live heightfield.
+        if ex > 80.0f32 && ez > 80.0f32 && ey < 2.0f32 { continue }
+        let center = [0.5f32 * (lx + hx), 0.5f32 * (ly + hy), 0.5f32 * (lz + hz)]
+        out.push(GpuDebrisCollider.obb(
+            center, [0.0f32, 0.0f32, 0.0f32, 1.0f32], [ex, ey, ez], 0.25f32, 0.65f32, false,
+        ))
+    }
+}
+
+/// Synchronizes live terrain heightfield (`sim.set_heightfield`) and static/kinematic scene
+/// colliders (`sim.add_collider`) into `GpuDebrisSim32k`, dirty-checked by signature so
+/// unchanged frames incur zero heightfield re-uploads or collider churn.
+priv fn DestructionPresentation.sync_sim32k_environment(
+    mut p: DestructionPresentation,
+    mut sim: GpuDebrisSim32k,
+    world_terrain: Option<view world.Terrain>,
+    phys_terrain: pe_destruction.TerrainSurface,
+    phys_bodies: Option<view pe_codec.SortedMap<pe_destruction.BodyRecord>>,
+    static_boxes: [art.BoxProxy],
+    extra_boxes: [art.BoxProxy],
+    focus: [f32; 3],
+    default_floor: f32,
+) {
+    // 1. Live terrain heightfield centered on a 4m-snapped window around debris/camera focus.
+    let snap_x = std.f32.round(focus[0u64] / 4.0f32) * 4.0f32
+    let snap_z = std.f32.round(focus[2u64] / 4.0f32) * 4.0f32
+    let half_span = 0.5f32 * (DEBRIS_HF_GRID - 1u32).to_f32() * DEBRIS_HF_CELL_M
+    let ox = snap_x - half_span
+    let oz = snap_z - half_span
+    let has_phys_slope = std.f32.abs(phys_terrain.slope_x) > 1.0e-5f32
+        || std.f32.abs(phys_terrain.slope_z) > 1.0e-5f32
+    let use_world = match world_terrain {
+        .Some(wt) => wt.form != .Void && !(wt.is_flat_plane() && has_phys_slope)
+        .None => false
+    }
+    let use_phys = !use_world && (has_phys_slope || std.f32.abs(phys_terrain.base_height - default_floor) > 1.0e-5f32)
+
+    let total_samples = (DEBRIS_HF_GRID * DEBRIS_HF_GRID).to_u64()
+    let samples = Vec.with_capacity<f32>(total_samples)
+    let min_h = 1.0e30f32
+    let hf_sig = 0x517cc1b727220a95u64
+    hf_sig = debris_env_hash_f32(hf_sig, ox)
+    hf_sig = debris_env_hash_f32(hf_sig, oz)
+    hf_sig = debris_env_hash_f32(hf_sig, DEBRIS_HF_CELL_M)
+    for iz in 0u32..DEBRIS_HF_GRID {
+        let wz = oz + iz.to_f32() * DEBRIS_HF_CELL_M
+        for ix in 0u32..DEBRIS_HF_GRID {
+            let wx = ox + ix.to_f32() * DEBRIS_HF_CELL_M
+            let h = if use_world {
+                match world_terrain {
+                    .Some(wt) => wt.height(wx, wz)
+                    .None => default_floor
+                }
+            } else if use_phys {
+                phys_terrain.height(wx, wz)
+            } else {
+                default_floor
+            }
+            if !std.f32.is_finite(h) { h = default_floor }
+            if h < min_h { min_h = h }
+            samples.push(h)
+            hf_sig = debris_env_hash_f32(hf_sig, h)
+        }
+    }
+    if min_h > 1.0e20f32 { min_h = default_floor }
+    // Keep the analytical fallback floor strictly below the lowest valley so sloped/valley
+    // heightfields govern all ground contacts cleanly.
+    sim.set_floor(min_h - 4.0f32, 0.65f32)
+    if hf_sig != p.last_hf_sig {
+        sim.set_heightfield(
+            DEBRIS_HF_GRID, DEBRIS_HF_GRID, ox, oz, DEBRIS_HF_CELL_M, DEBRIS_HF_CELL_M, move samples,
+        )
+        p.last_hf_sig = hf_sig
+        p.synced_heightfield_samples = DEBRIS_HF_GRID * DEBRIS_HF_GRID
+    }
+
+    // 2. Live static & kinematic scene colliders (physics world bodies + static scene BoxProxies).
+    let candidates = Vec.new<GpuDebrisCollider>()
+    if phys_bodies is .Some(bodies) {
+        for i in 0u64..bodies.len() {
+            if bodies.val_at_view(i) is .Some(rec) {
+                if !rec.pose.enabled || rec.def.sensor { continue }
+                let is_static = rec.def.kind == .Static
+                let is_kin = rec.def.kind == .Kinematic
+                if !is_static && !is_kin { continue }
+                if !is_static && (rec.piece_owner is .Some(_)) { continue }
+                let he = rec.def.shape.local_half_extents()
+                if he[0u64] < 0.01f32 || he[1u64] < 0.01f32 || he[2u64] < 0.01f32 { continue }
+                candidates.push(GpuDebrisCollider.obb(
+                    rec.pose.translation, rec.pose.rotation, he,
+                    rec.def.restitution, rec.def.friction, is_kin,
+                ))
+            }
+        }
+    }
+    debris_collect_box_colliders(static_boxes, mut candidates)
+    debris_collect_box_colliders(extra_boxes, mut candidates)
+
+    let max_cols = GPU_DEBRIS_MAX_COLLIDERS.to_u64()
+    if candidates.len() > max_cols {
+        // Keep the nearest static/kinematic obstacles to the active debris focus.
+        let order = Vec.with_capacity<u64>(candidates.len())
+        for i in 0u64..candidates.len() { order.push(i) }
+        for a in 1u64..order.len() {
+            let cur = order[a]
+            let ca = candidates[cur].center_fric.to_array()
+            let da = (ca[0u64] - focus[0u64]) * (ca[0u64] - focus[0u64])
+                + (ca[1u64] - focus[1u64]) * (ca[1u64] - focus[1u64])
+                + (ca[2u64] - focus[2u64]) * (ca[2u64] - focus[2u64])
+            let j = a
+            while j > 0u64 {
+                let prev = order[j - 1u64]
+                let cp = candidates[prev].center_fric.to_array()
+                let dp = (cp[0u64] - focus[0u64]) * (cp[0u64] - focus[0u64])
+                    + (cp[1u64] - focus[1u64]) * (cp[1u64] - focus[1u64])
+                    + (cp[2u64] - focus[2u64]) * (cp[2u64] - focus[2u64])
+                if dp > da { order[j] = prev; j -= 1u64 } else { break }
+            }
+            order[j] = cur
+        }
+        let nearest = Vec.with_capacity<GpuDebrisCollider>(max_cols)
+        for i in 0u64..max_cols { nearest.push(candidates[order[i]]) }
+        candidates = move nearest
+    }
+
+    let col_sig = debris_env_hash_u64(0x27d4eb2f165667c5u64, candidates.len())
+    for i in 0u64..candidates.len() {
+        let cf = candidates[i].center_fric.to_array()
+        let q = candidates[i].quat.to_array()
+        let er = candidates[i].extents_rest.to_array()
+        let kf = candidates[i].kind_flags.to_array()
+        for k in 0u64..4u64 {
+            col_sig = debris_env_hash_f32(col_sig, cf[k])
+            col_sig = debris_env_hash_f32(col_sig, q[k])
+            col_sig = debris_env_hash_f32(col_sig, er[k])
+            col_sig = debris_env_hash_u64(col_sig, kf[k].to_u64())
+        }
+    }
+    if col_sig != p.last_collider_sig {
+        sim.clear_colliders()
+        for i in 0u64..candidates.len() {
+            let _ = sim.add_collider(candidates[i])
+        }
+        p.last_collider_sig = col_sig
+        p.synced_colliders = sim.field.colliders.len().to_u32()
+    }
+}
+
+priv fn DestructionPresentation.prune_dead(mut p: DestructionPresentation, d: pe_gpu_abi.GpuDevice) {
+    let keep = Vec.with_capacity<CachedDebrisPrograms>(p.cached.len())
+    let prior = std.mem.replace(mut p.cached, Vec.new<CachedDebrisPrograms>())
+    for entry in move prior {
+        if entry.key.device_gen == d.device_gen
+            && d.leases.is_live(entry.key.frame_lease)
+            && debris_programs_live(d, entry.programs)
+        {
+            keep.push(move entry)
+        }
+    }
+    p.cached = move keep
+}
+
+priv fn DestructionPresentation.lookup_cached(
+    p: DestructionPresentation, d: pe_gpu_abi.GpuDevice, key: DebrisProgramKey,
+) -> Option<DebrisPrograms> {
+    if !d.leases.is_live(key.frame_lease) { return .None }
+    for i in 0u64..p.cached.len() {
+        let entry: view CachedDebrisPrograms = p.cached[i]
+        if entry.key == key && debris_programs_live(d, entry.programs) {
+            return .Some(copy_debris_programs(entry.programs))
+        }
+    }
+    .None
+}
+
+/// Retires every GPU buffer, pipeline, layout, and shader lease held by `DestructionPresentation`.
+pub fn DestructionPresentation.retire_all(mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+        let sim = move taken
+        sim.retire_all(mut d)
+        sim.retire_programs(mut d)
+        p.sim32k = .Some(move sim)
+    }
+    let old_insts = std.mem.replace(mut p.instances, Vec.new<DestructionRenderInst>())
+    for inst in move old_insts {
+        for id in [inst.uniform.lease, inst.rows.pose.lease, inst.rows.draw.lease,
+                   inst.rows.emitters.lease, inst.rows.pieces.lease, inst.rows.alive.lease] {
+            let _ = d.retire_resource(id)
+        }
+    }
+    let old_cached = std.mem.replace(mut p.cached, Vec.new<CachedDebrisPrograms>())
+    for entry in move old_cached {
+        for id in [entry.programs.pose_pipe.lease, entry.programs.shade_pipe.lease, entry.programs.draw_pipe.lease,
+                   entry.programs.pose_bgl.lease, entry.programs.shade_bgl.lease, entry.programs.draw_bgl.lease] {
+            let _ = d.retire_resource(id)
+        }
+    }
+    p.active_key = .None
+    p.active = false
+}
+
+/// Clears per-scene packet storage across `replace_scene` / level switches while
+/// keeping cached `DebrisPrograms` warm for the same device + `plugin_frame_layout`.
+pub fn DestructionPresentation.reset_scene(mut p: DestructionPresentation) {
+    p.instances.clear()
+    p.active_key = .None
+    p.active = false
+    p.fault = .None
+    p.last_hf_sig = 0u64
+    p.last_collider_sig = 0u64
+    p.synced_heightfield_samples = 0u32
+    p.synced_colliders = 0u32
+    if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+        let sim = move taken
+        sim.reset()
+        p.sim32k = .Some(move sim)
+    }
+}
+
+/// Explicitly enables or disables 32,768-chunk colliding GPU debris mode on this presentation.
+pub fn DestructionPresentation.configure_gpu_debris_32k(
+    mut p: DestructionPresentation, enabled: bool, max_debris: u32,
+) {
+    p.gpu_debris_32k = enabled
+    let clamped = if max_debris > GPU_DEBRIS_MAX_CHUNKS { GPU_DEBRIS_MAX_CHUNKS } else { max_debris }
+    p.max_debris = clamped
+    if !enabled || clamped == 0u32 {
+        p.sim32k = .None
+        p.last_hf_sig = 0u64
+        p.last_collider_sig = 0u64
+        p.synced_heightfield_samples = 0u32
+        p.synced_colliders = 0u32
+        return
+    }
+    let need_new = match p.sim32k {
+        .Some(sim) => sim.field.capacity != clamped
+        .None => true
+    }
+    if need_new {
+        let next = GpuDebrisSim32k.new(clamped)
+        // Programs do not depend on the number of pieces.
+        if p.sim32k is .Some(old) {
+            next.field.programs = old.field.programs
+            next.draw_program = old.draw_program
+        }
+        p.sim32k = .Some(move next)
+        p.last_hf_sig = 0u64
+        p.last_collider_sig = 0u64
+        p.synced_heightfield_samples = 0u32
+        p.synced_colliders = 0u32
+    }
+}
+
+/// Exposes the compacted `GpuDebrisInstance` GPU storage buffer when `gpu_debris_32k` is active.
+pub fn DestructionPresentation.instance_buffer(p: DestructionPresentation) -> Option<pe_gpu_abi.Buffer> {
+    match p.sim32k { .Some(sim) => sim.instance_buffer(), .None => .None }
+}
+
+/// Exposes the `GpuDebrisIndirectArgs` (`DrawIndexedIndirect`) GPU buffer when `gpu_debris_32k` is active.
+pub fn DestructionPresentation.indirect_buffer(p: DestructionPresentation) -> Option<pe_gpu_abi.Buffer> {
+    match p.sim32k { .Some(sim) => sim.indirect_buffer(), .None => .None }
+}
+
+/// Exposes the `GpuDebrisChunk` storage buffer when `gpu_debris_32k` is active.
+pub fn DestructionPresentation.chunks_buffer(p: DestructionPresentation) -> Option<pe_gpu_abi.Buffer> {
+    match p.sim32k { .Some(sim) => sim.chunks_buffer(), .None => .None }
+}
+
+/// Join the scene's opening pipeline batch, reusing cached `DebrisPrograms` whenever
+/// the device + `plugin_frame_layout` match a live entry (mirroring Rust `DebrisPrograms::precompile`).
+pub fn DestructionPresentation.precompile(
+    mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout,
+) -> Result<(), str> {
+    let key = debris_program_key(d, frame)
+    if !p.instances.is_empty() {
+        let inst_ok = p.active_key == .Some(key)
+            && d.leases.is_live(key.frame_lease)
+            && d.leases.is_live(p.instances[0u64].pose_pipe.lease)
+            && d.leases.is_live(p.instances[0u64].shade_pipe.lease)
+            && d.leases.is_live(p.instances[0u64].draw_pipe.lease)
+        if inst_ok { return .Ok(()) }
+        p.instances.clear()
+        p.active_key = .None
+    }
+    if p.lookup_cached(d, key) is .Some(_) { return .Ok(()) }
+    p.prune_dead(d)
+    let programs = DebrisPrograms.link(mut d, frame) catch {
+        why => return .Err("compile debris: ${why}")
+    }
+    p.compile_count += 1u64
+    p.cached.push(CachedDebrisPrograms { key, programs: move programs })
+    .Ok(())
+}
+
+/// Has one more group of programs made that the first breaking thing would need, in a game that simulates
+/// up to `pieces` of them on the card. Whether one was missing. `precompile` has made those of the other games.
+pub fn DestructionPresentation.prepare_next_program(
+    mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout, pieces: u32,
+) -> Result<bool, str> {
+    if pieces == 0u32 { return .Ok(false) }
+    p.configure_gpu_debris_32k(true, pieces)
+    let .Some(sim) = std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) else { return .Ok(false) }
+    let made = try sim.prepare_next_program(mut d, frame)
+    p.sim32k = .Some(move sim)
+    match made {
+        .Ok(more) => .Ok(more)
+        .Err(why) => .Err("prepare the programs of debris: ${why}")
+    }
+}
+
+fn DestructionPresentation.start(
+    mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout, binding: u64,
+) -> Result<(), str> {
+    let key = debris_program_key(d, frame)
+    p.precompile(mut d, frame)?
+    if !p.instances.is_empty() && p.active_key == .Some(key) { return .Ok(()) }
+    let .Some(programs) = p.lookup_cached(d, key) else { return .Err("missing debris programs") }
+    let limit = debris_packet_limit(binding, binding, 65535u32)
+    let inst = programs.allocate(mut d, limit, .Some(frame)) catch {
+        why => return .Err("create debris: ${why}")
+    }
+    p.instances.clear()
+    p.instances.push(move inst)
+    p.active_key = .Some(key)
+    .Ok(())
+}
+
+pub fn DestructionPresentation.prepare(
+    mut p: DestructionPresentation, mut k: pe_render.Keeper, painter: pe_render.Painter,
+    picture: pe_render.Picture, tick: u32, packets: [pe_destruction.DebrisPacket], alpha: f32, binding: u64,
+) -> Result<(), str> {
+    p.active = false
+    p.fault = .None
+    if p.gpu_debris_32k && p.max_debris > 0u32 {
+        p.configure_gpu_debris_32k(true, p.max_debris)
+        let layout = painter.plugin_frame_layout()
+        let frame = painter.frame_view(picture, false)
+        let dt = if frame.dt > 1.0e-4f32 { frame.dt } else { 1.0f32 / 60.0f32 }
+        if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+            let sim = move taken
+            let _ = sim.ingest_packets(packets, tick, 0.0f32)
+            let focus = debris_focus_center(packets, picture.lens.target.to_array())
+            p.sync_sim32k_environment(
+                mut sim, .Some(picture.terrain), pe_destruction.TerrainSurface.flat(0.0f32), .None,
+                picture.still.view_of(), picture.extra_boxes.view_of(), focus, 0.0f32,
+            )
+            let active_now = sim.field.active_count > 0u32
+            let sync_res: Result<(), pe_gpu_abi.AbiError> = if active_now {
+                try sim.sync_gpu(mut k.dev, .Some(layout), dt, picture.lens.eye.to_array(), 0.0f32)
+            } else {
+                .Ok(())
+            }
+            p.sim32k = .Some(move sim)
+            if sync_res is .Err(why) { return .Err("prepare debris 32k: ${why}") }
+            p.active = active_now
+        }
+        return .Ok(())
+    }
+    if packets.is_empty() { return .Ok(()) }
+    let layout = painter.plugin_frame_layout()
+    let key = debris_program_key(k.dev, layout)
+    let fresh = p.instances.is_empty() || p.active_key != .Some(key)
+    if fresh { p.start(mut k.dev, layout, binding)? }
+    let frame = painter.frame_view(picture, fresh)
+    frame.tick = tick
+    frame.alpha = alpha
+    p.instances[0u64].extent = painter.drawn
+    p.instances[0u64].prepare_packets(mut k.dev, packets, tick, frame) catch {
+        why => return .Err("prepare debris: ${why}")
+    }
+    p.active = true
+    .Ok(())
+}
+
+/// Full-state presentation prepare reading `game.config.gpu_debris_32k`, `game.config.max_debris`,
+/// `game.debris_packets`, `game.runtime_slices`, live terrain heightfield (`picture.terrain` /
+/// `game.physics.terrain`), and static/kinematic scene colliders (`game.physics.bodies` +
+/// `picture.still` / `picture.extra_boxes`). Automatically upgrades to `GpuDebrisSim32k`
+/// when `gpuDebris32k: true`, otherwise delegates directly to the legacy packet path.
+pub fn DestructionPresentation.prepare_state(
+    mut p: DestructionPresentation, mut k: pe_render.Keeper, painter: pe_render.Painter,
+    picture: pe_render.Picture, game: pe_destruction.DestructionState, alpha: f32, binding: u64,
+) -> Result<(), str> {
+    let pkts_cow: view Vec<pe_destruction.DebrisPacket> = game.debris_packets.view()
+    let cap32 = game.config.effective_gpu_debris_capacity()
+    if cap32 == 0u32 {
+        p.gpu_debris_32k = false
+        return p.prepare(mut k, painter, picture, game.tick, pkts_cow.view_of(), alpha, binding)
+    }
+    p.active = false
+    p.fault = .None
+    p.configure_gpu_debris_32k(true, cap32)
+    let layout = painter.plugin_frame_layout()
+    let frame = painter.frame_view(picture, false)
+    let dt = if frame.dt > 1.0e-4f32 { frame.dt } else { 1.0f32 / 60.0f32 }
+    if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+        let sim = move taken
+        let _ = sim.ingest_packets(pkts_cow.view_of(), game.tick, game.config.default_floor)
+        let _ = sim.ingest_runtime_slices(game.runtime_slices, game.runtime_slice_seq)
+        let focus = debris_focus_center(pkts_cow.view_of(), picture.lens.target.to_array())
+        p.sync_sim32k_environment(
+            mut sim, .Some(picture.terrain), game.physics.terrain, .Some(game.physics.bodies),
+            picture.still.view_of(), picture.extra_boxes.view_of(), focus, game.config.default_floor,
+        )
+        let active_now = sim.field.active_count > 0u32
+        let sync_res: Result<(), pe_gpu_abi.AbiError> = if active_now {
+            try sim.sync_gpu(mut k.dev, .Some(layout), dt, picture.lens.eye.to_array(), 0.0f32)
+        } else {
+            .Ok(())
+        }
+        p.sim32k = .Some(move sim)
+        if sync_res is .Err(why) { return .Err("prepare debris 32k: ${why}") }
+        p.active = active_now
+    }
+    .Ok(())
+}
+
+/// Direct `GpuDevice` preparation for headless / compute-only 32k GPU colliding debris dispatch,
+/// syncing live `game.physics.terrain` heightfield and `game.physics.bodies` colliders.
+pub fn DestructionPresentation.prepare_32k_device(
+    mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice,
+    frame_layout: Option<pe_gpu_abi.BindGroupLayout>, game: pe_destruction.DestructionState, dt: f32, camera_pos: [f32; 3],
+) -> Result<(), str> {
+    p.active = false
+    p.fault = .None
+    let cap32 = game.config.effective_gpu_debris_capacity()
+    if cap32 == 0u32 {
+        p.gpu_debris_32k = false
+        return .Ok(())
+    }
+    p.configure_gpu_debris_32k(true, cap32)
+    let pkts_cow: view Vec<pe_destruction.DebrisPacket> = game.debris_packets.view()
+    if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+        let sim = move taken
+        let _ = sim.ingest_packets(pkts_cow.view_of(), game.tick, game.config.default_floor)
+        let _ = sim.ingest_runtime_slices(game.runtime_slices, game.runtime_slice_seq)
+        let focus = debris_focus_center(pkts_cow.view_of(), camera_pos)
+        let empty_boxes: [art.BoxProxy; 0] = []
+        p.sync_sim32k_environment(
+            mut sim, .None, game.physics.terrain, .Some(game.physics.bodies),
+            empty_boxes, empty_boxes, focus, game.config.default_floor,
+        )
+        let active_now = sim.field.active_count > 0u32
+        let sync_res: Result<(), pe_gpu_abi.AbiError> = if active_now {
+            try sim.sync_gpu(mut d, frame_layout, dt, camera_pos, 0.0f32)
+        } else {
+            .Ok(())
+        }
+        p.sim32k = .Some(move sim)
+        if sync_res is .Err(why) { return .Err("prepare debris 32k: ${why}") }
+        p.active = active_now
+    }
+    .Ok(())
+}
+
+pub fn DestructionPresentation.encode(
+    mut p: DestructionPresentation, stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx,
+    mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
+) {
+    if !p.active || p.fault is .Some(_) { return }
+    if stage != .PreCompute && stage != .Opaque { return }
+    if p.gpu_debris_32k {
+        if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+            let sim = move taken
+            if stage == .PreCompute {
+                sim.encode_compute(mut e)
+            } else if stage == .Opaque {
+                sim.encode_draw(ctx.pass_ctx, .Some(ctx.frame_group), ctx.motion_view.id, mut e)
+            }
+            p.sim32k = .Some(move sim)
+        }
+        return
+    }
+    p.instances[0u64].encode_with_frame(stage, ctx, mut e, mut d) catch {
+        why => { p.fault = .Some("draw debris: ${why}") }
+    }
+}
+
+/// Encodes only the 32k compute simulation pass directly into `e` (useful for compute-only hosts).
+pub fn DestructionPresentation.encode_32k_compute(
+    mut p: DestructionPresentation, mut e: pe_gpu_abi.CommandEncoder,
+) {
+    if !p.active || !p.gpu_debris_32k || p.fault is .Some(_) { return }
+    if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+        let sim = move taken
+        sim.encode_compute(mut e)
+        p.sim32k = .Some(move sim)
+    }
+}
+
+pub fn DestructionPresentation.check(p: DestructionPresentation) -> Result<(), str> {
+    if p.fault is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+pub fn DestructionPresentation.report(p: DestructionPresentation) -> Option<std.json.Value> {
+    if !p.active { return .None }
+    if p.gpu_debris_32k {
+        if p.sim32k is .Some(sim) { return .Some(sim.report_json()) }
+        return .None
+    }
+    if p.instances.is_empty() { return .None }
+    .Some(p.instances[0u64].report_json())
+}

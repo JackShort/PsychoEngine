@@ -36,7 +36,7 @@ NOTICES = "NATIVE-THIRD-PARTY-NOTICES.txt"
 ENTRY = "pe_player_desktop.main"
 AUTHORING_ENTRY = "pe_player_authoring.main"
 # Hot runtime/render/sim packages kept at -O3 during fast local tiered builds (`--opt 1 --lto off`).
-LOCAL_HOT_PKGS = "world=3,art=3,render=3,pe-math=3,pe-sdf=3,pe-ocean=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3"
+LOCAL_HOT_PKGS = "world=3,art=3,render=3,pe-math=3,pe-sdf=3,pe-ocean=3,pe-ocean-render=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3"
 
 # Locked shipping platform matrix (Intel Mac & Linux musl dropped).
 # Native Windows builds use `x86_64-pc-windows-msvc` (see `target_triple()`);

@@ -303,3 +303,99 @@ pub fn GpuBendSource.shift_xz(mut b: GpuBendSource, delta: [f32; 3]) {
         s[3u64] + delta[2u64],
     ])
 }
+
+/// Zero-unsafe `@pod` packing of `GpuFoliageInstance` slice into contiguous 64-byte GPU bytes.
+pub fn pack_gpu_instances_pod_bytes(instances: [GpuFoliageInstance]) -> Vec<u8> {
+    std.pod.slice_to_bytes<GpuFoliageInstance>(instances)
+}
+
+/// Zero-unsafe `@pod` packing of `GpuBendSource` slice into contiguous 32-byte GPU bytes.
+pub fn pack_gpu_bends_pod_bytes(bends: [GpuBendSource]) -> Vec<u8> {
+    std.pod.slice_to_bytes<GpuBendSource>(bends)
+}
+
+// ============================================================================
+// CPU Reference Mirror of `shaders/common.wgsl` Foliage Kinematics
+// ============================================================================
+
+@deterministic
+pub fn veg_wind_offset_cpu(
+    root: [f32; 3],
+    wind_xyz: [f32; 3],
+    time_s: f32,
+    stiffness: f32,
+    flutter: f32,
+    freq: f32,
+    variation: f32,
+    wind_bend: f32,
+    lag: [f32; 2],
+) -> [f32; 2] {
+    let wx = wind_xyz[0u64]
+    let wz = wind_xyz[2u64]
+    let speed = std.f32.sqrt(wx * wx + wz * wz)
+    let safe_spd = if speed > 1.0e-5f32 { speed } else { 1.0e-5f32 }
+    let dir: [f32; 2] = if speed > 1.0e-4f32 { [wx / safe_spd, wz / safe_spd] } else { [0.9325048f32, 0.3611576f32] }
+    let cross_dir: [f32; 2] = [-dir[1u64], dir[0u64]]
+    let w_eff = (if speed < 14.0f32 { speed } else { 14.0f32 }) / 14.0f32
+    let wb = if wind_bend > 0.0f32 { wind_bend } else { 0.0f32 }
+    let compliance = (1.15f32 - 0.75f32 * unit(stiffness)) * wb
+    let phase = root[0u64] * 0.27f32 + root[2u64] * 0.19f32 + variation * 6.2831853f32
+    let front = (root[0u64] * dir[0u64] + root[2u64] * dir[1u64]) * 0.09f32
+    let f_eff = if freq > 0.25f32 { freq } else { 0.25f32 }
+    let tau_t = time_s * f_eff
+    let gust = std.f32.sin(tau_t * 1.45f32 - front + phase - (lag[0u64] - lag[1u64]))
+        + 0.42f32 * std.f32.sin(tau_t * 2.73f32 - front * 1.6f32 + phase * 1.7f32 - (lag[0u64] * 1.7f32 - lag[1u64] * 1.6f32))
+    let sway = 0.35f32 + 0.65f32 * gust
+    let lateral = 0.35f32 * std.f32.sin(tau_t * 1.91f32 + phase * 2.3f32 - lag[0u64] * 2.3f32)
+    let flut_x = flutter * 0.12f32 * std.f32.sin(tau_t * 4.6f32 + phase * 3.1f32 - lag[0u64] * 3.1f32)
+    let flut_z = flutter * 0.12f32 * std.f32.cos(tau_t * 4.1f32 - phase * 2.4f32 + lag[0u64] * 2.4f32)
+    let amp = w_eff * compliance * 0.55f32
+    [
+        (dir[0u64] * sway + cross_dir[0u64] * lateral) * amp + flut_x * w_eff,
+        (dir[1u64] * sway + cross_dir[1u64] * lateral) * amp + flut_z * w_eff,
+    ]
+}
+
+@deterministic
+pub fn veg_trample_bend_cpu(root_xz: [f32; 2], seg: [f32; 4], params: [f32; 4]) -> [f32; 2] {
+    let strength = params[1u64]
+    if strength <= 1.0e-5f32 { return [0.0f32, 0.0f32] }
+    let vx = seg[2u64] - seg[0u64]
+    let vz = seg[3u64] - seg[1u64]
+    let px = root_xz[0u64] - seg[0u64]
+    let pz = root_xz[1u64] - seg[1u64]
+    let l2 = vx * vx + vz * vz
+    let denom = if l2 > 1.0e-6f32 { l2 } else { 1.0e-6f32 }
+    let q = unit((px * vx + pz * vz) / denom)
+    let dx = px - vx * q
+    let dz = pz - vz * q
+    let dist = std.f32.sqrt(dx * dx + dz * dz)
+    let rad = if params[0u64] > 0.01f32 { params[0u64] } else { 0.01f32 }
+    let hit = unit(1.0f32 - dist / rad) * unit(strength)
+    if hit <= 0.0f32 { return [0.0f32, 0.0f32] }
+    let raw_x = vx + dx * 0.6f32
+    let raw_z = vz + dz * 0.6f32
+    let raw_len = std.f32.sqrt(raw_x * raw_x + raw_z * raw_z)
+    let dir: [f32; 2] = if raw_len > 1.0e-5f32 {
+        [raw_x / raw_len, raw_z / raw_len]
+    } else {
+        [params[2u64], params[3u64]]
+    }
+    let dir_len = std.f32.sqrt(dir[0u64] * dir[0u64] + dir[1u64] * dir[1u64])
+    let safe_dir: [f32; 2] = if dir_len > 1.0e-5f32 {
+        [dir[0u64] / dir_len, dir[1u64] / dir_len]
+    } else {
+        [0.0f32, 1.0f32]
+    }
+    [safe_dir[0u64] * hit, safe_dir[1u64] * hit]
+}
+
+/// Floating-origin wave-phase lag helper matching `render.rs::prepare`.
+@deterministic
+pub fn compute_origin_lag(frame_x: f32, frame_z: f32, kx: f64, kz: f64, turns: f64) -> f32 {
+    let phase = frame_x.to_f64() * kx + frame_z.to_f64() * kz
+    let period = turns * VEG_TAU_F64
+    let q = phase / period
+    let tr = if q >= 0.0 { std.f64.floor(q) } else { std.f64.ceil(q) }
+    (phase - tr * period).to_f32()
+}

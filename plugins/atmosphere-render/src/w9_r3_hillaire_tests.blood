@@ -1,0 +1,162 @@
+/// W9-R3 verification tests for live Hillaire 2020 real camera frustum extraction,
+/// GPU LUT bridges (`stormDome` + `.SkyAndAtmosphere` aerial resolve), and `use_hillaire` toggling.
+namespace pe_atmosphere_render
+
+test "w9_r3_hillaire_real_frustum_extraction_and_camera_rotation_updates" {
+    // 1. Construct a rotated, custom-FOV Reverse-Z camera (45 deg vertical FOV, 16:9, looking +X/+Y/-Z).
+    let eye = pe_math.Vec3.new(12.0f32, 35.0f32, -8.0f32)
+    let target = pe_math.Vec3.new(32.0f32, 40.0f32, -28.0f32)
+    let lens = pe_render.Lens {
+        eye, target
+        fov: 45.0f32
+        near: 0.1f32
+        far: 2000.0f32
+        width: 1280u32
+        height: 720u32
+    }
+    let sight = lens.sight()
+    let fv = pe_plugin.FrameView.default()
+    fv.eye = eye
+    fv.clip = sight.clip
+    fv.inverse_clip = sight.inverse
+    fv.screen = pe_math.Vec4.new(1280.0f32, 720.0f32, 1.0f32 / 1280.0f32, 1.0f32 / 720.0f32)
+
+    let fr = pe_atmosphere.HillaireFrustum.from_frame_view(fv)
+    let exp_fwd = target.sub(eye).normalize()
+    let exp_tan_y = std.f32.tan(45.0f32 * (std.f32.PI / 360.0f32))
+    let exp_tan_x = exp_tan_y * (1280.0f32 / 720.0f32)
+
+    assert fr.forward.dot(exp_fwd) > 0.9999f32
+    assert std.f32.abs(fr.tan_half_fov_y - exp_tan_y) < 1.0e-3f32
+    assert std.f32.abs(fr.tan_half_fov_x - exp_tan_x) < 2.0e-3f32
+    // Verify orthonormal basis
+    assert std.f32.abs(fr.forward.dot(fr.right)) < 1.0e-4f32
+    assert std.f32.abs(fr.forward.dot(fr.up)) < 1.0e-4f32
+    assert std.f32.abs(fr.right.dot(fr.up)) < 1.0e-4f32
+
+    // 2. Verify sub-pixel TAA jitter cancels symmetrically via (-1, +1) corner differencing.
+    let jitter_sight = lens.sight_beside(pe_math.Vec2.new(0.0015f32, -0.002f32))
+    let fv_jit = fv
+    fv_jit.clip = jitter_sight.clip
+    fv_jit.inverse_clip = jitter_sight.inverse
+    let fr_jit = pe_atmosphere.HillaireFrustum.from_frame_view(fv_jit)
+    assert std.f32.abs(fr_jit.tan_half_fov_y - exp_tan_y) < 2.0e-3f32
+    assert fr_jit.forward.dot(exp_fwd) > 0.999f32
+
+    // 3. Verify `AtmosphereRenderPlugin.prepare` passes REAL frustum (not `HillaireFrustum.default()`),
+    //    and rotating the camera triggers a live `view_updates` increment while static frames stay cached!
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    let rp = AtmosphereRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let cfg = make_preset_strike_cfg("harbour")
+    let st = pe_atmosphere.AtmosphereState.from_project(pe_atmosphere.AtmosphereProjectView.default(), cfg)?
+    st.step_tick(1u32, world.Weather.default(), pe_atmosphere.PoseTable.new())
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 1280u32, height: 720u32, origin: pe_math.Vec3.zero(),
+    }
+
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv)?
+    assert inst.last_hillaire_frustum.forward.dot(exp_fwd) > 0.9999f32
+    assert inst.last_hillaire_frustum != pe_atmosphere.HillaireFrustum.default()
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pass_ctx)?
+    let _ = dev.queue_submit(enc1)?
+    let _ = dev.finish_frame()
+    assert inst.hillaire_gpu.medium_updates == 1u32
+    assert inst.hillaire_gpu.view_updates == 1u32
+    assert inst.hillaire_gpu.dome_updates == 1u32
+
+    // Frame 2: rotate camera 90 degrees -> MUST trigger `view_updates == 2` without rebuilding medium!
+    let lens2 = pe_render.Lens {
+        eye, target: pe_math.Vec3.new(-18.0f32, 30.0f32, 12.0f32)
+        fov: 60.0f32, near: 0.1f32, far: 2000.0f32, width: 1280u32, height: 720u32
+    }
+    let sight2 = lens2.sight()
+    let fv2 = fv
+    fv2.clip = sight2.clip
+    fv2.inverse_clip = sight2.inverse
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv2)?
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc2, pass_ctx)?
+    let _ = dev.queue_submit(enc2)?
+    let _ = dev.finish_frame()
+    assert inst.hillaire_gpu.medium_updates == 1u32
+    assert inst.hillaire_gpu.view_updates == 2u32
+    assert inst.hillaire_gpu.dome_updates == 2u32
+
+    // Frame 3: static camera -> ZERO recomputes!
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv2)?
+    let enc3 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc3, pass_ctx)?
+    let _ = dev.queue_submit(enc3)?
+    let _ = dev.finish_frame()
+    assert inst.hillaire_gpu.medium_updates == 1u32
+    assert inst.hillaire_gpu.view_updates == 2u32
+    assert inst.hillaire_gpu.dome_updates == 2u32
+}
+
+test "w9_r3_hillaire_outputs_feed_dome_sky_lut_sh_and_aerial_resolve" {
+    assert std.GpuLayout.gpu_size<HillaireResolveGpu>() == 96u64
+    assert std.GpuLayout.gpu_align<HillaireResolveGpu>() == 16u64
+    assert std.mem.size_of<HillaireResolveGpu>() == 96u64
+    assert RAW_WGSL_HILLAIRE_DOME_BRIDGE.contains("fn cs_hillaire_to_dome")
+    assert RAW_WGSL_HILLAIRE_AERIAL_RESOLVE.contains("fn vs_hillaire_aerial")
+    assert RAW_WGSL_HILLAIRE_AERIAL_RESOLVE.contains("fn fs_hillaire_aerial")
+
+    // Verify SkySolver defaults to legacy `use_hillaire == false`, and `illuminate_hillaire` produces
+    // physically accurate zenith/horizon/SH/LUT bytes when enabled.
+    let legacy = pe_atmosphere.SkySolver.new(.Standard)
+    assert !legacy.use_hillaire
+    let hil = pe_atmosphere.SkySolver.new(.Standard)
+    hil.use_hillaire = true
+    let env = pe_atmosphere.SkyEnvironment {
+        has_authored_sky: false, day_cycle: 0.0f32, drawn_light: false
+        optics: .Some(world.AtmosphereOptics.default()), clouds: .None
+    }
+    let ill = hil.illuminate(env, world.Weather.default(), pe_math.Vec3.new(0.0f32, 10.0f32, 0.0f32), 0.0f32, false)
+    assert std.f32.is_finite(ill.zenith.x) && std.f32.is_finite(ill.zenith.y) && std.f32.is_finite(ill.zenith.z)
+    assert ill.zenith.z > ill.zenith.x // Rayleigh blue noon zenith
+    assert ill.sky_diffuse[0u64].x > 0.0f32 && ill.sky_diffuse[0u64].z > 0.0f32
+    let encoded_opt = hil.encode_active_sky_lut_rgba16f()
+    assert encoded_opt is .Some((sz, bytes)) && sz[0u64] == 96u32 && sz[1u64] == 36u32 && bytes.len() == 96u64 * 36u64 * 8u64
+
+    // Verify `.SkyAndAtmosphere` encodes Hillaire sky + aerial resolve when active, and skips when disabled.
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    let rp = AtmosphereRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let cfg = make_preset_strike_cfg("harbour")
+    let st = pe_atmosphere.AtmosphereState.from_project(pe_atmosphere.AtmosphereProjectView.default(), cfg)?
+    st.step_tick(1u32, world.Weather.default(), pe_atmosphere.PoseTable.new())
+    let fv = pe_plugin.FrameView.default()
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 640u32, height: 360u32, origin: pe_math.Vec3.zero(),
+    }
+
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv)?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .SkyAndAtmosphere, mut enc, pass_ctx)?
+    let _ = dev.queue_submit(enc)?
+    let _ = dev.finish_frame()
+    assert inst.hillaire_gpu.dome_updates == 1u32
+    assert inst.hillaire_gpu.resolve_passes == 1u32
+    let rep = inst.report_json().encode()
+    assert rep.contains("\"useHillaireSky\":true")
+        && rep.contains("\"hillaireDomeUpdates\":1")
+        && rep.contains("\"hillaireResolvePasses\":1")
+
+    // Legacy fallback toggle (`use_hillaire_sky = false`) leaves Hillaire resolve count untouched.
+    inst.use_hillaire_sky = false
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv)?
+    let enc_leg = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc_leg, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .SkyAndAtmosphere, mut enc_leg, pass_ctx)?
+    let _ = dev.queue_submit(enc_leg)?
+    let _ = dev.finish_frame()
+    assert inst.hillaire_gpu.resolve_passes == 1u32
+}

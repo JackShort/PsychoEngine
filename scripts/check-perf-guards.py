@@ -132,11 +132,11 @@ LEGACY_LARGE_COPY_104_BY_PKG: dict[str, int] = {
     "packages/world": 47,
     "plugins/atmosphere": 7,
     "plugins/character-animation": 3,
-    "plugins/cloth": 7,
+    "plugins/cloth": 5,
     "plugins/crowds": 5,
     "plugins/destruction": 5,
     "plugins/fluid-studio": 4,
-    "plugins/fluids": 7,
+    "plugins/fluids": 5,
     "plugins/importers": 1,
     "plugins/light-baker": 2,
     "plugins/ocean": 6,
@@ -169,14 +169,16 @@ SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "packages/render": 39,
     "packages/sound": 6,
     "packages/world": 94,
-    "plugins/atmosphere": 3,
+    "plugins/atmosphere": 2,
+    "plugins/atmosphere-render": 1,
     "plugins/audio": 3,
     "plugins/cinema": 129,
-    "plugins/cloth": 14,
+    "plugins/cloth": 5,
+    "plugins/cloth-render": 9,
     "plugins/crowds": 5,
     "plugins/destruction": 12,
     "plugins/fluid-studio": 11,
-    "plugins/fluids": 4,
+    "plugins/fluids": 3,
     "plugins/importers": 23,
     "plugins/modeler": 11,
     "plugins/navigation": 1,
@@ -189,7 +191,7 @@ SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "plugins/sdf": 2,
     "plugins/terrain": 3,
     "plugins/ui": 6,
-    "plugins/vegetation": 2,
+    "plugins/vegetation": 1,
     "plugins/vfx": 1,
     "targets/author-worker": 64,
     "targets/kernel-yard": 1,
@@ -307,6 +309,11 @@ LARGE_COPY_BYTES_RE = re.compile(r"\bis\s+(\d+)\s+bytes\b")
 CORE_PLUGIN_HYGIENE_EXCLUDED = frozenset({"pe-stock", "pe-verify"})
 
 LEGACY_CORE_TO_PLUGIN_DEPS: frozenset[tuple[str, str]] = frozenset()
+
+# Authoring hosts and simulation stock bundles must never transitively pull the GPU
+# renderer or presentation-only packages (keeps `pe.main` and `engine` cold builds fast).
+AUTHORING_NO_RENDER_ROOTS = ("pe", "engine", "pe-stock")
+AUTHORING_FORBIDDEN_RENDER_DEPS = frozenset({"render", "pe-profile-gpu", "pe-stage", "pe-sdf"})
 
 # ---------------------------------------------------------------------------
 # Guard 8 baselines: Shipped Player Manifest Purity (Wave B2 ratchet -> 0/0)
@@ -2028,8 +2035,10 @@ def _strip_blood_comments_keep_strings(text: str) -> str:
     return "".join(out)
 
 
-def _parse_package_manifest(text: str) -> tuple[str, list[tuple[str, int]]]:
-    """Parse `(package_name, [(dep_name, line_no), ...])` from a Venom `package.blood`."""
+def _parse_package_manifest_sections(
+    text: str,
+) -> tuple[str, list[tuple[str, int]], list[tuple[str, int]]]:
+    """Parse `(package_name, deps, test_deps)` from a Venom `package.blood`."""
     clean = _strip_blood_comments_keep_strings(text)
     pkg_name = ""
     pkg_m = re.search(r"\bPackage\s*\{", clean)
@@ -2038,16 +2047,42 @@ def _parse_package_manifest(text: str) -> tuple[str, list[tuple[str, int]]]:
         if nm_m:
             pkg_name = nm_m.group(1)
 
-    deps: list[tuple[str, int]] = []
-    for dm in re.finditer(r"\bDep\s*\{", clean):
-        open_brace = dm.end() - 1
-        end = find_matching_brace(clean, open_brace)
-        block = clean[open_brace:end]
-        nm_m = re.search(r'\bname\s*:\s*"([^"]+)"', block)
-        if nm_m:
-            line_no = text.count("\n", 0, open_brace + nm_m.start()) + 1
-            deps.append((nm_m.group(1), line_no))
-    return pkg_name, deps
+    def _extract_array_deps(key: str) -> list[tuple[str, int]]:
+        m = re.search(rf"\b{key}\s*:\s*\[", clean)
+        if not m:
+            return []
+        open_br = m.end() - 1
+        depth = 0
+        i = open_br
+        n = len(clean)
+        while i < n:
+            ch = clean[i]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth <= 0:
+                    break
+            i += 1
+        body = clean[open_br + 1:i]
+        out: list[tuple[str, int]] = []
+        for dm in re.finditer(r"\bDep\s*\{", body):
+            ob = dm.end() - 1
+            end = find_matching_brace(body, ob)
+            block = body[ob:end]
+            nm_m = re.search(r'\bname\s*:\s*"([^"]+)"', block)
+            if nm_m:
+                line_no = text.count("\n", 0, open_br + 1 + ob + nm_m.start()) + 1
+                out.append((nm_m.group(1), line_no))
+        return out
+
+    return pkg_name, _extract_array_deps("deps"), _extract_array_deps("test_deps")
+
+
+def _parse_package_manifest(text: str) -> tuple[str, list[tuple[str, int]]]:
+    """Parse `(package_name, [(dep_name, line_no), ...])` from a Venom `package.blood`."""
+    pkg_name, deps, test_deps = _parse_package_manifest_sections(text)
+    return pkg_name, deps + test_deps
 
 
 def _extract_const_str_array(text: str, const_name: str) -> list[tuple[str, int]] | None:
@@ -2139,6 +2174,55 @@ def guard_core_plugin_dependency_hygiene(
                 f"legacy core->plugin dep eliminated: ({core_pkg} -> {dep_name}) "
                 f"(tighten LEGACY_CORE_TO_PLUGIN_DEPS in scripts/check-perf-guards.py)"
             )
+
+    # Authoring & sim-stock closure check: `pe`, `engine` (deps + test_deps), and `pe-stock`
+    # must never transitively pull in `render`, `pe-profile-gpu`, `pe-stage`, `pe-sdf`, or
+    # any `pe-*-render` companion package.
+    all_manifests: dict[str, tuple[str, list[tuple[str, int]], list[tuple[str, int]]]] = {}
+    for top in ("packages", "plugins", "ffi", "targets"):
+        for mp, rel in cache.blood_files(top):
+            if rel.count("/") != 2 or not rel.endswith("/package.blood"):
+                continue
+            pkg_name, p_deps, p_tdeps = _parse_package_manifest_sections(cache.read_text(mp))
+            if not pkg_name:
+                pkg_name = mp.parent.name
+            all_manifests[pkg_name] = (rel, p_deps, p_tdeps)
+
+    def _is_forbidden_render_dep(name: str) -> bool:
+        return name in AUTHORING_FORBIDDEN_RENDER_DEPS or name.endswith("-render")
+
+    for auth_root in AUTHORING_NO_RENDER_ROOTS:
+        if auth_root not in all_manifests:
+            continue
+        root_rel, root_deps, root_tdeps = all_manifests[auth_root]
+        # BFS from both `deps` and `test_deps` of `auth_root`, following transitive `deps`
+        queue: list[tuple[str, list[str], int]] = []
+        visited: set[str] = {auth_root}
+        for dep_name, line_no in root_deps + root_tdeps:
+            queue.append((dep_name, [auth_root, dep_name], line_no))
+        while queue:
+            cur, chain, root_line = queue.pop(0)
+            if _is_forbidden_render_dep(cur):
+                violations.append({
+                    "rule": "authoring_pulls_render",
+                    "file": root_rel,
+                    "line": root_line,
+                    "package": auth_root,
+                    "dep": cur,
+                    "message": (
+                        f"authoring/sim-stock root `{auth_root}` must not transitively depend on "
+                        f"`{cur}` (path: {' -> '.join(chain)}); keep GPU presentation in "
+                        f"`plugins/*-render` or player/worker targets"
+                    ),
+                })
+                continue
+            if cur in visited or cur not in all_manifests:
+                continue
+            visited.add(cur)
+            _, next_deps, _ = all_manifests[cur]
+            for nxt, _ in next_deps:
+                if nxt not in visited:
+                    queue.append((nxt, chain + [nxt], root_line))
 
     return {
         "guard": "7_core_plugin_dependency_hygiene",

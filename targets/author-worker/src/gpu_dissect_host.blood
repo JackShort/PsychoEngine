@@ -269,12 +269,122 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     .Ok((move pic, base_toggles, models_loaded, textures_loaded, materials_loaded, lightmaps_loaded))
 }
 
-/// Executes a real-GPU hardware timestamp `profile.gpu [--dissect] [--project DIR] [--scene NAME]`
-/// request on `PreviewWorkerSession`'s native `wgpu` Metal/Vulkan/D3D12 context!
+priv fn gd_write_folder_map_files(mut w: std.json.Writer, dir: str, suffix: str, files: pe_codec.SortedMap<str>) {
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(id) && files.val_at_view(i) is .Some(raw) {
+            w.field_str("${dir}/${id}${suffix}", raw)
+        }
+    }
+}
+
+priv fn gd_profile_project_world_json(
+    root: str,
+    scene_opt: Option<str>,
+) -> Result<(str, pe_render.RenderToggles), str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists("${root}/game.json") catch {
+        std.sys.IoError { kind, .. } => return .Err("project '${root}' game.json check failed: ${kind.message()}")
+    }
+    if !exists {
+        return .Err("project '${root}' is missing game.json")
+    }
+    let game_raw = text_or("${root}/game.json", "")
+    let read_proj = read_folder(root)
+    let base_toggles = gd_seed_project_toggles(read_proj.project.game.environment)
+    let primary_scene = read_proj.project.scene.scene.clone()
+    let scenes_map = texts_in("${root}/scenes", ".scene.json")
+    if scene_opt is .Some(sname) && !sname.is_empty() && sname != primary_scene {
+        let cand_a = "${root}/scenes/${sname}.scene.json"
+        let cand_b = "${root}/scenes/${sname}.json"
+        let raw_opt: Option<str> = match try std.sys.Fs.read(cand_a) {
+            .Ok(b) => .Some(std.text.from_utf8_lossy(b.view_of()))
+            .Err(_) => match try std.sys.Fs.read(cand_b) {
+                .Ok(b2) => .Some(std.text.from_utf8_lossy(b2.view_of()))
+                .Err(_) => .None
+            }
+        }
+        let .Some(scene_raw) = raw_opt else {
+            return .Err("scene '${sname}' not found in project '${root}'")
+        }
+        let _ = scenes_map.insert(primary_scene, move scene_raw)
+    }
+    let scripts_map = texts_in("${root}/scripts", ".venom")
+    let assets_map = texts_in("${root}/assets", ".asset.json")
+    let mat_fns_map = texts_in("${root}/material-functions", ".json")
+    let mats_map = texts_in("${root}/materials", ".json")
+    let mat_insts_map = texts_in("${root}/material-instances", ".json")
+    let ui_cfg = text_or("${root}/ui/config.json", "")
+    let ui_jsx = text_or("${root}/ui/game.jsx", "")
+    let ui_css = text_or("${root}/ui/game.css", "")
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("files")
+    w.begin_object()
+    w.field_str("game.json", game_raw)
+    gd_write_folder_map_files(mut w, "scenes", ".scene.json", scenes_map)
+    gd_write_folder_map_files(mut w, "scripts", ".venom", scripts_map)
+    gd_write_folder_map_files(mut w, "assets", ".asset.json", assets_map)
+    gd_write_folder_map_files(mut w, "material-functions", ".json", mat_fns_map)
+    gd_write_folder_map_files(mut w, "materials", ".json", mats_map)
+    gd_write_folder_map_files(mut w, "material-instances", ".json", mat_insts_map)
+    if !ui_cfg.is_empty() { w.field_str("ui/config.json", ui_cfg) }
+    if !ui_jsx.is_empty() { w.field_str("ui/game.jsx", ui_jsx) }
+    if !ui_css.is_empty() { w.field_str("ui/game.css", ui_css) }
+    w.end_object()
+    w.end_object()
+    .Ok((w.finish(), base_toggles))
+}
+
+/// Runs `profile.gpu` on the null CPU recording device (for `--cpu` / `--no-gpu` / `"gpu": false`)
+/// across either a project directory or the built-in test picture.
+priv fn gd_run_profile_gpu_cpu(req: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let width = std.num.clamp(gd_j_u32(req, "width", 128u32), 16u32, 3840u32)
+    let height = std.num.clamp(gd_j_u32(req, "height", 64u32), 16u32, 2160u32)
+    let frames = std.num.clamp(gd_j_u32(req, "frames", 2u32), 1u32, 32u32)
+    let dissect = gd_j_bool(req, "dissect", false)
+    let root_opt: Option<str> = match gd_j_str(req, "project") {
+        .Some(p) => .Some(p)
+        .None => gd_j_str(req, "projectDir")
+    }
+    let scene_opt = gd_j_str(req, "scene")
+    let (project_json, base_toggles): (Option<str>, pe_render.RenderToggles) = match root_opt {
+        .Some(dir) if !dir.is_empty() => {
+            let (world_json, seeded) = gd_profile_project_world_json(dir, scene_opt)?
+            (.Some(move world_json), seeded)
+        }
+        _ => (.None, pe_render.RenderToggles.default())
+    }
+    let toggles = gd_apply_request_toggles(base_toggles, req)
+    let run = pe_profile_gpu.ProfileGpuRun {
+        dissect, gpu: false, width, height, frames, toggles
+    }
+    pe_profile_gpu.run_profile_gpu(
+        run, project_json, 0u32,
+        |_serialize: bool| -> () {},
+        |mut dev: pe_gpu_abi.GpuDevice| -> Result<pe_profile_gpu.ProfileGpuSubmitResult, str> {
+            dev.begin_frame()
+            .Ok(pe_profile_gpu.ProfileGpuSubmitResult {})
+        },
+    )
+}
+
+/// Executes a `profile.gpu [--dissect] [--project DIR] [--scene NAME] [--gpu|--cpu]`
+/// request on `PreviewWorkerSession` (real hardware `wgpu` when `gpu != false`, or
+/// CPU command-recording via `pe_profile_gpu.run_profile_gpu` when `gpu == false`).
 pub fn handle_gpu_profile_dissect(
     mut s: PreviewWorkerSession,
     req: std.json.Value,
 ) -> str needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let use_gpu = gd_j_bool(req, "gpu", true) && !gd_j_bool(req, "cpu", false)
+    if !use_gpu {
+        return match gd_run_profile_gpu_cpu(req) {
+            .Ok(json) => {
+                s.requests_handled += 1u32
+                json
+            }
+            .Err(why) => gd_err_reply(why)
+        }
+    }
     let width = std.num.clamp(gd_j_u32(req, "width", 640u32), 16u32, 3840u32)
     let height = std.num.clamp(gd_j_u32(req, "height", 360u32), 16u32, 2160u32)
     let frames = std.num.clamp(gd_j_u32(req, "frames", 3u32), 1u32, 32u32)

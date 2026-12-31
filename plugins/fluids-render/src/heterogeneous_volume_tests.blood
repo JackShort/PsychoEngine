@@ -1,0 +1,287 @@
+/// Integration tests for `pe-fluids` Runtime NanoVDB `SVT1` Decoder & GPU Multi-Scattering
+/// Heterogeneous Volume Shadows (`heterogeneous_volume.blood` + `render.blood` + `presentation.blood`):
+/// - Compile-time ABI layout lockstep (`< 104 B`, `align 16`, strictly `<= 5` storage buffers)
+/// - `pe_render` static WGSL audit (`0` hidden builtins, `0` unclear operators, `0` lost stores)
+/// - `SVT1` binary decode round-trip across AllZero / Constant / RLE16 / Raw16 & FP16 / UNORM16
+/// - Live `SOLVER_GAS3D` burning region -> sparse `RuntimeSvtVolume.from_gas_region`
+/// - `FluidsRenderInst` & `FluidsPresentation` zero-cost dormancy, `attach_svt1`, 3-pass `.PreCompute`
+///   compute stream encoding (`cs_volume_shadow`, `cs_world_shadow_map`, `cs_volume_march`),
+///   full buffer uploads, and leak-free `clear_svt1` teardown!
+namespace pe_fluids_render
+
+priv fn ht_empty_project() -> pe_fluids.FluidsProjectView {
+    pe_fluids.FluidsProjectView.default()
+}
+
+priv fn ht_run_cmd(mut state: pe_fluids.FluidsState, method: str, args_str: str, world: Option<pe_fluids.WorldAccess>) -> std.json.Value {
+    let args = std.json.Value.parse(args_str) catch { std.json.Bad { .. } => pe_fluids.jobj_empty() }
+    let t = if state.tick > 1u32 { state.tick } else { 1u32 }
+    pe_fluids.ack_json(state.execute_command(method, args, t, world))
+}
+
+priv fn ht_j_bool(v: std.json.Value, k: str) -> bool {
+    (pe_fluids.jget(v, k) ?? pe_fluids.jbool(false)).as_bool() ?? false
+}
+
+priv fn ht_push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn ht_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn ht_push_u64(mut out: Vec<u8>, v: u64) {
+    ht_push_u32(mut out, (v & 0xffff_ffffu64).to_u32())
+    ht_push_u32(mut out, (v >> 32u64).to_u32())
+}
+
+/// Builds a canonical `SVT1` binary buffer matching `pe_fluid_studio.SparseVolume.encode_svt1`
+/// for a synthetic 16x16x16 fire+smoke sphere across 2x2x2 bricks (8 active bricks, Raw16/Constant/RLE16/AllZero).
+priv fn build_synthetic_svt1_sphere(quant_mode: u32) -> Vec<u8> {
+    let brick_blobs = Vec.new<Vec<u8>>()
+    for bz in 0i32..2i32 {
+        for by in 0i32..2i32 {
+            for bx in 0i32..2i32 {
+                let d_vals = [0.0f32; 512]
+                let t_vals = [0.0f32; 512]
+                let f_vals = [0.0f32; 512]
+                let d_lo = 1.0e30f32; let d_hi = -1.0e30f32
+                let t_lo = 1.0e30f32; let t_hi = -1.0e30f32
+                let f_lo = 1.0e30f32; let f_hi = -1.0e30f32
+                for lz in 0u64..8u64 {
+                    for ly in 0u64..8u64 {
+                        for lx in 0u64..8u64 {
+                            let gx = (bx * 8i32 + lx.to_i32()).to_f32() + 0.5f32 - 8.0f32
+                            let gy = (by * 8i32 + ly.to_i32()).to_f32() + 0.5f32 - 8.0f32
+                            let gz = (bz * 8i32 + lz.to_i32()).to_f32() + 0.5f32 - 8.0f32
+                            let r = std.f32.sqrt(gx * gx + gy * gy + gz * gz) / 5.5f32
+                            let idx = lx + 8u64 * (ly + 8u64 * lz)
+                            if r < 1.0f32 {
+                                let fall = (1.0f32 - r * r) * (1.0f32 - r * r)
+                                d_vals[idx] = 1.6f32 * fall
+                                t_vals[idx] = if r < 0.55f32 { 1200.0f32 + 2400.0f32 * (1.0f32 - r / 0.55f32) } else { 300.0f32 }
+                                f_vals[idx] = if r < 0.45f32 { 0.8f32 * (1.0f32 - r / 0.45f32) } else { 0.0f32 }
+                            }
+                            if d_vals[idx] < d_lo { d_lo = d_vals[idx] }
+                            if d_vals[idx] > d_hi { d_hi = d_vals[idx] }
+                            if t_vals[idx] < t_lo { t_lo = t_vals[idx] }
+                            if t_vals[idx] > t_hi { t_hi = t_vals[idx] }
+                            if f_vals[idx] < f_lo { f_lo = f_vals[idx] }
+                            if f_vals[idx] > f_hi { f_hi = f_vals[idx] }
+                        }
+                    }
+                }
+                let q16 = |v: f32, lo: f32, hi: f32| -> u16 {
+                    if quant_mode == pe_fluids.SVT1_QUANT_FP16 {
+                        return pe_math.Half.from_f32(v).to_bits()
+                    }
+                    let span = hi - lo
+                    if span <= 1.0e-12f32 { return 0u16 }
+                    let t = pe_fluids.clamp_f32((v - lo) / span, 0.0f32, 1.0f32)
+                    let q = std.f32.round(t * 65535.0f32).to_u32()
+                    if q > 65535u32 { 65535u16 } else { q.to_u16() }
+                }
+
+                let b = Vec.new<u8>()
+                ht_push_u32(mut b, bx.to_u32())
+                ht_push_u32(mut b, by.to_u32())
+                ht_push_u32(mut b, bz.to_u32())
+                ht_push_u32(mut b, 15u32) // active_mask
+                ht_push_u32(mut b, quant_mode)
+                ht_push_u64(mut b, 0x1234_5678u64) // content_hash
+                // ch_min[6] / ch_max[6]
+                ht_push_u32(mut b, std.f32.to_bits(d_lo)); ht_push_u32(mut b, std.f32.to_bits(d_hi))
+                ht_push_u32(mut b, std.f32.to_bits(t_lo)); ht_push_u32(mut b, std.f32.to_bits(t_hi))
+                ht_push_u32(mut b, std.f32.to_bits(f_lo)); ht_push_u32(mut b, std.f32.to_bits(f_hi))
+                ht_push_u32(mut b, std.f32.to_bits(0.5f32)); ht_push_u32(mut b, std.f32.to_bits(0.5f32))
+                ht_push_u32(mut b, std.f32.to_bits(0.0f32)); ht_push_u32(mut b, std.f32.to_bits(0.0f32))
+                ht_push_u32(mut b, std.f32.to_bits(0.0f32)); ht_push_u32(mut b, std.f32.to_bits(0.0f32))
+
+                // Density plane: RAW16 (tag = 3)
+                b.push(3u8)
+                for i in 0u64..512u64 { ht_push_u16(mut b, q16(d_vals[i], d_lo, d_hi)) }
+                // Temperature plane: RAW16 (tag = 3)
+                b.push(3u8)
+                for i in 0u64..512u64 { ht_push_u16(mut b, q16(t_vals[i], t_lo, t_hi)) }
+                // Fuel plane: RLE16 (tag = 2) with 4 x 128 runs when all-zero or RAW16 when varied
+                if f_hi <= 0.0f32 {
+                    b.push(2u8)
+                    ht_push_u16(mut b, 12u16) // 4 runs * 3 bytes
+                    for _ in 0u64..4u64 {
+                        b.push(0xffu8) // 0x80 | 127 => 128 repeat
+                        ht_push_u16(mut b, 0u16)
+                    }
+                } else {
+                    b.push(3u8)
+                    for i in 0u64..512u64 { ht_push_u16(mut b, q16(f_vals[i], f_lo, f_hi)) }
+                }
+                // vx: CONSTANT (tag = 1, 0.5)
+                b.push(1u8)
+                ht_push_u16(mut b, q16(0.5f32, 0.5f32, 0.5f32))
+                // vy, vz: ALL_ZERO (tag = 0)
+                b.push(0u8)
+                b.push(0u8)
+
+                brick_blobs.push(move b)
+            }
+        }
+    }
+
+    let out = Vec.new<u8>()
+    for k in 0u64..4u64 { out.push(pe_fluids.SVT1_MAGIC[k]) }
+    ht_push_u32(mut out, pe_fluids.SVT1_VERSION)
+    ht_push_u32(mut out, 15u32) // channel_mask
+    ht_push_u32(mut out, quant_mode)
+    ht_push_u32(mut out, std.f32.to_bits(0.25f32)) // cell
+    ht_push_u32(mut out, std.f32.to_bits(0.0f32))  // origin x
+    ht_push_u32(mut out, std.f32.to_bits(0.0f32))  // origin y
+    ht_push_u32(mut out, std.f32.to_bits(0.0f32))  // origin z
+    ht_push_u32(mut out, std.f32.to_bits(0.0f32))  // time
+    ht_push_u32(mut out, 0u32); ht_push_u32(mut out, 0u32); ht_push_u32(mut out, 0u32) // min_brick
+    ht_push_u32(mut out, 2u32); ht_push_u32(mut out, 2u32); ht_push_u32(mut out, 2u32) // brick_dims
+    ht_push_u32(mut out, brick_blobs.len().to_u32())
+    ht_push_u32(mut out, 0u32) // culled_bricks
+
+    let rel: u32 = 0u32
+    for bi in 0u64..brick_blobs.len() {
+        let blen = brick_blobs[bi].len().to_u32()
+        ht_push_u32(mut out, rel)
+        ht_push_u32(mut out, blen)
+        rel += blen
+    }
+    for bi in 0u64..brick_blobs.len() {
+        for k in 0u64..brick_blobs[bi].len() { out.push(brick_blobs[bi][k]) }
+    }
+    out
+}
+
+test "fluids_heterogeneous_volume_abi_wgsl_audit_and_svt1_decode" {
+    // 1. All GPU ABI & config Copy structs strictly < 104 B (workspace perf guard)
+    assert std.GpuLayout.gpu_size<pe_fluids.FluidsHeteroGridParams>() == 80u64
+    assert std.GpuLayout.gpu_align<pe_fluids.FluidsHeteroGridParams>() == 16u64
+    assert std.mem.size_of<pe_fluids.FluidsHeteroGridParams>() == 80u64
+    assert std.GpuLayout.gpu_size<pe_fluids.FluidsHeteroRenderParams>() == 96u64
+    assert std.GpuLayout.gpu_align<pe_fluids.FluidsHeteroRenderParams>() == 16u64
+    assert std.mem.size_of<pe_fluids.FluidsHeteroRenderParams>() == 96u64
+    assert std.GpuLayout.gpu_size<pe_fluids.FluidsHeteroVoxelPacked>() == 8u64
+    assert std.mem.size_of<pe_fluids.FluidsHeteroConfig>() < 104u64
+    assert std.mem.size_of<pe_fluids.RuntimeSvtHeader>() < 104u64
+    assert pe_fluids.FLUIDS_HETERO_STORAGE_BUFFERS == 5u32
+
+    // 2. Static WGSL audit via `pe_render` confirms 0 hidden builtins, 0 unclear ops, 0 lost stores!
+    assert pe_render.find_wgsl_hidden_builtins(pe_fluids.WGSL_FLUIDS_HETEROGENEOUS_VOLUME).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(pe_fluids.WGSL_FLUIDS_HETEROGENEOUS_VOLUME).is_empty()
+    assert pe_render.find_wgsl_lost_stores(pe_fluids.WGSL_FLUIDS_HETEROGENEOUS_VOLUME).is_empty()
+
+    // 3. Decode both FP16 and UNORM16 SVT1 streams cleanly and verify unpacked density/temp/fuel/speed!
+    let fp16_bytes = build_synthetic_svt1_sphere(pe_fluids.SVT1_QUANT_FP16)
+    let .Ok(sv_fp16) = pe_fluids.RuntimeSvtVolume.decode_svt1(fp16_bytes.view_of()) else { assert false; return }
+    assert sv_fp16.header.brick_count == 8u32
+    assert sv_fp16.header.brick_dims == [2u32, 2u32, 2u32]
+    assert sv_fp16.indirection.len() == 16u64 // 8 grid slots + 8 packed coords
+    assert sv_fp16.brick_voxels.len() == 8u64 * 512u64
+    // Voxel (7,7,7) in brick (0,0,0) is right at sphere core -> high density (~1.5), hot blackbody temp (> 3000 K)!
+    let core = sv_fp16.brick_voxels[511u64]
+    let d_core = pe_math.Half.from_bits((core.density_temp & 0xffffu32).to_u16()).to_f32()
+    let t_core = pe_math.Half.from_bits((core.density_temp >> 16u32).to_u16()).to_f32()
+    let s_core = pe_math.Half.from_bits((core.fuel_speed >> 16u32).to_u16()).to_f32()
+    assert d_core > 1.2f32 && t_core > 2800.0f32 && std.f32.abs(s_core - 0.5f32) < 0.02f32
+
+    let u16_bytes = build_synthetic_svt1_sphere(pe_fluids.SVT1_QUANT_UNORM16)
+    let .Ok(sv_u16) = pe_fluids.RuntimeSvtVolume.decode_svt1(u16_bytes.view_of()) else { assert false; return }
+    assert sv_u16.header.brick_count == 8u32
+    let core_u = sv_u16.brick_voxels[511u64]
+    let du = pe_math.Half.from_bits((core_u.density_temp & 0xffffu32).to_u16()).to_f32()
+    let tu = pe_math.Half.from_bits((core_u.density_temp >> 16u32).to_u16()).to_f32()
+    assert std.f32.abs(du - d_core) < 0.02f32 && std.f32.abs(tu - t_core) < 8.0f32
+
+    // Reject corrupt SVT1 inputs cleanly
+    assert pe_fluids.RuntimeSvtVolume.decode_svt1(b"BAD1") is .Err(_)
+    assert pe_fluids.RuntimeSvtVolume.decode_svt1(fp16_bytes[0u64..40u64]) is .Err(_)
+
+    // 4. Live 3D gas/fire FluidRegion -> RuntimeSvtVolume.from_gas_region
+    let st = pe_fluids.FluidsState.from_project(ht_empty_project(), pe_fluids.FluidsConfig.default(), 55u32)?
+    let ack = ht_run_cmd(mut st, "create",
+        r#"{"region":1,"solver":2,"mode":3,"size":[4,4,4],"resolution":[10,10,10],"center":[0,2,0],"initialConcentration":0.7,"initialHeat":0.8}"#,
+        .None)
+    assert ht_j_bool(ack, "accepted")
+    let gas_svt = pe_fluids.RuntimeSvtVolume.from_gas_region(st.regions[0u64])
+    assert gas_svt.header.brick_count > 0u32
+    assert gas_svt.header.brick_dims == [2u32, 2u32, 2u32]
+}
+
+test "fluids_presentation_and_render_inst_heterogeneous_svt1_gpu_lifecycle" {
+    // 1. Dormant FluidsRenderInst allocates ZERO HeterogeneousGpu and encodes 0 passes
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 1u64)
+    dev.begin_frame()
+    let rp = FluidsRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    assert !inst.has_heterogeneous_gpu()
+    let rep0 = inst.report_json()
+    assert !ht_j_bool(rep0, "heteroActive") && !ht_j_bool(rep0, "heteroAllocated")
+    let sim = pe_fluids.FluidsState.from_project(ht_empty_project(), pe_fluids.FluidsConfig.default(), 9u32)?
+    let frame = pe_plugin.FrameView.default()
+    frame.sun_dir = pe_math.Vec3.new(0.6f32, 0.7f32, 0.38729833f32)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, sim, frame)?
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc0, pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 64u32, height: 64u32, origin: pe_math.Vec3.zero()
+    })?
+    assert inst.passes_encoded == 0u64
+    let _ = dev.queue_submit(enc0)?
+    let h0 = dev.finish_frame()
+    assert h0.compute_dispatches == 0u32
+
+    // 2. Attach SVT1 sparse volume -> prepares uniforms + uploads indirection/voxels + encodes 3 compute passes!
+    dev.begin_frame()
+    let svt_bytes = build_synthetic_svt1_sphere(pe_fluids.SVT1_QUANT_FP16)
+    let cfg = pe_fluids.FluidsHeteroConfig.default()
+    cfg.shadow_width = 16u32
+    cfg.shadow_height = 16u32
+    assert inst.attach_svt1(mut dev, svt_bytes.view_of(), 16u32, 16u32, cfg) is .Ok(_)
+    assert inst.has_heterogeneous_gpu() && inst.has_hetero_active
+    let rep1 = inst.report_json()
+    assert ht_j_bool(rep1, "heteroActive") && ht_j_bool(rep1, "heteroAllocated")
+    // Verify full GPU uploads (indirection + brick voxels + uniforms) landed in command stream payload!
+    let expected_vox_bytes = 8u64 * 512u64 * 8u64
+    assert dev.stream.payload.len() >= expected_vox_bytes + 64u64
+
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, sim, frame)?
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 64u32, height: 64u32, origin: pe_math.Vec3.zero()
+    })?
+    assert inst.passes_encoded == 3u64
+    let fence1 = dev.queue_submit(enc1)?
+    assert dev.complete_fence(fence1)
+    let h1 = dev.finish_frame()
+    assert h1.compute_dispatches == 3u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(cnt) && cnt == h1.cmd_count
+
+    // 3. `clear_svt1` cleanly retires GPU resources and returns to zero-pass dormancy
+    inst.clear_svt1(mut dev)
+    assert !inst.has_heterogeneous_gpu() && !inst.has_hetero_active
+
+    // 4. End-to-end `FluidsPresentation` lifecycle with `pe_render.Keeper` + `pe_render.plugin_frame_layout`
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let frame_bgl = pe_render.plugin_frame_layout(mut k.dev)?
+    let pres = FluidsPresentation {}
+    assert !pres.has_heterogeneous()
+    assert pres.attach_svt1_with_layout(mut k, frame_bgl, svt_bytes.view_of(), 16u32, 16u32, cfg) is .Ok(_)
+    assert pres.has_heterogeneous()
+    assert pres.check() is .Ok(_)
+    pe_plugin.RenderPlugin.prepare(rp, mut pres.active[0u64], mut k.dev, sim, frame)?
+    let enc_p = pe_gpu_abi.CommandEncoder.new()
+    pres.active[0u64].encode_with_frame(.PreCompute, mut enc_p, pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 64u32, height: 32u32, origin: pe_math.Vec3.zero()
+    }, .None)?
+    let _ = k.submit(enc_p)?
+    assert pres.active[0u64].passes_encoded == 3u64
+    pres.clear_svt1(mut k)
+    assert !pres.has_heterogeneous()
+}

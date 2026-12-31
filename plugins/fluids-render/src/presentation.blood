@@ -1,0 +1,500 @@
+namespace pe_fluids_render
+
+/// Per-renderer state. No buffers or textures are allocated until the game
+/// exposes a visible fluid, and only one view advances a given tick. The programs
+/// can come before (`prepare_next_program`), because the card's compiler needs long for them.
+pub struct FluidsPresentation {
+    programs: FluidsPrograms = FluidsPrograms {}
+    pub active: Vec<FluidsRenderInst> = []
+    hetero_standalone: Option<HeterogeneousGpu> = .None
+    first_error: Option<str> = .None
+    stepped: bool = false
+    manual_svt: bool = false
+    auto_svt_asset_digest: str = ""
+    auto_svt_region_id: u32 = 0u32
+    auto_svt_tick: u32 = 0xffff_ffffu32
+}
+
+priv fn FluidsPresentation.retire_standalone(mut p: FluidsPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut p.hetero_standalone, Option<HeterogeneousGpu>.None) is .Some(h) {
+        h.retire_all(mut d)
+    }
+}
+
+priv fn FluidsPresentation.update_standalone_volume(
+    mut p: FluidsPresentation,
+    mut d: pe_gpu_abi.GpuDevice,
+    svt: pe_fluids.RuntimeSvtVolume,
+    iw: u32,
+    ih: u32,
+    cfg: pe_fluids.FluidsHeteroConfig,
+) -> Result<(), str> {
+    if std.mem.replace(mut p.hetero_standalone, Option<HeterogeneousGpu>.None) is .Some(taken) {
+        let hg = move taken
+        if hg.img_width == iw && hg.img_height == ih {
+            let updated = hg.update_volume_in_place(mut d, svt) catch {
+                e => {
+                    hg.retire_all(mut d)
+                    return .Err("hetero update in place: ${e}")
+                }
+            }
+            if updated {
+                p.hetero_standalone = .Some(move hg)
+                return .Ok(())
+            }
+        }
+        hg.retire_all(mut d)
+    }
+    p.programs.make_volumes(mut d) catch { e => return .Err("create hetero gpu: ${e}") }
+    let hg = HeterogeneousGpu.new(mut d, svt, iw, ih, cfg, p.programs.hetero) catch {
+        e => return .Err("create hetero gpu: ${e}")
+    }
+    p.hetero_standalone = .Some(move hg)
+    .Ok(())
+}
+
+priv fn FluidsPresentation.sync_auto_svt_standalone(
+    mut p: FluidsPresentation,
+    mut d: pe_gpu_abi.GpuDevice,
+    iw: u32,
+    ih: u32,
+    picture: pe_render.Picture,
+    sim_opt: Option<view pe_fluids.FluidsState>,
+) -> Result<(), str> {
+    if p.manual_svt { return .Ok(()) }
+    // 1. Prefer authored `.svt1` sparse volume blobs carried in `picture.scenery.gas`.
+    let gas_map: view pe_codec.SortedMap<Vec<u8>> = picture.scenery.gas
+    for i in 0u64..gas_map.len() {
+        if gas_map.val_at_view(i) is .Some(raw) {
+            let slice = raw.view_of()
+            if bytes_start_with_svt1(slice) {
+                let dig = pe_codec.digest(slice)
+                if dig != p.auto_svt_asset_digest || !(p.hetero_standalone is .Some(_)) {
+                    let svt = pe_fluids.RuntimeSvtVolume.decode_svt1(slice)?
+                    p.update_standalone_volume(mut d, svt, iw, ih, pe_fluids.FluidsHeteroConfig.default())?
+                    p.auto_svt_asset_digest = move dig
+                    p.auto_svt_region_id = 0u32
+                    p.auto_svt_tick = 0xffff_ffffu32
+                }
+                return .Ok(())
+            }
+        }
+    }
+
+    // 2. Otherwise auto-attach/update from the first active `SOLVER_GAS3D` FluidRegion.
+    if sim_opt is .Some(sim) {
+        for ri in 0u64..sim.regions.len() {
+            let reg: view pe_fluids.FluidRegion = sim.regions[ri]
+            if reg.domain.solver != pe_fluids.SOLVER_GAS3D { continue }
+            let has_smoke = for ci in 0u64..reg.cells.len() {
+                let c = reg.cells[ci]
+                if c.solid == 0.0f32 && (c.d > 1.0e-4f32 || c.h > 1.0e-4f32) { break true }
+            } else { false }
+            if !has_smoke { continue }
+            if !(p.hetero_standalone is .Some(_)) || p.auto_svt_region_id != reg.domain.id || p.auto_svt_tick != sim.tick {
+                let svt = pe_fluids.RuntimeSvtVolume.from_gas_region(reg)
+                if svt.header.brick_count > 0u32 {
+                    p.update_standalone_volume(mut d, svt, iw, ih, pe_fluids.FluidsHeteroConfig.default())?
+                    p.auto_svt_region_id = reg.domain.id
+                    p.auto_svt_tick = sim.tick
+                    p.auto_svt_asset_digest = ""
+                }
+            }
+            return .Ok(())
+        }
+    }
+
+    // 3. No auto SVT1 source remains; retire standalone volume cleanly.
+    if !p.auto_svt_asset_digest.is_empty() || p.auto_svt_region_id != 0u32 {
+        p.retire_standalone(mut d)
+        p.auto_svt_asset_digest = ""
+        p.auto_svt_region_id = 0u32
+        p.auto_svt_tick = 0xffff_ffffu32
+    }
+    .Ok(())
+}
+
+priv fn bytes_start_with_svt1(raw: [u8]) -> bool {
+    raw.len() >= 68u64
+        && raw[0u64] == pe_fluids.SVT1_MAGIC[0u64]
+        && raw[1u64] == pe_fluids.SVT1_MAGIC[1u64]
+        && raw[2u64] == pe_fluids.SVT1_MAGIC[2u64]
+        && raw[3u64] == pe_fluids.SVT1_MAGIC[3u64]
+}
+
+/// Whether `picture.scenery.gas` carries an authored `SVT1` sparse volume asset blob.
+pub fn FluidsPresentation.picture_has_svt1(picture: pe_render.Picture) -> bool {
+    let gas_map: view pe_codec.SortedMap<Vec<u8>> = picture.scenery.gas
+    for i in 0u64..gas_map.len() {
+        if gas_map.val_at_view(i) is .Some(raw) {
+            if bytes_start_with_svt1(raw.view_of()) { return true }
+        }
+    }
+    false
+}
+
+priv fn FluidsPresentation.sync_auto_svt(
+    mut p: FluidsPresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    picture: pe_render.Picture,
+    sim_opt: Option<view pe_fluids.FluidsState>,
+) -> Result<(), str> {
+    if p.manual_svt || p.active.is_empty() { return .Ok(()) }
+    let iw = if painter.drawn[0u64] > 0u32 { painter.drawn[0u64] } else { 1u32 }
+    let ih = if painter.drawn[1u64] > 0u32 { painter.drawn[1u64] } else { 1u32 }
+
+    // 1. Prefer authored `.svt1` sparse volume blobs carried in `picture.scenery.gas`.
+    let gas_map: view pe_codec.SortedMap<Vec<u8>> = picture.scenery.gas
+    for i in 0u64..gas_map.len() {
+        if gas_map.val_at_view(i) is .Some(raw) {
+            let slice = raw.view_of()
+            if bytes_start_with_svt1(slice) {
+                let dig = pe_codec.digest(slice)
+                if dig != p.auto_svt_asset_digest || !p.has_heterogeneous() {
+                    p.active[0u64].attach_svt1(mut k.dev, slice, iw, ih, pe_fluids.FluidsHeteroConfig.default())?
+                    p.auto_svt_asset_digest = move dig
+                    p.auto_svt_region_id = 0u32
+                    p.auto_svt_tick = 0xffff_ffffu32
+                }
+                return .Ok(())
+            }
+        }
+    }
+
+    // 2. Otherwise auto-attach/update from the first active `SOLVER_GAS3D` FluidRegion.
+    if sim_opt is .Some(sim) {
+        for ri in 0u64..sim.regions.len() {
+            let reg: view pe_fluids.FluidRegion = sim.regions[ri]
+            if reg.domain.solver != pe_fluids.SOLVER_GAS3D { continue }
+            let has_smoke = for ci in 0u64..reg.cells.len() {
+                let c = reg.cells[ci]
+                if c.solid == 0.0f32 && (c.d > 1.0e-4f32 || c.h > 1.0e-4f32) { break true }
+            } else { false }
+            if !has_smoke { continue }
+            if !p.has_heterogeneous() || p.auto_svt_region_id != reg.domain.id || p.auto_svt_tick != sim.tick {
+                let svt = pe_fluids.RuntimeSvtVolume.from_gas_region(reg)
+                if svt.header.brick_count > 0u32 {
+                    p.active[0u64].update_svt1_volume(mut k.dev, svt, iw, ih, pe_fluids.FluidsHeteroConfig.default())?
+                    p.auto_svt_region_id = reg.domain.id
+                    p.auto_svt_tick = sim.tick
+                    p.auto_svt_asset_digest = ""
+                }
+            }
+            return .Ok(())
+        }
+    }
+
+    // 3. No auto SVT1 source remains; retire auto-attached volume cleanly.
+    if !p.auto_svt_asset_digest.is_empty() || p.auto_svt_region_id != 0u32 {
+        p.active[0u64].clear_svt1(mut k.dev)
+        p.auto_svt_asset_digest = ""
+        p.auto_svt_region_id = 0u32
+        p.auto_svt_tick = 0xffff_ffffu32
+    }
+    .Ok(())
+}
+
+priv fn FluidsPresentation.prepare_standalone_hetero(
+    mut p: FluidsPresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    picture: pe_render.Picture,
+    sim_opt: Option<view pe_fluids.FluidsState>,
+    restart: bool,
+) -> Result<(), str> {
+    let iw = if painter.drawn[0u64] > 0u32 { painter.drawn[0u64] } else { 1u32 }
+    let ih = if painter.drawn[1u64] > 0u32 { painter.drawn[1u64] } else { 1u32 }
+    let was_empty = !(p.hetero_standalone is .Some(_))
+    p.sync_auto_svt_standalone(mut k.dev, iw, ih, picture, sim_opt)?
+    if std.mem.replace(mut p.hetero_standalone, Option<HeterogeneousGpu>.None) is .Some(taken) {
+        let hg = move taken
+        let frame = painter.frame_view(picture, was_empty || restart)
+        let sync_res: Result<(), pe_plugin.PluginError> = try hg.sync_from_frame(mut k.dev, frame)
+        p.hetero_standalone = .Some(move hg)
+        if sync_res is .Err(why) { return .Err("prepare fluids hetero: ${why}") }
+    }
+    .Ok(())
+}
+
+pub fn FluidsPresentation.prepare(
+    mut p: FluidsPresentation, mut k: pe_render.Keeper, painter: pe_render.Painter,
+    picture: pe_render.Picture, sim: pe_fluids.FluidsState, alpha: f32, restart: bool = false,
+) -> Result<(), str> {
+    p.first_error = .None
+    p.stepped = false
+    if !sim.has_detail_active && !sim.has_coarse_visible && p.active.is_empty() {
+        return p.prepare_standalone_hetero(mut k, painter, picture, .Some(sim), restart)
+    }
+    p.retire_standalone(mut k.dev)
+    let fresh = p.active.is_empty()
+    if fresh {
+        let inst = FluidsRenderInst.new_with_frame_layout(mut k.dev, painter.plugin_frame_layout(), p.programs) catch {
+            why => return .Err("create fluids: ${why}")
+        }
+        p.active.push(move inst)
+    }
+    let plugin = FluidsRenderPlugin {}
+    pe_plugin.RenderPlugin.resize(plugin, mut p.active[0u64], mut k.dev, painter.drawn[0u64], painter.drawn[1u64]) catch {
+        why => return .Err("resize fluids: ${why}")
+    }
+    p.sync_auto_svt(mut k, painter, picture, .Some(sim))?
+    let frame = painter.frame_view(picture, fresh || restart)
+    frame.tick = sim.tick
+    frame.alpha = alpha
+    frame.restart = fresh || restart
+    pe_plugin.RenderPlugin.prepare(plugin, mut p.active[0u64], mut k.dev, sim, frame) catch {
+        why => return .Err("prepare fluids: ${why}")
+    }
+    .Ok(())
+}
+
+/// Has one more group of programs made for `fluids`, or for the `smoke` of a gas, that may come later.
+/// Whether one was missing.
+pub fn FluidsPresentation.prepare_next_program(
+    mut p: FluidsPresentation, mut k: pe_render.Keeper, painter: pe_render.Painter, fluids: bool, smoke: bool,
+) -> Result<bool, str> {
+    let layout = painter.plugin_frame_layout()
+    let made = if p.active.is_empty() {
+        try p.programs.prepare_next(mut k.dev, layout, fluids, smoke)
+    } else {
+        try p.active[0u64].programs.prepare_next(mut k.dev, layout, fluids, smoke)
+    }
+    match made {
+        .Ok(missing) => .Ok(missing)
+        .Err(why) => .Err("prepare the programs of fluids: ${why}")
+    }
+}
+
+/// Prepares heterogeneous `SVT1` volume rendering (either from an authored `.svt1` asset in
+/// `picture.scenery.gas` or an explicitly attached `RuntimeSvtVolume`) even when no `FluidsState`
+/// simulation plugin is active. Allocates zero coarse/detail water resources when standalone.
+pub fn FluidsPresentation.prepare_hetero(
+    mut p: FluidsPresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    picture: pe_render.Picture,
+    restart: bool = false,
+) -> Result<(), str> {
+    p.first_error = .None
+    p.stepped = false
+    let has_asset = FluidsPresentation.picture_has_svt1(picture)
+    if !has_asset && !p.has_heterogeneous() { return .Ok(()) }
+    if p.active.is_empty() {
+        return p.prepare_standalone_hetero(mut k, painter, picture, .None, restart)
+    }
+    let plugin = FluidsRenderPlugin {}
+    pe_plugin.RenderPlugin.resize(plugin, mut p.active[0u64], mut k.dev, painter.drawn[0u64], painter.drawn[1u64]) catch {
+        why => return .Err("resize fluids: ${why}")
+    }
+    p.sync_auto_svt(mut k, painter, picture, .None)?
+    let frame = painter.frame_view(picture, restart)
+    p.active[0u64].sync_hetero_from_frame(mut k.dev, frame) catch {
+        why => return .Err("prepare fluids hetero: ${why}")
+    }
+    .Ok(())
+}
+
+pub fn FluidsPresentation.encode(
+    mut p: FluidsPresentation, stage: pe_plugin.RenderStage,
+    ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder,
+) {
+    if p.first_error is .Some(_) { return }
+    if p.active.is_empty() {
+        if std.mem.replace(mut p.hetero_standalone, Option<HeterogeneousGpu>.None) is .Some(taken) {
+            let hg = move taken
+            if stage == .PreCompute {
+                if !p.stepped {
+                    p.stepped = true
+                    hg.encode_precompute(mut e)
+                }
+            } else if stage == .Translucent {
+                hg.encode_translucent_composite(mut e, ctx.color_view.id)
+            }
+            p.hetero_standalone = .Some(move hg)
+        }
+        return
+    }
+    if stage == .PreCompute {
+        if p.stepped { return }
+        p.stepped = true
+    } else if stage != .Translucent { return }
+    p.active[0u64].encode_with_frame(stage, mut e, ctx.pass_ctx, .Some(ctx.frame_group), .Some(ctx.color_image.id), ctx.motion_view.id) catch {
+        why => { p.first_error = .Some("draw fluids: ${why}") }
+    }
+}
+
+/// Device-aware stage encoder binding REAL `ctx.depth_view` (`canvas.depth`) into the
+/// heterogeneous volume `.Translucent` composite pass before encoding fluids passes.
+pub fn FluidsPresentation.encode_with_device(
+    mut p: FluidsPresentation,
+    stage: pe_plugin.RenderStage,
+    ctx: pe_render.PainterStageCtx,
+    mut e: pe_gpu_abi.CommandEncoder,
+    mut d: pe_gpu_abi.GpuDevice,
+) {
+    if p.first_error is .Some(_) { return }
+    if p.active.is_empty() {
+        if std.mem.replace(mut p.hetero_standalone, Option<HeterogeneousGpu>.None) is .Some(taken) {
+            let hg = move taken
+            if stage == .PreCompute {
+                if !p.stepped {
+                    p.stepped = true
+                    hg.encode_precompute(mut e)
+                }
+            } else if stage == .Translucent {
+                let bind_res: Result<(), pe_plugin.PluginError> = if ctx.depth_view.id != 0u32 {
+                    try hg.bind_composite_depth(mut d, ctx.depth_view.id, .Some(ctx.depth_view.lease))
+                } else {
+                    .Ok(())
+                }
+                match bind_res {
+                    .Ok(_) => hg.encode_translucent_composite(mut e, ctx.color_view.id)
+                    .Err(why) => { p.first_error = .Some("bind fluids hetero depth: ${why}") }
+                }
+            }
+            p.hetero_standalone = .Some(move hg)
+        }
+        return
+    }
+    if stage == .Translucent && p.active[0u64].has_hetero_active && ctx.depth_view.id != 0u32 {
+        p.active[0u64].bind_hetero_depth(mut d, ctx.depth_view.id, .Some(ctx.depth_view.lease)) catch {
+            why => { p.first_error = .Some("bind fluids hetero depth: ${why}"); return }
+        }
+    }
+    p.encode(stage, ctx, mut e)
+}
+
+pub fn FluidsPresentation.check(p: FluidsPresentation) -> Result<(), str> {
+    if p.first_error is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Run the pre-compute stage without drawing or touching the color targets.
+/// A screenshot, film and clip must advance through the exact same grid ticks.
+pub fn FluidsPresentation.advance(mut p: FluidsPresentation, mut k: pe_render.Keeper, picture: pe_render.Picture) -> Result<(), str> {
+    if p.active.is_empty() || p.stepped { return .Ok(()) }
+    p.stepped = true
+    let e = pe_gpu_abi.CommandEncoder.new()
+    p.active[0u64].encode_with_frame(.PreCompute, mut e, pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: picture.lens.width, height: picture.lens.height,
+        origin: pe_math.Vec3.zero()
+    }, .None) catch { why => return .Err("advance fluids: ${why}") }
+    let _ = k.submit(e) catch { why => return .Err("submit fluids: ${why}") }
+    .Ok(())
+}
+
+/// Decodes and attaches a NanoVDB-class `SVT1` sparse volume into `FluidsPresentation`
+/// using an explicit core `@group(0)` plugin frame layout.
+pub fn FluidsPresentation.attach_svt1_with_layout(
+    mut p: FluidsPresentation,
+    mut k: pe_render.Keeper,
+    frame_bgl: pe_gpu_abi.BindGroupLayout,
+    svt_bytes: [u8],
+    img_width: u32 = 0u32,
+    img_height: u32 = 0u32,
+    cfg: pe_fluids.FluidsHeteroConfig = pe_fluids.FluidsHeteroConfig.default(),
+) -> Result<(), str> {
+    if p.active.is_empty() {
+        let inst = FluidsRenderInst.new_with_frame_layout(mut k.dev, frame_bgl) catch {
+            why => return .Err("create fluids: ${why}")
+        }
+        p.active.push(move inst)
+    }
+    p.active[0u64].attach_svt1(mut k.dev, svt_bytes, img_width, img_height, cfg)?
+    p.manual_svt = true
+    p.auto_svt_asset_digest = ""
+    p.auto_svt_region_id = 0u32
+    .Ok(())
+}
+
+/// Decodes and attaches a NanoVDB-class `SVT1` sparse volume into `FluidsPresentation`
+/// for real-time heterogeneous GPU multi-scatter volume shadows, Deep Opacity Maps,
+/// and Planck blackbody fire emission.
+pub fn FluidsPresentation.attach_svt1(
+    mut p: FluidsPresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    svt_bytes: [u8],
+    img_width: u32 = 0u32,
+    img_height: u32 = 0u32,
+    cfg: pe_fluids.FluidsHeteroConfig = pe_fluids.FluidsHeteroConfig.default(),
+) -> Result<(), str> {
+    p.attach_svt1_with_layout(mut k, painter.plugin_frame_layout(), svt_bytes, img_width, img_height, cfg)
+}
+
+/// Attaches a decoded `RuntimeSvtVolume` (from `SVT1` or `RuntimeSvtVolume.from_gas_region`).
+pub fn FluidsPresentation.attach_svt1_volume(
+    mut p: FluidsPresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    svt: pe_fluids.RuntimeSvtVolume,
+    img_width: u32 = 0u32,
+    img_height: u32 = 0u32,
+    cfg: pe_fluids.FluidsHeteroConfig = pe_fluids.FluidsHeteroConfig.default(),
+) -> Result<(), str> {
+    if p.active.is_empty() {
+        let inst = FluidsRenderInst.new_with_frame_layout(mut k.dev, painter.plugin_frame_layout()) catch {
+            why => return .Err("create fluids: ${why}")
+        }
+        p.active.push(move inst)
+    }
+    p.active[0u64].attach_svt1_volume(mut k.dev, svt, img_width, img_height, cfg)?
+    p.manual_svt = true
+    p.auto_svt_asset_digest = ""
+    p.auto_svt_region_id = 0u32
+    .Ok(())
+}
+
+/// Retires all standalone heterogeneous volume resources (and clears `inst.hetero` if active).
+pub fn FluidsPresentation.retire_all(mut p: FluidsPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    p.retire_standalone(mut d)
+    if !p.active.is_empty() {
+        p.active[0u64].clear_svt1(mut d)
+        if p.active[0u64].programs.hetero.take() is .Some(made) { made.retire(mut d) }
+    }
+    // They can be the same ones as those of the live fluid. Giving a thing back twice does nothing.
+    if p.programs.hetero.take() is .Some(made) { made.retire(mut d) }
+    p.manual_svt = false
+    p.auto_svt_asset_digest = ""
+    p.auto_svt_region_id = 0u32
+    p.auto_svt_tick = 0xffff_ffffu32
+    p.first_error = .None
+}
+
+/// Retires any active heterogeneous `SVT1` sparse volume resources on `FluidsPresentation`.
+pub fn FluidsPresentation.clear_svt1(mut p: FluidsPresentation, mut k: pe_render.Keeper) {
+    p.retire_all(mut k.dev)
+}
+
+/// Whether `FluidsPresentation` currently has an active heterogeneous `SVT1` volume bound.
+pub fn FluidsPresentation.has_heterogeneous(p: FluidsPresentation) -> bool {
+    if p.hetero_standalone is .Some(_) { return true }
+    !p.active.is_empty() && p.active[0u64].has_hetero_active && p.active[0u64].has_heterogeneous_gpu()
+}
+
+/// Exposes the heterogeneous volume Deep Opacity Map (`world_shadow_buf`) when active.
+pub fn FluidsPresentation.hetero_world_shadow_buffer(p: FluidsPresentation) -> Option<pe_gpu_abi.Buffer> {
+    if p.hetero_standalone is .Some(h) { return .Some(h.world_shadow_buffer()) }
+    if p.active.is_empty() { return .None }
+    p.active[0u64].hetero_world_shadow_buffer()
+}
+
+/// Exposes a ready-to-bind `BindGroupEntry` for `h.world_shadow_buf` at `binding`.
+pub fn FluidsPresentation.hetero_world_shadow_bind_entry(
+    p: FluidsPresentation,
+    binding: u32,
+) -> Option<pe_gpu_abi.BindGroupEntry> {
+    if p.hetero_standalone is .Some(h) { return .Some(h.world_shadow_bind_entry(binding)) }
+    if p.active.is_empty() { return .None }
+    p.active[0u64].hetero_world_shadow_bind_entry(binding)
+}
+
+/// Total `.Translucent` heterogeneous composite passes encoded on this presentation.
+pub fn FluidsPresentation.hetero_composite_passes(p: FluidsPresentation) -> u64 {
+    if p.hetero_standalone is .Some(h) { return h.composite_passes }
+    if !p.active.is_empty() {
+        if p.active[0u64].hetero is .Some(h) { return h.composite_passes }
+    }
+    0u64
+}
