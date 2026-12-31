@@ -1,0 +1,107 @@
+/// Sliders of a recipe model.
+namespace pe_modeler
+
+priv fn slider_names(set: MeshSet) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in set.rig.morphs { for t in row.targets { out.push("${row.node}:${t.name}") } }
+    out
+}
+priv fn stored_names(lab: ModelerLab, id: str) -> Vec<str> {
+    match stored_set(lab, id) { .Some(set) => slider_names(set), .None => ["no model"] }
+}
+priv fn stored_set(lab: ModelerLab, id: str) -> Option<MeshSet> {
+    let .Some(native) = lab.blobs.get_cloned("${lab.asset_digest(id)}.model") else { return .None }
+    let file = art.ModelFile.read(native) catch { _ => { return .None } }
+    .Some(mesh_set_from_model_file(file, 0, true))
+}
+
+test "a recipe with morphs becomes a model with sliders that a rebuild keeps" {
+    let lab = ModelerLab.new()
+    let made = lab.call_json("model.build", r#"{"id":"arm","source":"SLIDER_ARM","morphs":{"heavy":{"bulk":1.3},"lean":{"bulk":0.8}}}"#)
+    let .Some(.List { items: rows }) = made.get_view("morphs") else { assert false; return }
+    assert rows.len() == 2 && text_arg(rows[0], "name") == .Some("heavy")
+    for i in 0u64..rows.len() { let r = rows[i]; assert f64_arg(r, "moves", 0.0) > 0.005 && f64_arg(r, "off", 1.0) < 0.002 && r.get_view("folded") is .None }
+
+    // Only the arm has them, and they reach the shape that the recipe makes with these values.
+    let .Some(set) = stored_set(lab, "arm") else { assert false; return }
+    assert slider_names(set) == ["0:heavy", "0:lean"]
+    let _ = lab.call_json("model.build", r#"{"id":"big","source":"SLIDER_ARM","params":{"bulk":1.3},"views":[]}"#)
+    let far = |s: MeshSet, slider: Option<u64>| -> f64 {
+        let most = 0.0f64
+        for p in s.pieces {
+            if p.node != .Some(0) { continue }
+            for v in 0u64..p.positions.len() {
+                let z = p.positions[v].z
+                if slider is .Some(k) { z += p.morphs[k].positions[v][2].to_f64() }
+                most = std.num.max(most, z)
+            }
+        }
+        most
+    }
+    let .Some(big) = stored_set(lab, "big") else { assert false; return }
+    let goal = far(big, .None)
+    assert std.f64.abs(far(set, .Some(0)) - goal) < 0.001 && goal > far(set, .None) + 0.005 && far(set, .Some(1)) < far(set, .None) - 0.005
+
+    // A build that says nothing about them keeps them, and `false` lets go of them.
+    let head = lab.head.clone()
+    let _ = lab.call_json("model.build", r#"{"id":"arm","views":[]}"#)
+    assert lab.head == head
+    let _ = lab.call_json("model.build", r#"{"id":"arm","params":{"bulk":1.05},"views":[]}"#)
+    assert stored_names(lab, "arm") == ["0:heavy", "0:lean"]
+    let out = lab.call_json("model.export", r#"{"id":"arm","path":"dist/arm.glb"}"#)
+    let .Some(bytes) = lab.blobs.get_cloned("${j_str(out, "digest")}.glb") else { assert false; return }
+    let document = std.text.from_utf8_lossy(bytes[20..20 + art.read_u32_le(bytes, 12).to_u64()])
+    assert document.contains("\"targets\"") && document.contains("\"heavy\"")
+    let _ = lab.call_json("model.build", r#"{"id":"arm","morphs":false,"views":[]}"#)
+    assert stored_names(lab, "arm").is_empty()
+}
+
+test "a morph that cannot be made is refused by its name" {
+    let lab = ModelerLab.new()
+    for (args, want) in [
+        (r#"{"heavy":{"bulg":1.3}}"#, "bulk"), (r#"{"heavy":{}}"#, "heavy"), (r#"{"heavy":1.3}"#, "heavy"), (r#"["heavy"]"#, "object")
+        (r#"{"heavy":{"bulk":9}}"#, "heavy")
+    ] {
+        match lab.call_raw("model.build", "{\"id\":\"arm\",\"source\":\"SLIDER_ARM\",\"views\":[],\"morphs\":$args}") {
+            .Err(.Refused { message, .. }) => { assert message.contains(want) }
+            _ => { assert false }
+        }
+    }
+    // Other boards are other parts, which no slider can bring.
+    match lab.call_raw("model.build", r#"{"id":"post","source":"VARIED_POST","views":[],"morphs":{"more":{"boards":5}}}"#) {
+        .Err(.Refused { code, message, .. }) => { assert code == "bad_morphs" && message.contains("board_3") }
+        _ => { assert false }
+    }
+}
+
+test "fur and the cheaper levels go along with a slider" {
+    let lab = ModelerLab.new()
+    let made = lab.call_json("model.build", r#"{"id":"pet","source":"SLIDER_FUR","morphs":{"fat":{"bulk":1.3}},"views":[]}"#)
+    assert made.get_view("morphs") is .Some(_)
+    let .Some(native) = lab.blobs.get_cloned("${lab.asset_digest("pet")}.model") else { assert false; return }
+    let file = art.ModelFile.read(native) catch { _ => { assert false; return } }
+    for level in 0u64..3 {
+        let set = mesh_set_from_model_file(file, level, true)
+        assert slider_names(set) == ["0:fat"]
+        let (reach, most) = (0.0f64, 0.0f64)
+        for p in set.pieces {
+            assert p.morphs.len() == 1 && p.morphs[0].positions.len() == p.positions.len()
+            for v in 0u64..p.positions.len() {
+                reach = std.num.max(reach, p.positions[v].x)
+                most = std.num.max(most, p.positions[v].x + p.morphs[0].positions[v][0].to_f64())
+            }
+        }
+        // The far ball grows from 8 to 10.4 centimetres.
+        assert most > reach + 0.015 && most < reach + 0.035
+    }
+    // Every strand moves as one: its card keeps its size.
+    let set = mesh_set_from_model_file(file, 0, true)
+    let fur = set.pieces[set.pieces.len() - 1]
+    assert fur.material_name == "fur.coat"
+    for t in fur.triangles {
+        for k in [1u64, 2] {
+            let (a, b) = (fur.morphs[0].positions[t[0].to_u64()], fur.morphs[0].positions[t[k].to_u64()])
+            for i in 0u64..3 { assert std.f32.abs(a[i] - b[i]) < 1.0e-4f32 }
+        }
+    }
+}

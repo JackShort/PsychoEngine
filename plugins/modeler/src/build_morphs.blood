@@ -1,0 +1,164 @@
+/// `morphs` of `model.build`: sliders of a recipe model. Each is the recipe with other values for some of its
+/// parameters, kept as a move of the model's own points. A game sets them by name, as those of `model.mesh`.
+namespace pe_modeler
+
+priv const MOST_MORPHS: u64 = 64
+
+/// The recipe of a slider with its own values.
+struct MorphDoc { name: str, doc: recipe.Doc }
+
+priv fn bad_morphs(message: str, fix: str = "morphs: {\"heavy\": {\"bulk\": 1.12}}") -> pe_plugin.PluginError {
+    explained(kernel.Fault.new("bad_morphs", message).with_fix(fix))
+}
+
+/// The sliders that a model gets: the ones of the call, or else the ones that it has.
+fn morphs_asked(
+    args: std.json.Value, before: Option<Record>, params: Map<str, recipe.DocParam>,
+) -> Map<str, Map<str, std.json.Value>> fails { pe_plugin.PluginError } {
+    let out = match before { .Some(r) => r.morphs.clone(), .None => Map.new<str, Map<str, std.json.Value>>() }
+    match args.get_view("morphs") {
+        .None => {}
+        .Some(.Null) => {}
+        .Some(.Bool { value }) => { if !value { out.clear() } }
+        .Some(.Object { keys, values }) => {
+            out.clear()
+            for i in 0u64..keys.len() {
+                let .Object { keys: names, values: own } = values[i] else { fail bad_morphs("Morph `${keys[i]}` needs an object with the parameters that it changes.") }
+                let row = Map.new<str, std.json.Value>()
+                for j in 0u64..names.len() { row.insert(names[j].clone(), own[j].clone()) }
+                out.insert(keys[i].clone(), move row)
+            }
+        }
+        .Some(_) => fail bad_morphs("`morphs` is an object with a name for each slider and the parameters that it changes.")
+    }
+    if out.len() > MOST_MORPHS { fail bad_morphs("A recipe model has at most $MOST_MORPHS morphs, not ${out.len()}.") }
+    for i in 0u64..out.len() {
+        let name = out.keys_view()[i]
+        let row = out.values_view()[i]
+        if name.is_empty() || name.len() > 256 { fail bad_morphs("A morph needs a name from 1 to 256 bytes.") }
+        if row.is_empty() { fail bad_morphs("Morph `$name` changes no parameter, so it would move nothing.") }
+        for p in row.keys_view() {
+            if params.contains(p) { continue }
+            let known = [k.clone() for k in params.keys_view()]
+            let list = if known.is_empty() { "It has none." } else { "It has ${std.text.join(known, ", ")}." }
+            fail bad_morphs("Morph `$name` changes `$p`, which is no parameter of the recipe. $list", "Add param(\"$p\", …) to the recipe, or send `morphs` again without it.")
+        }
+    }
+    out
+}
+
+/// The recipe once more for each slider. Everything that a build asks the host for comes first.
+fn morph_docs(
+    mut ctx: pe_plugin.AuthorCtx, rec: Record, only: [str],
+) -> Vec<MorphDoc> fails { pe_plugin.PluginError } {
+    let out: Vec<MorphDoc> = []
+    for i in 0u64..rec.morphs.len() {
+        let name = rec.morphs.keys_view()[i]
+        let row = rec.morphs.values_view()[i]
+        let params = rec.params.clone()
+        for j in 0u64..row.len() { params.insert(row.keys_view()[j].clone(), row.values_view()[j].clone()) }
+        let read = read_with_kept(mut ctx, rec.source, params, rec.kept, rec.images, rec.libraries) catch { e => fail of_morph(name, e) }
+        let doc = read.doc.clone()
+        if !only.is_empty() { doc = extract(doc, [p.clone() for p in only]) catch { e => fail of_morph(name, explained(e)) } }
+        if rec.quality == "draft" { draft_geometry(mut doc) }
+        out.push(MorphDoc { name: name.clone(), doc: move doc })
+    }
+    out
+}
+
+/// A refusal that names the slider which it is about. One that waits for the host stays as it is.
+priv fn of_morph(name: str, e: pe_plugin.PluginError) -> pe_plugin.PluginError {
+    if e is .Refused { code, message, details } { return pe_plugin.refused(code, "Morph `$name`: $message", details) }
+    e.clone()
+}
+
+/// Make the sliders of a model.
+fn add_morphs(mut model: kernel.Model, docs: [MorphDoc], mut cache: kernel.eval.Cache) fails { pe_plugin.PluginError } {
+    let rest = model.rest()
+    let made: Vec<kernel.morph.Morph> = []
+    for d in docs {
+        let (other, _) = kernel.eval.evaluate(d.doc, mut cache) catch { e => fail of_morph(d.name, explained(e)) }
+        let there = other.rest()
+        let place = Map.new<str, u64>()
+        for j in 0u64..other.parts.len() { place.insert(other.parts[j].name.clone(), j) }
+        for p in model.parts {
+            if place.remove(p.name) is .None { fail of_morph(d.name, bad_morphs("With its values the recipe makes no `${p.name}`, and a morph only moves what is there.", "Keep the same parts for all values.")) }
+        }
+        for p in other.parts {
+            if place.contains(p.name) { fail of_morph(d.name, bad_morphs("With its values the recipe makes `${p.name}`, which the model does not have.", "Keep the same parts for all values.")) }
+        }
+        let parts: Vec<Option<kernel.morph.Move>> = []
+        for i in 0u64..model.parts.len() {
+            let p = model.parts[i]
+            let j = for k in 0u64..other.parts.len() { if other.parts[k].name == p.name { break k } } else { i }
+            let shift = there[j].translation - rest[i].translation
+            if p.solid.is_empty() || (p.digest == other.parts[j].digest && DVec3.length(shift) < 1.0e-9) { parts.push(.None); continue }
+            let way = kernel.morph.follow(p.solid, other.parts[j].solid, shift)
+            parts.push(if way.most < 1.0e-6 { .None } else { .Some(move way) })
+        }
+        made.push(kernel.morph.Morph { name: d.name.clone(), parts: move parts })
+    }
+    model.morphs = move made
+}
+
+/// The model with one slider at full weight, for a picture.
+priv fn moved_model(model: kernel.Model, m: kernel.morph.Morph) -> kernel.Model {
+    let out = model.clone()
+    for i in 0u64..out.parts.len() {
+        if m.parts[i] is .Some(way) { for p in 0u64..way.by.len() { out.parts[i].solid.points[p] = out.parts[i].solid.points[p] + way.by[p] } }
+    }
+    out
+}
+
+/// What the answer says about the sliders, and a sheet with each of them at full weight beside the model.
+fn morph_report(
+    mut ctx: pe_plugin.AuthorCtx, id: str, model: kernel.Model, rec: Record, draw: bool,
+    mut out: Fields, mut notices: Vec<str>, mut previews: Vec<str>, mut thumbs: Vec<str>,
+) fails { pe_plugin.PluginError } {
+    if model.morphs.is_empty() { return }
+    let size = kernel.max(rec.size[0], kernel.max(rec.size[1], rec.size[2]))
+    let rows: Vec<str> = []
+    for m in model.morphs {
+        let (most, off, folded) = (0.0f64, 0.0f64, 0u64)
+        for p in m.parts { if p is .Some(way) {
+            most = kernel.max(most, way.most)
+            off = kernel.max(off, way.off)
+            folded += way.folded
+        } }
+        let row = Fields.new()
+        row.put("name", m.name)
+        row.put("params", rec.morphs.get_cloned(m.name) ?? Map.new<str, std.json.Value>())
+        row.put("moves", tidy(most))
+        row.put("off", tidy(off))
+        if folded > 0 { row.put("folded", folded) }
+        rows.push(row.text())
+        if most == 0.0 { notices.push("Morph `${m.name}` moves nothing: its values make the same shape.") }
+        else if off > kernel.max(0.01 * size, 0.1 * most) || folded > 0 {
+            let turned = if folded > 0 { ", and $folded triangles turn over" } else { "" }
+            notices.push("Morph `${m.name}` ends up to ${kernel.fixed(off * 1000.0, 1)} mm from the shape that its values make$turned. A slider moves the points that are there and cannot add any. Choose values closer to the model's own, or give the model more triangles there.")
+        }
+    }
+    out.raw("morphs", "[${std.text.join(rows, ",")}]")
+    if !draw { return }
+    let count = std.num.min(model.morphs.len(), 11)
+    let edge = if count <= 3 { 480u32 } else { 360u32 }
+    let whole: Option<kernel.Bounds> = model.bounds()
+    let shown: Vec<kernel.Model> = []
+    for i in 0u64..count {
+        let one = moved_model(model, model.morphs[i])
+        if one.bounds() is .Some(b) { whole = .Some(match whole { .Some(w) => kernel.Bounds { min: kernel.min3(w.min, b.min), max: kernel.max3(w.max, b.max) }, .None => b }) }
+        shown.push(move one)
+    }
+    let marks: Vec<kernel.check.Finding> = []
+    let tile = |m: kernel.Model, name: str| -> Picture {
+        let shot = PreviewShot.named("hero")
+        shot.label = name.clone()
+        if whole is .Some(w) { shot.focus_point = .Some(w.center()); shot.focus_size = .Some(DVec3.length(w.size())) }
+        render_model_tile(m, shot, edge, edge, marks)
+    }
+    let tiles: Vec<Picture> = [tile(model, id)]
+    for i in 0u64..count { tiles.push(tile(shown[i], model.morphs[i].name)) }
+    let (_, path, thumb) = keep_preview_picture(mut ctx, picture_grid(tiles, grid_columns(tiles.len())), "$id and its morphs")
+    previews.push(path)
+    thumbs.push(thumb)
+}

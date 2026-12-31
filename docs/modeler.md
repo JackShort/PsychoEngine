@@ -40,6 +40,7 @@ Read `pe guide model` for the way to work and `pe guide "model api"` for every f
 | `restore` | Bring one part back from an earlier revision. |
 | `place` | Put the model in the scene with working physics. |
 | `variants` | Make this many more models from the recipe, up to 24. An object takes `count`, `seed`, `prefabs` and `body`. `true` makes the stored ones anew. |
+| `morphs` | Sliders for the model: a name for each, with the parameters that it changes. They stay until the next `morphs`. `false` removes them. |
 | `quality` | `draft`, `standard`, `high` or `ultra`. Limits textures to 512, 1024, 2048 or 4096 pixels and sets how much detail the distant version keeps. |
 | `strict` | Refuse to save a model that has a problem. |
 | `author`, `license`, `distribute` | The asset's rights. A new model belongs to the session's actor and may be distributed. A rebuild keeps what was set. |
@@ -172,6 +173,16 @@ let mossy = param_flag("mossy", true, vary: true)
 `model.build {id: "boulder", variants: 6}` saves `boulder` and `boulder_v1` to `boulder_v6`, each an ordinary recipe model with its own values, and shows all of them in one picture at the same scale. The values come from the `seed`, spread evenly over their ranges, and the first ones stay the same when more are asked for. The shapes of all are made before any textures, so a value that breaks the model is found early.
 
 The scene gets a prefab for each, with its colliders as one fixed body. `spawnPrefab` in a [placement graph](geometry.md#composable-pcg-graphs-geometrypcg) takes them as `prefabs` and chooses one for each point. Everything happens while authoring: a game holds ordinary models and entities. A later build without `variants` leaves them as they are and says so. Building with fewer leaves the surplus models in the project.
+
+## Morphs
+
+`model.build {id: "arm", morphs: {lean: {bulk: 0.8}, heavy: {bulk: 1.25}}}` gives one model sliders between forms of its recipe. For each name the recipe runs once more with those values, and [`follow`](../packages/kernel/src/morph/follow.blood) finds where every point of the model goes:
+
+- Two solids with the same triangles go from point to point.
+- Otherwise both are cut into regions along edges sharper than 50 degrees. Each point walks in eight steps with the surface between the two signed distances, inside its own region. Points on a rim go to the rim between the same two regions.
+- On free forms neighbours then even out their moves along the surface, so no triangle shrinks to nothing.
+
+Normals turn as the faces around them do. The result fills the same morph targets as those of `model.mesh`, so levels, export and games need nothing new. `off` and `folded` in the answer measure how well a slider reaches its shape.
 
 ## Inspect
 

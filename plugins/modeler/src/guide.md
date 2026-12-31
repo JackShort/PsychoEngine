@@ -21,6 +21,7 @@ Make a model with `model.build`, then check its shape, dimensions and materials 
 - `place: {"as": "chair_1", "at": [0, 0, 2], "turn": 90}` puts it in the scene with colliders and working joints. The height in `at` counts from the ground there, also on terrain from `terrain.build`. Grass of the ground stays out of its floor by a `Clearing` component. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `"clip": "walk"`.
 - `update: true` moves a model to the newest version of the libraries it uses.
 - `variants: 6` makes six more models from the recipe, with other values for the parameters that may vary, and a prefab for each: guide `model variants`.
+- `morphs: {"heavy": {"bulk": 1.2}}` gives the model a slider that a game can move, from other values of its parameters: guide `model morphs`.
 - `quality`: `draft`, `standard`, `high` or `ultra` textures. `draft` also leaves out the fine bumps of `displace`, so rough models rebuild faster. It stays until you name another.
 - `ms` in the answer says where the time went. Most of a large model goes to `textures` and `levels`. Both are kept with the project while the shapes, masks and level settings stay, so a build that only changes colours is quick, also from a new command. Settle the shapes with `quality: "draft"` or `only` first.
 
@@ -413,6 +414,30 @@ pub fn model() needs { Recipe } {
 ```
 
 - Copies of one model share its mesh and textures, and each variant has its own. Four to eight are enough for a field: turned and scaled, nobody finds the same one twice.
+
+## morphs
+
+One sculpt can carry its lean, its heavy and its flexed form as sliders, which a game moves while it runs. The recipe needs nothing new: a slider is a name with other values for its parameters.
+
+```venom
+pub fn model() needs { Recipe } {
+    let bulk = param("bulk", 1.0, min: 0.6, max: 1.5)
+    let bone = capsule(0.035, 0.3)
+    let belly = ellipsoid(0.08 * bulk, 0.17, 0.08 * bulk).center_at([0.0, 0.02, 0.022 * bulk])
+    part("arm", blend([bone, belly], 0.012, cell: 0.004).on(ground()), material: material("skin", .Skin))
+    budget(held: true)
+}
+```
+
+```json
+{"name": "model.build", "args": {"base": "r_…", "id": "arm", "path": "recipes/arm.venom", "morphs": {"lean": {"bulk": 0.8}, "heavy": {"bulk": 1.25}}, "requestKey": "arm-1"}}
+```
+
+- **What happens**: the build runs the recipe once more for each name and moves the model's own points onto that shape. The triangles, materials, bones and seams stay as they are, and every cheaper level gets the sliders too. Hair of a `coat` goes where its skin goes.
+- **In a game** they are ordinary morph targets of the part, as those of `model.mesh`: 0 is the model, 1 the other values. Several add up, so judge two together before a game mixes them.
+- **They stay** until a build says `morphs` again, also after a change of the recipe. `morphs: false` lets go of them. Variants get the same ones.
+- **What the answer says**: `moves` is how far the furthest point goes and `off` how far the result is from the shape that these values make, both in metres. `folded` counts triangles that turned over. A picture shows the model and each slider at 1.
+- **What a slider cannot do**: add triangles, parts, holes or fingers. Every part must exist for all values. Where a muscle rises out of nothing, give the model enough triangles there, or choose the middle form as the model and make both ends sliders.
 
 ## layers
 
