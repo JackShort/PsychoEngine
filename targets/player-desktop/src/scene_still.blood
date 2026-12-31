@@ -9,6 +9,9 @@ struct StillSkin {
     host: pe_deformer.DeformerHost = pe_deformer.DeformerHost.new()
     ml: pe_deformer.MlDeformerBridge = pe_deformer.MlDeformerBridge.new()
     // #endif pe-deformer
+    // #if pe-displacement
+    finer: pe_displacement.DisplacementState = pe_displacement.DisplacementState.dormant()
+    // #endif pe-displacement
 }
 
 fn StillSkin.draw(
@@ -22,6 +25,13 @@ fn StillSkin.draw(
             settle, lens)
     }
     // #endif pe-deformer
+    // #if pe-displacement
+    if scene.painter.has_refine() {
+        return skin.draw_staged(mut k, mut scene, a, alpha,
+            { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            settle, lens)
+    }
+    // #endif pe-displacement
     if settle { return scene.settle(mut k, a) }
     scene.draw_lens(mut k, a, alpha, lens, lens is .Some(_))
 }
@@ -32,6 +42,17 @@ fn StillSkin.draw_staged(
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
     settle: bool = false, lens: Option<world.Lens> = .None,
 ) -> Result<gpu.Fence, str> {
+    // #if pe-displacement
+    skin.finer.check()?
+    let finer = std.mem.replace(mut skin.finer, pe_displacement.DisplacementState.dormant())
+    defer { skin.finer = move finer }
+    // #endif pe-displacement
+    let stages = |stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice| {
+        on_stage(stage, ctx, mut e, mut d)
+        // #if pe-displacement
+        finer.encode_stage(stage, ctx, mut e, mut d)
+        // #endif pe-displacement
+    }
     // #if pe-deformer
     if !scene.motion.deformer_opt_ins.is_empty() {
         let seen = lens ?? a.camera.interpolated(a.previous_camera, if settle { 1.0f32 } else { pe_math.f32_clamp(alpha, 0.0f32, 1.0f32) })
@@ -40,18 +61,19 @@ fn StillSkin.draw_staged(
         let dispatched = skin.host.dispatch_count
         defer { scene.note_dq_deform_updates(skin.host.dispatch_count - dispatched) }
         if settle {
-            return scene.draw_single_with_stages_deformed(mut k, a, alpha, true, on_stage,
+            return scene.draw_single_with_stages_deformed(mut k, a, alpha, true, stages,
                 { mut live: pe_render.LivingModels, mut card: pe_render.Keeper =>
                     skin.host.enqueue_vertex_jobs(mut live, mut card)
                 }, false)
         }
-        return scene.draw_with_stages_deformed(mut k, a, alpha, on_stage,
+        return scene.draw_with_stages_deformed(mut k, a, alpha, stages,
             { mut live: pe_render.LivingModels, mut card: pe_render.Keeper =>
                 skin.host.enqueue_vertex_jobs(mut live, mut card)
             }, lens, lens is .Some(_), false, false)
     }
     // #endif pe-deformer
-    scene.draw_with_stages(mut k, a, alpha, on_stage, lens, lens is .Some(_), false, false)
+    if settle { return scene.draw_single_with_stages(mut k, a, alpha, true, stages, false) }
+    scene.draw_with_stages(mut k, a, alpha, stages, lens, lens is .Some(_), false, false)
 }
 
 /// Most pictures that a still waits for finer triangles and maps. Nobody sees them.
@@ -133,8 +155,12 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     // #if pe-deformer
     discover_skin_streams = pack.project.plugin_enabled("deformer")
     // #endif pe-deformer
+    let refine = Option<pe_render.RefineRoom>.None
+    // #if pe-displacement
+    refine = pe_displacement.room_for(pack.project, true)
+    // #endif pe-displacement
     let s = pe_stage.RunningScene.open(mut keeper, move pack, a, pe_stage.SceneOptions {
-        discover_skin_streams
+        discover_skin_streams, refine
         // #if pe-sdf
         mesh_patches
         // #endif pe-sdf

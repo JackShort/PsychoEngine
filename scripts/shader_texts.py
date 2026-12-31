@@ -229,7 +229,7 @@ def material_library():
                               what="What every material of a game may call, all of it named `oe_…`, from", how="")
 
 
-SPLIT_PLUGINS = ("destruction", "ocean", "path-tracer", "ray-tracing")
+SPLIT_PLUGINS = ("destruction", "displacement", "ocean", "path-tracer", "ray-tracing")
 INLINE_PLUGINS = ("ui", "vsm")
 # Plugins that embed their shaders with the comments: the folder, the pattern of the files, what the
 # name of a folder in it becomes, and the list of all files if the generator writes one.
