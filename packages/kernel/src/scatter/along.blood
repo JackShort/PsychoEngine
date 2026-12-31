@@ -1,0 +1,106 @@
+/// Places in even steps along edges.
+namespace kernel.scatter
+
+/// Two places nearer than this share of a step are one. Rows that meet in a corner share its place.
+priv const SAME: f64 = 0.25
+
+priv fn spots_along(bed: Bed, places: recipe.ScatterPlaces, seed: u64) -> Vec<Spot> fails { kernel.Fault } {
+    let .Along { edges, every, count, face, inset, margin, slide } = places else { return [] }
+    let ground = bed.ground
+    let solid = ground.solid
+    let chains = kernel.edges.select(solid, edges)?
+    let faces: Option<Vec<u32>> = if face is .Some(name) { .Some([i.to_u32() for i in kernel.surfaces_named(solid, .Some(name.clone()), "stand pieces on")?]) } else { .None }
+    let (deep, dice) = (inset ?? 0.0, kernel.coat.dice_of(seed ^ 0xa10a6))
+    let out: Vec<Spot> = []
+    let (beside, short) = (false, false)
+    for c in chains {
+        let line = Line.of(solid, c)
+        let left = match faces { .Some(list) => list.contains(c.surfaces[0]), .None => true }
+        if faces is .Some(list) { if !left && !list.contains(c.surfaces[1]) { continue } }
+        beside = true
+        let (at, step) = steps(line.long(), c.closed, every, count, margin)
+        if at.is_empty() { short = true }
+        if out.len() + at.len() > kernel.place.MAX_COPIES { fail too_many(out.len() + at.len(), every) }
+        let before = out.len()
+        for x in at {
+            let moved = x + (kernel.coat.chance(mut dice) * 2.0 - 1.0) * (slide ?? 0.0)
+            let own = if c.closed { kernel.rem_euclid(moved, line.long()) } else { kernel.clamp(moved, 0.0, line.long()) }
+            let .Some(s) = line.spot(ground, c, own, if faces is .Some(_) { .Some(left) } else { .None }, deep) else { short = true; continue }
+            // A row never takes its own places away, however far they slid.
+            let taken = for k in 0..before { if kernel.distance(out[k].point, s.point) < step * SAME && DVec3.dot(out[k].normal, s.normal) > 0.0 { break true } } else { false }
+            if !taken { out.push(s) }
+        }
+    }
+    if !beside {
+        fail kernel.Fault.new("scatter_nowhere", "None of these edges borders on `${face ?? ""}`, so no piece can stand on it there. They are ${labels(solid, chains)}.")
+            .with_fix("Name a face on one side of the edges, or leave `face` out.")
+    }
+    if out.is_empty() {
+        fail kernel.Fault.new("scatter_nowhere", if short { "The pieces find no place: the edges are too short, or the face too narrow, for this margin and inset." } else { "The pieces find no place along these edges." })
+            .with_fix("Use a smaller `margin` or `inset`.")
+    }
+    out
+}
+priv fn labels(solid: kernel.Solid, chains: [kernel.edges.Chain]) -> str {
+    let names = [c.label(solid) for c in chains]
+    names.sort()
+    names.dedup()
+    let more = names.len()
+    names.truncate(8)
+    "${std.text.join(names, "; ")}${if more > 8 { "; and ${more - 8} more" } else { "" }}"
+}
+
+/// Where the pieces stand along an edge of this length, and the step between them.
+@deterministic
+priv fn steps(long: f64, closed: bool, every: Option<f64>, count: Option<u32>, margin: Option<f64>) -> (Vec<f64>, f64) {
+    let told = |over: f64| -> f64 { match count { .Some(n) => n.to_f64(), .None => kernel.max(kernel.round(over / (every ?? long)), 1.0) } }
+    if closed || margin is .None {
+        let n = told(long)
+        let step = long / n
+        // Half a step from the ends, so that the next edge goes on in the same rhythm.
+        return ([(i.to_f64() + 0.5) * step for i in 0..n.to_u64()], step)
+    }
+    let edge = margin ?? 0.0
+    let inner = long - edge * 2.0
+    if inner < 0.0 { return ([], long) }
+    let n = if count is .Some(_) { told(inner) } else { told(inner) + 1.0 }
+    if n < 2.0 || inner < 1.0e-9 { return ([long / 2.0], long) }
+    let step = inner / (n - 1.0)
+    ([edge + i.to_f64() * step for i in 0..n.to_u64()], step)
+}
+
+/// A chain of edges as a line to walk along.
+priv struct Line {
+    points: Vec<DVec3>
+    until: Vec<f64>
+}
+@deterministic
+priv fn Line.of(solid: kernel.Solid, c: kernel.edges.Chain) -> Line {
+    let points = [solid.points[i.to_u64()] for i in c.points()]
+    if c.closed { points.push(points[0]) }
+    let until: Vec<f64> = [0.0]
+    for i in 1..points.len() { until.push(until[i - 1] + kernel.distance(points[i - 1], points[i])) }
+    Line { points: move points, until: move until }
+}
+@inline @deterministic
+priv fn Line.long(l: Line) -> f64 { l.until[l.until.len() - 1] }
+
+/// The place `x` metres along the line, on the edge itself or `deep` metres into the face on its left or
+/// right. None where the face is too narrow for that.
+priv fn Line.spot(l: Line, ground: kernel.coat.Ground, c: kernel.edges.Chain, x: f64, left: Option<bool>, deep: f64) -> Option<Spot> {
+    let i = std.num.clamp(std.slice.partition_point(l.until, |u: f64| -> bool { u <= x }), 1u64, l.points.len() - 1)
+    let part = l.until[i] - l.until[i - 1]
+    let p = kernel.lerp(l.points[i - 1], l.points[i], if part > 0.0 { (x - l.until[i - 1]) / part } else { 0.0 })
+    let along = kernel.unit_or_zero(l.points[i] - l.points[i - 1])
+    let e = c.edges[i - 1]
+    let (nl, nr) = (ground.normal(ground.root(e.left, p)), ground.normal(ground.root(e.right, p)))
+    // The left triangle runs along the edge and the right one against it, so these look into each.
+    let (into_left, into_right) = (DVec3.cross(nl, along), DVec3.cross(along, nr))
+    let .Some(on_left) = left else { return .Some(Spot { point: p, normal: kernel.normalize_or(nl + nr, nl), back: .Some(into_left) }) }
+    let (n, into) = if on_left { (nl, into_left) } else { (nr, into_right) }
+    if deep <= 0.0 { return .Some(Spot { point: p, normal: n, back: .Some(into) }) }
+    let .Some(seen) = ground.nearest(p + kernel.unit_or_zero(into) * deep) else { return .None }
+    let own = c.surfaces[if on_left { 0u64 } else { 1u64 }]
+    if ground.solid.owner[seen.root.triangle.to_u64()] != own { return .None }
+    .Some(Spot { point: seen.at, normal: ground.normal(seen.root), back: .Some(into) })
+}

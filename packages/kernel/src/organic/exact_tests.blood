@@ -1,0 +1,225 @@
+/// What the formulas of plain shapes promise, and what growing, rounding, filling and warping do.
+namespace kernel.organic
+
+/// Run operations one after another, each written as JSON with single quotes, and give the last shape.
+priv fn made_by(steps: [str]) -> kernel.Shape {
+    let pool: Vec<kernel.Shape> = []
+    for text in steps {
+        let .Some(op) = (try std.json.decode<recipe.Op>(text.replace("'", "\""))).ok() else {
+            assert text == "an operation that can be read"
+            return kernel.Shape.empty()
+        }
+        match try kernel.run(op, pool.view_of()) {
+            .Ok(m) => pool.push(m.shape.clone())
+            .Err(e) => { assert e.display() == text; return kernel.Shape.empty() }
+        }
+    }
+    pool[pool.len() - 1].clone()
+}
+priv fn fault_of(steps: [str], last: str) -> str {
+    let pool: Vec<kernel.Shape> = [made_by(steps)]
+    let .Some(op) = (try std.json.decode<recipe.Op>(last.replace("'", "\""))).ok() else { return "unread" }
+    match try kernel.run(op, pool.view_of()) { .Ok(_) => "it worked", .Err(e) => e.code.clone() }
+}
+priv fn solid_by(steps: [str]) -> kernel.Solid { made_by(steps).solid.clone() }
+/// The same with one more step.
+priv fn solid_after(steps: [str], last: str) -> kernel.Solid {
+    let all: Vec<str> = [s.clone() for s in steps]
+    all.push(last.clone())
+    solid_by(all)
+}
+priv const BALL: str = "{'op':'sphere','radius':0.05}"
+priv const TURNED: str = "{'op':'transform','of':0,'rotate':[25,40,-70],'moveBy':[0.03,-0.02,0.05]}"
+
+test "a formula gives the distance that a fine mesh has" {
+    for one in [
+        "{'op':'box','size':[0.3,0.1,0.2],'segments':32}", "{'op':'box','size':[0.3,0.12,0.2],'round':0.03,'segments':48}", "{'op':'sphere','radius':0.1,'segments':256}"
+        "{'op':'cylinder','radius':0.1,'height':0.15,'segments':256}", "{'op':'cylinder','radius':0.1,'top':0.03,'height':0.15,'axis':'x','segments':256}"
+        "{'op':'cylinder','radius':0.1,'top':0,'height':0.2,'axis':'z','segments':256}", "{'op':'capsule','radius':0.05,'height':0.3,'axis':'z','segments':256}"
+        "{'op':'torus','radius':0.1,'tube':0.03,'axis':'x','segments':256}"
+    ] {
+        let shape = made_by([one.clone(), TURNED])
+        assert shape.exact.len() == 1
+        compare(shape, 4.0e-5)
+    }
+    // Drawn out to three different lengths, and a round column to an egg shaped one, which has no formula.
+    let egg = made_by(["{'op':'sphere','radius':0.1,'segments':256}", "{'op':'transform','of':0,'scale':[1,0.4,1.7]}", "{'op':'transform','of':1,'rotate':[10,20,30]}"])
+    assert egg.exact.len() == 1
+    compare(egg, 8.0e-5)
+    assert made_by(["{'op':'cylinder','radius':0.1,'height':0.2}", "{'op':'transform','of':0,'scale':[1,1,1.5]}"]).exact.is_empty()
+    assert made_by(["{'op':'cylinder','radius':0.1,'height':0.2}", "{'op':'transform','of':0,'scale':[2,1,2]}"]).exact.len() == 1
+    // A turned egg that is drawn out again is a slanted one.
+    assert made_by(["{'op':'box','size':[0.1,0.2,0.3]}", "{'op':'transform','of':0,'rotate':[0,30,0]}", "{'op':'transform','of':1,'scale':[2,1,1]}"]).exact.is_empty()
+}
+/// Distances, directions and boxes against those of its mesh.
+priv fn compare(shape: kernel.Shape, off: f64) {
+    let (exact, body) = (Source.of(shape), kernel.check.Body.new(shape.solid))
+    let .Some(b) = exact.bounds(shape.solid) else { assert shape.solid.is_empty() == false; return }
+    let .Some(own) = shape.solid.bounds() else { return }
+    assert kernel.distance(b.min, own.min) < 5.0 * off && kernel.distance(b.max, own.max) < 5.0 * off
+    let count = 0u64
+    for i in 0u64..400u64 {
+        let t = i.to_f64() + 0.5
+        let share = DVec3.new(std.f64.fract(t * 0.8191725134), std.f64.fract(t * 0.6710436067), std.f64.fract(t * 0.5497004779))
+        let p = b.min - DVec3.splat(0.05) + share * (b.size() + DVec3.splat(0.1))
+        let .Some(s) = exact.sample(p, NONE) else { assert count == 1000; return }
+        let .Some(n) = body.nearest(p, kernel.INFINITY) else { assert count == 1000; return }
+        assert std.f64.abs(s.distance - n.signed) < off
+        assert std.f64.abs(s.normal.length() - 1.0) < 1.0e-9
+        // Walking back along the direction ends on the surface.
+        let .Some(there) = exact.sample(p - s.normal * s.distance, NONE) else { return }
+        assert std.f64.abs(there.distance) < 1.0e-9
+        if s.distance < 0.0 { count += 1 }
+    }
+    assert count > 10
+}
+
+test "copies keep their formulas and changes lose them" {
+    assert made_by([BALL, "{'op':'transform','of':0,'moveBy':[0.2,0,0]}", "{'op':'mirror','of':1,'axis':'x'}"]).exact.len() == 2
+    assert made_by([BALL, "{'op':'array','of':0,'layout':{'kind':'line','count':5,'step':[0.2,0,0]}}"]).exact.len() == 5
+    // Those that overlap are joined, and the distance inside is no longer that of the nearest.
+    assert made_by([BALL, "{'op':'array','of':0,'layout':{'kind':'line','count':5,'step':[0.05,0,0]}}"]).exact.is_empty()
+    assert made_by([BALL, "{'op':'paint','of':0,'material':2}", "{'op':'rename','of':1,'name':'nose'}"]).exact.len() == 1
+    assert made_by([BALL, "{'op':'twist','of':0,'axis':'y','angle':10}"]).exact.is_empty()
+    assert made_by([BALL, "{'op':'reduce','of':0,'triangles':40}"]).exact.is_empty()
+}
+
+test "a cone with four sides stays a pyramid" {
+    assert made_by(["{'op':'cylinder','radius':0.1,'top':0.02,'height':0.1,'segments':4}"]).exact.is_empty()
+    assert made_by(["{'op':'cylinder','radius':0.1,'top':0.02,'height':0.1,'segments':5}"]).exact.len() == 1
+    assert made_by(["{'op':'box','size':[0.1,0.1,0.1],'round':0.02,'segments':1}"]).exact.is_empty()
+    let s = solid_by(["{'op':'cylinder','radius':0.1,'height':0.1,'segments':4}", "{'op':'blend','items':[0],'radius':0.01}"])
+    // Its square base has two thirds of the area of the circle around it.
+    assert is_right(s) && std.f64.abs(s.volume() / (0.02 * 0.1) - 1.0) < 0.02
+}
+test "a blend of coarse balls is round and keeps names" {
+    let s = solid_by(["{'op':'sphere','radius':0.1,'segments':8}", "{'op':'paint','of':0,'material':3}", "{'op':'rename','of':1,'name':'body'}", "{'op':'blend','items':[2],'radius':0.02}"])
+    assert is_right(s) && s.surfaces.len() == 1 && s.surfaces[0].name == "body.side" && s.surfaces[0].material == .Some(3)
+    for p in s.points { assert std.f64.abs(p.length() - 0.1) < 1.0e-5 }
+}
+
+/// A head with a nose and an ear, each with its own radius.
+priv fn head(more: str) -> kernel.Solid {
+    solid_by([
+        "{'op':'sphere','radius':0.1}", "{'op':'sphere','radius':0.03}", "{'op':'transform','of':1,'moveBy':[0,0,-0.105]}", "{'op':'sphere','radius':0.04}"
+        "{'op':'transform','of':3,'moveBy':[0.1,0.04,0]}", "{'op':'blend','items':[0,2,4],'radius':0.03,'cell':0.004$more}"
+    ])
+}
+test "every shape of a blend may have a radius of its own" {
+    let (soft, same) = (head(""), head(",'radii':[0.03,0.03,0.03]"))
+    assert same_solid(soft, same)
+    let crisp = head(",'radii':[0.03,0.004,0.03]")
+    assert is_right(crisp) && crisp.volume() < soft.volume() * 0.9995
+    // The nose has the tight seam, and the ear is as soft as it was.
+    let (a, b) = (kernel.check.Body.new(soft), kernel.check.Body.new(crisp))
+    let (nose, ear) = (0.0f64, 0.0f64)
+    for p in soft.points {
+        let .Some(n) = b.nearest(p, kernel.INFINITY) else { return }
+        if p.z < -0.06 && p.x < 0.05 { nose = kernel.max(nose, std.f64.abs(n.signed)) }
+        if p.x > 0.07 { ear = kernel.max(ear, std.f64.abs(n.signed)) }
+    }
+    assert nose > 0.003 && ear < 0.0004 && !a.nodes.is_empty()
+    assert fault_of(["{'op':'sphere','radius':0.1}"], "{'op':'blend','items':[0],'radius':0.03,'radii':[0.1,0.2]}") == "blend_radii"
+    assert fault_of(["{'op':'sphere','radius':0.1}"], "{'op':'blend','items':[0],'radius':0.03,'radii':[-0.1]}") == "blend_radius"
+}
+test "what is taken away may have a rim of its own" {
+    let bowl = |more: str| -> kernel.Solid {
+        solid_by(["{'op':'box','size':[0.3,0.1,0.3]}", "{'op':'sphere','radius':0.06}", "{'op':'transform','of':1,'moveBy':[0,0.05,0]}", "{'op':'blend','items':[0],'minus':[2],'radius':0.02,'cell':0.005$more}"])
+    }
+    let sharp = 0.009 - 2.0 / 3.0 * PI * 0.06 * 0.06 * 0.06
+    let (soft, tight) = (bowl(""), bowl(",'minusRadius':0.002"))
+    assert is_right(soft) && is_right(tight) && soft.volume() < tight.volume() && tight.volume() < sharp * 1.001 && tight.volume() > sharp * 0.999
+}
+
+test "a box grows round and shrinks sharp" {
+    let (a, b, c) = (0.3f64, 0.1f64, 0.2f64)
+    let round = |a: f64, b: f64, c: f64, r: f64| -> f64 { a * b * c + 2.0 * r * (a * b + b * c + c * a) + PI * r * r * (a + b + c) + 4.0 / 3.0 * PI * r * r * r }
+    let grown = solid_by(["{'op':'box','size':[0.3,0.1,0.2]}", "{'op':'inflate','of':0,'by':0.02}"])
+    assert is_right(grown) && std.f64.abs(grown.volume() / round(a, b, c, 0.02) - 1.0) < 0.002
+    let less = solid_by(["{'op':'box','size':[0.3,0.1,0.2]}", "{'op':'inflate','of':0,'by':-0.02}"])
+    assert is_right(less) && std.f64.abs(less.volume() / (0.26 * 0.06 * 0.16) - 1.0) < 0.001
+    // The names of the sides come along.
+    assert less.surfaces.len() == 6
+    let softer = solid_by(["{'op':'box','size':[0.3,0.1,0.2]}", "{'op':'soften','of':0,'outer':0.02,'inner':0.02}"])
+    assert is_right(softer) && std.f64.abs(softer.volume() / round(a - 0.04, b - 0.04, c - 0.04, 0.02) - 1.0) < 0.004
+    let .Some(size) = softer.bounds() else { return }
+    assert kernel.distance(size.size(), DVec3.new(a, b, c)) < 1.0e-3
+    // The same from triangles alone, without the formula of the box.
+    let mesh = solid_by(["{'op':'box','size':[0.3,0.1,0.2]}", "{'op':'slice','of':0,'point':[0,0,0.05],'normal':[0,0,-1]}", "{'op':'soften','of':1,'outer':0.02,'inner':0}"])
+    assert is_right(mesh) && std.f64.abs(mesh.volume() / round(a - 0.04, b - 0.04, 0.15 - 0.04, 0.02) - 1.0) < 0.004
+}
+test "inner and outer corners round on their own" {
+    // Two boxes that make a step.
+    let step = ["{'op':'box','size':[0.4,0.1,0.2]}", "{'op':'box','size':[0.2,0.2,0.2]}", "{'op':'transform','of':1,'moveBy':[-0.1,0.05,0]}", "{'op':'union','items':[0,2]}"]
+    let whole = 0.4 * 0.1 * 0.2 + 0.2 * 0.1 * 0.2
+    let corner = (1.0 - PI / 4.0) * 0.02 * 0.02 * 0.2
+    let filled = solid_after(step, "{'op':'soften','of':3,'outer':0,'inner':0.02}")
+    // Four straight pieces for a quarter turn leave out up to 8 % of what fills it.
+    assert is_right(filled) && std.f64.abs((filled.volume() - whole) / corner - 1.0) < 0.08
+    let rounded = solid_after(step, "{'op':'soften','of':3,'outer':0.02,'inner':0}")
+    assert is_right(rounded) && rounded.volume() < whole - 4.0 * corner
+}
+test "growing and rounding refuse what would lose a part" {
+    let plate = ["{'op':'box','size':[0.3,0.02,0.3]}"]
+    assert fault_of(plate, "{'op':'inflate','of':0,'by':-0.01}") == "inflate_too_deep"
+    assert fault_of(plate, "{'op':'inflate','of':0,'by':0}") == "inflate_by"
+    assert fault_of(plate, "{'op':'soften','of':0,'outer':0.02,'inner':0}") == "soften_too_thin"
+    assert fault_of(plate, "{'op':'soften','of':0,'outer':0,'inner':0}") == "soften_radius"
+    assert fault_of(plate, "{'op':'inflate','of':0,'by':0.01,'cell':0.00001}") == "blend_too_fine"
+    let holed = ["{'op':'box','size':[0.3,0.05,0.3]}", "{'op':'cylinder','radius':0.005,'height':0.1}", "{'op':'cut','from':0,'tools':[1]}"]
+    assert fault_of(holed, "{'op':'soften','of':0,'outer':0.01,'inner':0.01}") == "soften_fills"
+    let open = solid_after(holed, "{'op':'soften','of':2,'outer':0.002,'inner':0.002,'cell':0.001}")
+    assert is_right(open)
+}
+
+test "a lattice fills a block evenly" {
+    for (kind, share) in [("gyroid", 3.09f64), ("diamond", 3.84), ("bubbles", 2.35)] {
+        let s = solid_by(["{'op':'box','size':[0.09,0.06,0.06]}", "{'op':'paint','of':0,'material':5}", "{'op':'lattice','of':1,'kind':'$kind','size':0.03,'wall':0.003}"])
+        assert is_right(s) && s.shells().len() == 1
+        assert std.f64.abs(s.volume() / (0.09 * 0.06 * 0.06) / (share * 0.1) - 1.0) < 0.08
+        let .Some(b) = s.bounds() else { return }
+        assert kernel.distance(b.size(), DVec3.new(0.09, 0.06, 0.06)) < 2.0e-3
+        let seen = false
+        for x in s.surfaces { if x.name == "lattice" && x.material == .Some(5) { seen = true } }
+        assert seen && s.surfaces.len() == 7
+    }
+    for kind in ["bars", "braces"] {
+        let s = solid_by(["{'op':'cylinder','radius':0.04,'height':0.08}", "{'op':'lattice','of':0,'kind':'$kind','size':0.02,'wall':0.004}"])
+        assert is_right(s) && s.volume() < 0.3 * PI * 0.04 * 0.04 * 0.08
+    }
+    let block = ["{'op':'box','size':[0.1,0.1,0.1]}"]
+    assert fault_of(block, "{'op':'lattice','of':0,'kind':'gyroid','size':0.02,'wall':0.01}") == "lattice_solid"
+    assert fault_of(block, "{'op':'lattice','of':0,'kind':'gyroid','size':0.002,'wall':0.0002}") == "lattice_too_fine"
+    assert fault_of(block, "{'op':'lattice','of':0,'kind':'gyroid','size':0,'wall':0.01}") == "lattice_size"
+}
+
+test "warping bends a box without folding it" {
+    let bent = |seed: u32| -> kernel.Solid { solid_by(["{'op':'box','size':[0.4,0.2,0.3]}", "{'op':'warp','of':0,'by':0.02,'size':0.1,'seed':$seed}"]) }
+    let s = bent(1)
+    assert is_right(s) && s.surfaces.len() == 6 && s.shells().len() == 1
+    assert pairs(s.points, s.triangles).is_empty()
+    assert std.f64.abs(s.volume() / 0.024 - 1.0) < 0.1 && s.volume() != 0.024
+    let .Some(b) = s.bounds() else { return }
+    let far = kernel.max3(kernel.abs3(b.max), kernel.abs3(b.min)) - DVec3.new(0.2, 0.1, 0.15)
+    assert kernel.max_element(far) <= 0.0201 && kernel.max_element(far) > 0.002
+    assert same_solid(s, bent(1)) && !same_solid(s, bent(2))
+    assert fault_of(["{'op':'box','size':[0.4,0.2,0.3]}"], "{'op':'warp','of':0,'by':0.05,'size':0.1}") == "warp_steep"
+    assert fault_of(["{'op':'box','size':[4,2,3]}"], "{'op':'warp','of':0,'by':0.001,'size':0.01}") == "warp_too_fine"
+}
+
+test "slivers go without opening the mesh" {
+    // Two boxes in a step, grown: points along the inner crease land on the same spot.
+    let s = solid_by(["{'op':'box','size':[0.4,0.1,0.2]}", "{'op':'box','size':[0.2,0.2,0.2]}", "{'op':'transform','of':1,'moveBy':[-0.1,0.05,0]}", "{'op':'union','items':[0,2]}"])
+    let source = Source.new(s)
+    let .Some(own) = source.bounds(s) else { assert s.is_empty(); return }
+    let .Some(.Some((field, grid, web))) = (try shifted(source, wider(own, 0.02), 0.02, 0.008)).ok() else { assert s.is_empty(); return }
+    let raw = web.len()
+    let grown = stepped(field, grid, move web)
+    let n = grown.solid.triangles.len()
+    assert grown.solid.closure().is_closed() && n < raw && n * 100 > raw * 98
+    for t in 0u64..n {
+        let c = grown.solid.corners(t)
+        let long = kernel.max(kernel.distance(c[0], c[1]), kernel.max(kernel.distance(c[1], c[2]), kernel.distance(c[2], c[0])))
+        assert (c[1] - c[0]).cross(c[2] - c[0]).length() > 7.9e-6 * long
+    }
+}

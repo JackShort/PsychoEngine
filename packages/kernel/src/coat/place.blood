@@ -2,9 +2,9 @@
 namespace kernel.coat
 
 /// SplitMix64, by Steele, Lea and Flood (2014).
-priv struct Dice { state: u64 }
+pub struct Dice { state: u64 }
 @overflow(wrap) @deterministic
-priv fn dice_of(seed: u64) -> Dice {
+pub fn dice_of(seed: u64) -> Dice {
     let out = Dice { state: seed * 0xD134_2543_DE82_EF95u64 }
     let _ = next_roll(mut out)
     out
@@ -19,7 +19,7 @@ priv fn next_roll(mut d: Dice) -> u64 {
 }
 /// From 0 to 1.
 @inline @deterministic
-priv fn chance(mut d: Dice) -> f64 { (next_roll(mut d) >> 11).to_f64() / 9007199254740992.0 }
+pub fn chance(mut d: Dice) -> f64 { (next_roll(mut d) >> 11).to_f64() / 9007199254740992.0 }
 @inline @deterministic
 priv fn roll_between(mut d: Dice, a: f32, b: f32) -> f32 { a + (b - a) * chance(mut d).to_f32() }
 
@@ -44,26 +44,38 @@ priv struct Field {
     area: f64
 }
 priv fn field_of(ground: Ground, move on: Vec<Area>, move bare: Vec<Area>, under: Option<DVec3>) -> Field {
-    let sum: f64 = 0.0
-    let until: Vec<f64> = Vec.with_capacity(ground.solid.triangles.len())
-    for t in 0..ground.solid.triangles.len() {
-        sum += DVec3.length(ground.solid.cross(t)) / 2.0
-        until.push(sum)
-    }
-    let out = Field { ground: ground.clone(), on: move on, bare: move bare, until: move until, under, area: sum }
-    if !(out.on.is_empty() && out.bare.is_empty() && under is .None) { out.area = sum * spots_in(out, PROBES, 0).len().to_f64() / PROBES.to_f64() }
+    let until = areas(ground.solid)
+    let all = last_of(until)
+    let out = Field { ground: ground.clone(), on: move on, bare: move bare, until: move until, under, area: all }
+    if !(out.on.is_empty() && out.bare.is_empty() && under is .None) { out.area = all * spots_in(out, PROBES, 0).len().to_f64() / PROBES.to_f64() }
     out
 }
+/// The area of the triangles up to each one and with it.
+@deterministic
+pub fn areas(solid: kernel.Solid) -> Vec<f64> {
+    let sum: f64 = 0.0
+    let until: Vec<f64> = Vec.with_capacity(solid.triangles.len())
+    for t in 0..solid.triangles.len() {
+        sum += DVec3.length(solid.cross(t)) / 2.0
+        until.push(sum)
+    }
+    until
+}
+@inline @deterministic
+pub fn last_of(until: [f64]) -> f64 { if until.is_empty() { 0.0 } else { until[until.len() - 1] } }
 /// The area of the body, covered or not.
-priv fn whole_area(f: Field) -> f64 { if f.until.is_empty() { 0.0 } else { f.until[f.until.len() - 1] } }
+priv fn whole_area(f: Field) -> f64 { last_of(f.until) }
 priv fn holds(f: Field, r: Root, p: DVec3) -> bool {
     if f.under is .Some(w) { if !(DVec3.dot(f.ground.solid.normal(r.triangle.to_u64()), w) < 0.9) { return false } }
     let inside = f.on.is_empty() || (for a in f.on { if area_holds(a, f.ground.solid, r, p) { break true } } else { false })
     inside && !(for a in f.bare { if area_holds(a, f.ground.solid, r, p) { break true } } else { false })
 }
 /// One place in each of `count` pieces of equal area, without those that stay bare.
-priv fn spots_in(f: Field, count: u64, seed: u64) -> Vec<Root> {
-    let all = whole_area(f)
+priv fn spots_in(f: Field, count: u64, seed: u64) -> Vec<Root> { spots_where(f.ground, f.until, count, seed, |r: Root, p: DVec3| -> bool { holds(f, r, p) }) }
+/// One place in each of `count` pieces of equal area, without those that `keep` refuses. `until` has the
+/// [[areas]] of the body.
+pub fn spots_where(ground: Ground, until: [f64], count: u64, seed: u64, keep: |Root, DVec3| -> bool) -> Vec<Root> {
+    let all = last_of(until)
     if all <= 0.0 || count == 0 { return [] }
     let parts: Vec<Vec<Root>> = [[] for _ in 0..(count + BATCH - 1) / BATCH]
     std.sync.SimPool.par_chunks_mut(mut parts.slice_mut(0, parts.len()), 1, |k: u64, mut slot: [Vec<Root>]| {
@@ -71,10 +83,10 @@ priv fn spots_in(f: Field, count: u64, seed: u64) -> Vec<Root> {
         for i in k * BATCH..std.num.min((k + 1) * BATCH, count) {
             let dice = dice_of(seed ^ (i << 20))
             let at = (i.to_f64() + chance(mut dice)) / count.to_f64() * all
-            let t = std.num.min(std.slice.partition_point(f.until, |u: f64| -> bool { u < at }), f.until.len() - 1)
+            let t = std.num.min(std.slice.partition_point(until, |u: f64| -> bool { u < at }), until.len() - 1)
             let (r, v) = (std.f64.sqrt(chance(mut dice)), chance(mut dice))
             let root = Root { triangle: t.to_u32(), weights: [1.0 - r, r * (1.0 - v), r * v] }
-            if holds(f, root, f.ground.point(root)) { own.push(root) }
+            if keep(root, ground.point(root)) { own.push(root) }
         }
         slot[0] = move own
     })
@@ -233,12 +245,12 @@ priv fn contour(solid: kernel.Solid, way: DVec3, at: f64) -> Vec<Vec<Step>> {
 
 /// A cube of space.
 @derive(Copy, Eq, Hash)
-priv struct Cell {
+pub struct Cell {
     x: i64
     y: i64
     z: i64
 }
-priv fn cell_of(p: DVec3, size: f64) -> Cell { Cell { x: floor_of(p.x / size), y: floor_of(p.y / size), z: floor_of(p.z / size) } }
+pub fn cell_of(p: DVec3, size: f64) -> Cell { Cell { x: floor_of(p.x / size), y: floor_of(p.y / size), z: floor_of(p.z / size) } }
 priv fn floor_of(x: f64) -> i64 { std.f64.floor(x).to_i64() }
 priv fn cell_order(a: Cell, b: Cell) -> Ordering {
     if a.x != b.x { return if a.x < b.x { .Less } else { .Greater } }

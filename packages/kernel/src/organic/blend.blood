@@ -8,21 +8,37 @@ priv const MOST_CELLS: f64 = 800000.0
 /// How far a triangle may stand off the true surface, in cells.
 priv const ERROR: f64 = 0.06
 
-/// Join `items` and remove `minus`, with every seam melted over `radius`. Both are numbers in `pool`. Every
-/// surface keeps its name and becomes free. `cell` is the size of the finest detail kept.
+/// How shapes melt into each other.
+pub struct Melting {
+    pub radius: f64
+    /// One for each shape in place of `radius`, or none. A seam takes the smaller of its two.
+    pub radii: Vec<f64>
+    /// The radius where something is removed, if it is another one.
+    pub cut: Option<f64>
+    /// The size of the finest detail kept.
+    pub cell: Option<f64>
+}
+
+/// Join `items` and remove `minus`, with every seam melted. Both are numbers in `pool`. Every surface keeps its
+/// name and becomes free.
 @deterministic
-pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], radius: f64, cell: Option<f64>) -> kernel.Solid fails { kernel.Fault } {
+pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], ask: Melting) -> kernel.Solid fails { kernel.Fault } {
     if items.len() == 0 {
         fail kernel.Fault.new("empty_input", "A blend needs at least one solid.").with_fix("pass the shapes to melt together")
     }
-    if !(radius >= 0.0 && std.f64.is_finite(radius)) {
-        fail kernel.Fault.new("blend_radius", "A blend radius must be 0 or more, not ${kernel.short(radius)}.").with_fix("0.02")
+    if !ask.radii.is_empty() && ask.radii.len() != items.len() {
+        fail kernel.Fault.new("blend_radii", "`radii` has ${ask.radii.len()} numbers for ${items.len()} shapes.").with_fix("Give one radius for each shape, in the same order.")
     }
-    if cell is .Some(c) {
-        if !(c > 0.0 && std.f64.is_finite(c)) {
-            fail kernel.Fault.new("blend_cell", "A cell must be longer than 0, not ${kernel.short(c)}.").with_fix("Leave `cell` out to size it from the shapes.")
-        }
+    let melts: Vec<f64> = if ask.radii.is_empty() { Vec.filled<f64>(items.len(), ask.radius) } else { ask.radii.clone() }
+    let cut = ask.cut ?? ask.radius
+    // The tightest seam decides how fine the cells are.
+    let radius: f64 = 0.0
+    for r in [ask.radius, cut] { sound_radius(r)? }
+    for r in melts {
+        sound_radius(r)?
+        if r > 0.0 && (radius == 0.0 || r < radius) { radius = r }
     }
+    if minus.len() > 0 && cut > 0.0 && (radius == 0.0 || cut < radius) { radius = cut }
     let all: Vec<u32> = [i for i in items]
     for i in minus { all.push(i) }
     for i in all {
@@ -31,24 +47,19 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], radius: f64, cell
         if s.is_empty() || !s.closure().is_closed() { fail kernel.Fault.new("blend_open", "Every shape in a blend must be closed and have a volume.") }
     }
     let sources: Vec<Source> = [Source.none() for _ in all]
-    each(mut sources, 1, |i: u64, mut _s: Scratch| -> Source { Source.new(pool[all[i].to_u64()].solid) })
-    let field = Field { sources: move sources, solid: items.len(), radius }
+    each(mut sources, 1, |i: u64, mut _s: Scratch| -> Source { Source.of(pool[all[i].to_u64()]) })
+    let field = Field.new(move sources, move melts, cut)
     let samples: Vec<Vec<Probe>> = [[] for _ in all]
     each(mut samples, 1, |i: u64, mut _s: Scratch| -> Vec<Probe> { probes(field.sources[i]) })
     let area = 0.0
     let around: Option<kernel.Bounds> = .None
-    for i in items {
-        let s = pool[i.to_u64()].solid
+    for i in 0..items.len() {
+        let s = pool[items[i].to_u64()].solid
         area += s.area()
-        if s.bounds() is .Some(b) { around = .Some(match around { .Some(x) => x.union(b), .None => b }) }
+        if field.sources[i].bounds(s) is .Some(b) { around = .Some(match around { .Some(x) => x.union(b), .None => b }) }
     }
     let .Some(bounds) = around else { fail kernel.Fault.new("empty_input", "The shapes have no size.") }
-    let least = kernel.max(std.f64.sqrt(area / MOST_CELLS), kernel.max_element(bounds.size()) / 4000.0)
-    let size = cell ?? kernel.max(automatic(samples, radius, area, bounds), least)
-    if size < least {
-        fail kernel.Fault.new("blend_too_fine", "A cell of ${length_text(size)} on shapes with ${kernel.fixed(area, 3)} m² of surface is over the limit of ${kernel.short(MOST_CELLS)} cells.")
-            .with_fix("cell: ${neat(least * 1.05)}, or blend fewer shapes at once")
-    }
+    let size = cell_for(ask.cell, automatic(samples, radius, area, bounds), area, bounds)?
     let name = |i: u64, triangle: u32| -> str {
         let s = pool[all[i].to_u64()].solid
         s.surfaces[s.owner[triangle.to_u64()].to_u64()].name.clone()
@@ -65,7 +76,14 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], radius: f64, cell
     let .Some(web) = Web.new(move points, move triangles) else {
         fail kernel.Fault.new("blend_broken", "The blend did not close. This is a fault in the modeler, not in the recipe.").with_fix("Change `cell` slightly.")
     }
-    let out = named(move web, pool, all, field, grid)
+    let surfaces: Vec<kernel.Surface> = []
+    // The number that every surface of every shape has in the result.
+    let number: Vec<Vec<u32>> = [take_surfaces(mut surfaces, pool[i.to_u64()].solid) for i in all]
+    let everything = Distance.everything(field)
+    let out = named<Field>(move web, move surfaces, field, grid, |p: DVec3, mut s: Scratch| -> u32 {
+        let v = read_at<Field>(field, grid, everything, p, mut s)
+        number[v.item.to_u64()][field.sources[v.item.to_u64()].surface_at(p, v.triangle).to_u64()]
+    })
     let made = kernel.check.Body.new(out)
     let gone: Vec<Vec<Probe>> = [[] for _ in all]
     each(mut gone, 1, |i: u64, mut _s: Scratch| -> Vec<Probe> { lost(field, samples[i], made, size) })
@@ -93,7 +111,7 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], radius: f64, cell
         let scratch = Scratch.new()
         let nearest = kernel.INFINITY
         for p in samples[items.len() + k] { nearest = kernel.min(nearest, Distance.at(field, p.point, solids, mut scratch).distance) }
-        if !(nearest > radius) { continue }
+        if !(nearest > cut) { continue }
         let surfaces = pool[minus[k].to_u64()].solid.surfaces
         let own = if surfaces.is_empty() { "" } else { surfaces[0].name.clone() }
         fail kernel.Fault.new("blend_missed", "`minus` shape ${k + 1} (`$own`) is ${length_text(nearest)} away from the solid, so it removes nothing.")
@@ -106,6 +124,26 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], radius: f64, cell
 priv fn median(move x: Vec<f64>) -> f64 {
     x.sort_unstable_by { a, b => unwrap.f64_total_cmp(a, b) }
     if x.is_empty() { 0.0f64 } else { x[x.len() / 2] }
+}
+@deterministic
+priv fn sound_radius(r: f64) fails { kernel.Fault } {
+    if !(r >= 0.0 && std.f64.is_finite(r)) { fail kernel.Fault.new("blend_radius", "A blend radius must be 0 or more, not ${kernel.short(r)}.").with_fix("0.02") }
+}
+/// The cell that was asked for, or a good one that is not too fine for so much surface.
+@deterministic
+priv fn cell_for(cell: Option<f64>, good: f64, area: f64, bounds: kernel.Bounds) -> f64 fails { kernel.Fault } {
+    if cell is .Some(c) {
+        if !(c > 0.0 && std.f64.is_finite(c)) {
+            fail kernel.Fault.new("blend_cell", "A cell must be longer than 0, not ${kernel.short(c)}.").with_fix("Leave `cell` out to size it from the shapes.")
+        }
+    }
+    let least = kernel.max(std.f64.sqrt(area / MOST_CELLS), kernel.max_element(bounds.size()) / 4000.0)
+    let size = cell ?? kernel.max(good, least)
+    if size < least {
+        fail kernel.Fault.new("blend_too_fine", "A cell of ${length_text(size)} on shapes with ${kernel.fixed(area, 3)} m² of surface is over the limit of ${kernel.short(MOST_CELLS)} cells.")
+            .with_fix("cell: ${neat(least * 1.05)}, or work on fewer shapes at once")
+    }
+    size
 }
 /// Two significant digits, rounded down.
 @deterministic
@@ -134,27 +172,25 @@ priv fn too_thin(name: str, thick: f64, tool: bool, size: f64, area: f64) -> ker
     kernel.Fault.new("blend_too_thin", "$what `$name` is only ${length_text(thick)} thick, and cells of ${length_text(size)} are too coarse to keep it.").with_fix(fix)
 }
 
-/// Turn the raw contour into even triangles with names and materials.
+/// Add the surfaces of a solid as free ones to a list where each stands once, and tell the number that each has
+/// there.
 @deterministic
-priv fn named(move web: Web, pool: [kernel.Shape], all: [u32], field: Field, grid: Grid) -> kernel.Solid {
-    let surfaces: Vec<kernel.Surface> = []
-    // The number that every surface of every shape has in the result.
-    let number: Vec<Vec<u32>> = []
-    for i in all {
-        let own: Vec<u32> = []
-        for x in pool[i.to_u64()].solid.surfaces {
-            let at = 0u64
-            while at < surfaces.len() && !(surfaces[at].name == x.name && surfaces[at].material == x.material) { at += 1 }
-            if at == surfaces.len() { surfaces.push(kernel.Surface { name: x.name.clone(), kind: unwrap.SurfaceKind.Free, material: x.material, grain: x.grain, crease: .None }) }
-            own.push(at.to_u32())
-        }
-        number.push(move own)
+priv fn take_surfaces(mut list: Vec<kernel.Surface>, solid: kernel.Solid) -> Vec<u32> {
+    let own: Vec<u32> = []
+    for x in solid.surfaces {
+        let at = 0u64
+        while at < list.len() && !(list[at].name == x.name && list[at].material == x.material) { at += 1 }
+        if at == list.len() { list.push(kernel.Surface { name: x.name.clone(), kind: unwrap.SurfaceKind.Free, material: x.material, grain: x.grain, crease: .None }) }
+        own.push(at.to_u32())
     }
+    own
+}
+
+/// Turn the raw contour of a field into even triangles with names and materials. `label` tells the surface at a
+/// point.
+@deterministic
+priv fn named<F: Distance>(move web: Web, move surfaces: Vec<kernel.Surface>, field: F, grid: Grid, label: |DVec3, mut Scratch| -> u32 from {}) -> kernel.Solid {
     let everything = Distance.everything(field)
-    let label = |p: DVec3, mut s: Scratch| -> u32 {
-        let v = read_at(field, grid, everything, p, mut s)
-        number[v.item.to_u64()][field.sources[v.item.to_u64()].surface(v.triangle).to_u64()]
-    }
     let paints: Vec<u64> = [paint_of(s.material) for s in surfaces]
     let mixed = false
     for i in 1..paints.len() { if paints[i] != paints[i - 1] { mixed = true } }
@@ -162,13 +198,13 @@ priv fn named(move web: Web, pool: [kernel.Shape], all: [u32], field: Field, gri
     else { hold_sharp(mut web, unwrap.CREASE, |_a: u32, _b: u32| -> bool { false }) }
     loosen(mut web)
     let wanted = Wanted { error: ERROR * grid.cell, shortest: 0.8 * grid.cell, longest: 6.0 * grid.cell, rounds: 4 }
-    remesh(mut web, wanted, |p: DVec3, mut s: Scratch| -> Place { settle_onto(field, grid, everything, p, mut s) })
-    solid_of(web, move surfaces, |p: DVec3, mut s: Scratch| -> u32 { label(p, mut s) })
+    remesh(mut web, wanted, |p: DVec3, mut s: Scratch| -> Place { settle_onto<F>(field, grid, everything, p, mut s) })
+    solid_of(web, move surfaces, label)
 }
 
-/// What the blend is at any point.
+/// What the field is at any point.
 @deterministic
-priv fn read_at(field: Field, grid: Grid, everything: [u32], p: DVec3, mut scratch: Scratch) -> Value {
+priv fn read_at<F: Distance>(field: F, grid: Grid, everything: [u32], p: DVec3, mut scratch: Scratch) -> Value {
     match grid.block_at(p) {
         .Some(b) => Distance.at(field, p, grid.blocks[b.to_u64()].items, mut scratch)
         .None => Distance.at(field, p, everything, mut scratch)
@@ -176,12 +212,12 @@ priv fn read_at(field: Field, grid: Grid, everything: [u32], p: DVec3, mut scrat
 }
 /// The point moved onto the surface.
 @deterministic
-priv fn settle_onto(field: Field, grid: Grid, everything: [u32], p: DVec3, mut scratch: Scratch) -> Place {
+priv fn settle_onto<F: Distance>(field: F, grid: Grid, everything: [u32], p: DVec3, mut scratch: Scratch) -> Place {
     let at = p
-    let v = read_at(field, grid, everything, at, mut scratch)
+    let v = read_at<F>(field, grid, everything, at, mut scratch)
     for _ in 0u64..3u64 {
         at = at - v.normal * v.distance
-        v = read_at(field, grid, everything, at, mut scratch)
+        v = read_at<F>(field, grid, everything, at, mut scratch)
         if std.f64.abs(v.distance) < 1.0e-3 * grid.cell { break }
     }
     Place { point: at, normal: v.normal, triangle: v.triangle }

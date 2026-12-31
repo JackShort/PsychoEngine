@@ -1,0 +1,170 @@
+/// Fill a solid with a lattice: thin curved sheets or round bars that repeat in every direction.
+///
+/// The sheets are those of Schoen, "Infinite Periodic Minimal Surfaces Without Self-Intersections" (1970), and
+/// Schwarz, each drawn as the place where a sum of a few waves is zero. Such a sum is not a distance, so the
+/// nearest point of the sheet is found by walking down its slope.
+namespace kernel.organic
+
+/// Thickest wall as a share of one repeat. Beyond that hardly a hole is left.
+priv const THICKEST: f64 = 0.35
+/// The longest step towards a sheet, as a share of one repeat.
+priv const STRIDE: f64 = 0.12
+
+/// A solid with only its lattice left.
+priv struct Filled {
+    source: Source
+    kind: recipe.Lattice
+    size: f64
+    half: f64
+    /// A corner of one repeat.
+    from: DVec3
+}
+
+@derive(Copy)
+priv struct Wave {
+    value: f64
+    slope: DVec3
+}
+/// The waves of a sheet and how fast they grow, for a place in turns of a full wave.
+@deterministic
+priv fn wave(kind: recipe.Lattice, p: DVec3) -> Wave {
+    let (sx, cx, sy, cy, sz, cz) = (kernel.sin(p.x), kernel.cos(p.x), kernel.sin(p.y), kernel.cos(p.y), kernel.sin(p.z), kernel.cos(p.z))
+    match kind {
+        .Gyroid => Wave { value: sx * cy + sy * cz + sz * cx, slope: DVec3.new(cx * cy - sz * sx, cy * cz - sx * sy, cz * cx - sy * sz) }
+        .Diamond => Wave {
+            value: cx * cy * cz - sx * sy * sz
+            slope: DVec3.new(-(sx * cy * cz + cx * sy * sz), -(cx * sy * cz + sx * cy * sz), -(cx * cy * sz + sx * sy * cz))
+        }
+        _ => Wave { value: cx + cy + cz, slope: DVec3.new(-sx, -sy, -sz) }
+    }
+}
+/// How far a place is from the sheet's middle, and the way from there. In metres.
+@deterministic
+priv fn Filled.sheet(f: Filled, p: DVec3) -> Melted {
+    let turns = 2.0 * kernel.PI / f.size
+    let start = (p - f.from) * turns
+    let most = STRIDE * 2.0 * kernel.PI
+    let at = start
+    let w = wave(f.kind, at)
+    let side = if w.value < 0.0 { -1.0f64 } else { 1.0f64 }
+    for _ in 0u64..5u64 {
+        let steep = w.slope.length_squared()
+        let step = w.slope * (-w.value / kernel.max(steep, 1.0e-6))
+        let long = step.length()
+        if long > most { step = step * (most / long) }
+        at = at + step
+        if long < 1.0e-6 { break }
+        w = wave(f.kind, at)
+    }
+    let away = start - at
+    Melted { distance: away.length() / turns, normal: kernel.normalize_or(away, kernel.normalize_or(w.slope * side, DVec3.Y)) }
+}
+/// How far a place is from the nearest bar's middle line, and the way from there.
+@deterministic
+priv fn Filled.bar(f: Filled, p: DVec3) -> Melted {
+    let q = kernel.over(p - f.from, f.size)
+    let u = q - DVec3.new(std.f64.floor(q.x), std.f64.floor(q.y), std.f64.floor(q.z))
+    let (best, most) = (DVec3.X, kernel.INFINITY)
+    let near = |way: DVec3, mut best: DVec3, mut most: f64| {
+        let d = way.length_squared()
+        if d < most {
+            most = d
+            best = way
+        }
+    }
+    if f.kind == .Bars {
+        // Along the edges of a cube.
+        let r = u - DVec3.new(kernel.round(u.x), kernel.round(u.y), kernel.round(u.z))
+        for way in [DVec3.new(0.0, r.y, r.z), DVec3.new(r.x, 0.0, r.z), DVec3.new(r.x, r.y, 0.0)] { near(way, mut best, mut most) }
+    } else {
+        // Along the diagonals of a cube, through all its corners.
+        for k in 0u64..8u64 {
+            let r = u - DVec3.new((k & 1).to_f64(), (k >> 1 & 1).to_f64(), (k >> 2).to_f64())
+            for along in [DVec3.new(1.0, 1.0, 1.0), DVec3.new(1.0, 1.0, -1.0), DVec3.new(1.0, -1.0, 1.0), DVec3.new(-1.0, 1.0, 1.0)] {
+                near(r - along * (r.dot(along) / 3.0), mut best, mut most)
+            }
+        }
+    }
+    Melted { distance: std.f64.sqrt(most) * f.size, normal: kernel.normalize_or(best, DVec3.Y) }
+}
+impl Distance for Filled {
+    @deterministic
+    fn at(f: Self, p: DVec3, _items: [u32], mut scratch: Scratch) -> Value {
+        let m = if f.kind == .Bars || f.kind == .Braces { f.bar(p) } else { f.sheet(p) }
+        let own = Value { distance: m.distance - f.half, normal: m.normal, item: 1, triangle: NONE }
+        let .Some(s) = f.source.sample(p, scratch.hint) else { return own }
+        scratch.hint = s.triangle
+        if s.distance >= own.distance { Value { distance: s.distance, normal: s.normal, item: 0, triangle: s.triangle } } else { own }
+    }
+    @deterministic
+    fn relevant(f: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>> {
+        let hint = if items.is_empty() { NONE } else { items[0].hint }
+        let (d, t) = f.source.away(p, hint)
+        if d > 1.02 * reach + f.source.lift { return .None }
+        .Some([Item { source: 0, hint: t }])
+    }
+    fn everything(_f: Self) -> Vec<u32> { [0] }
+    @deterministic
+    fn bulge(f: Self) -> f64 { f.source.lift }
+    @deterministic
+    fn loose(f: Self, _items: [u32]) -> f64 { 2.0 * f.source.loose }
+}
+
+/// How much surface a lattice has in a cube of one repeat, for repeats of 1 and walls that are thin.
+@deterministic
+priv fn surface_in(kind: recipe.Lattice, wall: f64) -> f64 {
+    match kind {
+        .Gyroid => 6.2
+        .Diamond => 7.7
+        .Bubbles => 4.7
+        .Bars => 3.0 * kernel.PI * wall
+        .Braces => 4.0 * 1.7320508075688772 * kernel.PI * wall
+    }
+}
+
+/// Keep of a solid only a lattice with one repeat every `size` and walls or bars `wall` thick.
+@deterministic
+pub fn lattice(shape: kernel.Shape, kind: recipe.Lattice, size: f64, wall: f64, cell: Option<f64>) -> kernel.Solid fails { kernel.Fault } {
+    let solid = shape.solid
+    if solid.is_empty() || !solid.closure().is_closed() { fail kernel.Fault.new("lattice_open", "`lattice` needs a closed shape with a volume.") }
+    if !(size > 0.0 && std.f64.is_finite(size) && wall > 0.0 && std.f64.is_finite(wall)) {
+        fail kernel.Fault.new("lattice_size", "`size` and `wall` must be above 0, not ${kernel.short(size)} and ${kernel.short(wall)}.").with_fix("lattice(.Gyroid, 0.02, 0.002)")
+    }
+    if wall > THICKEST * size {
+        fail kernel.Fault.new("lattice_solid", "Walls of ${length_text(wall)} in a lattice that repeats every ${length_text(size)} would leave hardly a hole.")
+            .with_fix("wall: ${neat(0.2 * size)}, or a `size` of ${neat_up(wall / 0.2)}")
+    }
+    let source = Source.of(shape)
+    let .Some(bounds) = source.bounds(solid) else { fail kernel.Fault.new("empty_input", "The shape has no size.") }
+    let volume = solid.volume()
+    let area = solid.area() + volume * surface_in(kind, wall / size) / size
+    let good = kernel.min(wall / 2.0, size / 12.0)
+    if cell is .None && area / (good * good) > MOST_CELLS {
+        // The cell shrinks with the size, so the count falls with its third power.
+        let more = std.f64.cbrt(area / (good * good) / MOST_CELLS)
+        fail kernel.Fault.new("lattice_too_fine", "A lattice that repeats every ${length_text(size)} in ${kernel.fixed(volume * 1000.0, 2)} litres needs ${kernel.fixed(area / (good * good), 0)} cells. The limit is ${kernel.short(MOST_CELLS)}.")
+            .with_fix("a `size` of ${neat_up(size * more)} with a `wall` of ${neat_up(wall * more)}, or fill a thinner shape and keep the core solid")
+    }
+    let fine = cell_for(cell, good, area, bounds)?
+    // Waves count from the middle, so a symmetric shape gets a symmetric lattice.
+    let field = Filled { source: source.clone(), kind, size, half: wall * 0.5, from: bounds.center() }
+    let grid = Grid.new<Filled>(field, bounds, fine)
+    let (points, triangles) = Contour.new<Filled>(field, grid).mesh(grid)
+    // What is shorter than one repeat hangs on to nothing.
+    let .Some(kept) = outer(Skin { points: move points, triangles: move triangles }, size) else {
+        fail kernel.Fault.new("lattice_nothing", "Nothing of a lattice that repeats every ${length_text(size)} holds together in this shape.").with_fix("size: ${neat(size / 3.0)}")
+    }
+    let .Some(web) = Web.new(kept.points.clone(), kept.triangles.clone()) else {
+        fail kernel.Fault.new("lattice_broken", "The lattice did not close. This is a fault in the modeler, not in the recipe.").with_fix("Change `cell` slightly.")
+    }
+    let surfaces: Vec<kernel.Surface> = []
+    let number = take_surfaces(mut surfaces, solid)
+    let own = surfaces.len().to_u32()
+    let main = solid.surfaces[0]
+    surfaces.push(kernel.Surface { name: "lattice", kind: unwrap.SurfaceKind.Free, material: main.material, grain: main.grain, crease: .None })
+    let everything = Distance.everything(field)
+    named<Filled>(move web, move surfaces, field, grid, |p: DVec3, mut s: Scratch| -> u32 {
+        let v = read_at<Filled>(field, grid, everything, p, mut s)
+        if v.item == 1 { own } else { number[source.surface_at(p, v.triangle).to_u64()] }
+    })
+}

@@ -8,8 +8,12 @@ namespace recipe
 pub struct BlendMore {
     /// The smallest detail that is kept.
     cell: f64 = UNSET
-    /// Shapes that melt away from it.
+    /// Shapes that melt away from it, and how far their rims do, if not by `radius`.
     minus: Vec<Shape> = []
+    minus_radius: f64 = UNSET
+    /// One radius for each shape. A seam takes the smaller of its two, so a small one keeps a nose or an
+    /// eyelid crisp on a soft body.
+    radii: Vec<f64> = []
 }
 
 /// Melt shapes together. `radius` is how far neighbours flow into each other. Paint them first.
@@ -20,7 +24,68 @@ pub fn blend<S: Solids>(shapes: S, radius: f64, o: BlendMore = BlendMore {}, @ca
     let cell: Option<f64> = if own_given(o.cell) { own_option(own_above(o.cell, "blend() cell", line)) } else { .None }
     let away: Vec<u32> = []
     for m in o.minus { away.push(own_fused(m, line).node) }
-    own_from_shape(list[0], .Blend { items: own_nodes_of(list), radius: r, cell, minus: away }, "blend", line)
+    if o.radii.len() != 0u64 && o.radii.len() != list.len() {
+        own_refuse("out_of_range", "blend() has ${list.len()} shapes but ${o.radii.len()} radii.", "blend([body, nose], 0.05, radii: [0.05, 0.01])", line)
+    }
+    let radii: Vec<f64> = [own_above(o.radii[i], "blend() radii[$i]", line) for i in 0u64..o.radii.len()]
+    let minus_radius: Option<f64> = if own_given(o.minus_radius) { own_option(own_above(o.minus_radius, "blend() minus_radius", line)) } else { .None }
+    if minus_radius is .Some(_) && away.len() == 0u64 { own_refuse("unknown_option", "blend() minus_radius is for the shapes in minus, and there are none.", "", line) }
+    own_from_shape(list[0], .Blend { items: own_nodes_of(list), radius: r, cell, minus: away, radii, minus_radius }, "blend", line)
+}
+
+priv fn own_cell_of(cell: f64, call: str, line: Option<u32>) -> Option<f64> needs { Recipe } {
+    if own_given(cell) { own_option(own_above(cell, "$call cell", line)) } else { .None }
+}
+
+pub struct CellMore {
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+/// Grow the whole surface outward by `by`, or shrink it by a number below 0. Growing rounds outer corners.
+pub fn Shape.inflate(s: Shape, by: f64, o: CellMore = CellMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = own_line_of("$site")
+    let whole = own_fused(s, line)
+    let far = own_sound(by, "inflate() by", line)
+    if far == 0.0 { own_refuse("out_of_range", "inflate() by is 0, which changes nothing.", "shape.inflate(0.01)", line) }
+    own_from_shape(whole, .Inflate { of: whole.node, by: far, cell: own_cell_of(o.cell, "inflate()", line) }, "inflate", line)
+}
+
+pub struct SoftenMore {
+    /// The radius of corners that go in, if not `radius`. 0 leaves them sharp.
+    inner: f64 = UNSET
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+/// Round every edge and corner by `radius`, whatever meets there. A `bevel` is exact and lighter where it fits.
+pub fn Shape.soften(s: Shape, radius: f64, o: SoftenMore = SoftenMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = own_line_of("$site")
+    let whole = own_fused(s, line)
+    let outer = own_within(radius, 0.0, 1000.0, "soften() radius", line)
+    let inner = if own_given(o.inner) { own_within(o.inner, 0.0, 1000.0, "soften() inner", line) } else { outer }
+    if outer == 0.0 && inner == 0.0 { own_refuse("out_of_range", "soften() has only radii of 0, which change nothing.", "shape.soften(0.01)", line) }
+    own_from_shape(whole, .Soften { of: whole.node, outer, inner, cell: own_cell_of(o.cell, "soften()", line) }, "soften", line)
+}
+
+/// Keep only a lattice of the shape, with one repeat every `size` and walls or bars `wall` thick. Its own
+/// surface is called `lattice`.
+pub fn Shape.lattice(s: Shape, kind: Lattice, size: f64, wall: f64, o: CellMore = CellMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = own_line_of("$site")
+    let whole = own_fused(s, line)
+    let (wide, thick) = (own_above(size, "lattice() size", line), own_above(wall, "lattice() wall", line))
+    own_from_shape(whole, .Lattice { of: whole.node, kind, size: wide, wall: thick, cell: own_cell_of(o.cell, "lattice()", line) }, "lattice", line)
+}
+
+pub struct WarpMore { seed: u32 = 0 }
+
+/// Push it out of shape to every side, by up to `by`, about `size` from one push to the next.
+pub fn Shape.warp(s: Shape, by: f64, size: f64, o: WarpMore = WarpMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = own_line_of("$site")
+    let whole = own_fused(s, line)
+    let (far, wide) = (own_above(by, "warp() by", line), own_above(size, "warp() size", line))
+    if far > wide / 4.0 { own_refuse("out_of_range", "warp() by is $far, more than a quarter of the $wide between pushes, so the surface would fold over itself.", "shape.warp(${own_tidy(wide / 5.0)}, $wide)", line) }
+    own_from_shape(whole, .Warp { of: whole.node, by: far, size: wide, seed: o.seed }, "warp", line)
 }
 
 pub fn ellipsoid(width: f64, height: f64, depth: f64, o: RoundMore = RoundMore {}, @caller site: std.Site) -> Shape needs { Recipe } {

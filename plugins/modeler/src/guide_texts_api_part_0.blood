@@ -2,7 +2,7 @@
 /// `scripts/recipe_texts.py` writes this file. Change those, then run it.
 namespace pe_modeler
 
-priv const GUIDE_MODEL_API: str = r###"# Recipe API
+priv const GUIDE_MODEL_API_PART_0: str = r###"# Recipe API
 
 Write a Venom file with `pub fn model() needs { Recipe }`. Every dimension is in metres and every model angle is in degrees. Y points up and the front faces −Z.
 
@@ -521,6 +521,10 @@ Blend a set of overlapping forms to make a continuous surface.
 
 ```text
 blend<S: Solids>(shapes: S, radius: f64, o: BlendMore = BlendMore {}) -> Shape
+Shape.inflate(s: Shape, by: f64, o: CellMore = CellMore {}) -> Shape
+Shape.soften(s: Shape, radius: f64, o: SoftenMore = SoftenMore {}) -> Shape
+Shape.lattice(s: Shape, kind: Lattice, size: f64, wall: f64, o: CellMore = CellMore {}) -> Shape
+Shape.warp(s: Shape, by: f64, size: f64, o: WarpMore = WarpMore {}) -> Shape
 ellipsoid(width: f64, height: f64, depth: f64, o: RoundMore = RoundMore {}) -> Shape
 limb(points: Vec<[f64; 3]>, radii: Vec<f64>, o: LimbMore = LimbMore {}) -> Shape
 rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}) -> Shape
@@ -528,9 +532,27 @@ rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}) -> Shape
 struct BlendMore {
     /// The smallest detail that is kept.
     cell: f64 = UNSET
-    /// Shapes that melt away from it.
+    /// Shapes that melt away from it, and how far their rims do, if not by `radius`.
     minus: Vec<Shape> = []
+    minus_radius: f64 = UNSET
+    /// One radius for each shape. A seam takes the smaller of its two, so a small one keeps a nose or an
+    /// eyelid crisp on a soft body.
+    radii: Vec<f64> = []
 }
+
+struct CellMore {
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+struct SoftenMore {
+    /// The radius of corners that go in, if not `radius`. 0 leaves them sharp.
+    inner: f64 = UNSET
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+struct WarpMore { seed: u32 = 0 }
 
 struct LimbMore {
     /// Thickness across, as a share of the width.
@@ -620,6 +642,8 @@ Shape.against<T: Target>(s: Shape, target: T, side: str, o: PlaceMore = PlaceMor
 Shape.beside<T: Target>(s: Shape, target: T, side: str, o: PlaceMore = PlaceMore {}) -> Shape
 copy_at(at: [f64; 3], o: CopyMore = CopyMore {}) -> PlaceItem
 scatter<S: Solids>(shapes: S, places: Vec<PlaceItem>, o: ScatterMore = ScatterMore {}) -> Shape
+scatter_on<T: Target, S: Solids>(target: T, pieces: S, o: ScatterOnMore) -> Shape
+scatter_along<T: Target, E: Edges, S: Solids>(target: T, edges: E, pieces: S, o: ScatterAlongMore) -> Shape
 
 enum Sought { Own(str), At(Spot) }
 
@@ -667,35 +691,35 @@ struct ScatterMore {
     shift: [f64; 3] = [0.0, 0.0, 0.0]
     scale: f64 = 0.0
 }
-```
 
-## helpers
-
-Use mm and cm for dimensions, and seeded random for repeatable variation. The same seed yields the same model on a later build.
-
-```text
-mm(v: f64) -> f64
-cm(v: f64) -> f64
-deg(radians: f64) -> f64
-polar(radius: f64, angle: f64, o: PolarMore = PolarMore {}) -> [f64; 3]
-plus(a: [f64; 3], b: [f64; 3]) -> [f64; 3]
-minus(a: [f64; 3], b: [f64; 3]) -> [f64; 3]
-times(a: [f64; 3], by: f64) -> [f64; 3]
-mix(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3]
-dot(a: [f64; 3], b: [f64; 3]) -> f64
-cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3]
-length(a: [f64; 3]) -> f64
-distance(a: [f64; 3], b: [f64; 3]) -> f64
-unit(a: [f64; 3]) -> [f64; 3]
-random(seed: str) -> Random
-Random.next(mut r: Random) -> f64
-Random.between(mut r: Random, least: f64, most: f64) -> f64
-Random.whole(mut r: Random, least: i64, most: i64) -> i64
-Random.pick<T: std.Copy>(mut r: Random, items: [T]) -> T
-library_material(given: Material, library: str, name: str) -> Material
-fitting(ok: bool, why: str) -> bool
-spin_at<W: Where>(axis: [f64; 3], at: W, o: JointMore = JointMore {}) -> Joint
-slider_at<W: Where>(axis: [f64; 3], at: W, o: JointMore = JointMore {}) -> Joint
-
-struct PolarMore { y: f64 = 0.0 }
-```"###
+struct ScatterOnMore {
+    /// No two are nearer to each other than this.
+    every: f64 = UNSET
+    /// So many, as evenly spread as they can be. With `every` at most so many.
+    count: u32 = 0
+    seed: u32 = 1
+    /// Only there, and not there: `[patch("top"), patch_inside(shape)]`.
+    on: Vec<CoatRegion> = []
+    bare: Vec<CoatRegion> = []
+    /// Only where the surface looks that way, give or take `angle` degrees. `facing: UP, angle: 40.0` keeps
+    /// to level ground.
+    facing: [f64; 3] = UNSET3
+    angle: f64 = 45.0
+    /// Only above and below these heights.
+    above: f64 = UNSET
+    below: f64 = UNSET
+    /// In patches about so many metres apart, which cover this share of the rest.
+    patches: f64 = UNSET
+    cover: f64 = 0.5
+    /// Only within `reach` metres of another shape.
+    near: Shape = Shape { node: NO }
+    reach: f64 = UNSET
+    /// Metres that they go into the surface. Without it as deep as the underside needs to rest there all round.
+    sink: f64 = UNSET
+    /// The way their fronts look, as far as the surface lets them.
+    front: [f64; 3] = UNSET3
+    /// The most degrees that each turns either way about its own up. Without it any way round, unless there is a `front`.
+    spin: f64 = UNSET
+    /// The most degrees that each tips over.
+    lean: f64 = 0.0
+"###

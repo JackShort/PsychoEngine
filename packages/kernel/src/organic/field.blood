@@ -38,6 +38,9 @@ pub struct Source {
     /// The same where the facets are so coarse that the distance to the curve changes much faster than the
     /// point moves. Otherwise nothing.
     pub loose: f64
+    /// The formulas of the shapes that it is made of, if each of them has one. They replace the facets for
+    /// every distance.
+    pub exact: Vec<Exact>
 }
 
 @derive(Copy)
@@ -90,12 +93,48 @@ pub fn Source.new(solid: kernel.Solid) -> Source {
     }
     Source {
         body: kernel.check.Body.new(solid), owner: solid.owner.clone(), normals: move normals, arcs: move arcs
-        curved: move curved, lift, loose: if steep { lift } else { 0.0f64 }
+        curved: move curved, lift, loose: if steep { lift } else { 0.0f64 }, exact: []
     }
+}
+/// The solid of a shape, by its formulas where it has them.
+@deterministic
+pub fn Source.of(shape: kernel.Shape) -> Source {
+    if shape.exact.is_empty() { return Source.new(shape.solid) }
+    // The facets only tell which surface is where, so they need no curve.
+    let n = shape.solid.triangles.len()
+    let out = Source.none()
+    out.body = kernel.check.Body.new(shape.solid)
+    out.owner = shape.solid.owner.clone()
+    out.curved = Vec.filled<bool>(n, false)
+    out.exact = shape.exact.clone()
+    out
+}
+/// The box around it, or none around nothing.
+@deterministic
+pub fn Source.bounds(s: Source, solid: kernel.Solid) -> Option<kernel.Bounds> {
+    let out = solid.bounds()
+    for e in s.exact { out = .Some(match out { .Some(b) => b.union(e.bounds()), .None => e.bounds() }) }
+    out
+}
+/// The nearest of its formulas.
+@deterministic
+priv fn Source.formula(s: Source, p: DVec3) -> Melted {
+    let best = s.exact[0].sample(p)
+    for i in 1..s.exact.len() {
+        let next = s.exact[i].sample(p)
+        if next.distance < best.distance { best = next }
+    }
+    best
+}
+/// The distance to its facets or by its formula, and the nearest triangle where one was looked for.
+@deterministic
+pub fn Source.away(s: Source, p: DVec3, hint: u32) -> (f64, u32) {
+    if !s.exact.is_empty() { return (s.formula(p).distance, NONE) }
+    match s.body.nearest(p, s.bound(p, hint)) { .Some(n) => (n.signed, n.triangle), .None => (kernel.INFINITY, NONE) }
 }
 /// A place for one that is still to be made.
 @deterministic
-pub fn Source.none() -> Source { Source { body: kernel.check.Body.empty(), owner: [], normals: [], arcs: [], curved: [], lift: 0.0, loose: 0.0 } }
+pub fn Source.none() -> Source { Source { body: kernel.check.Body.empty(), owner: [], normals: [], arcs: [], curved: [], lift: 0.0, loose: 0.0, exact: [] } }
 @inline @deterministic
 pub fn Source.surface(s: Source, triangle: u32) -> u32 { s.owner[triangle.to_u64()] }
 
@@ -103,6 +142,10 @@ pub fn Source.surface(s: Source, triangle: u32) -> u32 { s.owner[triangle.to_u64
 /// answer.
 @deterministic
 pub fn Source.sample(s: Source, p: DVec3, hint: u32) -> Option<Sample> {
+    if !s.exact.is_empty() {
+        let m = s.formula(p)
+        return .Some(Sample { distance: m.distance, normal: m.normal, triangle: NONE })
+    }
     let .Some(near) = s.body.nearest(p, s.bound(p, hint)) else { return .None }
     let t = near.triangle.to_u64()
     let away = kernel.over(p - near.point, if near.signed == 0.0 { 1.0f64 } else { near.signed })
@@ -160,6 +203,12 @@ pub fn Source.project(s: Source, p: DVec3, mut hint: u32) -> Option<Place> {
 /// The nearest point of the smooth surface, or the point itself where there is none.
 @deterministic
 pub fn Source.onto(s: Source, p: DVec3, mut scratch: Scratch) -> Place { s.project(p, mut scratch.hint) ?? Place { point: p, normal: DVec3.Y, triangle: 0 } }
+/// The surface at a point that a sample gave this triangle for.
+@deterministic
+pub fn Source.surface_at(s: Source, p: DVec3, triangle: u32) -> u32 {
+    if triangle != NONE { return s.surface(triangle) }
+    match s.body.nearest(p, kernel.INFINITY) { .Some(n) => s.surface(n.triangle), .None => 0 }
+}
 /// The surface of the solid that is nearest.
 @deterministic
 pub fn Source.label(s: Source, p: DVec3, mut scratch: Scratch) -> u32 { match s.project(p, mut scratch.hint) { .Some(x) => s.surface(x.triangle), .None => 0 } }
@@ -425,7 +474,30 @@ pub struct Field {
     pub sources: Vec<Source>
     /// How many of the sources add material. The rest remove it.
     pub solid: u64
-    pub radius: f64
+    /// How far each of those that add melts into the others. A seam takes the smaller of its two.
+    melts: Vec<f64>
+    /// Every such radius once, the largest first.
+    levels: Vec<f64>
+    /// How far what is removed melts into the rest.
+    cut: f64
+    /// The largest radius of all, and how far all of them together can move the surface.
+    most: f64
+    sway: f64
+}
+/// `melts` has one radius for each source that adds material.
+@deterministic
+pub fn Field.new(move sources: Vec<Source>, move melts: Vec<f64>, cut: f64) -> Field {
+    let levels = melts.clone()
+    levels.sort_unstable_by { a, b => unwrap.f64_total_cmp(b, a) }
+    levels.dedup()
+    let most = if levels.is_empty() { cut } else { kernel.max(levels[0], cut) }
+    let solid = melts.len()
+    let sway = most
+    if levels.len() > 1 || solid < sources.len() && cut != most {
+        sway = if solid < sources.len() { cut } else { 0.0 }
+        for r in levels { sway += r }
+    }
+    Field { sources: move sources, solid, melts: move melts, levels: move levels, cut, most, sway }
 }
 /// The field at one point.
 @derive(Copy)
@@ -466,7 +538,7 @@ impl Distance for Field {
         scratch.terms.clear()
         let least = kernel.INFINITY
         for k in 0u64..split { f.read(items[k], p, mut least, mut scratch) }
-        let m = melt(mut scratch.terms, f.radius)
+        let m = if f.levels.len() > 1 { f.melt_levels(mut scratch.terms) } else { melt(mut scratch.terms, f.most_melt()) }
         let (item, triangle) = if scratch.terms.is_empty() { (0u32, 0u32) } else { (scratch.terms[0].item, scratch.terms[0].triangle) }
         if split == items.len() { return Value { distance: m.distance, normal: m.normal, item, triangle } }
         // Taking away is melting the empty space together.
@@ -474,13 +546,13 @@ impl Distance for Field {
         scratch.terms.push(Term { distance: -m.distance, normal: DVec3.new(-m.normal.x, -m.normal.y, -m.normal.z), item, triangle })
         least = -m.distance
         for k in split..items.len() { f.read(items[k], p, mut least, mut scratch) }
-        m = melt(mut scratch.terms, f.radius)
+        m = melt(mut scratch.terms, f.cut)
         Value { distance: -m.distance, normal: DVec3.new(-m.normal.x, -m.normal.y, -m.normal.z), item: scratch.terms[0].item, triangle: scratch.terms[0].triangle }
     }
     @deterministic
     fn relevant(f: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>> {
         // Blending moves the surface by less than the radius.
-        let slack = 1.02 * reach + 0.7 * f.radius
+        let slack = 1.02 * reach + 0.7 * f.sway
         let all: Vec<f64> = Vec.with_capacity(items.len())
         let found: Vec<u32> = Vec.with_capacity(items.len())
         // The curves lie off the facets by up to `lift`, to either side. The least distance to what is solid
@@ -488,7 +560,7 @@ impl Distance for Field {
         let (near, near_most, cut, cut_most) = (kernel.INFINITY, kernel.INFINITY, kernel.INFINITY, kernel.INFINITY)
         for i in items {
             let s = f.sources[i.source.to_u64()]
-            let (d, t) = match s.body.nearest(p, s.bound(p, i.hint)) { .Some(n) => (n.signed, n.triangle), .None => (kernel.INFINITY, NONE) }
+            let (d, t) = s.away(p, i.hint)
             all.push(d)
             found.push(t)
             if i.source.to_u64() < f.solid {
@@ -503,7 +575,7 @@ impl Distance for Field {
         let out: Vec<Item> = []
         for k in 0u64..items.len() {
             let source = items[k].source.to_u64()
-            let limit = if source < f.solid { near_most + 2.0 * slack + f.radius } else { 2.0 * slack + f.radius }
+            let limit = if source < f.solid { near_most + 2.0 * slack + f.most } else { 2.0 * slack + f.most }
             if all[k] - f.sources[source].lift <= limit { out.push(Item { source: items[k].source, hint: found[k] }) }
         }
         .Some(move out)
@@ -523,6 +595,29 @@ impl Distance for Field {
     }
 }
 
+/// The only radius of what adds material.
+@inline @deterministic
+priv fn Field.most_melt(f: Field) -> f64 { if f.levels.is_empty() { 0.0 } else { f.levels[0] } }
+/// Melt the shapes with the largest radius together, then the next ones into those, and so on. What melts
+/// little then has a tight seam wherever it is, whatever it sits on. The nearest term comes first afterwards.
+@deterministic
+priv fn Field.melt_levels(f: Field, mut terms: Vec<Term>) -> Melted {
+    let all = terms.clone()
+    let made: Option<Term> = .None
+    for r in f.levels {
+        terms.clear()
+        if made is .Some(t) { terms.push(t) }
+        for t in all { if f.melts[t.item.to_u64()] == r { terms.push(t) } }
+        if terms.is_empty() || made is .Some(_) && terms.len() == 1 { continue }
+        let m = melt(mut terms, r)
+        made = .Some(Term { distance: m.distance, normal: m.normal, item: terms[0].item, triangle: terms[0].triangle })
+    }
+    terms.clear()
+    let .Some(t) = made else { return Melted { distance: kernel.INFINITY, normal: DVec3.Y } }
+    terms.push(t)
+    Melted { distance: t.distance, normal: t.normal }
+}
+
 /// Add what one source says about a point.
 @deterministic
 priv fn Field.read(f: Field, i: u32, p: DVec3, mut least: f64, mut scratch: Scratch) {
@@ -530,7 +625,7 @@ priv fn Field.read(f: Field, i: u32, p: DVec3, mut least: f64, mut scratch: Scra
     let last = scratch.last[i.to_u64()]
     // A distance changes no faster than the point moves. A shape that is surely out of reach of the nearest one
     // has no influence.
-    if last.distance - 2.0 * source.lift - kernel.distance(last.at, p) > least + f.radius { return }
+    if last.distance - 2.0 * source.lift - kernel.distance(last.at, p) > least + f.most { return }
     let .Some(s) = source.sample(p, last.triangle) else { return }
     scratch.last[i.to_u64()] = Last { triangle: s.triangle, at: p, distance: s.distance }
     least = kernel.min(least, s.distance)

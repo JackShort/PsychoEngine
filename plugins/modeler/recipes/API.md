@@ -517,6 +517,10 @@ Blend a set of overlapping forms to make a continuous surface.
 
 ```text
 blend<S: Solids>(shapes: S, radius: f64, o: BlendMore = BlendMore {}) -> Shape
+Shape.inflate(s: Shape, by: f64, o: CellMore = CellMore {}) -> Shape
+Shape.soften(s: Shape, radius: f64, o: SoftenMore = SoftenMore {}) -> Shape
+Shape.lattice(s: Shape, kind: Lattice, size: f64, wall: f64, o: CellMore = CellMore {}) -> Shape
+Shape.warp(s: Shape, by: f64, size: f64, o: WarpMore = WarpMore {}) -> Shape
 ellipsoid(width: f64, height: f64, depth: f64, o: RoundMore = RoundMore {}) -> Shape
 limb(points: Vec<[f64; 3]>, radii: Vec<f64>, o: LimbMore = LimbMore {}) -> Shape
 rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}) -> Shape
@@ -524,9 +528,27 @@ rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}) -> Shape
 struct BlendMore {
     /// The smallest detail that is kept.
     cell: f64 = UNSET
-    /// Shapes that melt away from it.
+    /// Shapes that melt away from it, and how far their rims do, if not by `radius`.
     minus: Vec<Shape> = []
+    minus_radius: f64 = UNSET
+    /// One radius for each shape. A seam takes the smaller of its two, so a small one keeps a nose or an
+    /// eyelid crisp on a soft body.
+    radii: Vec<f64> = []
 }
+
+struct CellMore {
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+struct SoftenMore {
+    /// The radius of corners that go in, if not `radius`. 0 leaves them sharp.
+    inner: f64 = UNSET
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+struct WarpMore { seed: u32 = 0 }
 
 struct LimbMore {
     /// Thickness across, as a share of the width.
@@ -616,6 +638,8 @@ Shape.against<T: Target>(s: Shape, target: T, side: str, o: PlaceMore = PlaceMor
 Shape.beside<T: Target>(s: Shape, target: T, side: str, o: PlaceMore = PlaceMore {}) -> Shape
 copy_at(at: [f64; 3], o: CopyMore = CopyMore {}) -> PlaceItem
 scatter<S: Solids>(shapes: S, places: Vec<PlaceItem>, o: ScatterMore = ScatterMore {}) -> Shape
+scatter_on<T: Target, S: Solids>(target: T, pieces: S, o: ScatterOnMore) -> Shape
+scatter_along<T: Target, E: Edges, S: Solids>(target: T, edges: E, pieces: S, o: ScatterAlongMore) -> Shape
 
 enum Sought { Own(str), At(Spot) }
 
@@ -662,6 +686,71 @@ struct ScatterMore {
     turn: [f64; 3] = [0.0, 0.0, 0.0]
     shift: [f64; 3] = [0.0, 0.0, 0.0]
     scale: f64 = 0.0
+}
+
+struct ScatterOnMore {
+    /// No two are nearer to each other than this.
+    every: f64 = UNSET
+    /// So many, as evenly spread as they can be. With `every` at most so many.
+    count: u32 = 0
+    seed: u32 = 1
+    /// Only there, and not there: `[patch("top"), patch_inside(shape)]`.
+    on: Vec<CoatRegion> = []
+    bare: Vec<CoatRegion> = []
+    /// Only where the surface looks that way, give or take `angle` degrees. `facing: UP, angle: 40.0` keeps
+    /// to level ground.
+    facing: [f64; 3] = UNSET3
+    angle: f64 = 45.0
+    /// Only above and below these heights.
+    above: f64 = UNSET
+    below: f64 = UNSET
+    /// In patches about so many metres apart, which cover this share of the rest.
+    patches: f64 = UNSET
+    cover: f64 = 0.5
+    /// Only within `reach` metres of another shape.
+    near: Shape = Shape { node: NO }
+    reach: f64 = UNSET
+    /// Metres that they go into the surface. Without it as deep as the underside needs to rest there all round.
+    sink: f64 = UNSET
+    /// The way their fronts look, as far as the surface lets them.
+    front: [f64; 3] = UNSET3
+    /// The most degrees that each turns either way about its own up. Without it any way round, unless there is a `front`.
+    spin: f64 = UNSET
+    /// The most degrees that each tips over.
+    lean: f64 = 0.0
+    /// From 0, away from the surface, to 1, straight up whatever the slope.
+    upright: f64 = 0.0
+    /// The most that sizes differ, as a share. 0.3 gives 0.7 to 1.3 times the size.
+    vary: f64 = 0.0
+}
+
+struct ScatterAlongMore {
+    /// About so far apart, evened out so that each edge has whole steps.
+    every: f64 = UNSET
+    /// So many on each edge instead.
+    count: u32 = 0
+    seed: u32 = 1
+    /// The face to stand on. Without it they stand on the edge, away from both.
+    face: str = ""
+    /// How far in from the edge, on that face.
+    inset: f64 = 0.0
+    /// How far the first and the last stay from the ends of an edge. Without it half a step, so that steps go
+    /// on evenly around a corner. With the same as `inset`, two rows share the piece in the corner.
+    margin: f64 = UNSET
+    /// The most that each one slides along the edge.
+    slide: f64 = 0.0
+    /// Metres that they go into the surface. Without it as deep as the underside needs to rest there all round.
+    sink: f64 = UNSET
+    /// The way their fronts look, as far as the surface lets them.
+    front: [f64; 3] = UNSET3
+    /// The most degrees that each turns either way about its own up. Without it their sides stay along the edge.
+    spin: f64 = UNSET
+    /// The most degrees that each tips over.
+    lean: f64 = 0.0
+    /// From 0, away from the surface, to 1, straight up whatever the slope.
+    upright: f64 = 0.0
+    /// The most that sizes differ, as a share. 0.3 gives 0.7 to 1.3 times the size.
+    vary: f64 = 0.0
 }
 ```
 
