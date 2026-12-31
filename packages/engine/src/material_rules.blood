@@ -50,7 +50,13 @@ fn check_material_fields(whose: str, own: std.json.Value, is_instance: bool) -> 
     for i in 0u64..keys.len() {
         let key = keys[i]
         let v = values[i]
-        if key == "onSurface" || key == "noFog" || key == "solidFade" {
+        if key == "maskSpace" {
+            if is_instance { return .Err(material_fault("${whose}: ${key} belongs to the parent material")) }
+            let space = v.as_str() ?? ""
+            if space != "world" && space != "bind" && space != "fitted" { return .Err(material_fault("${whose}: maskSpace needs one of world, bind, fitted")) }
+            continue
+        }
+        if key == "onSurface" || key == "noFog" || key == "solidFade" || key == "maskOnOverride" {
             if is_instance { return .Err(material_fault("${whose}: ${key} belongs to the parent material")) }
             if !v.is_bool() { return .Err(material_fault("${whose}: ${key} needs true or false")) }
             continue
@@ -89,6 +95,18 @@ fn check_material_fields(whose: str, own: std.json.Value, is_instance: bool) -> 
     }
     if is_instance { let _ = check_id(j_req_str(own, "parent")?)? }
     else {
+        // Match MaterialLibrary.check_master. A local test preserves the source
+        // texture's coverage, with its own cutoff and space set by the master.
+        let local_mask = (j_opt_str(own, "maskSpace") ?? "world") != "world"
+        if local_mask && ((j_opt_str(own, "blend") ?? "opaque") != "masked" || j_opt_str(own, "mask") is .None) {
+            return .Err(material_fault("${whose}: local maskSpace needs blend masked and a mask"))
+        }
+        if j_opt_bool(own, "maskOnOverride", false) {
+            let params = match own.get_view("params") { .Some(v) => v.len(), .None => 0u64 }
+            if !local_mask || params == 0u64 || j_opt_str(own, "vertex") is .Some(_) || j_opt_bool(own, "unlit", false) || j_opt_bool(own, "twoSided", false) {
+                return .Err(material_fault("${whose}: maskOnOverride needs a local mask with parameters and no vertex, unlit or twoSided override"))
+            }
+        }
         if j_opt_bool(own, "noFog", false) {
             let reason = world.fog_issue((j_opt_str(own, "blend") ?? "opaque") == "translucent", j_opt_bool(own, "onSurface", false))
             if !reason.is_empty() { return .Err(material_fault("${whose}: noFog ${reason}")) }
@@ -243,6 +261,12 @@ fn MaterialShelf.check_instance(shelf: MaterialShelf, id: str, own: std.json.Val
     let name = j_req_str(own, "parent")?
     let .Some(text) = shelf.materials.get_cloned(name) else { return .Err(material_fault("${whose} has the parent '${name}', which is no material")) }
     let parent = parse_json_obj(text)?
+    if (j_opt_str(parent, "maskSpace") ?? "world") != "world" {
+        let has_cutoff = own.get_view("cutoff") is .Some(value) && !value.is_null()
+        if (j_opt_str(own, "blend") ?? "masked") != "masked" || has_cutoff {
+            return .Err(material_fault("materialInstances.${id}: a local mask keeps the blend and cutoff of its parent"))
+        }
+    }
     if j_opt_bool(parent, "onSurface", false) && ((j_opt_str(own, "blend") ?? "translucent") != "translucent" || j_opt_bool(own, "unlit", false) || has_layer_shading(own)) {
         return .Err(material_fault("materialInstances.${id}: its parent \"${name}\" lies on surfaces (onSurface), so blend, unlit and shading cannot change"))
     }
@@ -362,6 +386,8 @@ fn MaterialShelf.resolve(shelf: MaterialShelf, id: str) -> Result<Option<std.jso
             set_member(mut out, "onSurface", std.json.Value.Bool { value: j_opt_bool(parent, "onSurface", false) })
             set_member(mut out, "noFog", std.json.Value.Bool { value: j_opt_bool(parent, "noFog", false) })
             set_member(mut out, "solidFade", std.json.Value.Bool { value: j_opt_bool(parent, "solidFade", false) })
+            set_member(mut out, "maskSpace", text_value(j_opt_str(parent, "maskSpace") ?? "world"))
+            set_member(mut out, "maskOnOverride", std.json.Value.Bool { value: j_opt_bool(parent, "maskOnOverride", false) })
         }
     }
     set_member(mut out, "programmable", std.json.Value.Bool { value: is_programmable(parent) })
