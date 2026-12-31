@@ -826,6 +826,8 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
         self.assertIn('verify_opt_flags="--dev --lto off --fp-strict"', check_src)
         self.assertIn("engine.dev.raw", check_src)
         self.assertIn("load --stage-only .", check_src)
+        # The store of an older compiler is moved on by a check that names no folder, and by nothing else.
+        self.assertRegex(check_src, r"store is pinned to another[^}]*?check --all-errors\n")
         self.assertIn("--read-only-store", check_src)
         build_src = (ROOT / "scripts/build.sh").read_text(encoding="utf-8")
         self.assertIn("--opt 1 --pkg-opt world=3,art=3,pe-math=3 --fp-strict --lto off", build_src)

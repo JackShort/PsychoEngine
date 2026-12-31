@@ -65,6 +65,13 @@ load_workspace() {
     run_venom_slot test load .
     return $?
   fi
+  # After an upgrade of the compiler the store still names the standard library of the old one. A check that names no
+  # folder moves it on, a little faster than a whole load.
+  if grep -q 'store is pinned to another' "$said"; then
+    rm -f "$said"
+    run_venom_slot test check --all-errors
+    return $?
+  fi
   cat "$said" >&2
   rm -f "$said"
   return 1
