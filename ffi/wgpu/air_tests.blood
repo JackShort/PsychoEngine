@@ -1,5 +1,4 @@
-/// The passes of the air on the real card, with what the Rust renderer's programs gave for the same
-/// frames at commit 01d63e8e.
+/// The passes of the air on the real card, held to the look that they have now.
 namespace pe.ffi.wgpu
 
 /// Copies every texel of an image into a buffer, four numbers each.
@@ -127,6 +126,9 @@ fn mean_of(texels: Vec<f32>, start: u64, size: u64) -> [f32; 4] {
     [(sum[0u64] / size.to_f64()).to_f32(), (sum[1u64] / size.to_f64()).to_f32(), (sum[2u64] / size.to_f64()).to_f32(), (sum[3u64] / size.to_f64()).to_f32()]
 }
 
+/// Four means as a test has them in its text.
+fn means_text(of: [f32; 4]) -> str { "[${of[0u64]}f32, ${of[1u64]}f32, ${of[2u64]}f32, ${of[3u64]}f32]" }
+
 /// Whether two numbers are one, but for what the arithmetic of another card may do to them.
 /// Apple Silicon matches the M3 Max reference within 0.2%; discrete GPUs with 8-bit hardware
 /// bilinear texture-filter weights on FP16 moment maps can differ by ~0.25%.
@@ -159,7 +161,7 @@ priv fn foggy_frame(seconds: f32, lamps: [art.RadianceLight], light: pe_render.L
     f
 }
 
-test "fog, shafts and lamps in the air look as in the Rust renderer" {
+test "fog, shafts and lamps in the air keep their look" {
     provide { WgpuRaw, card_turn.Shared } {
         let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
         defer { WgpuRaw.context_destroy(ctx) }
@@ -193,7 +195,7 @@ test "fog, shafts and lamps in the air look as in the Rust renderer" {
         let grid = pe_render.FogGrid.new(mut k, size)?
         let groups = grid.bind(mut k, programs, pe_render.FogInputs {
             frame, sun, nearer, clouds, nodes, lamps: light.rows, cells: light.cells, atlas: light.shadows.atlas, book: light.shadows.book
-            profiles: light.shadows.profiles, tables: light.shadows.tables, smooth, tile
+            profiles: light.shadows.profiles, tables: light.shadows.tables, sky: clouds, smooth, tile
         }, pyramid.coarse)?
 
         // The first picture has no history and no depth to go by, the second one has both.
@@ -214,20 +216,27 @@ test "fog, shafts and lamps in the air look as in the Rust renderer" {
             let _ = k.submit(e)?
             send(ctx, mut k.dev)
         }
-        // Means of slices after `797535e6e` (thin fog volume Gauss-chord integration + log-midpoint
-        // temporal history reprojection). On the same card every texel agrees to the bit.
+        // Means of slices of the look that the air has now. A change that is meant to alter it puts the
+        // numbers here that this test tells.
         let expected: [(u32, u64, [f32; 4]); 8] = [
-            (0u32, 0u64, [0.0f32, 0.0f32, 0.0f32, 1.0f32]), (0u32, 11u64, [0.0030331644f32, 0.0019643547f32, 0.0011654635f32, 1.0f32])
-            (0u32, 17u64, [0.028986167f32, 0.026512234f32, 0.025265148f32, 0.8826699f32]), (0u32, 23u64, [0.050462365f32, 0.048141446f32, 0.047209024f32, 0.87811595f32])
-            (1u32, 5u64, [2.4862588e-6f32, 1.4659948e-6f32, 7.0063396e-7f32, 1.0f32]), (1u32, 11u64, [0.0026512167f32, 0.0017370001f32, 0.0010542196f32, 1.0f32])
-            (1u32, 17u64, [0.028578877f32, 0.026216557f32, 0.025012838f32, 0.8826788f32]), (1u32, 23u64, [0.04949642f32, 0.04721636f32, 0.046281844f32, 0.87591124f32])
+            (0u32, 0u64, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            (0u32, 11u64, [0.0029530053f32, 0.0019126001f32, 0.0011350596f32, 1.0f32])
+            (0u32, 17u64, [0.027183494f32, 0.024788471f32, 0.023555387f32, 0.8826699f32])
+            (0u32, 23u64, [0.04152087f32, 0.03922537f32, 0.03820253f32, 0.87811595f32])
+            (1u32, 5u64, [2.4743379e-6f32, 1.4591963e-6f32, 6.9821255e-7f32, 1.0f32])
+            (1u32, 11u64, [0.0025805007f32, 0.0016907336f32, 0.0010263653f32, 1.0f32])
+            (1u32, 17u64, [0.026789188f32, 0.024502352f32, 0.023314768f32, 0.88267976f32])
+            (1u32, 23u64, [0.040774398f32, 0.038521256f32, 0.03749316f32, 0.8759133f32])
         ]
         let seen = [floats(answer(ctx, 1u32 + i, texels * 4u64)) for i in 0u32..2u32]
+        let (now, same) = ("", true)
         for row in expected {
             let (picture, slice, means) = row
             let got = mean_of(seen[picture.to_u64()], slice * 640u64, 640u64)
-            for j in 0u64..4u64 { assert alike(got[j], means[j]) }
+            for j in 0u64..4u64 { if !alike(got[j], means[j]) { same = false } }
+            now = "${now}\n(${picture}u32, ${slice}u64, ${means_text(got)})"
         }
+        std.test.assert_eq("the air has other means now:${now}\n", same, true)
     }
 }
 

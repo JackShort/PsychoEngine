@@ -2481,10 +2481,11 @@ fn sun_wrap(n:vec3f,V:vec3f,trans:f32,canopy:bool)->vec3f{
 fn unlit_light(p:vec3f,V:vec3f,dist:f32,pos_w:f32,n:vec3f,base:vec3f,emission:vec3f,rough:f32,metal:f32,ao:f32,no_fog:bool)->vec3f{
    let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
    var c:vec3f;
-   let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||no_fog);
+   var air=Air(vec3f(1.),vec3f(0.));
+   if !(is_viewmodel||no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
    c=emission;
    if f.settings.z==0u{
-       c=clamp(mix(horizon(-V),c,through),vec3f(0.),vec3f(65000.));
+       c=clamp(c*air.through+horizon(-V)*air.share,vec3f(0.),vec3f(65000.));
    }else{
        switch f.settings.z{
            case 1u,2u,3u,6u,8u,17u,19u,20u,21u,24u:{c=vec3f(0.);}
@@ -2886,11 +2887,13 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        // Same blend as atmosphere(). The transmittance also scales the share
        // of the final pixel that screen-space ambient occlusion may darken.
        // Viewmodels draw after world composition and skip world aerial fog washout.
-       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||s.no_fog);
-       c=mix(horizon(-V),c,through);
+       var air=Air(vec3f(1.),vec3f(0.));
+       if !(is_viewmodel||s.no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
+       let through=air.through;
+       c=c*through+horizon(-V)*air.share;
        pane_body*=through;
        var ambient_share=1.;
-       if f.settings.z==0u{ambient_share=sat(through*luma(gi/*OE_BAKED_SHARE*/+ambient_spec)/max(1e-6,luma(c)));}
+       if f.settings.z==0u{ambient_share=sat(luma(through*(gi/*OE_BAKED_SHARE*/+ambient_spec))/max(1e-6,luma(c)));}
        switch f.settings.z{
           case 1u:{c=direct;}
           case 2u:{c=gi;}
