@@ -378,7 +378,8 @@ fn hollow(n:OESceneNode)->bool{
 // A coarse probe can touch hundreds of tiny pieces. The inside ray depends
 // only on the box and the frame, so run it in parallel once per candidate,
 // not in series on the one lane that grows each husk. The schedule occupies
-// the first f.trace.z words. Only the frame's probe pass reads this tail.
+// the first f.trace.z words, and the lamps to aim at the next ones: see AIMS.
+// Only the frame's probe pass reads this tail.
 @compute @workgroup_size(64) fn classify_probe_boxes(@builtin(global_invocation_id) gid:vec3u){
     let i=gid.x;
     if i>=f.counts.y||!mesh_enabled(MESH_PROBES){return;}
@@ -386,13 +387,13 @@ fn hollow(n:OESceneNode)->bool{
     if a.hi.w<.999||a.reflectance.x<0.||box_probe_mover(a)||box_ground(a)||a.reflectance.w>=0.{return;}
     let widest=max(grid_spacing(0u).x,max(grid_spacing(1u).x,grid_spacing(2u).x));
     if any(a.hi.xz-a.lo.xz>=vec2f(.5*widest)){return;}
-    updates[f.trace.z+i]=select(0u,1u,hollow(a));
+    updates[f.trace.z+1u+AIMS+i]=select(0u,1u,hollow(a));
 }
 fn box_hollow(i:u32,a:OESceneNode)->bool{
     if !mesh_enabled(MESH_PROBES)||a.reflectance.w>=0.{return false;}
     // Standalone probe buffers need only the schedule.
-    if arrayLength(&updates)<f.trace.z+f.counts.y{return hollow(a);}
-    return updates[f.trace.z+i]!=0u;
+    if arrayLength(&updates)<f.trace.z+1u+AIMS+f.counts.y{return hollow(a);}
+    return updates[f.trace.z+1u+AIMS+i]!=0u;
 }
 // The thing is smaller than half a cell with all that touches it sideways. One
 // block of a wall is no thing by itself, and past it lies the next room.
@@ -640,7 +641,7 @@ const PROBE_LANES=16u;
 const OBJECT_REACH=80.;
 // How far a downward ray looks for the ground.
 const GROUND_REACH=400.;
-struct ProbeSum{color:vec3f,xx:vec3f,yy:vec3f,zz:vec3f,mu:vec3f,mv:vec3f,su:vec3f,sv:vec3f,enclosed:u32,high:f32,top:vec3f,way:vec3f}
+struct ProbeSum{color:vec3f,count:f32,xx:vec3f,enclosed:f32,high:vec3f,yy:vec3f,zz:vec3f,mu:vec3f,mv:vec3f,su:vec3f,sv:vec3f,wu:vec3f,wv:vec3f,top:vec3f,way:vec3f}
 var<workgroup> probe_sums:array<ProbeSum,64>;
 // Per probe of the group: where its rays start, and how many it traces
 // this frame or none.
@@ -652,7 +653,38 @@ const BURIED=.25;
 // A ray that meets a box of the ground from below counts as so many. Under a steep
 // hill most rays end on the upright sides of the boxes, which tell nothing, while
 // one in the open meets hardly any from below.
-const BELOW=4u;
+const BELOW=4.;
+// What the rays write of a probe holds more than what surfaces read of it (Probe in light.wgsl).
+// The last word of its place has bit 0 if the probe is valid, bit 1 once it has had rays, and
+// ten bits for the balance along each axis. The signs of its distances, which are never below
+// 0, hold the share of its rays that met something solid from within: see BURIED.
+const DISTANCES:u32=0x7fff7fffu;
+fn sign_bits(bits:u32,word:u32)->u32{
+    let two=bits>>(2u*word);
+    return ((two&1u)<<15u)|((two&2u)<<30u);
+}
+fn probe_enclosed(p:Probe)->f32{
+    let words=array<u32,5>(p.sh1.z,p.sh1.w,p.vis.x,p.vis.y,p.vis.z);
+    var bits=0u;
+    for(var k=0u;k<5u;k++){bits|=(((words[k]>>15u)&1u)|((words[k]>>30u)&2u))<<(2u*k);}
+    return f32(bits)*(1./1023.);
+}
+fn found_balance(p:Probe)->vec3f{
+    let w=p.pos.w;
+    return vec3f(bitcast<vec3i>(vec3u(w<<20u,w<<10u,w))>>vec3u(22u))*(1./511.);
+}
+struct Lobes{mean:vec3f,x:vec3f,y:vec3f,z:vec3f}
+fn lobes_of(p:Probe)->Lobes{
+    let r1=unpack2x16float(p.sh0.y);let x1=unpack2x16float(p.sh0.w);let y1=unpack2x16float(p.sh1.y);
+    return Lobes(vec3f(unpack2x16float(p.sh0.x),r1.x),vec3f(unpack2x16float(p.sh0.z),x1.x),vec3f(unpack2x16float(p.sh1.x),y1.x),vec3f(r1.y,x1.y,y1.y));
+}
+fn half2(v:vec2f)->u32{return pack2x16float(clamp(v,vec2f(-65000.),vec2f(65000.)));}
+// `spread` from 0 to 1 rounds up or down by turns. Late updates move the balance by less than
+// a step, and would otherwise not move it at all.
+fn probe_pack_pos(pos:vec3f,valid:f32,balance:vec3f,spread:vec3f)->vec4u{
+    let b=bitcast<vec3u>(vec3i(min(vec3f(511.),floor(clamp(balance,vec3f(-1.),vec3f(1.))*511.+spread))))&vec3u(1023u);
+    return vec4u(bitcast<vec3u>(pos),select(2u,3u,valid>.5)|(b.x<<2u)|(b.y<<12u)|(b.z<<22u));
+}
 fn probe_ray(j:u32,total:u32,vertical:f32,azimuth:f32)->vec3f{
     let y=1.-2.*((f32(j)+vertical)/f32(total));
     let t=2.39996323*f32(j)+azimuth;
@@ -663,6 +695,96 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     let k=ray*ray;let coeff=k*k*k;
     let u=select(vec3f(0.),coeff,ray>vec3f(0.));
     return array<vec3f,2>(u,coeff-u);
+}
+// A lamp far brighter than its surroundings lights a small spot, which only one ray in dozens
+// meets. The light of a probe would jump whenever one does. So a probe aims a part of its rays
+// at the spots of the lamps that matter most to it, closer together towards their middle. A ray
+// counts by how many of both kinds go its way, and the mean stays what it was.
+// Behind the schedule lie the number of the brightest lamps and their rows: see `Bounce.aim`.
+const AIMS:u32=32u;
+// Of one probe.
+const AIMED:u32=4u;
+// The way to the middle of a spot, and how wide it looks: half the square of its angle.
+var<workgroup> probe_aims:array<vec4f,16>;
+// The spot's part of the aimed rays, and the logarithm that spreads them.
+var<workgroup> probe_parts:array<vec2f,16>;
+// How many rays of a probe are aimed.
+var<workgroup> probe_aimed:array<u32,4>;
+// What a watt adds to the mean light of a place a metre away, by way of a grey surface.
+const LAMP_SENDS_ON:f32=.04;
+// Finds the spots for a probe at `p` whose mean light is `held`, and answers with the rays that
+// are left of `rays`: finding the spot of a beam takes one.
+fn take_aim(group:u32,p:vec3f,held:f32,rays:u32)->u32{
+    probe_aimed[group]=0u;
+    for(var k=0u;k<AIMED;k++){probe_parts[group*AIMED+k]=vec2f(0.);}
+    let first=f.trace.z;
+    if rays<4u||arrayLength(&updates)<first+1u+AIMS{return rays;}
+    var best:array<vec2f,AIMED>;
+    let count=min(updates[first],AIMS);
+    for(var i=0u;i<count;i++){
+        let row=updates[first+1u+i];
+        let light=lights[row];
+        var power=light.color_watts.w*max(light.color_watts.x,max(light.color_watts.y,light.color_watts.z));
+        // The narrower a beam, the more it is raised.
+        if light.cone.x>0.{power*=max(.5-.25*(light.direction.w+light.cone.x),.03);}
+        let d=light.pos_radius.xyz-p;
+        var one=vec2f(LAMP_SENDS_ON*power/(dot(d,d)+1.),f32(row));
+        for(var k=0u;k<AIMED;k++){
+            if one.x>best[k].x{let next=best[k];best[k]=one;one=next;}
+        }
+    }
+    var sum=0.;
+    for(var k=0u;k<AIMED;k++){sum+=best[k].x;}
+    // Where the lamps add little to what is there, even rays do better.
+    let aimed=u32(round(.5*f32(rays)*sum/max(1e-6,sum+.25*held)));
+    if aimed==0u{return rays;}
+    var left=rays;
+    for(var k=0u;k<AIMED;k++){
+        if best[k].x<.02*sum{break;}
+        let light=lights[u32(best[k].y)];
+        var at=light.pos_radius.xyz;
+        var size=.5;
+        if light.cone.x>0.{
+            let far=light.pos_radius.w;
+            let way=cast_ray(at,light.direction.xyz,far,far,0.,0.).d;
+            at+=light.direction.xyz*way;
+            size=max(.3,.5*way*sqrt(max(0.,1.-sq(light.direction.w)))/max(.2,light.direction.w));
+            left--;
+        }
+        let d=at-p;
+        let dd=max(dot(d,d),1e-4);
+        let wide=min(1.,.5*sq(size)/dd);
+        probe_aims[group*AIMED+k]=vec4f(d*inverseSqrt(dd),wide);
+        probe_parts[group*AIMED+k]=vec2f(best[k].x/sum,log(1.+2./wide));
+    }
+    probe_aimed[group]=min(aimed,left/2u);
+    return left;
+}
+fn aimed_ray(group:u32,part:f32,azimuth:f32)->vec3f{
+    var k=group*AIMED;
+    var rest=part;
+    loop{
+        let own=probe_parts[k].x;
+        if rest<own||k%AIMED==AIMED-1u{break;}
+        if probe_parts[k+1u].x<=0.{break;}
+        rest-=own;k++;
+    }
+    let aim=probe_aims[k];
+    let t=min(2.,aim.w*(exp(sat(rest/probe_parts[k].x)*probe_parts[k].y)-1.));
+    let x=normalize(cross(aim.xyz,select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(aim.y)>.9)));
+    let y=cross(aim.xyz,x);
+    return normalize(aim.xyz*(1.-t)+(x*cos(azimuth)+y*sin(azimuth))*sqrt(max(0.,t*(2.-t))));
+}
+// How many times more aimed rays go along `ray` than if they went every way alike.
+fn aimed_there(group:u32,ray:vec3f)->f32{
+    var sum=0.;
+    for(var k=group*AIMED;k<(group+1u)*AIMED;k++){
+        let part=probe_parts[k];
+        if part.x<=0.{break;}
+        let aim=probe_aims[k];
+        sum+=2.*part.x/(part.y*(max(0.,1.-dot(ray,aim.xyz))+aim.w));
+    }
+    return sum;
 }
 @compute @workgroup_size(64) fn update_probes(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) local:u32){
     let lanes=f.trace.x*PROBE_LANES;
@@ -704,6 +826,10 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
             if factor==2u{rays/=4u;}
             // A new probe that waits for its rays. Its record is another place's.
             if factor==3u{rays=0u;next_field[id].pos=vec4u(0u);}
+            let last=next_field[id];
+            let known=(last.pos.w&1u)!=0u&&distance(probe_starts[group].xyz,probe_pos(last))<.18;
+            let was=luma(select(.5*sky_ambient(),vec3f(unpack2x16float(last.sh0.x),unpack2x16float(last.sh0.y).x),known));
+            rays=take_aim(group,probe_starts[group].xyz,was,rays);
         }
         probe_rays[group]=rays;
     }
@@ -728,11 +854,17 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     var own:TexelRay;
     if single{own=texel_ray(texel);}
     let last=select(total,1u,single);
+    var aimed=0u;
+    if !single{aimed=probe_aimed[group];}
+    let even=total-aimed;
     for(var j=select(lane,0u,single);j<last;j+=PROBE_LANES){
        var ray=own.d;var begin=own.o;var skip=0.;
        var objects=own.reach;var ground=own.reach;var inside=0.;
+       var count=1.;
        if !single{
-          ray=probe_ray(j,total,vertical,azimuth);
+          if j<even{ray=probe_ray(j,even,vertical,azimuth);}
+          else{ray=aimed_ray(group,(f32(j-even)+vertical)/f32(aimed),2.39996323*f32(j)+azimuth);}
+          if aimed>0u{count=f32(total)/(f32(even)+f32(aimed)*aimed_there(group,ray));}
           skip=husk_exit(probe_husks[group],pos,ray);
           begin=pos+ray*skip;
           objects=OBJECT_REACH;ground=GROUND_REACH;inside=model;
@@ -754,12 +886,16 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
        // keeps the probe from lighting points past that surface.
        let reach=min(abs(ray)*(hit.d+skip),limit);
        let depth=select(reach,reach*.2,hit.inside);
-       if hit.inside{sum.enclosed+=select(BELOW,1u,hit.mesh);}
-       else if skip>0.&&hit.d<.02{sum.enclosed++;}
-       let w=probe_weights(ray);
+       if hit.inside{sum.enclosed+=count*select(BELOW,1.,hit.mesh);}
+       else if skip>0.&&hit.d<.02{sum.enclosed+=count;}
+       c*=count;
+       sum.count+=count;
+       var w=probe_weights(ray);
+       w[0]*=count;w[1]*=count;
+       sum.wu+=w[0];sum.wv+=w[1];
        sum.mu+=depth*w[0];sum.mv+=depth*w[1];sum.su+=depth*depth*w[0];sum.sv+=depth*depth*w[1];
        sum.color+=c;sum.xx+=c*ray.x;sum.yy+=c*ray.y;sum.zz+=c*ray.z;
-       sum.high+=luma(c)*(1.5*ray.y*ray.y-.5);
+       sum.high+=luma(c)*(2.*abs(ray)-1.);
        if luma(c)>luma(sum.top){sum.top=c;sum.way=ray;}
     }
     probe_sums[local]=sum;
@@ -770,17 +906,16 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
         let s=probe_sums[local+k];
         all.color+=s.color;all.xx+=s.xx;all.yy+=s.yy;all.zz+=s.zz;all.high+=s.high;
         all.mu+=s.mu;all.mv+=s.mv;all.su+=s.su;all.sv+=s.sv;all.enclosed+=s.enclosed;
+        all.wu+=s.wu;all.wv+=s.wv;all.count+=s.count;
         if luma(s.top)>luma(all.top){all.top=s.top;all.way=s.way;}
     }
-    var a=vec3f(.00001);var b=a;
-    for(var j=0u;j<total;j++){
-       let w=probe_weights(probe_ray(j,total,vertical,azimuth));
-       a+=w[0];b+=w[1];
-    }
+    let a=all.wu+.00001;let b=all.wv+.00001;
     let start=probe_starts[group];
     // The record of a probe that just entered lies elsewhere.
-    let prev=next_field[id];
-    let inv=1./f32(total);
+    var prev=next_field[id];
+    let was_enclosed=probe_enclosed(prev);
+    prev.sh1&=vec4u(~0u,~0u,DISTANCES,DISTANCES);prev.vis&=vec4u(DISTANCES);
+    let inv=1./all.count;
     // Six bits have no room for the samples that a long quiet time gathers.
     let named=f32((entry>>18u)&63u);
     let held=named+select(0.,(named-56.)*21.,named>56.&&named<62.);
@@ -797,11 +932,10 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     let over=select(0.,1.-min(1.,others*(1.+known*known*.06)/max(1e-6,most)),known<48.);
     all.color-=all.top*over;
     all.xx-=all.top*(all.way.x*over);all.yy-=all.top*(all.way.y*over);all.zz-=all.top*(all.way.z*over);
-    all.high-=most*(1.5*all.way.y*all.way.y-.5)*over;
-    let slope=PROBE_SLOPE*inv;
-    let rad_n=vec4f(all.color*inv,all.zz.r*slope.x);
-    let x_n=vec4f(all.xx*slope.x,all.zz.g*slope.x);
-    let y_n=vec4f(all.yy*slope.y,all.zz.b*slope.x);
+    all.high-=most*(2.*abs(all.way)-1.)*over;
+    // With the balance, twice the mean of the light times its direction is what a surface along
+    // an axis needs: see probe_balance.
+    let slope=2.*inv;
     // A flash resets radiance, but needlessly replacing the geometry
     // with a handful of rays changes the probe weights on flat ground.
     // Preserve depth at the same site. New cells still start instantly.
@@ -812,25 +946,37 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     // An update has few rays. By those alone a buried probe would count now and then,
     // and light a hill with the dark below it. So their mean tells, which also goes on
     // while the probe is buried.
-    let enclosed=mix(probe_enclosed(prev),f32(all.enclosed)*inv,select(1.,fresh,here));
+    let enclosed=mix(was_enclosed,all.enclosed*inv,select(1.,fresh,here));
     let buried=enclosed>BURIED;
     // The balance is a share of the mean, so mix the light and divide after.
-    let old=luma(vec3f(unpack2x16float(prev.sh0.x),unpack2x16float(prev.sh0.y).x));
-    let high=mix(old*probe_balance(prev),all.high*inv,blend);
-    let balance=high/max(1e-6,mix(old,luma(rad_n.xyz),blend));
-    probe.pos=probe_pack_pos(start.xyz,select(min(start.w,1.),0.,buried),enclosed,f.counts.w,balance);
-    probe.sh0=vec4u(
-        ramp2(prev.sh0.x,rad_n.xy,blend),ramp2(prev.sh0.y,rad_n.zw,blend),
-        ramp2(prev.sh0.z,x_n.xy,blend),ramp2(prev.sh0.w,x_n.zw,blend),
-    );
+    let old=lobes_of(prev);
+    var now:Lobes;
+    now.mean=mix(old.mean,all.color*inv,blend);
+    now.x=mix(old.x,all.xx*slope,blend);now.y=mix(old.y,all.yy*slope,blend);now.z=mix(old.z,all.zz*slope,blend);
+    let high=mix(luma(old.mean)*found_balance(prev),all.high*inv,blend);
+    let balance=clamp(high/max(1e-6,luma(now.mean)),vec3f(-1.),vec3f(1.));
+    let spread=fract(turn*vec3f(.8191725,.6710436,.5497005)+f32(id)*vec3f(.6180340,.3761300,.7548777));
+    probe.pos=probe_pack_pos(start.xyz,select(min(start.w,1.),0.,buried),balance,spread);
+    // A rounded balance lights both ends of an axis more or less. Beside a very bright lamp that
+    // is a lot for the end that lies in the shade. So the slope makes up for it there, and the
+    // bright end, where it is little, has all of the error.
+    let off=found_balance(probe)-balance;
+    now.x+=now.mean*(off.x*sign(luma(now.x)));
+    now.y+=now.mean*(off.y*sign(luma(now.y)));
+    now.z+=now.mean*(off.z*sign(luma(now.z)));
+    probe.sh0=vec4u(half2(now.mean.xy),half2(vec2f(now.mean.z,now.z.x)),half2(now.x.xy),half2(vec2f(now.x.z,now.z.y)));
     probe.sh1=vec4u(
-        ramp2(prev.sh1.x,y_n.xy,blend),ramp2(prev.sh1.y,y_n.zw,blend),
+        half2(now.y.xy),half2(vec2f(now.y.z,now.z.z)),
         ramp2(prev.sh1.z,plus_n.xy,depth_alpha),ramp2(prev.sh1.w,vec2f(plus_n.z,minus_n.x),depth_alpha),
     );
     probe.vis=vec4u(
         ramp2(prev.vis.x,minus_n.yz,depth_alpha),ramp2(prev.vis.y,plus2_n.xy,depth_alpha),
         ramp2(prev.vis.z,vec2f(plus2_n.z,minus2_n.x),depth_alpha),ramp2(prev.vis.w,minus2_n.yz,depth_alpha),
     );
+    // The first ten signs of the distances
+    let bits=u32(round(sat(enclosed)*1023.));
+    probe.sh1.z|=sign_bits(bits,0u);probe.sh1.w|=sign_bits(bits,1u);
+    probe.vis.x|=sign_bits(bits,2u);probe.vis.y|=sign_bits(bits,3u);probe.vis.z|=sign_bits(bits,4u);
     next_field[id]=probe;
 }
 // The light past the wide grid: a record for each of its sides, +x, -x, +z and
@@ -847,7 +993,7 @@ const FAR_FOLLOW:f32=.03;
 // The most rays of a probe in a live picture. With more it belongs to a film,
 // whose pictures don't depend on the ones before.
 const LIVE_RAYS:u32=12u;
-struct FarSum{red:vec4f,green:vec4f,blue:vec4f,high:f32,count:f32}
+struct FarSum{red:vec4f,green:vec4f,blue:vec4f,high:vec3f,count:f32}
 var<workgroup> far_logs:array<vec2f,64>;
 var<workgroup> far_sums:array<FarSum,64>;
 var<workgroup> far_most:f32;
@@ -885,6 +1031,7 @@ fn far_record(i:u32,side:u32)->u32{
         let id=far_record(i,group.x);
         let pos_w=next_field[id].pos.w;
         if (pos_w&1u)==0u{continue;}
+        let balance=found_balance(next_field[id]);
         let sh0=next_field[id].sh0;let sh1=next_field[id].sh1.xy;
         let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
         let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
@@ -894,7 +1041,7 @@ fn far_record(i:u32,side:u32)->u32{
         sum.red+=vec4f(r0.x,x0.x,y0.x,r1.y)*share;
         sum.green+=vec4f(r0.y,x0.y,y0.y,x1.y)*share;
         sum.blue+=vec4f(r1.x,x1.x,y1.x,y1.y)*share;
-        sum.high+=f32(bitcast<i32>(pos_w)>>20u)*(1./2047.)*bright*share;
+        sum.high+=balance*bright*share;
         sum.count+=1.;
     }
     far_sums[lane]=sum;
@@ -919,10 +1066,10 @@ fn far_record(i:u32,side:u32)->u32{
     let inv=1./all.count;
     let red=all.red*inv;let green=all.green*inv;let blue=all.blue*inv;
     let before=luma(vec3f(unpack2x16float(old.sh0.x),unpack2x16float(old.sh0.y).x));
-    let high=mix(before*probe_balance(old),all.high*inv,share);
+    let high=mix(before*found_balance(old),all.high*inv,share);
     let bright=mix(before,luma(vec3f(red.x,green.x,blue.x)),share);
     var mean:Probe;
-    mean.pos=probe_pack_pos(vec3f(0.),1.,0.,f.counts.w,high/max(1e-6,bright));
+    mean.pos=probe_pack_pos(vec3f(0.),1.,high/max(1e-6,bright),vec3f(.5));
     mean.sh0=vec4u(
         ramp2(old.sh0.x,vec2f(red.x,green.x),share),ramp2(old.sh0.y,vec2f(blue.x,red.w),share),
         ramp2(old.sh0.z,vec2f(red.y,green.y),share),ramp2(old.sh0.w,vec2f(blue.y,green.w),share),

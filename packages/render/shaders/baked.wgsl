@@ -68,8 +68,8 @@ fn baked_air(p:vec3f,n:vec3f,r:vec3f)->LightPair{
         let cell=low+select(vec3u(0u),vec3u(1u),k);
         let probe=baked_probes[1u+cell.x+head.sh0.x*(cell.z+head.sh0.z*cell.y)];
         let weight=tap_weight(biased,n,probe,t.x*t.y*t.z);
-        along_n+=vec4f(grid_dir(probe,n)*weight,weight);
-        along_r+=grid_dir(probe,r)*weight;
+        along_n+=vec4f(baked_dir(probe,n)*weight,weight);
+        along_r+=baked_dir(probe,r)*weight;
     }
     let inv=1./max(.0001,along_n.w);
     // Where none of them sees the point, the live ones answer.

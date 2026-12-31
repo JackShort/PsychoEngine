@@ -126,8 +126,8 @@ test "probe inspection preserves all coefficients and meta" {
         let base = i.to_f32() * 10.0f32
         let words = [
             std.f32.to_bits(100.25f32 + base), std.f32.to_bits(-4.5f32 + base), std.f32.to_bits(-88.75f32 - base),
-            // Traced seven and eight frames ago, before the count wrapped.
-            1u32 | ((48u32 + i) << 1u32) | ((507u32 - i) << 11u32) | ([1023u32, 0xffff_fe00u32][i.to_u64()] << 20u32),
+            // There by all but three and four of fifteen parts
+            1u32 | ((3u32 + i) << 1u32) | ([255u32, 256u32][i.to_u64()] << 5u32) | (2u32 << 14u32) | (511u32 << 23u32),
             half_pair(0.5f32 + base, 1.0f32 + base), half_pair(1.5f32 + base, -0.25f32),
             half_pair(0.25f32, -0.5f32), half_pair(0.75f32, 0.125f32),
             half_pair(-0.125f32, 0.375f32), half_pair(0.625f32, -0.75f32),
@@ -137,18 +137,18 @@ test "probe inspection preserves all coefficients and meta" {
         ]
         for w in words { push_word(mut card, w) }
     }
-    let expanded = unpack_probes(card, 512u32 + 2u32)
+    let expanded = unpack_probes(card)
     assert expanded.len() == 72u64
     for i in 0u64..2u64 {
         let base = i.to_f32() * 10.0f32
         let expected: Vec<f32> = [
             0.5f32 + base, 1.0f32 + base, 1.5f32 + base, 1.0f32,
-            0.25f32, -0.5f32, 0.75f32, [1023.0f32, -512.0f32][i] / 2047.0f32,
-            -0.125f32, 0.375f32, 0.625f32, 0.0f32,
-            -0.25f32, 0.125f32, -0.75f32, 0.0f32,
-            100.25f32 + base, -4.5f32 + base, -88.75f32 - base, 1.0f32,
-            2.0f32, 3.0f32, 4.0f32, 7.0f32 + i.to_f32(),
-            5.0f32, 6.0f32, 7.0f32, 48.0f32 + i.to_f32(),
+            0.25f32, -0.5f32, 0.75f32, [255.0f32, -256.0f32][i] / 255.0f32,
+            -0.125f32, 0.375f32, 0.625f32, 2.0f32 / 255.0f32,
+            -0.25f32, 0.125f32, -0.75f32, -1.0f32 / 255.0f32,
+            100.25f32 + base, -4.5f32 + base, -88.75f32 - base, 1.0f32 - (3.0f32 + i.to_f32()) / 15.0f32,
+            2.0f32, 3.0f32, 4.0f32, 0.0f32,
+            5.0f32, 6.0f32, 7.0f32, 0.0f32,
             4.0f32, 9.0f32, 16.0f32, 0.0f32, 25.0f32, 36.0f32, 49.0f32, 0.0f32,
         ]
         assert expanded.view_of()[36u64 * i..36u64 * i + 36u64] == expected.view_of()
@@ -576,10 +576,7 @@ priv fn changing_boxes() -> Vec<u64> needs { std.test.Asserts } {
     all = 0u64
     for i in 0u64..200u64 { for k in 0u64..10u64 { all = grid_fold(all, dynamic_box_budget(i * 601u64, k * 1111u64)) } }
     out.push(all)
-    let bytes: Vec<u8> = []
-    for _ in 0u64..4096u64 { push_word(mut bytes, rng.next_u32()) }
     all = 0u64
-    for v in unpack_probes(bytes, 70_000u32) { all = grid_fold(all, std.f32.to_bits(v).to_u64()) }
     for i in 0u32..65536u32 { all = grid_fold(all, std.f32.to_bits(half_to_float(i)).to_u64()) }
     out.push(all)
     out
@@ -726,8 +723,8 @@ test "boxes that change wake and choose what they do in the other engine" {
         7747326367030316714u64, 10194041862555451078u64, 7591383151010419761u64, 17812388290992790445u64,
         // Those that are chosen, and come or go
         394629600537495797u64, 17029342437474812252u64,
-        // The budget, and unpacked probes
-        5739193690198375632u64, 15340050144506662029u64,
+        // The budget, and every half float
+        5739193690198375632u64, 2656003053255824851u64,
     ]
     assert changing_boxes() == expected
 }
@@ -829,4 +826,28 @@ test "lamp strips keep immediate flash and fade order at rounded boundaries (ER-
     more.push(dark_lamp())
     let found = lamps_changed(old, more)
     assert found.was[256u64] == .Some(0u64)
+}
+
+test "probes aim at the bright lamps, and of many at those that light the place most" {
+    let one = |x: f32, watts: f32| -> art.RadianceLight {
+        art.RadianceLight { pos_radius: [x, 2.0f32, 0.0f32, 8.0f32], color_watts: [0.5f32, 1.0f32, 0.25f32, watts], direction: [0.0f32; 4], cone: [0.0f32; 4] }
+    }
+    let rows: Vec<u32> = [7u32]
+    brightest_rows(mut rows, [one(0.0f32, 28.0f32), one(300.0f32, 29.0f32), one(0.0f32, 0.0f32), one(5.0f32, 3000.0f32)], pe_math.Vec3.zero())
+    assert rows.view_of() == [1u32, 3u32]
+    // Twice as many as there is room for, all alike: the nearer half, in their order
+    let many = [one(if i % 2u32 == 0u32 { i.to_f32() } else { 500.0f32 + i.to_f32() }, 100.0f32) for i in 0u32..2u32 * AIMS.to_u32()]
+    brightest_rows(mut rows, many, pe_math.Vec3.zero())
+    assert rows == [2u32 * i for i in 0u32..AIMS.to_u32()]
+    // A far one that is bright enough takes the place of the one that lights it least.
+    many[1u64] = one(501.0f32, 1.0e8f32)
+    brightest_rows(mut rows, many, pe_math.Vec3.zero())
+    assert rows.len() == AIMS && rows[1u64] == 1u32 && rows[AIMS - 1u64] == 2u32 * AIMS.to_u32() - 4u32
+}
+
+test "the smallest half floats keep their digits" {
+    let part = 1.0f32 / 16777216.0f32
+    for bits in [1u32, 2u32, 3u32, 5u32, 0x200u32, 0x300u32, 0x3ffu32, 0x400u32, 0x401u32] {
+        assert half_to_float(bits) == bits.to_f32() * part && half_to_float(bits | 0x8000u32) == -bits.to_f32() * part
+    }
 }

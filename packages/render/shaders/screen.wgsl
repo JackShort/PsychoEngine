@@ -69,12 +69,16 @@ fn ssr_probe_dir(p:SSRProbe,n:vec3f)->vec3f{
     let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
     let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
     let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
-    // As in grid_dir (light.wgsl).
-    let balance=f32(bitcast<i32>(p.pos.w)>>20u)*(1./2047.);
-    return max(vec3f(0.),vec3f(r0,r1.x)*(1.+balance*(1.875*n.y*n.y-.625*dot(n,n)))+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
+    // As probe_light in light.wgsl.
+    let w=p.pos.w;
+    let balance=vec3f(bitcast<vec3i>(vec3u(w<<18u,w<<9u,w))>>vec3u(23u))*(1./255.);
+    let x=vec3f(x0,x1.x);let y=vec3f(y0,y1.x);let z=vec3f(r1.y,x1.y,y1.y);
+    let all=vec3f(r0,r1.x)*(1.+dot(balance,n*n));
+    let s=n*abs(n);
+    return max(vec3f(0.),max(all+n.x*x+n.y*y+n.z*z,.6*(all+s.x*x+s.y*y+s.z*z)));
 }
 // How much a probe counts: see probe_there in light.wgsl.
-fn ssr_probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&1023u)*(1./1023.));}
+fn ssr_probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&15u)*(1./15.));}
 // Evaluate the 64-byte FP16 GI probe field as an indoor/local reflection fallback
 // whenever a screen-space reflection ray misses or exits the viewport.
 fn ssr_probe_gather(p:vec3f,r:vec3f,level:u32)->vec4f{

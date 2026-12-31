@@ -54,7 +54,7 @@ struct V {
     @location(7) red: vec4f,
     @location(8) green: vec4f,
     @location(9) blue: vec4f,
-    @location(10) balance: f32,
+    @location(10) balance: vec3f,
 }
 // Light from all around a point, for each colour the mean and what a normal
 // adds to it, and probe_balance in light.wgsl.
@@ -62,7 +62,7 @@ struct Fill {
     red: vec4f,
     green: vec4f,
     blue: vec4f,
-    balance: f32,
+    balance: vec3f,
 }
 struct Pixel {
     @location(0) color: vec4f,
@@ -268,7 +268,8 @@ fn far_fill(p: vec3f) -> Fill {
         o.green += vec4f(m0.y, x0.y, y0.y, x1.y) * w;
         o.blue += vec4f(m1.x, x1.x, y1.x, y1.y) * w;
         let y = dot(vec3f(m0, m1.x), vec3f(.2126, .7152, .0722)) * w;
-        o.balance += f32(bitcast<i32>(probe[0].w) >> 20u) * (1. / 2047.) * y;
+        let packed = probe[0].w;
+        o.balance += vec3f(bitcast<vec3i>(vec3u(packed << 18u, packed << 9u, packed)) >> vec3u(23u)) * (y / 255.);
         bright += y;
         sum += w;
     }
@@ -278,9 +279,14 @@ fn far_fill(p: vec3f) -> Fill {
     return Fill(o.red / sum, o.green / sum, o.blue / sum, o.balance / max(bright, 1e-6));
 }
 fn fill_light(f: Fill, n: vec3f) -> vec3f {
-    // As in grid_dir (light.wgsl).
-    let about = vec4f(1. + f.balance * (1.875 * n.y * n.y - .625 * dot(n, n)), n);
-    return max(vec3f(0.), vec3f(dot(f.red, about), dot(f.green, about), dot(f.blue, about)));
+    // As probe_light in light.wgsl.
+    let all = 1. + dot(f.balance, n * n);
+    let about = vec4f(all, n);
+    let least = .6 * vec4f(all, n * abs(n));
+    return max(vec3f(0.), max(
+        vec3f(dot(f.red, about), dot(f.green, about), dot(f.blue, about)),
+        vec3f(dot(f.red, least), dot(f.green, least), dot(f.blue, least)),
+    ));
 }
 fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -> V {
     let bits = u32(half.w);

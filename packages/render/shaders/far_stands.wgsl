@@ -43,7 +43,7 @@ struct S {
     @location(9) @interpolate(flat) red: vec4f,
     @location(10) @interpolate(flat) green: vec4f,
     @location(11) @interpolate(flat) blue: vec4f,
-    @location(12) @interpolate(flat) balance: f32,
+    @location(12) @interpolate(flat) balance: vec3f,
 }
 // Match origin_phase in global.wgsl.
 fn far_phase(k: vec3f, turns: f32) -> f32 {

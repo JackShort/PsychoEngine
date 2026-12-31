@@ -29,7 +29,7 @@ pub fn half_to_float(bits: u32) -> f32 {
     if exp != 0u32 { return std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32)) }
     if mant == 0u32 { return std.f32.from_bits(sign) }
     let shift = mant.leading_zeros() - 21u32
-    std.f32.from_bits(sign | ((127u32 - 14u32 - shift) << 23u32) | (((mant << (shift + 1u32)) & 0x03ffu32) << 13u32))
+    std.f32.from_bits(sign | ((127u32 - 14u32 - shift) << 23u32) | (((mant << shift) & 0x03ffu32) << 13u32))
 }
 
 @inline
@@ -37,10 +37,10 @@ priv fn word_at(bytes: [u8], at: u64) -> u32 {
     bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
 }
 
-/// Nine vectors for every record. `now` is the frame that drew last. A record keeps the frame it
-/// was traced in, of which its age comes.
+/// Nine vectors for every record: the mean of the light, what each axis adds to it with the balance
+/// along that axis, the place with how much of the probe is there, and the distances around it.
 @overflow(wrap)
-pub fn unpack_probes(bytes: [u8], now: u32) -> Vec<f32> {
+pub fn unpack_probes(bytes: [u8]) -> Vec<f32> {
     let count = bytes.len() / PROBE_RECORD_BYTES
     let out = Vec.with_capacity<f32>(count * PROBE_RECORD_FLOATS)
     for i in 0u64..count {
@@ -53,18 +53,16 @@ pub fn unpack_probes(bytes: [u8], now: u32) -> Vec<f32> {
             h[2u64 * k + 1u64] = half_to_float(words[k + 4u64] >> 16u32)
         }
         let meta = words[3]
-        let valid = (meta & 1u32).to_f32()
-        let rays = ((meta >> 1u32) & 0x3ffu32).to_f32()
-        let age = ((now - (meta >> 11u32)) & 0x1ffu32).to_f32()
-        let balance = (meta.to_i32() >> 20i32).to_f32() / 2047.0f32
+        let there = if (meta & 1u32) == 0u32 { 0.0f32 } else { 1.0f32 - ((meta >> 1u32) & 15u32).to_f32() / 15.0f32 }
+        let balance = probe_balance(meta)
         let record = [
             h[0], h[1], h[2], 1.0f32,
-            h[4], h[5], h[6], balance,
-            h[8], h[9], h[10], 0.0f32,
-            h[3], h[7], h[11], 0.0f32,
-            std.f32.from_bits(words[0]), std.f32.from_bits(words[1]), std.f32.from_bits(words[2]), valid,
-            h[12], h[13], h[14], age,
-            h[15], h[16], h[17], rays,
+            h[4], h[5], h[6], balance.x,
+            h[8], h[9], h[10], balance.y,
+            h[3], h[7], h[11], balance.z,
+            std.f32.from_bits(words[0]), std.f32.from_bits(words[1]), std.f32.from_bits(words[2]), there,
+            h[12], h[13], h[14], 0.0f32,
+            h[15], h[16], h[17], 0.0f32,
             h[18], h[19], h[20], 0.0f32,
             h[21], h[22], h[23], 0.0f32,
         ]
@@ -220,7 +218,7 @@ pub fn bright_positions(mut hot: Vec<pe_math.Vec4>, lights: [art.RadianceLight],
         for lamp in some {
             let p = pe_math.Vec4.from_array(lamp.pos_radius)
             let c = pe_math.Vec4.from_array(lamp.color_watts)
-            if c.truncate().max_element() * c.w <= 28.0f32 { continue }
+            if c.truncate().max_element() * c.w <= LAMP_BRIGHT { continue }
             let key = strip_key(p.x)
             let seen = false
             let at = strips.last[key.to_u64()]
@@ -236,6 +234,29 @@ pub fn bright_positions(mut hot: Vec<pe_math.Vec4>, lights: [art.RadianceLight],
     }
 }
 
+/// The rows of the lamps that probes aim rays at, in their order: the bright ones, and of more than
+/// `AIMS` those that light the place around `focus` most.
+pub fn brightest_rows(mut rows: Vec<u32>, lights: [art.RadianceLight], focus: pe_math.Vec3) {
+    rows.clear()
+    let looks = Vec.new<f32>()
+    for i in 0u64..std.num.min(lights.len(), CLUSTER_MAX_LAMPS) {
+        let power = lamp_strength(lights[i]).max_element()
+        if !(power > LAMP_BRIGHT) || lights[i].pos_radius[3u64] <= 0.0f32 { continue }
+        let look = power / (pe_math.Vec4.from_array(lights[i].pos_radius).truncate().distance_squared(focus) + 25.0f32)
+        if rows.len() < AIMS {
+            rows.push(i.to_u32())
+            looks.push(look)
+            continue
+        }
+        let least = 0u64
+        for j in 1u64..AIMS { if looks[j] < looks[least] { least = j } }
+        if look > looks[least] { rows[least] = i.to_u32(); looks[least] = look }
+    }
+    rows.sort()
+}
+
+/// Watts of a colour above which a lamp is bright for the probes around it
+pub const LAMP_BRIGHT: f32 = 28.0f32
 priv const FLASH_STEP: f32 = 96.0f32
 
 priv fn lamp_strength(lamp: art.RadianceLight) -> pe_math.Vec3 {

@@ -11,8 +11,9 @@ const LAMP_ALLOW_MEGA:u32=64u;
 /*OE_VSM_BINDINGS*/
 struct Probe {
    // Exact FP32 world position in .xyz; .w bit-packs:
-   // bit 0 = valid, bits 1..10 = probe_enclosed, bits 11..19 = the frame it was
-   // traced in, bits 20..31 = its balance (see probe_balance).
+   // bit 0 = valid, bits 1..4 = how much of it has faded (see probe_there),
+   // bits 5..31 = its balance (see probe_balance). What the rays wrote is packed
+   // a little differently until glide_probes in probe_carry.wgsl hands it on.
    // Remaining 48 bytes pack 12 SH irradiance + 12 visibility floats as FP16
    // so every probe fits in one 64-byte GPU cache line (2x lower bandwidth).
    pos:vec4u,
@@ -27,28 +28,58 @@ fn probe_pos(p:Probe)->vec3f{
 fn probe_valid(p:Probe)->f32{return f32(p.pos.w&1u);}
 // How much a probe of the live grids counts, from its last word: 1, or less while it fades
 // (glide_probes in probe_carry.wgsl).
-fn probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&1023u)*(1./1023.));}
-// The share of its rays that met something solid from within: see BURIED. Only what the
-// rays wrote holds it.
-fn probe_enclosed(p:Probe)->f32{return f32((p.pos.w>>1u)&1023u)*(1./1023.);}
-// How much more of a probe's light comes from above and below than from the
-// horizon: its mean times (3y*y-1)/2, over its mean. From -.5 to 1, and 0 where
-// it comes from everywhere alike.
-fn probe_balance(p:Probe)->f32{return f32(bitcast<i32>(p.pos.w)>>20u)*(1./2047.);}
-// What that adds to the mean, for light that falls on a surface facing `n`. Sky
-// and ground change most with height, so of the five second-order terms this one
-// carries nearly all of their light. Without it a bright horizon lit level ground
-// a tenth too much. Shorter normals get less, as from the linear terms.
-fn balance_share(n:vec3f)->f32{return 1.875*n.y*n.y-.625*dot(n,n);}
-// What the linear terms add for a surface facing the light, sideways and upward.
-// The exact number is 2. With less, light from below reaches ground that faces
-// up. Sideways that overshoots beside a lamp or a bright opening, and a little
-// less gave the smaller error in rooms.
-const PROBE_SLOPE=vec2f(1.83,2.);
-fn probe_pack_pos(pos:vec3f,valid:f32,enclosed:f32,frame:u32,balance:f32)->vec4u{
-   let packed=select(0u,1u,valid>.5)|(u32(round(sat(enclosed)*1023.))<<1u)|((frame&511u)<<11u)
-      |(bitcast<u32>(i32(round(clamp(balance,-.5,1.)*2047.)))<<20u);
-   return vec4u(bitcast<u32>(pos.x),bitcast<u32>(pos.y),bitcast<u32>(pos.z),packed);
+fn probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&15u)*(1./15.));}
+// How much more of a probe's light comes along each axis, from either end, than
+// across it: the mean of 2|d|-1 over its light, from the directions `d`. From -1
+// to 1, and 0 where light comes from everywhere alike. With the mean and the
+// linear terms it tells the light of a floor, a ceiling and a wall along the axes
+// exactly, however narrow the beam: light from the side such a surface faces adds
+// what it should, and light from behind it adds nothing. With the mean and the
+// linear terms alone, light from behind would take some of the rest away, and a
+// lamp close to the floor would darken the floor around it.
+fn probe_balance(w:u32)->vec3f{
+   return vec3f(bitcast<vec3i>(vec3u(w<<18u,w<<9u,w))>>vec3u(23u))*(1./255.);
+}
+// The light of a probe, or of several, on its way to a surface: what each axis adds, and the
+// even part with what the balance adds for one that faces `n` and for one that faces `r`.
+struct ProbeLight{n:vec3f,r:vec3f,x:vec3f,y:vec3f,z:vec3f}
+// Adds a share `w` of a probe. Shorter `n` and `r` get less of all but the mean. Their squares
+// are not handed in: numbers kept over a loop cost the forward pass more than working them out.
+fn add_probe(sum:ptr<function,ProbeLight>,pos_w:u32,sh0:vec4u,sh1_xy:vec2u,n:vec3f,r:vec3f,w:f32){
+   let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+   let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+   let y0=unpack2x16float(sh1_xy.x);let y1=unpack2x16float(sh1_xy.y);
+   let mean=vec3f(r0,r1.x)*w;
+   let balance=probe_balance(pos_w);
+   (*sum).n+=mean*(1.+dot(balance*n,n));
+   (*sum).r+=mean*(1.+dot(balance*r,r));
+   (*sum).x+=vec3f(x0,x1.x)*w;
+   (*sum).y+=vec3f(y0,y1.x)*w;
+   (*sum).z+=vec3f(r1.y,x1.y,y1.y)*w;
+}
+// Light on a surface facing `n`, where `even` is the part of `sum` for that direction. Light
+// adds up, so the probes around a point count together, and all this is needed only once.
+//
+// Between the axes the linear terms take too much from a surface that turns away
+// from a bright spot: each bump of a floor beside a lamp would have a black side.
+// What the axes that it faces get, each by its share, is never too little there.
+const PROBE_LEAST:f32=.6;
+fn probe_light(even:vec3f,sum:ProbeLight,n:vec3f)->vec3f{
+   let s=n*abs(n);
+   let along=even+n.x*sum.x+n.y*sum.y+n.z*sum.z;
+   let least=PROBE_LEAST*(even+s.x*sum.x+s.y*sum.y+s.z*sum.z);
+   return max(vec3f(0.),max(along,least));
+}
+// Light on a surface facing `n` from a probe that a bake left. Those are kept in files with a
+// single balance, in the upper twelve bits of the last word: how much more comes from above and
+// below than from the horizon, the mean of (3y*y-1)/2 over the light.
+fn baked_dir(p:Probe,n:vec3f)->vec3f{
+   let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
+   let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
+   let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
+   let balance=f32(bitcast<i32>(p.pos.w)>>20u)*(1./2047.);
+   let all=vec3f(r0,r1.x)*(1.+balance*(1.875*n.y*n.y-.625*dot(n,n)));
+   return max(vec3f(0.),all+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
 }
 // `kind` is the lamp's packed shape when it shades as one (area.wgsl), or
 // zero for a point.
@@ -511,10 +542,9 @@ fn grid_view(level:u32)->GridView{
 }
 fn grid_at(v:GridView,slot:vec3u)->u32{return v.first+slot.x+v.dims.x*(slot.z+slot.y*v.dims.z);}
 fn grid_dir(p:Probe,n:vec3f)->vec3f{
-   let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
-   let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
-   let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
-   return max(vec3f(0.),vec3f(r0,r1.x)*(1.+probe_balance(p)*balance_share(n))+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
+   var sum:ProbeLight;
+   add_probe(&sum,p.pos.w,p.sh0,p.sh1.xy,n,n,1.);
+   return probe_light(sum.n,sum,n);
 }
 // How much of the light at a probe counts `dst` away along `v`. A probe keeps
 // the mean distance to what surrounds it along each half axis, and the mean
@@ -607,28 +637,6 @@ fn field_tap_weight(idx:u32,pos_u:vec4u,biased:vec3f,n:vec3f,spatial:f32,sh1_zw:
    }
    return spatial*facing*vis;
 }
-fn field_dir_one(pos_w:u32,sh0:vec4u,sh1_xy:vec2u,n:vec3f,bal_n:f32)->vec3f{
-   let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
-   let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
-   let y0=unpack2x16float(sh1_xy.x);let y1=unpack2x16float(sh1_xy.y);
-   let pb=f32(bitcast<i32>(pos_w)>>20u)*(1./2047.);
-   return max(vec3f(0.),vec3f(r0,r1.x)*(1.+pb*bal_n)+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
-}
-// Unpacks a probe's FP16 SH irradiance once to evaluate both diffuse (`n`) and glossy (`r`) directions.
-fn field_dir_pair(pos_w:u32,sh0:vec4u,sh1_xy:vec2u,n:vec3f,bal_n:f32,r:vec3f,bal_r:f32)->LightEdge{
-   let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
-   let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
-   let y0=unpack2x16float(sh1_xy.x);let y1=unpack2x16float(sh1_xy.y);
-   let c0=vec3f(r0,r1.x);let cx=vec3f(x0,x1.x);let cy=vec3f(y0,y1.x);let cz=vec3f(r1.y,x1.y,y1.y);
-   let pb=f32(bitcast<i32>(pos_w)>>20u)*(1./2047.);
-   return LightEdge(
-      max(vec3f(0.),c0*(1.+pb*bal_n)+n.x*cx+n.y*cy+n.z*cz),
-      max(vec3f(0.),c0*(1.+pb*bal_r)+r.x*cx+r.y*cy+r.z*cz),
-   );
-}
-fn grid_dir_pair(p:Probe,n:vec3f,bal_n:f32,r:vec3f,bal_r:f32)->LightEdge{
-   return field_dir_pair(p.pos.w,p.sh0,p.sh1.xy,n,bal_n,r,bal_r);
-}
 fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
    var c:GridCorners;
    var biased:vec3f;
@@ -643,8 +651,7 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
       c=grid_corners(biased,v);
       first=v.first;dx=v.dims.x;dz=v.dims.z;
    }
-   let bal_n=balance_share(n);
-   var total=vec4f(0.);
+   var sum:ProbeLight;var total=0.;
    for(var j=0u;j<8u;j++){
       let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
       let t=select(1.-c.w,c.w,k);
@@ -658,9 +665,9 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
-      if w>0.{total+=vec4f(field_dir_one(pos_u.w,field[idx].sh0,sh1.xy,n,bal_n)*w,w);}
+      if w>0.{add_probe(&sum,pos_u.w,field[idx].sh0,sh1.xy,n,n,w);total+=w;}
    }
-   return vec4f(total.xyz/max(.0001,total.w),total.w);
+   return vec4f(probe_light(sum.n,sum,n)/max(.0001,total),total);
 }
 // Probe light about two directions from the same taps: `n` places and
 // weighs them as for diffuse light, and `r` is read from them too, such as
@@ -685,8 +692,7 @@ fn grid_near_pair(v:GridView,biased:vec3f,n:vec3f,r:vec3f,amount:f32)->LightPair
    let wx=probe_kernel(t.x,amount);
    let wy=probe_kernel(t.y,amount);
    let wz=probe_kernel(t.z,amount);
-   let bal_n=balance_share(n);let bal_r=balance_share(r);
-   var along_n=vec4f(0.);var along_r=vec3f(0.);
+   var sum:ProbeLight;var total=0.;
    for(var j=0u;j<27u;j++){
       let rel=vec3u(j%3u,j/9u,(j/3u)%3u);
       let part=wx[rel.x]*wy[rel.y]*wz[rel.z];
@@ -698,14 +704,10 @@ fn grid_near_pair(v:GridView,biased:vec3f,n:vec3f,r:vec3f,amount:f32)->LightPair
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
-      if w>0.{
-         let gp=field_dir_pair(pos_u.w,field[idx].sh0,sh1.xy,n,bal_n,r,bal_r);
-         along_n+=vec4f(gp.n*w,w);
-         along_r+=gp.r*w;
-      }
+      if w>0.{add_probe(&sum,pos_u.w,field[idx].sh0,sh1.xy,n,r,w);total+=w;}
    }
-   let inv=1./max(.0001,along_n.w);
-   return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
+   let inv=1./max(.0001,total);
+   return LightPair(probe_light(sum.n,sum,n)*inv,probe_light(sum.r,sum,r)*inv,total);
 }
 fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
    var c:GridCorners;
@@ -726,10 +728,7 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
       c=grid_corners(biased,v);
       first=v.first;dx=v.dims.x;dz=v.dims.z;
    }
-   let bal_n=balance_share(n);
-   let bal_r=balance_share(r);
-   var along_n=vec4f(0.);
-   var along_r=vec3f(0.);
+   var sum:ProbeLight;var total=0.;
    for(var j=0u;j<8u;j++){
       let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
       let t=select(1.-c.w,c.w,k);
@@ -743,14 +742,10 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
-      if w>0.{
-         let gp=field_dir_pair(pos_u.w,field[idx].sh0,sh1.xy,n,bal_n,r,bal_r);
-         along_n+=vec4f(gp.n*w,w);
-         along_r+=gp.r*w;
-      }
+      if w>0.{add_probe(&sum,pos_u.w,field[idx].sh0,sh1.xy,n,r,w);total+=w;}
    }
-   let inv=1./max(.0001,along_n.w);
-   return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
+   let inv=1./max(.0001,total);
+   return LightPair(probe_light(sum.n,sum,n)*inv,probe_light(sum.r,sum,r)*inv,total);
 }
 // How much each side of the wide grid, +x, -x, +z and -z, lends to a place past
 // it. From where the grid begins to fade only the sides that the place lies
@@ -768,25 +763,20 @@ fn far_sides(at:vec2f)->vec4f{
 struct LightEdge{n:vec3f,r:vec3f}
 fn grid_edge(p:vec3f,n:vec3f,r:vec3f)->LightEdge{
    let v=grid_view(2u);
-   var along_n=vec4f(0.);
-   var along_r=vec3f(0.);
+   var sum:ProbeLight;var total=0.;
    if v.ready{
       let reach=f.grid_reach[2];
       let half=(.5*(vec2f(v.dims.xz)-1.)-1.-reach.w)*v.spacing.xz;
       let sides=far_sides((p.xz-reach.xz)/half);
-      let bal_n=balance_share(n);
-      let bal_r=balance_share(r);
       for(var i=0u;i<4u;i++){
          if sides[i]<=0.{continue;}
          let idx=v.first+v.dims.w+i;
          let pos_w=field[idx].pos.w;
          if (pos_w&1u)==0u{continue;}
-         let gp=field_dir_pair(pos_w,field[idx].sh0,field[idx].sh1.xy,n,bal_n,r,bal_r);
-         along_n+=vec4f(gp.n*sides[i],sides[i]);
-         along_r+=gp.r*sides[i];
+         add_probe(&sum,pos_w,field[idx].sh0,field[idx].sh1.xy,n,r,sides[i]);total+=sides[i];
       }
    }
-   if along_n.w>.001{return LightEdge(along_n.xyz/along_n.w,along_r/along_n.w);}
+   if total>.001{return LightEdge(probe_light(sum.n,sum,n)/total,probe_light(sum.r,sum,r)/total);}
    return LightEdge(environment_diffuse(n),environment_diffuse(r));
 }
 // Fine, coarse and wide probes in turn, each as far as it reaches, then the

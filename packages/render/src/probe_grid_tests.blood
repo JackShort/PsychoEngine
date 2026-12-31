@@ -704,3 +704,35 @@ test "a probe that steps aside in its cell is told from one of another cell" {
         }
     }
 }
+
+/// A record with light from `d`, whose mean is 1, and `around` it, as the rays of `update_probes` add
+/// it up.
+priv fn lit_from(d: pe_math.Vec3, around: f32) -> ProbeGpu {
+    let pair = |a: f32, b: f32| -> u32 { probe_pack_f16_pair(a, b) }
+    let (s, mean) = (d.scale(2.0f32), 1.0f32 + around)
+    ProbeGpu {
+        pos: probe_pack_pos(pe_math.Vec3.zero(), 1.0f32, d.abs().scale(2.0f32).sub(pe_math.Vec3.splat(1.0f32)).scale(1.0f32 / mean))
+        sh0: u32x4(pair(mean, mean), pair(mean, s.z), pair(s.x, s.x), pair(s.x, s.z))
+        sh1: u32x4(pair(s.y, s.y), pair(s.y, s.z), 0u32, 0u32)
+        vis: u32x4_zero()
+    }
+}
+
+test "light from behind a floor or a wall takes nothing away from it" {
+    let axes = [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()]
+    for i in 0u32..200u32 {
+        let y = 1.0f32 - (i.to_f32() + 0.5f32) * 0.01f32
+        let (r, t) = (std.f32.sqrt(1.0f32 - y * y), i.to_f32() * 2.3999632f32)
+        let d = pe_math.vec3(r * std.f32.cos(t), y, r * std.f32.sin(t))
+        let p = lit_from(d, 0.0f32)
+        for axis in axes {
+            for n in [axis, axis.scale(-1.0f32)] {
+                // The mean of a lone beam is 1, and what faces it gets four times that.
+                assert std.f32.abs(probe_eval_dir(p, n).y - 4.0f32 * pe_math.f32_max(d.dot(n), 0.0f32)) < 0.01f32
+            }
+        }
+    }
+    // A bump of the floor that turns away from a spot beside it keeps most of the light around.
+    let bump = pe_math.vec3(0.17364818f32, 0.9848077f32, 0.0f32)
+    assert probe_eval_dir(lit_from(pe_math.vec3(-1.0f32, 0.0f32, 0.0f32), 0.1f32), bump).y > 0.05f32
+}

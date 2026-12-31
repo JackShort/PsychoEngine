@@ -41,18 +41,14 @@ pub fn ProbeGpu.zero() -> ProbeGpu {
     }
 }
 
-/// Packs `(pos, valid, enclosed, frame, balance)` into `ProbeGpu.pos` matching
-/// `light.wgsl::probe_pack_pos`.
+/// Packs a place, how much of the probe is there and its balance along each axis into
+/// `ProbeGpu.pos`, as `light.wgsl` reads them (`probe_there`, `probe_balance`).
 @deterministic
-pub fn probe_pack_pos(pos: pe_math.Vec3, valid: bool, enclosed: f32, frame: u32, balance: f32) -> simd<u32, 4> {
-    let enc_q = pe_math.f32_clamp(enclosed, 0.0f32, 1.0f32) * 1023.0f32
-    let enc_u = std.f32.floor(enc_q + 0.5f32).to_u32() & 1023u32
-    let bal_c = pe_math.f32_clamp(balance, -0.5f32, 1.0f32) * 2047.0f32
-    let bal_i = std.f32.floor(bal_c + 0.5f32).to_i32()
-    let packed = (if valid { 1u32 } else { 0u32 })
-        | (enc_u << 1u32)
-        | ((frame & 511u32) << 11u32)
-        | (bal_i.to_u32() << 20u32)
+pub fn probe_pack_pos(pos: pe_math.Vec3, there: f32, balance: pe_math.Vec3) -> simd<u32, 4> {
+    let part = |v: f32| -> u32 { (std.f32.floor(pe_math.f32_clamp(v, -1.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_i32() & 511i32).to_u32() }
+    let faded = std.f32.floor((1.0f32 - pe_math.f32_clamp(there, 0.0f32, 1.0f32)) * 15.0f32 + 0.5f32).to_u32()
+    let packed = (if there > 0.0f32 { 1u32 | (faded << 1u32) } else { 0u32 })
+        | (part(balance.x) << 5u32) | (part(balance.y) << 14u32) | (part(balance.z) << 23u32)
     u32x4(std.f32.to_bits(pos.x), std.f32.to_bits(pos.y), std.f32.to_bits(pos.z), packed)
 }
 
@@ -68,6 +64,14 @@ pub fn probe_unpack_f16_pair(word: u32) -> (f32, f32) {
     (pe_math.f16_to_f32((word & 0xffffu32).to_u16()), pe_math.f16_to_f32((word >> 16u32).to_u16()))
 }
 
+/// How much more of a probe's light comes along each axis than across it, from the last word of its
+/// place: `light.wgsl::probe_balance`.
+@deterministic
+pub fn probe_balance(word: u32) -> pe_math.Vec3 {
+    let part = |up: u32| -> f32 { ((word << up).to_i32() >> 23i32).to_f32() / 255.0f32 }
+    pe_math.Vec3.new(part(18u32), part(9u32), part(0u32))
+}
+
 /// Evaluates directional irradiance from a 64-byte FP16 `ProbeGpu` matching `screen.wgsl::ssr_probe_dir`.
 @deterministic
 pub fn probe_eval_dir(p: ProbeGpu, n: pe_math.Vec3) -> pe_math.Vec3 {
@@ -80,12 +84,12 @@ pub fn probe_eval_dir(p: ProbeGpu, n: pe_math.Vec3) -> pe_math.Vec3 {
     let (x2, zg) = probe_unpack_f16_pair(sh0_a[3u64])
     let (y0, y1) = probe_unpack_f16_pair(sh1_a[0u64])
     let (y2, zb) = probe_unpack_f16_pair(sh1_a[1u64])
-    let balance = (pos_a[3u64].to_i32() >> 20i32).to_f32() / 2047.0f32
-    let b_share = 1.0f32 + balance * (1.875f32 * n.y * n.y - 0.625f32 * n.dot(n))
-    let r = pe_math.f32_max(0.0f32, ((r0 * b_share + n.x * x0) + n.y * y0) + n.z * zr)
-    let g = pe_math.f32_max(0.0f32, ((r1 * b_share + n.x * x1) + n.y * y1) + n.z * zg)
-    let b = pe_math.f32_max(0.0f32, ((r2 * b_share + n.x * x2) + n.y * y2) + n.z * zb)
-    pe_math.Vec3.new(r, g, b)
+    let all = 1.0f32 + probe_balance(pos_a[3u64]).dot(n.mul(n))
+    let s = n.mul(n.abs())
+    let one = |mean: f32, axes: pe_math.Vec3| -> f32 {
+        pe_math.f32_max(0.0f32, pe_math.f32_max(mean * all + axes.dot(n), 0.6f32 * (mean * all + axes.dot(s))))
+    }
+    pe_math.Vec3.new(one(r0, pe_math.vec3(x0, y0, zr)), one(r1, pe_math.vec3(x1, y1, zg)), one(r2, pe_math.vec3(x2, y2, zb)))
 }
 
 // ---------------------------------------------------------------------------
@@ -603,6 +607,9 @@ pub fn ProbePipelines.create(
     let glide_buf = device.create_buffer("pe_gi_glide", gpu.BufferDesc {
         size: GLIDE_BYTES, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
     })?
+    let halfway_buf = device.create_buffer("pe_gi_halfway", gpu.BufferDesc {
+        size: count * HALFWAY_BYTES, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
     device.queue_write_buffer(glide_buf, 0u32, glide_words([[0.0f32; 2]; 3], count.to_u32(), Glide {}).view_of())?
     let rc_resolve_pipe = device.create_compute_pipeline(0u32, shader_module, "resolve_radiance_cache", false)?
 
@@ -620,7 +627,7 @@ pub fn ProbePipelines.create(
         whole(0u32, probe_buf), whole(1u32, next_probe_buf), whole(2u32, carry_by_buf),
     ])?
     let glide_bg = device.create_bind_group(glide_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-        whole(0u32, probe_buf), whole(1u32, next_probe_buf), whole(3u32, glide_buf),
+        whole(0u32, probe_buf), whole(1u32, next_probe_buf), whole(3u32, glide_buf), whole(4u32, halfway_buf),
     ])?
     let rc_resolve_bg = device.create_bind_group(rc_resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, global_frame), whole(BIND_RADIANCE_CACHE, radiance_cache_buf),
