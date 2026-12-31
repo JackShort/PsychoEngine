@@ -274,4 +274,4 @@ if __name__ == "__main__":
             if not target.exists() or target.read_text(encoding="utf-8") != text:
                 sys.exit(f"{target.relative_to(ROOT)} needs updating. Run python3 scripts/recipe_texts.py")
         else:
-            target.write_text(text, encoding="utf-8")
+            target.write_text(text, encoding="utf-8", newline="\n")
