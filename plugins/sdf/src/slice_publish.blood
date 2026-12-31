@@ -3,23 +3,36 @@
 namespace pe_sdf
 
 fn validate_slices(recipe: view SculptRecipe) -> Result<(), str> {
-    let count = recipe.pieces.len() + recipe.slices.len()
-    for r in recipe.slices { if r.cap != SCULPT_NONE { count += 1u64 } }
+    let count = recipe.pieces.len()
+    for r in recipe.slices {
+        if r.piece != SCULPT_NONE { count += 1u64 }
+        if r.cap != SCULPT_NONE { count += 1u64 }
+    }
     if count > 32u64 {
         return .Err("sculpt: at most 32 output pieces")
     }
     for i in 0u64..recipe.slices.len() {
         let s: view SculptSlice = recipe.slices[i]
-        if s.asset.is_empty() || s.piece == SCULPT_NONE || s.cap == s.piece || !valid_sculpt_plane(s.point, s.normal) ||
+        if s.asset.is_empty() || s.cap == s.piece || !valid_sculpt_plane(s.point, s.normal) ||
             s.normal == [0.0f32; 3] || !std.f32.is_finite(s.scale) || s.scale <= 0.0f32 {
             return .Err("sdf: invalid source, plane, output pair or cap scale on slice ${i}")
         }
+        if s.follow is .Some(driver) {
+            if s.piece != SCULPT_NONE || s.joints.len() != 1u64 || s.chart_u is .Some(_) ||
+                !s.joint_pose.is_empty() || !s.target_pose.is_empty() {
+                return .Err("sdf: expression follow needs one rigid cap and a material-clipped exterior")
+            }
+            if driver.actor.is_empty() || driver.expressions.is_empty() || driver.expressions.len() > 32u64 ||
+                !std.f32.is_finite(driver.bound) || driver.bound <= 0.0f32 || driver.bound > 32.0f32 {
+                return .Err("sdf: invalid expression driver, channel count or range")
+            }
+        }
         for p in recipe.pieces {
-            if p.piece == s.piece || (s.cap != SCULPT_NONE && p.piece == s.cap) { return .Err("sdf: field and slice share an output") }
+            if (s.piece != SCULPT_NONE && p.piece == s.piece) || (s.cap != SCULPT_NONE && p.piece == s.cap) { return .Err("sdf: field and slice share an output") }
         }
         for j in 0u64..i {
             let p: view SculptSlice = recipe.slices[j]
-            if p.piece == s.piece || p.cap == s.piece ||
+            if (s.piece != SCULPT_NONE && (p.piece == s.piece || p.cap == s.piece)) ||
                 (s.cap != SCULPT_NONE && (p.piece == s.cap || p.cap == s.cap)) {
                 return .Err("sdf: overlapping slice outputs")
             }
@@ -53,24 +66,44 @@ priv fn slice_request(sources: [SliceSource], r: view SculptSlice) -> Result<Sli
 /// Build all exterior and cap lists before touching the painter. Retire
 /// missing sections in the same transaction, including on replay rewind.
 fn sculpt_slices(sources: [SliceSource], mut painter: pe_render.Painter, mut k: pe_render.Keeper,
-    actor: str, requests: [SculptSlice], prior: view Option<std.Cow<SculptRecipe>>) -> Result<(), str> {
+    actor: str, requests: [SculptSlice], prior: view Option<std.Cow<SculptRecipe>>,
+    poses: view world.Poses, mut caps: Vec<CapGroup>, alpha: f32) -> Result<(), str> {
+    let group = CapGroup { actor: actor.clone() }
     let edits = Vec.with_capacity<pe_render.PatchReplacement>(2u64 * requests.len())
-    for r in requests {
+    for j in 0u64..requests.len() {
+        let r: view SculptSlice = requests[j]
+        if r.follow is .Some(_) {
+            let id = sources.len()
+            for i in 0u64..sources.len() {
+                if sources[i].asset == r.asset && sources[i].piece == r.source_piece { id = i; break }
+            }
+            if id == sources.len() { return .Err("sdf: declare ${r.asset} piece ${r.source_piece} in pluginConfigs.sdf.sources") }
+            let band = cap_band(sources[id], id, r)?
+            band.read_controls(poses, alpha)?
+            edits.push(band.edit(sources[id])?)
+            group.bands.push(move band)
+            continue
+        }
         let mesh = slice_request(sources, r)?
         let SliceMesh { shell, cap, extent } = move mesh
-        edits.push(pe_render.PatchReplacement { piece: r.piece, extent, mesh: move shell })
+        if r.piece != SCULPT_NONE { edits.push(pe_render.PatchReplacement { piece: r.piece, extent, mesh: move shell }) }
         if r.cap != SCULPT_NONE { edits.push(pe_render.PatchReplacement { piece: r.cap, extent, mesh: move cap }) }
     }
     if prior is .Some(old) {
         let previous: view SculptRecipe = old.view()
         for r in previous.slices {
-            if !slice_output(requests, r.piece) { edits.push(pe_render.PatchReplacement { piece: r.piece }) }
+            if r.piece != SCULPT_NONE && !slice_output(requests, r.piece) { edits.push(pe_render.PatchReplacement { piece: r.piece }) }
             if r.cap != SCULPT_NONE && !slice_output(requests, r.cap) { edits.push(pe_render.PatchReplacement { piece: r.cap }) }
         }
     }
     painter.replace_patch_pieces(mut k, actor, edits.view_of()) catch {
         pe_render.PagesRefused { why } => return .Err("sdf: ${actor} slice set: ${why}")
         err => return .Err("sdf: ${actor} slice set refused: ${err}")
+    }
+    forget_caps(mut caps, actor)
+    if !group.bands.is_empty() {
+        group.accept()
+        caps.push(move group)
     }
     .Ok(())
 }

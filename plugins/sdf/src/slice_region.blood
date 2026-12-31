@@ -1,0 +1,44 @@
+/// Only classify on a requested cut. An infinite plane through a bent
+/// surface can also strike a distant part of the same draw. Preserve the
+/// source triangles there without generating a second unwanted opening.
+namespace pe_sdf
+
+fn slice_region(mut distances: Vec<f64>, vertices: [art.ModelVertex], ids: [u32],
+    zone: SculptRegion, chart: Option<[f32; 2]>) -> Result<(), str> {
+    let inside = Vec.with_capacity<bool>(vertices.len())
+    for v in vertices {
+        let weight = 0u32
+        for j in 0u64..4u64 {
+            if v.joints[j] >= zone.first_joint && v.joints[j] <= zone.last_joint {
+                weight += v.weights[j].to_u32()
+            }
+        }
+        inside.push(weight >= zone.min_weight.to_u32())
+    }
+    // The selected corners of each straddling triangle must *already*
+    // belong strictly to the owner of the adjacent uncut surface.
+    // Otherwise changing a sign would invent a nonplanar intersection.
+    for tri in 0u64..ids.len() / 3u64 {
+        let a = 3u64 * tri
+        let i = ids[a].to_u64()
+        if inside[i] == inside[ids[a + 1u64].to_u64()] && inside[i] == inside[ids[a + 2u64].to_u64()] { continue }
+        if chart is .Some(uv) {
+            let u = vertices[i].uv[0u64]
+            if u < uv[0u64] || u >= uv[1u64] { continue }
+        }
+        for k in 0u64..3u64 {
+            let id = ids[a + k].to_u64()
+            if !inside[id] { continue }
+            if distances[id] == 0.0 || (distances[id] < 0.0) != zone.keep_outside {
+                return .Err("sdf: cutting plane crosses skinRegion boundary")
+            }
+        }
+    }
+    // All affected triangles are now guaranteed to be uncut. The
+    // sentinel sign only routes them, it never enters an interpolation.
+    let side = if zone.keep_outside { -1.0f64 } else { 1.0f64 }
+    for i in 0u64..inside.len() {
+        if !inside[i] { distances[i] = side }
+    }
+    .Ok(())
+}

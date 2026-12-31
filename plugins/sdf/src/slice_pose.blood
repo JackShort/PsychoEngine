@@ -1,0 +1,159 @@
+/// Optional pose-space clipping. Work only when publishing a changed
+/// recipe. The retained source and the actor's live palette stay intact.
+namespace pe_sdf
+
+@derive(Copy)
+struct SliceTransform {
+    frame: pe_math.Mat3
+    shift: pe_math.Vec3
+}
+
+fn slice_palette(rows: [SculptJoint], count: u64) -> Result<Vec<SliceTransform>, str> {
+    if rows.is_empty() { return .Ok(Vec.new<SliceTransform>()) }
+    if rows.len() != count { return .Err("sdf: expected one jointPose entry per source joint") }
+    let palette = Vec.with_capacity<SliceTransform>(count)
+    for row in rows {
+        let q = pe_math.Quat.from_array(row.rotation)
+        let shift = pe_math.Vec3.from_array(row.translation)
+        if !q.is_finite() || !shift.is_finite() || std.f32.abs(q.length_squared() - 1.0f32) > 0.001f32 {
+            return .Err("sdf: jointPose requires finite translations and unit XYZW rotations")
+        }
+        palette.push(SliceTransform { frame: pe_math.Mat3.from_quat(q.normalize()), shift })
+    }
+    .Ok(move palette)
+}
+
+// Use the same linear blend as the visual shaders, including the
+// quantized source weights. Translation never affects direction vectors.
+priv fn slice_blend(v: view art.ModelVertex, skin: [SliceTransform]) -> Result<SliceTransform, str> {
+    let m = pe_math.Mat3.zero()
+    let t = pe_math.Vec3.zero()
+    let total = 0u32
+    for k in 0u64..4u64 {
+        if v.weights[k] == 0u8 { continue }
+        let index = v.joints[k].to_u64()
+        if index >= skin.len() { return .Err("sdf: jointPose source index out of range") }
+        let p = skin[index]
+        let w = v.weights[k].to_f32() / 255.0f32
+        m.x_axis = m.x_axis.add(p.frame.x_axis.scale(w))
+        m.y_axis = m.y_axis.add(p.frame.y_axis.scale(w))
+        m.z_axis = m.z_axis.add(p.frame.z_axis.scale(w))
+        t = t.add(p.shift.scale(w))
+        total += v.weights[k].to_u32()
+    }
+    if total != 255u32 { return .Err("sdf: jointPose needs normalized source weights") }
+    .Ok(SliceTransform { frame: m, shift: t })
+}
+
+priv fn slice_transform(mut v: art.ModelVertex, frame: pe_math.Mat3, offset: pe_math.Vec3) -> Result<(), str> {
+    let point = frame.mul_vec3(pe_math.Vec3.from_array(v.pos)).add(offset)
+    if !point.is_finite() { return .Err("sdf: non-finite jointPose result") }
+    v.pos = point.to_array()
+    // The blended frame is no longer a pure rotation. Match the
+    // visual and deferred passes' inverse-transpose and handedness.
+    let right = frame.y_axis.cross(frame.z_axis)
+    let cofactor = pe_math.Mat3.from_cols(right, frame.z_axis.cross(frame.x_axis),
+        frame.x_axis.cross(frame.y_axis))
+    let mirrored = frame.x_axis.dot(right) < 0.0f32
+    let normal = cofactor.mul_vec3(slice_direction(v.normal)).scale(if mirrored { -1.0f32 } else { 1.0f32 })
+    let tangent = frame.mul_vec3(slice_direction(v.tangent))
+    let hand = v.tangent[3u64]
+    if mirrored { hand = if hand < 0i8 { 127i8 } else { -127i8 } }
+    slice_basis(mut v, normal, tangent, hand)
+    .Ok(())
+}
+
+fn slice_pose(vertices: [art.ModelVertex], skin: [SliceTransform]) -> Result<Vec<art.ModelVertex>, str> {
+    let posed = Vec.with_capacity<art.ModelVertex>(vertices.len())
+    for i in 0u64..vertices.len() {
+        let v = vertices[i]
+        let p = slice_blend(v, skin)?
+        slice_transform(mut v, p.frame, p.shift)?
+        posed.push(v)
+    }
+    .Ok(move posed)
+}
+
+// The edge's integer influences are resolved only once. Undo their
+// weighted affine map, not the average of the inverse bone transforms.
+// This returns the *intersection of the posed edge* on the next skin
+// evaluation, even where the two endpoints have different weights.
+priv fn slice_bind_vertex(mut v: art.ModelVertex, skin: [SliceTransform], joints: [u16],
+    original: bool) -> Result<(), str> {
+    if joints.len() == 1u64 {
+        v.joints = [joints[0u64], 0u16, 0u16, 0u16]
+        v.weights = [255u8, 0u8, 0u8, 0u8]
+        return .Ok(())
+    }
+    if !original {
+        let p = slice_blend(v, skin)?
+        if std.f32.abs(p.frame.determinant()) < 0.00001f32 {
+            return .Err("sdf: jointPose collapses a cut edge")
+        }
+        let back = p.frame.inverse()
+        slice_transform(mut v, back, back.mul_vec3(p.shift).scale(-1.0f32))?
+    }
+    if !joints.is_empty() {
+        for k in 0u64..4u64 {
+            v.joints[k] = if v.weights[k] == 0u8 { 0u16 } else { joints[v.joints[k].to_u64()] }
+        }
+    }
+    .Ok(())
+}
+
+// Compare only used influences. A change of palette can preserve some
+// vertices exactly (e.g. a distal joint still following the same bone).
+priv fn slice_same_driver(v: view art.ModelVertex, skin: [SliceTransform], target: [SliceTransform], joints: [u16]) -> bool {
+    if target.is_empty() { return true }
+    for k in 0u64..4u64 {
+        if v.weights[k] == 0u8 { continue }
+        let i = v.joints[k].to_u64()
+        let x = skin[i]
+        let j = if joints.is_empty() { i } else if joints.len() == 1u64 { joints[0u64].to_u64() } else { joints[i].to_u64() }
+        let y = target[j]
+        if x.shift != y.shift || x.frame.x_axis != y.frame.x_axis ||
+            x.frame.y_axis != y.frame.y_axis || x.frame.z_axis != y.frame.z_axis { return false }
+    }
+    true
+}
+
+priv fn slice_output_vertex(mut v: art.ModelVertex, skin: [SliceTransform], target: [SliceTransform],
+    joints: [u16], original: bool) -> Result<(), str> {
+    if target.is_empty() { return slice_bind_vertex(mut v, skin, joints, original) }
+    // First relabel influences, then invert the blend of the *new*
+    // drivers. Using the old blend here stretches disconnected pieces.
+    if joints.len() == 1u64 {
+        v.joints = [joints[0u64], 0u16, 0u16, 0u16]
+        v.weights = [255u8, 0u8, 0u8, 0u8]
+    } else if !joints.is_empty() {
+        for k in 0u64..4u64 {
+            v.joints[k] = if v.weights[k] == 0u8 { 0u16 } else { joints[v.joints[k].to_u64()] }
+        }
+    }
+    slice_bind_vertex(mut v, target, [], original)
+}
+
+fn slice_publish_pose(mut shell: Vec<art.ModelVertex>, mut cap: Vec<art.ModelVertex>, kept: [u32],
+    distances: [f64], fitted: [art.ModelVertex], skin: [SliceTransform], target: [SliceTransform], joints: [u16]) -> Result<(), str> {
+    // Keep original position, normal and tangent bytes on unaffected
+    // vertices. Only the new intersection and cap need an inverse.
+    let original = Vec.new<bool>()
+    if joints.len() != 1u64 || !target.is_empty() {
+        original = Vec.filled<bool>(shell.len(), false)
+        for i in 0u64..kept.len() {
+            // An existing vertex exactly on the plane participates
+            // in the cap. Undo the same snapped pose on both copies.
+            if kept[i] == SCULPT_NONE || distances[i] == 0.0 { continue }
+            if !slice_same_driver(fitted[i], skin, target, joints) { continue }
+            let dst = kept[i].to_u64()
+            original[dst] = true
+            shell[dst] = fitted[i]
+        }
+    }
+    for i in 0u64..shell.len() {
+        let prior = !original.is_empty() && original[i]
+        slice_output_vertex(mut shell[i], skin, target, joints, prior)?
+    }
+    for i in 0u64..cap.len() { slice_output_vertex(mut cap[i], skin, target, joints, false)? }
+    .Ok(())
+}

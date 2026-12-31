@@ -8,6 +8,7 @@ pub struct SculptSurfaces {
     live: Vec<SculptTrack> = []
     owners: Vec<SculptBody> = []
     sources: Vec<SliceSource> = []
+    caps: Vec<CapGroup> = []
 }
 
 struct SculptBody {
@@ -237,6 +238,7 @@ priv fn SculptSurfaces.retire(mut s: SculptSurfaces, mut painter: pe_render.Pain
             if s.live[n].actor != s.owners[i].actor { n += 1u64; continue }
             let _ = s.live.swap_remove(n) catch { _ => return .Err("Sculpt list lost a retired piece") }
         }
+        forget_caps(mut s.caps, s.owners[i].actor)
         let _ = s.owners.swap_remove(i) catch { _ => return .Err("Sculpt list lost a retired owner") }
     }
     .Ok(())
@@ -246,7 +248,7 @@ priv fn SculptSurfaces.retire(mut s: SculptSurfaces, mut painter: pe_render.Pain
 /// An unsuccessful replacement still owns the old geometry. Another
 /// edit can supersede it or retry it without losing the old slot list.
 priv fn SculptSurfaces.replace_slices(mut s: SculptSurfaces, mut painter: pe_render.Painter,
-    mut k: pe_render.Keeper, j: u64) -> Result<(), str> {
+    mut k: pe_render.Keeper, j: u64, poses: view world.Poses, alpha: f32) -> Result<(), str> {
     let recipe = s.owners[j].recipe.clone()
     if s.owners[j].installed is .Some(previous) {
         if previous.shares(recipe) { return .Ok(()) }
@@ -255,7 +257,7 @@ priv fn SculptSurfaces.replace_slices(mut s: SculptSurfaces, mut painter: pe_ren
     }
     let actor = s.owners[j].actor.clone()
     let cuts = recipe.view().slices.view_of()
-    sculpt_slices(s.sources.view_of(), mut painter, mut k, actor, cuts, s.owners[j].installed)?
+    sculpt_slices(s.sources.view_of(), mut painter, mut k, actor, cuts, s.owners[j].installed, poses, mut s.caps, alpha)?
     // The transaction can take over an old incremental slot. Forget
     // that field only after commit and never clear its new replacement.
     let i = 0u64
@@ -270,11 +272,18 @@ priv fn SculptSurfaces.replace_slices(mut s: SculptSurfaces, mut painter: pe_ren
     .Ok(())
 }
 
-/// No scan or allocation on an unchanged frame, including the empty case.
+/// Multi-pass previews only resample active expression caps.
+pub fn SculptSurfaces.has_followers(s: view SculptSurfaces) -> bool { !s.caps.is_empty() }
+
+/// No scan or allocation on unchanged ordinary sculpts. With followers
+/// active, compare only their named expressions to the presented pose.
 pub fn SculptSurfaces.present(mut s: SculptSurfaces, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
-    poses: view world.Poses) -> Result<(), str> {
+    poses: view world.Poses, alpha: f32 = 1.0f32) -> Result<(), str> {
     let next = poses.patch_snapshot()
-    if s.current(next) { return .Ok(()) }
+    if s.current(next) {
+        if s.caps.is_empty() { return .Ok(()) }
+        return follow_caps(mut s.caps, s.sources.view_of(), poses, mut painter, mut k, alpha)
+    }
     let owners = Vec.new<SculptBody>()
     if next is .Some(rows) {
         owners.reserve(rows.view().len())
@@ -306,7 +315,7 @@ pub fn SculptSurfaces.present(mut s: SculptSurfaces, mut painter: pe_render.Pain
     s.owners = move owners
     for j in 0u64..s.owners.len() {
         if s.owners[j].installed is .Some(_) || !s.owners[j].recipe.view().slices.is_empty() {
-            s.replace_slices(mut painter, mut k, j)?
+            s.replace_slices(mut painter, mut k, j, poses, alpha)?
         }
     }
     let i = 0u64
@@ -326,6 +335,7 @@ pub fn SculptSurfaces.present(mut s: SculptSurfaces, mut painter: pe_render.Pain
         let pieces = recipe.view().pieces.view_of()
         for n in 0u64..pieces.len() { s.apply_piece(mut painter, mut k, actor, who, recipe, n)? }
     }
+    if !s.caps.is_empty() { follow_caps(mut s.caps, s.sources.view_of(), poses, mut painter, mut k, alpha)? }
     s.last = move next
     .Ok(())
 }

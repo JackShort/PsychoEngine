@@ -183,14 +183,35 @@ fn slice_double(v: [f32; 3]) -> pe_math.DVec3 {
 /// GPU packing lattice. Both complementary sections derive their extent
 /// from the entire source, so a long piece and its short end still meet.
 pub fn SliceSource.cut(src: view SliceSource, r: view SculptSlice) -> Result<SliceMesh, str> {
+    src.clip_subset(r, [], [], [], 0.0f32)
+}
+
+// A live cap needs only faces whose motion envelopes touch its plane.
+// Keep their source order and the lattice of the complete source.
+fn SliceSource.clip_subset(src: view SliceSource, r: view SculptSlice, subset: [u32],
+    triangles: [u32], values: [f32], envelope: f32) -> Result<SliceMesh, str> {
     let point = slice_double(r.point)
     let normal = slice_double(r.normal).normalize_or_zero()
     if normal == pe_math.DVec3.zero() || !point.is_finite() || !normal.is_finite() ||
         !(r.scale > 0.0f32) || !std.f32.is_finite(r.scale) {
         return .Err("sdf: expected a finite cutting plane and positive cap scale")
     }
-    let vertices = src.fitted(r)?
-    let reach = art.pack_reach(vertices.view_of())
+    let skin = slice_palette(r.joint_pose.view_of(), src.palette)?
+    if !r.target_pose.is_empty() && skin.is_empty() { return .Err("sdf: targetPose requires jointPose") }
+    let target = slice_palette(r.target_pose.view_of(), r.target_pose.len())?
+    if !target.is_empty() {
+        if r.joints.is_empty() && target.len() < src.palette { return .Err("sdf: targetPose misses an unmapped joint") }
+        for j in r.joints {
+            if j.to_u64() >= target.len() { return .Err("sdf: joint outside targetPose") }
+        }
+    }
+    if r.chart_u is .Some(uv) {
+        if r.cap != SCULPT_NONE || !std.f32.is_finite(uv[0u64]) || !std.f32.is_finite(uv[1u64]) ||
+            uv[0u64] >= uv[1u64] { return .Err("sdf: chartU needs a finite increasing interval and an open sheet") }
+    }
+    let fitted = src.fitted(r, subset, values)?
+    let vertices = if skin.is_empty() { std.mem.replace(mut fitted, Vec.new<art.ModelVertex>()) } else { slice_pose(fitted.view_of(), skin.view_of())? }
+    let reach = pe_math.f32_max(envelope, art.pack_reach(vertices.view_of()))
     if reach <= 0.0f32 || reach >= 65536.0f32 { return .Err("sdf: slice is outside the patch coordinate range") }
     // Snapping an 18-bit position may round the last 32 f32 values
     // of a binade to its upper boundary. Validate both sides on that
@@ -201,15 +222,51 @@ pub fn SliceSource.cut(src: view SliceSource, r: view SculptSlice) -> Result<Sli
     let distances = Vec.with_capacity<f64>(vertices.len())
     for v in vertices { distances.push(slice_double(v.pos).sub(point).dot(normal)) }
     let clip = SliceClip { kept: Vec.filled<u32>(vertices.len(), SCULPT_NONE) }
-    let ids = src.stream.indices.view_of()
-    clip.shell.indices = Vec.with_capacity<u32>(ids.len())
+    let ids: [u32] = if triangles.is_empty() { src.stream.indices.view_of() } else { triangles }
+    if r.skin_region is .Some(zone) {
+        if !subset.is_empty() || r.piece == SCULPT_NONE || zone.first_joint > zone.last_joint ||
+            zone.last_joint.to_u64() >= src.palette || zone.min_weight == 0u8 {
+            return .Err("sdf: skinRegion needs an exterior, valid joint interval and nonzero minWeight")
+        }
+        // Use the original weights even after a rigid palette remap.
+        slice_region(mut distances, src.stream.vertices.view_of(), ids, zone, r.chart_u)?
+    }
+    if r.piece != SCULPT_NONE { clip.shell.indices = Vec.with_capacity<u32>(ids.len()) }
     for j in 0u64..ids.len() / 3u64 {
         let a = 3u64 * j
+        if r.piece == SCULPT_NONE {
+            let p = distances[ids[a].to_u64()]
+            let q = distances[ids[a + 1u64].to_u64()]
+            let t = distances[ids[a + 2u64].to_u64()]
+            if (p < 0.0 && q < 0.0 && t < 0.0) || (p > 0.0 && q > 0.0 && t > 0.0) { continue }
+        }
+        if r.chart_u is .Some(uv) {
+            let hits = 0u64
+            for k in 0u64..3u64 {
+                let u = vertices[ids[a + k].to_u64()].uv[0u64]
+                if u >= uv[0u64] && u < uv[1u64] { hits += 1u64 }
+            }
+            if hits == 0u64 { continue }
+            if hits != 3u64 { return .Err("sdf: a triangle crosses the chartU boundary") }
+        }
         clip.triangle(vertices.view_of(), distances.view_of(), [ids[a], ids[a + 1u64], ids[a + 2u64]])?
     }
     if r.cap != SCULPT_NONE && clip.rim.is_empty() { return .Err("sdf: plane misses the source surface") }
     art.pack_snap_to(mut clip.shell.vertices, extent)
     let cap = if r.cap == SCULPT_NONE { pe_render.MeshPatch { slot: 0u32 } }
         else { slice_cover(clip.shell.vertices.view_of(), clip.rim.view_of(), r)? }
+    if !skin.is_empty() {
+        slice_publish_pose(mut clip.shell.vertices, mut cap.vertices, clip.kept.view_of(),
+            distances.view_of(), fitted.view_of(), skin.view_of(), target.view_of(), r.joints.view_of())?
+        let size = pe_math.f32_max(art.pack_reach(clip.shell.vertices.view_of()), art.pack_reach(cap.vertices.view_of()))
+        if size >= 65536.0f32 { return .Err("sdf: posed slice exceeds the patch coordinate range") }
+        if size > extent {
+            let top = std.f32.to_bits(size)
+            let upper = top | 0x007f_ffffu32
+            extent = std.f32.from_bits(if upper - top < 32u32 { upper + 1u32 } else { upper })
+        }
+        art.pack_snap_to(mut clip.shell.vertices, extent)
+        art.pack_snap_to(mut cap.vertices, extent)
+    }
     .Ok(SliceMesh { shell: move clip.shell, cap: move cap, extent })
 }

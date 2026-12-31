@@ -1,0 +1,191 @@
+/// A rigid planar lid for an exterior that is already split in fitted
+/// material space. Its contour must track the named weights of the actor
+/// actually drawing that surface. No game-specific rig or shape names.
+namespace pe_sdf
+
+struct CapBand {
+    request: SculptSlice
+    source: u64
+    controls: Vec<u64> = []
+    live: Vec<bool> = []
+    applied: Vec<f32> = []
+    pending: Vec<f32> = []
+    vertices: Vec<u32> = []
+    triangles: Vec<u32> = []
+    reach: f32 = 0.0f32
+    changed: bool = true
+}
+
+// One update transaction for the host even with several animated lids.
+struct CapGroup {
+    actor: str
+    bands: Vec<CapBand> = []
+}
+
+fn forget_caps(mut groups: Vec<CapGroup>, actor: str) {
+    for i in 0u64..groups.len() {
+        if groups[i].actor == actor {
+            let _ = groups.swap_remove(i) catch { _ => return }
+            return
+        }
+    }
+}
+
+// At registration only, classify complete source triangles. Bound the
+// sum of projected displacements over each driver's entire range, not
+// just today's shape. Include tangential motion when tracking a point.
+// Keep global index order so the canonical crossing direction agrees
+// with an ordinary full-mesh cut, including across a UV seam.
+fn cap_band(src: view SliceSource, index: u64, r: view SculptSlice) -> Result<CapBand, str> {
+    let .Some(motion) = r.follow else { return .Err("sdf: missing expression driver") }
+    let .Some(span) = src.span else { return .Err("sdf: expression driver needs a morphable source") }
+    let band = CapBand { request: r.to_owned(), source: index, applied: src.weights(r)? }
+    band.pending.append_copy(band.applied)
+    for name in motion.expressions {
+        let found = false
+        for i in 0u64..src.targets.len() {
+            if src.targets[i].name != name { continue }
+            if found { return .Err("sdf: ambiguous source expression ${name}") }
+            for previous in band.controls {
+                if i == previous { return .Err("sdf: duplicate followed expression ${name}") }
+            }
+            band.controls.push(i)
+            band.live.push(false)
+            found = true
+        }
+        if !found { return .Err("sdf: ${name} is not a source expression") }
+    }
+    let point = slice_double(r.point)
+    let n = slice_double(r.normal).normalize_or_zero()
+    let surface = src.fitted(r, [], band.applied.view_of())?
+    let flags = Vec.with_capacity<u8>(surface.len())
+    let active = Vec.filled<u32>(surface.len(), 0u32)
+    let map = Vec.filled<u32>(surface.len(), SCULPT_NONE)
+    for i in 0u64..surface.len() {
+        let p = slice_double(surface[i].pos)
+        let d = p.sub(point).dot(n)
+        let envelope = 0.0
+        let radius = 0.0
+        for j in 0u64..band.controls.len() {
+            let h = band.controls[j]
+            let delta = span.delta_at(src.stream, h, src.offset + i.to_u32())
+            if delta.position == [0i16; 3] { continue }
+            active[i] |= 1u32 << j.to_u32()
+            let v = delta.displacement(span.scales[h])
+            let bound = (motion.bound + std.f32.abs(band.applied[h])).to_f64()
+            radius += std.f64.abs(slice_double(v.to_array()).dot(n)) * bound
+            envelope += v.abs().max_element().to_f64() * bound
+        }
+        let extent = pe_math.Vec3.from_array(surface[i].pos).abs().max_element().to_f64() + envelope
+        if !std.f64.is_finite(extent) || extent >= 65536.0 { return .Err("sdf: expression range exceeds cap coordinates") }
+        band.reach = pe_math.f32_max(band.reach, extent.to_f32())
+        let pad = radius + 0.00002 * (1.0 + extent)
+        let bits = if d < -pad { 1u8 } else if d > pad { 2u8 } else { 3u8 }
+        flags.push(bits)
+    }
+    let ids = src.stream.indices.view_of()
+    let possible = 0u32
+    for i in 0u64..ids.len() / 3u64 {
+        let j = 3u64 * i
+        let mask = flags[ids[j].to_u64()] | flags[ids[j + 1u64].to_u64()] | flags[ids[j + 2u64].to_u64()]
+        if mask != 3u8 { continue }
+        for k in 0u64..3u64 {
+            let id = ids[j + k]
+            map[id.to_u64()] = 0u32
+            possible |= active[id.to_u64()]
+            band.triangles.push(id)
+        }
+    }
+    if band.triangles.is_empty() { return .Err("sdf: no triangle can reach the cap plane") }
+    for k in 0u64..band.controls.len() { band.live[k] = possible & (1u32 << k.to_u32()) != 0u32 }
+    for i in 0u64..map.len() {
+        if map[i] == SCULPT_NONE { continue }
+        map[i] = band.vertices.len().to_u32()
+        band.vertices.push(i.to_u32())
+    }
+    for i in 0u64..band.triangles.len() { band.triangles[i] = map[band.triangles[i].to_u64()] }
+    .Ok(move band)
+}
+
+// Match world.ActorLook.sample / Animation.between for named weights.
+// A newly visible actor has no previous contribution. Read sorted named
+// controls in place, avoiding another copy of the full sampled animation.
+@budget(max_heap_allocs: 0)
+priv fn cap_sample(last: view world.ActorLook, name: str, current: f32, t: f32) -> f32 {
+    let .Some(old) = last.animation else { return current }
+    let prior = old.view().expressions.view_of()
+    if prior.is_empty() { return current }
+    let start = 0.0f32
+    for row in prior {
+        if row.name == name { start = row.value; break }
+    }
+    start + (current - start) * t
+}
+
+fn CapBand.read_controls(mut b: CapBand, poses: view world.Poses, alpha: f32) -> Result<(), str> {
+    let .Some(motion) = b.request.follow else { return .Err("sdf: missing expression driver") }
+    let .Some(actor) = poses.get_view(motion.actor) else { return .Err("sdf: missing cap driver ${motion.actor}") }
+    let .Some(anim) = actor.look.animation else { return .Err("sdf: cap driver has no animation") }
+    let values = anim.view().expressions.view_of()
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let last_pose: Option<world.PoseView> = if t < 1.0f32 { poses.before_of(motion.actor) } else { .None }
+    for k in 0u64..b.controls.len() {
+        let j = b.controls[k]
+        let found = false
+        for entry in values {
+            if entry.name != motion.expressions[k] { continue }
+            let weight = entry.value
+            if last_pose is .Some(before) && before.look.visible == actor.look.visible {
+                weight = cap_sample(before.look, entry.name, weight, t)
+            }
+            if !std.f32.is_finite(weight) || std.f32.abs(weight) > motion.bound {
+                return .Err("sdf: ${entry.name} outside the declared cap motion range")
+            }
+            if b.live[k] && b.applied[j] != weight { b.changed = true }
+            b.pending[j] = weight
+            found = true
+            break
+        }
+        if !found { return .Err("sdf: missing cap driver expression ${motion.expressions[k]}") }
+    }
+    .Ok(())
+}
+
+fn CapBand.edit(b: view CapBand, src: view SliceSource) -> Result<pe_render.PatchReplacement, str> {
+    let mesh = src.clip_subset(b.request, b.vertices.view_of(), b.triangles.view_of(), b.pending.view_of(), b.reach)?
+    let SliceMesh { shell, cap, extent } = move mesh
+    let _ = move shell
+    .Ok(pe_render.PatchReplacement { piece: b.request.cap, mesh: move cap, extent })
+}
+
+fn CapGroup.accept(mut group: CapGroup) {
+    for j in 0u64..group.bands.len() {
+        if !group.bands[j].changed { continue }
+        for k in 0u64..group.bands[j].applied.len() {
+            group.bands[j].applied[k] = group.bands[j].pending[k]
+        }
+        group.bands[j].changed = false
+    }
+}
+
+// A retry observes the last successful controls. A newer pose may
+// supersede the failed one without changing the installed recipe.
+fn follow_caps(mut groups: Vec<CapGroup>, sources: [SliceSource], poses: view world.Poses,
+    mut painter: pe_render.Painter, mut k: pe_render.Keeper, alpha: f32) -> Result<(), str> {
+    for i in 0u64..groups.len() {
+        let edits = Vec.new<pe_render.PatchReplacement>()
+        for j in 0u64..groups[i].bands.len() {
+            groups[i].bands[j].read_controls(poses, alpha)?
+            if !groups[i].bands[j].changed { continue }
+            let index = groups[i].bands[j].source
+            edits.push(groups[i].bands[j].edit(sources[index])?)
+        }
+        if edits.is_empty() { continue }
+        painter.replace_patch_pieces(mut k, groups[i].actor, edits.view_of()) catch {
+            pe_render.PagesRefused { why } => return .Err(why.clone())
+            err => return .Err("sdf: expression cap update refused: ${err}")
+        }
+        groups[i].accept()
+    }
+    .Ok(())
+}

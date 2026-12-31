@@ -64,15 +64,49 @@ pub struct SculptMorph {
     pub weight: f32
 }
 
-/// Replace the exterior marker with the retained half-space of an indexed
-/// skin. If supplied, a second marker receives its closing surface.
-/// The host supplies the materials and skin palette. Reversing the
-/// normal produces the complementary half.
+/// Rigid skin matrix of one source joint at the time of the cut, in
+/// the same space as the cutting plane. Includes the inverse bind.
+/// Positions use R*p + translation. Quaternions are XYZW.
+@derive(Copy, Eq, std.Json) @std.Json(deny_unknown_fields)
+pub struct SculptJoint {
+    pub rotation: [f32; 4]
+    pub translation: [f32; 3]
+}
+
+/// Follow selected named expression weights on an animated cap. The
+/// exterior remains on the actor with its own plane-qualified material.
+/// The symmetric range is used to exclude triangles that can never
+/// reach this plane. An out-of-range driver is an error, never clipped.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct SculptFollow {
+    pub actor: str
+    pub expressions: Vec<str>
+    pub bound: f32 = 2.0f32
+}
+
+/// Restrict a slice to a connected part of a skinned surface. The
+/// sum of packed influences of the inclusive source joint interval
+/// must reach minWeight on all three corners of a cut triangle.
+/// Keep the other triangles whole on exactly one of the two outputs.
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct SculptRegion {
+    pub first_joint: u16
+    pub last_joint: u16
+    pub min_weight: u8
+    pub keep_outside: bool
+}
+
+/// Replace the exterior marker, its closing surface or both. The host
+/// supplies the materials and skin palette. Reversing the normal gives
+/// the complementary half. A separate cap follows the same packing grid.
 @derive(Eq, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
 pub struct SculptSlice {
     pub asset: str
     pub source_piece: u32
-    pub piece: u32
+    /// Omit if the exterior is already clipped on the source actor.
+    pub piece: u32 = SCULPT_NONE
+    /// For an unposed, rigid cap with its own expression driver.
+    pub follow: Option<SculptFollow> = .None
     /// Omit for an open sheet. A sheet can lie entirely on either side.
     pub cap: u32 = SCULPT_NONE
     pub point: [f32; 3]
@@ -82,6 +116,21 @@ pub struct SculptSlice {
     /// Empty preserves the source palette. One entry assigns a rigid
     /// host joint. Otherwise supply one host index per source joint.
     pub joints: Vec<u16> = []
+    /// Optional one-shot skin palette. With a single output joint,
+    /// freeze the posed result in that joint's bind space. Otherwise
+    /// unpose the seam into the original moving skin before remapping.
+    pub joint_pose: Vec<SculptJoint> = []
+    /// Optional host palette at the same instant and in the same space.
+    /// Rebind onto the mapped host joints without moving the cut. A
+    /// weight formerly on a connected neighbour can follow its own side.
+    pub target_pose: Vec<SculptJoint> = []
+    /// Restrict a sheet to whole UV charts in [lo, hi). A triangle
+    /// straddling either bound is an authoring error, never truncated.
+    pub chart_u: Option<[f32; 2]> = .None
+    /// Optional whole-triangle ownership outside the selected region.
+    /// Reverse keepOutside on the complementary output. Its interface
+    /// must clear the cut on the reserved side or both requests fail.
+    pub skin_region: Option<SculptRegion> = .None
     /// Keep cut edges on zero-thickness details as sheets. A closed
     /// contour is still required for the solid itself.
     pub open_sheets: bool = false

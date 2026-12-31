@@ -132,7 +132,7 @@ pub fn SliceSource.capture(model: view art.Model, id: u32,
     .Ok(move src)
 }
 
-priv fn SliceSource.weights(src: view SliceSource, request: view SculptSlice) -> Result<Vec<f32>, str> {
+fn SliceSource.weights(src: view SliceSource, request: view SculptSlice) -> Result<Vec<f32>, str> {
     let weights = [target.weight for target in src.targets]
     for setting in request.morphs {
         let found = false
@@ -146,14 +146,21 @@ priv fn SliceSource.weights(src: view SliceSource, request: view SculptSlice) ->
     .Ok(move weights)
 }
 
-fn SliceSource.fitted(src: view SliceSource, r: view SculptSlice) -> Result<Vec<art.ModelVertex>, str> {
+fn SliceSource.fitted(src: view SliceSource, r: view SculptSlice,
+    subset: [u32] = [], supplied: [f32] = []) -> Result<Vec<art.ModelVertex>, str> {
     if r.asset != src.asset || r.source_piece != src.piece { return .Err("sdf: slice source mismatch") }
     if r.joints.len() > 1u64 && r.joints.len() != src.palette {
         return .Err("sdf: ${src.asset} piece ${src.piece} needs ${src.palette} joint indices or one rigid index")
     }
-    let weights = src.weights(r)?
-    let fitted = Vec.with_capacity<art.ModelVertex>(src.stream.vertices.len())
-    for i in 0u64..src.stream.vertices.len() {
+    // A posed slice must interpolate source influences before assigning
+    // a destination palette, even if it eventually becomes rigid.
+    let mapped = if r.joint_pose.is_empty() { r.joints.len() } else { 0u64 }
+    let defaults = if supplied.is_empty() { src.weights(r)? } else { Vec.new<f32>() }
+    let weights: [f32] = if supplied.is_empty() { defaults.view_of() } else { supplied }
+    let count = if subset.is_empty() { src.stream.vertices.len() } else { subset.len() }
+    let fitted = Vec.with_capacity<art.ModelVertex>(count)
+    for row in 0u64..count {
+        let i = if subset.is_empty() { row } else { subset[row].to_u64() }
         let v = src.stream.vertices[i]
         if src.span is .Some(span) {
             let p = pe_math.Vec3.from_array(v.pos)
@@ -174,10 +181,10 @@ fn SliceSource.fitted(src: view SliceSource, r: view SculptSlice) -> Result<Vec<
                 slice_basis(mut v, normal, slice_direction(v.tangent), v.tangent[3u64])
             }
         }
-        if r.joints.len() == 1u64 {
+        if mapped == 1u64 {
             v.joints = [r.joints[0u64], 0u16, 0u16, 0u16]
             v.weights = [255u8, 0u8, 0u8, 0u8]
-        } else if !r.joints.is_empty() {
+        } else if mapped != 0u64 {
             for k in 0u64..4u64 {
                 if v.weights[k] == 0u8 { v.joints[k] = 0u16; continue }
                 if v.joints[k].to_u64() >= src.palette { return .Err("sdf: source joint out of range") }

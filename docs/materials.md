@@ -560,6 +560,14 @@ For example, pass this recipe to `Frame.set_model_patch` on a four-piece carrier
 * Use a plane crossing a solid with closed, non-branching contours. Hollow interiors stay hollow. Set `fillHoles` to cover nested cavities. Set `openSheets` when a solid also carries thin trim. Open contours stay uncapped and at least one closed loop is required. Keep each output piece unique across `pieces` and `slices` in the same recipe.
 * Update the physical split, joint ownership and contact shapes in the same simulation step. The two surfaces remain in source coordinates. Native packages using `pe-sdf` can call `SliceSource.capture` on a validated model and visual stream, then `cut` for the actual shell and cap triangle lists. The presentation path does not change collision automatically. Restore the source with the original section visibility, hide the carrier and release its edits with `Frame.clear_model_patch`.
 
+### Cut the surface in its current pose
+
+Use `jointPose` for a one-time cut on a bent skin. Supply one rigid skin transform per source joint, including its inverse bind. Each entry has a unit XYZW `rotation` and a three-component `translation`. The transformed vertices and the plane must share a coordinate system. With one rigid output joint the slice freezes the pose. With a moving palette it maps the cut back into bind space. When rebinding to a different rig, also provide `targetPose` in that same space at that instant so the new weights preserve the join.
+
+* Limit clipping to a skin region with `"skinRegion":{"firstJoint":3,"lastJoint":6,"minWeight":128,"keepOutside":true}`. Each corner must have at least the requested sum of packed weights (out of 255) for the inclusive source joint range. Reverse `keepOutside` on the other side to assign the rest of the mesh once. The cut must clear the region boundary.
+* Omit `cap` for a sheet. Use `chartU:[0,1]` on a sheet to select whole UV charts with U in [0,1). A triangle crossing a chart limit fails validation.
+* Omit `piece` for a cap whose exterior is already clipped by its material. A rigid cap with one joint can use `"follow":{"actor":"speaker","expressions":["jaw"],"bound":2}` to follow up to 32 named expression weights. The absolute weight limit defaults to 2. Weights outside it fail validation. This mode cannot be combined with `jointPose`, `targetPose` or `chartU`.
+
 ## Character exports
 
 A character GLB needs nothing new to import. Everything below is optional, and a file without it reads as it did before: families come from the import settings, hair direction from the UVs, skin depth from the mesh, and no strands grow.
