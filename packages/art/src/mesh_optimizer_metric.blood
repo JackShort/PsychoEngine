@@ -108,6 +108,16 @@ fn QForm.plane(normal: pe_math.Vec3, d: f32, w: f32) -> QForm {
     }
 }
 
+/// The squared distance to one point.
+@inline(always)
+fn QForm.point(v: pe_math.Vec3, w: f32) -> QForm {
+    QForm {
+        square: QRow { dir: pe_math.Vec3.splat(w), end: q_dot(v, v) * w },
+        mixed: QRow { dir: pe_math.Vec3.zero(), end: w },
+        linear: QRow { dir: v.scale(-w), end: 0.0f32 },
+    }
+}
+
 @inline(always)
 fn QForm.triangle(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, w: f32) -> QForm {
     let normal = q_cross(b.sub(a), c.sub(a))
@@ -133,7 +143,10 @@ priv fn QForm.edge(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, w: f32) ->
 
 priv struct QMetric {
     points: Vec<pe_math.Vec3>
+    /// With `MESHOPT_OPT_REGULARIZE` these also hold vertices in place along the surface.
     geometry: Vec<QForm>
+    /// The same without that hold: the distance to the source. Empty if nothing is held.
+    surface: Vec<QForm>
     channels: u64
     samples: Vec<f32>
     attributes: Vec<QForm>
@@ -176,16 +189,14 @@ fn QMetric.new(
         geo_m[roots[b].to_u64()].add(q)
         geo_m[roots[c].to_u64()].add(q)
     }
+    let held = if regularize { n } else { 0u64 }
+    let real = Vec.filled<QForm>(held, QForm.zero())
+    let real_m = real.items.slice_mut(0u64, held)
     let factor = if regularize { 0.1f32 } else { 1e-7f32 }
     for i in 0u64..n {
         if roots[i].to_u64() != i { continue }
-        let v = pts[i]
-        let w = geo_m[i].mixed.end * factor
-        let reg = QForm {
-            square: QRow { dir: pe_math.Vec3.splat(w), end: q_dot(v, v) * w },
-            mixed: QRow { dir: pe_math.Vec3.zero(), end: w },
-            linear: QRow { dir: v.scale(-w), end: 0.0f32 },
-        }
+        if regularize { real_m[i] = geo_m[i]; real_m[i].add(QForm.point(pts[i], geo_m[i].mixed.end * 1e-7f32)) }
+        let reg = QForm.point(pts[i], geo_m[i].mixed.end * factor)
         geo_m[i].add(reg)
     }
     for i in 0u64..ntris {
@@ -207,6 +218,7 @@ fn QMetric.new(
             let q = QForm.edge(pts[a], pts[b], pts[c], w)
             geo_m[roots[a].to_u64()].add(q)
             geo_m[roots[b].to_u64()].add(q)
+            if regularize { real_m[roots[a].to_u64()].add(q); real_m[roots[b].to_u64()].add(q) }
         }
     }
     if !lanes && channels > 0u64 {
@@ -224,6 +236,7 @@ fn QMetric.new(
     QMetric {
         points: move points,
         geometry: move geo,
+        surface: move real,
         channels,
         samples: move samples,
         attributes: move attrs,
@@ -422,6 +435,15 @@ priv fn q_attr_error_slices(
 fn QMetric.merge(mut m: QMetric, t: QTopology, changes: [u32], mut geometric_error: f32) {
     let n = changes.len()
     let roots = t.root.view_of()
+    if !m.surface.is_empty() {
+        let real_m = m.surface.items.slice_mut(0u64, n)
+        for i in 0u64..n {
+            let j = changes[i].to_u64()
+            if i == j || roots[i].to_u64() != i { continue }
+            let old = real_m[i]
+            real_m[roots[j].to_u64()].add(old)
+        }
+    }
     let pts = m.points.view_of()
     let geo_m = m.geometry.items.slice_mut(0u64, n)
     let ch = m.channels
