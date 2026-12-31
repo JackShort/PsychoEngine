@@ -53,8 +53,30 @@ fn integratedFall(anchor: vec3f, offset: u32, kind: u32) -> vec4f {
     return d + vec4f(flow * response, 0.0);
 }
 
+// Which species fall anywhere, over all regions. A species with no share leaves
+// its slots to the ones that do fall, so plain rain fills every slot.
+fn fallingKind(slot: u32) -> u32 {
+    let reg_base = regionOffset();
+    var share = storm[reg_base + 8u].xyz;
+    for (var i = 0u; i < u32(storm[2].x); i++) {
+        let k = reg_base + 13u + i * 13u;
+        let own = (vec3u(u32(storm[k].z)) & vec3u(16u, 32u, 256u)) != vec3u(0u);
+        share = max(share, select(vec3f(0.0), storm[k + 8u].xyz, own));
+    }
+    let own = slot % 3u;
+    if (share[own] > 0.0) {
+        return own;
+    }
+    // Birth groups take turns, so both others get a part when both fall.
+    let first = (own + 1u + (slot / 18u) % 2u) % 3u;
+    if (share[first] > 0.0) {
+        return first;
+    }
+    return 3u - own - first;
+}
+
 fn fall(slot: u32, seed: u32, t: f32) {
-    let kind = slot % 3u;
+    let kind = fallingKind(slot);
     let a = rand3(seed);
     let noise = rand3(seed + 17u);
     // Eighteen lanes cover three species, three birth times and two

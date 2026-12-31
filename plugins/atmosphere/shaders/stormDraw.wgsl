@@ -108,11 +108,13 @@ struct Vertex {
             }
         }
     }
-    var rgb = vec3f(0.72, 0.84, 1.0) * (0.12 + light);
+    // Drops and flakes only pass on light that reaches them. At night that leaves
+    // them dark away from a lamp.
+    var rgb = vec3f(0.72, 0.84, 1.0) * light;
     if (kind == 0u) {
         rgb *= 1.34;
     } else if (kind == 1u || kind == 5u) {
-        rgb = vec3f(0.86, 0.92, 1.0) * (0.14 + 1.28 * light);
+        rgb = vec3f(0.86, 0.92, 1.0) * 1.28 * light;
     } else if (kind == 7u) {
         rgb = vec3f(0.56, 0.54, 0.5) * light;
     } else if (kind == 8u) {
