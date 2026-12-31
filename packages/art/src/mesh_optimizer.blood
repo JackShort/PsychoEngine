@@ -264,12 +264,112 @@ priv fn q_flips_slices(
     false
 }
 
+/// The squared distance from `p` to a triangle.
+priv fn q_triangle_gap(p: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = q_dot(ab, ap)
+    let d2 = q_dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 { return q_dot(ap, ap) }
+    let bp = p.sub(b)
+    let d3 = q_dot(ab, bp)
+    let d4 = q_dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 { return q_dot(bp, bp) }
+    let cp = p.sub(c)
+    let d5 = q_dot(ab, cp)
+    let d6 = q_dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 { return q_dot(cp, cp) }
+    let vc = d1 * d4 - d3 * d2
+    let vb = d5 * d2 - d1 * d6
+    let va = d3 * d6 - d5 * d4
+    let on = if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        if d1 - d3 > 0.0f32 { ab.scale(d1 / (d1 - d3)) } else { pe_math.Vec3.zero() }
+    } else if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        if d2 - d6 > 0.0f32 { ac.scale(d2 / (d2 - d6)) } else { pe_math.Vec3.zero() }
+    } else if va <= 0.0f32 && d4 - d3 >= 0.0f32 && d5 - d6 >= 0.0f32 {
+        let sum = (d4 - d3) + (d5 - d6)
+        q_madd(ab, if sum > 0.0f32 { (d4 - d3) / sum } else { 0.0f32 }, c.sub(b))
+    } else {
+        let sum = va + vb + vc
+        if sum <= 0.0f32 { pe_math.Vec3.zero() } else { q_madd(ab.scale(vb / sum), vc / sum, ac) }
+    }
+    let off = ap.sub(on)
+    q_dot(off, off)
+}
+
+/// How far the place of `src` is from the faces around it and `dst` once `src` has moved to `dst`.
+/// Infinite if nothing is left of them.
+@overflow(wrap)
+priv fn q_stray(
+    starts: [u32], edges: [QEdge], points: [pe_math.Vec3], roots: [u32], changes: [u32], src: u64, dst: u64,
+) -> f32 {
+    let p = points[src]
+    let to = points[dst]
+    let best = std.f32.MAX
+    for v in [src, dst] {
+        for i in starts[v].to_u64()..starts[v + 1u64].to_u64() {
+            let a = roots[changes[edges[i].next.to_u64()].to_u64()].to_u64()
+            let b = roots[changes[edges[i].prev.to_u64()].to_u64()].to_u64()
+            if a == b || a == dst || b == dst || a == src || b == src { continue }
+            best = pe_math.f32_min(best, q_triangle_gap(p, to, points[a], points[b]))
+        }
+    }
+    std.f32.sqrt(best)
+}
+
+/// Whether the other way along the edge of a candidate is open, and what it costs.
+@overflow(wrap)
+priv fn q_other_way(c: QCollapse, t: QTopology, m: QMetric) -> Option<QCollapse> {
+    let a = c.src.to_u64()
+    let b = c.dst.to_u64()
+    if !q_can_collapse(t.kind[b], t.kind[a]) { return .None }
+    .Some(q_rank_slices(
+        m.geometry.view_of(), m.points.view_of(), m.attributes.view_of(), m.gradients.view_of(), m.samples.view_of(), m.channels,
+        t.root.view_of(), t.kind.view_of(), t.wedge.view_of(), t.forward.view_of(), t.reverse.view_of(), b, a, false,
+    ))
+}
+
+/// Remembers for every place that is left how far those it stands for may be off.
+priv struct QReach {
+    limit: f32
+    strayed: Vec<f32>
+}
+
+/// The candidate, turned round if it would take something too far, or nothing if both ways do.
+@overflow(wrap)
+priv fn QReach.allows(
+    mut r: QReach, wanted: QCollapse, limit: f32, adj: QAdjacency, t: QTopology, m: QMetric, changes: [u32],
+) -> Option<QCollapse> {
+    let c = wanted
+    for turn in 0u64..2u64 {
+        let u = t.root[c.src.to_u64()].to_u64()
+        let v = t.root[c.dst.to_u64()].to_u64()
+        let starts = adj.starts.view_of()
+        let edges = adj.edges.view_of()
+        let points = m.points.view_of()
+        if turn == 0u64 || !q_flips_slices(starts, edges, points, changes, u, v) {
+            let off = r.strayed[u] + q_stray(starts, edges, points, t.root.view_of(), changes, u, v)
+            if off <= r.limit {
+                r.strayed[v] = pe_math.f32_max(r.strayed[v], off)
+                return .Some(c)
+            }
+        }
+        if turn == 1u64 { break }
+        let .Some(other) = q_other_way(wanted, t, m) else { break }
+        if other.cost > limit { break }
+        c = other
+    }
+    .None
+}
+
 @overflow(wrap)
 priv fn q_commit(
     mut changes: Vec<u32>, mut locked: Vec<bool>, mut worst: f32,
     candidates: [QCollapse], order: [u32], t: QTopology,
-    points: [pe_math.Vec3], adj: QAdjacency, goal: u64, limit: f32,
+    m: QMetric, adj: QAdjacency, goal: u64, limit: f32, mut reach: QReach,
 ) -> bool {
+    let points = m.points.view_of()
     let n = changes.len()
     let changes_m = changes.items.slice_mut(0u64, n)
     let locked_m = locked.items.slice_mut(0u64, n)
@@ -296,6 +396,12 @@ priv fn q_commit(
         let v = roots[b].to_u64()
         if locked_m[u] || locked_m[v] { continue }
         if q_flips_slices(starts, edges_s, points, changes_m, u, v) { edges += 1u64; continue }
+        if !reach.strayed.is_empty() {
+            let .Some(way) = reach.allows(c, limit, adj, t, m, changes_m) else { edges += 1u64; continue }
+            c = way
+            a = c.src.to_u64()
+            b = c.dst.to_u64()
+        }
         changes_m[a] = c.dst
         let ka = kinds[a]
         if ka == Q_COMPLEX {
@@ -463,6 +569,7 @@ priv fn q_result(move ids: Vec<u32>, result_error: f32) -> (Vec<u32>, MeshoptSim
 }
 
 priv struct QSimplifyState {
+    reach: QReach
     ids: Vec<u32>
     source: Vec<u32>
     adj: QAdjacency
@@ -509,6 +616,7 @@ priv fn q_simplify_prepare(
     }
     if ids.len() <= target {
         return .Some(QSimplifyState {
+            reach: QReach { limit: 0.0f32, strayed: [] }
             ids: move ids, source: [], adj: QAdjacency { starts: [], edges: [] },
             top: QTopology { root: [], wedge: [], kind: [], forward: [], reverse: [] },
             metric: QMetric { points: [], geometry: [], channels: 0u64, samples: [], attributes: [], gradients: [] },
@@ -562,7 +670,11 @@ priv fn q_simplify_prepare(
     let error_scale = if flags & MESHOPT_OPT_ERROR_ABSOLUTE != 0u32 { extent } else { 1.0f32 }
     let squared = spec.target_error * spec.target_error
     let limit = if error_scale == 0.0f32 { std.f32.MAX } else { squared / (error_scale * error_scale) }
+    let far = if spec.reach > 0.0f32 && error_scale != 0.0f32 {
+        QReach { limit: spec.reach / error_scale, strayed: Vec.filled<f32>(n, 0.0f32) }
+    } else { QReach { limit: 0.0f32, strayed: [] } }
     .Some(QSimplifyState {
+        reach: move far
         ids: move ids, source: move source, adj: move adj, top: move top, metric: move metric,
         components: move components, capacity, target, limit, error_scale, prune, channels, n,
     })
@@ -610,7 +722,7 @@ fn mesh_simplify(
         q_order(mut order, candidates.view_of())
         let goal = (st.ids.len() - st.target) / 3u64
         if !q_commit(mut changes, mut locked, mut worst, candidates.view_of(), order.view_of(), st.top,
-            st.metric.points.view_of(), st.adj, goal, st.limit) { break }
+            st.metric, st.adj, goal, st.limit, mut st.reach) { break }
         st.metric.merge(st.top, changes.view_of(), mut geometric_error)
         if st.channels == 0u64 { geometric_error = worst }
         q_update_rim(mut st.top.forward, changes.view_of())
@@ -646,7 +758,7 @@ pub fn mesh_simplify_parallel(
         q_order(mut order, candidates.view_of())
         let goal = (st.ids.len() - st.target) / 3u64
         if !q_commit(mut changes, mut locked, mut worst, candidates.view_of(), order.view_of(), st.top,
-            st.metric.points.view_of(), st.adj, goal, st.limit) { break }
+            st.metric, st.adj, goal, st.limit, mut st.reach) { break }
         st.metric.merge(st.top, changes.view_of(), mut geometric_error)
         if st.channels == 0u64 { geometric_error = worst }
         q_update_rim(mut st.top.forward, changes.view_of())

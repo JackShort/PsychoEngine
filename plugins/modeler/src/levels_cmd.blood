@@ -81,7 +81,9 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
         anchor_request(args,old)?
     }
     let shared = mesh_bindings(mut ctx, set)?
-    let wants=if args.get_view("levels") is .Some(request) {parsed_levels(request,set.triangle_count())?} else {ordinary_levels(set)}
+    let sharing=bool_arg(args,"sharedVertices",false)
+    let wants=if args.get_view("levels") is .Some(request) {parsed_levels(request,set.triangle_count())?}
+        else if sharing {[]} else {ordinary_levels(set)}
     let n_tris = set.triangle_count()
     let n_verts = set.vertex_count()
     // Use one limit for the whole set and its individual pieces. An outfit
@@ -89,7 +91,7 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
     if n_tris>kernel.MAX_TRIANGLES {
         fail pe_plugin.refused("mesh_large","A model may have at most ${kernel.MAX_TRIANGLES} triangles.","{}")
     }
-    let cooked=cook_layers("mesh:$id",set,wants)?
+    let cooked=if sharing {shared_cook(cook_layers("mesh:$id",set,[])?,wants)?} else {cook_layers("mesh:$id",set,wants)?}
     let anchors:Option<AnchorRecord> = if cloth.is_empty() {.None} else {.Some(anchor_record(args,cloth,set,cooked.file,cooked.digest)?)}
     for note in cooked.notices {notices.push(note.clone())}
     let byte_len = cooked.bytes.len()
@@ -118,6 +120,7 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
             let lvls_f=Fields.new()
             lvls_f.put("rows",cooked.levels)
             lvls_f.raw("wants",level_requests(wants))
+            if sharing {lvls_f.put("sharedVertices",true)}
             settings.raw("levels",lvls_f.text())
         }
         let af = Fields.new()
@@ -153,26 +156,44 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
 
 pub fn levels_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
     let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "Arguments are not valid JSON.", "{}") }
-    let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.levels needs `id`.", "{}") }
+    if args.get_view("ids") is .Some(.List{items}) {
+        // All of them land in one revision, or none does.
+        let rows=Vec.with_capacity<str>(items.len())
+        for i in 0..items.len() {
+            let .Str{value}=items[i] else { fail pe_plugin.refused("invalid_request", "`ids` is a list of model ids.", "{}") }
+            rows.push(levels_of(mut ctx,args,value.clone())?)
+        }
+        return "{\"models\":[${std.text.join(rows,",")}]}"
+    }
+    let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.levels needs `id` or `ids`.", "{}") }
+    levels_of(mut ctx,args,id)?
+}
+
+priv fn levels_of(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, id: str) -> str fails { pe_plugin.PluginError } {
     let dry_run=bool_arg(args,"dryRun",false)
     let (asset_val,mf,_)=load_vmd1_asset(mut ctx,id)?
-    anchor_no_replace(asset_val,id)?
+    let sharing=bool_arg(args,"sharedVertices",false)
+    if !sharing {anchor_no_replace(asset_val,id)?}
     if asset_val.get_view("settings") is .Some(settings) && settings.get_view(RECORD_FIELD) is .Some(_) {
         let req_str = match args.get_view("levels") { .Some(lv) => lv.encode(), .None => "[]" }
         let fix_f = Fields.new()
         fix_f.put("fix", "finish({ levels: ${req_str} })")
         fail pe_plugin.refused("levels_in_recipe", "`$id` is built from a recipe, which would lose the levels at its next build.", fix_f.text())
     }
-    let .Some(request)=args.get_view("levels") else {
+    let asked=args.get_view("levels")
+    if asked is .None && !sharing {
         fail pe_plugin.refused("levels_required","model.levels needs a list of cheaper levels.","{\"fix\":\"levels: [2000, 300]\"}")
     }
     let set=mesh_set_from_model_file(mf,0,true)
-    let wants=parsed_levels(request,set.triangle_count())?
-    if wants.is_empty() && !(request is .List{items} && items.len()==0) {
+    let wants=if asked is .Some(request) {parsed_levels(request,set.triangle_count())?} else {[]}
+    if wants.is_empty() && asked is .Some(request) && !(request is .List{items} && items.len()==0) {
         fail pe_plugin.refused("levels_order","`$id` already has no more triangles than any of these levels.","{\"fix\":\"Ask for fewer triangles.\"}")
     }
     let source=mf.model.source.clone()
-    let cooked=cook_layers(source,set,wants,[],.Some(move mf))?
+    // A mesh without a finer page keeps every byte of its vertices, and with them a fitted garment.
+    let cooked=if sharing && mf.model.detail is .None {shared_cook(CookedModel{file:move mf,bytes:[],digest:"",levels:[],notices:[]},wants)?}
+        else if sharing {shared_cook(cook_layers(source,set,[],[],.Some(move mf))?,wants)?}
+        else {cook_layers(source,set,wants,[],.Some(move mf))?}
     let notices=cooked.notices.clone()
     let hull_json:Option<str> = .None
     if args.get_view("hull") is .Some(hull) {
@@ -187,12 +208,14 @@ pub fn levels_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { p
         let sf = Fields.new()
         if old_settings is .Object { keys, values } {
             for i in 0u64..keys.len() {
-                if keys[i] != "levels" { sf.raw(keys[i], std.json.encode(values[i])) }
+                if keys[i] == "anchoredCloth" { sf.raw(keys[i], anchor_moved(values[i], cooked.digest)) }
+                else if keys[i] != "levels" { sf.raw(keys[i], std.json.encode(values[i])) }
             }
         }
         let lvls_wrap = Fields.new()
         lvls_wrap.put("rows", cooked.levels)
         lvls_wrap.raw("wants",level_requests(wants))
+        if sharing {lvls_wrap.put("sharedVertices",true)}
         if hull_json is .Some(hj) {lvls_wrap.raw("hull",hj)}
         sf.raw("levels",lvls_wrap.text())
 
@@ -257,7 +280,7 @@ priv fn resolve_model_side(mut ctx:pe_plugin.AuthorCtx,v:std.json.Value,other:Op
     if format!="model" && format!="glb" && format!="gltf" {fail pe_plugin.refused("not_a_model","`$id` is a $format.","{}")}
     let .Some(bytes)=ctx.model_bytes_of(id,record)? else {fail pe_plugin.refused("missing_model","Missing asset `$id` at $revision.","{}")}
     let mf=art.ModelFile.read(bytes) catch {e=>fail pe_plugin.refused("bad_model","The model `$id` could not be read: $e","{}")}
-    let count=if mf.model.detail is .Some(_) {mf.model.steps.len()+2} else {1u64}
+    let count=if mf.model.detail is .Some(_) {mf.model.steps.len()+2} else {mf.model.steps.len()+1}
     let level=if v.get_view("level") is .Some(k) {level_integer(k) ?? count} else {0u64}
     if level>=count {fail pe_plugin.refused("no_such_level","`$id` has $count levels, numbered from 0.","{\"fix\":\"level: ${count-1}\"}")}
     let model=mesh_set_from_model_file(mf,level,true)

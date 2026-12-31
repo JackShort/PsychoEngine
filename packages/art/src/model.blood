@@ -110,7 +110,9 @@ pub struct ModelDetail {
     pub ranges: Vec<[u32; 2]>
 }
 
-/// A coarser level of the finer mesh, which will do below so many pixels.
+/// A coarser level, which will do below so many pixels. With a finer mesh its triangles lie on that
+/// page. Without one they lie after the pieces of the mesh that is always there and share its vertices,
+/// so joints, blend shapes and moving vertices hold for every level.
 pub struct ModelStep {
     pub below: f32
     pub ranges: Vec<[u32; 2]>
@@ -170,9 +172,42 @@ pub fn Model.range(m: Model, level: Level, piece: u64) -> [u32; 2] {
         .Base => [m.pieces[piece].first, m.pieces[piece].count]
         .Fine { step } => {
             if step > 0u64 { return m.steps[step - 1u64].ranges[piece] }
-            match m.detail { .Some(d) => d.ranges[piece], .None => [0u32; 2] }
+            match m.detail { .Some(d) => d.ranges[piece], .None => [m.pieces[piece].first, m.pieces[piece].count] }
         }
     }
+}
+
+/// Whether its coarser levels are further triangles over the vertices that are always there.
+pub fn Model.shares_vertices(m: Model) -> bool { m.detail is .None && !m.steps.is_empty() }
+
+/// The end of all its triangles among those of the mesh that is always there.
+pub fn Model.own_end(m: Model) -> u64 {
+    let end = 0u64
+    for i in 0u64..m.pieces.len() { end = std.num.max(end, m.pieces[i].first.to_u64() + m.pieces[i].count.to_u64()) }
+    if m.shares_vertices() {
+        for s in m.steps { for r in s.ranges { end = std.num.max(end, r[0u64].to_u64() + r[1u64].to_u64()) } }
+    }
+    end
+}
+
+/// What keeps levels that share their vertices from being drawn. Each has every piece, in the order of
+/// the pieces, with whole triangles from `next` on.
+fn Model.shared_fault(m: Model, most: u64) -> Option<str> {
+    if !m.shares_vertices() { return .None }
+    let below = std.f32.INFINITY
+    let next = 0u64
+    for i in 0u64..m.pieces.len() { next = std.num.max(next, m.pieces[i].first.to_u64() + m.pieces[i].count.to_u64()) }
+    for s in m.steps {
+        if !(s.below >= 1.0f32 && s.below < below && s.below <= 8192.0f32) { return .Some("its levels are not from fine to coarse") }
+        below = s.below
+        if s.ranges.len() != m.pieces.len() { return .Some("a level that lacks a piece") }
+        for r in s.ranges {
+            let end = r[0u64].to_u64() + r[1u64].to_u64()
+            if r[0u64].to_u64() != next || r[1u64] == 0u32 || r[1u64] % 3u32 != 0u32 || end > most { return .Some("a level without whole triangles for each piece") }
+            next = end
+        }
+    }
+    .None
 }
 
 /// What a piece wears at a level.
@@ -278,7 +313,17 @@ priv fn Model.fault(m: Model, base: VisualStream, fine: VisualStream) -> Option<
         if (m.detail is .None || p.morph is .None) != (p.detail_morph is .None) { return .Some("piece ${i} has shapes for other meshes than there are") }
         if m.unfit(p, base, false, p.first.to_u64(), end) { return .Some("piece ${i} has a joint or a shape that is not there") }
     }
-    let .Some(d) = m.detail else { return if fine.vertices.is_empty() { .None } else { .Some("a finer mesh that nothing names") } }
+    let .Some(d) = m.detail else {
+        if !fine.vertices.is_empty() { return .Some("a finer mesh that nothing names") }
+        if m.shared_fault(base.indices.len()) is .Some(said) { return .Some(said) }
+        for s in m.steps {
+            for i in 0u64..s.ranges.len() {
+                let start = s.ranges[i][0u64].to_u64()
+                if m.unfit(m.pieces[i], base, false, start, start + s.ranges[i][1u64].to_u64()) { return .Some("piece ${i} has a joint or a shape that is not there") }
+            }
+        }
+        return .None
+    }
     if !(d.threshold >= 1.0f32 && d.threshold <= 1048576.0f32) || !fine.keys.is_empty() || !fine.packed.is_empty() { return .Some("its finer mesh is for no size, or holds curves") }
     let (next, below) = (0u64, 100000000.0f32)
     for level in 0u64..(m.steps.len() + 1u64) {

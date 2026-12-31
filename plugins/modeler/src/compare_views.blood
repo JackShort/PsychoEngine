@@ -4,7 +4,6 @@ namespace pe_modeler
 
 priv struct CompareView {
     window:CompareWindow
-    high:CompareDepth
     low:CompareDepth
     first:ComparePaint
     second:ComparePaint
@@ -14,9 +13,25 @@ priv struct CompareView {
     lost:f64
 }
 
-priv fn compare_view(i:u64,bounds:kernel.Bounds,a:CompareGround,b:CompareGround,labels:CompareLabels,source:Option<BakeSurface>)->CompareView {
+/// The detailed model from all seven sides. It stays the same for every cheaper one inside the same box.
+priv struct CompareProof {
+    bounds:kernel.Bounds
+    names:Vec<u32>
+    coats:Vec<bool>
+    covers:Vec<CompareCover>
+}
+
+priv fn compare_proof(a:CompareGround,bounds:kernel.Bounds,labels:CompareLabels)->CompareProof {
+    let covers=kernel.check.each(7,1,|i:u64|->CompareCover {compare_cover(a,compare_window(i,bounds),labels.high,labels.a_coats)})
+    CompareProof{bounds,names:labels.high.clone(),coats:labels.a_coats.clone(),covers:move covers}
+}
+
+priv fn compare_ready(p:CompareProof,bounds:kernel.Bounds,labels:CompareLabels)->bool {
+    p.bounds.min==bounds.min && p.bounds.max==bounds.max && p.names==labels.high && p.coats==labels.a_coats
+}
+
+priv fn compare_view(i:u64,bounds:kernel.Bounds,a:CompareGround,b:CompareGround,labels:CompareLabels,x:CompareCover,source:Option<BakeSurface>)->CompareView {
     let w=compare_window(i,bounds)
-    let x=compare_cover(a,w,labels.high,labels.a_coats)
     let y=compare_cover(b,w,labels.low,labels.b_coats)
     let either=0u64
     let both=0u64
@@ -39,11 +54,11 @@ priv fn compare_view(i:u64,bounds:kernel.Bounds,a:CompareGround,b:CompareGround,
     let size=a.bounds.size().length()
     let first=compare_wander(x,y,labels.names.len(),w.scale,size)
     let second=compare_wander(y,x,labels.names.len(),w.scale,size)
-    CompareView{window:w,high:move x.depth,low:move y.depth,first:move first,second:move second,
+    CompareView{window:w,low:move y.depth,first:move first,second:move second,
                 overlap,off:kernel.max(there,back)/w.scale,gap:gap/w.scale,lost:ridge/w.scale}
 }
 
-priv fn compare_pairs(from:MeshSet,g:CompareGround,to:MeshSet,h:CompareGround,views:[CompareView],reverse:bool,samples:u64,seed:u64)->Vec<ComparePair> {
+priv fn compare_pairs(from:MeshSet,g:CompareGround,to:MeshSet,h:CompareGround,views:[CompareView],high:[CompareCover],reverse:bool,samples:u64,seed:u64)->Vec<ComparePair> {
     let points=compare_spots(g,samples,seed)
     kernel.check.each(points.len(),256,|i:u64|->ComparePair {
         let s=points[i]
@@ -53,10 +68,11 @@ priv fn compare_pairs(from:MeshSet,g:CompareGround,to:MeshSet,h:CompareGround,vi
         let dot=DVec3.dot(compare_normal(from,g,s),compare_normal(to,h,found))
         let lean=kernel.degrees(pe_math.libm_acos(kernel.clamp(dot,-1.0,1.0)))
         let seen=false
-        for view in views {
+        for k in 0..views.len() {
+            let view: view CompareView=views[k]
             if reverse {
                 if compare_shows(view.window,view.low,point) {seen=true;break}
-            } else if compare_shows(view.window,view.high,point) {seen=true;break}
+            } else if compare_shows(view.window,high[k].depth,point) {seen=true;break}
         }
         ComparePair{from:s,to:found,point,nearest,distance,lean,seen}
     })
