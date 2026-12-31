@@ -99,6 +99,65 @@ priv fn ccd_outside_pairs(
     }
 }
 
+/// Use the widest spread of box starts. Ties keep the lower-numbered
+/// local member first. Only the indices move, never the solver bodies.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn ccd_sort_boxes(boxes: [Bounds], mut order: [u32]) -> u64 {
+    let lo = boxes[0u64].min
+    let hi = lo
+    for i in 0u64..boxes.len() {
+        lo = lo.min(boxes[i].min)
+        hi = hi.max(boxes[i].min)
+        order[i] = i.to_u32()
+    }
+    let span = hi.sub(lo)
+    let axis = if span.z > pe_math.f64_max(span.x, span.y) { 2u64 } else if span.y > span.x { 1u64 } else { 0u64 }
+    std.slice.sort_unstable_by(mut order, |a, b| {
+        let c = f64_total_cmp(dvec3_get(boxes[a.to_u64()].min, axis), dvec3_get(boxes[b.to_u64()].min, axis))
+        if c < 0i32 || (c == 0i32 && a < b) { Ordering.Less }
+        else if c > 0i32 || (c == 0i32 && a > b) { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    axis
+}
+
+/// Rebounds change the trajectories of members, so their new boxes
+/// cannot use the outside tree. Sweep large merged islands locally.
+/// Keep the exact 3D overlap and policy tests on every possible pair.
+@deterministic
+priv fn ccd_inside_pairs(
+    members: [u64], local: [Rigid], boxes: [Bounds], excluded: [BodyPair], casting: bool,
+    mut pairs: Vec<BodyPair>, mut order: Vec<u32>,
+) {
+    let n = members.len()
+    let sorted = n >= 128u64
+    let axis = 0u64
+    if sorted {
+        if order.is_empty() {
+            order.reserve(n)
+            for _ in 0u64..n { order.push(0u32) }
+        }
+        axis = ccd_sort_boxes(boxes, mut order.slice_mut(0u64, n))
+    }
+    for i in 0u64..n {
+        let li = if sorted { order[i].to_u64() } else { i }
+        let a: view Rigid = local[li]
+        if !a.enabled { continue }
+        let box = boxes[li]
+        let end = dvec3_get(box.max, axis)
+        for j in (i + 1u64)..n {
+            let lj = if sorted { order[j].to_u64() } else { j }
+            if sorted && dvec3_get(boxes[lj].min, axis) > end { break }
+            if !box.intersects(boxes[lj]) { continue }
+            let b: view Rigid = local[lj]
+            if !b.enabled || (casting && !a.ccd && !b.ccd) { continue }
+            let pair = ccd_canon(members[li], members[lj])
+            if ccd_pairs_collide(a, b, pair, excluded) { pairs.push(pair) }
+        }
+    }
+}
+
 @deterministic
 priv fn solve_local_impact(
     config: PhysicsConfig,
@@ -123,15 +182,19 @@ priv fn solve_local_impact(
     mut local_witnesses: Vec<ContactWitness>,
     // #endif pe-contact-witnesses
     mut local_supports: Vec<(u64, u64, f64)>,
+    mut member_bounds: Vec<Bounds>,
+    mut impact_pairs: Vec<BodyPair>,
+    mut slots: Vec<u32>,
 ) -> Result<Option<BodyPair>, str> {
     let terrain_idx = base_bodies.len() - 1u64
     let flat = terrain.is_flat_plane()
     let elev = terrain.elevation.to_f64()
     let nm = local_members.len()
-    let member_bounds = Vec.with_capacity<Bounds>(nm)
+    member_bounds.clear()
+    member_bounds.reserve(nm)
     for li in 0u64..nm { member_bounds.push(rigid_bounds(entries, local_members[li]).grow(PHYS_MARGIN)) }
 
-    let impact_pairs = Vec.new<BodyPair>()
+    impact_pairs.clear()
     for li in 0u64..nm {
         let m = island.members[li]
         let rm = local_members[li]
@@ -144,14 +207,10 @@ priv fn solve_local_impact(
             sweep_index, mobile_index, fixed_bounds, mobile_t0_bounds, base_bodies, body_island,
             island_id, excluded, m, rm, bm, false, mut impact_pairs,
         )
-        for lj in (li + 1u64)..nm {
-            let rm2 = local_members[lj]
-            if rm2.enabled && bm.intersects(member_bounds[lj]) {
-                let pair = BodyPair { a: m, b: island.members[lj] }
-                if ccd_pairs_collide(rm, rm2, pair, excluded) { impact_pairs.push(pair) }
-            }
-        }
     }
+    ccd_inside_pairs(
+        island.members.view_of(), local_members, member_bounds.view_of(), excluded, false, mut impact_pairs, mut slots,
+    )
     if impact_pairs.is_empty() { return .Ok(.None) }
     dedup_body_pairs(mut impact_pairs)
 
@@ -199,11 +258,24 @@ priv fn solve_local_impact(
     }
 
     let moving = Vec.with_capacity<SolverBody>(nm + 4u64)
-    let ensure_sb = |idx: u64, mut mv: Vec<SolverBody>| -> u32 {
-        for s in 0u64..mv.len() {
-            if mv[s].global == idx.to_u32() { return s.to_u32() }
+    // Reuse the expired sweep permutation as a member-to-solver-slot
+    // table. Preserve first-insertion order for contacts and then links.
+    for i in 0u64..slots.len() { slots[i] = NONE_U32 }
+    let ensure_sb = |idx: u64, mut mv: Vec<SolverBody>, mut lookup: Vec<u32>| -> u32 {
+        let li = if !lookup.is_empty() && body_island[idx] == island_id {
+            ccd_find_member(island.members.view_of(), idx)
+        } else { nm }
+        if li < nm {
+            if lookup[li] != NONE_U32 { return lookup[li] }
+            lookup[li] = mv.len().to_u32()
+        } else {
+            for s in 0u64..mv.len() {
+                if mv[s].global == idx.to_u32() { return s.to_u32() }
+            }
         }
-        let r: view Rigid = ccd_lookup(idx, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache)
+        let r: view Rigid = if li < nm { local_members[li] } else {
+            ccd_lookup(idx, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache)
+        }
         let sb = if body_island[idx] != island_id && r.is_dynamic() {
             r.to_immovable_solver_body(idx)
         } else {
@@ -217,8 +289,8 @@ priv fn solve_local_impact(
     let contacts = Vec.with_capacity<ContactConstraint>(active_patches.len())
     for idx in 0u64..active_patches.len() {
         let wp: view WitnessedPatch = active_patches[idx]
-        let la = ensure_sb(wp.pair.a, mut moving)
-        let lb = ensure_sb(wp.pair.b, mut moving)
+        let la = ensure_sb(wp.pair.a, mut moving, mut slots)
+        let lb = ensure_sb(wp.pair.b, mut moving, mut slots)
         let a_rig = base_bodies[wp.pair.a]
         let b_rig = base_bodies[wp.pair.b]
         let friction = std.f64.sqrt(a_rig.friction.to_f64() * b_rig.friction.to_f64())
@@ -242,8 +314,8 @@ priv fn solve_local_impact(
     for k in 0u64..island.links.len() {
         let l_idx = island.links[k]
         let lk = links[l_idx]
-        let la = ensure_sb(lk.a, mut moving)
-        let lb = ensure_sb(lk.b, mut moving)
+        let la = ensure_sb(lk.a, mut moving, mut slots)
+        let lb = ensure_sb(lk.b, mut moving, mut slots)
         spans.push(JointSpan { pair: LocalPair { a: la, b: lb }, first: 0u64, end: 0u64, pin: .None })
     }
     if !spans.is_empty() {
@@ -429,10 +501,11 @@ priv fn advance_island(
     let local_supports = Vec.new<(u64, u64, f64)>()
     let t_elapsed = 0.0
     let left = dt
-    // One set of scratch vectors per island. A step ending on its first
-    // impact never allocates any of these, and each recast starts empty.
+    // Recasts and impact solves alternate. Neither retains references to
+    // these boxes or pairs, so both can reuse the same island scratch.
     let mb_list = Vec.new<Bounds>()
     let local_cands = Vec.new<BodyPair>()
+    let slots = Vec.new<u32>()
     let local_pt = Vec.new<(BodyPair, CastHit, bool)>()
 
     for impact_iter in 0u64..(MAX_ISLAND_IMPACTS + 1u64) {
@@ -472,14 +545,10 @@ priv fn advance_island(
                     sweep_index, mobile_index, fixed_bounds, mobile_t0_bounds, base_bodies, body_island,
                     island_id, excluded, m, rm, bm, true, mut local_cands,
                 )
-                for lj in (li + 1u64)..nm {
-                    let rm2 = local_members[lj]
-                    if rm2.enabled && (rm.ccd || rm2.ccd) && bm.intersects(mb_list[lj]) {
-                        let pair = BodyPair { a: m, b: island.members[lj] }
-                        if ccd_pairs_collide(rm, rm2, pair, excluded) { local_cands.push(pair) }
-                    }
-                }
             }
+            ccd_inside_pairs(
+                island.members.view_of(), local_members.view_of(), mb_list.view_of(), excluded, true, mut local_cands, mut slots,
+            )
             if !local_cands.is_empty() {
                 dedup_body_pairs(mut local_cands)
                 let cache = NonMemberCache.new(t_elapsed)
@@ -601,6 +670,7 @@ priv fn advance_island(
                 mut local_witnesses,
                 // #endif pe-contact-witnesses
                 mut local_supports,
+            mut mb_list, mut local_cands, mut slots,
         )? is .Some(esc_pair) {
             return .Ok(.Escalate { pair: esc_pair })
         }
