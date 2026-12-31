@@ -56,6 +56,7 @@ fn check_sounds(p: Project, game: std.json.Value, said: pe_codec.SortedMap<Vec<S
             f.checked += 1u64
             if !sound.is_sound_name(keys[i]) { f.error("broken_audio_cue_reference", place, "'${keys[i]}' cannot be the name of a sound", "Use up to 96 letters, digits, dots, dashes and underscores.") }
             check_recording(p, values[i], place, mut f)
+            check_bus(values[i], place, mut f)
             let graph = j_opt_str(values[i], "graph")
             if graph is .Some(id) {
                 if value_below(audio, ["graphs"]).get_view(id) is .None {
@@ -129,8 +130,11 @@ priv const SOUND_GRAPH_NODE_TYPES: [str; 18] = [
     "multiply", "drive", "plugin",
 ]
 
-priv fn snd_is_valid_bus(bus: str) -> bool {
-    bus == "master" || bus == "sfx" || bus == "ui" || bus == "music" || bus == "ambient" || bus == "voice" || sound.is_sound_name(bus)
+/// A bus that the mixer does not know leaves a sound on the one that it has anyway.
+priv fn check_bus(v: std.json.Value, place: str, mut f: GameFaults) {
+    let .Some(bus) = j_opt_str(v, "bus") else { return }
+    if bus == "music" || bus == "ambient" || bus == "effects" || bus == "dialogue" || bus == "ui" { return }
+    f.warning("broken_audio_bus", place, "There is no bus '${bus}', so its volume does not reach this sound", "Use music, ambient, effects, dialogue or ui.")
 }
 
 /// Validates every sound graph in `play.audio.graphs` (budget, node types, DAG connectivity,
@@ -163,9 +167,7 @@ priv fn check_sound_graphs(p: Project, audio: std.json.Value, mut f: GameFaults)
                     f.error("broken_audio_graph", place, "Audio graph '${gid}' gain must be in [0, 8]", "Set gain between 0 and 8.")
                 }
             }
-            if j_opt_str(gval, "bus") is .Some(bus) && !snd_is_valid_bus(bus) {
-                f.error("broken_audio_graph", place, "Audio graph '${gid}' targets invalid bus '${bus}'", "Use master, sfx, ui, music, ambient, or voice.")
-            }
+            check_bus(gval, place, mut f)
             let nodes = value_below(gval, ["nodes"])
             let .List { items } = nodes else { continue }
             if items.len() > 128u64 {
