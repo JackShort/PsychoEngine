@@ -1,0 +1,151 @@
+/// What a level of a cell grid has around it: its address and neighbors, the ground and solids that it
+/// shares with them, and the cells that a line crosses.
+namespace engine
+
+/// The game with its grid, as a run would open it
+struct LevelWindows {
+    project: world.Project
+    plan: world.LevelPlan
+    grid: world.CellGrid
+}
+
+/// None for a game whose levels have no cells
+fn LevelWindows.of(p: Project) -> Result<Option<LevelWindows>, EngineFault> {
+    let project = PlayedProject.of_playable(p).reading.project.clone_project()
+    let .Some(play) = project.game.play else { return .Ok(.None) }
+    let .Some(plan) = play.levels else { return .Ok(.None) }
+    let own = plan.clone_plan()
+    match own.build_cell_grid() {
+        .Ok(.Some(grid)) => .Ok(.Some(LevelWindows { grid: grid.clone(), plan: move own, project: move project }))
+        .Ok(.None) => .Ok(.None)
+        .Err(why) => .Err(level_fault("play.levels.cells: ${why}"))
+    }
+}
+
+priv fn LevelWindows.ground(w: LevelWindows, level: str) -> Result<world.Terrain, EngineFault> {
+    match w.project.ground_for_level(level) {
+        .Ok(ground) => .Ok(move ground)
+        .Err(why) => .Err(level_fault(why))
+    }
+}
+
+/// The tracks of the entities that a level owns
+priv fn LevelWindows.tracks(w: LevelWindows, map: LevelMap, level: str) -> Vec<str> {
+    let config = value_below(map.config, ["cells", "tracks"])
+    let out: Vec<str> = []
+    for id in member_names(config) {
+        let entity = j_opt_str(value_below(config, [id.clone()]), "entity") ?? ""
+        if map.owners.get_view(entity) is .Some(owner) && owner == level { out.push(id.clone()) }
+    }
+    move out
+}
+
+/// Add to the row of a level what `level.inspect` says of its cell.
+fn LevelWindows.describe(w: LevelWindows, map: LevelMap, level: str, segment: Option<std.json.Value>, mut row: std.json.Value) -> Result<(), EngineFault> {
+    let .Some(origin) = w.grid.find_origin(level) else { return .Err(level_fault("cells.origins lacks level ${level}")) }
+    let neighbors = w.grid.neighbors(level)
+    pe_codec.sort_strings(mut neighbors)
+    set_member(mut row, "origin", lv_cell_array(origin))
+    set_member(mut row, "neighbors", texts_value(neighbors.view_of()))
+    set_member(mut row, "tracks", texts_value(w.tracks(map, level).view_of()))
+    let ground = w.ground(level)?
+    if ground.field is .Some(f) && f.window is .Some(tiles) {
+        let n = tiles.tiles.segments.to_u64()
+        let samples = f.columns * f.rows
+        let window = empty_object()
+        for count in [("segments", n), ("samples", samples), ("heightBytes", samples * 2u64), ("triangles", 18u64 * n * n)] {
+            set_member(mut window, count.0, std.json.Value.from_u64(count.1))
+        }
+        set_member(mut window, "spacing", metres(f.spacing))
+        set_member(mut window, "halfExtent", metres(w.grid.size.to_f32() * 1.5f32))
+        set_member(mut row, "terrainWindow", move window)
+    }
+    match w.project.cell_solid_use(level) {
+        .Ok(.Some(found)) => set_member(mut row, "collisionWindow", solid_window(found))
+        .Ok(.None) => {}
+        .Err(why) => return .Err(level_fault(why))
+    }
+    if segment is .Some(line) { set_member(mut row, "segment", crossed_cells(w.grid, origin, .Some(ground), line, |_c| .None)?) }
+    .Ok(())
+}
+
+priv fn solid_window(use: world.CellSolidUse) -> std.json.Value {
+    let out = empty_object()
+    for count in [("local", use.local), ("borrowed", use.borrowed.len()), ("triangles", use.triangles), ("vertices", use.vertices)] {
+        set_member(mut out, count.0, std.json.Value.from_u64(count.1))
+    }
+    let sample = Vec.new<std.json.Value>()
+    for i in 0u64..std.num.min(use.borrowed.len(), 64u64) {
+        let row = empty_object()
+        set_member(mut row, "id", text_value(use.borrowed[i].0))
+        set_member(mut row, "owner", text_value(use.borrowed[i].1))
+        set_member(mut row, "translation", numbers_value(use.borrowed[i].2))
+        sample.push(move row)
+    }
+    set_member(mut out, "sample", list_value(move sample))
+    move out
+}
+
+/// The cells that a line crosses, in its order. `unnamed` names a cell that exists without a level.
+fn crossed_cells(
+    grid: world.CellGrid, origin: world.CellCoord, ground: Option<view world.Terrain>, line: std.json.Value,
+    unnamed: |world.CellCoord| -> Option<str>,
+) -> Result<std.json.Value, EngineFault> {
+    let ends: Vec<[f32; 3]> = []
+    for name in ["from", "to"] {
+        let .Some(raw) = line.get_view(name) else { return .Err(level_fault("segment needs from:[x,y,z] and to:[x,y,z]")) }
+        let .Some(at) = lv_parse_f32_3(raw) else { return .Err(level_fault("segment.${name} needs [x, y, z]")) }
+        ends.push(at)
+    }
+    let flat = world.Terrain.default()
+    let under: view world.Terrain = match ground { .Some(own) => own, .None => flat }
+    let trace = match world.trace_level_segment(grid, origin, under, world.WindowSegment { from: ends[0], to: ends[1] }) {
+        .Ok(found) => move found
+        .Err(why) => return .Err(level_fault("segment: ${why}"))
+    }
+    let cells = Vec.new<std.json.Value>()
+    let parts = Vec.new<std.json.Value>()
+    let gap = 0.0f64
+    for part in trace.intervals {
+        let owner: Option<str> = match part.owner { .Some(level) => .Some(level.clone()), .None => unnamed(part.cell) }
+        if owner is .None { gap += part.metres }
+        let row = empty_object()
+        set_member(mut row, "cell", lv_cell_array(part.cell))
+        set_member(mut row, "name", text_value(owner ?? lv_cell_key(part.cell)))
+        cells.push(move row)
+        let span = empty_object()
+        set_member(mut span, "cell", lv_cell_array(part.cell))
+        set_member(mut span, "owner", match owner { .Some(level) => text_value(level), .None => std.json.Value.Null })
+        for number in [("start", part.start), ("end", part.end), ("metres", part.metres)] {
+            set_member(mut span, number.0, std.json.Value.from_f64(number.1))
+        }
+        let height: Option<f32> = if ground is .Some(_) { part.ground } else { .None }
+        set_member(mut span, "ground", match height { .Some(y) => metres(y), .None => std.json.Value.Null })
+        parts.push(move span)
+    }
+    let out = empty_object()
+    set_member(mut out, "length", std.json.Value.from_f64(trace.metres))
+    set_member(mut out, "cells", list_value(move cells))
+    set_member(mut out, "intervals", list_value(move parts))
+    set_member(mut out, "unownedMetres", std.json.Value.from_f64(gap))
+    .Ok(move out)
+}
+
+/// The address of each entity of a level, by its ID.
+fn LevelWindows.addresses(w: LevelWindows, level: str) -> Result<pe_codec.SortedMap<([f32; 3], world.CellAddress)>, EngineFault> {
+    let .Some(origin) = w.grid.find_origin(level) else { return .Err(level_fault("cells.origins lacks level ${level}")) }
+    let ground = w.ground(level)?
+    let places = match w.project.level_places(w.plan, level, ground) {
+        .Ok(found) => move found
+        .Err(why) => return .Err(level_fault(why))
+    }
+    let out = pe_codec.SortedMap.new<([f32; 3], world.CellAddress)>()
+    for place in places {
+        let id = w.project.scene.entities[place.0].id.clone()
+        match world.CellAddress.new(origin, place.1, w.grid.size) {
+            .Ok(address) => { let _ = out.insert(move id, (place.1, address)) }
+            .Err(why) => return .Err(level_fault("${id}: ${why}"))
+        }
+    }
+    .Ok(move out)
+}

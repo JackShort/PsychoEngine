@@ -1,6 +1,6 @@
 # Physical crossings between world cells
 
-A bridge deck, road cut or wall often straddles a level boundary. Enable `cells.collision` in a [world cell catalog](cells.md) to give a controller the neighboring surface before the destination level becomes active. The same static geometry serves rigid bodies, casts, controller previews and the walk mesh. Leave it out for local-only collision. Use `cells.visibility` separately for distant scenery.
+A bridge deck, road cut or wall often straddles a level boundary. Enable `cells.collision` in a [world cell catalog](cells.md) to give a controller the neighboring surface before the destination level becomes active. The same static geometry serves rigid bodies, casts, controller previews and the walk mesh. Leave it out for local-only collision. It adds no picture. A level draws only its own and the shared entities.
 
 ## Build the crossing
 
@@ -14,8 +14,7 @@ Add this to the `cells` block in `level.configure`. Tag the bridge's static root
     "limit": 64,
     "maxTriangles": 16384,
     "maxVertices": 32768
-  },
-  "visibility": {"tags": ["bridge"], "limit": 128}
+  }
 }
 ```
 
@@ -23,7 +22,7 @@ Each tagged root needs an enabled, solid `Body` with `kind:"static"`. A standalo
 
 The engine checks the eight neighboring cells on the same vertical layer. It transforms each source into the active local frame using integer cell addresses, rotates its shape, then tests its horizontal bounds against the cell plus the margin on each side. This includes overhangs with pivots beyond the margin. Unreferenced mesh vertices do not expand the bounds. A selected body retains its full shape. A tagged object one cell farther away requires its own activation or level-local representation.
 
-With `cells.terrain`, put the pivot inside its owner's cell. The active and destination terrain patches then sample the same lattice height at that point. Without tiled ground, the source level supplies its local terrain height. The visual stand-in and physical copy both retain this elevation.
+With `cells.terrain`, put the pivot inside its owner's cell. The active and destination terrain patches then sample the same lattice height at that point. Without tiled ground, the source level supplies its local terrain height. The physical copy retains this elevation.
 
 | Setting | Default | Scope |
 |---|---|---|
@@ -70,6 +69,7 @@ Issue the level intent once. Continue producing movement on ordinary ticks. The 
 ## Inspect before shipping
 
 - `geometry.query` casts, `physics.query` and `f.scene` use the collidable shape. `navigation.route` and `navigation.prove` use the same floor and barriers within authored navigation bounds. A cast or contact can return a borrowed ID with no live handle.
+- `level.inspect` tells in `collisionWindow` of each level how many tagged bodies are its own (`local`), how many it takes from its neighbors (`borrowed`), their triangles and vertices, and up to 64 borrowed IDs with their owners and places.
 - `level.members`, `play.actors`, geometry origin selection and actor bindings stay local. A reference `wall` in `refs` of `f.level<T>()` can have `status:"unloaded"`, `handle:null` and `collision:{owner:"east",borrowed:true}`. A body outside the selected window has no `collision` field. A local selected body is marked `borrowed:false`. Physical changes to a selected solid are rejected even in its owner's scene. For a scripted moving object choose an ordinary local body.
 
 ## Replay a two-way crossing
