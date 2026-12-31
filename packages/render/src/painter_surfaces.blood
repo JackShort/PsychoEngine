@@ -315,9 +315,6 @@ pub fn Painter.update_morph_rows(mut t: Painter, mut k: Keeper, rows: [[u32; 4]]
 //    (`glass_pass.blood` + `scene_materials.blood`)
 // ---------------------------------------------------------------------------
 
-priv fn clear_prog_index(program: u32) -> u64 { if program == 0u32 { 0u64 } else { 1u64 } }
-priv const CLEAR_ENTRY_NAMES: [str; 2] = ["transparent_plain", "transparent"]
-
 priv fn make_clear_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, entry: str, absent: u32) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
     let over = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
     let shows = pe_gpu_abi.Blend { color: over, alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA } }
@@ -438,15 +435,15 @@ fn PainterClear.prepare(
 
     // Wire custom translucent materials (`MaterialPass.Blend` / `BlendUnlit`) to read the live `copy.seen`!
     let has_custom_clear = false
-    let needed = [false, false]
+    let needed = [false, false, false]
     for d in m.lists.clear_ones.draws {
         if d.master == 0u32 {
-            needed[clear_prog_index(d.program)] = true
+            needed[clear_prog_index(m, d)] = true
         } else {
             has_custom_clear = true
             // Also keep built-in fallback available if a custom master has no Blend/BlendUnlit program.
             let has_own = !m.wear.is_empty() && m.wear[0u64].programs.program(d.master, MaterialPass.blend_of(d.program, d.unlit)) is .Some(_)
-            if !has_own { needed[clear_prog_index(d.program)] = true }
+            if !has_own { needed[clear_prog_index(m, d)] = true }
         }
     }
     if has_custom_clear && !m.wear.is_empty() {
@@ -462,20 +459,20 @@ fn PainterClear.prepare(
         }
     }
 
-    for i in 0u64..2u64 {
+    for i in 0u64..needed.len() {
         if !needed[i] { continue }
         let own: Option<ClearProgram> = m.clear[i]
         if own is .Some(c) {
             if c.absent & ~absent != 0u32 {
                 let left = c.absent & absent
-                let pipeline = make_clear_pipeline(mut k.dev, module, CLEAR_ENTRY_NAMES[i], left)?
+                let pipeline = make_clear_pipeline(mut k.dev, module, CLEAR_ENTRIES[i], left)?
                 let _ = c.unbound(mut k, true)
                 k.let_go([c.pipeline.lease])
                 own = .Some(ClearProgram { absent: left, pipeline })
                 m.clear[i] = own
             }
         } else {
-            own = .Some(ClearProgram { absent, pipeline: make_clear_pipeline(mut k.dev, module, CLEAR_ENTRY_NAMES[i], absent)? })
+            own = .Some(ClearProgram { absent, pipeline: make_clear_pipeline(mut k.dev, module, CLEAR_ENTRIES[i], absent)? })
         }
         let .Some(c) = own else { continue }
         if c.group is .None {
@@ -483,7 +480,7 @@ fn PainterClear.prepare(
             m.entries(mut all)
             c.group = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, all.view_of())?)
         }
-        if c.behind is .None {
+        if i != CLEAR_FADE && c.behind is .None {
             c.behind = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [view(0u32, copy.seen), view(1u32, canvas.depth), sampler(2u32, filter)])?)
         }
         m.clear[i] = .Some(c)
@@ -492,8 +489,7 @@ fn PainterClear.prepare(
 }
 
 /// Draws every transparent & refractive layer, binding custom `MaterialPass.Blend` / `BlendUnlit`
-/// programs for `d.master != 0` and built-in `transparent_plain` / `transparent` for `d.master == 0`
-/// (exact 1:1 parity with `origin/main:crates/render/src/render.rs::record_transparent_models`).
+/// programs for `d.master != 0` and the built-in fade, glass and layered programs otherwise.
 fn PainterClear.record(mut g: PainterClear, mut e: pe_gpu_abi.CommandEncoder, m: SceneModels, canvas: Canvas, allow_refract: bool) {
     let .Some((_, veil)) = g.veil else { g.last_refracted = false; return }
     let batch: view PieceBatch = m.lists.clear_ones
@@ -561,17 +557,18 @@ priv fn draw_clear_layer_with_custom(m: SceneModels, mut e: pe_gpu_abi.CommandEn
                 use_custom = true
             }
         }
-        let key = if use_custom { (d.master, pass.slot()) } else { (0u32, clear_prog_index(d.program)) }
+        let key = if use_custom { (d.master, pass.slot()) } else { (0u32, clear_prog_index(m, d)) }
         if bound != .Some(key) {
             if use_custom {
                 let w: view SceneMaterials = m.wear[0u64]
                 if !w.shown.bind(mut e, w.programs, d.master, pass) { continue }
             } else {
                 let .Some(c) = m.clear[key.1] else { continue }
-                let (.Some(group), .Some(behind)) = (c.group, c.behind) else { continue }
+                let .Some(group) = c.group else { continue }
+                if key.1 != CLEAR_FADE && c.behind is .None { continue }
                 e.set_render_pipeline(c.pipeline)
                 e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
-                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, behind, [])
+                if c.behind is .Some(behind) { e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, behind, []) }
             }
             e.set_vertex_buffer(0u32, m.rows.draw_ids.buffer, 0u32, 0u32)
             e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)

@@ -3579,6 +3579,32 @@ struct Held{
 // material of a game can still give its surface a coat of its own.
 @fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
 @fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
+
+// Ordinary built-in surfaces fading in front of an opaque scene never bend
+// it. Keep the full material, lights and atmospheric veil while omitting the
+// scene-copy reads, glass ray march and refraction state from this pipeline.
+@fragment fn transparent_fade(v:Varying)->Veiled{
+   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+   let facing=normalize(v.n+vec3f(1e-15));
+   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
+   let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
+   // With no cutout and no blend flag the mask is one, the texture
+   // cannot reject the fragment and the vertex already carries opacity.
+   var coverage=1.;
+   if v.dye.w!=0.||v.data.y>.5{
+       coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
+   }
+   on_glass=false;
+   let state=eval_surface_material(v,true,false,false,px,py,ux,uy,nx,ny,lpx,lpy);
+   let dndu=dpdx(state.n);
+   let dndv=dpdy(state.n);
+   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
+   var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+   if state.custom_alpha>=0.{alpha=sat(state.custom_alpha);}
+   if coverage<v.dye.w||alpha<.005{discard;return Veiled();}
+   let out=finish_surface_lighting(v,state,true,false,false,PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
+   return Veiled(vec4f(out.color.rgb,alpha),vec4f(out.motion.xy,.93,alpha),vec4f(length(f.eye.xyz-v.p),1.,0.,alpha));
+}
 const MOST_BEND=.15; // tangent of the largest angle by which a surface shifts what is behind it
 // The scene behind a surface that shifts it by `bend` metres.
 fn bent_view(v:Varying,bend:vec2f)->vec3f{
@@ -3666,11 +3692,13 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
    // A closed piece of glass comes twice, first with the faces that look away
    // from the eye and then with those over them.
    let faces=v.custom_mat.z&(FAR_FACES|NEAR_FACES);
-   if faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES){discard;}
+   let skip_face=faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES);
+   if skip_face{discard;}
    // Both broad sides of a thin pane get the same light, since the normal of
    // the far one is turned to the eye. Where the view passes through both, the
    // near one draws both. Where it passes the rim, each side draws itself.
    var thin=oe_has(oe_lit)&&glass_pane(v.data.y);
+   var skip_pane=false;
    if thin{
        let away=v.p-f.eye.xyz;
        let far_side=dot(away,v.n)>0.;
@@ -3680,7 +3708,8 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        let plane=cross(px,py);let area=max(dot(plane,plane),1e-30);
        let other=v.uv+ux*(dot(cross(step,py),plane)/area)+uy*(dot(cross(px,step),plane)/area);
        thin=all(abs(other)<vec2f(1.));
-       if thin&&far_side{discard;}
+       skip_pane=thin&&far_side;
+       if skip_pane{discard;}
    }
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
    /*OE_CUSTOM_BLEND_MASK*/
@@ -3697,7 +3726,10 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   var out=finish_surface_lighting(v,state,true,any_kind&&lit,any_kind,any_kind||PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
+   // A discarded fragment can continue executing as a helper. Keep its
+   // contribution to the normal derivatives, then leave before lighting,
+   // mesh tracing and refraction. Coverage accounts for the back of glass.
+   if skip_face||skip_pane{return Veiled();}
    // What brings its light with it is no pane of glass.
    let layer=coating(select(0u,v.props.w,lit));
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
@@ -3707,7 +3739,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
    // it has caught its light and held back the scene on the way in, so that
    // side only reflects.
    var other_alpha=alpha;
-   var other_light=out.color.rgb;
+   var back_side=false;
    if layer.family==2u{
        let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
        let nov=abs(dot(facing,eye));
@@ -3717,14 +3749,19 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        other_alpha=alpha;
        if f.settings.z==0u{
            other_alpha=open*pane_alpha(Coating(2u,1.,layer.rough,layer.reflectance),nov);
-           other_light=max(vec3f(0.),other_light-pane_body)*(alpha/max(other_alpha,1e-6));
-           if !thin&&glass_extent(v.data.y)>0.&&dot(facing,f.eye.xyz-v.p)<=0.{
-               alpha=other_alpha;
-               out.color=vec4f(other_light,out.color.a);
-           }
+           back_side=!thin&&glass_extent(v.data.y)>0.&&dot(facing,f.eye.xyz-v.p)<=0.;
        }
    }
-   if coverage<v.dye.w||(alpha<.005&&!bends){discard;}
+   if coverage<v.dye.w||(select(alpha,other_alpha,back_side)<.005&&!bends){discard;return Veiled();}
+   var out=finish_surface_lighting(v,state,true,any_kind&&lit,any_kind,any_kind||PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
+   var other_light=out.color.rgb;
+   if layer.family==2u&&f.settings.z==0u{
+       other_light=max(vec3f(0.),other_light-pane_body)*(alpha/max(other_alpha,1e-6));
+       if back_side{
+           alpha=other_alpha;
+           out.color=vec4f(other_light,out.color.a);
+       }
+   }
    // Only the face toward the eye bends the view. The far side of a solid
    // would add the same difference a second time. Debug views show the
    // surface alone.
