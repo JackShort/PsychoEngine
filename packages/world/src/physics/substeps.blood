@@ -331,11 +331,18 @@ priv fn run_substep_after_kick(
 
     let ng = 0u64
     let weight = 0u64
+    let heaviest = 0u64
+    let lead = 0u64
     for k in 0u64..n_islands {
         let range = all.islands[k]
         if range.dormant { continue }
+        let before = weight
         for ti in range.t_lo..range.t_hi { weight += touches[all.island_touches[ti].to_u64()].rows.to_u64() }
         weight += 9u64 * (range.l_hi - range.l_lo)
+        if sp.threads > 1u64 && weight - before > heaviest {
+            heaviest = weight - before
+            lead = ng
+        }
         if ng == groups.len() {
             groups.push(SubstepIsland.of(range))
         } else {
@@ -344,8 +351,12 @@ priv fn run_substep_after_kick(
         ng += 1u64
     }
     let shared = sp.threads > 1u64 && ng > 1u64 && weight >= SHARED_WEIGHT
+    // Start one unusually heavy group early without sorting or allocating.
+    // Restore its exact slot before either pass publishes any results.
+    let promote = shared && lead >= sp.threads && heaviest > 2u64 * (weight / ng)
 
     if shared {
+        if promote { groups.swap(0u64, lead) }
         let b_ro = bodies.view_of()
         let p_ro = patches.view_of()
         let t_ro = touches.view_of()
@@ -364,6 +375,7 @@ priv fn run_substep_after_kick(
                     sp.rules, s == 0u64,
             )
         })
+        if promote { groups.swap(0u64, lead) }
     } else {
         for k in 0u64..ng {
             begin_island(
@@ -394,6 +406,7 @@ priv fn run_substep_after_kick(
     }
 
     if shared {
+        if promote { groups.swap(0u64, lead) }
         let e_ro = w.entries.view_of()
         let b_ro = bodies.view_of()
         let t_ro = touches.view_of()
@@ -403,6 +416,7 @@ priv fn run_substep_after_kick(
         std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
             end_island(mut chunk[0u64], e_ro, b_ro, t_ro, c_ro, it_ro, sp.rules)
         })
+        if promote { groups.swap(0u64, lead) }
     } else {
         for k in 0u64..ng {
             end_island(

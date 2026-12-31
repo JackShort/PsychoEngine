@@ -58,6 +58,51 @@ priv fn ccd_hit_roots(base_bodies: [Rigid], links: [LinkItem], candidates: [Body
     parent
 }
 
+/// The root table is dead once the numbered islands exist. Reuse its
+/// prefix to schedule only unsolved islands, largest first. The settled
+/// results stay in the suffix and keep their original island IDs.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn ccd_schedule_islands(
+    islands: [CcdIsland], workers: u64, mut ids: [u32],
+    mut jobs: [Option<Result<IslandOutcome, str>>],
+) -> u64 {
+    let count = 0u64
+    for i in 0u64..jobs.len() {
+        ids[i] = i.to_u32()
+        if jobs[i] is .Some(_) { continue }
+        if count != i {
+            ids.swap(count, i)
+            jobs.swap(count, i)
+        }
+        count += 1u64
+    }
+    if count > workers {
+        // Only the empty result slots need a new order.
+        std.slice.sort_unstable_by(mut ids[0u64..count], |a, b| {
+            let l = islands[a.to_u64()].members.len() + islands[a.to_u64()].links.len()
+            let r = islands[b.to_u64()].members.len() + islands[b.to_u64()].links.len()
+            if l > r || (l == r && a < b) { Ordering.Less }
+            else if l < r || (l == r && a > b) { Ordering.Greater }
+            else { Ordering.Equal }
+        })
+    }
+    count
+}
+
+/// Complete every cycle before consuming errors, merges or contacts.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn ccd_restore_islands(mut ids: [u32], mut jobs: [Option<Result<IslandOutcome, str>>]) {
+    for i in 0u64..jobs.len() {
+        while ids[i].to_u64() != i {
+            let dst = ids[i].to_u64()
+            ids.swap(i, dst)
+            jobs.swap(i, dst)
+        }
+    }
+}
+
 /// Advance all bodies across substep `rules.h` with Box3D-style per-island bullet TOI.
 /// Returns `Ok(false)` if a partial sleep-group tick expanded and must restart.
 pub fn travel_islands(
@@ -183,7 +228,10 @@ fn travel_islands_refit(
     if nc >= CCD_CAST_PARALLEL_THRESHOLD && threads > 1u64 {
         let hits = Vec.with_capacity<Option<InitialHit>>(nc)
         for _ in 0u64..nc { hits.push(.None) }
-        let share = (nc + threads * 2u64 - 1u64) / (threads * 2u64)
+        // Adjacent ordinals often belong to one compound shape. Split
+        // large lists more finely across SimPool's dynamic claim queue.
+        let chunks = if nc >= threads * 32u64 { threads * 8u64 } else { threads * 2u64 }
+        let share = (nc + chunks - 1u64) / chunks
         let c_ro = candidates.view_of()
         let b_ro = bodies
         let hsl = hits.slice_mut(0u64, nc)
@@ -370,15 +418,21 @@ fn travel_islands_refit(
             let bi_ro = body_island.view_of()
             let mt_ro = mobile_ivs.view_of()
             let isl_ro = islands.view_of()
-            let osl = outcomes.slice_mut(0u64, ni)
-            std.sync.SimPool.par_chunks_mut(mut osl, 1u64, |iid, mut chunk| {
-                if chunk[0u64] is .None {
+            let count = ccd_schedule_islands(
+                isl_ro, threads, mut root_to_island.slice_mut(0u64, ni), mut outcomes.slice_mut(0u64, ni),
+            )
+            if count > 0u64 {
+                let order = root_to_island.view_of()
+                let osl = outcomes.slice_mut(0u64, count)
+                std.sync.SimPool.par_chunks_mut(mut osl, 1u64, |task, mut chunk| {
+                    let iid = order[task].to_u64()
                     chunk[0u64] = .Some(advance_island(
                         cfg_ro, ev, terrain, rules, links, excluded, fb_ro, bb_ro, bi_ro, mt_ro,
                         sweep_index, mobile_index, iid.to_u32(), isl_ro[iid], dt, allow_escalate,
                     ))
-                }
-            })
+                })
+            }
+            ccd_restore_islands(mut root_to_island.slice_mut(0u64, ni), mut outcomes.slice_mut(0u64, ni))
         } else {
             for iid in 0u64..ni {
                 if outcomes[iid] is .Some(_) { continue }
