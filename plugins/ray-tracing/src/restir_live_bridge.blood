@@ -1,0 +1,602 @@
+/// `RestirGiPtLiveBridge`: making it, and its radiance cache.
+namespace pe_ray_tracing
+
+priv const WGSL_GIPT_NRC_QUERY_GI_BODY: str = r#"
+@group(0) @binding(5) var<storage, read> nb_gi_res: array<GiReservoir>;
+@group(0) @binding(6) var<storage, read_write> nb_queries: array<NrcQuery>;
+@group(0) @binding(7) var<storage, read_write> nb_throughput: array<vec4f>;
+
+@compute @workgroup_size(8, 8, 1)
+fn gipt_nrc_build_queries_gi(@builtin(global_invocation_id) gid: vec3u) {
+    let w = nb_params.screen_dims.x;
+    let h = nb_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let inv_q = NrcQuery(vec4f(0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0));
+    let surf = nb_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        nb_queries[idx] = inv_q;
+        nb_throughput[idx] = vec4f(0.0);
+        return;
+    }
+
+    let mat_cnt = max(nb_params.extra_cfg.z, 1u);
+    let res = nb_gi_res[idx];
+    let xv = surf.pos_depth.xyz;
+    let nv = surf.norm_rough.xyz;
+    let v_raw = nb_params.camera_pos_radius.xyz - xv;
+    let v_len = length(v_raw);
+    let v_dir = select(nv, v_raw / v_len, v_len > 1.0e-5);
+    let d_cam = max(surf.pos_depth.w, 0.05);
+    let a0 = (d_cam * d_cam) / max((f32(w * h) * abs(dot(nv, v_dir))) + 1.0, 1.0);
+    let spread_thresh = max(nb_cfg.world_min_spread.w, 1.0e-4);
+    var rng = nb_seed(gid.x, gid.y, nb_params.frame_cfg.x, 0x6a93u);
+
+    var use_res_hit = false;
+    var xs = vec3f(0.0);
+    var ns = vec3f(0.0, 1.0, 0.0);
+    var mat_s = GiPtMaterial(vec4f(0.0), vec4f(0.0));
+    var tp_base = vec3f(0.0);
+    var path_spread = 0.0;
+
+    if (res.W > 0.0) && ((res.sample.flags_meta.x & GI_SAMPLE_FLAG_VALID) != 0u) {
+        let cand_mat = nb_mats[min(res.sample.flags_meta.z, mat_cnt - 1u)];
+        if nb_luma(cand_mat.emissive_metal.rgb) <= 1.0e-4 {
+            let cand_xs = res.sample.xs_ns.xyz;
+            let cand_ns = nb_unpack_oct(bitcast<u32>(res.sample.xs_ns.w));
+            let seg = cand_xs - xv;
+            let d2 = dot(seg, seg);
+            if d2 > 1.0e-6 {
+                let wi1 = seg / sqrt(d2);
+                let cos_v = max(dot(nv, wi1), 0.0);
+                let cos_s = max(dot(cand_ns, -wi1), 0.05);
+                let a1 = d2 / max(max(res.sample.lo_pdf.w, 0.05) * cos_s, 0.01);
+                if (cos_v > 0.0) && ((a1 >= (spread_thresh * a0)) || (cand_mat.albedo_rough.w >= 0.15)) {
+                    let brdf_v = nb_eval_brdf(nv, v_dir, wi1, surf.albedo_metal.rgb, surf.norm_rough.w, surf.albedo_metal.w);
+                    use_res_hit = true;
+                    xs = cand_xs;
+                    ns = cand_ns;
+                    mat_s = cand_mat;
+                    tp_base = min(((brdf_v * cos_v) * res.W) * cand_mat.albedo_rough.rgb, vec3f(6.0));
+                    path_spread = a1 / max(a0, 1.0e-6);
+                }
+            }
+        }
+    }
+
+    if !use_res_hit {
+        let smp1 = nb_sample_cosine(nv, nb_next_f32(&rng), nb_next_f32(&rng));
+        let h1 = nb_trace_closest(xv + (nv * 1.5e-3), smp1.xyz, 1.0e-4, 1.0e4);
+        if h1.hit && (dot(h1.norm, -smp1.xyz) > 1.0e-4) {
+            let cand_mat = nb_mats[min(h1.mat_id, mat_cnt - 1u)];
+            if nb_luma(cand_mat.emissive_metal.rgb) <= 1.0e-4 {
+                let cos_v = max(dot(nv, smp1.xyz), 0.0);
+                let cos_s = max(dot(h1.norm, -smp1.xyz), 0.05);
+                let a1 = (h1.t * h1.t) / max(smp1.w * cos_s, 0.01);
+                if (cos_v > 0.0) && ((a1 >= (spread_thresh * a0)) || (cand_mat.albedo_rough.w >= 0.15)) {
+                    let brdf_v = nb_eval_brdf(nv, v_dir, smp1.xyz, surf.albedo_metal.rgb, surf.norm_rough.w, surf.albedo_metal.w);
+                    use_res_hit = true;
+                    xs = h1.pos;
+                    ns = h1.norm;
+                    mat_s = cand_mat;
+                    tp_base = min((((brdf_v * cos_v) / max(smp1.w, 1.0e-5)) * cand_mat.albedo_rough.rgb), vec3f(6.0));
+                    path_spread = a1 / max(a0, 1.0e-6);
+                }
+            }
+        }
+    }
+
+    if !use_res_hit {
+        nb_queries[idx] = inv_q;
+        nb_throughput[idx] = vec4f(0.0);
+        return;
+    }
+
+    // Trace secondary bounce x_s -> h2 and terminate into NRC (`max_bounces >= 2` steps 1 hop further)
+    let smp2 = nb_sample_cosine(ns, nb_next_f32(&rng), nb_next_f32(&rng));
+    var h_term = nb_trace_closest(xs + (ns * 1.5e-3), smp2.xyz, 1.0e-4, 1.0e4);
+    var wo_term = -smp2.xyz;
+    var tp_final = tp_base;
+
+    if (!h_term.hit) || (dot(h_term.norm, wo_term) <= 1.0e-4) {
+        nb_queries[idx] = inv_q;
+        nb_throughput[idx] = vec4f(0.0);
+        return;
+    }
+
+    if nb_params.extra_cfg.x >= 2u {
+        let m2 = nb_mats[min(h_term.mat_id, mat_cnt - 1u)];
+        if nb_luma(m2.emissive_metal.rgb) > 1.0e-4 {
+            nb_queries[idx] = inv_q;
+            nb_throughput[idx] = vec4f(0.0);
+            return;
+        }
+        let smp3 = nb_sample_cosine(h_term.norm, nb_next_f32(&rng), nb_next_f32(&rng));
+        let h3 = nb_trace_closest(h_term.pos + (h_term.norm * 1.5e-3), smp3.xyz, 1.0e-4, 1.0e4);
+        if (!h3.hit) || (dot(h3.norm, -smp3.xyz) <= 1.0e-4) {
+            nb_queries[idx] = inv_q;
+            nb_throughput[idx] = vec4f(0.0);
+            return;
+        }
+        tp_final = tp_final * m2.albedo_rough.rgb;
+        h_term = h3;
+        wo_term = -smp3.xyz;
+    }
+
+    let mt = nb_mats[min(h_term.mat_id, mat_cnt - 1u)];
+    nb_queries[idx] = NrcQuery(
+        vec4f(h_term.pos, clamp(mt.albedo_rough.w, 0.04, 1.0)),
+        vec4f(h_term.norm, 1.0),
+        vec4f(wo_term, path_spread),
+        vec4f(mt.albedo_rough.rgb, mt.emissive_metal.w),
+    );
+    nb_throughput[idx] = vec4f(tp_final, 1.0);
+}
+"#
+
+priv const WGSL_GIPT_NRC_QUERY_PT_BODY: str = r#"
+@group(0) @binding(5) var<storage, read> nb_pt_res: array<PtReservoir>;
+@group(0) @binding(6) var<storage, read_write> nb_queries: array<NrcQuery>;
+@group(0) @binding(7) var<storage, read_write> nb_throughput: array<vec4f>;
+
+@compute @workgroup_size(8, 8, 1)
+fn gipt_nrc_build_queries_pt(@builtin(global_invocation_id) gid: vec3u) {
+    let w = nb_params.screen_dims.x;
+    let h = nb_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let inv_q = NrcQuery(vec4f(0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0));
+    let surf = nb_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        nb_queries[idx] = inv_q;
+        nb_throughput[idx] = vec4f(0.0);
+        return;
+    }
+
+    let mat_cnt = max(nb_params.extra_cfg.z, 1u);
+    let max_b = clamp(nb_params.extra_cfg.x, 1u, 6u);
+    let pres = nb_pt_res[idx];
+    let xv = surf.pos_depth.xyz;
+    let nv = surf.norm_rough.xyz;
+    let v_raw = nb_params.camera_pos_radius.xyz - xv;
+    let v_len = length(v_raw);
+    let v_dir = select(nv, v_raw / v_len, v_len > 1.0e-5);
+    let d_cam = max(surf.pos_depth.w, 0.05);
+    let a0 = (d_cam * d_cam) / max((f32(w * h) * abs(dot(nv, v_dir))) + 1.0, 1.0);
+    let spread_thresh = max(nb_cfg.world_min_spread.w, 1.0e-4);
+    let pt_salt = 0x7b45u ^ (pres.vertex.flags_meta.x & 0xffffu);
+    var rng = nb_seed(gid.x, gid.y, nb_params.frame_cfg.x, pt_salt);
+
+    // ReSTIR PT (`restir_pt_spatial`) already accumulates exact bounces `1..max_b`.
+    // Trace strictly to terminal bounce `max_b + 1` (`bi = 0..max_b`, inclusive) so NRC evaluates
+    // ONLY the missing infinite-bounce tail `bounces >= max_b + 1` with ZERO bounce double-counting!
+    var cur_p = xv;
+    var cur_n = nv;
+    var cur_v = v_dir;
+    var cur_alb = surf.albedo_metal.rgb;
+    var cur_r = surf.norm_rough.w;
+    var cur_met = surf.albedo_metal.w;
+    var tp = vec3f(1.0);
+    var path_spread = 0.0;
+
+    for (var bi = 0u; bi <= max_b; bi = bi + 1u) {
+        let smp = nb_sample_cosine(cur_n, nb_next_f32(&rng), nb_next_f32(&rng));
+        let cos_o = max(dot(cur_n, smp.xyz), 0.0);
+        if (cos_o <= 1.0e-5) || (smp.w <= 1.0e-6) {
+            nb_queries[idx] = inv_q;
+            nb_throughput[idx] = vec4f(0.0);
+            return;
+        }
+        let hit = nb_trace_closest(cur_p + (cur_n * 1.5e-3), smp.xyz, 1.0e-4, 1.0e4);
+        if (!hit.hit) || (dot(hit.norm, -smp.xyz) <= 1.0e-4) {
+            nb_queries[idx] = inv_q;
+            nb_throughput[idx] = vec4f(0.0);
+            return;
+        }
+        let brdf_s = nb_eval_brdf(cur_n, cur_v, smp.xyz, cur_alb, cur_r, cur_met);
+        let step_w = min((brdf_s * cos_o) / max(smp.w, 1.0e-5), vec3f(6.0));
+        tp = min(tp * step_w, vec3f(6.0));
+        if nb_luma(tp) <= 1.0e-5 {
+            nb_queries[idx] = inv_q;
+            nb_throughput[idx] = vec4f(0.0);
+            return;
+        }
+        let cos_h = max(dot(hit.norm, -smp.xyz), 0.05);
+        path_spread = path_spread + ((hit.t * hit.t) / max(smp.w * cos_h, 0.01));
+        let mh = nb_mats[min(hit.mat_id, mat_cnt - 1u)];
+        if bi < max_b {
+            if nb_luma(mh.emissive_metal.rgb) > 1.0e-4 {
+                nb_queries[idx] = inv_q;
+                nb_throughput[idx] = vec4f(0.0);
+                return;
+            }
+            cur_p = hit.pos;
+            cur_n = hit.norm;
+            cur_v = -smp.xyz;
+            cur_alb = mh.albedo_rough.rgb;
+            cur_r = mh.albedo_rough.w;
+            cur_met = mh.emissive_metal.w;
+        } else {
+            if (path_spread < (spread_thresh * a0)) && (mh.albedo_rough.w < 0.15) {
+                nb_queries[idx] = inv_q;
+                nb_throughput[idx] = vec4f(0.0);
+                return;
+            }
+            nb_queries[idx] = NrcQuery(
+                vec4f(hit.pos, clamp(mh.albedo_rough.w, 0.04, 1.0)),
+                vec4f(hit.norm, 1.0),
+                vec4f(-smp.xyz, path_spread / max(a0, 1.0e-6)),
+                vec4f(mh.albedo_rough.rgb, mh.emissive_metal.w),
+            );
+            nb_throughput[idx] = vec4f(tp, 1.0);
+            return;
+        }
+    }
+    nb_queries[idx] = inv_q;
+    nb_throughput[idx] = vec4f(0.0);
+}
+"#
+
+priv const WGSL_GIPT_NRC_INJECT: str = r#"
+struct GiPtParams {
+    screen_dims: vec4u,
+    frame_cfg: vec4u,
+    extra_cfg: vec4u,
+    camera_pos_radius: vec4f,
+    sun_dir_intensity: vec4f,
+    thresholds: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> ni_params: GiPtParams;
+@group(0) @binding(1) var<storage, read> ni_base_rad: array<vec4f>;
+@group(0) @binding(2) var<storage, read> ni_nrc_rad: array<vec4f>;
+@group(0) @binding(3) var<storage, read> ni_throughput: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> ni_out_rad: array<vec4f>;
+
+@compute @workgroup_size(8, 8, 1)
+fn gipt_nrc_inject(@builtin(global_invocation_id) gid: vec3u) {
+    let w = ni_params.screen_dims.x;
+    let h = ni_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let base = ni_base_rad[idx];
+    let nrc = max(ni_nrc_rad[idx].rgb, vec3f(0.0));
+    let tp = max(ni_throughput[idx].rgb, vec3f(0.0));
+    let combined = clamp(max(base.rgb, vec3f(0.0)) + (tp * nrc), vec3f(0.0), vec3f(65000.0));
+    ni_out_rad[idx] = vec4f(combined, base.w);
+}
+"#
+
+/// Returns the inline WGSL source for the ReSTIR GI/PT -> NRC training suffix collector.
+pub fn gipt_nrc_collect_shader_wgsl() -> str {
+    pe_render.join_text([WGSL_GIPT_NRC_COMMON, WGSL_GIPT_NRC_COLLECT_BODY])
+}
+
+/// Returns the inline WGSL source for the ReSTIR GI -> NRC secondary-bounce query builder.
+pub fn gipt_nrc_query_gi_shader_wgsl() -> str {
+    pe_render.join_text([WGSL_GIPT_NRC_COMMON, WGSL_GIPT_NRC_QUERY_GI_BODY])
+}
+
+/// Returns the inline WGSL source for the ReSTIR PT -> NRC secondary-bounce query builder.
+pub fn gipt_nrc_query_pt_shader_wgsl() -> str {
+    pe_render.join_text([WGSL_GIPT_NRC_COMMON, WGSL_GIPT_NRC_QUERY_PT_BODY])
+}
+
+/// Returns the inline WGSL source for the NRC multi-bounce radiance injector.
+pub fn gipt_nrc_inject_shader_wgsl() -> str {
+    WGSL_GIPT_NRC_INJECT
+}
+
+/// Internal opt-in GPU resources bridging `RestirGiPtLiveBridge` and `NeuralRadianceCacheStage`
+/// (ZERO allocations when `RestirGiPtLiveBridge.nrc` is `.None`!).
+priv struct RestirNrcBridgeHook {
+    width: u32
+    height: u32
+    collect_mod: pe_gpu_abi.ShaderModule
+    query_gi_mod: pe_gpu_abi.ShaderModule
+    query_pt_mod: pe_gpu_abi.ShaderModule
+    inject_mod: pe_gpu_abi.ShaderModule
+    collect_pipe: pe_gpu_abi.ComputePipeline
+    query_gi_pipe: pe_gpu_abi.ComputePipeline
+    query_pt_pipe: pe_gpu_abi.ComputePipeline
+    inject_pipe: pe_gpu_abi.ComputePipeline
+    bridge_u_buf: pe_gpu_abi.Buffer
+    queries_buf: pe_gpu_abi.Buffer
+    infer_out_buf: pe_gpu_abi.Buffer
+    throughput_buf: pe_gpu_abi.Buffer
+    combined_rad_buf: pe_gpu_abi.Buffer
+    lights_buf: pe_gpu_abi.Buffer
+    lights_cap: u32
+    collect_bg_0: Option<pe_gpu_abi.BindGroup>
+    collect_bg_1: Option<pe_gpu_abi.BindGroup>
+    query_gi_bg_0: Option<pe_gpu_abi.BindGroup>
+    query_gi_bg_1: Option<pe_gpu_abi.BindGroup>
+    query_pt_bg_0: Option<pe_gpu_abi.BindGroup>
+    query_pt_bg_1: Option<pe_gpu_abi.BindGroup>
+    inject_bg: Option<pe_gpu_abi.BindGroup>
+    bound_params_id: u32
+    bound_tris_id: u32
+    bound_bvh_id: u32
+    bound_bvh_is_tlas: bool
+    bound_mats_id: u32
+    bound_gbuf_a_id: u32
+    bound_gbuf_b_id: u32
+    bound_res_id: u32
+    bound_res_is_pt: bool
+    bound_base_rad_id: u32
+    bound_lights_id: u32
+}
+
+priv fn RestirNrcBridgeHook.create(
+    mut k: pe_render.Keeper,
+    width: u32,
+    height: u32,
+) -> RestirNrcBridgeHook fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(width, 1u32)
+    let h = std.num.max<u32>(height, 1u32)
+    let px = (w * h).to_u64()
+    let collect_mod = k.dev.create_shader_module("gipt_nrc_collect", gipt_nrc_collect_shader_wgsl())?
+    let query_gi_mod = k.dev.create_shader_module("gipt_nrc_query_gi", gipt_nrc_query_gi_shader_wgsl())?
+    let query_pt_mod = k.dev.create_shader_module("gipt_nrc_query_pt", gipt_nrc_query_pt_shader_wgsl())?
+    let inject_mod = k.dev.create_shader_module("gipt_nrc_inject", WGSL_GIPT_NRC_INJECT)?
+    let collect_pipe = k.dev.create_compute_pipeline(0u32, collect_mod, "gipt_nrc_collect_train", false)?
+    let query_gi_pipe = k.dev.create_compute_pipeline(0u32, query_gi_mod, "gipt_nrc_build_queries_gi", false)?
+    let query_pt_pipe = k.dev.create_compute_pipeline(0u32, query_pt_mod, "gipt_nrc_build_queries_pt", false)?
+    let inject_pipe = k.dev.create_compute_pipeline(0u32, inject_mod, "gipt_nrc_inject", false)?
+    let bridge_u_buf = k.buffer(.Rest, "gipt nrc bridge u", std.GpuLayout.gpu_size<GiPtNrcBridgeParamsGpu>(), gpu.BUF_UNIFORM)?
+    let queries_buf = k.buffer(.Rest, "gipt nrc queries", px * std.GpuLayout.gpu_size<NrcQueryGpu>(), gpu.BUF_STORAGE)?
+    let infer_out_buf = k.buffer(.Rest, "gipt nrc infer out", px * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let throughput_buf = k.buffer(.Rest, "gipt nrc throughput", px * 16u64, gpu.BUF_STORAGE)?
+    let combined_rad_buf = k.buffer(.Rest, "gipt nrc combined rad", px * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let lights_buf = k.buffer(.Rest, "gipt nrc lights", std.GpuLayout.gpu_size<RestirLight>(), gpu.BUF_STORAGE)?
+    RestirNrcBridgeHook {
+        width: w, height: h
+        collect_mod, query_gi_mod, query_pt_mod, inject_mod
+        collect_pipe, query_gi_pipe, query_pt_pipe, inject_pipe
+        bridge_u_buf, queries_buf, infer_out_buf, throughput_buf, combined_rad_buf
+        lights_buf, lights_cap: 1u32
+        collect_bg_0: .None, collect_bg_1: .None
+        query_gi_bg_0: .None, query_gi_bg_1: .None
+        query_pt_bg_0: .None, query_pt_bg_1: .None
+        inject_bg: .None
+        bound_params_id: 0u32, bound_tris_id: 0u32, bound_bvh_id: 0u32, bound_bvh_is_tlas: false
+        bound_mats_id: 0u32, bound_gbuf_a_id: 0u32, bound_gbuf_b_id: 0u32
+        bound_res_id: 0u32, bound_res_is_pt: false, bound_base_rad_id: 0u32, bound_lights_id: 0u32
+    }
+}
+
+fn RestirNrcBridgeHook.leave(hk: RestirNrcBridgeHook, mut k: pe_render.Keeper) {
+    k.release_buffer(.Rest, hk.bridge_u_buf)
+    k.release_buffer(.Rest, hk.queries_buf)
+    k.release_buffer(.Rest, hk.infer_out_buf)
+    k.release_buffer(.Rest, hk.throughput_buf)
+    k.release_buffer(.Rest, hk.combined_rad_buf)
+    k.release_buffer(.Rest, hk.lights_buf)
+    let leases = Vec.with_capacity<gpu.ResourceId>(16u64)
+    leases.push(hk.collect_mod.lease)
+    leases.push(hk.query_gi_mod.lease)
+    leases.push(hk.query_pt_mod.lease)
+    leases.push(hk.inject_mod.lease)
+    leases.push(hk.collect_pipe.lease)
+    leases.push(hk.query_gi_pipe.lease)
+    leases.push(hk.query_pt_pipe.lease)
+    leases.push(hk.inject_pipe.lease)
+    if hk.collect_bg_0 is .Some(g) { leases.push(g.lease) }
+    if hk.collect_bg_1 is .Some(g) { leases.push(g.lease) }
+    if hk.query_gi_bg_0 is .Some(g) { leases.push(g.lease) }
+    if hk.query_gi_bg_1 is .Some(g) { leases.push(g.lease) }
+    if hk.query_pt_bg_0 is .Some(g) { leases.push(g.lease) }
+    if hk.query_pt_bg_1 is .Some(g) { leases.push(g.lease) }
+    if hk.inject_bg is .Some(g) { leases.push(g.lease) }
+    k.let_go(leases.view_of())
+}
+
+/// Live GPU G-buffer pack + `Rgba16Float` resolved radiance texture + real Motion-Reprojected
+/// 3-pass À-Trous SVGF bridge connecting `RestirGiGpuResources` / `RestirPtGpuResources` to `Painter`,
+/// with opt-in `NeuralRadianceCacheStage` (`0` extra GPU allocations when disabled).
+pub struct RestirGiPtLiveBridge {
+    pub width: u32
+    pub height: u32
+    pub module: pe_gpu_abi.ShaderModule
+    pub pack_pipe: pe_gpu_abi.ComputePipeline
+    pub copy_pipe: pe_gpu_abi.ComputePipeline
+    pub svgf_temp_pipe: pe_gpu_abi.ComputePipeline
+    pub svgf_atrous_pipe: pe_gpu_abi.ComputePipeline
+    pub svgf_final_pipe: pe_gpu_abi.ComputePipeline
+    pub gbuf_info_buf: pe_gpu_abi.Buffer
+    pub prev_clip_buf: pe_gpu_abi.Buffer
+    pub resolve_dims_buf: pe_gpu_abi.Buffer
+    pub svgf_u_temp: pe_gpu_abi.Buffer
+    pub svgf_u_at1: pe_gpu_abi.Buffer
+    pub svgf_u_at2: pe_gpu_abi.Buffer
+    pub svgf_u_at4: pe_gpu_abi.Buffer
+    pub svgf_hist_a: pe_gpu_abi.Buffer
+    pub svgf_hist_b: pe_gpu_abi.Buffer
+    pub svgf_ping_buf: pe_gpu_abi.Buffer
+    pub svgf_pong_buf: pe_gpu_abi.Buffer
+    pub dummy_f32_tex: pe_gpu_abi.Image
+    pub dummy_f32_view: pe_gpu_abi.ImageView
+    pub resolved_tex: pe_gpu_abi.Image
+    pub resolved_view: pe_gpu_abi.ImageView
+    pub pack_bg_0: Option<pe_gpu_abi.BindGroup>
+    pub pack_bg_1: Option<pe_gpu_abi.BindGroup>
+    pub copy_bg: Option<pe_gpu_abi.BindGroup>
+    pub svgf_temp_bg_0: Option<pe_gpu_abi.BindGroup>
+    pub svgf_temp_bg_1: Option<pe_gpu_abi.BindGroup>
+    pub svgf_at1_bg_0: Option<pe_gpu_abi.BindGroup>
+    pub svgf_at1_bg_1: Option<pe_gpu_abi.BindGroup>
+    pub svgf_at2_bg_0: Option<pe_gpu_abi.BindGroup>
+    pub svgf_at2_bg_1: Option<pe_gpu_abi.BindGroup>
+    pub svgf_at4_bg_0: Option<pe_gpu_abi.BindGroup>
+    pub svgf_at4_bg_1: Option<pe_gpu_abi.BindGroup>
+    pub bound_depth_id: u32
+    pub bound_normal_id: u32
+    pub bound_ind_id: u32
+    pub bound_albedo_id: u32
+    pub bound_motion_id: u32
+    pub bound_gbuf_a_id: u32
+    pub bound_gbuf_b_id: u32
+    pub bound_rad_id: u32
+    pub svgf_bound_rad_id: u32
+    pub svgf_bound_depth_id: u32
+    pub svgf_bound_motion_id: u32
+    pub svgf_bound_gbuf_a_id: u32
+    pub svgf_bound_gbuf_b_id: u32
+    pub svgf_slot: u32
+    pub nrc: Option<NeuralRadianceCacheStage>
+    nrc_hook: Option<RestirNrcBridgeHook>
+    nrc_frame_ready: bool
+    nrc_sky_col: pe_math.Vec3
+    nrc_sky_explicit: bool
+    nrc_ext_lights_buf: Option<pe_gpu_abi.Buffer>
+    nrc_light_count: u32
+}
+
+pub fn RestirGiPtLiveBridge.create(mut k: pe_render.Keeper, width: u32, height: u32) -> RestirGiPtLiveBridge fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(width, 1u32)
+    let h = std.num.max<u32>(height, 1u32)
+    let px = (w * h).to_u64()
+    let module = k.dev.create_shader_module("restir_gipt_live_bridge", WGSL_GIPT_LIVE_BRIDGE)?
+    let pack_pipe = k.dev.create_compute_pipeline(0u32, module, "gipt_pack_gbuf", false)?
+    let copy_pipe = k.dev.create_compute_pipeline(0u32, module, "gipt_radiance_to_tex", false)?
+    let svgf_temp_pipe = k.dev.create_compute_pipeline(0u32, module, "gipt_svgf_temporal", false)?
+    let svgf_atrous_pipe = k.dev.create_compute_pipeline(0u32, module, "gipt_svgf_atrous", false)?
+    let svgf_final_pipe = k.dev.create_compute_pipeline(0u32, module, "gipt_svgf_atrous_final", false)?
+    let gbuf_info_buf = k.buffer(.Rest, "gipt gbuf info", std.GpuLayout.gpu_size<GiPtGbufInfoGpu>(), gpu.BUF_UNIFORM)?
+    let prev_clip_buf = k.buffer(.Rest, "gipt prev clip", std.GpuLayout.gpu_size<GiPtPrevClipGpu>(), gpu.BUF_UNIFORM)?
+    let resolve_dims_buf = k.buffer(.Rest, "gipt resolve dims", std.GpuLayout.gpu_size<GiPtResolveDimsGpu>(), gpu.BUF_UNIFORM)?
+    let su_sz = std.GpuLayout.gpu_size<GiPtSvgfParamsGpu>()
+    let svgf_u_temp = k.buffer(.Rest, "gipt svgf u temp", su_sz, gpu.BUF_UNIFORM)?
+    let svgf_u_at1 = k.buffer(.Rest, "gipt svgf u at1", su_sz, gpu.BUF_UNIFORM)?
+    let svgf_u_at2 = k.buffer(.Rest, "gipt svgf u at2", su_sz, gpu.BUF_UNIFORM)?
+    let svgf_u_at4 = k.buffer(.Rest, "gipt svgf u at4", su_sz, gpu.BUF_UNIFORM)?
+    let at1_b = std.pod.to_bytes<GiPtSvgfParamsGpu>(GiPtSvgfParamsGpu { dims_flags: u32x4(w, h, 0u32, 1u32), sigma: f32x4(1.0f32, 64.0f32, 4.0f32, 0.10f32) })
+    let at2_b = std.pod.to_bytes<GiPtSvgfParamsGpu>(GiPtSvgfParamsGpu { dims_flags: u32x4(w, h, 0u32, 2u32), sigma: f32x4(1.0f32, 64.0f32, 4.0f32, 0.10f32) })
+    let at4_b = std.pod.to_bytes<GiPtSvgfParamsGpu>(GiPtSvgfParamsGpu { dims_flags: u32x4(w, h, 0u32, 4u32), sigma: f32x4(1.0f32, 64.0f32, 4.0f32, 0.10f32) })
+    k.dev.queue_write_buffer(svgf_u_at1, 0u32, at1_b.view_of())?
+    k.dev.queue_write_buffer(svgf_u_at2, 0u32, at2_b.view_of())?
+    k.dev.queue_write_buffer(svgf_u_at4, 0u32, at4_b.view_of())?
+    let svgf_hist_a = k.buffer(.Rest, "gipt svgf hist a", px * 32u64, gpu.BUF_STORAGE)?
+    let svgf_hist_b = k.buffer(.Rest, "gipt svgf hist b", px * 32u64, gpu.BUF_STORAGE)?
+    let svgf_ping_buf = k.buffer(.Rest, "gipt svgf ping", px * 16u64, gpu.BUF_STORAGE)?
+    let svgf_pong_buf = k.buffer(.Rest, "gipt svgf pong", px * 16u64, gpu.BUF_STORAGE)?
+    let (dummy_f32_tex, dummy_f32_view) = k.seen(.Rest, "gipt dummy f32", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    }, pe_gpu_abi.VIEW_2D)?
+    let (resolved_tex, resolved_view) = k.seen(.Rest, "restir gipt resolved radiance", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC
+    }, pe_gpu_abi.VIEW_2D)?
+    RestirGiPtLiveBridge {
+        width: w, height: h, module, pack_pipe, copy_pipe
+        svgf_temp_pipe, svgf_atrous_pipe, svgf_final_pipe
+        gbuf_info_buf, prev_clip_buf, resolve_dims_buf
+        svgf_u_temp, svgf_u_at1, svgf_u_at2, svgf_u_at4
+        svgf_hist_a, svgf_hist_b, svgf_ping_buf, svgf_pong_buf
+        dummy_f32_tex, dummy_f32_view, resolved_tex, resolved_view
+        pack_bg_0: .None, pack_bg_1: .None, copy_bg: .None
+        svgf_temp_bg_0: .None, svgf_temp_bg_1: .None
+        svgf_at1_bg_0: .None, svgf_at1_bg_1: .None
+        svgf_at2_bg_0: .None, svgf_at2_bg_1: .None
+        svgf_at4_bg_0: .None, svgf_at4_bg_1: .None
+        bound_depth_id: 0u32, bound_normal_id: 0u32, bound_ind_id: 0u32
+        bound_albedo_id: 0u32, bound_motion_id: 0u32
+        bound_gbuf_a_id: 0u32, bound_gbuf_b_id: 0u32, bound_rad_id: 0u32
+        svgf_bound_rad_id: 0u32, svgf_bound_depth_id: 0u32, svgf_bound_motion_id: 0u32
+        svgf_bound_gbuf_a_id: 0u32, svgf_bound_gbuf_b_id: 0u32, svgf_slot: 0u32
+        nrc: .None
+        nrc_hook: .None
+        nrc_frame_ready: false
+        nrc_sky_col: pe_math.Vec3.zero()
+        nrc_sky_explicit: false
+        nrc_ext_lights_buf: .None
+        nrc_light_count: 0u32
+    }
+}
+
+/// Opt-in hook enabling the real-time GPU **Neural Radiance Cache (`NeuralRadianceCacheStage`)**
+/// inside `RestirGiPtLiveBridge` (0 GPU allocations when not enabled).
+pub fn RestirGiPtLiveBridge.enable_nrc(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    cfg: NrcConfig,
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    b.disable_nrc(mut k)
+    let stage = NeuralRadianceCacheStage.create(mut k, cfg)?
+    let hk = RestirNrcBridgeHook.create(mut k, b.width, b.height)?
+    b.nrc = .Some(move stage)
+    b.nrc_hook = .Some(move hk)
+    b.nrc_frame_ready = false
+}
+
+/// Disables the Neural Radiance Cache and releases all its GPU resources with 0 leaks.
+pub fn RestirGiPtLiveBridge.disable_nrc(mut b: RestirGiPtLiveBridge, mut k: pe_render.Keeper) {
+    if std.mem.replace(mut b.nrc, Option<NeuralRadianceCacheStage>.None) is .Some(st) {
+        st.leave(mut k)
+    }
+    if std.mem.replace(mut b.nrc_hook, Option<RestirNrcBridgeHook>.None) is .Some(hk) {
+        hk.leave(mut k)
+    }
+    b.nrc_frame_ready = false
+}
+
+/// Returns `true` when the Neural Radiance Cache is enabled on this bridge.
+pub fn RestirGiPtLiveBridge.nrc_enabled(b: view RestirGiPtLiveBridge) -> bool {
+    !(b.nrc is .None)
+}
+
+/// Returns current NRC telemetry (`None` when NRC is disabled).
+pub fn RestirGiPtLiveBridge.nrc_stats(b: view RestirGiPtLiveBridge) -> Option<NrcStats> {
+    match b.nrc {
+        .Some(st) => .Some(st.stats())
+        .None => .None
+    }
+}
+
+/// Resets NRC weights + Adam state and triggers quick-adapt warmup (camera teleport / lighting cut).
+pub fn RestirGiPtLiveBridge.reset_nrc(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+) fails { pe_gpu_abi.AbiError } {
+    if std.mem.replace(mut b.nrc, Option<NeuralRadianceCacheStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let r = try st.reset_weights(mut k.dev)
+        b.nrc = .Some(move st)
+        if r is .Err(err) { fail err }
+    }
+    b.nrc_frame_ready = false
+}
+
+/// Returns the combined multi-bounce HDR radiance buffer (`1-bounce + NRC`) when NRC is enabled.
+pub fn RestirGiPtLiveBridge.nrc_radiance_buffer(b: view RestirGiPtLiveBridge) -> Option<pe_gpu_abi.Buffer> {
+    match b.nrc_hook {
+        .Some(hk) => .Some(hk.combined_rad_buf)
+        .None => .None
+    }
+}
+
+/// Returns the raw NRC secondary-bounce inference output buffer when NRC is enabled.
+pub fn RestirGiPtLiveBridge.nrc_infer_buffer(b: view RestirGiPtLiveBridge) -> Option<pe_gpu_abi.Buffer> {
+    match b.nrc_hook {
+        .Some(hk) => .Some(hk.infer_out_buf)
+        .None => .None
+    }
+}
+
+/// Sets explicit sky-miss HDR radiance `sky_col` used by NRC training rays that miss scene geometry.
+pub fn RestirGiPtLiveBridge.set_nrc_sky_color(mut b: RestirGiPtLiveBridge, sky_col: pe_math.Vec3) {
+    b.nrc_sky_col = sky_col
+    b.nrc_sky_explicit = true
+}
+
+/// Clears explicit sky-miss override (reverts to sun-derived outdoor Rayleigh sky when `sun_i > 0`).
+pub fn RestirGiPtLiveBridge.clear_nrc_sky_color(mut b: RestirGiPtLiveBridge) {
+    b.nrc_sky_col = pe_math.Vec3.zero()
+    b.nrc_sky_explicit = false
+}

@@ -1,0 +1,708 @@
+/// The saved form of what the characters know and do.
+namespace pe_npc
+
+// ============================================================================
+// Canonical Binary Codec for `PNAI` v1 Extension Trailer (`NpcStorage`)
+// ============================================================================
+
+priv fn w_str(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    out.push_u32_le(raw.len().to_u32())
+    out.push_bytes(raw)
+}
+
+priv fn w_opt_str(mut out: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(v) => { out.push_byte(1u8); w_str(mut out, v) }
+        .None => out.push_byte(0u8)
+    }
+}
+
+priv fn w_opt_u32(mut out: std.bytes.Bytes, v: Option<u32>) {
+    match v {
+        .Some(x) => { out.push_byte(1u8); out.push_u32_le(x) }
+        .None => out.push_byte(0u8)
+    }
+}
+
+priv fn w_f32(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(canon_f32(v)))
+}
+
+priv fn w_opt_f32(mut out: std.bytes.Bytes, v: Option<f32>) {
+    match v {
+        .Some(x) => { out.push_byte(1u8); w_f32(mut out, x) }
+        .None => out.push_byte(0u8)
+    }
+}
+
+priv fn w_vec3(mut out: std.bytes.Bytes, v: [f32; 3]) {
+    w_f32(mut out, v[0u64]); w_f32(mut out, v[1u64]); w_f32(mut out, v[2u64])
+}
+
+priv fn w_handle(mut out: std.bytes.Bytes, h: Handle) {
+    w_str(mut out, h.world); w_str(mut out, h.id); out.push_u32_le(h.generation)
+}
+
+priv fn w_opt_handle(mut out: std.bytes.Bytes, h: Option<Handle>) {
+    match h {
+        .Some(x) => { out.push_byte(1u8); w_handle(mut out, x) }
+        .None => out.push_byte(0u8)
+    }
+}
+
+priv fn w_visible(mut out: std.bytes.Bytes, v: Visible) {
+    w_str(mut out, v.id); out.push_u32_le(v.generation)
+    w_vec3(mut out, v.position); w_vec3(mut out, v.sample)
+    w_f32(mut out, v.distance); w_f32(mut out, v.angle); w_f32(mut out, v.exposure)
+}
+
+priv fn w_near(mut out: std.bytes.Bytes, n: Near) {
+    w_str(mut out, n.id); out.push_u32_le(n.generation); w_vec3(mut out, n.position); w_f32(mut out, n.distance)
+}
+
+priv fn w_heard(mut out: std.bytes.Bytes, h: Heard) {
+    out.push_u32_le(h.tick); out.push_u32_le(h.sequence); w_str(mut out, h.category)
+    w_opt_str(mut out, h.source); w_opt_u32(mut out, h.generation); w_vec3(mut out, h.origin)
+    w_f32(mut out, h.distance); w_f32(mut out, h.emitted); w_f32(mut out, h.intensity); w_f32(mut out, h.attenuation)
+    out.push_byte(if h.obstructed { 1u8 } else { 0u8 }); w_opt_str(mut out, h.blocker)
+}
+
+priv fn w_fact(mut out: std.bytes.Bytes, f: Fact) {
+    let tag: u8 = match f.kind {
+        .Number => 0u8, .Integer => 1u8, .Boolean => 2u8, .String => 3u8, .Position => 4u8, .Entity => 5u8
+    }
+    out.push_byte(tag)
+    match f.value {
+        .Number { value } => out.push_u64_le(std.f64.to_bits(zero_f64(value)))
+        .Integer { value } => out.push_u64_le(value.to_u64())
+        .Boolean { value } => out.push_byte(if value { 1u8 } else { 0u8 })
+        .Str { value } => w_str(mut out, value)
+        .Position { value } => w_vec3(mut out, value)
+        .Entity { value } => w_str(mut out, value)
+    }
+    out.push_u32_le(f.tick); out.push_u32_le(f.received); w_opt_u32(mut out, f.expires)
+    w_f32(mut out, f.confidence); w_handle(mut out, f.author)
+    w_opt_handle(mut out, f.shared_by); w_opt_handle(mut out, f.reference); w_opt_handle(mut out, f.subject)
+}
+
+priv fn w_claimed_spot(mut out: std.bytes.Bytes, c: ClaimedSpot) {
+    w_str(mut out, c.spot); w_opt_str(mut out, c.owner); w_vec3(mut out, c.position); w_vec3(mut out, c.facing)
+    out.push_u32_le(c.tags.len().to_u32())
+    for i in 0u64..c.tags.len() { w_str(mut out, c.tags[i]) }
+    out.push_u32_le(c.priority.to_u32()); out.push_u32_le(c.claimed_at); w_opt_u32(mut out, c.expires)
+    out.push_byte(if c.snapped { 1u8 } else { 0u8 }); out.push_byte(if c.nav_valid { 1u8 } else { 0u8 })
+}
+
+priv fn w_policy_cursor(mut out: std.bytes.Bytes, p: PolicyCursor) {
+    w_str(mut out, p.policy); w_str(mut out, p.mode)
+    out.push_u32_le(p.since); out.push_u32_le(p.ticks_in_mode); out.push_u32_le(p.serial)
+    w_opt_str(mut out, p.previous_mode); w_opt_str(mut out, p.reason); w_opt_f32(mut out, p.score)
+    out.push_u32_le(p.cooldowns.len().to_u32())
+    for i in 0u64..p.cooldowns.len() {
+        if p.cooldowns.key_at(i) is .Some(k) && p.cooldowns.val_at_view(i) is .Some(v) {
+            w_str(mut out, k.to_owned()); out.push_u32_le(v)
+        }
+    }
+    out.push_u32_le(p.scores.len().to_u32())
+    for i in 0u64..p.scores.len() {
+        if p.scores.key_at(i) is .Some(k) && p.scores.val_at_view(i) is .Some(v) {
+            w_str(mut out, k.to_owned()); w_f32(mut out, v)
+        }
+    }
+    w_opt_str(mut out, p.data_json)
+}
+
+priv fn w_observation(mut out: std.bytes.Bytes, o: Observation) {
+    w_str(mut out, o.profile); w_opt_str(mut out, o.team)
+    out.push_byte(if o.sense { 1u8 } else { 0u8 }); out.push_byte(if o.decide { 1u8 } else { 0u8 })
+    w_opt_u32(mut out, o.sense_tick)
+    out.push_u32_le(o.visible.len().to_u32())
+    for i in 0u64..o.visible.len() { w_visible(mut out, o.visible[i]) }
+    out.push_u32_le(o.proximity.len().to_u32())
+    for i in 0u64..o.proximity.len() { w_near(mut out, o.proximity[i]) }
+    out.push_u32_le(o.heard.len().to_u32())
+    for i in 0u64..o.heard.len() { w_heard(mut out, o.heard[i]) }
+    out.push_u32_le(o.facts.len().to_u32())
+    for i in 0u64..o.facts.len() {
+        if o.facts.key_at(i) is .Some(k) && o.facts.val_at_view(i) is .Some(f) {
+            w_str(mut out, k.to_owned()); w_fact(mut out, f)
+        }
+    }
+    match o.policy {
+        .Some(pc) => { out.push_byte(1u8); w_policy_cursor(mut out, pc) }
+        .None => out.push_byte(0u8)
+    }
+    out.push_u32_le(o.claims.len().to_u32())
+    for i in 0u64..o.claims.len() { w_claimed_spot(mut out, o.claims[i]) }
+}
+
+priv fn w_probe(mut out: std.bytes.Bytes, p: Probe) {
+    w_str(mut out, p.id); w_str(mut out, p.status)
+    w_opt_f32(mut out, p.distance); w_opt_f32(mut out, p.angle)
+    w_opt_f32(mut out, p.exposure); w_opt_f32(mut out, p.transmittance); w_opt_str(mut out, p.blocker)
+}
+
+priv fn w_trace(mut out: std.bytes.Bytes, t: Trace) {
+    out.push_u32_le(t.tick); w_str(mut out, t.agent); w_str(mut out, t.selected); w_opt_str(mut out, t.reason)
+    out.push_u32_le(t.conditions.len().to_u32())
+    for i in 0u64..t.conditions.len() {
+        let c = t.conditions[i]
+        w_str(mut out, c.name); out.push_byte(if c.passed { 1u8 } else { 0u8 })
+        w_opt_str(mut out, c.value_json); w_opt_str(mut out, c.expected_json)
+    }
+    out.push_u32_le(t.rejected.len().to_u32())
+    for i in 0u64..t.rejected.len() {
+        match t.rejected[i] {
+            .Id { id } => { out.push_byte(0u8); w_str(mut out, id) }
+            .Detail { name, reason } => { out.push_byte(1u8); w_str(mut out, name); w_str(mut out, reason) }
+        }
+    }
+    out.push_u32_le(t.inputs.len().to_u32())
+    for i in 0u64..t.inputs.len() {
+        if t.inputs.key_at(i) is .Some(k) && t.inputs.val_at_view(i) is .Some(v) {
+            w_str(mut out, k.to_owned()); w_str(mut out, v.to_owned())
+        }
+    }
+    w_observation(mut out, t.observed)
+}
+
+priv fn w_claim(mut out: std.bytes.Bytes, c: Claim) {
+    w_str(mut out, c.spot); w_handle(mut out, c.holder)
+    out.push_u32_le(c.priority.to_u32()); out.push_u32_le(c.claimed_at); w_opt_u32(mut out, c.expires)
+}
+
+priv fn w_opt_decision(mut out: std.bytes.Bytes, d_opt: Option<Decision>) {
+    let .Some(d) = d_opt else {
+        out.push_byte(0u8)
+        return
+    }
+    out.push_byte(1u8)
+    w_str(mut out, d.agent)
+    w_str(mut out, d.selected)
+    w_opt_str(mut out, d.reason)
+    out.push_u32_le(d.conditions.len().to_u32())
+    for i in 0u64..d.conditions.len() {
+        let c = d.conditions[i]
+        w_str(mut out, c.name)
+        out.push_byte(if c.passed { 1u8 } else { 0u8 })
+        w_opt_str(mut out, c.value_json)
+        w_opt_str(mut out, c.expected_json)
+    }
+    out.push_u32_le(d.rejected.len().to_u32())
+    for i in 0u64..d.rejected.len() {
+        match d.rejected[i] {
+            .Id { id } => { out.push_byte(0u8); w_str(mut out, id) }
+            .Detail { name, reason } => { out.push_byte(1u8); w_str(mut out, name); w_str(mut out, reason) }
+        }
+    }
+    out.push_u32_le(d.inputs.len().to_u32())
+    for i in 0u64..d.inputs.len() {
+        if d.inputs.key_at(i) is .Some(k) && d.inputs.val_at_view(i) is .Some(v) {
+            w_str(mut out, k.to_owned())
+            w_str(mut out, v.to_owned())
+        }
+    }
+}
+
+priv fn write_storage_trailer(
+    mut out: std.bytes.Bytes,
+    st: NpcStorage,
+) {
+    out.push_u32_le(PNAI_MAGIC)
+    out.push_u32_le(PNAI_VERSION)
+    out.push_u32_le(st.tick)
+    w_vec3(mut out, st.moved)
+    out.push_u64_le(st.stats.active); out.push_u64_le(st.stats.sensed); out.push_u64_le(st.stats.scheduled)
+    out.push_u64_le(st.stats.targets); out.push_u64_le(st.stats.sight_rays); out.push_u64_le(st.stats.light_rays)
+    out.push_u64_le(st.stats.sound_rays); out.push_u64_le(st.stats.emitted); out.push_u64_le(st.stats.delivered)
+    out.push_u64_le(st.stats.expired); out.push_u64_le(st.stats.invalidated); out.push_u64_le(st.stats.shared)
+    out.push_u64_le(st.stats.decisions)
+    out.push_u32_le(st.agents.len().to_u32())
+    for i in 0u64..st.agents.len() {
+        if st.agents.key_at(i) is .Some(k) && st.agents.val_at_view(i) is .Some(a) {
+            let aid = k.to_owned()
+            w_str(mut out, aid)
+            out.push_u32_le(a.generation)
+            w_observation(mut out, a.view)
+            out.push_u32_le(a.probes.len().to_u32())
+            for pi in 0u64..a.probes.len() { w_probe(mut out, a.probes[pi]) }
+            out.push_u32_le(a.pending.len().to_u32())
+            for hi in 0u64..a.pending.len() { w_heard(mut out, a.pending[hi]) }
+            out.push_u32_le(a.history.len().to_u32())
+            for ti in 0u64..a.history.len() { w_trace(mut out, a.history[ti].view()) }
+            out.push_u32_le(a.dropped_sounds)
+            out.push_u32_le(a.cooldown_until.len().to_u32())
+            for ci in 0u64..a.cooldown_until.len() {
+                if a.cooldown_until.key_at(ci) is .Some(ck) && a.cooldown_until.val_at_view(ci) is .Some(cv) {
+                    w_str(mut out, ck.to_owned()); out.push_u32_le(cv)
+                }
+            }
+            w_opt_decision(mut out, a.pending_decision)
+        }
+    }
+    out.push_u32_le(st.claims.len().to_u32())
+    for i in 0u64..st.claims.len() {
+        if st.claims.key_at(i) is .Some(k) && st.claims.val_at_view(i) is .Some(cs) {
+            w_str(mut out, k.to_owned())
+            out.push_u32_le(cs.len().to_u32())
+            for j in 0u64..cs.len() { w_claim(mut out, cs[j]) }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AiCur { pos: u64 }
+
+priv fn AiCur.u8(mut c: AiCur, b: [u8]) -> u8 fails { pe_plugin.PluginError } {
+    if c.pos >= b.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected end of npc AI snapshot" } }
+    let v = b[c.pos]; c.pos += 1u64; v
+}
+
+priv fn AiCur.flag(mut c: AiCur, b: [u8]) -> bool fails { pe_plugin.PluginError } {
+    let v = c.u8(b)?
+    if v == 0u8 { false } else if v == 1u8 { true } else {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "invalid bool in npc AI snapshot" }
+    }
+}
+
+fn AiCur.u32(mut c: AiCur, b: [u8]) -> u32 fails { pe_plugin.PluginError } {
+    if c.pos + 4u64 > b.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected end of npc AI snapshot" } }
+    let v = b[c.pos].to_u32() | (b[c.pos + 1u64].to_u32() << 8u32)
+        | (b[c.pos + 2u64].to_u32() << 16u32) | (b[c.pos + 3u64].to_u32() << 24u32)
+    c.pos += 4u64; v
+}
+
+priv fn AiCur.u64(mut c: AiCur, b: [u8]) -> u64 fails { pe_plugin.PluginError } {
+    let lo = c.u32(b)?.to_u64(); let hi = c.u32(b)?.to_u64(); lo | (hi << 32u64)
+}
+
+priv fn AiCur.f32(mut c: AiCur, b: [u8]) -> f32 fails { pe_plugin.PluginError } {
+    let v = std.f32.from_bits(c.u32(b)?)
+    if !std.f32.is_finite(v) { fail pe_plugin.PluginError.RestoreFailed { reason: "non-finite f32 in npc AI snapshot" } }
+    canon_f32(v)
+}
+
+priv fn AiCur.vec3(mut c: AiCur, b: [u8]) -> [f32; 3] fails { pe_plugin.PluginError } {
+    [c.f32(b)?, c.f32(b)?, c.f32(b)?]
+}
+
+priv fn AiCur.text(mut c: AiCur, b: [u8]) -> str fails { pe_plugin.PluginError } {
+    let n = c.u32(b)?.to_u64()
+    if n > 65536u64 || c.pos + n > b.len() {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "invalid string length in npc AI snapshot" }
+    }
+    let s = std.text.from_utf8_lossy(b[c.pos..(c.pos + n)])
+    c.pos += n; s
+}
+
+priv fn AiCur.opt_text(mut c: AiCur, b: [u8]) -> Option<str> fails { pe_plugin.PluginError } {
+    if c.flag(b)? { .Some(c.text(b)?) } else { .None }
+}
+
+priv fn AiCur.opt_u32(mut c: AiCur, b: [u8]) -> Option<u32> fails { pe_plugin.PluginError } {
+    if c.flag(b)? { .Some(c.u32(b)?) } else { .None }
+}
+
+priv fn AiCur.opt_f32(mut c: AiCur, b: [u8]) -> Option<f32> fails { pe_plugin.PluginError } {
+    if c.flag(b)? { .Some(c.f32(b)?) } else { .None }
+}
+
+priv fn AiCur.handle(mut c: AiCur, b: [u8]) -> Handle fails { pe_plugin.PluginError } {
+    Handle { world: c.text(b)?, id: c.text(b)?, generation: c.u32(b)? }
+}
+
+priv fn AiCur.opt_handle(mut c: AiCur, b: [u8]) -> Option<Handle> fails { pe_plugin.PluginError } {
+    if c.flag(b)? { .Some(c.handle(b)?) } else { .None }
+}
+
+priv fn AiCur.heard(mut c: AiCur, b: [u8]) -> Heard fails { pe_plugin.PluginError } {
+    Heard {
+        tick: c.u32(b)?, sequence: c.u32(b)?, category: c.text(b)?,
+        source: c.opt_text(b)?, generation: c.opt_u32(b)?, origin: c.vec3(b)?,
+        distance: c.f32(b)?, emitted: c.f32(b)?, intensity: c.f32(b)?, attenuation: c.f32(b)?,
+        obstructed: c.flag(b)?, blocker: c.opt_text(b)?,
+    }
+}
+
+priv fn AiCur.fact(mut c: AiCur, b: [u8]) -> Fact fails { pe_plugin.PluginError } {
+    let tag = c.u8(b)?
+    let (kind, value) = if tag == 0u8 {
+        (FactKind.Number, FactValue.Number { value: zero_f64(std.f64.from_bits(c.u64(b)?)) })
+    } else if tag == 1u8 {
+        (FactKind.Integer, FactValue.Integer { value: c.u64(b)?.to_i64() })
+    } else if tag == 2u8 {
+        (FactKind.Boolean, FactValue.Boolean { value: c.flag(b)? })
+    } else if tag == 3u8 {
+        (FactKind.String, FactValue.Str { value: c.text(b)? })
+    } else if tag == 4u8 {
+        (FactKind.Position, FactValue.Position { value: c.vec3(b)? })
+    } else if tag == 5u8 {
+        (FactKind.Entity, FactValue.Entity { value: c.text(b)? })
+    } else {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "invalid fact tag in npc AI snapshot" }
+    }
+    Fact {
+        kind, value: move value, tick: c.u32(b)?, received: c.u32(b)?, expires: c.opt_u32(b)?,
+        confidence: c.f32(b)?, author: c.handle(b)?, shared_by: c.opt_handle(b)?,
+        reference: c.opt_handle(b)?, subject: c.opt_handle(b)?,
+    }
+}
+
+priv fn AiCur.observation(mut c: AiCur, b: [u8]) -> Observation fails { pe_plugin.PluginError } {
+    let profile = c.text(b)?
+    let team = c.opt_text(b)?
+    let sense = c.flag(b)?
+    let decide = c.flag(b)?
+    let sense_tick = c.opt_u32(b)?
+    let n_vis = c.u32(b)?.to_u64()
+    let visible = Vec.with_capacity<Visible>(n_vis)
+    for _ in 0u64..n_vis {
+        visible.push(Visible {
+            id: c.text(b)?, generation: c.u32(b)?, position: c.vec3(b)?, sample: c.vec3(b)?,
+            distance: c.f32(b)?, angle: c.f32(b)?, exposure: c.f32(b)?,
+        })
+    }
+    let n_prox = c.u32(b)?.to_u64()
+    let proximity = Vec.with_capacity<Near>(n_prox)
+    for _ in 0u64..n_prox {
+        proximity.push(Near { id: c.text(b)?, generation: c.u32(b)?, position: c.vec3(b)?, distance: c.f32(b)? })
+    }
+    let n_hrd = c.u32(b)?.to_u64()
+    let heard = Vec.with_capacity<Heard>(n_hrd)
+    for _ in 0u64..n_hrd { heard.push(c.heard(b)?) }
+    let n_facts = c.u32(b)?.to_u64()
+    let facts = pe_codec.SortedMap.new<Fact>()
+    for _ in 0u64..n_facts {
+        let fk = c.text(b)?; let fv = c.fact(b)?; let _ = facts.insert(fk, move fv)
+    }
+    let policy: Option<PolicyCursor> = if c.flag(b)? {
+        let pn = c.text(b)?; let md = c.text(b)?
+        let since = c.u32(b)?; let tim = c.u32(b)?; let ser = c.u32(b)?
+        let prev = c.opt_text(b)?; let rsn = c.opt_text(b)?; let sc = c.opt_f32(b)?
+        let n_cd = c.u32(b)?.to_u64()
+        let cds = pe_codec.SortedMap.new<u32>()
+        for _ in 0u64..n_cd { let k = c.text(b)?; let v = c.u32(b)?; let _ = cds.insert(k, v) }
+        let n_sc = c.u32(b)?.to_u64()
+        let scs = pe_codec.SortedMap.new<f32>()
+        for _ in 0u64..n_sc { let k = c.text(b)?; let v = c.f32(b)?; let _ = scs.insert(k, v) }
+        let dj = c.opt_text(b)?
+        .Some(PolicyCursor {
+            policy: pn, mode: md, since, ticks_in_mode: tim, serial: ser,
+            previous_mode: move prev, reason: move rsn, score: sc, cooldowns: move cds,
+            scores: move scs, data_json: move dj,
+        })
+    } else { .None }
+    let n_cl = c.u32(b)?.to_u64()
+    let claims = Vec.with_capacity<ClaimedSpot>(n_cl)
+    for _ in 0u64..n_cl {
+        let spot = c.text(b)?; let owner = c.opt_text(b)?; let position = c.vec3(b)?; let facing = c.vec3(b)?
+        let nt = c.u32(b)?.to_u64()
+        let tags = Vec.with_capacity<str>(nt)
+        for _ in 0u64..nt { tags.push(c.text(b)?) }
+        let priority = c.u32(b)?.to_i32(); let claimed_at = c.u32(b)?; let expires = c.opt_u32(b)?
+        let snapped = c.flag(b)?; let nav_valid = c.flag(b)?
+        claims.push(ClaimedSpot {
+            spot, owner: move owner, position, facing, tags: move tags,
+            priority, claimed_at, expires, snapped, nav_valid,
+        })
+    }
+    Observation {
+        profile, team: move team, sense, decide, sense_tick,
+        visible: move visible, proximity: move proximity, heard: move heard,
+        facts: move facts, policy: move policy, claims: move claims,
+    }
+}
+
+priv fn read_storage_trailer_inner(bytes: [u8]) -> (NpcStorage, u64) fails { pe_plugin.PluginError } {
+    let c = AiCur { pos: 0u64 }
+    let magic = c.u32(bytes)?
+    if magic != PNAI_MAGIC { fail pe_plugin.PluginError.RestoreFailed { reason: "invalid PNAI magic" } }
+    let ver = c.u32(bytes)?
+    if ver != PNAI_VERSION { fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported PNAI version" } }
+    let st = NpcStorage.default()
+    st.tick = c.u32(bytes)?
+    st.moved = c.vec3(bytes)?
+    st.stats.active = c.u64(bytes)?; st.stats.sensed = c.u64(bytes)?; st.stats.scheduled = c.u64(bytes)?
+    st.stats.targets = c.u64(bytes)?; st.stats.sight_rays = c.u64(bytes)?; st.stats.light_rays = c.u64(bytes)?
+    st.stats.sound_rays = c.u64(bytes)?; st.stats.emitted = c.u64(bytes)?; st.stats.delivered = c.u64(bytes)?
+    st.stats.expired = c.u64(bytes)?; st.stats.invalidated = c.u64(bytes)?; st.stats.shared = c.u64(bytes)?
+    st.stats.decisions = c.u64(bytes)?
+    let n_ag = c.u32(bytes)?.to_u64()
+    for _ in 0u64..n_ag {
+        let id = c.text(bytes)?
+        let generation = c.u32(bytes)?
+        let view = c.observation(bytes)?
+        let n_pr = c.u32(bytes)?.to_u64()
+        let probes = Vec.with_capacity<Probe>(n_pr)
+        for _ in 0u64..n_pr {
+            probes.push(Probe {
+                id: c.text(bytes)?, status: c.text(bytes)?, distance: c.opt_f32(bytes)?,
+                angle: c.opt_f32(bytes)?, exposure: c.opt_f32(bytes)?, transmittance: c.opt_f32(bytes)?,
+                blocker: c.opt_text(bytes)?,
+            })
+        }
+        let n_pnd = c.u32(bytes)?.to_u64()
+        let pending = Vec.with_capacity<Heard>(n_pnd)
+        for _ in 0u64..n_pnd { pending.push(c.heard(bytes)?) }
+        let n_hist = c.u32(bytes)?.to_u64()
+        let history = Vec.with_capacity<std.Cow<Trace>>(n_hist)
+        for _ in 0u64..n_hist {
+            let tt = c.u32(bytes)?; let ag = c.text(bytes)?; let sel = c.text(bytes)?; let rsn = c.opt_text(bytes)?
+            let nc = c.u32(bytes)?.to_u64()
+            let conds = Vec.with_capacity<Condition>(nc)
+            for _ in 0u64..nc {
+                conds.push(Condition {
+                    name: c.text(bytes)?, passed: c.flag(bytes)?,
+                    value_json: c.opt_text(bytes)?, expected_json: c.opt_text(bytes)?,
+                })
+            }
+            let nr = c.u32(bytes)?.to_u64()
+            let rej = Vec.with_capacity<Alternative>(nr)
+            for _ in 0u64..nr {
+                let kind = c.u8(bytes)?
+                if kind == 0u8 { rej.push(.Id { id: c.text(bytes)? }) }
+                else if kind == 1u8 { rej.push(.Detail { name: c.text(bytes)?, reason: c.text(bytes)? }) }
+                else { fail pe_plugin.PluginError.RestoreFailed { reason: "invalid trace alternative tag" } }
+            }
+            let ni = c.u32(bytes)?.to_u64()
+            let inputs = pe_codec.SortedMap.new<str>()
+            for _ in 0u64..ni { let ik = c.text(bytes)?; let iv = c.text(bytes)?; let _ = inputs.insert(ik, iv) }
+            let observed = c.observation(bytes)?
+            history.push(std.Cow.new(Trace {
+                tick: tt, agent: ag, selected: sel, reason: move rsn,
+                conditions: move conds, rejected: move rej, inputs: move inputs, observed: move observed,
+            }))
+        }
+        let dropped_sounds = c.u32(bytes)?
+        let n_cd = c.u32(bytes)?.to_u64()
+        let cooldown_until = pe_codec.SortedMap.new<u32>()
+        for _ in 0u64..n_cd { let ck = c.text(bytes)?; let cv = c.u32(bytes)?; let _ = cooldown_until.insert(ck, cv) }
+        let pending_decision: Option<Decision> = if c.flag(bytes)? {
+            let dag = c.text(bytes)?
+            let dsel = c.text(bytes)?
+            let drsn = c.opt_text(bytes)?
+            let dnc = c.u32(bytes)?.to_u64()
+            let dconds = Vec.with_capacity<Condition>(dnc)
+            for _ in 0u64..dnc {
+                dconds.push(Condition {
+                    name: c.text(bytes)?, passed: c.flag(bytes)?,
+                    value_json: c.opt_text(bytes)?, expected_json: c.opt_text(bytes)?,
+                })
+            }
+            let dnr = c.u32(bytes)?.to_u64()
+            let drej = Vec.with_capacity<Alternative>(dnr)
+            for _ in 0u64..dnr {
+                let kind = c.u8(bytes)?
+                if kind == 0u8 { drej.push(.Id { id: c.text(bytes)? }) }
+                else if kind == 1u8 { drej.push(.Detail { name: c.text(bytes)?, reason: c.text(bytes)? }) }
+                else { fail pe_plugin.PluginError.RestoreFailed { reason: "invalid decision alternative tag" } }
+            }
+            let dni = c.u32(bytes)?.to_u64()
+            let dinputs = pe_codec.SortedMap.new<str>()
+            for _ in 0u64..dni { let ik = c.text(bytes)?; let iv = c.text(bytes)?; let _ = dinputs.insert(ik, iv) }
+            .Some(Decision {
+                agent: dag, selected: dsel, reason: move drsn,
+                conditions: move dconds, rejected: move drej, inputs: move dinputs,
+            })
+        } else {
+            .None
+        }
+        let _ = st.agents.insert(id, AgentState {
+            generation, view: move view, probes: move probes, pending: move pending,
+            history: move history, dropped_sounds, cooldown_until: move cooldown_until, pending_decision: move pending_decision,
+        })
+    }
+    let n_cl = c.u32(bytes)?.to_u64()
+    for _ in 0u64..n_cl {
+        let sk = c.text(bytes)?
+        let nh = c.u32(bytes)?.to_u64()
+        let hs = Vec.with_capacity<Claim>(nh)
+        for _ in 0u64..nh {
+            hs.push(Claim {
+                spot: c.text(bytes)?, holder: c.handle(bytes)?,
+                priority: c.u32(bytes)?.to_i32(), claimed_at: c.u32(bytes)?, expires: c.opt_u32(bytes)?,
+            })
+        }
+        let _ = st.claims.insert(sk, move hs)
+    }
+    st.anchor.moved = std.WorldPos.new(st.moved[0u64].to_f64(), st.moved[1u64].to_f64(), st.moved[2u64].to_f64())
+    (move st, c.pos)
+}
+
+priv fn read_storage_trailer(bytes: [u8]) -> (NpcStorage, u64) fails { pe_plugin.PluginError } {
+    read_storage_trailer_inner(bytes)?
+}
+
+priv fn write_pnx2_trailer(
+    mut out: std.bytes.Bytes,
+    st_agents: pe_codec.SortedMap<StateTreeInstance>,
+    smart: SmartObjectState,
+) {
+    out.push_u32_le(PNX2_MAGIC)
+    out.push_u32_le(PNX2_VERSION)
+    out.push_u32_le(st_agents.len().to_u32())
+    for i in 0u64..st_agents.len() {
+        if st_agents.key_at(i) is .Some(k) && st_agents.val_at_view(i) is .Some(inst) {
+            w_str(mut out, k.to_owned())
+            w_str(mut out, inst.tree_id)
+            out.push_byte(inst.path.len)
+            out.push_byte(inst.path.status)
+            out.push_u32_le(inst.path.serial)
+            out.push_u32_le(inst.path.last_tick)
+            for d in 0u64..STATETREE_MAX_DEPTH {
+                out.push_u32_le(inst.path.nodes[d].to_u32())
+                out.push_u32_le(inst.path.entered_at[d])
+            }
+            out.push_u32_le(inst.state_cooldowns.len().to_u32())
+            for ci in 0u64..inst.state_cooldowns.len() {
+                out.push_u32_le(inst.state_cooldowns[ci].0.to_u32())
+                out.push_u32_le(inst.state_cooldowns[ci].1)
+            }
+            out.push_u32_le(inst.trans_cooldowns.len().to_u32())
+            for ci in 0u64..inst.trans_cooldowns.len() {
+                out.push_u32_le(inst.trans_cooldowns[ci].0)
+                out.push_u32_le(inst.trans_cooldowns[ci].1)
+            }
+            out.push_u32_le(inst.pending_events.len().to_u32())
+            for ei in 0u64..inst.pending_events.len() { w_str(mut out, inst.pending_events[ei]) }
+            out.push_u32_le(inst.blackboard.nums.len().to_u32())
+            for ni in 0u64..inst.blackboard.nums.len() {
+                if inst.blackboard.nums.key_at(ni) is .Some(nk) && inst.blackboard.nums.val_at_view(ni) is .Some(nv) {
+                    w_str(mut out, nk.to_owned()); out.push_u64_le(std.f64.to_bits(zero_f64(nv)))
+                }
+            }
+            out.push_u32_le(inst.blackboard.bools.len().to_u32())
+            for bi in 0u64..inst.blackboard.bools.len() {
+                if inst.blackboard.bools.key_at(bi) is .Some(bk) && inst.blackboard.bools.val_at_view(bi) is .Some(bv) {
+                    w_str(mut out, bk.to_owned()); out.push_byte(if bv { 1u8 } else { 0u8 })
+                }
+            }
+            out.push_u32_le(inst.blackboard.strs.len().to_u32())
+            for si in 0u64..inst.blackboard.strs.len() {
+                if inst.blackboard.strs.key_at(si) is .Some(sk) && inst.blackboard.strs.val_at_view(si) is .Some(sv) {
+                    w_str(mut out, sk.to_owned()); w_str(mut out, sv.to_owned())
+                }
+            }
+            out.push_u32_le(inst.blackboard.tags.len().to_u32())
+            for ti in 0u64..inst.blackboard.tags.len() { w_str(mut out, inst.blackboard.tags[ti]) }
+            w_str(mut out, inst.last_reason)
+            out.push_u32_le(inst.last_transition_tick)
+        }
+    }
+    out.push_u32_le(smart.serial)
+    out.push_u32_le(smart.leases.len().to_u32())
+    for i in 0u64..smart.leases.len() {
+        if smart.leases.key_at(i) is .Some(k) && smart.leases.val_at_view(i) is .Some(list) {
+            w_str(mut out, k.to_owned())
+            out.push_u32_le(list.len().to_u32())
+            for j in 0u64..list.len() {
+                let l = list[j]
+                w_str(mut out, l.agent_id); w_opt_str(mut out, l.team)
+                w_str(mut out, l.object_id); w_str(mut out, l.slot_id)
+                out.push_u32_le(l.priority.to_u32()); out.push_byte(l.preempt_tier)
+                out.push_u32_le(l.claimed_at); out.push_u32_le(l.expires_at)
+            }
+        }
+    }
+    out.push_u32_le(smart.cooldown_until.len().to_u32())
+    for i in 0u64..smart.cooldown_until.len() {
+        if smart.cooldown_until.key_at(i) is .Some(k) && smart.cooldown_until.val_at_view(i) is .Some(u) {
+            w_str(mut out, k.to_owned()); out.push_u32_le(u)
+        }
+    }
+}
+
+priv fn read_pnx2_trailer(bytes: [u8]) -> (pe_codec.SortedMap<StateTreeInstance>, SmartObjectState) fails { pe_plugin.PluginError } {
+    let c = AiCur { pos: 0u64 }
+    let magic = c.u32(bytes)?
+    if magic != PNX2_MAGIC { fail pe_plugin.PluginError.RestoreFailed { reason: "invalid PNX2 magic" } }
+    let ver = c.u32(bytes)?
+    if ver != PNX2_VERSION { fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported PNX2 version" } }
+    let n_st = c.u32(bytes)?.to_u64()
+    let st_agents = pe_codec.SortedMap.new<StateTreeInstance>()
+    for _ in 0u64..n_st {
+        let aid = c.text(bytes)?
+        let inst = StateTreeInstance.new(c.text(bytes)?)
+        inst.path.len = c.u8(bytes)?
+        inst.path.status = c.u8(bytes)?
+        inst.path.serial = c.u32(bytes)?
+        inst.path.last_tick = c.u32(bytes)?
+        for d in 0u64..STATETREE_MAX_DEPTH {
+            inst.path.nodes[d] = c.u32(bytes)?.to_u16()
+            inst.path.entered_at[d] = c.u32(bytes)?
+        }
+        let nsc = c.u32(bytes)?.to_u64()
+        for _ in 0u64..nsc { inst.state_cooldowns.push((c.u32(bytes)?.to_u16(), c.u32(bytes)?)) }
+        let ntc = c.u32(bytes)?.to_u64()
+        for _ in 0u64..ntc { inst.trans_cooldowns.push((c.u32(bytes)?, c.u32(bytes)?)) }
+        let nev = c.u32(bytes)?.to_u64()
+        for _ in 0u64..nev { inst.pending_events.push(c.text(bytes)?) }
+        let nn = c.u32(bytes)?.to_u64()
+        for _ in 0u64..nn { let k = c.text(bytes)?; inst.blackboard.set_num(k, zero_f64(std.f64.from_bits(c.u64(bytes)?))) }
+        let nb = c.u32(bytes)?.to_u64()
+        for _ in 0u64..nb { let k = c.text(bytes)?; inst.blackboard.set_bool(k, c.flag(bytes)?) }
+        let ns = c.u32(bytes)?.to_u64()
+        for _ in 0u64..ns { let k = c.text(bytes)?; inst.blackboard.set_str(k, c.text(bytes)?) }
+        let nt = c.u32(bytes)?.to_u64()
+        for _ in 0u64..nt { inst.blackboard.add_tag(c.text(bytes)?) }
+        inst.last_reason = c.text(bytes)?
+        inst.last_transition_tick = c.u32(bytes)?
+        let _ = st_agents.insert(aid, move inst)
+    }
+    let smart = SmartObjectState.empty()
+    smart.serial = c.u32(bytes)?
+    let nl = c.u32(bytes)?.to_u64()
+    for _ in 0u64..nl {
+        let sk = c.text(bytes)?
+        let nh = c.u32(bytes)?.to_u64()
+        let list = Vec.with_capacity<SmartLease>(nh)
+        for _ in 0u64..nh {
+            list.push(SmartLease {
+                agent_id: c.text(bytes)?, team: c.opt_text(bytes)?,
+                object_id: c.text(bytes)?, slot_id: c.text(bytes)?,
+                priority: c.u32(bytes)?.to_i32(), preempt_tier: c.u8(bytes)?,
+                claimed_at: c.u32(bytes)?, expires_at: c.u32(bytes)?,
+            })
+        }
+        let _ = smart.leases.insert(sk, move list)
+    }
+    let ncd = c.u32(bytes)?.to_u64()
+    for _ in 0u64..ncd {
+        let ck = c.text(bytes)?; let cu = c.u32(bytes)?
+        let _ = smart.cooldown_until.insert(ck, cu)
+    }
+    if c.pos != bytes.len() {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PNX2 snapshot" }
+    }
+    (move st_agents, move smart)
+}
+
+/// Scans the exact byte length of the leading `PNPC` v1 record so we can split `PNPC` + optional `PNAI`.
+priv fn pnpc_prefix_len(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 70u64 { return .None }
+    let c = AiCur { pos: 0u64 }
+    let magic = c.u32(bytes) catch { _ => return .None }
+    if magic != SNAPSHOT_MAGIC { return .None }
+    let ver = c.u32(bytes) catch { _ => return .None }
+    if ver != SNAPSHOT_VERSION { return .None }
+    c.pos = 62u64 // fixed header size (4+4+1+4+4+4+1+8*4+4+4 = 62) before agent_ids count
+    let n_ag = c.u32(bytes) catch { _ => return .None }
+    for _ in 0u64..n_ag.to_u64() {
+        let slen = c.u32(bytes) catch { _ => return .None }
+        if c.pos + slen.to_u64() > bytes.len() { return .None }
+        c.pos += slen.to_u64()
+    }
+    let n_h = c.u32(bytes) catch { _ => return .None }
+    for _ in 0u64..n_h.to_u64() {
+        let slen = c.u32(bytes) catch { _ => return .None }
+        if c.pos + slen.to_u64() > bytes.len() { return .None }
+        c.pos += slen.to_u64()
+        c.pos += 4u64 + 1u64 + 12u64 // last_probe_tick + walkable + probe_position
+        let has_last = c.u8(bytes) catch { _ => return .None }
+        if has_last == 1u8 { c.pos += 12u64 }
+        c.pos += 4u64 // consecutive_blocked
+        if c.pos > bytes.len() { return .None }
+    }
+    .Some(c.pos)
+}

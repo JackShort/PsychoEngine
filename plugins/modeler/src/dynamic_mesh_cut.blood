@@ -1,0 +1,476 @@
+/// Subdividing a mesh and cutting it with a plane.
+namespace pe_modeler
+
+// ============================================================================
+// Topological Operation 3: Loop Triangle Subdivision (1987)
+// ============================================================================
+
+@derive(Copy)
+priv struct LoopEdgeRec {
+    u: u32
+    v: u32
+    opp0: u32
+    opp1: u32
+    odd_vid: u32
+    is_boundary: bool
+}
+
+/// Charles Loop (1987) manifold triangle subdivision (`4x` triangles, exact Loop weights,
+/// boundary crease rules, and smooth volume convergence).
+@deterministic
+pub fn DynamicMesh.subdivide_loop(mut m: DynamicMesh) {
+    let nv = m.positions.len()
+    let nt = m.triangles.len()
+    if nv == 0u64 || nt == 0u64 { return }
+
+    let has_uvs = m.uvs.len() == nv
+    let edge_map = DmU64Map.with_capacity(nt * 2u64)
+    let edges = Vec.with_capacity<LoopEdgeRec>(nt * 2u64)
+
+    for f in 0u64..nt {
+        let t = m.triangles[f]
+        let triples: [[u32; 3]; 3] = [
+            [t[0u64], t[1u64], t[2u64]],
+            [t[1u64], t[2u64], t[0u64]],
+            [t[2u64], t[0u64], t[1u64]],
+        ]
+        for k in 0u64..3u64 {
+            let a = triples[k][0u64]
+            let b = triples[k][1u64]
+            let opp = triples[k][2u64]
+            let uk = dm_edge_key_undirected(a, b)
+            if edge_map.get(uk) is .Some(eid) {
+                edges[eid.to_u64()].opp1 = opp
+                edges[eid.to_u64()].is_boundary = false
+            } else {
+                let eid = edges.len().to_u32()
+                edge_map.insert(uk, eid)
+                edges.push(LoopEdgeRec {
+                    u: if a < b { a } else { b }
+                    v: if a < b { b } else { a }
+                    opp0: opp
+                    opp1: DM_NONE
+                    odd_vid: DM_NONE
+                    is_boundary: true
+                })
+            }
+        }
+    }
+
+    // Collect 1-ring neighbor sums & boundary neighbors for every even vertex
+    let deg = Vec.filled<u32>(nv, 0u32)
+    let nbr_sum = Vec.filled<pe_math.DVec3>(nv, pe_math.DVec3.zero())
+    let bnd_deg = Vec.filled<u32>(nv, 0u32)
+    let bnd_sum = Vec.filled<pe_math.DVec3>(nv, pe_math.DVec3.zero())
+
+    for ei in 0u64..edges.len() {
+        let e = edges[ei]
+        let u = e.u.to_u64()
+        let v = e.v.to_u64()
+        deg[u] = deg[u] + 1u32
+        deg[v] = deg[v] + 1u32
+        nbr_sum[u] = nbr_sum[u].add(m.positions[v])
+        nbr_sum[v] = nbr_sum[v].add(m.positions[u])
+        if e.is_boundary {
+            bnd_deg[u] = bnd_deg[u] + 1u32
+            bnd_deg[v] = bnd_deg[v] + 1u32
+            bnd_sum[u] = bnd_sum[u].add(m.positions[v])
+            bnd_sum[v] = bnd_sum[v].add(m.positions[u])
+        }
+    }
+
+    let ne = edges.len()
+    let new_pos = Vec.with_capacity<pe_math.DVec3>(nv + ne)
+    let new_uvs = Vec.with_capacity<pe_math.Vec2>(nv + ne)
+
+    // 1. Reposition even vertices with exact Loop weights
+    for v in 0u64..nv {
+        let p = m.positions[v]
+        if bnd_deg[v] >= 2u32 {
+            // Boundary crease rule: 3/4 * v + 1/8 * (b0 + b1)
+            let b_avg = bnd_sum[v].scale(1.0 / bnd_deg[v].to_f64())
+            new_pos.push(p.scale(0.75).add(b_avg.scale(0.25)))
+        } else if deg[v] >= 3u32 {
+            let n = deg[v].to_f64()
+            let beta = if deg[v] == 3u32 {
+                3.0 / 16.0
+            } else {
+                let (_, cn) = pe_math.libm_sin_cos(pe_math.TAU_F64 / n)
+                let term = 0.375 + 0.25 * cn
+                (0.625 - term * term) / n
+            }
+            new_pos.push(p.scale(1.0 - n * beta).add(nbr_sum[v].scale(beta)))
+        } else {
+            new_pos.push(p)
+        }
+        new_uvs.push(if has_uvs { m.uvs[v] } else { pe_math.Vec2.zero() })
+    }
+
+    // 2. Create odd edge vertices: 3/8*(u+v) + 1/8*(opp0+opp1) on interior, 1/2*(u+v) on boundary
+    for ei in 0u64..ne {
+        let e = edges[ei]
+        let pu = m.positions[e.u.to_u64()]
+        let pv = m.positions[e.v.to_u64()]
+        let odd_p = if !e.is_boundary && e.opp1 != DM_NONE {
+            let pc = m.positions[e.opp0.to_u64()]
+            let pd = m.positions[e.opp1.to_u64()]
+            pu.add(pv).scale(0.375).add(pc.add(pd).scale(0.125))
+        } else {
+            pu.add(pv).scale(0.5)
+        }
+        let vid = new_pos.len().to_u32()
+        edges[ei].odd_vid = vid
+        new_pos.push(odd_p)
+        if has_uvs {
+            new_uvs.push(m.uvs[e.u.to_u64()].add(m.uvs[e.v.to_u64()]).scale(0.5f32))
+        } else {
+            new_uvs.push(pe_math.Vec2.zero())
+        }
+    }
+
+    // 3. Split every triangle (v0, v1, v2) into 4 child triangles
+    let new_tris = Vec.with_capacity<[u32; 3]>(nt * 4u64)
+    let new_grps = Vec.with_capacity<u32>(nt * 4u64)
+    for f in 0u64..nt {
+        let t = m.triangles[f]
+        let v0 = t[0u64]
+        let v1 = t[1u64]
+        let v2 = t[2u64]
+        let e01 = edges[(edge_map.get(dm_edge_key_undirected(v0, v1)) ?? 0u32).to_u64()].odd_vid
+        let e12 = edges[(edge_map.get(dm_edge_key_undirected(v1, v2)) ?? 0u32).to_u64()].odd_vid
+        let e20 = edges[(edge_map.get(dm_edge_key_undirected(v2, v0)) ?? 0u32).to_u64()].odd_vid
+        let g = if f < m.poly_groups.len() { m.poly_groups[f] } else { 0u32 }
+        new_tris.push([v0, e01, e20]); new_grps.push(g)
+        new_tris.push([e01, v1, e12]); new_grps.push(g)
+        new_tris.push([e20, e12, v2]); new_grps.push(g)
+        new_tris.push([e01, e12, e20]); new_grps.push(g)
+    }
+
+    m.positions = move new_pos
+    m.normals = Vec.filled<pe_math.DVec3>(m.positions.len(), pe_math.DVec3.unit_y())
+    m.uvs = move new_uvs
+    m.triangles = move new_tris
+    m.poly_groups = move new_grps
+    m.compute_normals(180.0)
+}
+
+// ============================================================================
+// Topological Operation 4: Exact Plane Cut + Earcut Planar Cap Fill
+// ============================================================================
+
+@deterministic
+priv fn dm_signed_area_2d(pts: [[f64; 2]]) -> f64 {
+    let n = pts.len()
+    if n < 3u64 { return 0.0 }
+    let a = 0.0
+    for i in 0u64..n {
+        let p = pts[i]
+        let q = pts[(i + 1u64) % n]
+        a += p[0u64] * q[1u64] - q[0u64] * p[1u64]
+    }
+    a * 0.5
+}
+
+@deterministic
+priv fn dm_point_in_poly_2d(px: f64, py: f64, pts: [[f64; 2]]) -> bool {
+    let n = pts.len()
+    if n < 3u64 { return false }
+    let inside = false
+    let j = n - 1u64
+    for i in 0u64..n {
+        let xi = pts[i][0u64]
+        let yi = pts[i][1u64]
+        let xj = pts[j][0u64]
+        let yj = pts[j][1u64]
+        if (yi > py) != (yj > py) {
+            let xc = xi + (py - yi) * (xj - xi) / (yj - yi)
+            if px < xc { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Exact triangle clipping against plane `(plane_point, plane_normal)`:
+/// keeps the half-space `dot(p - plane_point, plane_normal) <= 0` so `plane_normal` points
+/// strictly outward from the cut plane. When `cap_hole` is true, extracts all open cut-plane
+/// boundary loops (including holes, e.g. torus or hollow box cuts) and fills them watertight
+/// via `pe_math.triangulate_2d` earcut!
+@deterministic
+pub fn DynamicMesh.plane_cut(
+    mut m: DynamicMesh,
+    plane_point: pe_math.DVec3,
+    plane_normal: pe_math.DVec3,
+    cap_hole: bool,
+) {
+    let n = plane_normal.normalize_or_zero()
+    if n.length_squared() < 1.0e-18 || m.triangles.is_empty() { return }
+    let eps = 1.0e-7
+    let nt = m.triangles.len()
+
+    let out_pos = Vec.with_capacity<pe_math.DVec3>(m.positions.len())
+    let out_tris = Vec.with_capacity<[u32; 3]>(nt)
+    let out_grps = Vec.with_capacity<u32>(nt)
+
+    for f in 0u64..nt {
+        let t = m.triangles[f]
+        let p0 = m.positions[t[0u64].to_u64()]
+        let p1 = m.positions[t[1u64].to_u64()]
+        let p2 = m.positions[t[2u64].to_u64()]
+        let d0 = p0.sub(plane_point).dot(n)
+        let d1 = p1.sub(plane_point).dot(n)
+        let d2 = p2.sub(plane_point).dot(n)
+        let min_d = pe_math.f64_min(d0, pe_math.f64_min(d1, d2))
+        let max_d = pe_math.f64_max(d0, pe_math.f64_max(d1, d2))
+        let grp = if f < m.poly_groups.len() { m.poly_groups[f] } else { 0u32 }
+
+        // 1. Strictly in discarded half-space or touching cut plane only from discarded side
+        if min_d >= -eps && max_d > eps { continue }
+
+        // 2. Coplanar on the cut plane (all 3 vertices satisfy |d| <= eps):
+        //    Drop triangles whose normal opposes `n` (facing into kept half-space, e.g., a
+        //    coplanar step shelf on the discarded side) so the cut boundary forms a clean
+        //    closed loop without dangling sheets or non-manifold edges. Keep coplanar faces
+        //    aligned with `+n` (bounding the kept side).
+        if min_d >= -eps && max_d <= eps {
+            let cr = p1.sub(p0).cross(p2.sub(p0))
+            if cr.length_squared() < 1.0e-22 || cr.dot(n) <= 0.0 { continue }
+            let b = out_pos.len().to_u32()
+            out_pos.push(p0); out_pos.push(p1); out_pos.push(p2)
+            out_tris.push([b, b + 1u32, b + 2u32]); out_grps.push(grp)
+            continue
+        }
+
+        // 3. Entirely in kept half-space (with at least one vertex strictly inside d < -eps)
+        if max_d <= eps {
+            let b = out_pos.len().to_u32()
+            out_pos.push(p0); out_pos.push(p1); out_pos.push(p2)
+            out_tris.push([b, b + 1u32, b + 2u32]); out_grps.push(grp)
+            continue
+        }
+
+        // 4. Genuinely straddles the cut plane (min_d < -eps && max_d > eps)
+        let k0 = d0 <= eps
+        let k1 = d1 <= eps
+        let k2 = d2 <= eps
+        let kept_cnt: u32 = (if k0 { 1u32 } else { 0u32 }) + (if k1 { 1u32 } else { 0u32 }) + (if k2 { 1u32 } else { 0u32 })
+
+        // Rotate vertices cyclically so kept vertices come first, preserving exact CCW winding
+        let vp: [pe_math.DVec3; 3] = [p0, p1, p2]
+        let vd: [f64; 3] = [d0, d1, d2]
+        let vk: [bool; 3] = [k0, k1, k2]
+
+        if kept_cnt == 1u32 {
+            let idx = if vk[0u64] { 0u64 } else if vk[1u64] { 1u64 } else { 2u64 }
+            let i1 = (idx + 1u64) % 3u64
+            let i2 = (idx + 2u64) % 3u64
+            let a = vp[idx]
+            let b_pt = vp[i1]
+            let c_pt = vp[i2]
+            let da = vd[idx]
+            let db = vd[i1]
+            let dc = vd[i2]
+            let t_ab = pe_math.f64_clamp(da / (da - db), 0.0, 1.0)
+            let t_ac = pe_math.f64_clamp(da / (da - dc), 0.0, 1.0)
+            let ab = a.lerp(b_pt, t_ab)
+            let ac = a.lerp(c_pt, t_ac)
+            let base = out_pos.len().to_u32()
+            out_pos.push(a); out_pos.push(ab); out_pos.push(ac)
+            out_tris.push([base, base + 1u32, base + 2u32]); out_grps.push(grp)
+        } else {
+            // kept_cnt == 2: find the 1 discarded vertex (dc > eps)
+            let drop = if !vk[0u64] { 0u64 } else if !vk[1u64] { 1u64 } else { 2u64 }
+            let ia = (drop + 1u64) % 3u64
+            let ib = (drop + 2u64) % 3u64
+            let a = vp[ia]
+            let b_pt = vp[ib]
+            let c_pt = vp[drop]
+            let da = vd[ia]
+            let db = vd[ib]
+            let dc = vd[drop]
+            let a_on_plane = std.f64.abs(da) <= eps
+            let b_on_plane = std.f64.abs(db) <= eps
+            if a_on_plane {
+                let t_bc = pe_math.f64_clamp(db / (db - dc), 0.0, 1.0)
+                let bc = b_pt.lerp(c_pt, t_bc)
+                let base = out_pos.len().to_u32()
+                out_pos.push(a); out_pos.push(b_pt); out_pos.push(bc)
+                out_tris.push([base, base + 1u32, base + 2u32]); out_grps.push(grp)
+            } else if b_on_plane {
+                let t_ac = pe_math.f64_clamp(da / (da - dc), 0.0, 1.0)
+                let ac = a.lerp(c_pt, t_ac)
+                let base = out_pos.len().to_u32()
+                out_pos.push(a); out_pos.push(b_pt); out_pos.push(ac)
+                out_tris.push([base, base + 1u32, base + 2u32]); out_grps.push(grp)
+            } else {
+                let t_ac = pe_math.f64_clamp(da / (da - dc), 0.0, 1.0)
+                let t_bc = pe_math.f64_clamp(db / (db - dc), 0.0, 1.0)
+                let ac = a.lerp(c_pt, t_ac)
+                let bc = b_pt.lerp(c_pt, t_bc)
+                let base = out_pos.len().to_u32()
+                out_pos.push(a); out_pos.push(b_pt); out_pos.push(bc); out_pos.push(ac)
+                out_tris.push([base, base + 1u32, base + 2u32]); out_grps.push(grp)
+                out_tris.push([base, base + 2u32, base + 3u32]); out_grps.push(grp)
+            }
+        }
+    }
+
+    let n_out = out_pos.len()
+    m.positions = move out_pos
+    m.normals = Vec.filled<pe_math.DVec3>(n_out, pe_math.DVec3.unit_y())
+    m.uvs = Vec.filled<pe_math.Vec2>(n_out, pe_math.Vec2.zero())
+    m.triangles = move out_tris
+    m.poly_groups = move out_grps
+    m.weld_vertices(1.0e-7)
+
+    if !cap_hole || m.triangles.is_empty() {
+        m.compute_normals(180.0)
+        m.compute_box_uvs(1.0)
+        return
+    }
+
+    // Collect open boundary half-edges on the cut plane and reverse them for outward cap winding
+    let topo = m.build_half_edges()
+    let plane_tol = 1.0e-5
+    let cap_edges = Vec.new<[u32; 2]>()
+    for bi in 0u64..topo.boundary_half_edges.len() {
+        let he = topo.half_edges[topo.boundary_half_edges[bi].to_u64()]
+        let du = std.f64.abs(m.positions[he.origin.to_u64()].sub(plane_point).dot(n))
+        let dv = std.f64.abs(m.positions[he.dest.to_u64()].sub(plane_point).dot(n))
+        if du <= plane_tol && dv <= plane_tol {
+            // Reversed orientation (dest -> origin) stitches watertight with boundary (origin -> dest)
+            cap_edges.push([he.dest, he.origin])
+        }
+    }
+    if cap_edges.len() < 3u64 {
+        m.compute_normals(180.0)
+        m.compute_box_uvs(1.0)
+        return
+    }
+
+    // Stitch cap edges into closed loops
+    let used = Vec.filled<bool>(cap_edges.len(), false)
+    let loops = Vec.new<Vec<u32>>()
+    for ei in 0u64..cap_edges.len() {
+        if used[ei] { continue }
+        used[ei] = true
+        let start_v = cap_edges[ei][0u64]
+        let curr_v = cap_edges[ei][1u64]
+        let loop_v = Vec.new<u32>()
+        loop_v.push(start_v)
+        let closed = false
+        let guard: u64 = 0u64
+        while guard <= cap_edges.len() {
+            guard += 1u64
+            if curr_v == start_v {
+                closed = true
+                break
+            }
+            loop_v.push(curr_v)
+            let next_e = cap_edges.len()
+            for j in 0u64..cap_edges.len() {
+                if !used[j] && cap_edges[j][0u64] == curr_v {
+                    next_e = j
+                    break
+                }
+            }
+            if next_e == cap_edges.len() { break }
+            used[next_e] = true
+            curr_v = cap_edges[next_e][1u64]
+        }
+        if closed && loop_v.len() >= 3u64 {
+            loops.push(move loop_v)
+        }
+    }
+
+    if loops.is_empty() {
+        m.compute_normals(180.0)
+        m.compute_box_uvs(1.0)
+        return
+    }
+
+    // Project loops into cut plane (u_ax, v_ax) where cross(u_ax, v_ax) == n
+    let (u_ax, v_ax, _) = dm_orthonormal_basis(n)
+    let nl = loops.len()
+    let loops_2d = Vec.with_capacity<Vec<[f64; 2]>>(nl)
+    let loop_areas = Vec.with_capacity<f64>(nl)
+    for li in 0u64..nl {
+        let lv = loops[li]
+        let pts = Vec.with_capacity<[f64; 2]>(lv.len())
+        for vi in 0u64..lv.len() {
+            let rel = m.positions[lv[vi].to_u64()].sub(plane_point)
+            pts.push([rel.dot(u_ax), rel.dot(v_ax)])
+        }
+        loop_areas.push(dm_signed_area_2d(pts.view_of()))
+        loops_2d.push(move pts)
+    }
+
+    // Assign negative-area hole loops to their smallest enclosing positive-area outer loop
+    let outer_indices = Vec.new<u64>()
+    let hole_owner = Vec.filled<u64>(nl, nl)
+    for li in 0u64..nl {
+        if loop_areas[li] > 1.0e-12 {
+            outer_indices.push(li)
+        }
+    }
+    for li in 0u64..nl {
+        if loop_areas[li] >= -1.0e-12 { continue }
+        let sample = loops_2d[li][0u64]
+        let best_outer = nl
+        let best_area = 1.0e30
+        for oi in 0u64..outer_indices.len() {
+            let cand = outer_indices[oi]
+            if dm_point_in_poly_2d(sample[0u64], sample[1u64], loops_2d[cand].view_of()) {
+                if loop_areas[cand] < best_area {
+                    best_area = loop_areas[cand]
+                    best_outer = cand
+                }
+            }
+        }
+        hole_owner[li] = best_outer
+    }
+
+    // Earcut triangulate each outer loop + its owned holes directly over existing boundary vertex IDs
+    for oi in 0u64..outer_indices.len() {
+        let outer = outer_indices[oi]
+        let flat = Vec.new<f64>()
+        let vid_table = Vec.new<u32>()
+        let hole_starts = Vec.new<u64>()
+
+        for vi in 0u64..loops[outer].len() {
+            let p2 = loops_2d[outer][vi]
+            flat.push(p2[0u64]); flat.push(p2[1u64])
+            vid_table.push(loops[outer][vi])
+        }
+        for li in 0u64..nl {
+            if hole_owner[li] != outer { continue }
+            hole_starts.push(vid_table.len())
+            for vi in 0u64..loops[li].len() {
+                let p2 = loops_2d[li][vi]
+                flat.push(p2[0u64]); flat.push(p2[1u64])
+                vid_table.push(loops[li][vi])
+            }
+        }
+
+        let ear_res = try pe_math.triangulate_2d(flat.view_of(), hole_starts.view_of())
+        if ear_res is .Ok(tris) {
+            let nt_cap = tris.len() / 3u64
+            for ti in 0u64..nt_cap {
+                let a = vid_table[tris[ti * 3u64]]
+                let b = vid_table[tris[ti * 3u64 + 1u64]]
+                let c = vid_table[tris[ti * 3u64 + 2u64]]
+                if a == b || b == c || c == a { continue }
+                let cr = m.positions[b.to_u64()].sub(m.positions[a.to_u64()]).cross(m.positions[c.to_u64()].sub(m.positions[a.to_u64()]))
+                if cr.length_squared() < 1.0e-22 { continue }
+                if cr.dot(n) < 0.0 {
+                    let _ = m.add_triangle(a, c, b, 300u32)
+                } else {
+                    let _ = m.add_triangle(a, b, c, 300u32)
+                }
+            }
+        }
+    }
+
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+}

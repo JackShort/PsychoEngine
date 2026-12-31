@@ -1,0 +1,488 @@
+/// The components for drive, parts and road.
+namespace pe_vehicles
+
+// ============================================================================
+// Entity Component 3: `vehicles.Drive`
+// ============================================================================
+
+pub fn default_torque_curve() -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(8u64)
+    out.push([0.0f32, 98.0f32])
+    out.push([900.0f32, 210.0f32])
+    out.push([2200.0f32, 320.0f32])
+    out.push([3600.0f32, 350.0f32])
+    out.push([4800.0f32, 330.0f32])
+    out.push([5600.0f32, 285.0f32])
+    out.push([6600.0f32, 221.0f32])
+    out.push([7200.0f32, 0.0f32])
+    out
+}
+
+pub fn default_gear_ratios() -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(8u64)
+    out.push(3.42f32); out.push(2.19f32); out.push(1.54f32); out.push(1.16f32)
+    out.push(0.92f32); out.push(0.75f32); out.push(0.65f32); out.push(0.55f32)
+    out
+}
+
+pub struct DriveComponent {
+    pub model: u32
+    pub automatic: bool
+    pub curve: Vec<[f32; 2]>
+    pub idle_rpm: f32
+    pub redline: f32
+    pub inertia: f32
+    pub engine_brake: f32
+    pub clutch: f32
+    pub capacity: f32
+    pub gear_count: u32
+    pub gear: i32
+    pub pending_gear: i32
+    pub ratios: Vec<f32>
+    pub reverse: f32
+    pub final_drive: f32
+    pub up_rpm: f32
+    pub down_rpm: f32
+    pub shift_ticks: u32
+    pub lockout: u32
+    pub differential: u32
+    pub bias: f32
+    pub top_speed: f32
+    pub lateral_aid: f32
+    pub yaw_aid: f32
+}
+
+pub fn DriveComponent.default() -> DriveComponent {
+    DriveComponent {
+        model: 1u32
+        automatic: true
+        curve: default_torque_curve()
+        idle_rpm: 850.0f32
+        redline: 7000.0f32
+        inertia: 0.35f32
+        engine_brake: 45.0f32
+        clutch: 1.0f32
+        capacity: 510.0f32
+        gear_count: 6u32
+        gear: 1i32
+        pending_gear: 1i32
+        ratios: default_gear_ratios()
+        reverse: 3.15f32
+        final_drive: 3.73f32
+        up_rpm: 5500.0f32
+        down_rpm: 2050.0f32
+        shift_ticks: 12u32
+        lockout: 30u32
+        differential: 2u32
+        bias: 2.7f32
+        top_speed: 48.0f32
+        lateral_aid: 0.45f32
+        yaw_aid: 0.32f32
+    }
+}
+
+pub fn DriveComponent.clone_comp(d: DriveComponent) -> DriveComponent {
+    DriveComponent {
+        model: d.model, automatic: d.automatic, curve: clone_v2_vec(d.curve.view_of()),
+        idle_rpm: d.idle_rpm, redline: d.redline, inertia: d.inertia, engine_brake: d.engine_brake,
+        clutch: d.clutch, capacity: d.capacity, gear_count: d.gear_count, gear: d.gear,
+        pending_gear: d.pending_gear, ratios: clone_f32_vec(d.ratios.view_of()), reverse: d.reverse,
+        final_drive: d.final_drive, up_rpm: d.up_rpm, down_rpm: d.down_rpm,
+        shift_ticks: d.shift_ticks, lockout: d.lockout, differential: d.differential,
+        bias: d.bias, top_speed: d.top_speed, lateral_aid: d.lateral_aid, yaw_aid: d.yaw_aid,
+    }
+}
+
+pub fn DriveComponent.validate(d: DriveComponent) fails { VehiclesError } {
+    if d.model < 1u32 || d.model > 3u32 {
+        fail veh_err("vehicles.Drive.model must be 1 (combustion), 2 (electric), or 3 (arcade)")
+    }
+    if d.gear_count < 1u32 || d.gear_count.to_u64() > MAX_GEARS {
+        fail veh_err("vehicles.Drive.gearCount must be in 1..=${MAX_GEARS}")
+    }
+    if d.ratios.len() < d.gear_count.to_u64() {
+        fail veh_err("vehicles.Drive.ratios has ${d.ratios.len()} entries, need at least ${d.gear_count}")
+    }
+    let n = d.gear_count.to_i32()
+    if d.gear < -1i32 || d.gear > n || d.pending_gear < -1i32 || d.pending_gear > n {
+        fail veh_err("vehicles.Drive gear/pendingGear must be in -1..=gearCount")
+    }
+    if !in_range_f32(d.up_rpm, 0.0f32, 50_000.0f32)
+        || !in_range_f32(d.down_rpm, 0.0f32, 50_000.0f32)
+        || d.up_rpm <= d.down_rpm
+    {
+        fail veh_err("vehicles.Drive requires upRPM > downRPM in [0, 50000]")
+    }
+    let ratios_ok = true
+    for i in 0u64..d.gear_count.to_u64() {
+        if !in_range_f32(d.ratios[i], 0.01f32, 100.0f32) { ratios_ok = false; break }
+    }
+    if !in_range_f32(d.idle_rpm, 100.0f32, 10_000.0f32)
+        || !in_range_f32(d.redline, 200.0f32, 50_000.0f32)
+        || !in_range_f32(d.inertia, 0.01f32, 500.0f32)
+        || !in_range_f32(d.engine_brake, 0.0f32, 10_000.0f32)
+        || !in_range_f32(d.clutch, 0.0f32, 1.0f32)
+        || !in_range_f32(d.capacity, 0.0f32, 50_000.0f32)
+        || !in_range_f32(d.reverse, 0.01f32, 100.0f32)
+        || !in_range_f32(d.final_drive, 0.01f32, 100.0f32)
+        || d.shift_ticks > 300u32
+        || d.lockout > 600u32
+        || d.differential > 2u32
+        || !in_range_f32(d.bias, 1.0f32, 20.0f32)
+        || !in_range_f32(d.top_speed, 0.1f32, 500.0f32)
+        || !in_range_f32(d.lateral_aid, 0.0f32, 1.0f32)
+        || !in_range_f32(d.yaw_aid, 0.0f32, 1.0f32)
+        || !ratios_ok
+    {
+        fail veh_err("vehicles.Drive parameter out of valid range")
+    }
+    if d.model == 1u32 {
+        if d.idle_rpm >= d.redline {
+            fail veh_err("vehicles.Drive combustion requires idleRPM < redline")
+        }
+        if d.curve.len() < 2u64 || d.curve.len() > MAX_GEARS {
+            fail veh_err("vehicles.Drive.curve must contain at least 2 RPM/torque points")
+        }
+        for i in 0u64..d.curve.len() {
+            if !arr2_in_range(d.curve[i], 0.0f32, 50_000.0f32) {
+                fail veh_err("vehicles.Drive.curve values must be in [0, 50000]")
+            }
+            if i > 0u64 && d.curve[i][0u64] <= d.curve[i - 1u64][0u64] {
+                fail veh_err("vehicles.Drive.curve RPM points must be strictly increasing")
+            }
+        }
+    }
+}
+
+pub fn DriveComponent.from_json(v: std.json.Value) -> DriveComponent fails { VehiclesError } {
+    reject_unknown_keys(v, [
+        "model", "automatic", "curve", "idleRPM", "redline", "inertia", "engineBrake",
+        "clutch", "capacity", "gearCount", "gear", "pendingGear", "ratios", "reverse",
+        "finalDrive", "upRPM", "downRPM", "shiftTicks", "lockout", "differential",
+        "bias", "topSpeed", "lateralAid", "yawAid",
+    ], "vehicles.Drive")?
+    let d = DriveComponent.default()
+    if jget(v, "model") is .Some(x) { d.model = parse_u32_field(x, "model")? }
+    if jget(v, "automatic") is .Some(x) { d.automatic = parse_bool_field(x, "automatic")? }
+    if jget(v, "curve") is .Some(x) { d.curve = parse_vec2_vec(x, "curve")? }
+    if jget(v, "idleRPM") is .Some(x) { d.idle_rpm = parse_f32_field(x, "idleRPM")? }
+    if jget(v, "redline") is .Some(x) { d.redline = parse_f32_field(x, "redline")? }
+    if jget(v, "inertia") is .Some(x) { d.inertia = parse_f32_field(x, "inertia")? }
+    if jget(v, "engineBrake") is .Some(x) { d.engine_brake = parse_f32_field(x, "engineBrake")? }
+    if jget(v, "clutch") is .Some(x) { d.clutch = parse_f32_field(x, "clutch")? }
+    if jget(v, "capacity") is .Some(x) { d.capacity = parse_f32_field(x, "capacity")? }
+    if jget(v, "gearCount") is .Some(x) { d.gear_count = parse_u32_field(x, "gearCount")? }
+    if jget(v, "gear") is .Some(x) { d.gear = parse_i32_field(x, "gear")? }
+    if jget(v, "pendingGear") is .Some(x) { d.pending_gear = parse_i32_field(x, "pendingGear")? }
+    if jget(v, "ratios") is .Some(x) { d.ratios = parse_f32_vec(x, "ratios")? }
+    if jget(v, "reverse") is .Some(x) { d.reverse = parse_f32_field(x, "reverse")? }
+    if jget(v, "finalDrive") is .Some(x) { d.final_drive = parse_f32_field(x, "finalDrive")? }
+    if jget(v, "upRPM") is .Some(x) { d.up_rpm = parse_f32_field(x, "upRPM")? }
+    if jget(v, "downRPM") is .Some(x) { d.down_rpm = parse_f32_field(x, "downRPM")? }
+    if jget(v, "shiftTicks") is .Some(x) { d.shift_ticks = parse_u32_field(x, "shiftTicks")? }
+    if jget(v, "lockout") is .Some(x) { d.lockout = parse_u32_field(x, "lockout")? }
+    if jget(v, "differential") is .Some(x) { d.differential = parse_u32_field(x, "differential")? }
+    if jget(v, "bias") is .Some(x) { d.bias = parse_f32_field(x, "bias")? }
+    if jget(v, "topSpeed") is .Some(x) { d.top_speed = parse_f32_field(x, "topSpeed")? }
+    if jget(v, "lateralAid") is .Some(x) { d.lateral_aid = parse_f32_field(x, "lateralAid")? }
+    if jget(v, "yawAid") is .Some(x) { d.yaw_aid = parse_f32_field(x, "yawAid")? }
+    d
+}
+
+pub fn DriveComponent.to_json_norm0(d: DriveComponent) -> std.json.Value {
+    let o = JObj.new()
+    o.put("automatic", jbool(d.automatic))
+    o.put("bias", jf32_norm0(d.bias))
+    o.put("capacity", jf32_norm0(d.capacity))
+    o.put("clutch", jf32_norm0(d.clutch))
+    o.put("curve", jvec2_slice_norm0(d.curve.view_of()))
+    o.put("differential", ju32(d.differential))
+    o.put("downRPM", jf32_norm0(d.down_rpm))
+    o.put("engineBrake", jf32_norm0(d.engine_brake))
+    o.put("finalDrive", jf32_norm0(d.final_drive))
+    o.put("gear", ji32(d.gear))
+    o.put("gearCount", ju32(d.gear_count))
+    o.put("idleRPM", jf32_norm0(d.idle_rpm))
+    o.put("inertia", jf32_norm0(d.inertia))
+    o.put("lateralAid", jf32_norm0(d.lateral_aid))
+    o.put("lockout", ju32(d.lockout))
+    o.put("model", ju32(d.model))
+    o.put("pendingGear", ji32(d.pending_gear))
+    o.put("ratios", jf32_slice_norm0(d.ratios.view_of()))
+    o.put("redline", jf32_norm0(d.redline))
+    o.put("reverse", jf32_norm0(d.reverse))
+    o.put("shiftTicks", ju32(d.shift_ticks))
+    o.put("topSpeed", jf32_norm0(d.top_speed))
+    o.put("upRPM", jf32_norm0(d.up_rpm))
+    o.put("yawAid", jf32_norm0(d.yaw_aid))
+    o.build()
+}
+
+// ============================================================================
+// Entity Component 4: `vehicles.Parts`
+// ============================================================================
+
+pub struct PartsComponent {
+    pub count: u32
+    pub ids: Vec<u32>
+    pub kind: Vec<u32>
+    pub mounts: Vec<[f32; 3]>
+    pub axes: Vec<[f32; 3]>
+    pub up: Vec<[f32; 3]>
+    pub tuning: Vec<[f32; 4]>
+    pub extra: Vec<[f32; 4]>
+    pub lift: Vec<[f32; 4]>
+    pub drag: Vec<[f32; 4]>
+    pub controls: Vec<[f32; 2]>
+    pub owner: u32
+    pub wind: [f32; 3]
+    pub mask: u32
+    pub active: u32
+    pub active_slots: Vec<bool>
+    pub hold: u32
+}
+
+pub fn PartsComponent.default() -> PartsComponent {
+    PartsComponent {
+        count: 0u32
+        ids: default_sequential_ids()
+        kind: Vec.filled<u32>(DEFAULT_SLOTS, 0u32)
+        mounts: Vec.filled<[f32; 3]>(DEFAULT_SLOTS, [0.0f32, 0.0f32, 0.0f32])
+        axes: Vec.filled<[f32; 3]>(DEFAULT_SLOTS, [0.0f32, 0.0f32, -1.0f32])
+        up: Vec.filled<[f32; 3]>(DEFAULT_SLOTS, [0.0f32, 1.0f32, 0.0f32])
+        tuning: Vec.filled<[f32; 4]>(DEFAULT_SLOTS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        extra: Vec.filled<[f32; 4]>(DEFAULT_SLOTS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        lift: Vec.filled<[f32; 4]>(DEFAULT_SLOTS, [0.0f32, 1.1f32, 0.62f32, 0.0f32])
+        drag: Vec.filled<[f32; 4]>(DEFAULT_SLOTS, [0.018f32, 0.11f32, 0.5f32, 1.4f32])
+        controls: Vec.filled<[f32; 2]>(DEFAULT_SLOTS, [0.0f32, 0.0f32])
+        owner: 1u32
+        wind: [0.0f32, 0.0f32, 0.0f32]
+        mask: 0xffff_ffffu32
+        active: 0xffff_ffffu32
+        active_slots: Vec.new<bool>()
+        hold: 0u32
+    }
+}
+
+pub fn PartsComponent.clone_comp(p: PartsComponent) -> PartsComponent {
+    PartsComponent {
+        count: p.count, ids: clone_u32_vec(p.ids.view_of()), kind: clone_u32_vec(p.kind.view_of()),
+        mounts: clone_v3_vec(p.mounts.view_of()), axes: clone_v3_vec(p.axes.view_of()),
+        up: clone_v3_vec(p.up.view_of()), tuning: clone_v4_vec(p.tuning.view_of()),
+        extra: clone_v4_vec(p.extra.view_of()), lift: clone_v4_vec(p.lift.view_of()),
+        drag: clone_v4_vec(p.drag.view_of()), controls: clone_v2_vec(p.controls.view_of()),
+        owner: p.owner, wind: p.wind, mask: p.mask, active: p.active,
+        active_slots: clone_bool_vec(p.active_slots.view_of()), hold: p.hold,
+    }
+}
+
+pub fn PartsComponent.ensure_len(mut p: PartsComponent) {
+    let cnt = p.count.to_u64()
+    let n = if cnt > DEFAULT_SLOTS { cnt } else { DEFAULT_SLOTS }
+    while p.ids.len() < n { p.ids.push((p.ids.len() + 1u64).to_u32()) }
+    while p.kind.len() < n { p.kind.push(0u32) }
+    while p.mounts.len() < n { p.mounts.push([0.0f32, 0.0f32, 0.0f32]) }
+    while p.axes.len() < n { p.axes.push([0.0f32, 0.0f32, -1.0f32]) }
+    while p.up.len() < n { p.up.push([0.0f32, 1.0f32, 0.0f32]) }
+    while p.tuning.len() < n { p.tuning.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    while p.extra.len() < n { p.extra.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    while p.lift.len() < n { p.lift.push([0.0f32, 1.1f32, 0.62f32, 0.0f32]) }
+    while p.drag.len() < n { p.drag.push([0.018f32, 0.11f32, 0.5f32, 1.4f32]) }
+    while p.controls.len() < n { p.controls.push([0.0f32, 0.0f32]) }
+}
+
+@deterministic
+pub fn PartsComponent.is_slot_active(p: PartsComponent, i: u64) -> bool {
+    if i < p.active_slots.len() { p.active_slots[i] }
+    else if i < 32u64 { (p.active & (1u32 << i.to_u32())) != 0u32 }
+    else { true }
+}
+
+pub fn PartsComponent.set_slot_active(mut p: PartsComponent, i: u64, on: bool, count: u64) {
+    if i < 32u64 {
+        let bit = 1u32 << i.to_u32()
+        if on { p.active = p.active | bit } else { p.active = p.active & (bit ^ 0xffff_ffffu32) }
+    }
+    if !p.active_slots.is_empty() || i >= 32u64 {
+        let len = if count > i + 1u64 { count } else { i + 1u64 }
+        while p.active_slots.len() < len {
+            let k = p.active_slots.len()
+            let bit = if k < 32u64 { (p.active & (1u32 << k.to_u32())) != 0u32 } else { true }
+            p.active_slots.push(bit)
+        }
+        p.active_slots[i] = on
+    }
+}
+
+@deterministic
+pub fn PartsComponent.hover_count(p: PartsComponent) -> u64 {
+    let cnt = p.count.to_u64()
+    let n = if cnt < p.kind.len() { cnt } else { p.kind.len() }
+    let h: u64 = 0u64
+    for i in 0u64..n { if p.kind[i] == PART_HOVER { h += 1u64 } }
+    h
+}
+
+pub fn PartsComponent.validate(p: PartsComponent) fails { VehiclesError } {
+    let n = p.count.to_u64()
+    if n > MAX_PARTS { fail veh_err("vehicles.Parts.count must be in 0..=${MAX_PARTS}") }
+    if n > p.kind.len() {
+        fail veh_err("vehicles.Parts.kind has ${p.kind.len()} entries, need at least ${n}")
+    }
+    if p.owner < 1u32 || p.owner > 16_777_215u32 {
+        fail veh_err("vehicles.Parts.owner must be in 1..=16777215")
+    }
+    if p.mask == 0u32 || p.hold > 36_000u32 {
+        fail veh_err("vehicles.Parts mask or hold out of range")
+    }
+    if !arr3_in_range(p.wind, -1000.0f32, 1000.0f32) {
+        fail veh_err("vehicles.Parts.wind out of [-1000, 1000]")
+    }
+    let seen = Vec.new<u32>()
+    for i in 0u64..n {
+        let id = if i < p.ids.len() { p.ids[i] } else { (i + 1u64).to_u32() }
+        if id == 0u32 || id > 16_777_215u32 || u32_vec_contains(seen.view_of(), id) {
+            fail veh_err("vehicles.Parts.ids[${i}] must be unique and in 1..=16777215")
+        }
+        seen.push(id)
+        let k = p.kind[i]
+        if k < PART_THRUSTER || k > PART_HOVER {
+            fail veh_err("vehicles.Parts.kind[${i}] must be in 1..=6")
+        }
+        let mount = if i < p.mounts.len() { p.mounts[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+        if !arr3_in_range(mount, -5000.0f32, 5000.0f32) {
+            fail veh_err("vehicles.Parts.mounts[${i}] out of [-5000, 5000]")
+        }
+        let ax = if i < p.axes.len() { p.axes[i] } else { [0.0f32, 0.0f32, -1.0f32] }
+        let ax_len = sqrt_f32(ax[0u64] * ax[0u64] + ax[1u64] * ax[1u64] + ax[2u64] * ax[2u64])
+        if !arr3_in_range(ax, -1.0f32, 1.0f32) || ax_len < 1.0e-5f32 {
+            fail veh_err("vehicles.Parts.axes[${i}] must be a nonzero vector in [-1, 1]")
+        }
+        let up = if i < p.up.len() { p.up[i] } else { [0.0f32, 1.0f32, 0.0f32] }
+        let tuning = if i < p.tuning.len() { p.tuning[i] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        let extra = if i < p.extra.len() { p.extra[i] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        let lift = if i < p.lift.len() { p.lift[i] } else { [0.0f32, 1.1f32, 0.62f32, 0.0f32] }
+        let drag = if i < p.drag.len() { p.drag[i] } else { [0.018f32, 0.11f32, 0.5f32, 1.4f32] }
+        let ctrl = if i < p.controls.len() { p.controls[i] } else { [0.0f32, 0.0f32] }
+        if !arr3_in_range(up, -1.0f32, 1.0f32)
+            || !arr4_in_range(tuning, -1.0e7f32, 1.0e7f32)
+            || !arr4_in_range(extra, -1.0e5f32, 16_777_215.0f32)
+            || !arr4_in_range(lift, -8.0f32, 8.0f32)
+            || !arr4_in_range(drag, 0.0f32, 10.0f32)
+            || !arr2_in_range(ctrl, -1.0f32, 1.0f32)
+        {
+            fail veh_err("vehicles.Parts slot ${i} parameter out of valid range")
+        }
+    }
+}
+
+pub fn PartsComponent.from_json(v: std.json.Value) -> PartsComponent fails { VehiclesError } {
+    reject_unknown_keys(v, [
+        "count", "ids", "kind", "mounts", "axes", "up", "tuning", "extra",
+        "lift", "drag", "controls", "owner", "wind", "mask", "active", "activeSlots", "hold",
+    ], "vehicles.Parts")?
+    let p = PartsComponent.default()
+    if jget(v, "count") is .Some(x) { p.count = parse_u32_field(x, "count")? }
+    if jget(v, "ids") is .Some(x) { p.ids = parse_u32_vec(x, "ids")? }
+    if jget(v, "kind") is .Some(x) { p.kind = parse_u32_vec(x, "kind")? }
+    if jget(v, "mounts") is .Some(x) { p.mounts = parse_vec3_vec(x, "mounts")? }
+    if jget(v, "axes") is .Some(x) { p.axes = parse_vec3_vec(x, "axes")? }
+    if jget(v, "up") is .Some(x) { p.up = parse_vec3_vec(x, "up")? }
+    if jget(v, "tuning") is .Some(x) { p.tuning = parse_vec4_vec(x, "tuning")? }
+    if jget(v, "extra") is .Some(x) { p.extra = parse_vec4_vec(x, "extra")? }
+    if jget(v, "lift") is .Some(x) { p.lift = parse_vec4_vec(x, "lift")? }
+    if jget(v, "drag") is .Some(x) { p.drag = parse_vec4_vec(x, "drag")? }
+    if jget(v, "controls") is .Some(x) { p.controls = parse_vec2_vec(x, "controls")? }
+    if jget(v, "owner") is .Some(x) { p.owner = parse_u32_field(x, "owner")? }
+    if jget(v, "wind") is .Some(x) { p.wind = parse_vec3(x, "wind")? }
+    if jget(v, "mask") is .Some(x) { p.mask = parse_u32_field(x, "mask")? }
+    if jget(v, "active") is .Some(x) { p.active = parse_u32_field(x, "active")? }
+    if jget(v, "activeSlots") is .Some(x) { p.active_slots = parse_bool_vec(x, "activeSlots")? }
+    if jget(v, "hold") is .Some(x) { p.hold = parse_u32_field(x, "hold")? }
+    p
+}
+
+pub fn PartsComponent.to_json_norm0(p: PartsComponent) -> std.json.Value {
+    let o = JObj.new()
+    o.put("active", ju32(p.active))
+    if !p.active_slots.is_empty() { o.put("activeSlots", jbool_slice(p.active_slots.view_of())) }
+    o.put("axes", jvec3_slice_norm0(p.axes.view_of()))
+    o.put("controls", jvec2_slice_norm0(p.controls.view_of()))
+    o.put("count", ju32(p.count))
+    o.put("drag", jvec4_slice_norm0(p.drag.view_of()))
+    o.put("extra", jvec4_slice_norm0(p.extra.view_of()))
+    o.put("hold", ju32(p.hold))
+    o.put("ids", ju32_slice(p.ids.view_of()))
+    o.put("kind", ju32_slice(p.kind.view_of()))
+    o.put("lift", jvec4_slice_norm0(p.lift.view_of()))
+    o.put("mask", ju32(p.mask))
+    o.put("mounts", jvec3_slice_norm0(p.mounts.view_of()))
+    o.put("owner", ju32(p.owner))
+    o.put("tuning", jvec4_slice_norm0(p.tuning.view_of()))
+    o.put("up", jvec3_slice_norm0(p.up.view_of()))
+    o.put("wind", jvec3_norm0(p.wind))
+    o.build()
+}
+
+// ============================================================================
+// Entity Component 5: `vehicles.Road`
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RoadComponent {
+    pub grip: f32
+    pub rolling: f32
+    pub belt: [f32; 3]
+    pub reaction: bool
+    pub material: u32
+}
+
+pub fn RoadComponent.default() -> RoadComponent {
+    RoadComponent {
+        grip: 1.0f32
+        rolling: 0.015f32
+        belt: [0.0f32, 0.0f32, 0.0f32]
+        reaction: false
+        material: 0u32
+    }
+}
+
+pub fn RoadComponent.validate(r: RoadComponent) fails { VehiclesError } {
+    if !in_range_f32(r.grip, 0.0f32, 4.0f32)
+        || !in_range_f32(r.rolling, 0.0f32, 1.0f32)
+        || !arr3_in_range(r.belt, -150.0f32, 150.0f32)
+    {
+        fail veh_err("vehicles.Road grip [0,4], rolling [0,1], or belt [-150,150] out of range")
+    }
+}
+
+pub fn RoadComponent.from_json(v: std.json.Value) -> RoadComponent fails { VehiclesError } {
+    reject_unknown_keys(v, ["grip", "rolling", "belt", "reaction", "material"], "vehicles.Road")?
+    let r = RoadComponent.default()
+    if jget(v, "grip") is .Some(x) { r.grip = parse_f32_field(x, "grip")? }
+    if jget(v, "rolling") is .Some(x) { r.rolling = parse_f32_field(x, "rolling")? }
+    if jget(v, "belt") is .Some(x) { r.belt = parse_vec3(x, "belt")? }
+    if jget(v, "reaction") is .Some(x) { r.reaction = parse_bool_field(x, "reaction")? }
+    if jget(v, "material") is .Some(x) { r.material = parse_u32_field(x, "material")? }
+    r
+}
+
+pub fn RoadComponent.to_json_norm0(r: RoadComponent) -> std.json.Value {
+    let o = JObj.new()
+    o.put("belt", jvec3_norm0(r.belt))
+    o.put("grip", jf32_norm0(r.grip))
+    o.put("material", ju32(r.material))
+    o.put("reaction", jbool(r.reaction))
+    o.put("rolling", jf32_norm0(r.rolling))
+    o.build()
+}
+
+pub fn RoadComponent.to_json(r: RoadComponent) -> std.json.Value {
+    let o = JObj.new()
+    o.put("grip", jf32(r.grip))
+    o.put("rolling", jf32(r.rolling))
+    o.put("belt", jvec3(r.belt))
+    o.put("reaction", jbool(r.reaction))
+    o.put("material", ju32(r.material))
+    o.build()
+}

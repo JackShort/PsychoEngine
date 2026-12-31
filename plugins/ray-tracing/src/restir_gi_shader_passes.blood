@@ -1,0 +1,475 @@
+/// The second half of the shader for indirect light: shading and its passes.
+namespace pe_ray_tracing
+
+priv const WGSL_RESTIR_GI_PART_1: str = r#"fn gi_shade_hit(hit: GiRayHit, rng: ptr<function, u32>) -> vec3f {
+    let mat_cnt = max(gi_params.extra_cfg.z, 1u);
+    let mat = gi_mats[min(hit.mat_id, mat_cnt - 1u)];
+    var lo = mat.emissive_metal.rgb;
+    let sun_i = gi_params.sun_dir_intensity.w;
+    if sun_i > 0.0 {
+        let sdir = normalize(gi_params.sun_dir_intensity.xyz);
+        let ndl = max(dot(hit.norm, sdir), 0.0);
+        if ndl > 0.0 {
+            let sun_far = hit.pos + (sdir * 50.0);
+            if !gi_trace_occluded(hit.pos, hit.norm, sun_far) {
+                lo = lo + ((mat.albedo_rough.rgb * GIPT_INV_PI) * (sun_i * ndl));
+            }
+        }
+    }
+    // Optional 2nd diffuse bounce when max_bounces >= 2 and surface is non-emissive
+    if (gi_params.extra_cfg.x >= 2u) && (gi_luma(mat.emissive_metal.rgb) <= 1e-5) {
+        let u1 = gi_next_f32(rng);
+        let u2 = gi_next_f32(rng);
+        let b_smp = gi_sample_cosine_hemisphere(hit.norm, u1, u2);
+        let h2 = gi_trace_closest(hit.pos + (hit.norm * 1.5e-3), b_smp.xyz, 1e-4, 1e4);
+        if h2.hit && (dot(h2.norm, -b_smp.xyz) > 0.0) {
+            let mat2 = gi_mats[min(h2.mat_id, mat_cnt - 1u)];
+            var l2 = mat2.emissive_metal.rgb;
+            if sun_i > 0.0 {
+                let sdir = normalize(gi_params.sun_dir_intensity.xyz);
+                let ndl2 = max(dot(h2.norm, sdir), 0.0);
+                if (ndl2 > 0.0) && (!gi_trace_occluded(h2.pos, h2.norm, h2.pos + (sdir * 50.0))) {
+                    l2 = l2 + ((mat2.albedo_rough.rgb * GIPT_INV_PI) * (sun_i * ndl2));
+                }
+            }
+            // Cosine-weighted Lambertian: (albedo / pi) * cos / (cos / pi) = albedo
+            lo = lo + (mat.albedo_rough.rgb * l2);
+        }
+    }
+    return lo;
+}
+
+fn gi_eval_integrand(surf: GiPtSurface, xs: vec3f, lo: vec3f) -> vec3f {
+    let xv = surf.pos_depth.xyz;
+    let nv = surf.norm_rough.xyz;
+    let delta = xs - xv;
+    let dist = length(delta);
+    if dist <= 1e-4 {
+        return vec3f(0.0);
+    }
+    let wi = delta / dist;
+    let cos_v = max(dot(nv, wi), 0.0);
+    if cos_v <= 0.0 {
+        return vec3f(0.0);
+    }
+    let v_raw = gi_params.camera_pos_radius.xyz - xv;
+    let v_len = length(v_raw);
+    let v_dir = select(nv, v_raw / v_len, v_len > 1e-5);
+    let brdf = gi_eval_brdf(nv, v_dir, wi, surf.albedo_metal.rgb, surf.norm_rough.w, surf.albedo_metal.w);
+    return (brdf * lo) * cos_v;
+}
+
+fn gi_eval_target_pdf(surf: GiPtSurface, xs: vec3f, ns: vec3f, lo: vec3f) -> f32 {
+    let delta = surf.pos_depth.xyz - xs;
+    let dist = length(delta);
+    if dist <= 1e-4 {
+        return 0.0;
+    }
+    let cos_phi = dot(ns, delta / dist);
+    if cos_phi <= 1e-4 {
+        return 0.0;
+    }
+    return gi_luma(gi_eval_integrand(surf, xs, lo));
+}
+
+// Exact Jacobian determinant shift mapping: |J_{1->2}| = (cos(phi_2) / cos(phi_1)) * (d_1^2 / d_2^2)
+fn gi_shift_jacobian(x1: vec3f, x2: vec3f, xs: vec3f, ns: vec3f, j_max: f32) -> f32 {
+    let v1 = x1 - xs;
+    let v2 = x2 - xs;
+    let d1_sq = dot(v1, v1);
+    let d2_sq = dot(v2, v2);
+    if (d1_sq <= 1e-8) || (d2_sq <= 1e-8) {
+        return 0.0;
+    }
+    let d1 = sqrt(d1_sq);
+    let d2 = sqrt(d2_sq);
+    let cos_phi1 = dot(ns, v1 / d1);
+    let cos_phi2 = dot(ns, v2 / d2);
+    if (cos_phi1 <= 1e-4) || (cos_phi2 <= 1e-4) {
+        return 0.0;
+    }
+    let raw_j = (cos_phi2 / cos_phi1) * (d1_sq / d2_sq);
+    return clamp(raw_j, 0.0, j_max);
+}
+
+fn gi_geom_similar(a: GiPtSurface, b: GiPtSurface, check_id: bool) -> bool {
+    if (a.pos_depth.w <= 0.0) || (b.pos_depth.w <= 0.0) {
+        return false;
+    }
+    if dot(a.norm_rough.xyz, b.norm_rough.xyz) < gi_params.thresholds.x {
+        return false;
+    }
+    let plane_d = abs(dot(b.pos_depth.xyz - a.pos_depth.xyz, a.norm_rough.xyz));
+    if plane_d > gi_params.thresholds.y {
+        return false;
+    }
+    let rel_d = abs(b.pos_depth.w - a.pos_depth.w) / max(a.pos_depth.w, 0.1);
+    if rel_d > 0.25 {
+        return false;
+    }
+    if check_id {
+        let ida = bitcast<u32>(a.motion_id.z);
+        let idb = bitcast<u32>(b.motion_id.z);
+        if (ida != 0u) && (idb != 0u) && (ida != idb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: `restir_gi_initial` — 1-SPP BVH Indirect Bounce & Reservoir Init
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn restir_gi_initial(@builtin(global_invocation_id) gid: vec3u) {
+    let w = gi_params.screen_dims.x;
+    let h = gi_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let surf = gi_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        gi_res_out[idx] = gi_empty_reservoir();
+        gi_radiance_out[idx] = vec4f(0.0);
+        return;
+    }
+
+    var rng = gi_seed(gid.x, gid.y, gi_params.frame_cfg.x, 0x1101u + gi_params.extra_cfg.w);
+    let seed0 = rng;
+    let u1 = gi_next_f32(&rng);
+    let u2 = gi_next_f32(&rng);
+    let xv = surf.pos_depth.xyz;
+    let nv = surf.norm_rough.xyz;
+    let hemi = gi_sample_cosine_hemisphere(nv, u1, u2);
+    let wi = hemi.xyz;
+    let src_pdf = hemi.w;
+
+    let hit = gi_trace_closest(xv + (nv * 1.5e-3), wi, 1e-4, 1e4);
+    var res = gi_empty_reservoir();
+    res.M = 1u;
+    res.seed = seed0;
+    res.age = 0u;
+    res.sample.xv_nv = vec4f(xv, bitcast<f32>(gi_pack_oct(nv)));
+
+    var rad = vec3f(0.0);
+    if hit.hit && (dot(hit.norm, -wi) > 1e-4) {
+        let lo = gi_shade_hit(hit, &rng);
+        let f_val = gi_eval_integrand(surf, hit.pos, lo);
+        let p_hat = gi_luma(f_val);
+        var s_flags = GI_SAMPLE_FLAG_VALID;
+        if gi_params.extra_cfg.x >= 2u {
+            s_flags = s_flags | GI_SAMPLE_FLAG_BOUNCE2;
+        }
+        res.sample.xs_ns = vec4f(hit.pos, bitcast<f32>(gi_pack_oct(hit.norm)));
+        res.sample.lo_pdf = vec4f(lo, src_pdf);
+        res.sample.flags_meta = vec4u(s_flags, seed0, hit.mat_id, 0u);
+        res.target_pdf = p_hat;
+        if p_hat > 0.0 {
+            let w_ris = p_hat / max(src_pdf, 1e-6);
+            res.w_sum = w_ris;
+            res.W = w_ris / p_hat;
+            res.flags = GI_SAMPLE_FLAG_VALID;
+            rad = f_val * res.W;
+        }
+    }
+    gi_res_out[idx] = res;
+    gi_radiance_out[idx] = vec4f(rad, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: `restir_gi_temporal` — Reprojection, Jacobian Shift, Balance MIS
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn restir_gi_temporal(@builtin(global_invocation_id) gid: vec3u) {
+    let w = gi_params.screen_dims.x;
+    let h = gi_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let surf = gi_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        gi_res_out[idx] = gi_empty_reservoir();
+        return;
+    }
+
+    let curr = gi_res_out[idx];
+    let pflags = gi_params.frame_cfg.w;
+    if ((pflags & GIPT_FLAG_TEMPORAL_RESET) != 0u) || ((pflags & GIPT_FLAG_RAW_MC_ONLY) != 0u) {
+        return;
+    }
+
+    let prev_uv = surf.motion_id.xy;
+    if (prev_uv.x < 0.0) || (prev_uv.x >= 1.0) || (prev_uv.y < 0.0) || (prev_uv.y >= 1.0) {
+        return;
+    }
+    let px_prev = min(u32(prev_uv.x * f32(w)), w - 1u);
+    let py_prev = min(u32(prev_uv.y * f32(h)), h - 1u);
+    let prev_idx = (py_prev * w) + px_prev;
+    let prev_surf = gi_prev_gbuf[prev_idx];
+    if !gi_geom_similar(surf, prev_surf, true) {
+        return;
+    }
+
+    let prev_raw = gi_res_in[prev_idx];
+    if prev_raw.M == 0u {
+        return;
+    }
+    let m_max = clamp(gi_params.frame_cfg.y, 1u, 30u);
+    let m_curr = max(curr.M, 1u);
+    let m_prev = min(prev_raw.M, max(m_max - 1u, 1u));
+    let j_max = gi_params.thresholds.z;
+    var rng = gi_seed(gid.x, gid.y, gi_params.frame_cfg.x, 0x2202u + gi_params.extra_cfg.w);
+
+    var out = gi_empty_reservoir();
+    out.seed = curr.seed;
+    out.sample.xv_nv = vec4f(surf.pos_depth.xyz, bitcast<f32>(gi_pack_oct(surf.norm_rough.xyz)));
+
+    // 1. Canonical current sample with exact bi-directional Generalized Balance MIS
+    var w_curr = 0.0;
+    if (curr.W > 0.0) && (curr.target_pdf > 0.0) && ((curr.sample.flags_meta.x & GI_SAMPLE_FLAG_VALID) != 0u) {
+        let xs_c = curr.sample.xs_ns.xyz;
+        let ns_c = gi_unpack_oct(bitcast<u32>(curr.sample.xs_ns.w));
+        let lo_c = curr.sample.lo_pdf.xyz;
+        let j_c_to_p = gi_shift_jacobian(surf.pos_depth.xyz, prev_surf.pos_depth.xyz, xs_c, ns_c, j_max);
+        let p_prev_of_c = select(0.0, gi_eval_target_pdf(prev_surf, xs_c, ns_c, lo_c), j_c_to_p > 0.0);
+        let p0 = f32(m_curr) * curr.target_pdf;
+        let p1 = f32(m_prev) * p_prev_of_c * j_c_to_p;
+        let mis_c = p0 / max(p0 + p1, 1e-12);
+        w_curr = mis_c * curr.target_pdf * curr.W;
+        out.w_sum = w_curr;
+        out.sample = curr.sample;
+        out.target_pdf = curr.target_pdf;
+        out.age = 0u;
+        out.flags = curr.flags;
+    }
+
+    // 2. Reprojected temporal reservoir with exact Jacobian shift & Generalized Balance MIS
+    if (prev_raw.W > 0.0) && (prev_raw.target_pdf > 0.0) && ((prev_raw.sample.flags_meta.x & GI_SAMPLE_FLAG_VALID) != 0u) {
+        let xs_p = prev_raw.sample.xs_ns.xyz;
+        let ns_p = gi_unpack_oct(bitcast<u32>(prev_raw.sample.xs_ns.w));
+        let lo_p = prev_raw.sample.lo_pdf.xyz;
+        let j_p_to_c = gi_shift_jacobian(prev_raw.sample.xv_nv.xyz, surf.pos_depth.xyz, xs_p, ns_p, j_max);
+        let p_curr_of_p = select(0.0, gi_eval_target_pdf(surf, xs_p, ns_p, lo_p), j_p_to_c > 0.0);
+        if (p_curr_of_p > 0.0) && (j_p_to_c > 0.0) {
+            let p1 = f32(m_prev) * prev_raw.target_pdf;
+            let p0 = f32(m_curr) * p_curr_of_p * j_p_to_c;
+            let mis_p = p1 / max(p0 + p1, 1e-12);
+            let w_prev = mis_p * p_curr_of_p * j_p_to_c * prev_raw.W;
+            out.w_sum = out.w_sum + w_prev;
+            if (out.w_sum > 0.0) && ((gi_next_f32(&rng) * out.w_sum) < w_prev) {
+                out.sample = prev_raw.sample;
+                out.sample.xv_nv = vec4f(surf.pos_depth.xyz, bitcast<f32>(gi_pack_oct(surf.norm_rough.xyz)));
+                out.sample.flags_meta.x = out.sample.flags_meta.x | GI_SAMPLE_FLAG_TEMPORAL;
+                out.target_pdf = p_curr_of_p;
+                out.age = prev_raw.age + 1u;
+                out.flags = prev_raw.flags | GI_SAMPLE_FLAG_TEMPORAL;
+            }
+        }
+    }
+
+    out.M = min(m_curr + m_prev, m_max);
+    out.W = select(0.0, out.w_sum / out.target_pdf, (out.target_pdf > 1e-12) && (out.w_sum > 0.0));
+    gi_res_out[idx] = out;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: `restir_gi_spatial` — Disk Neighbor Reuse, Visibility Check, Output
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn restir_gi_spatial(@builtin(global_invocation_id) gid: vec3u) {
+    let w = gi_params.screen_dims.x;
+    let h = gi_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let surf = gi_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        gi_res_out[idx] = gi_empty_reservoir();
+        gi_radiance_out[idx] = vec4f(0.0);
+        return;
+    }
+
+    let curr = gi_res_in[idx];
+    let pflags = gi_params.frame_cfg.w;
+    let n_nb_req = clamp(gi_params.frame_cfg.z, 0u, 5u);
+    if ((pflags & GIPT_FLAG_RAW_MC_ONLY) != 0u) || (n_nb_req == 0u) {
+        gi_res_out[idx] = curr;
+        var raw_rad = vec3f(0.0);
+        if (curr.W > 0.0) && ((curr.sample.flags_meta.x & GI_SAMPLE_FLAG_VALID) != 0u) {
+            raw_rad = gi_eval_integrand(surf, curr.sample.xs_ns.xyz, curr.sample.lo_pdf.xyz) * curr.W;
+        }
+        gi_radiance_out[idx] = vec4f(raw_rad, f32(curr.M));
+        return;
+    }
+
+    let vis_check = (pflags & GIPT_FLAG_VIS_CHECK_SPATIAL) != 0u;
+    let radius_px = max(gi_params.camera_pos_radius.w, 1.0);
+    let j_max = gi_params.thresholds.z;
+    let m_max = clamp(gi_params.frame_cfg.y, 1u, 30u);
+    var rng = gi_seed(gid.x, gid.y, gi_params.frame_cfg.x, 0x3303u + gi_params.extra_cfg.w);
+
+    // Gather up to 5 geometrically similar disk neighbors
+    var nb_idx: array<u32, 5>;
+    var nb_cnt = 0u;
+    let base_angle = gi_next_f32(&rng) * GIPT_TAU;
+    for (var k = 0u; k < n_nb_req; k = k + 1u) {
+        let ang = base_angle + (f32(k) * (GIPT_TAU / f32(n_nb_req))) + ((gi_next_f32(&rng) - 0.5) * 0.5);
+        let rad_r = sqrt((f32(k) + 0.35 + (gi_next_f32(&rng) * 0.65)) / f32(n_nb_req)) * radius_px;
+        let ox = i32(round(cos(ang) * rad_r));
+        let oy = i32(round(sin(ang) * rad_r));
+        let nx = i32(gid.x) + ox;
+        let ny = i32(gid.y) + oy;
+        if (nx < 0) || (ny < 0) || (nx >= i32(w)) || (ny >= i32(h)) {
+            continue;
+        }
+        let n_id = (u32(ny) * w) + u32(nx);
+        if n_id == idx {
+            continue;
+        }
+        let nb_surf = gi_gbuf[n_id];
+        if !gi_geom_similar(surf, nb_surf, false) {
+            continue;
+        }
+        if gi_res_in[n_id].M == 0u {
+            continue;
+        }
+        nb_idx[nb_cnt] = n_id;
+        nb_cnt = nb_cnt + 1u;
+    }
+
+    if nb_cnt == 0u {
+        gi_res_out[idx] = curr;
+        var solo_rad = vec3f(0.0);
+        if (curr.W > 0.0) && ((curr.sample.flags_meta.x & GI_SAMPLE_FLAG_VALID) != 0u) {
+            solo_rad = gi_eval_integrand(surf, curr.sample.xs_ns.xyz, curr.sample.lo_pdf.xyz) * curr.W;
+        }
+        gi_radiance_out[idx] = vec4f(solo_rad, f32(curr.M));
+        return;
+    }
+
+    let inv_k = 1.0 / f32(nb_cnt);
+    let m_c = f32(max(curr.M, 1u));
+    let c_c = m_c * inv_k;
+    let curr_valid = (curr.W > 0.0) && (curr.target_pdf > 0.0) && ((curr.sample.flags_meta.x & GI_SAMPLE_FLAG_VALID) != 0u);
+    let xs_c = curr.sample.xs_ns.xyz;
+    let ns_c = gi_unpack_oct(bitcast<u32>(curr.sample.xs_ns.w));
+    let lo_c = curr.sample.lo_pdf.xyz;
+
+    var out = gi_empty_reservoir();
+    out.seed = curr.seed;
+    out.sample.xv_nv = vec4f(surf.pos_depth.xyz, bitcast<f32>(gi_pack_oct(surf.norm_rough.xyz)));
+
+    var m_c_mis = 0.0;
+    var m_total = curr.M;
+    for (var i = 0u; i < nb_cnt; i = i + 1u) {
+        let n_id = nb_idx[i];
+        let nb_surf = gi_gbuf[n_id];
+        let nb_res = gi_res_in[n_id];
+        let m_i = f32(nb_res.M);
+        m_total = m_total + nb_res.M;
+
+        // Forward shift: neighbor i -> canonical c (with optional visibility verification ray!)
+        if (nb_res.W > 0.0) && (nb_res.target_pdf > 0.0) && ((nb_res.sample.flags_meta.x & GI_SAMPLE_FLAG_VALID) != 0u) {
+            let xs_i = nb_res.sample.xs_ns.xyz;
+            let ns_i = gi_unpack_oct(bitcast<u32>(nb_res.sample.xs_ns.w));
+            let lo_i = nb_res.sample.lo_pdf.xyz;
+            let j_i_to_c = gi_shift_jacobian(nb_res.sample.xv_nv.xyz, surf.pos_depth.xyz, xs_i, ns_i, j_max);
+            var p_c_of_i = select(0.0, gi_eval_target_pdf(surf, xs_i, ns_i, lo_i), j_i_to_c > 0.0);
+            if (p_c_of_i > 0.0) && vis_check {
+                if gi_trace_occluded(surf.pos_depth.xyz, surf.norm_rough.xyz, xs_i) {
+                    p_c_of_i = 0.0;
+                }
+            }
+            if (p_c_of_i > 0.0) && (j_i_to_c > 0.0) {
+                let num_i = m_i * nb_res.target_pdf;
+                let den_i = num_i + ((c_c * p_c_of_i) * j_i_to_c);
+                let mis_i = (num_i / max(den_i, 1e-12)) * inv_k;
+                let w_i = ((mis_i * p_c_of_i) * j_i_to_c) * nb_res.W;
+                out.w_sum = out.w_sum + w_i;
+                if (out.w_sum > 0.0) && ((gi_next_f32(&rng) * out.w_sum) < w_i) {
+                    out.sample = nb_res.sample;
+                    out.sample.xv_nv = vec4f(surf.pos_depth.xyz, bitcast<f32>(gi_pack_oct(surf.norm_rough.xyz)));
+                    out.sample.flags_meta.x = out.sample.flags_meta.x | GI_SAMPLE_FLAG_SPATIAL | select(0u, GI_SAMPLE_FLAG_VIS_VERIFIED, vis_check);
+                    out.target_pdf = p_c_of_i;
+                    out.age = nb_res.age;
+                    out.flags = nb_res.flags | GI_SAMPLE_FLAG_SPATIAL;
+                }
+            }
+        }
+
+        // Inverse shift: canonical c -> neighbor i (for exact unbiased Defensive Pairwise MIS!)
+        if curr_valid {
+            let j_c_to_i = gi_shift_jacobian(surf.pos_depth.xyz, nb_surf.pos_depth.xyz, xs_c, ns_c, j_max);
+            var p_i_of_c = select(0.0, gi_eval_target_pdf(nb_surf, xs_c, ns_c, lo_c), j_c_to_i > 0.0);
+            if (p_i_of_c > 0.0) && vis_check {
+                if gi_trace_occluded(nb_surf.pos_depth.xyz, nb_surf.norm_rough.xyz, xs_c) {
+                    p_i_of_c = 0.0;
+                }
+            }
+            let b_c = c_c * curr.target_pdf;
+            let a_i = (m_i * p_i_of_c) * j_c_to_i;
+            m_c_mis = m_c_mis + ((b_c / max(b_c + a_i, 1e-12)) * inv_k);
+        }
+    }
+
+    // Stream canonical sample with accumulated Defensive Pairwise MIS weight
+    if curr_valid && (m_c_mis > 0.0) {
+        let w_c = (m_c_mis * curr.target_pdf) * curr.W;
+        out.w_sum = out.w_sum + w_c;
+        if (out.w_sum > 0.0) && ((gi_next_f32(&rng) * out.w_sum) < w_c) {
+            out.sample = curr.sample;
+            out.target_pdf = curr.target_pdf;
+            out.age = curr.age;
+            out.flags = curr.flags;
+        }
+    }
+
+    out.M = min(m_total, m_max * 6u);
+    out.W = select(0.0, out.w_sum / out.target_pdf, (out.target_pdf > 1e-12) && (out.w_sum > 0.0));
+    gi_res_out[idx] = out;
+
+    var final_rad = vec3f(0.0);
+    if (out.W > 0.0) && ((out.sample.flags_meta.x & GI_SAMPLE_FLAG_VALID) != 0u) {
+        final_rad = gi_eval_integrand(surf, out.sample.xs_ns.xyz, out.sample.lo_pdf.xyz) * out.W;
+    }
+    gi_radiance_out[idx] = vec4f(final_rad, f32(out.M));
+}
+
+// ---------------------------------------------------------------------------
+// Reference Pass: `restir_gi_reference` — Multi-SPP Unbiased Ground Truth
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn restir_gi_reference(@builtin(global_invocation_id) gid: vec3u) {
+    let w = gi_params.screen_dims.x;
+    let h = gi_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let surf = gi_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        gi_radiance_out[idx] = vec4f(0.0);
+        return;
+    }
+    let spp = max(gi_params.extra_cfg.y, 1u);
+    let xv = surf.pos_depth.xyz;
+    let nv = surf.norm_rough.xyz;
+    var acc = vec3f(0.0);
+    var rng = gi_seed(gid.x, gid.y, gi_params.frame_cfg.x, 0x7707u + gi_params.extra_cfg.w);
+    for (var s = 0u; s < spp; s = s + 1u) {
+        let u1 = gi_next_f32(&rng);
+        let u2 = gi_next_f32(&rng);
+        let hemi = gi_sample_cosine_hemisphere(nv, u1, u2);
+        let hit = gi_trace_closest(xv + (nv * 1.5e-3), hemi.xyz, 1e-4, 1e4);
+        if hit.hit && (dot(hit.norm, -hemi.xyz) > 1e-4) {
+            let lo = gi_shade_hit(hit, &rng);
+            let f_val = gi_eval_integrand(surf, hit.pos, lo);
+            acc = acc + (f_val / max(hemi.w, 1e-6));
+        }
+    }
+    gi_radiance_out[idx] = vec4f(acc / f32(spp), f32(spp));
+}
+"#

@@ -1,0 +1,400 @@
+/// The step of the water with the bodies in it, and its answers to other plugins.
+namespace pe_ocean
+
+priv fn bounded_to_water_sample(b: BoundedSurface) -> pe_plugin.WaterSurfaceSample {
+    pe_plugin.WaterSurfaceSample {
+        height: b.height
+        normal: b.normal
+        velocity: b.velocity
+        foam: b.foam
+        wake: b.wake
+        edge: b.edge
+        density: b.density
+        drag: b.drag
+        is_waterfall: b.kind is .Waterfall
+        kind: b.kind.code()
+    }
+}
+
+/// The water at a place for the body with this ID, or for anybody if it is empty (`pe_plugin.WaterField`).
+pub fn OceanState.water_for(
+    s: OceanState,
+    point: pe_math.Vec3,
+    seconds: f32,
+    body: str,
+    places: [Option<pe_plugin.DeckPlace>],
+) -> Option<pe_plugin.WaterSurfaceSample> {
+    if !point.is_finite() || !std.f32.is_finite(seconds) { return .None }
+    if s.compiled_hydrology.clipped_for(point, body, places) { return .None }
+
+    let xz = pe_math.Vec2.new(point.x, point.z)
+    let bounded_pool: Option<pe_plugin.WaterSurfaceSample> =
+        match s.compiled_hydrology.for_body_bounded(xz, seconds, body, places) {
+            .Some(bs) => .Some(bounded_to_water_sample(bs))
+            .None => .None
+        }
+    let fall: Option<pe_plugin.WaterSurfaceSample> =
+        match s.compiled_hydrology.fall(point, body, places) {
+            .Some(fs) => .Some(bounded_to_water_sample(fs))
+            .None => .None
+        }
+
+    let spectral: Option<pe_plugin.WaterSurfaceSample> = if s.spectral_active {
+        let (ws, _, wet, foam) = s.sample_spectral_raw(point.to_array())
+        if wet && !s.compiled_hydrology.clipped_for(pe_math.Vec3.new(point.x, ws.height, point.z), body, places) {
+            .Some(pe_plugin.WaterSurfaceSample {
+                height: ws.height
+                normal: pe_math.Vec3.from_array(ws.normal)
+                velocity: pe_math.Vec3.from_array(ws.velocity)
+                foam
+                wake: 0.0f32
+                edge: 1.0e6f32
+                density: s.spectral.density / 1000.0f32
+                drag: 2.5f32
+                is_waterfall: false
+                kind: WaterKind.Ocean.code()
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let pool: Option<pe_plugin.WaterSurfaceSample> = match bounded_pool {
+        .Some(b) => match spectral {
+            .Some(sp) => .Some(if b.height >= sp.height { b } else { sp })
+            .None => .Some(b)
+        }
+        .None => spectral
+    }
+
+    if fall is .Some(sheet) {
+        if pool is .Some(pooled) {
+            if point.y < pooled.height && pooled.height < sheet.height {
+                return .Some(pooled)
+            }
+        }
+        return .Some(sheet)
+    }
+
+    if pool is .Some(_) { return pool }
+
+    if !s.spectral_active && !s.compiled_hydrology.configured {
+        if s.compiled_hydrology.for_body(s.terrain_snapshot.view(), xz, seconds, body, places) is .Some(leg) {
+            return .Some(bounded_to_water_sample(leg))
+        }
+    }
+    .None
+}
+
+fn run_ocean_hydro_step(
+    step_frame: StepFrame,
+    world: HydroWorld,
+    mut hulls: pe_codec.SortedMap<HullEntry>,
+    mut pieces: pe_codec.SortedMap<PieceEntry>,
+    piece_parts: pe_codec.SortedMap<PiecePartsComponent>,
+    sea_v: [[f32; 4]],
+    basis: WaveModes,
+    trail: TrailState,
+    terrain: TerrainSurface,
+    hydro: CompiledHydrology,
+) -> (Vec<[f32; 4]>, Vec<str>, Vec<NamedWrench>) fails { OceanError } {
+    // Skip allocating & computing `trail.prepare()` when no active dipole can affect any hull/piece
+    // (e.g. single-hull ocean or zero active dipoles), preserving bit-identical behavior!
+    let need_pressure = false
+    let sole_hull_owner: Option<u64> = if hulls.len() == 1u64 && pieces.is_empty() {
+        match hulls.key_at(0u64) {
+            .Some(k) => .Some(owner_key(k.to_owned()))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    for pi in 0u64..trail.packets.len() {
+        let dp = trail.packets[pi]
+        if dp.impulse > 0.0f32 {
+            match sole_hull_owner {
+                .Some(so) => {
+                    if dp.owner != so { need_pressure = true; break }
+                }
+                .None => { need_pressure = true; break }
+            }
+        }
+    }
+    let pressure = if need_pressure { trail.prepare() } else { Vec.new<DipoleFactors>() }
+    let has_dry = !hydro.dry.is_empty()
+    hydro_solve(
+        step_frame,
+        world,
+        mut hulls,
+        mut pieces,
+        piece_parts,
+        |owner, center, radii| {
+            if pressure.is_empty() {
+                DipoleSet.empty()
+            } else {
+                trail.incident(owner, center, radii, pressure.view_of())
+            }
+        },
+        |mask, p| {
+            let contact = shelf_contact_at(sea_v, basis, terrain, p)
+            let surf = contact.sample
+            if contact.wet && (!has_dry || !hydro.clipped(pe_math.Vec3.new(p[0u64], surf.height, p[2u64]))) {
+                if !mask.is_empty() {
+                    trail.incoming(sea_v, mask, p[0u64], p[2u64], mut surf, contact.bottom, pressure.view_of())
+                }
+                surf
+            } else {
+                WaveSample {
+                    height: -100000.0f32
+                    normal: [0.0f32, 1.0f32, 0.0f32]
+                    velocity: [0.0f32, 0.0f32, 0.0f32]
+                }
+            }
+        },
+    )?
+}
+
+/// Solves the hulls and the pieces in the sea as it stands, keeps their rows for it, and answers with
+/// the force and the torque for each of their bodies. The bodies stay as they are.
+pub fn OceanState.push_hulls(mut s: OceanState, frame: StepFrame, bodies: HydroWorld) -> Vec<NamedWrench> fails { OceanError } {
+    let (rows, owners, wrenches) = run_ocean_hydro_step(
+        frame,
+        bodies,
+        mut s.hulls,
+        mut s.pieces,
+        s.piece_parts,
+        s.sea_packet.view_of(),
+        s.basis,
+        s.trail,
+        s.terrain_snapshot.view(),
+        s.compiled_hydrology,
+    )?
+    s.hull_packet = move rows
+    s.hull_owners = move owners
+    move wrenches
+}
+
+/// Puts the decks and the wakes where the bodies are now.
+pub fn OceanState.watch_bodies(mut s: OceanState, world: HydroWorld, tick: u32) {
+    let seconds = tick.to_f32() / SIM_HZ
+    s.compiled_hydrology.level = s.water_y
+    if !s.compiled_hydrology.dry_defs.view().is_empty() || !s.compiled_hydrology.dry.is_empty() {
+        s.compiled_hydrology.update_decks_ref(world)
+    }
+    if s.compiled_hydrology.configured || !s.compiled_hydrology.wakes.is_empty() {
+        s.compiled_hydrology.update_wakes_ref(s.terrain_snapshot.view(), world, seconds)
+    }
+}
+
+/// Forgets the ripples that are over: they last 20 ticks.
+pub fn OceanState.drop_old_ripples(mut s: OceanState, tick: u32) {
+    let n_imp = s.impulses.len()
+    if n_imp == 0u64 { return }
+    let w_idx: u64 = 0u64
+    let imp_m = s.impulses.items.slice_mut(0u64, n_imp)
+    for i in 0u64..n_imp {
+        let imp = imp_m[i]
+        let age = if tick >= imp.born_tick { tick - imp.born_tick } else { 0u32 }
+        if age < 20u32 {
+            if w_idx != i { imp_m[w_idx] = imp }
+            w_idx += 1u64
+        }
+    }
+    if w_idx != n_imp { s.impulses.truncate(w_idx) }
+}
+
+/// Starts the ripples that the settings name for this tick.
+pub fn OceanState.start_ripples(mut s: OceanState, tick: u32) {
+    let fxz = s.frame_xz()
+    for i in 0u64..s.config.view().ripples.len() {
+        let r = s.config.view().ripples[i]
+        if r.tick == tick && s.impulses.len() < MAX_SAFE_COUNT {
+            s.impulses.push(RippleImpulse {
+                point: [r.point[0u64] + fxz[0u64], r.point[1u64] + fxz[1u64]]
+                amplitude: r.amplitude
+                radius: r.radius
+                born_tick: tick
+            })
+        }
+    }
+}
+
+/// Lets the air of a script into the sea's rows, and makes the waves of the wind that comes out.
+pub fn OceanState.wind_to_waves(mut s: OceanState) {
+    let sea_len = s.sea_packet.len()
+    s.air.update(mut s.sea_packet.items.slice_mut(0u64, sea_len))
+    s.spectral.wind_dir = [s.sea_packet[1u64][0u64], s.sea_packet[1u64][1u64]]
+    s.spectral.wind_speed = s.sea_packet[0u64][2u64]
+    s.spectral.rain = s.sea_packet[5u64][3u64]
+    s.make_waves()
+}
+
+/// Rebuilds the waves and their rows in place. The spectrum is kept while its numbers are the same.
+pub fn OceanState.make_waves(mut s: OceanState) {
+    waves_prepare_into(s.sea_packet.view_of(), s.frame_xz(), mut s.basis)
+    let rows = s.modes_packet.edit()
+    waves_pack_modes_into(mut s.basis, mut rows[0u64])
+}
+
+/// Full physics + ocean simulation tick (`pre_physics` -> `world.step_all` -> `post_physics`).
+pub fn OceanState.step_world(
+    mut s: OceanState,
+    mut world: HydroWorld,
+    tick: u32,
+    dt: f32,
+    focus_xz: Option<[f32; 2]>,
+) fails { OceanError } {
+    s.tick = tick
+    s.watch_bodies(world, tick)
+
+    if s.spectral_active {
+        s.update_shores(world, focus_xz)
+
+        // Refresh rock world positions from physics if present
+        if !s.rocks.is_empty() {
+            let rkeys = s.rocks.keys_cloned()
+            for i in 0u64..rkeys.len() {
+                let rk = rkeys[i]
+                if world.bodies.get_view(rk) is .Some(b) {
+                    if s.rocks.get_cloned(rk) is .Some(entry) {
+                        let e2 = entry
+                        e2.position = b.translation
+                        let _ = s.rocks.insert(rk.clone(), e2)
+                    }
+                }
+            }
+        }
+
+        s.drop_old_ripples(tick)
+        s.start_ripples(tick)
+        s.rebuild_sea_packet()
+        s.wind_to_waves()
+
+        // Pre-physics hydrodynamic forces on hulls & pieces (zero clones!)
+        let step_frame = StepFrame { dt, gravity: [0.0f32, -GRAVITY, 0.0f32] }
+        let wrenches = s.push_hulls(step_frame, world)?
+        world.push_wrenches(wrenches.view_of(), dt)
+    }
+
+    // Integrate physics bodies
+    world.step_all(dt)
+
+    // Post-physics refresh & dipole trail emission
+    s.watch_bodies(world, tick)
+    if s.spectral_active {
+        let (owner_keys, owners) = hydro_refresh(mut s.hull_packet, world, s.hulls)
+        s.hull_owners = move owners
+        let hull_count = s.hull_packet.len() / 4u64
+        if s.sea_packet.len() >= SEA_HEADER_WORDS + hull_count * 4u64 && s.sea_packet[5u64][0u64].to_u64() == hull_count {
+            let spm = s.sea_packet.items.slice_mut(0u64, s.sea_packet.len())
+            let hp_v = s.hull_packet.view_of()
+            for i in 0u64..(hull_count * 4u64) {
+                spm[SEA_HEADER_WORDS + i] = hp_v[i]
+            }
+        } else {
+            s.rebuild_sea_packet()
+        }
+        s.trail.step(s.sea_packet.view_of(), s.tick, owner_keys.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WaterField Trait Implementation
+// ---------------------------------------------------------------------------
+
+impl pe_plugin.WaterField for OceanState {
+    fn sample(f: OceanState, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        f.water_for(point, seconds, "", [])
+    }
+
+    fn decks(f: OceanState) -> Vec<str> { f.compiled_hydrology.followed() }
+
+    fn sample_for_body(
+        f: OceanState, point: pe_math.Vec3, seconds: f32, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        f.water_for(point, seconds, body, places)
+    }
+
+    fn is_clipped(f: OceanState, point: pe_math.Vec3) -> bool {
+        f.compiled_hydrology.clipped(point)
+    }
+
+    fn is_clipped_for_body(f: OceanState, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>]) -> bool {
+        f.compiled_hydrology.clipped_for(point, body, places)
+    }
+
+    fn waterfall(f: OceanState, point: pe_math.Vec3) -> Option<pe_plugin.WaterSurfaceSample> {
+        pe_plugin.WaterField.waterfall_for_body(f, point, "", [])
+    }
+
+    fn waterfall_for_body(
+        f: OceanState, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        match f.compiled_hydrology.fall(point, body, places) {
+            .Some(fs) => .Some(bounded_to_water_sample(fs))
+            .None => .None
+        }
+    }
+
+    fn rest_height(f: OceanState, x: f32, z: f32) -> Option<f32> {
+        let best: Option<f32> = .None
+        if f.compiled_hydrology.configured {
+            best = f.compiled_hydrology.rest_height(f.terrain_snapshot.view(), x, z)
+        }
+        if f.spectral_active {
+            let h = f.spectral.level
+            let ground_ok = match f.terrain_snapshot.view().ground(x, z) {
+                .Some(g) => g < h
+                .None => true
+            }
+            if !f.compiled_hydrology.clipped(pe_math.Vec3.new(x, h, z)) && ground_ok {
+                best = match best {
+                    .Some(prev) => .Some(std.f32.max(prev, h))
+                    .None => .Some(h)
+                }
+            }
+        }
+        if !f.compiled_hydrology.configured && !f.spectral_active {
+            return f.compiled_hydrology.rest_height(f.terrain_snapshot.view(), x, z)
+        }
+        best
+    }
+
+    fn bank(f: OceanState, x: f32, z: f32) -> f32 {
+        if !f.compiled_hydrology.configured && !f.spectral_active {
+            return f.compiled_hydrology.bank(f.terrain_snapshot.view(), x, z)
+        }
+        let best = 1000.0f32
+        if f.compiled_hydrology.configured {
+            best = std.f32.min(best, f.compiled_hydrology.bank(f.terrain_snapshot.view(), x, z))
+        }
+        if f.spectral_active {
+            let h = f.spectral.level
+            if !f.compiled_hydrology.clipped(pe_math.Vec3.new(x, h, z)) {
+                let floor_v = f.terrain_snapshot.view().height(x, z)
+                best = std.f32.min(best, (floor_v - h - 0.06f32) * 2.8f32)
+            }
+        }
+        best
+    }
+
+    fn sand_fraction(f: OceanState, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+        if !f.compiled_hydrology.configured && !f.spectral_active {
+            return f.compiled_hydrology.sand_fraction(f.terrain_snapshot.view(), x, z, height, noise)
+        }
+        let best = 0.0f32
+        if f.compiled_hydrology.configured {
+            best = std.f32.max(best, f.compiled_hydrology.sand_fraction(f.terrain_snapshot.view(), x, z, height, noise))
+        }
+        if f.spectral_active {
+            let h = f.spectral.level
+            if !f.compiled_hydrology.clipped(pe_math.Vec3.new(x, h, z)) {
+                let tint = 1.0f32 - shelf_smooth(h + 0.04f32, h + 0.55f32, height + (noise - 0.48f32) * 0.28f32)
+                best = std.f32.max(best, tint)
+            }
+        }
+        best
+    }
+}

@@ -1,0 +1,632 @@
+/// The shaders that ask and train the radiance cache.
+namespace pe_ray_tracing
+
+// ---------------------------------------------------------------------------
+// Inline Portable WebGPU WGSL Compute Shaders (ZERO `shader_files.blood` diff)
+// ---------------------------------------------------------------------------
+
+/// Shared WGSL constants, structs, 8-level prime spatial hash grid, and activations.
+priv const WGSL_NRC_COMMON: str = r#"
+const NRC_TAU: f32 = 6.28318531;
+const NRC_HASH_LEVELS: u32 = 8u;
+const NRC_HASH_TABLE_MASK: u32 = 4095u;
+const NRC_HASH_LEVEL_FLOATS: u32 = 8192u;
+const NRC_OFF_W0: u32 = 0u;
+const NRC_OFF_B0: u32 = 1024u;
+const NRC_OFF_W1: u32 = 1056u;
+const NRC_OFF_B1: u32 = 2080u;
+const NRC_OFF_W2: u32 = 2112u;
+const NRC_OFF_B2: u32 = 2208u;
+const NRC_MLP_ACTIVE: u32 = 2211u;
+const NRC_MLP_PARAMS: u32 = 2240u;
+const NRC_HASH_OFFSET: u32 = 2240u;
+const NRC_TOTAL_PARAMS: u32 = 67776u;
+const NRC_GRAD_Q: f32 = 16384.0;
+const NRC_INV_GRAD_Q: f32 = 0.00006103515625;
+
+const NRC_FLAG_RELATIVE_L2: u32 = 1u;
+const NRC_FLAG_USE_GPU_COUNTER: u32 = 2u;
+const NRC_FLAG_QUICK_ADAPT: u32 = 4u;
+
+struct NrcParams {
+    dims_cfg: vec4u,
+    step_cfg: vec4u,
+    world_min_lr: vec4f,
+    world_inv_ema: vec4f,
+    adam_hp: vec4f,
+    bias_corr_cfg: vec4f,
+}
+
+struct NrcQuery {
+    pos_rough: vec4f,
+    norm_valid: vec4f,
+    dir_spread: vec4f,
+    albedo_metal: vec4f,
+}
+
+struct NrcTrainRecord {
+    pos_rough: vec4f,
+    norm_weight: vec4f,
+    dir_pad: vec4f,
+    albedo_metal: vec4f,
+    target_rad: vec4f,
+}
+
+fn nrc_level_res(lvl: u32) -> f32 {
+    if lvl == 0u { return 4.0; }
+    if lvl == 1u { return 6.56268; }
+    if lvl == 2u { return 10.7672; }
+    if lvl == 3u { return 17.6654; }
+    if lvl == 4u { return 28.9831; }
+    if lvl == 5u { return 47.5517; }
+    if lvl == 6u { return 78.0167; }
+    return 128.0;
+}
+
+fn nrc_hash3(ix: u32, iy: u32, iz: u32) -> u32 {
+    let hx = ix * 1u;
+    let hy = iy * 2654435761u;
+    let hz = iz * 805459861u;
+    return ((hx ^ hy) ^ hz) & NRC_HASH_TABLE_MASK;
+}
+
+fn nrc_softplus(z_in: f32) -> f32 {
+    let z = clamp(z_in, -16.0, 64.0);
+    return select(log(1.0 + exp(z)), z + log(1.0 + exp(-z)), z > 0.0);
+}
+
+fn nrc_sigmoid(z_in: f32) -> f32 {
+    let z = clamp(z_in, -16.0, 16.0);
+    return 1.0 / (1.0 + exp(-z));
+}
+
+fn nrc_quant_grad(g_in: f32) -> i32 {
+    let cg = clamp(g_in, -4.0, 4.0);
+    return i32(round(cg * NRC_GRAD_Q));
+}
+
+fn nrc_quant_grad_sum(g_in: f32) -> i32 {
+    let cg = clamp(g_in, -128.0, 128.0);
+    return i32(round(cg * NRC_GRAD_Q));
+}
+"#
+
+/// Portable WGSL compute shader for **NRC Batched Inference** (`3` storage buffers,
+/// workgroup-shared MLP weights `sh_mlp[2240]`, 8-level trilinear hash-grid encoding).
+priv const WGSL_NRC_INFER_BODY: str = r#"
+@group(0) @binding(0) var<uniform> nrc_params: NrcParams;
+@group(0) @binding(1) var<storage, read> nrc_ema_weights: array<f32>;
+@group(0) @binding(2) var<storage, read> nrc_queries: array<NrcQuery>;
+@group(0) @binding(3) var<storage, read_write> nrc_out_rad: array<vec4f>;
+
+var<workgroup> sh_mlp: array<f32, 2240>;
+
+@compute @workgroup_size(64, 1, 1)
+fn nrc_infer(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+) {
+    for (var k = lid.x; k < NRC_MLP_ACTIVE; k = k + 64u) {
+        sh_mlp[k] = nrc_ema_weights[k];
+    }
+    workgroupBarrier();
+
+    let q_idx = gid.x;
+    if q_idx >= nrc_params.dims_cfg.x {
+        return;
+    }
+    let q = nrc_queries[q_idx];
+    if q.norm_valid.w <= 0.0 {
+        nrc_out_rad[q_idx] = vec4f(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let p_norm = clamp(
+        (q.pos_rough.xyz - nrc_params.world_min_lr.xyz) * nrc_params.world_inv_ema.xyz,
+        vec3f(0.0),
+        vec3f(0.9999),
+    );
+
+    var x_in: array<f32, 32>;
+    for (var lvl = 0u; lvl < NRC_HASH_LEVELS; lvl = lvl + 1u) {
+        let res = nrc_level_res(lvl);
+        let sc = p_norm * res;
+        let fl = floor(sc);
+        let p0 = vec3u(fl);
+        let fr = sc - fl;
+        let ox0 = 1.0 - fr.x;
+        let oy0 = 1.0 - fr.y;
+        let oz0 = 1.0 - fr.z;
+        let l_base = NRC_HASH_OFFSET + (lvl * NRC_HASH_LEVEL_FLOATS);
+        var f0 = 0.0;
+        var f1 = 0.0;
+        for (var ci = 0u; ci < 8u; ci = ci + 1u) {
+            let dx = ci & 1u;
+            let dy = (ci >> 1u) & 1u;
+            let dz = (ci >> 2u) & 1u;
+            let wx = select(ox0, fr.x, dx != 0u);
+            let wy = select(oy0, fr.y, dy != 0u);
+            let wz = select(oz0, fr.z, dz != 0u);
+            let wt = (wx * wy) * wz;
+            let slot = nrc_hash3(p0.x + dx, p0.y + dy, p0.z + dz);
+            let addr = l_base + (slot * 2u);
+            f0 = f0 + (wt * nrc_ema_weights[addr]);
+            f1 = f1 + (wt * nrc_ema_weights[addr + 1u]);
+        }
+        x_in[lvl * 2u] = f0;
+        x_in[(lvl * 2u) + 1u] = f1;
+    }
+
+    x_in[16u] = q.norm_valid.x;
+    x_in[17u] = q.norm_valid.y;
+    x_in[18u] = q.norm_valid.z;
+    x_in[19u] = q.dir_spread.x;
+    x_in[20u] = q.dir_spread.y;
+    x_in[21u] = q.dir_spread.z;
+    x_in[22u] = clamp(q.pos_rough.w, 0.04, 1.0);
+    x_in[23u] = clamp(q.albedo_metal.x, 0.0, 1.0);
+    x_in[24u] = clamp(q.albedo_metal.y, 0.0, 1.0);
+    x_in[25u] = clamp(q.albedo_metal.z, 0.0, 1.0);
+    let ang = p_norm * NRC_TAU;
+    x_in[26u] = sin(ang.x);
+    x_in[27u] = cos(ang.x);
+    x_in[28u] = sin(ang.y);
+    x_in[29u] = cos(ang.y);
+    x_in[30u] = sin(ang.z);
+    x_in[31u] = cos(ang.z);
+
+    // Layer 0: 32 -> 32 ReLU (workgroup-shared weights, low-register loop for high AGX occupancy)
+    var h1: array<f32, 32>;
+    for (var o = 0u; o < 32u; o = o + 1u) {
+        var acc = sh_mlp[NRC_OFF_B0 + o];
+        let row = NRC_OFF_W0 + (o * 32u);
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            acc = acc + (sh_mlp[row + i] * x_in[i]);
+        }
+        h1[o] = max(acc, 0.0);
+    }
+
+    // Layer 1: 32 -> 32 ReLU
+    var h2: array<f32, 32>;
+    for (var o = 0u; o < 32u; o = o + 1u) {
+        var acc = sh_mlp[NRC_OFF_B1 + o];
+        let row = NRC_OFF_W1 + (o * 32u);
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            acc = acc + (sh_mlp[row + i] * h1[i]);
+        }
+        h2[o] = max(acc, 0.0);
+    }
+
+    // Layer 2: 32 -> 3 Softplus linear-HDR RGB
+    let max_rad = max(nrc_params.bias_corr_cfg.w, 1.0);
+    var rgb_out: array<f32, 3>;
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        var acc = sh_mlp[NRC_OFF_B2 + c];
+        let row = NRC_OFF_W2 + (c * 32u);
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            acc = acc + (sh_mlp[row + i] * h2[i]);
+        }
+        rgb_out[c] = min(nrc_softplus(acc), max_rad);
+    }
+
+    nrc_out_rad[q_idx] = vec4f(rgb_out[0u], rgb_out[1u], rgb_out[2u], 1.0);
+}
+"#
+
+/// Portable WGSL compute shader for **NRC Online Training** (`7` storage buffers,
+/// `nrc_reset_meta`, `nrc_train_backprop` with workgroup-reduced MLP gradients + trilinear
+/// hash-grid backprop, and `nrc_adam_step` with bias-corrected Adam + EMA update).
+priv const WGSL_NRC_TRAIN_BODY: str = r#"
+@group(0) @binding(0) var<uniform> nrc_params: NrcParams;
+@group(0) @binding(1) var<storage, read_write> nrc_weights: array<f32>;
+@group(0) @binding(2) var<storage, read_write> nrc_ema_weights: array<f32>;
+@group(0) @binding(3) var<storage, read_write> nrc_adam_m: array<f32>;
+@group(0) @binding(4) var<storage, read_write> nrc_adam_v: array<f32>;
+@group(0) @binding(5) var<storage, read_write> nrc_grad_q: array<atomic<i32>>;
+@group(0) @binding(6) var<storage, read_write> nrc_meta: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> nrc_records: array<NrcTrainRecord>;
+
+var<workgroup> sh_buf: array<f32, 2240>;
+
+@compute @workgroup_size(1, 1, 1)
+fn nrc_reset_meta() {
+    atomicStore(&nrc_meta[0u], 0u);
+    atomicStore(&nrc_meta[1u], 0u);
+    atomicStore(&nrc_meta[2u], 0u);
+    atomicStore(&nrc_meta[3u], 0u);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn nrc_train_backprop(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+) {
+    let lane = lid.x;
+    for (var k = lane; k < NRC_MLP_ACTIVE; k = k + 32u) {
+        sh_buf[k] = nrc_weights[k];
+    }
+    workgroupBarrier();
+
+    let flags = nrc_params.dims_cfg.w;
+    let cap = max(nrc_params.step_cfg.z, 1u);
+    let total_recs = select(
+        min(nrc_params.dims_cfg.x, cap),
+        min(atomicLoad(&nrc_meta[0u]), cap),
+        (flags & NRC_FLAG_USE_GPU_COUNTER) != 0u,
+    );
+    let stride = max(nrc_params.dims_cfg.z, 1u);
+    let rec_idx = nrc_params.dims_cfg.y + (gid.x * stride);
+
+    var x_in: array<f32, 32>;
+    var h1: array<f32, 32>;
+    var h2: array<f32, 32>;
+    var dz3: array<f32, 3>;
+    var dz2: array<f32, 32>;
+    var dz1: array<f32, 32>;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        x_in[i] = 0.0;
+        h1[i] = 0.0;
+        h2[i] = 0.0;
+        dz2[i] = 0.0;
+        dz1[i] = 0.0;
+    }
+    dz3[0u] = 0.0;
+    dz3[1u] = 0.0;
+    dz3[2u] = 0.0;
+
+    if rec_idx < total_recs {
+        let rec = nrc_records[rec_idx];
+        if (rec.norm_weight.w > 0.0) && (rec.target_rad.w > 0.0) {
+            let p_norm = clamp(
+                (rec.pos_rough.xyz - nrc_params.world_min_lr.xyz) * nrc_params.world_inv_ema.xyz,
+                vec3f(0.0),
+                vec3f(0.9999),
+            );
+
+            for (var lvl = 0u; lvl < NRC_HASH_LEVELS; lvl = lvl + 1u) {
+                let res = nrc_level_res(lvl);
+                let sc = p_norm * res;
+                let fl = floor(sc);
+                let p0 = vec3u(fl);
+                let fr = sc - fl;
+                let ox0 = 1.0 - fr.x;
+                let oy0 = 1.0 - fr.y;
+                let oz0 = 1.0 - fr.z;
+                let l_base = NRC_HASH_OFFSET + (lvl * NRC_HASH_LEVEL_FLOATS);
+                var f0 = 0.0;
+                var f1 = 0.0;
+                for (var ci = 0u; ci < 8u; ci = ci + 1u) {
+                    let dx = ci & 1u;
+                    let dy = (ci >> 1u) & 1u;
+                    let dz = (ci >> 2u) & 1u;
+                    let wx = select(ox0, fr.x, dx != 0u);
+                    let wy = select(oy0, fr.y, dy != 0u);
+                    let wz = select(oz0, fr.z, dz != 0u);
+                    let wt = (wx * wy) * wz;
+                    let slot = nrc_hash3(p0.x + dx, p0.y + dy, p0.z + dz);
+                    let addr = l_base + (slot * 2u);
+                    f0 = f0 + (wt * nrc_weights[addr]);
+                    f1 = f1 + (wt * nrc_weights[addr + 1u]);
+                }
+                x_in[lvl * 2u] = f0;
+                x_in[(lvl * 2u) + 1u] = f1;
+            }
+
+            x_in[16u] = rec.norm_weight.x;
+            x_in[17u] = rec.norm_weight.y;
+            x_in[18u] = rec.norm_weight.z;
+            x_in[19u] = rec.dir_pad.x;
+            x_in[20u] = rec.dir_pad.y;
+            x_in[21u] = rec.dir_pad.z;
+            x_in[22u] = clamp(rec.pos_rough.w, 0.04, 1.0);
+            x_in[23u] = clamp(rec.albedo_metal.x, 0.0, 1.0);
+            x_in[24u] = clamp(rec.albedo_metal.y, 0.0, 1.0);
+            x_in[25u] = clamp(rec.albedo_metal.z, 0.0, 1.0);
+            let ang = p_norm * NRC_TAU;
+            x_in[26u] = sin(ang.x);
+            x_in[27u] = cos(ang.x);
+            x_in[28u] = sin(ang.y);
+            x_in[29u] = cos(ang.y);
+            x_in[30u] = sin(ang.z);
+            x_in[31u] = cos(ang.z);
+
+            // Forward Layer 0
+            for (var o = 0u; o < 32u; o = o + 1u) {
+                var acc = sh_buf[NRC_OFF_B0 + o];
+                let row = NRC_OFF_W0 + (o * 32u);
+                for (var i = 0u; i < 32u; i = i + 1u) {
+                    acc = acc + (sh_buf[row + i] * x_in[i]);
+                }
+                h1[o] = max(acc, 0.0);
+            }
+
+            // Forward Layer 1
+            for (var o = 0u; o < 32u; o = o + 1u) {
+                var acc = sh_buf[NRC_OFF_B1 + o];
+                let row = NRC_OFF_W1 + (o * 32u);
+                for (var i = 0u; i < 32u; i = i + 1u) {
+                    acc = acc + (sh_buf[row + i] * h1[i]);
+                }
+                h2[o] = max(acc, 0.0);
+            }
+
+            // Forward Layer 2 + Loss derivative
+            let max_rad = max(nrc_params.bias_corr_cfg.w, 1.0);
+            let rel_eps = max(nrc_params.bias_corr_cfg.z, 1.0e-4);
+            let use_rel = (flags & NRC_FLAG_RELATIVE_L2) != 0u;
+            let sw = clamp(rec.norm_weight.w, 0.0, 4.0);
+            var tgt: array<f32, 3>;
+            tgt[0u] = clamp(max(rec.target_rad.x, 0.0), 0.0, max_rad);
+            tgt[1u] = clamp(max(rec.target_rad.y, 0.0), 0.0, max_rad);
+            tgt[2u] = clamp(max(rec.target_rad.z, 0.0), 0.0, max_rad);
+
+            for (var c = 0u; c < 3u; c = c + 1u) {
+                var acc = sh_buf[NRC_OFF_B2 + c];
+                let row = NRC_OFF_W2 + (c * 32u);
+                for (var i = 0u; i < 32u; i = i + 1u) {
+                    acc = acc + (sh_buf[row + i] * h2[i]);
+                }
+                let pred = min(nrc_softplus(acc), max_rad);
+                let err = pred - tgt[c];
+                let denom = select(1.0, (pred * pred) + rel_eps, use_rel);
+                let dl_dy = (err / denom) * sw;
+                dz3[c] = clamp(dl_dy * nrc_sigmoid(acc), -4.0, 4.0);
+            }
+
+            // Backprop into h2
+            for (var k = 0u; k < 32u; k = k + 1u) {
+                let g = ((sh_buf[NRC_OFF_W2 + k] * dz3[0u])
+                    + (sh_buf[(NRC_OFF_W2 + 32u) + k] * dz3[1u]))
+                    + (sh_buf[(NRC_OFF_W2 + 64u) + k] * dz3[2u]);
+                dz2[k] = select(0.0, g, h2[k] > 0.0);
+            }
+
+            // Backprop into h1
+            for (var j = 0u; j < 32u; j = j + 1u) {
+                var g = 0.0;
+                for (var k = 0u; k < 32u; k = k + 1u) {
+                    g = g + (sh_buf[(NRC_OFF_W1 + (k * 32u)) + j] * dz2[k]);
+                }
+                dz1[j] = select(0.0, g, h1[j] > 0.0);
+            }
+
+            // Backprop directly into 8-level trilinear hash-grid table (no extra dx_hash[16] register array!)
+            for (var lvl = 0u; lvl < NRC_HASH_LEVELS; lvl = lvl + 1u) {
+                let f0_idx = lvl * 2u;
+                let f1_idx = f0_idx + 1u;
+                var g0 = 0.0;
+                var g1 = 0.0;
+                for (var j = 0u; j < 32u; j = j + 1u) {
+                    let dzj = dz1[j];
+                    let w_base = NRC_OFF_W0 + (j * 32u);
+                    g0 = g0 + (sh_buf[w_base + f0_idx] * dzj);
+                    g1 = g1 + (sh_buf[w_base + f1_idx] * dzj);
+                }
+                if (abs(g0) <= 1.0e-5) && (abs(g1) <= 1.0e-5) {
+                    continue;
+                }
+                let res = nrc_level_res(lvl);
+                let sc = p_norm * res;
+                let fl = floor(sc);
+                let p0 = vec3u(fl);
+                let fr = sc - fl;
+                let ox0 = 1.0 - fr.x;
+                let oy0 = 1.0 - fr.y;
+                let oz0 = 1.0 - fr.z;
+                let l_base = NRC_HASH_OFFSET + (lvl * NRC_HASH_LEVEL_FLOATS);
+                for (var ci = 0u; ci < 8u; ci = ci + 1u) {
+                    let dx = ci & 1u;
+                    let dy = (ci >> 1u) & 1u;
+                    let dz = (ci >> 2u) & 1u;
+                    let wx = select(ox0, fr.x, dx != 0u);
+                    let wy = select(oy0, fr.y, dy != 0u);
+                    let wz = select(oz0, fr.z, dz != 0u);
+                    let wt = (wx * wy) * wz;
+                    if wt <= 1.0e-4 {
+                        continue;
+                    }
+                    let slot = nrc_hash3(p0.x + dx, p0.y + dy, p0.z + dz);
+                    let addr = l_base + (slot * 2u);
+                    let q0 = nrc_quant_grad(g0 * wt);
+                    let q1 = nrc_quant_grad(g1 * wt);
+                    if q0 != 0 { atomicAdd(&nrc_grad_q[addr], q0); }
+                    if q1 != 0 { atomicAdd(&nrc_grad_q[addr + 1u], q1); }
+                }
+            }
+        }
+    }
+
+    // Done reading MLP weights from sh_buf — reuse sh_buf for zero-atomic FMA GEMM reduction!
+    // Padded stride 33 eliminates 32-bank threadgroup conflicts on Apple Silicon AGX.
+    workgroupBarrier();
+
+    // Phase 1: Layer 2 (W2: 3x32, b2: 3) — zero shared atomics, pure FMA
+    let s_off = lane * 33u;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        sh_buf[s_off + i] = h2[i];
+    }
+    sh_buf[1056u + (lane * 3u)] = dz3[0u];
+    sh_buf[(1056u + (lane * 3u)) + 1u] = dz3[1u];
+    sh_buf[(1056u + (lane * 3u)) + 2u] = dz3[2u];
+    workgroupBarrier();
+
+    var w2_0 = 0.0;
+    var w2_1 = 0.0;
+    var w2_2 = 0.0;
+    for (var s = 0u; s < 32u; s = s + 1u) {
+        let hs = sh_buf[(s * 33u) + lane];
+        let d_base = 1056u + (s * 3u);
+        w2_0 = w2_0 + (sh_buf[d_base] * hs);
+        w2_1 = w2_1 + (sh_buf[d_base + 1u] * hs);
+        w2_2 = w2_2 + (sh_buf[d_base + 2u] * hs);
+    }
+    let qw2_0 = nrc_quant_grad_sum(w2_0);
+    let qw2_1 = nrc_quant_grad_sum(w2_1);
+    let qw2_2 = nrc_quant_grad_sum(w2_2);
+    if qw2_0 != 0 { atomicAdd(&nrc_grad_q[NRC_OFF_W2 + lane], qw2_0); }
+    if qw2_1 != 0 { atomicAdd(&nrc_grad_q[(NRC_OFF_W2 + 32u) + lane], qw2_1); }
+    if qw2_2 != 0 { atomicAdd(&nrc_grad_q[(NRC_OFF_W2 + 64u) + lane], qw2_2); }
+    if lane < 3u {
+        var db2 = 0.0;
+        for (var s = 0u; s < 32u; s = s + 1u) {
+            db2 = db2 + sh_buf[(1056u + (s * 3u)) + lane];
+        }
+        let qb2 = nrc_quant_grad_sum(db2);
+        if qb2 != 0 { atomicAdd(&nrc_grad_q[NRC_OFF_B2 + lane], qb2); }
+    }
+    workgroupBarrier();
+
+    // Phase 2: Layer 1 (W1: 32x32, b1: 32) — thread `lane` computes full row `o = lane` in pure FMA!
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        sh_buf[s_off + i] = h1[i];
+        sh_buf[(1056u + s_off) + i] = dz2[i];
+    }
+    workgroupBarrier();
+
+    var db1 = 0.0;
+    for (var s = 0u; s < 32u; s = s + 1u) {
+        db1 = db1 + sh_buf[(1056u + (s * 33u)) + lane];
+    }
+    let qb1 = nrc_quant_grad_sum(db1);
+    if qb1 != 0 { atomicAdd(&nrc_grad_q[NRC_OFF_B1 + lane], qb1); }
+
+    let w1_row = NRC_OFF_W1 + (lane * 32u);
+    for (var i = 0u; i < 32u; i = i + 4u) {
+        var dw_0 = 0.0;
+        var dw_1 = 0.0;
+        var dw_2 = 0.0;
+        var dw_3 = 0.0;
+        for (var s = 0u; s < 32u; s = s + 1u) {
+            let so = s * 33u;
+            let ds = sh_buf[(1056u + so) + lane];
+            let ab = so + i;
+            dw_0 = dw_0 + (ds * sh_buf[ab]);
+            dw_1 = dw_1 + (ds * sh_buf[ab + 1u]);
+            dw_2 = dw_2 + (ds * sh_buf[ab + 2u]);
+            dw_3 = dw_3 + (ds * sh_buf[ab + 3u]);
+        }
+        let q0 = nrc_quant_grad_sum(dw_0);
+        let q1 = nrc_quant_grad_sum(dw_1);
+        let q2 = nrc_quant_grad_sum(dw_2);
+        let q3 = nrc_quant_grad_sum(dw_3);
+        if q0 != 0 { atomicAdd(&nrc_grad_q[w1_row + i], q0); }
+        if q1 != 0 { atomicAdd(&nrc_grad_q[(w1_row + i) + 1u], q1); }
+        if q2 != 0 { atomicAdd(&nrc_grad_q[(w1_row + i) + 2u], q2); }
+        if q3 != 0 { atomicAdd(&nrc_grad_q[(w1_row + i) + 3u], q3); }
+    }
+    workgroupBarrier();
+
+    // Phase 3: Layer 0 (W0: 32x32, b0: 32) — thread `lane` computes full row `o = lane` in pure FMA!
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        sh_buf[s_off + i] = x_in[i];
+        sh_buf[(1056u + s_off) + i] = dz1[i];
+    }
+    workgroupBarrier();
+
+    var db0 = 0.0;
+    for (var s = 0u; s < 32u; s = s + 1u) {
+        db0 = db0 + sh_buf[(1056u + (s * 33u)) + lane];
+    }
+    let qb0 = nrc_quant_grad_sum(db0);
+    if qb0 != 0 { atomicAdd(&nrc_grad_q[NRC_OFF_B0 + lane], qb0); }
+
+    let w0_row = NRC_OFF_W0 + (lane * 32u);
+    for (var i = 0u; i < 32u; i = i + 4u) {
+        var dw_0 = 0.0;
+        var dw_1 = 0.0;
+        var dw_2 = 0.0;
+        var dw_3 = 0.0;
+        for (var s = 0u; s < 32u; s = s + 1u) {
+            let so = s * 33u;
+            let ds = sh_buf[(1056u + so) + lane];
+            let ab = so + i;
+            dw_0 = dw_0 + (ds * sh_buf[ab]);
+            dw_1 = dw_1 + (ds * sh_buf[ab + 1u]);
+            dw_2 = dw_2 + (ds * sh_buf[ab + 2u]);
+            dw_3 = dw_3 + (ds * sh_buf[ab + 3u]);
+        }
+        let q0 = nrc_quant_grad_sum(dw_0);
+        let q1 = nrc_quant_grad_sum(dw_1);
+        let q2 = nrc_quant_grad_sum(dw_2);
+        let q3 = nrc_quant_grad_sum(dw_3);
+        if q0 != 0 { atomicAdd(&nrc_grad_q[w0_row + i], q0); }
+        if q1 != 0 { atomicAdd(&nrc_grad_q[(w0_row + i) + 1u], q1); }
+        if q2 != 0 { atomicAdd(&nrc_grad_q[(w0_row + i) + 2u], q2); }
+        if q3 != 0 { atomicAdd(&nrc_grad_q[(w0_row + i) + 3u], q3); }
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn nrc_adam_step(@builtin(global_invocation_id) gid: vec3u) {
+    let base_idx = gid.x * 4u;
+    if base_idx >= NRC_TOTAL_PARAMS {
+        return;
+    }
+
+    let flags = nrc_params.dims_cfg.w;
+    let cap = max(nrc_params.step_cfg.z, 1u);
+    let total_recs = select(
+        min(nrc_params.dims_cfg.x, cap),
+        min(atomicLoad(&nrc_meta[0u]), cap),
+        (flags & NRC_FLAG_USE_GPU_COUNTER) != 0u,
+    );
+    let stride = max(nrc_params.dims_cfg.z, 1u);
+    let eff_batch = max((total_recs + stride - 1u) / stride, 1u);
+    let inv_batch = 1.0 / f32(eff_batch);
+    let inv_sqrt_batch = 1.0 / sqrt(f32(eff_batch));
+    let ema_beta = clamp(nrc_params.world_inv_ema.w, 0.0, 0.999);
+    let one_m_ema = 1.0 - ema_beta;
+    let b1 = nrc_params.adam_hp.x;
+    let b2 = nrc_params.adam_hp.y;
+    let eps = max(nrc_params.adam_hp.z, 1.0e-8);
+    let w_decay = nrc_params.adam_hp.w;
+    let inv_bc1 = nrc_params.bias_corr_cfg.x;
+    let inv_bc2 = nrc_params.bias_corr_cfg.y;
+    let lr = nrc_params.world_min_lr.w;
+
+    for (var lane = 0u; lane < 4u; lane = lane + 1u) {
+        let idx = base_idx + lane;
+        if idx >= NRC_TOTAL_PARAMS {
+            continue;
+        }
+        let raw_q = atomicExchange(&nrc_grad_q[idx], 0);
+        if (total_recs == 0u) || ((idx >= NRC_MLP_ACTIVE) && (idx < NRC_MLP_PARAMS)) {
+            continue;
+        }
+
+        let is_mlp = idx < NRC_MLP_PARAMS;
+        let w_old = nrc_weights[idx];
+
+        if (!is_mlp) && (raw_q == 0) {
+            let ema_old = nrc_ema_weights[idx];
+            let diff = w_old - ema_old;
+            if abs(diff) > 1.0e-6 {
+                nrc_ema_weights[idx] = ema_old + (one_m_ema * diff);
+            }
+            continue;
+        }
+
+        let inv_norm = select(inv_sqrt_batch, inv_batch, is_mlp);
+        var grad = (f32(raw_q) * NRC_INV_GRAD_Q) * inv_norm;
+        if is_mlp {
+            grad = grad + (w_decay * w_old);
+        }
+        grad = clamp(grad, -10.0, 10.0);
+
+        let m_new = (b1 * nrc_adam_m[idx]) + ((1.0 - b1) * grad);
+        let v_new = (b2 * nrc_adam_v[idx]) + ((1.0 - b2) * (grad * grad));
+        nrc_adam_m[idx] = m_new;
+        nrc_adam_v[idx] = v_new;
+
+        let m_hat = m_new * inv_bc1;
+        let v_hat = max(v_new * inv_bc2, 0.0);
+        let delta = (lr * m_hat) / (sqrt(v_hat) + eps);
+        let w_lim = select(4.0, 8.0, is_mlp);
+        let w_new = clamp(w_old - delta, -w_lim, w_lim);
+        nrc_weights[idx] = w_new;
+
+        let ema_old = nrc_ema_weights[idx];
+        nrc_ema_weights[idx] = ema_old + (one_m_ema * (w_new - ema_old));
+    }
+}
+"#

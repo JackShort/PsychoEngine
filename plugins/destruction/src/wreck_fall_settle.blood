@@ -1,0 +1,476 @@
+/// The weight of a field and the settling of connected wrecks.
+namespace pe_destruction
+
+// ============================================================================
+// Spatial field evaluation (`field_weight`)
+// ============================================================================
+
+@deterministic
+priv fn segment_point_distance(a: [f32; 3], b: [f32; 3], p: [f32; 3]) -> f32 {
+    let abx = b[0u64] - a[0u64]
+    let aby = b[1u64] - a[1u64]
+    let abz = b[2u64] - a[2u64]
+    let l2 = abx * abx + aby * aby + abz * abz
+    if l2 < 1.0e-10f32 {
+        let dx = p[0u64] - a[0u64]
+        let dy = p[1u64] - a[1u64]
+        let dz = p[2u64] - a[2u64]
+        return std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    }
+    let t = pe_math.f32_clamp(((p[0u64] - a[0u64]) * abx + (p[1u64] - a[1u64]) * aby + (p[2u64] - a[2u64]) * abz) / l2, 0.0f32, 1.0f32)
+    let cx = a[0u64] + abx * t - p[0u64]
+    let cy = a[1u64] + aby * t - p[1u64]
+    let cz = a[2u64] + abz * t - p[2u64]
+    std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+}
+
+@deterministic
+pub fn wreck_field_weight(field: WreckField, p: [f32; 3]) -> f32 {
+    let o = field.point
+    let dx = p[0u64] - o[0u64]
+    let dy = p[1u64] - o[1u64]
+    let dz = p[2u64] - o[2u64]
+    let e = field.extent
+    let r = match field.shape {
+        .Uniform => 0.0f32
+        .Sphere => {
+            if e[0u64] <= 1.0e-5f32 { return 0.0f32 }
+            std.f32.sqrt(dx * dx + dy * dy + dz * dz) / e[0u64]
+        }
+        .Box => {
+            if e[0u64] <= 1.0e-5f32 || e[1u64] <= 1.0e-5f32 || e[2u64] <= 1.0e-5f32 { return 0.0f32 }
+            pe_math.f32_max(
+                std.f32.abs(dx / e[0u64]),
+                pe_math.f32_max(std.f32.abs(dy / e[1u64]), std.f32.abs(dz / e[2u64])),
+            )
+        }
+        .Slab => {
+            let l2 = e[0u64] * e[0u64] + e[1u64] * e[1u64] + e[2u64] * e[2u64]
+            if l2 <= 1.0e-10f32 { return 0.0f32 }
+            std.f32.abs(dx * e[0u64] + dy * e[1u64] + dz * e[2u64]) / l2
+        }
+        .Cylinder => {
+            if e[0u64] <= 1.0e-5f32 || e[1u64] <= 1.0e-5f32 { return 0.0f32 }
+            pe_math.f32_max(std.f32.sqrt(dx * dx + dz * dz) / e[0u64], std.f32.abs(dy / e[1u64]))
+        }
+        .Ray => {
+            if e[0u64] <= 1.0e-5f32 { return 0.0f32 }
+            let to = field.to ?? o
+            segment_point_distance(o, to, p) / e[0u64]
+        }
+    }
+    if r > 1.0f32 { return 0.0f32 }
+    match field.falloff {
+        .None => 1.0f32
+        .Linear => pe_math.f32_max(1.0f32 - r, 1.0e-3f32)
+        .Quadratic => {
+            let u = 1.0f32 - r
+            pe_math.f32_max(u * u, 1.0e-3f32)
+        }
+    }
+}
+
+// ============================================================================
+// Wrecks high-level simulation methods
+// ============================================================================
+
+priv struct LumpHit {
+    pub speed: f32
+    pub normal: [f32; 3]
+    pub point: [f32; 3]
+    pub on: Option<str>
+}
+
+priv fn wreck_crush_speed(t: WreckTable, part: u64) -> f32 {
+    WRECK_CRUSHES_SPEED * (1.35f32 - 0.6f32 * t.part_matter(part).brittleness)
+}
+
+/// Keep the deepest new trapped contact separately from hard impacts.
+/// Resolving an overlap can take a large impulse at low closing speed.
+priv fn wreck_trapped<B: WreckBodies>(bodies: B, touches: [WreckTouch]) -> pe_codec.SortedMap<u64> {
+    let out = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..touches.len() {
+        let e = touches[i]
+        if !e.began || e.penetration <= 0.0f32 || e.impulse <= 0.0f32 || e.compound_a == e.compound_b { continue }
+        let single = if e.compound_a { e.b.clone() } else { e.a.clone() }
+        let compound = if e.compound_a { e.a.clone() } else { e.b.clone() }
+        let .Some(owner) = WreckBodies.owner_of(bodies, single) else { continue }
+        if owner == compound || WreckBodies.owner_of(bodies, compound) != .Some(owner) { continue }
+        if out.get_view(single) is .Some(old) && touches[old].penetration >= e.penetration { continue }
+        let _ = out.insert(move single, i)
+    }
+    out
+}
+
+/// The hardest contact of every lump that has a body.
+priv fn collect_lump_hits<B: WreckBodies>(bodies: B, touches: [WreckTouch]) -> pe_codec.SortedMap<LumpHit> {
+    let out = pe_codec.SortedMap.new<LumpHit>()
+    for i in 0u64..touches.len() {
+        let e = touches[i]
+        if e.closing_speed < WRECK_CRACKS_SPEED { continue }
+        let pairs = [(e.a.clone(), e.b.clone(), 1.0f32), (e.b.clone(), e.a.clone(), -1.0f32)]
+        for pi in 0u64..2u64 {
+            let id = pairs[pi].0.clone()
+            let on = pairs[pi].1.clone()
+            let side = pairs[pi].2
+            if WreckBodies.owner_of(bodies, id) is .Some(_) {
+                let replace = match out.get_view(id) {
+                    .Some(prev) => prev.speed < e.closing_speed
+                    .None => true
+                }
+                if replace {
+                    let _ = out.insert(id, LumpHit {
+                        speed: e.closing_speed
+                        normal: [e.normal[0u64] * side, e.normal[1u64] * side, e.normal[2u64] * side]
+                        point: e.point
+                        on: .Some(on)
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Wrecks.strike<P: WreckStands, G: WreckLand>(
+    mut w: Wrecks, models: WreckModels, stands: P, land: G, tick: u32, target: Option<str>, blow: Strike,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ids = match target {
+        .Some(tid) => {
+            let v = Vec.new<str>()
+            if models.defs.contains(tid) { v.push(tid.clone()) }
+            v
+        }
+        .None => models.defs.keys_cloned()
+    }
+    let named = target is .Some(_)
+    for i in 0u64..ids.len() {
+        let id = ids[i].clone()
+        let .Some(def) = models.defs.get_view(id) else { continue }
+        let .Some(base) = WreckStands.stand(stands, id) else { continue }
+        if !named {
+            let (d, _) = blow.away(base.t, [0.0f32, 0.0f32, 0.0f32])
+            if d > def.table.radius + blow.radius { continue }
+        }
+        if w.live.find(id) is .Some(row) {
+            let .Some(aim) = wreck_aim(w.live.at(row), def, base, blow, named) else { continue }
+            let now = w.live.edit(row)
+            let before_worn: f32 = 0.0f32
+            for wi in 0u64..now[0u64].worn.len() { before_worn += now[0u64].worn[wi] }
+            let _ = wreck_strike_one(mut now[0u64], id, def, base, land, tick, mut w.log, move aim)
+            let after_worn: f32 = 0.0f32
+            for wi in 0u64..now[0u64].worn.len() { after_worn += now[0u64].worn[wi] }
+            if after_worn > before_worn { out.push(id.clone()) }
+        } else {
+            let wk = Wreck.new(def.table)
+            let .Some(aim) = wreck_aim(wk, def, base, blow, named) else { continue }
+            let _ = wreck_strike_one(mut wk, id, def, base, land, tick, mut w.log, move aim)
+            let after_worn: f32 = 0.0f32
+            for wi in 0u64..wk.worn.len() { after_worn += wk.worn[wi] }
+            if after_worn > 0.0f32 {
+                out.push(id.clone())
+                let _ = w.live.insert(id, move wk)
+            }
+        }
+    }
+    out
+}
+
+pub fn Wrecks.collapse<P: WreckStands>(mut w: Wrecks, models: WreckModels, stands: P, id: str, cause: u32) -> bool {
+    let .Some(def_v) = models.defs.get_view(id) else { return false }
+    if WreckStands.stand(stands, id) is .None { return false }
+    let min_worn = 1.0f32 - def_v.traits.collapse * 0.999f32
+    let row = w.live.ensure(id, || Wreck.new(def_v.table))
+    if w.live.at(row).falling { return false }
+    let now = w.live.edit(row)
+    for i in 0u64..now[0u64].worn.len() {
+        now[0u64].worn[i] = pe_math.f32_max(now[0u64].worn[i], min_worn)
+    }
+    now[0u64].cause = cause
+    now[0u64].unsure = true
+    now[0u64].broken = true
+    now[0u64].change()
+    true
+}
+
+pub fn Wrecks.repair<B: WreckBodies, P: WreckStands>(
+    mut w: Wrecks, models: WreckModels, mut bodies: B, stands: P, id: str,
+) -> Result<bool, str> {
+    let .Some(def) = models.defs.get_view(id) else { return .Ok(false) }
+    let .Some(base) = WreckStands.stand(stands, id) else { return .Ok(false) }
+    let had_pb = w.playbacks.remove(id) is .Some(_)
+    let .Some(taken) = w.live.remove(id) else {
+        if had_pb && def.traits.collision && WreckBodies.owner_of(bodies, id) is .Some(_) {
+            WreckBodies.give_back_own(mut bodies, id, def.body, base)?
+        }
+        return .Ok(had_pb)
+    }
+    let wk = taken.view()
+    let gone = Vec.new<str>()
+    for gi in 0u64..wk.groups.len() {
+        let b = wk.groups[gi].body(id)
+        if WreckBodies.owner_of(bodies, b) is .Some(_) { gone.push(move b) }
+    }
+    WreckBodies.take_lumps(mut bodies, gone.view_of())?
+    if wk.broken && def.traits.collision {
+        WreckBodies.give_back_own(mut bodies, id, def.body, base)?
+    }
+    .Ok(true)
+}
+
+priv fn settle_unions<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: WreckModels, stands: P, land: G, tick: u32, gravity: [f32; 3]) -> Vec<str> {
+    let handled = Vec.new<str>()
+    if w.unions.len() == 0u64 { return handled }
+    let ukeys = w.unions.keys_cloned()
+    for ui in 0u64..ukeys.len() {
+        let .Some(members_v) = w.unions.get_view(ukeys[ui]) else { continue }
+        if members_v.len() < 2u64 { continue }
+        let active = false
+        for mi in 0u64..members_v.len() {
+            let mid = members_v[mi]
+            if w.live.get_view(mid) is .Some(wk) && wk.unsure {
+                if models.defs.get_view(mid) is .Some(d) && ((tick ^ d.seed) % WRECK_PACE_TICKS) == 0u32 {
+                    active = true
+                    break
+                }
+            }
+        }
+        if !active { continue }
+        let present_ids = Vec.new<str>()
+        let present_bases = Vec.new<Motion>()
+        for mi in 0u64..members_v.len() {
+            let mid = members_v[mi].clone()
+            if models.defs.contains(mid) {
+                if WreckStands.stand(stands, mid) is .Some(m) {
+                    present_ids.push(move mid)
+                    present_bases.push(m)
+                }
+            }
+        }
+        if present_ids.len() < 2u64 { continue }
+
+        let nodes = Vec.new<UnionNode>()
+        let world_lo = Vec.new<[f32; 3]>()
+        let world_hi = Vec.new<[f32; 3]>()
+        let part_to_node = Vec.with_capacity<Vec<Option<u64>>>(present_ids.len())
+        let edges = Vec.new<UnionEdge>()
+        let intra_e = Vec.new<u64>()
+        let intra_ei = Vec.new<u64>()
+        let intra_ji = Vec.new<u64>()
+
+        for ei in 0u64..present_ids.len() {
+            let id = present_ids[ei]
+            let base = present_bases[ei]
+            let .Some(def) = models.defs.get_view(id) else {
+                part_to_node.push(Vec.new<Option<u64>>())
+                continue
+            }
+            let t = def.table
+            let wk_opt = w.live.get_view(id)
+            let map = Vec.with_capacity<Option<u64>>(t.parts.len())
+            for _ in 0u64..t.parts.len() { map.push(.None) }
+            for pi in 0u64..t.parts.len() {
+                let stands = match wk_opt {
+                    .Some(wk) => wk.stands(pi)
+                    .None => true
+                }
+                if !stands { continue }
+                let p = t.parts[pi]
+                let ni = nodes.len()
+                let anc = match wk_opt {
+                    .Some(wk) => wk.is_anchored(t, pi)
+                    .None => p.foot
+                }
+                let center = base.at(p.center)
+                let lo = [3.4028234e38f32, 3.4028234e38f32, 3.4028234e38f32]
+                let hi = [-3.4028234e38f32, -3.4028234e38f32, -3.4028234e38f32]
+                for k in 0u64..8u64 {
+                    let sx = if (k & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let sy = if ((k >> 1u64) & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let sz = if (k >> 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let wp = base.at([
+                        p.center[0u64] + p.half[0u64] * sx,
+                        p.center[1u64] + p.half[1u64] * sy,
+                        p.center[2u64] + p.half[2u64] * sz,
+                    ])
+                    for ax in 0u64..3u64 {
+                        lo[ax] = pe_math.f32_min(lo[ax], wp[ax])
+                        hi[ax] = pe_math.f32_max(hi[ax], wp[ax])
+                    }
+                }
+                nodes.push(UnionNode { center, mass: t.mass[pi], anchored: anc })
+                world_lo.push(lo)
+                world_hi.push(hi)
+                map[pi] = .Some(ni)
+            }
+            for ji in 0u64..t.joins.len() {
+                let is_cut = match wk_opt {
+                    .Some(wk) => wk.cut.has(ji.to_u32())
+                    .None => false
+                }
+                if is_cut { continue }
+                let j = t.joins[ji]
+                if map[j.a] is .Some(na) && map[j.b] is .Some(nb) {
+                    let eidx = edges.len()
+                    edges.push(UnionEdge { a: na, b: nb, area: j.area })
+                    intra_e.push(eidx)
+                    intra_ei.push(ei)
+                    intra_ji.push(ji)
+                }
+            }
+            part_to_node.push(move map)
+        }
+        // Discover cross-entity touching seams
+        for ea in 0u64..present_ids.len() {
+            let .Some(da) = models.defs.get_view(present_ids[ea]) else { continue }
+            let pitch_a = da.table.pitch
+            for eb in (ea + 1u64)..present_ids.len() {
+                let .Some(db) = models.defs.get_view(present_ids[eb]) else { continue }
+                let tol = pe_math.f32_max(0.18f32 * pe_math.f32_min(pitch_a, db.table.pitch), 0.12f32)
+                let ma = part_to_node[ea]
+                let mb = part_to_node[eb]
+                for pa in 0u64..ma.len() {
+                    let .Some(na) = ma[pa] else { continue }
+                    let alo = world_lo[na]
+                    let ahi = world_hi[na]
+                    for pb in 0u64..mb.len() {
+                        let .Some(nb) = mb[pb] else { continue }
+                        let blo = world_lo[nb]
+                        let bhi = world_hi[nb]
+                        let gx = pe_math.f32_max(alo[0u64], blo[0u64]) - pe_math.f32_min(ahi[0u64], bhi[0u64])
+                        let gy = pe_math.f32_max(alo[1u64], blo[1u64]) - pe_math.f32_min(ahi[1u64], bhi[1u64])
+                        let gz = pe_math.f32_max(alo[2u64], blo[2u64]) - pe_math.f32_min(ahi[2u64], bhi[2u64])
+                        if gx <= tol && gy <= tol && gz <= tol {
+                            let d0 = pe_math.f32_max(pe_math.f32_min(ahi[0u64], bhi[0u64]) - pe_math.f32_max(alo[0u64], blo[0u64]), 0.1f32)
+                            let d1 = pe_math.f32_max(pe_math.f32_min(ahi[1u64], bhi[1u64]) - pe_math.f32_max(alo[1u64], blo[1u64]), 0.1f32)
+                            let d2 = pe_math.f32_max(pe_math.f32_min(ahi[2u64], bhi[2u64]) - pe_math.f32_max(alo[2u64], blo[2u64]), 0.1f32)
+                            let dims = [d0, d1, d2]
+                            if dims[0u64] > dims[1u64] { let t0 = dims[0u64]; dims[0u64] = dims[1u64]; dims[1u64] = t0 }
+                            if dims[1u64] > dims[2u64] { let t1 = dims[1u64]; dims[1u64] = dims[2u64]; dims[2u64] = t1 }
+                            if dims[0u64] > dims[1u64] { let t2 = dims[0u64]; dims[0u64] = dims[1u64]; dims[1u64] = t2 }
+                            let area = pe_math.f32_max(dims[1u64] * dims[2u64], 0.05f32)
+                            edges.push(UnionEdge { a: na, b: nb, area })
+                        }
+                    }
+                }
+            }
+        }
+        let carried = carry_union(nodes.view_of(), edges.view_of())
+        let any_broken = false
+        for ei in 0u64..present_ids.len() {
+            if w.live.get_view(present_ids[ei]) is .Some(wk) && wk.broken { any_broken = true; break }
+        }
+        let over_r = Vec.with_capacity<Vec<f32>>(present_ids.len())
+        let over_j = Vec.with_capacity<Vec<u32>>(present_ids.len())
+        for _ in 0u64..present_ids.len() {
+            over_r.push(Vec.new<f32>())
+            over_j.push(Vec.new<u32>())
+        }
+        for k in 0u64..intra_e.len() {
+            let f = carried.force[intra_e[k]]
+            if f <= 0.0f32 { continue }
+            let ei = intra_ei[k]
+            let ji = intra_ji[k]
+            let id = present_ids[ei]
+            let .Some(def) = models.defs.get_view(id) else { continue }
+            let firm = match w.live.get_view(id) {
+                .Some(wk) => wk.firm(def.table, ji)
+                .None => 1.0f32
+            }
+            let ratio = f / join_strength(def.table, ji, def.traits.reserve, firm, def.traits.cluster_strength)
+            if ratio > 1.0f32 {
+                over_r[ei].push(ratio)
+                over_j[ei].push(ji.to_u32())
+            }
+        }
+        for ei in 0u64..present_ids.len() {
+            let id = present_ids[ei].clone()
+            let base = present_bases[ei]
+            let .Some(def) = models.defs.get_view(id) else { continue }
+            let loose = Vec.new<u32>()
+            let map = part_to_node[ei]
+            for pi in 0u64..map.len() {
+                if map[pi] is .Some(ni) && !carried.held[ni] { loose.push(pi.to_u32()) }
+            }
+            let worst: f32 = 0.0f32
+            for oi in 0u64..over_r[ei].len() {
+                if over_r[ei][oi] > worst { worst = over_r[ei][oi] }
+            }
+            let has_over = worst > 0.0f32 && any_broken
+            if loose.len() == 0u64 && !has_over {
+                if w.live.find(id) is .Some(row) {
+                    let wk = w.live.at(row)
+                    let unsure = wk.falling || (wk.broken && wk.left(def.table) <= def.traits.collapse)
+                    if wk.unsure != unsure {
+                        let now = w.live.edit(row)
+                        now[0u64].unsure = unsure
+                    }
+                }
+                str_set_insert(mut handled, id)
+                continue
+            }
+            let row = w.live.ensure(id, || Wreck.new(def.table))
+            let now = w.live.edit(row)
+            now[0u64].unsure = false
+            if !now[0u64].falling && now[0u64].broken && now[0u64].left(def.table) <= def.traits.collapse {
+                now[0u64].falling = true
+                let top = def.table.floor
+                let volume = -0.0f32
+                for pi in 0u64..def.table.parts.len() {
+                    if now[0u64].stands(pi) {
+                        top = pe_math.f32_max(top, def.table.parts[pi].center[1u64] + def.table.parts[pi].half[1u64])
+                        volume += def.table.parts[pi].volume
+                    }
+                }
+                scene_tell_part(
+                    id, def, base, land, tick, mut w.log,
+                    .Collapse, [0.0f32, (def.table.floor + top) * 0.5f32, 0.0f32], def.table.radius, volume, 0.0f32, now[0u64].cause, .None,
+                    [0.0f32, 1.0f32, 0.0f32], false, .None,
+                )
+            }
+            if now[0u64].falling {
+                for pi in 0u64..def.table.parts.len() {
+                    if now[0u64].stands(pi) && now[0u64].is_anchored(def.table, pi) && !def.table.parts[pi].low {
+                        if scene_roll(def.seed, pi, tick, 8u32) < 0.22f32 {
+                            let adj = def.table.touch[pi]
+                            for k in 0u64..adj.len() { now[0u64].cut.insert(adj[k]) }
+                            wreck_crumble(mut now[0u64], id, def, base, land, tick, mut w.log, pi, Motion.still(), 0.0f32)
+                        }
+                        now[0u64].unsure = true
+                    }
+                }
+            }
+            if has_over {
+                let thr = worst * 0.8f32
+                for oi in 0u64..over_r[ei].len() {
+                    if over_r[ei][oi] >= thr { now[0u64].cut.insert(over_j[ei][oi]) }
+                }
+                now[0u64].unsure = true
+            }
+            wreck_detach(mut now[0u64], id, def, base, land, tick, mut w.log, loose.view_of(), gravity)
+            if loose.len() > 0u64 { now[0u64].unsure = true }
+            now[0u64].change()
+            str_set_insert(mut handled, id)
+        }
+        let still_unsure = false
+        for ei in 0u64..present_ids.len() {
+            if w.live.get_view(present_ids[ei]) is .Some(wk) && wk.unsure { still_unsure = true; break }
+        }
+        if still_unsure {
+            for ei in 0u64..present_ids.len() {
+                if w.live.find(present_ids[ei]) is .Some(row) { w.live.doubt(row) }
+            }
+        }
+    }
+    handled
+}
+
+/// A model that looks after itself which of its pieces still hold, and what it has to say about it
+priv struct Settling {
+    id: str
+    /// The row of its model
+    def: u64
+    base: Motion
+    log: BreakLog
+}

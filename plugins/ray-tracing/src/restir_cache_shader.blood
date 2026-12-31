@@ -1,0 +1,734 @@
+/// The shader that collects samples for the radiance cache.
+namespace pe_ray_tracing
+
+priv const WGSL_GIPT_NRC_COMMON: str = r#"
+const GIPT_PI: f32 = 3.14159265;
+const GIPT_INV_PI: f32 = 0.31830989;
+const GIPT_TAU: f32 = 6.28318531;
+const GIPT_TRI_TWO_SIDED: u32 = 1u;
+const GIPT_BVH_LEAF_BIT: u32 = 0x80000000u;
+const GI_SAMPLE_FLAG_VALID: u32 = 1u;
+const PT_FLAG_VALID: u32 = 1u;
+
+const NRC_HASH_LEVELS: u32 = 8u;
+const NRC_HASH_TABLE_MASK: u32 = 4095u;
+const NRC_HASH_LEVEL_FLOATS: u32 = 8192u;
+const NRC_OFF_W0: u32 = 0u;
+const NRC_OFF_B0: u32 = 1024u;
+const NRC_OFF_W1: u32 = 1056u;
+const NRC_OFF_B1: u32 = 2080u;
+const NRC_OFF_W2: u32 = 2112u;
+const NRC_OFF_B2: u32 = 2208u;
+const NRC_MLP_ACTIVE: u32 = 2211u;
+const NRC_HASH_OFFSET: u32 = 2240u;
+
+struct GiPtParams {
+    screen_dims: vec4u,
+    frame_cfg: vec4u,
+    extra_cfg: vec4u,
+    camera_pos_radius: vec4f,
+    sun_dir_intensity: vec4f,
+    thresholds: vec4f,
+}
+
+struct GiPtTriangle {
+    v0_mat: vec4f,
+    e1_area: vec4f,
+    e2_pad: vec4f,
+    n_flags: vec4f,
+}
+
+struct GiPtMaterial {
+    albedo_rough: vec4f,
+    emissive_metal: vec4f,
+}
+
+struct GiPtBvhNode {
+    bmin_left: vec4f,
+    bmax_right: vec4f,
+}
+
+struct GiPtSurface {
+    pos_depth: vec4f,
+    norm_rough: vec4f,
+    albedo_metal: vec4f,
+    motion_id: vec4f,
+}
+
+struct GiSample {
+    xv_nv: vec4f,
+    xs_ns: vec4f,
+    lo_pdf: vec4f,
+    flags_meta: vec4u,
+}
+
+struct GiReservoir {
+    sample: GiSample,
+    w_sum: f32,
+    W: f32,
+    M: u32,
+    target_pdf: f32,
+    age: u32,
+    seed: u32,
+    flags: u32,
+    pad: u32,
+}
+
+struct PtPathVertex {
+    x_rc_rough: vec4f,
+    lo_rc_nrc: vec4f,
+    prefix_geom: vec4f,
+    flags_meta: vec4u,
+}
+
+struct PtReservoir {
+    vertex: PtPathVertex,
+    f_hat: f32,
+    w_sum: f32,
+    W: f32,
+    M: u32,
+    age: u32,
+    flags: u32,
+    last_jacobian: f32,
+    pad: u32,
+}
+
+struct NrcQuery {
+    pos_rough: vec4f,
+    norm_valid: vec4f,
+    dir_spread: vec4f,
+    albedo_metal: vec4f,
+}
+
+struct NrcTrainRecord {
+    pos_rough: vec4f,
+    norm_weight: vec4f,
+    dir_pad: vec4f,
+    albedo_metal: vec4f,
+    target_rad: vec4f,
+}
+
+struct GiPtNrcBridgeParams {
+    tile_cfg: vec4u,
+    world_min_spread: vec4f,
+    world_inv_maxrad: vec4f,
+    sky_col_lights: vec4f,
+}
+
+struct NrcRayHit {
+    hit: bool,
+    t: f32,
+    pos: vec3f,
+    norm: vec3f,
+    mat_id: u32,
+}
+
+@group(0) @binding(0) var<uniform> nb_params: GiPtParams;
+@group(0) @binding(1) var<storage, read> nb_tris: array<GiPtTriangle>;
+@group(0) @binding(2) var<storage, read> nb_bvh: array<GiPtBvhNode>;
+@group(0) @binding(3) var<storage, read> nb_mats: array<GiPtMaterial>;
+@group(0) @binding(4) var<storage, read> nb_gbuf: array<GiPtSurface>;
+@group(0) @binding(8) var<uniform> nb_cfg: GiPtNrcBridgeParams;
+
+fn nb_wang(v_in: u32) -> u32 {
+    var x = (v_in ^ 61u) ^ (v_in >> 16u);
+    x = x * 9u;
+    x = x ^ (x >> 4u);
+    x = x * 0x27d4eb2du;
+    return x ^ (x >> 15u);
+}
+
+fn nb_pcg_out(st: u32) -> u32 {
+    let sh = (st >> 28u) + 4u;
+    let wd = ((st >> sh) ^ st) * 277803737u;
+    return (wd >> 22u) ^ wd;
+}
+
+fn nb_seed(px: u32, py: u32, frame_idx: u32, salt: u32) -> u32 {
+    let h0 = nb_wang(px + 0x9e3779b9u);
+    let h1 = nb_wang(h0 ^ (py + 0x85ebca6bu));
+    let h2 = nb_wang(h1 ^ (frame_idx + 0xc2b2ae35u));
+    return nb_wang(h2 ^ salt);
+}
+
+fn nb_next_f32(rng: ptr<function, u32>) -> f32 {
+    let st = ((*rng) * 747796405u) + 2891336453u;
+    *rng = st;
+    return f32(nb_pcg_out(st) >> 8u) * (1.0 / 16777216.0);
+}
+
+fn nb_luma(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+fn nb_oct_sign(v: vec2f) -> vec2f {
+    return vec2f(select(-1.0, 1.0, v.x >= 0.0), select(-1.0, 1.0, v.y >= 0.0));
+}
+
+fn nb_unpack_oct(packed: u32) -> vec3f {
+    let px = ((f32(packed & 0xffffu) * (1.0 / 65535.0)) * 2.0) - 1.0;
+    let py = ((f32((packed >> 16u) & 0xffffu) * (1.0 / 65535.0)) * 2.0) - 1.0;
+    var v = vec3f(px, py, (1.0 - abs(px)) - abs(py));
+    if v.z < 0.0 {
+        let folded = (vec2f(1.0) - abs(v.yx)) * nb_oct_sign(v.xy);
+        v.x = folded.x;
+        v.y = folded.y;
+    }
+    let vl = length(v);
+    return select(vec3f(0.0, 1.0, 0.0), v / vl, vl > 1.0e-8);
+}
+
+fn nb_basis_from_n(n_dir: vec3f) -> mat3x3f {
+    let up_ref = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(n_dir.y) < 0.9);
+    let t_dir = normalize(cross(up_ref, n_dir));
+    let b_dir = cross(n_dir, t_dir);
+    return mat3x3f(t_dir, b_dir, n_dir);
+}
+
+fn nb_sample_cosine(n_dir: vec3f, u1: f32, u2: f32) -> vec4f {
+    let r = sqrt(max(u1, 0.0));
+    let phi = GIPT_TAU * u2;
+    let lx = r * cos(phi);
+    let ly = r * sin(phi);
+    let lz = sqrt(max(1.0 - u1, 0.0));
+    let basis = nb_basis_from_n(n_dir);
+    let w_dir = normalize(((basis[0] * lx) + (basis[1] * ly)) + (basis[2] * lz));
+    let pdf = max(lz, 1.0e-6) * GIPT_INV_PI;
+    return vec4f(w_dir, pdf);
+}
+
+fn nb_eval_brdf(n_dir: vec3f, v_dir: vec3f, l_dir: vec3f, albedo: vec3f, rough_in: f32, metallic: f32) -> vec3f {
+    let ndl = max(dot(n_dir, l_dir), 0.0);
+    if ndl <= 0.0 { return vec3f(0.0); }
+    let diff = albedo * ((1.0 - metallic) * GIPT_INV_PI);
+    if (metallic <= 0.01) && (rough_in >= 0.75) { return diff; }
+    let ndv = max(dot(n_dir, v_dir), 1.0e-4);
+    let h_raw = v_dir + l_dir;
+    let h_len = length(h_raw);
+    let h_dir = select(n_dir, h_raw / h_len, h_len > 1.0e-6);
+    let ndh = max(dot(n_dir, h_dir), 0.0);
+    let vdh = max(dot(v_dir, h_dir), 0.0);
+    let rough = clamp(rough_in, 0.04, 1.0);
+    let alpha = rough * rough;
+    let a2 = alpha * alpha;
+    let d_term = ((ndh * ndh) * (a2 - 1.0)) + 1.0;
+    let ndf = a2 / max((GIPT_PI * d_term) * d_term, 1.0e-7);
+    let gv = ndl * sqrt(((ndv * ndv) * (1.0 - a2)) + a2);
+    let gl = ndv * sqrt(((ndl * ndl) * (1.0 - a2)) + a2);
+    let vis = 0.5 / max(gv + gl, 1.0e-6);
+    let f0 = mix(vec3f(0.04), albedo, metallic);
+    let om = clamp(1.0 - vdh, 0.0, 1.0);
+    let om2 = om * om;
+    let fres = f0 + ((vec3f(1.0) - f0) * ((om2 * om2) * om));
+    return (diff * (vec3f(1.0) - fres)) + (fres * (ndf * vis));
+}
+
+fn nb_ray_aabb(ro: vec3f, inv_rd: vec3f, bmin: vec3f, bmax: vec3f, t_hi: f32) -> f32 {
+    let t0 = (bmin - ro) * inv_rd;
+    let t1 = (bmax - ro) * inv_rd;
+    let t_sm = min(t0, t1);
+    let t_bg = max(t0, t1);
+    let t_enter = max(max(t_sm.x, t_sm.y), max(t_sm.z, 0.0));
+    let t_exit = min(min(t_bg.x, t_bg.y), min(t_bg.z, t_hi));
+    return select(-1.0, t_enter, t_exit >= t_enter);
+}
+
+fn nb_safe_inv_dir(rd: vec3f) -> vec3f {
+    let sx = select(rd.x, select(-1.0e-8, 1.0e-8, rd.x >= 0.0), abs(rd.x) < 1.0e-8);
+    let sy = select(rd.y, select(-1.0e-8, 1.0e-8, rd.y >= 0.0), abs(rd.y) < 1.0e-8);
+    let sz = select(rd.z, select(-1.0e-8, 1.0e-8, rd.z >= 0.0), abs(rd.z) < 1.0e-8);
+    return vec3f(1.0 / sx, 1.0 / sy, 1.0 / sz);
+}
+
+fn nb_tlas_f32(w: u32) -> f32 {
+    let nd = nb_bvh[w >> 3u];
+    let lane = w & 7u;
+    if lane < 4u {
+        if lane == 0u { return nd.bmin_left.x; }
+        if lane == 1u { return nd.bmin_left.y; }
+        if lane == 2u { return nd.bmin_left.z; }
+        return nd.bmin_left.w;
+    }
+    if lane == 4u { return nd.bmax_right.x; }
+    if lane == 5u { return nd.bmax_right.y; }
+    if lane == 6u { return nd.bmax_right.z; }
+    return nd.bmax_right.w;
+}
+
+fn nb_tlas_u32(w: u32) -> u32 {
+    return bitcast<u32>(nb_tlas_f32(w));
+}
+
+fn nb_trace_hwrt_closest(ro: vec3f, rd: vec3f, t_min: f32, t_max_in: f32) -> NrcRayHit {
+    var out = NrcRayHit(false, t_max_in, vec3f(0.0), vec3f(0.0, 1.0, 0.0), 0u);
+    let n_words = arrayLength(&nb_bvh) * 8u;
+    if (n_words < 32u) || (nb_tlas_u32(0u) != 0x53414c54u) { return out; }
+    let used = nb_tlas_u32(3u);
+    if used == 0u { return out; }
+    let payload_off = 16u + (used * 16u);
+    if ((payload_off + 16u) > n_words) || (nb_tlas_u32(payload_off) != 0x54425648u) { return out; }
+    let wmin = vec3f(nb_tlas_f32(8u), nb_tlas_f32(9u), nb_tlas_f32(10u));
+    let wmax = vec3f(nb_tlas_f32(12u), nb_tlas_f32(13u), nb_tlas_f32(14u));
+    if nb_ray_aabb(ro, nb_safe_inv_dir(rd), wmin, wmax, out.t) < 0.0 { return out; }
+    let inst_accel_off = nb_tlas_u32(payload_off + 2u);
+    let mat_cnt = max(nb_params.extra_cfg.z, 1u);
+    let max_inst = min(used, 256u);
+    for (var ii = 0u; ii < max_inst; ii = ii + 1u) {
+        let ib = inst_accel_off + (ii * 16u);
+        if (ib + 16u) > n_words { break; }
+        let n_off = nb_tlas_u32(ib + 12u);
+        let n_cnt = nb_tlas_u32(ib + 13u);
+        let t_off = nb_tlas_u32(ib + 14u);
+        let t_cnt = nb_tlas_u32(ib + 15u);
+        if (n_cnt == 0u) || (t_cnt == 0u) || ((n_off + (n_cnt * 8u)) > n_words) || ((t_off + (t_cnt * 12u)) > n_words) { continue; }
+        let r0 = vec4f(nb_tlas_f32(ib + 0u), nb_tlas_f32(ib + 1u), nb_tlas_f32(ib + 2u), nb_tlas_f32(ib + 3u));
+        let r1 = vec4f(nb_tlas_f32(ib + 4u), nb_tlas_f32(ib + 5u), nb_tlas_f32(ib + 6u), nb_tlas_f32(ib + 7u));
+        let r2 = vec4f(nb_tlas_f32(ib + 8u), nb_tlas_f32(ib + 9u), nb_tlas_f32(ib + 10u), nb_tlas_f32(ib + 11u));
+        let lo = vec3f(dot(r0, vec4f(ro, 1.0)), dot(r1, vec4f(ro, 1.0)), dot(r2, vec4f(ro, 1.0)));
+        let ld = vec3f(dot(r0.xyz, rd), dot(r1.xyz, rd), dot(r2.xyz, rd));
+        let linv = nb_safe_inv_dir(ld);
+        let custom_id = nb_tlas_u32((16u + (ii * 16u)) + 13u);
+        var stk: array<u32, 32>;
+        var sp = 1u;
+        stk[0u] = 0u;
+        for (var step = 0u; step < 256u; step = step + 1u) {
+            if sp == 0u { break; }
+            sp = sp - 1u;
+            let ni = stk[sp];
+            if ni >= n_cnt { continue; }
+            let nb = n_off + (ni * 8u);
+            let bmin = vec3f(nb_tlas_f32(nb + 0u), nb_tlas_f32(nb + 1u), nb_tlas_f32(nb + 2u));
+            let bmax = vec3f(nb_tlas_f32(nb + 4u), nb_tlas_f32(nb + 5u), nb_tlas_f32(nb + 6u));
+            if nb_ray_aabb(lo, linv, bmin, bmax, out.t) < 0.0 { continue; }
+            let left_first = nb_tlas_u32(nb + 3u);
+            let tri_cnt = nb_tlas_u32(nb + 7u);
+            if tri_cnt > 0u {
+                let end_t = min(left_first + tri_cnt, t_cnt);
+                for (var ti = left_first; ti < end_t; ti = ti + 1u) {
+                    let tb = t_off + (ti * 12u);
+                    let v0 = vec3f(nb_tlas_f32(tb + 0u), nb_tlas_f32(tb + 1u), nb_tlas_f32(tb + 2u));
+                    let e1 = vec3f(nb_tlas_f32(tb + 4u), nb_tlas_f32(tb + 5u), nb_tlas_f32(tb + 6u));
+                    let e2 = vec3f(nb_tlas_f32(tb + 8u), nb_tlas_f32(tb + 9u), nb_tlas_f32(tb + 10u));
+                    let pvec = cross(ld, e2);
+                    let det = dot(e1, pvec);
+                    if abs(det) < 1.0e-8 { continue; }
+                    let inv_det = 1.0 / det;
+                    let tvec = lo - v0;
+                    let u = dot(tvec, pvec) * inv_det;
+                    if (u < 0.0) || (u > 1.0) { continue; }
+                    let qvec = cross(tvec, e1);
+                    let v = dot(ld, qvec) * inv_det;
+                    if (v < 0.0) || ((u + v) > 1.0) { continue; }
+                    let t_hit = dot(e2, qvec) * inv_det;
+                    if (t_hit > t_min) && (t_hit < out.t) {
+                        let ln = cross(e1, e2);
+                        let wn = ((r0.xyz * ln.x) + (r1.xyz * ln.y)) + (r2.xyz * ln.z);
+                        let wl = length(wn);
+                        var n_hit = select(vec3f(0.0, 1.0, 0.0), wn / wl, wl > 1.0e-8);
+                        if dot(n_hit, rd) > 0.0 { n_hit = -n_hit; }
+                        out.hit = true;
+                        out.t = t_hit;
+                        out.pos = ro + (rd * t_hit);
+                        out.norm = n_hit;
+                        out.mat_id = custom_id % mat_cnt;
+                    }
+                }
+            } else {
+                let lc = left_first;
+                let rc = left_first + 1u;
+                if (rc < n_cnt) && (sp < 31u) { stk[sp] = rc; sp = sp + 1u; }
+                if (lc < n_cnt) && (sp < 31u) { stk[sp] = lc; sp = sp + 1u; }
+            }
+        }
+    }
+    return out;
+}
+
+fn nb_trace_closest(ro: vec3f, rd: vec3f, t_min: f32, t_max_in: f32) -> NrcRayHit {
+    if (nb_params.frame_cfg.w & 64u) != 0u {
+        return nb_trace_hwrt_closest(ro, rd, t_min, t_max_in);
+    }
+    var out = NrcRayHit(false, t_max_in, vec3f(0.0), vec3f(0.0, 1.0, 0.0), 0u);
+    let node_cnt = nb_params.screen_dims.w;
+    if node_cnt == 0u { return out; }
+    let inv_rd = nb_safe_inv_dir(rd);
+    var stk: array<u32, 32>;
+    var sp = 1u;
+    stk[0u] = 0u;
+    loop {
+        if sp == 0u { break; }
+        sp = sp - 1u;
+        let ni = stk[sp];
+        if ni >= node_cnt { continue; }
+        let nd = nb_bvh[ni];
+        if nb_ray_aabb(ro, inv_rd, nd.bmin_left.xyz, nd.bmax_right.xyz, out.t) < 0.0 { continue; }
+        let left_w = bitcast<u32>(nd.bmin_left.w);
+        let right_w = bitcast<u32>(nd.bmax_right.w);
+        if (right_w & GIPT_BVH_LEAF_BIT) != 0u {
+            let cnt = right_w & 0x7fffffffu;
+            for (var ti = 0u; ti < cnt; ti = ti + 1u) {
+                let tri = nb_tris[left_w + ti];
+                let e1 = tri.e1_area.xyz;
+                let e2 = tri.e2_pad.xyz;
+                let pvec = cross(rd, e2);
+                let det = dot(e1, pvec);
+                if abs(det) < 1.0e-8 { continue; }
+                let inv_det = 1.0 / det;
+                let tvec = ro - tri.v0_mat.xyz;
+                let u = dot(tvec, pvec) * inv_det;
+                if (u < 0.0) || (u > 1.0) { continue; }
+                let qvec = cross(tvec, e1);
+                let v = dot(rd, qvec) * inv_det;
+                if (v < 0.0) || ((u + v) > 1.0) { continue; }
+                let t_hit = dot(e2, qvec) * inv_det;
+                if (t_hit > t_min) && (t_hit < out.t) {
+                    let t_flags = bitcast<u32>(tri.n_flags.w);
+                    var n_hit = tri.n_flags.xyz;
+                    if (dot(n_hit, rd) > 0.0) && ((t_flags & GIPT_TRI_TWO_SIDED) != 0u) {
+                        n_hit = -n_hit;
+                    }
+                    out.hit = true;
+                    out.t = t_hit;
+                    out.pos = ro + (rd * t_hit);
+                    out.norm = n_hit;
+                    out.mat_id = bitcast<u32>(tri.v0_mat.w);
+                }
+            }
+        } else {
+            if (left_w < node_cnt) && (sp < 31u) { stk[sp] = left_w; sp = sp + 1u; }
+            if (right_w < node_cnt) && (sp < 31u) { stk[sp] = right_w; sp = sp + 1u; }
+        }
+    }
+    return out;
+}
+
+fn nb_trace_occluded(p_from: vec3f, n_from: vec3f, p_to: vec3f) -> bool {
+    let seg = p_to - p_from;
+    let dist = length(seg);
+    if dist <= 3.0e-3 { return false; }
+    let rd = seg / dist;
+    let h = nb_trace_closest(p_from + (n_from * 1.5e-3), rd, 1.0e-4, max(dist - 3.0e-3, 1.0e-4));
+    return h.hit;
+}
+"#
+
+priv const WGSL_GIPT_NRC_COLLECT_BODY: str = r#"
+struct NrcSceneLight {
+    pos_range: vec4f,
+    color_flux: vec4f,
+    axis_u_param: vec4f,
+    axis_v_meta: vec4f,
+}
+
+@group(0) @binding(5) var<storage, read> nb_ema_weights: array<f32>;
+@group(0) @binding(6) var<storage, read_write> nb_records: array<NrcTrainRecord>;
+@group(0) @binding(7) var<storage, read_write> nb_meta: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read> nb_lights: array<NrcSceneLight>;
+
+var<workgroup> sh_nb_mlp: array<f32, 2240>;
+
+fn nb_sky_radiance(rd: vec3f) -> vec3f {
+    let explicit_sky = (nb_cfg.tile_cfg.w & 2u) != 0u;
+    if explicit_sky {
+        let hemi_w = select(0.25, 1.0, rd.y >= -0.05);
+        return max(nb_cfg.sky_col_lights.rgb, vec3f(0.0)) * hemi_w;
+    }
+    let sun_i = nb_params.sun_dir_intensity.w;
+    if sun_i <= 0.0 {
+        return vec3f(0.0);
+    }
+    let up_t = clamp((rd.y * 0.5) + 0.5, 0.20, 1.0);
+    return vec3f(0.18, 0.26, 0.38) * ((0.15 * sun_i) * up_t);
+}
+
+fn nb_shade_direct(hit: NrcRayHit, rng: ptr<function, u32>) -> vec3f {
+    let mat_cnt = max(nb_params.extra_cfg.z, 1u);
+    let mat = nb_mats[min(hit.mat_id, mat_cnt - 1u)];
+    var lo = mat.emissive_metal.rgb;
+    let sun_i = nb_params.sun_dir_intensity.w;
+    if sun_i > 0.0 {
+        let sdir = normalize(nb_params.sun_dir_intensity.xyz);
+        let ndl = max(dot(hit.norm, sdir), 0.0);
+        if (ndl > 0.0) && (!nb_trace_occluded(hit.pos, hit.norm, hit.pos + (sdir * 50.0))) {
+            lo = lo + ((mat.albedo_rough.rgb * GIPT_INV_PI) * (sun_i * ndl));
+        }
+    }
+    let l_req = bitcast<u32>(nb_cfg.sky_col_lights.w);
+    let l_cnt = min(l_req, arrayLength(&nb_lights));
+    if l_cnt > 0u {
+        let use_all = l_cnt <= 8u;
+        let eval_n = select(4u, l_cnt, use_all);
+        let sw_l = select(f32(l_cnt) * 0.25, 1.0, use_all);
+        for (var li = 0u; li < eval_n; li = li + 1u) {
+            let l_idx = select(
+                min(u32(nb_next_f32(rng) * f32(l_cnt)), l_cnt - 1u),
+                li,
+                use_all,
+            );
+            let lt = nb_lights[l_idx];
+            let l_meta = bitcast<u32>(lt.axis_v_meta.w);
+            let l_kind = l_meta & 15u;
+            let l_two = (l_meta & 16u) != 0u;
+            let tri_c = lt.pos_range.xyz + ((lt.axis_u_param.xyz + lt.axis_v_meta.xyz) * 0.33333334);
+            let lpos = select(lt.pos_range.xyz, tri_c, l_kind == 5u);
+            let range_m = max(lt.pos_range.w, 1.0e-3);
+            let to_l = lpos - hit.pos;
+            let dist2 = dot(to_l, to_l);
+            let dist_l = sqrt(max(dist2, 1.0e-8));
+            if dist_l >= range_m { continue; }
+            let wi = to_l / dist_l;
+            let ndl = max(dot(hit.norm, wi), 0.0);
+            if ndl <= 1.0e-5 { continue; }
+            let u_r = clamp(dist_l / range_m, 0.0, 1.0);
+            let u2 = u_r * u_r;
+            let win = max(1.0 - (u2 * u2), 0.0);
+            var atten = (win * win) / max(dist2, 0.02);
+            var l_eff = max(lt.color_flux.rgb, vec3f(0.0));
+            if l_kind == 1u {
+                let ld_len = length(lt.axis_u_param.xyz);
+                let ldir = select(vec3f(0.0, -1.0, 0.0), lt.axis_u_param.xyz / ld_len, ld_len > 1.0e-6);
+                let cos_a = dot(-wi, ldir);
+                let co = lt.axis_u_param.w;
+                let ci = max(lt.axis_v_meta.x, co + 1.0e-4);
+                let st_c = clamp((cos_a - co) / (ci - co), 0.0, 1.0);
+                atten = atten * (st_c * st_c);
+            } else if (l_kind == 2u) || (l_kind == 5u) || (l_kind == 6u) {
+                let cr = cross(lt.axis_u_param.xyz, lt.axis_v_meta.xyz);
+                let cl = length(cr);
+                let ln = select(vec3f(0.0, -1.0, 0.0), cr / cl, cl > 1.0e-7);
+                let raw_cl = dot(ln, -wi);
+                let cos_l = select(max(raw_cl, 0.0), abs(raw_cl), l_two);
+                let area_l = select(
+                    max(lt.axis_u_param.w, 1.0e-5),
+                    (GIPT_PI * max(lt.axis_u_param.w, 1.0e-3)) * max(lt.axis_u_param.w, 1.0e-3),
+                    l_kind == 6u,
+                );
+                l_eff = l_eff * (area_l * cos_l);
+            } else if l_kind == 3u {
+                let r_l = max(lt.axis_u_param.w, 1.0e-3);
+                let hl = max(length(lt.axis_u_param.xyz), 1.0e-3);
+                l_eff = l_eff * ((4.0 * r_l) * hl);
+            } else if l_kind == 4u {
+                let r_l = max(lt.axis_u_param.w, 1.0e-3);
+                l_eff = l_eff * ((GIPT_PI * r_l) * r_l);
+            }
+            if nb_luma(l_eff) <= 1.0e-6 { continue; }
+            if !nb_trace_occluded(hit.pos, hit.norm, lpos) {
+                lo = lo + ((mat.albedo_rough.rgb * GIPT_INV_PI) * ((l_eff * atten) * (ndl * sw_l)));
+            }
+        }
+    }
+    return lo;
+}
+
+fn nb_level_res(lvl: u32) -> f32 {
+    if lvl == 0u { return 4.0; }
+    if lvl == 1u { return 6.56268; }
+    if lvl == 2u { return 10.7672; }
+    if lvl == 3u { return 17.6654; }
+    if lvl == 4u { return 28.9831; }
+    if lvl == 5u { return 47.5517; }
+    if lvl == 6u { return 78.0167; }
+    return 128.0;
+}
+
+fn nb_hash3(ix: u32, iy: u32, iz: u32) -> u32 {
+    return (((ix * 1u) ^ (iy * 2654435761u)) ^ (iz * 805459861u)) & NRC_HASH_TABLE_MASK;
+}
+
+fn nb_softplus(z_in: f32) -> f32 {
+    let z = clamp(z_in, -16.0, 64.0);
+    return select(log(1.0 + exp(z)), z + log(1.0 + exp(-z)), z > 0.0);
+}
+
+fn nb_infer_ema_inline(pos: vec3f, norm: vec3f, wo: vec3f, rough: f32, albedo: vec3f) -> vec3f {
+    let p_norm = clamp(
+        (pos - nb_cfg.world_min_spread.xyz) * nb_cfg.world_inv_maxrad.xyz,
+        vec3f(0.0),
+        vec3f(0.9999),
+    );
+    var x_in: array<f32, 32>;
+    for (var lvl = 0u; lvl < NRC_HASH_LEVELS; lvl = lvl + 1u) {
+        let res = nb_level_res(lvl);
+        let sc = p_norm * res;
+        let fl = floor(sc);
+        let p0 = vec3u(fl);
+        let fr = sc - fl;
+        let ox0 = 1.0 - fr.x;
+        let oy0 = 1.0 - fr.y;
+        let oz0 = 1.0 - fr.z;
+        let l_base = NRC_HASH_OFFSET + (lvl * NRC_HASH_LEVEL_FLOATS);
+        var f0 = 0.0;
+        var f1 = 0.0;
+        for (var ci = 0u; ci < 8u; ci = ci + 1u) {
+            let dx = ci & 1u;
+            let dy = (ci >> 1u) & 1u;
+            let dz = (ci >> 2u) & 1u;
+            let wt = (select(ox0, fr.x, dx != 0u) * select(oy0, fr.y, dy != 0u)) * select(oz0, fr.z, dz != 0u);
+            let slot = nb_hash3(p0.x + dx, p0.y + dy, p0.z + dz);
+            let addr = l_base + (slot * 2u);
+            f0 = f0 + (wt * nb_ema_weights[addr]);
+            f1 = f1 + (wt * nb_ema_weights[addr + 1u]);
+        }
+        x_in[lvl * 2u] = f0;
+        x_in[(lvl * 2u) + 1u] = f1;
+    }
+    x_in[16u] = norm.x;
+    x_in[17u] = norm.y;
+    x_in[18u] = norm.z;
+    x_in[19u] = wo.x;
+    x_in[20u] = wo.y;
+    x_in[21u] = wo.z;
+    x_in[22u] = clamp(rough, 0.04, 1.0);
+    x_in[23u] = clamp(albedo.x, 0.0, 1.0);
+    x_in[24u] = clamp(albedo.y, 0.0, 1.0);
+    x_in[25u] = clamp(albedo.z, 0.0, 1.0);
+    let ang = p_norm * GIPT_TAU;
+    x_in[26u] = sin(ang.x);
+    x_in[27u] = cos(ang.x);
+    x_in[28u] = sin(ang.y);
+    x_in[29u] = cos(ang.y);
+    x_in[30u] = sin(ang.z);
+    x_in[31u] = cos(ang.z);
+
+    var h1: array<f32, 32>;
+    for (var o = 0u; o < 32u; o = o + 1u) {
+        var acc = sh_nb_mlp[NRC_OFF_B0 + o];
+        let row = NRC_OFF_W0 + (o * 32u);
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            acc = acc + (sh_nb_mlp[row + i] * x_in[i]);
+        }
+        h1[o] = max(acc, 0.0);
+    }
+    var h2: array<f32, 32>;
+    for (var o = 0u; o < 32u; o = o + 1u) {
+        var acc = sh_nb_mlp[NRC_OFF_B1 + o];
+        let row = NRC_OFF_W1 + (o * 32u);
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            acc = acc + (sh_nb_mlp[row + i] * h1[i]);
+        }
+        h2[o] = max(acc, 0.0);
+    }
+    let max_rad = max(nb_cfg.world_inv_maxrad.w, 1.0);
+    var rgb: array<f32, 3>;
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        var acc = sh_nb_mlp[NRC_OFF_B2 + c];
+        let row = NRC_OFF_W2 + (c * 32u);
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            acc = acc + (sh_nb_mlp[row + i] * h2[i]);
+        }
+        rgb[c] = min(nb_softplus(acc), max_rad);
+    }
+    return vec3f(rgb[0u], rgb[1u], rgb[2u]);
+}
+
+fn nb_push_record(pos: vec3f, norm: vec3f, wo: vec3f, rough: f32, alb: vec3f, metal: f32, tgt_rad: vec3f) {
+    let cap = nb_cfg.tile_cfg.z;
+    let slot = atomicAdd(&nb_meta[0u], 1u);
+    if slot < cap {
+        let max_rad = max(nb_cfg.world_inv_maxrad.w, 1.0);
+        let safe_t = clamp(max(tgt_rad, vec3f(0.0)), vec3f(0.0), vec3f(max_rad));
+        nb_records[slot] = NrcTrainRecord(
+            vec4f(pos, clamp(rough, 0.04, 1.0)),
+            vec4f(norm, 1.0),
+            vec4f(wo, 0.0),
+            vec4f(alb, metal),
+            vec4f(safe_t, 1.0),
+        );
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn gipt_nrc_collect_train(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(local_invocation_id) lid3: vec3u,
+) {
+    let lid = (lid3.y * 8u) + lid3.x;
+    for (var k = lid; k < NRC_MLP_ACTIVE; k = k + 64u) {
+        sh_nb_mlp[k] = nb_ema_weights[k];
+    }
+    workgroupBarrier();
+
+    let tw = nb_cfg.tile_cfg.x;
+    let th = nb_cfg.tile_cfg.y;
+    if (gid.x >= tw) || (gid.y >= th) {
+        return;
+    }
+    let w = nb_params.screen_dims.x;
+    let h = nb_params.screen_dims.y;
+    let frame_idx = nb_params.frame_cfg.x;
+    let ox = frame_idx & 3u;
+    let oy = (frame_idx >> 2u) & 3u;
+    let px = min((gid.x * 4u) + ox, w - 1u);
+    let py = min((gid.y * 4u) + oy, h - 1u);
+    let idx = (py * w) + px;
+    let surf = nb_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        return;
+    }
+
+    let mat_cnt = max(nb_params.extra_cfg.z, 1u);
+    let warmed = (nb_cfg.tile_cfg.w & 1u) != 0u;
+    var rng = nb_seed(px, py, frame_idx, 0x5c31u);
+    let xv = surf.pos_depth.xyz;
+    let nv = surf.norm_rough.xyz;
+
+    // Bounce 1: x_v -> h1 (train strictly on secondary suffix vertices h1 & h2 so every record
+    // in the hash-grid MLP learns one consistent total outgoing radiance function L_o(x, w_o)!)
+    let smp1 = nb_sample_cosine(nv, nb_next_f32(&rng), nb_next_f32(&rng));
+    let h1 = nb_trace_closest(xv + (nv * 1.5e-3), smp1.xyz, 1.0e-4, 1.0e4);
+    if (!h1.hit) || (dot(h1.norm, -smp1.xyz) <= 1.0e-4) {
+        return;
+    }
+    let mat1 = nb_mats[min(h1.mat_id, mat_cnt - 1u)];
+    let d1 = nb_shade_direct(h1, &rng);
+    var t1 = d1;
+
+    // Bounce 2: h1 -> h2 (for non-emissive surfaces)
+    if nb_luma(mat1.emissive_metal.rgb) <= 1.0e-4 {
+        let smp2 = nb_sample_cosine(h1.norm, nb_next_f32(&rng), nb_next_f32(&rng));
+        let h2 = nb_trace_closest(h1.pos + (h1.norm * 1.5e-3), smp2.xyz, 1.0e-4, 1.0e4);
+        if h2.hit && (dot(h2.norm, -smp2.xyz) > 1.0e-4) {
+            let mat2 = nb_mats[min(h2.mat_id, mat_cnt - 1u)];
+            let d2 = nb_shade_direct(h2, &rng);
+            var t2 = d2;
+
+            // Bounce 3: h2 -> h3 with unbiased Bellman self-bootstrapping (`direct_3 + emissive_3 + albedo_3 * boot_l`)
+            // — zero `max()` positive-bias ratchet so dimming lighting decays cleanly downward!
+            if nb_luma(mat2.emissive_metal.rgb) <= 1.0e-4 {
+                let smp3 = nb_sample_cosine(h2.norm, nb_next_f32(&rng), nb_next_f32(&rng));
+                let h3 = nb_trace_closest(h2.pos + (h2.norm * 1.5e-3), smp3.xyz, 1.0e-4, 1.0e4);
+                if h3.hit && (dot(h3.norm, -smp3.xyz) > 1.0e-4) {
+                    let mat3 = nb_mats[min(h3.mat_id, mat_cnt - 1u)];
+                    var tail_l = nb_shade_direct(h3, &rng);
+                    if warmed && (nb_luma(mat3.emissive_metal.rgb) <= 1.0e-4) {
+                        let smp4 = nb_sample_cosine(h3.norm, nb_next_f32(&rng), nb_next_f32(&rng));
+                        let h4 = nb_trace_closest(h3.pos + (h3.norm * 1.5e-3), smp4.xyz, 1.0e-4, 1.0e4);
+                        if h4.hit && (dot(h4.norm, -smp4.xyz) > 1.0e-4) {
+                            let mat4 = nb_mats[min(h4.mat_id, mat_cnt - 1u)];
+                            var boot_l = mat4.emissive_metal.rgb;
+                            if nb_luma(boot_l) <= 1.0e-4 {
+                                boot_l = nb_infer_ema_inline(
+                                    h4.pos, h4.norm, -smp4.xyz, mat4.albedo_rough.w, mat4.albedo_rough.rgb,
+                                );
+                            }
+                            tail_l = tail_l + (mat3.albedo_rough.rgb * boot_l);
+                        } else if !h4.hit {
+                            tail_l = tail_l + (mat3.albedo_rough.rgb * nb_sky_radiance(smp4.xyz));
+                        }
+                    }
+                    t2 = d2 + (mat2.albedo_rough.rgb * tail_l);
+                } else if !h3.hit {
+                    t2 = d2 + (mat2.albedo_rough.rgb * nb_sky_radiance(smp3.xyz));
+                }
+            }
+            nb_push_record(h2.pos, h2.norm, -smp2.xyz, mat2.albedo_rough.w, mat2.albedo_rough.rgb, mat2.emissive_metal.w, t2);
+            t1 = d1 + (mat1.albedo_rough.rgb * t2);
+        } else if !h2.hit {
+            t1 = d1 + (mat1.albedo_rough.rgb * nb_sky_radiance(smp2.xyz));
+        }
+    }
+
+    nb_push_record(h1.pos, h1.norm, -smp1.xyz, mat1.albedo_rough.w, mat1.albedo_rough.rgb, mat1.emissive_metal.w, t1);
+}
+"#

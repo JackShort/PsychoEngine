@@ -1,0 +1,541 @@
+/// A bake that goes on in small steps: its state and how it starts.
+namespace pe_light_baker
+
+// ============================================================================
+// Resumable, Chunked, Progress-Reporting Scene Bake Session (`SceneBakeSession`)
+// ============================================================================
+
+/// Metadata required to commit a finished bake asset record into `AuthorCtx`.
+pub struct BakeCommitMeta {
+    pub id: str
+    pub default_id: str
+    pub prev_id: Option<str>
+    pub custom_ids: Vec<str>
+    pub level: Option<str>
+    pub ask: Ask
+    pub trace: TraceOptions
+    pub around_digest: str
+    pub distribute: bool
+    pub run_compare: bool
+}
+
+/// Prepared scene & settings ready for incremental chunked baking (`prepare_scene_bake_via_ctx`).
+pub struct PreparedSceneBake {
+    pub meta: BakeCommitMeta
+    pub max_file_bytes: u64
+    pub exposure: f32
+    pub scene: BakeScene
+    pub around: pe_codec.SortedMap<str>
+    pub old_kept: Option<Kept>
+}
+
+pub enum SceneBakePrepareResult {
+    Same { report_json: str }
+    Ready { prepared: PreparedSceneBake }
+}
+
+/// One step outcome returned by `SceneBakeSession.step(chunk_texels)`.
+pub enum BakeStepResult {
+    /// Progress mid-part after tracing a chunk of texels on a large part.
+    ChunkProgress {
+        part_index: u64
+        place: u32
+        completed: u64
+        total: u64
+        traced_texels: u64
+        parts_done: u64
+        parts_total: u64
+    }
+    /// One scene part finished and is ready to append to `.engine/light/<key>/parts.bin`.
+    PartDone {
+        part_index: u64
+        place: u32
+        size: [u32; 2]
+        texels: Vec<u32>
+        completed: u64
+        total: u64
+        traced_texels: u64
+        parts_done: u64
+        parts_total: u64
+    }
+    /// Air probes finished (place 0 in `parts.bin`).
+    ProbesDone {
+        air: Air
+        probes: Vec<u32>
+        completed: u64
+        total: u64
+        traced_texels: u64
+        parts_done: u64
+        parts_total: u64
+    }
+    /// Reflection volume cubemaps finished (places `1..=captures.len()` in `parts.bin`).
+    MirrorsDone {
+        mirror: Mirror
+        cubes: Vec<u32>
+        completed: u64
+        total: u64
+        traced_texels: u64
+        parts_done: u64
+        parts_total: u64
+    }
+    /// All parts, air probes, and reflection volumes are ready; call `finish()` next.
+    AllDone
+}
+
+@derive(Copy)
+priv struct ChunkTexelOut {
+    pub index: u32
+    pub valid: bool
+    pub value: [f32; 12]
+    pub bright: f32
+    pub error: f32
+    pub dropped_lum: f64
+    pub total_lum: f64
+}
+
+@deterministic
+@inline
+priv fn bake_pt_basis(n: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+    let sign: f32 = if n.z < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let a = -1.0f32 / (sign + n.z)
+    let b = n.x * n.y * a
+    let t = pe_math.Vec3.new(1.0f32 + sign * n.x * n.x * a, sign * b, -sign * n.x)
+    let bt = pe_math.Vec3.new(b, sign + n.y * n.y * a, -n.y)
+    (t, bt)
+}
+
+@deterministic
+@inline
+priv fn bake_pt_nudge(p: pe_math.Vec3) -> f32 {
+    let m = pe_math.f32_max(pe_math.f32_max(std.f32.abs(p.x), std.f32.abs(p.y)), std.f32.abs(p.z))
+    pe_math.f32_max(m * 1.0e-4f32, 5.0e-4f32)
+}
+
+@deterministic
+@inline
+priv fn bake_max_comp3(v: pe_math.Vec3) -> f32 {
+    pe_math.f32_max(pe_math.f32_max(v.x, v.y), v.z)
+}
+
+/// Bit-exact copy of `radiance_path.blood::trace_one_texel` enabling chunked progress & cancellation
+/// within large parts while preserving 100% bit-exact parity with `bake_scene_part`.
+@deterministic
+priv fn bake_chunk_trace_texel(
+    scene: BakeScene,
+    texel: CoverTexel,
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    seed: u32,
+    place_salt: u32,
+) -> ChunkTexelOut {
+    let n_samp = if samples < 4u32 { 4u32 } else { samples }
+    let pixel_seed = pt_hash(texel.index ^ pt_hash(seed ^ place_salt))
+    let sum_a = pe_math.Vec3.zero()
+    let sum_br = pe_math.Vec3.zero()
+    let sum_bg = pe_math.Vec3.zero()
+    let sum_bb = pe_math.Vec3.zero()
+    let lum_sum: f64 = 0.0
+    let lum_sq: f64 = 0.0
+    let drop_lum: f64 = 0.0
+    let tot_lum: f64 = 0.0
+    let valid_n: u32 = 0u32
+
+    for s in 0u32..n_samp {
+        let pick = pt_sobol_pair(s, pixel_seed, 1u32)
+        let qi_raw = std.f32.floor(pick[0u64] * 4.0f32).to_u64()
+        let qi = if qi_raw > 3u64 { 3u64 } else { qi_raw }
+        let sp = texel.spots[qi]
+        let tri = scene.tris[sp.tri_id.to_u64()]
+        let w0 = 1.0f32 - sp.u - sp.v
+        let p = tri.v0.add(tri.e1.scale(sp.u)).add(tri.e2.scale(sp.v))
+        let n_avg = tri.n0.add(tri.n1).add(tri.n2)
+        let g = if tri.geo_n.dot(n_avg) >= 0.0f32 { tri.geo_n } else { tri.geo_n.neg() }
+        let n_i = tri.n0.scale(w0).add(tri.n1.scale(sp.u)).add(tri.n2.scale(sp.v)).normalize_or_zero()
+        let n = if n_i.length_squared() > 0.01f32 && n_i.dot(g) > 0.0f32 { n_i } else { g }
+
+        let r = pt_sobol_pair(s, pixel_seed, 2u32)
+        let even = pick[1u64] < 0.5f32
+        let c = if even { 1.0f32 - r[0u64] } else { std.f32.sqrt(pe_math.f32_max(1.0f32 - r[0u64], 0.0f32)) }
+        let across = std.f32.sqrt(pe_math.f32_max(1.0f32 - c * c, 0.0f32))
+        let (sin_p, cos_p) = std.f32.sin_cos(pe_math.TAU_F32 * r[1u64])
+        let to = pe_math.Vec3.new(across * cos_p, across * sin_p, c)
+        let density = (c + 0.5f32) / pe_math.TAU_F32
+        let (t_ax, b_ax) = bake_pt_basis(n)
+        let d = t_ax.scale(to.x).add(b_ax.scale(to.y)).add(n.scale(to.z)).normalize()
+        let under = d.dot(g)
+        if under < 1.0e-3f32 {
+            d = d.add(g.scale(2.0e-3f32 - 2.0f32 * pe_math.f32_min(under, 0.0f32))).normalize()
+        }
+
+        let res = trace_bake_path(
+            scene.bvh, scene.tris.view_of(), scene.mats.view_of(), scene.lamps.view_of(),
+            scene.env, scene.sky_sh, p.add(g.scale(bake_pt_nudge(p))), d, bounces, s, pixel_seed, 3u32,
+        )
+        if res.buried { continue }
+        let light = res.radiance
+        let raw_lum = field_brightness([light.x, light.y, light.z]).to_f64()
+        if clamp_max is .Some(cap) {
+            let peak = bake_max_comp3(light)
+            if peak > cap && peak > 1.0e-9f32 {
+                let sc = cap / peak
+                light = light.scale(sc)
+                drop_lum += raw_lum * (1.0 - sc.to_f64())
+            }
+        }
+        tot_lum += raw_lum
+        let weighted = light.scale(1.0f32 / (pe_math.PI_F32 * density))
+        let fit = pb_fit(c)
+        let lean = t_ax.scale(to.x * fit[1u64]).add(b_ax.scale(to.y * fit[1u64])).add(n.scale(fit[0u64]))
+        let l_val = field_brightness([weighted.x, weighted.y, weighted.z]).to_f64() * c.to_f64()
+        sum_a = sum_a.add(weighted.scale(c - fit[0u64]))
+        sum_br = sum_br.add(lean.scale(weighted.x))
+        sum_bg = sum_bg.add(lean.scale(weighted.y))
+        sum_bb = sum_bb.add(lean.scale(weighted.z))
+        lum_sum += l_val
+        lum_sq += l_val * l_val
+        valid_n += 1u32
+    }
+
+    if valid_n == 0u32 || valid_n * 4u32 < n_samp {
+        return ChunkTexelOut {
+            index: texel.index, valid: false, value: [0.0f32; 12], bright: 0.0f32, error: 0.0f32,
+            dropped_lum: drop_lum, total_lum: tot_lum,
+        }
+    }
+    let nf = valid_n.to_f32()
+    let inv_n = 1.0f32 / nf
+    let val: [f32; 12] = [
+        sum_a.x * inv_n, sum_a.y * inv_n, sum_a.z * inv_n,
+        sum_br.x * inv_n, sum_br.y * inv_n, sum_br.z * inv_n,
+        sum_bg.x * inv_n, sum_bg.y * inv_n, sum_bg.z * inv_n,
+        sum_bb.x * inv_n, sum_bb.y * inv_n, sum_bb.z * inv_n,
+    ]
+    let br = (lum_sum / nf.to_f64()).to_f32()
+    let denom = if valid_n > 1u32 { (valid_n - 1u32).to_f64() } else { 1.0 }
+    let variance = pe_math.f64_max(lum_sq / nf.to_f64() - br.to_f64() * br.to_f64(), 0.0) / denom
+    ChunkTexelOut {
+        index: texel.index, valid: true, value: val, bright: br, error: variance.to_f32(),
+        dropped_lum: drop_lum, total_lum: tot_lum,
+    }
+}
+
+@deterministic
+priv fn bake_chunk_trace_slice(
+    scene: BakeScene,
+    texels: [CoverTexel],
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    seed: u32,
+    place_salt: u32,
+) -> Vec<ChunkTexelOut> {
+    let n = texels.len()
+    let zero = ChunkTexelOut {
+        index: 0u32, valid: false, value: [0.0f32; 12], bright: 0.0f32, error: 0.0f32,
+        dropped_lum: 0.0, total_lum: 0.0,
+    }
+    let out = Vec.filled<ChunkTexelOut>(n, zero)
+    if n == 0u64 { return out }
+    let chunk: u64 = 16u64
+    if n >= chunk && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<ChunkTexelOut>(mut out.items.slice_mut(0u64, n), chunk, |ci: u64, mut slot: [ChunkTexelOut]| {
+            let base_i = ci * chunk
+            for k in 0u64..slot.len() {
+                slot[k] = bake_chunk_trace_texel(scene, texels[base_i + k], samples, bounces, clamp_max, seed, place_salt)
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            out[i] = bake_chunk_trace_texel(scene, texels[i], samples, bounces, clamp_max, seed, place_salt)
+        }
+    }
+    out
+}
+
+priv struct ActiveChunkPart {
+    part_idx: u64
+    cover: Cover
+    field: Field
+    cursor: u64
+    noise_sum: f64
+    noise_count: u64
+    bright_sum: f64
+    dropped_sum: f64
+}
+
+/// Cooperative, resumable, progress-reporting bake session (`caps: []`, `@deterministic`).
+/// - Sorts parts smallest-first during execution so finished parts persist quickly to `parts.bin`,
+///   then assembles final `PELIGHT1` blocks in canonical `0..scene.parts.len()` order (bit-exact!).
+/// - Steps large parts in chunks so progress (`completed` / `10_000`) updates frequently and
+///   cancellation stops promptly with already-completed parts preserved on disk.
+/// - Reloads valid cached parts from `PartsBinDecoded` on resume, skips re-tracing them, and
+///   reports exact `"carried"` count in the result JSON.
+pub struct SceneBakeSession {
+    pub scene: BakeScene
+    pub around: pe_codec.SortedMap<str>
+    pub asset_id: str
+    pub level: Option<str>
+    pub ask: Ask
+    pub trace: TraceOptions
+    pub old_kept: Option<Kept>
+    pub max_file_bytes: u64
+    pub exposure: f32
+    pub layers: u32
+    pub old_by_digest: pe_codec.SortedMap<u64>
+    pub change_boxes: Vec<[f32; 6]>
+    pub bake_order: Vec<u64>
+    pub order_cursor: u64
+    pub part_texels: Vec<Option<Vec<u32>>>
+    pub carried_parts: u64
+    pub persisted_parts: u64
+    pub total_texels: u64
+    pub traced_texels: u64
+    pub kept_parts: u64
+    pub noise_sum: f64
+    pub noise_count: u64
+    pub bright_sum: f64
+    pub dropped_sum: f64
+    pub least_tpm: f32
+    pub total_work: u64
+    pub done_work: u64
+    pub probe_weight: u64
+    pub mirror_weight: u64
+    pub air_plan: Option<Air>
+    pub probes: Vec<u32>
+    pub probes_inside: Option<u64>
+    pub probes_done: bool
+    pub mirror_plan: Option<Mirror>
+    pub without_refl: Option<str>
+    pub cubes: Vec<u32>
+    pub refl_inside: Vec<str>
+    pub mirrors_done: bool
+    priv active: Option<ActiveChunkPart>
+    priv gpu_state: Option<GpuBakeDriverState>
+}
+
+pub fn SceneBakeSession.start(
+    move scene: BakeScene,
+    move around: pe_codec.SortedMap<str>,
+    asset_id: str,
+    level: Option<str>,
+    ask: Ask,
+    trace: TraceOptions,
+    move old_kept: Option<Kept>,
+    max_file_bytes: u64,
+    exposure: f32,
+    move cached_parts: Option<PartsBinDecoded>,
+) -> SceneBakeSession fails { pe_plugin.PluginError } {
+    ask.check()?
+    if scene.parts.is_empty() {
+        let det = std.json.object()
+        det.push("left", group_reasons(scene.left.view_of()))
+        fail pe_plugin.refused(
+            "nothing_to_bake",
+            "No part of this level can hold baked light. It takes opaque visuals that stand still. See guide baked light",
+            det.finish().encode(),
+        )
+    }
+
+    let layers: u32 = if trace.shared { 2u32 } else { 4u32 }
+    let old_by_digest = pe_codec.SortedMap.new<u64>()
+    let change_boxes = Vec.new<[f32; 6]>()
+    if old_kept is .Some(ok) {
+        if ok.layers == layers {
+            for bi in 0u64..ok.blocks.len() {
+                let _ = old_by_digest.insert(ok.blocks[bi].digest.clone(), bi)
+            }
+            for bi in 0u64..ok.blocks.len() {
+                let od = ok.blocks[bi].digest
+                let still_here = false
+                for pi in 0u64..scene.parts.len() {
+                    if scene.parts[pi].block.digest == od { still_here = true; break }
+                }
+                if !still_here {
+                    if ok.blocks[bi].bounds is .Some(b) { change_boxes.push(b) }
+                }
+            }
+            for pi in 0u64..scene.parts.len() {
+                if !old_by_digest.contains(scene.parts[pi].block.digest) {
+                    change_boxes.push(scene.parts[pi].bounds)
+                }
+            }
+        }
+    }
+
+    let n_parts = scene.parts.len()
+    let bake_order = Vec.with_capacity<u64>(n_parts)
+    let areas = Vec.with_capacity<u64>(n_parts)
+    let total_texels: u64 = 0u64
+    let least_tpm: f32 = std.f32.MAX
+    for pi in 0u64..n_parts {
+        let p = scene.parts[pi]
+        let area = p.block.size[0u64].to_u64() * p.block.size[1u64].to_u64()
+        areas.push(area)
+        total_texels += area
+        if p.block.texels_per_meter < least_tpm { least_tpm = p.block.texels_per_meter }
+        bake_order.push(pi)
+    }
+    // Sort smallest parts first (deterministic tie-break by original index) so finished parts flush early.
+    let si: u64 = 1u64
+    while si < bake_order.len() {
+        let sj = si
+        while sj > 0u64 {
+            let a = bake_order[sj - 1u64]
+            let b = bake_order[sj]
+            let swap_needed = areas[a] > areas[b] || (areas[a] == areas[b] && a > b)
+            if !swap_needed { break }
+            bake_order.swap(sj - 1u64, sj)
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+
+    // Plan air probes & reflection volumes up-front
+    let air_plan: Option<Air> = if trace.probe_spacing > 0.0f32 {
+        match plan_air_grid(scene.lit_bounds, trace.probe_spacing) {
+            .Some(air) => { air.check()?; .Some(air) }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let (mirror_plan, without_refl) = plan_mirror(scene.reflection_probes.view_of(), trace.reflection_edge)
+    if mirror_plan is .Some(mir) { mir.check()? }
+
+    let cap_extra = if total_texels / 8u64 > 64u64 { total_texels / 8u64 } else { 64u64 }
+    let probe_weight: u64 = match air_plan {
+        .Some(a) => {
+            let raw = a.count() * AIR_MORE_SAMPLES.to_u64()
+            if raw < cap_extra { raw } else { cap_extra }
+        }
+        .None => 0u64
+    }
+    let mirror_weight: u64 = match mirror_plan {
+        .Some(m) => {
+            let raw = m.captures.len() * m.side.to_u64() * m.side.to_u64() * 6u64 / 4u64
+            if raw < cap_extra { raw } else { cap_extra }
+        }
+        .None => 0u64
+    }
+    let total_work = total_texels + probe_weight + mirror_weight
+    if total_work == 0u64 { total_work = 1u64 }
+
+    // Reload any valid cached parts / probes / mirrors from `.engine/light/<key>/parts.bin`
+    let part_texels = Vec.with_capacity<Option<Vec<u32>>>(n_parts)
+    let carried_parts: u64 = 0u64
+    let persisted_parts: u64 = 0u64
+    let done_work: u64 = 0u64
+    for pi in 0u64..n_parts {
+        let p = scene.parts[pi]
+        let expected_words = areas[pi] * layers.to_u64()
+        let loaded_opt: Option<Vec<u32>> = match cached_parts {
+            .Some(cp) => match cp.get(p.block.place) {
+                .Some(fp) => {
+                    if fp.size[0u64] == p.block.size[0u64] && fp.size[1u64] == p.block.size[1u64] && fp.texels.len() == expected_words {
+                        .Some(move fp.texels)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        if loaded_opt is .Some(_) {
+            carried_parts += 1u64
+            persisted_parts += 1u64
+            done_work += areas[pi]
+        }
+        part_texels.push(move loaded_opt)
+    }
+
+    let probes = Vec.new<u32>()
+    let probes_inside: Option<u64> = .None
+    let probes_done = air_plan is .None
+    if air_plan is .Some(air) {
+        if cached_parts is .Some(cp) {
+            if cp.get(0u32) is .Some(fp) {
+                if fp.texels.len() == air.count() * PROBE_WORDS {
+                    let ins: u64 = 0u64
+                    for idx in 0u64..air.count() {
+                        if (fp.texels[idx * PROBE_WORDS + 3u64] & 1u32) == 0u32 { ins += 1u64 }
+                    }
+                    probes = move fp.texels
+                    probes_inside = .Some(ins)
+                    probes_done = true
+                    done_work += probe_weight
+                }
+            }
+        }
+    }
+
+    let cubes = Vec.new<u32>()
+    let mirrors_done = mirror_plan is .None
+    if mirror_plan is .Some(mir) {
+        if cached_parts is .Some(cp) {
+            let each = mir.each()
+            let all_ok = !mir.captures.is_empty()
+            for vi in 0u64..mir.captures.len() {
+                match cp.get(1u32 + vi.to_u32()) {
+                    .Some(fp) if fp.texels.len() == each => {}
+                    _ => { all_ok = false; break }
+                }
+            }
+            if all_ok {
+                let restored = Vec.with_capacity<u32>(mir.texels())
+                for vi in 0u64..mir.captures.len() {
+                    if cp.get(1u32 + vi.to_u32()) is .Some(fp) {
+                        for k in 0u64..fp.texels.len() { restored.push(fp.texels[k]) }
+                    }
+                }
+                cubes = move restored
+                mirrors_done = true
+                done_work += mirror_weight
+            }
+        }
+    }
+
+    SceneBakeSession {
+        scene: move scene
+        around: move around
+        asset_id: asset_id.clone()
+        level: level.clone()
+        ask
+        trace
+        old_kept: move old_kept
+        max_file_bytes
+        exposure
+        layers
+        old_by_digest: move old_by_digest
+        change_boxes: move change_boxes
+        bake_order: move bake_order
+        order_cursor: 0u64
+        part_texels: move part_texels
+        carried_parts
+        persisted_parts
+        total_texels
+        traced_texels: 0u64
+        kept_parts: 0u64
+        noise_sum: 0.0
+        noise_count: 0u64
+        bright_sum: 0.0
+        dropped_sum: 0.0
+        least_tpm
+        total_work
+        done_work
+        probe_weight
+        mirror_weight
+        air_plan
+        probes: move probes
+        probes_inside
+        probes_done
+        mirror_plan: move mirror_plan
+        without_refl: move without_refl
+        cubes: move cubes
+        refl_inside: Vec.new<str>()
+        mirrors_done
+        active: .None
+        gpu_state: .None
+    }
+}

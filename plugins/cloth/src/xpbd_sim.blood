@@ -1,0 +1,433 @@
+/// `XpbdClothSim`: making, moving and tearing a cloth.
+namespace pe_cloth
+
+// ============================================================================
+// XPBD Cloth Solver (Serial Reference + Venom ColorGraphProof Parallel Solver)
+// ============================================================================
+
+pub struct XpbdClothSim {
+    /// Optional maximum distances from the fully posed pin_targets, in metres.
+    /// A negative value leaves the control free. Zero is a hard pin.
+    pub max_travel: Vec<f32> = []
+    pub positions: Vec<pe_math.Vec3>
+    pub prev_positions: Vec<pe_math.Vec3>
+    pub velocities: Vec<pe_math.Vec3>
+    pub rest_positions: Vec<pe_math.Vec3>
+    pub pin_targets: Vec<pe_math.Vec3>
+    pub inv_masses: Vec<f32>
+    pub normals: Vec<pe_math.Vec3>
+    pub triangles: Vec<[u32; 3]>
+    pub triangle_active: Vec<bool>
+    pub distance_constraints: Vec<DistanceConstraint>
+    pub distance_batches: Vec<ConstraintBatch>
+    pub bend_constraints: Vec<DihedralBendConstraint>
+    pub bend_batches: Vec<ConstraintBatch>
+    pub tethers: Vec<LraTether>
+    pub colliders: Vec<ClothCollider>
+    pub colliders_before: Vec<ClothCollider>
+    pub around: Around
+    pub params: ClothParams
+    pub tears: Vec<TearEvent>
+    pub time: f32
+}
+
+pub fn XpbdClothSim.new(move topology: ClothTopology, params: ClothParams) -> XpbdClothSim {
+    let n = topology.positions.len()
+    let tri_count = topology.triangles.len()
+    let prev = Vec.with_capacity<pe_math.Vec3>(n)
+    let rest = Vec.with_capacity<pe_math.Vec3>(n)
+    let pins = Vec.with_capacity<pe_math.Vec3>(n)
+    for i in 0u64..n {
+        let p = topology.positions[i]
+        prev.push(p)
+        rest.push(p)
+        pins.push(p)
+    }
+    let tethers = if params.lra_tethers {
+        compute_lra_tethers(rest.view_of(), topology.triangles.view_of(), topology.inv_masses.view_of())
+    } else {
+        Vec.new<LraTether>()
+    }
+    let sim = XpbdClothSim {
+        positions: move topology.positions
+        prev_positions: move prev
+        velocities: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        rest_positions: move rest
+        pin_targets: move pins
+        inv_masses: move topology.inv_masses
+        normals: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+        triangles: move topology.triangles
+        triangle_active: Vec.filled<bool>(tri_count, true)
+        distance_constraints: move topology.distance_constraints
+        distance_batches: move topology.distance_batches
+        bend_constraints: move topology.bend_constraints
+        bend_batches: move topology.bend_batches
+        tethers: move tethers
+        colliders: Vec.new<ClothCollider>()
+        colliders_before: Vec.new<ClothCollider>()
+        around: Around.empty()
+        params
+        tears: Vec.new<TearEvent>()
+        time: 0.0f32
+    }
+    sim.recompute_normals()
+    sim
+}
+
+pub fn XpbdClothSim.ensure_lra_tethers(mut sim: XpbdClothSim) {
+    if sim.tethers.len() != sim.positions.len() {
+        sim.tethers = compute_lra_tethers(
+            sim.rest_positions.view_of(),
+            sim.triangles.view_of(),
+            sim.inv_masses.view_of(),
+        )
+    }
+}
+
+pub fn XpbdClothSim.set_colliders(mut sim: XpbdClothSim, move next: Vec<ClothCollider>, at_once: bool) {
+    if at_once || sim.colliders.len() != next.len() {
+        let copy = Vec.with_capacity<ClothCollider>(next.len())
+        for i in 0u64..next.len() { copy.push(next[i]) }
+        sim.colliders_before = move copy
+    } else {
+        sim.colliders_before = std.mem.replace(mut sim.colliders, Vec.new<ClothCollider>())
+    }
+    sim.colliders = move next
+}
+
+pub fn XpbdClothSim.clone_sim(s: XpbdClothSim) -> XpbdClothSim {
+    let n = s.positions.len()
+    let pos = Vec.with_capacity<pe_math.Vec3>(n)
+    let prev = Vec.with_capacity<pe_math.Vec3>(n)
+    let vel = Vec.with_capacity<pe_math.Vec3>(n)
+    let rest = Vec.with_capacity<pe_math.Vec3>(n)
+    let pins = Vec.with_capacity<pe_math.Vec3>(n)
+    let inv = Vec.with_capacity<f32>(n)
+    let norm = Vec.with_capacity<pe_math.Vec3>(n)
+    for i in 0u64..n {
+        pos.push(s.positions[i]); prev.push(s.prev_positions[i]); vel.push(s.velocities[i])
+        rest.push(s.rest_positions[i]); pins.push(s.pin_targets[i]); inv.push(s.inv_masses[i])
+        norm.push(s.normals[i])
+    }
+    let tris = Vec.with_capacity<[u32; 3]>(s.triangles.len())
+    let tri_a = Vec.with_capacity<bool>(s.triangle_active.len())
+    for i in 0u64..s.triangles.len() { tris.push(s.triangles[i]) }
+    for i in 0u64..s.triangle_active.len() { tri_a.push(s.triangle_active[i]) }
+    let dc = Vec.with_capacity<DistanceConstraint>(s.distance_constraints.len())
+    let db = Vec.with_capacity<ConstraintBatch>(s.distance_batches.len())
+    for i in 0u64..s.distance_constraints.len() { dc.push(s.distance_constraints[i]) }
+    for i in 0u64..s.distance_batches.len() { db.push(s.distance_batches[i]) }
+    let bc = Vec.with_capacity<DihedralBendConstraint>(s.bend_constraints.len())
+    let bb = Vec.with_capacity<ConstraintBatch>(s.bend_batches.len())
+    for i in 0u64..s.bend_constraints.len() { bc.push(s.bend_constraints[i]) }
+    for i in 0u64..s.bend_batches.len() { bb.push(s.bend_batches[i]) }
+    let col = Vec.with_capacity<ClothCollider>(s.colliders.len())
+    let col_b = Vec.with_capacity<ClothCollider>(s.colliders_before.len())
+    for i in 0u64..s.colliders.len() { col.push(s.colliders[i]) }
+    for i in 0u64..s.colliders_before.len() { col_b.push(s.colliders_before[i]) }
+    let tears = Vec.with_capacity<TearEvent>(s.tears.len())
+    for i in 0u64..s.tears.len() { tears.push(s.tears[i]) }
+    let tethers = Vec.with_capacity<LraTether>(s.tethers.len())
+    for i in 0u64..s.tethers.len() { tethers.push(s.tethers[i]) }
+    XpbdClothSim {
+        positions: move pos, prev_positions: move prev, velocities: move vel,
+        max_travel: s.max_travel.clone(),
+        rest_positions: move rest, pin_targets: move pins, inv_masses: move inv,
+        normals: move norm, triangles: move tris, triangle_active: move tri_a,
+        distance_constraints: move dc, distance_batches: move db,
+        bend_constraints: move bc, bend_batches: move bb,
+        tethers: move tethers,
+        colliders: move col, colliders_before: move col_b,
+        around: s.around.clone_around(),
+        params: s.params, tears: move tears, time: s.time,
+    }
+}
+
+pub fn XpbdClothSim.set_root_transform(mut sim: XpbdClothSim, root: pe_math.Mat4) {
+    for i in 0u64..sim.positions.len() {
+        if sim.inv_masses[i] == 0.0f32 {
+            sim.pin_targets[i] = root.transform_point3(sim.rest_positions[i])
+        }
+    }
+}
+
+pub fn XpbdClothSim.set_pin_target(mut sim: XpbdClothSim, vertex: u64, world_pos: pe_math.Vec3) {
+    if vertex < sim.positions.len() {
+        sim.inv_masses[vertex] = 0.0f32
+        sim.pin_targets[vertex] = world_pos
+        sim.positions[vertex] = world_pos
+        sim.prev_positions[vertex] = world_pos
+        sim.velocities[vertex] = pe_math.Vec3.zero()
+        sim.tethers.clear()
+    }
+}
+
+pub fn XpbdClothSim.reset(mut sim: XpbdClothSim, root: pe_math.Mat4) {
+    for i in 0u64..sim.positions.len() {
+        let p = root.transform_point3(sim.rest_positions[i])
+        sim.positions[i] = p
+        sim.prev_positions[i] = p
+        sim.pin_targets[i] = p
+        sim.velocities[i] = pe_math.Vec3.zero()
+    }
+    sim.time = 0.0f32
+    sim.recompute_normals()
+}
+
+pub fn XpbdClothSim.shift(mut sim: XpbdClothSim, by: pe_math.Vec3) {
+    let to = pe_math.Mat4.from_translation(by)
+    let n = sim.positions.len()
+    let bx4 = std.simd.f32x4.splat(by.x)
+    let by4 = std.simd.f32x4.splat(by.y)
+    let bz4 = std.simd.f32x4.splat(by.z)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let p0 = sim.positions[i]; let p1 = sim.positions[i + 1u64]
+        let p2 = sim.positions[i + 2u64]; let p3 = sim.positions[i + 3u64]
+        let px = (std.simd.f32x4.from_array([p0.x, p1.x, p2.x, p3.x]) + bx4).to_array()
+        let py = (std.simd.f32x4.from_array([p0.y, p1.y, p2.y, p3.y]) + by4).to_array()
+        let pz = (std.simd.f32x4.from_array([p0.z, p1.z, p2.z, p3.z]) + bz4).to_array()
+        sim.positions[i] = pe_math.Vec3.new(px[0u64], py[0u64], pz[0u64])
+        sim.positions[i + 1u64] = pe_math.Vec3.new(px[1u64], py[1u64], pz[1u64])
+        sim.positions[i + 2u64] = pe_math.Vec3.new(px[2u64], py[2u64], pz[2u64])
+        sim.positions[i + 3u64] = pe_math.Vec3.new(px[3u64], py[3u64], pz[3u64])
+
+        let q0 = sim.prev_positions[i]; let q1 = sim.prev_positions[i + 1u64]
+        let q2 = sim.prev_positions[i + 2u64]; let q3 = sim.prev_positions[i + 3u64]
+        let qx = (std.simd.f32x4.from_array([q0.x, q1.x, q2.x, q3.x]) + bx4).to_array()
+        let qy = (std.simd.f32x4.from_array([q0.y, q1.y, q2.y, q3.y]) + by4).to_array()
+        let qz = (std.simd.f32x4.from_array([q0.z, q1.z, q2.z, q3.z]) + bz4).to_array()
+        sim.prev_positions[i] = pe_math.Vec3.new(qx[0u64], qy[0u64], qz[0u64])
+        sim.prev_positions[i + 1u64] = pe_math.Vec3.new(qx[1u64], qy[1u64], qz[1u64])
+        sim.prev_positions[i + 2u64] = pe_math.Vec3.new(qx[2u64], qy[2u64], qz[2u64])
+        sim.prev_positions[i + 3u64] = pe_math.Vec3.new(qx[3u64], qy[3u64], qz[3u64])
+
+        let r0 = sim.pin_targets[i]; let r1 = sim.pin_targets[i + 1u64]
+        let r2 = sim.pin_targets[i + 2u64]; let r3 = sim.pin_targets[i + 3u64]
+        let rx = (std.simd.f32x4.from_array([r0.x, r1.x, r2.x, r3.x]) + bx4).to_array()
+        let ry = (std.simd.f32x4.from_array([r0.y, r1.y, r2.y, r3.y]) + by4).to_array()
+        let rz = (std.simd.f32x4.from_array([r0.z, r1.z, r2.z, r3.z]) + bz4).to_array()
+        sim.pin_targets[i] = pe_math.Vec3.new(rx[0u64], ry[0u64], rz[0u64])
+        sim.pin_targets[i + 1u64] = pe_math.Vec3.new(rx[1u64], ry[1u64], rz[1u64])
+        sim.pin_targets[i + 2u64] = pe_math.Vec3.new(rx[2u64], ry[2u64], rz[2u64])
+        sim.pin_targets[i + 3u64] = pe_math.Vec3.new(rx[3u64], ry[3u64], rz[3u64])
+        i += 4u64
+    }
+    while i < n {
+        sim.positions[i] = sim.positions[i].add(by)
+        sim.prev_positions[i] = sim.prev_positions[i].add(by)
+        sim.pin_targets[i] = sim.pin_targets[i].add(by)
+        i += 1u64
+    }
+    for ci in 0u64..sim.colliders.len() { sim.colliders[ci] = sim.colliders[ci].transform(to) }
+    for ci in 0u64..sim.colliders_before.len() { sim.colliders_before[ci] = sim.colliders_before[ci].transform(to) }
+    sim.around.shift(by)
+}
+
+@deterministic
+pub fn XpbdClothSim.recompute_normals(mut sim: XpbdClothSim) {
+    let nv = sim.normals.len()
+    for i in 0u64..nv { sim.normals[i] = pe_math.Vec3.zero() }
+    let nt = sim.triangles.len()
+    let ti: u64 = 0u64
+    while ti + 4u64 <= nt {
+        let act0 = sim.triangle_active[ti]
+        let act1 = sim.triangle_active[ti + 1u64]
+        let act2 = sim.triangle_active[ti + 2u64]
+        let act3 = sim.triangle_active[ti + 3u64]
+        if act0 && act1 && act2 && act3 {
+            let t0 = sim.triangles[ti]; let t1 = sim.triangles[ti + 1u64]
+            let t2 = sim.triangles[ti + 2u64]; let t3 = sim.triangles[ti + 3u64]
+            let a0 = t0[0u64].to_u64(); let b0 = t0[1u64].to_u64(); let c0 = t0[2u64].to_u64()
+            let a1 = t1[0u64].to_u64(); let b1 = t1[1u64].to_u64(); let c1 = t1[2u64].to_u64()
+            let a2 = t2[0u64].to_u64(); let b2 = t2[1u64].to_u64(); let c2 = t2[2u64].to_u64()
+            let a3 = t3[0u64].to_u64(); let b3 = t3[1u64].to_u64(); let c3 = t3[2u64].to_u64()
+            let pa0 = sim.positions[a0]; let pa1 = sim.positions[a1]; let pa2 = sim.positions[a2]; let pa3 = sim.positions[a3]
+            let pb0 = sim.positions[b0]; let pb1 = sim.positions[b1]; let pb2 = sim.positions[b2]; let pb3 = sim.positions[b3]
+            let pc0 = sim.positions[c0]; let pc1 = sim.positions[c1]; let pc2 = sim.positions[c2]; let pc3 = sim.positions[c3]
+            let pax = std.simd.f32x4.from_array([pa0.x, pa1.x, pa2.x, pa3.x])
+            let pay = std.simd.f32x4.from_array([pa0.y, pa1.y, pa2.y, pa3.y])
+            let paz = std.simd.f32x4.from_array([pa0.z, pa1.z, pa2.z, pa3.z])
+            let e1x = std.simd.f32x4.from_array([pb0.x, pb1.x, pb2.x, pb3.x]) - pax
+            let e1y = std.simd.f32x4.from_array([pb0.y, pb1.y, pb2.y, pb3.y]) - pay
+            let e1z = std.simd.f32x4.from_array([pb0.z, pb1.z, pb2.z, pb3.z]) - paz
+            let e2x = std.simd.f32x4.from_array([pc0.x, pc1.x, pc2.x, pc3.x]) - pax
+            let e2y = std.simd.f32x4.from_array([pc0.y, pc1.y, pc2.y, pc3.y]) - pay
+            let e2z = std.simd.f32x4.from_array([pc0.z, pc1.z, pc2.z, pc3.z]) - paz
+            let nx = (e1y * e2z - e1z * e2y).to_array()
+            let ny = (e1z * e2x - e1x * e2z).to_array()
+            let nz = (e1x * e2y - e1y * e2x).to_array()
+            let n0 = pe_math.Vec3.new(nx[0u64], ny[0u64], nz[0u64])
+            sim.normals[a0] = sim.normals[a0].add(n0); sim.normals[b0] = sim.normals[b0].add(n0); sim.normals[c0] = sim.normals[c0].add(n0)
+            let n1 = pe_math.Vec3.new(nx[1u64], ny[1u64], nz[1u64])
+            sim.normals[a1] = sim.normals[a1].add(n1); sim.normals[b1] = sim.normals[b1].add(n1); sim.normals[c1] = sim.normals[c1].add(n1)
+            let n2 = pe_math.Vec3.new(nx[2u64], ny[2u64], nz[2u64])
+            sim.normals[a2] = sim.normals[a2].add(n2); sim.normals[b2] = sim.normals[b2].add(n2); sim.normals[c2] = sim.normals[c2].add(n2)
+            let n3 = pe_math.Vec3.new(nx[3u64], ny[3u64], nz[3u64])
+            sim.normals[a3] = sim.normals[a3].add(n3); sim.normals[b3] = sim.normals[b3].add(n3); sim.normals[c3] = sim.normals[c3].add(n3)
+        } else {
+            for k in 0u64..4u64 {
+                let idx = ti + k
+                if !sim.triangle_active[idx] { continue }
+                let tri = sim.triangles[idx]
+                let a = tri[0u64].to_u64(); let b = tri[1u64].to_u64(); let c = tri[2u64].to_u64()
+                let n = sim.positions[b].sub(sim.positions[a]).cross(sim.positions[c].sub(sim.positions[a]))
+                sim.normals[a] = sim.normals[a].add(n)
+                sim.normals[b] = sim.normals[b].add(n)
+                sim.normals[c] = sim.normals[c].add(n)
+            }
+        }
+        ti += 4u64
+    }
+    while ti < nt {
+        if sim.triangle_active[ti] {
+            let tri = sim.triangles[ti]
+            let a = tri[0u64].to_u64()
+            let b = tri[1u64].to_u64()
+            let c = tri[2u64].to_u64()
+            let n = sim.positions[b].sub(sim.positions[a]).cross(sim.positions[c].sub(sim.positions[a]))
+            sim.normals[a] = sim.normals[a].add(n)
+            sim.normals[b] = sim.normals[b].add(n)
+            sim.normals[c] = sim.normals[c].add(n)
+        }
+        ti += 1u64
+    }
+    let z4 = std.simd.f32x4.splat(0.0f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let neg1 = std.simd.f32x4.splat(-1.0f32)
+    let eps8 = std.simd.f32x4.splat(1.0e-8f32)
+    let i: u64 = 0u64
+    while i + 4u64 <= nv {
+        let v0 = sim.normals[i]; let v1 = sim.normals[i + 1u64]
+        let v2 = sim.normals[i + 2u64]; let v3 = sim.normals[i + 3u64]
+        let vx = std.simd.f32x4.from_array([v0.x, v1.x, v2.x, v3.x])
+        let vy = std.simd.f32x4.from_array([v0.y, v1.y, v2.y, v3.y])
+        let vz = std.simd.f32x4.from_array([v0.z, v1.z, v2.z, v3.z])
+        let sq = (vx * vx + vy * vy) + vz * vz
+        let l = sq.max(z4).sqrt()
+        let ok = l > eps8
+        let inv = one4 / std.simd.f32x4.select(ok, l, one4)
+        let rx = std.simd.f32x4.select(ok, vx * inv, z4).to_array()
+        let ry = std.simd.f32x4.select(ok, vy * inv, z4).to_array()
+        let rz = std.simd.f32x4.select(ok, vz * inv, neg1).to_array()
+        sim.normals[i] = pe_math.Vec3.new(rx[0u64], ry[0u64], rz[0u64])
+        sim.normals[i + 1u64] = pe_math.Vec3.new(rx[1u64], ry[1u64], rz[1u64])
+        sim.normals[i + 2u64] = pe_math.Vec3.new(rx[2u64], ry[2u64], rz[2u64])
+        sim.normals[i + 3u64] = pe_math.Vec3.new(rx[3u64], ry[3u64], rz[3u64])
+        i += 4u64
+    }
+    while i < nv {
+        let l = vec_len(sim.normals[i])
+        sim.normals[i] = if l > 1.0e-8f32 {
+            sim.normals[i].scale(1.0f32 / l)
+        } else {
+            pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+        }
+        i += 1u64
+    }
+}
+
+@deterministic
+pub fn XpbdClothSim.max_edge_strain(sim: XpbdClothSim) -> f32 {
+    let worst: f32 = 0.0f32
+    for i in 0u64..sim.distance_constraints.len() {
+        let c = sim.distance_constraints[i]
+        if c.torn || c.rest_length <= 1.0e-6f32 { continue }
+        let d = vec_len(sim.positions[c.a.to_u64()].sub(sim.positions[c.b.to_u64()]))
+        let err = std.f32.abs(d / c.rest_length - 1.0f32)
+        if err > worst { worst = err }
+    }
+    worst
+}
+
+pub fn XpbdClothSim.torn_edge_count(sim: XpbdClothSim) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..sim.distance_constraints.len() {
+        if sim.distance_constraints[i].torn { count += 1u64 }
+    }
+    count
+}
+
+/// Build a compiler/runtime-verified `std.sync.ColorGraphProof` over `sim.distance_batches`
+/// proving every distance constraint color batch touches strictly pairwise-disjoint vertices!
+pub fn XpbdClothSim.build_distance_color_proof(
+    sim: XpbdClothSim,
+) -> Result<std.sync.ColorGraphProof, std.sync.DisjointViolation> {
+    let batches = Vec.with_capacity<Vec<u32>>(sim.distance_batches.len())
+    for b in 0u64..sim.distance_batches.len() {
+        let batch = sim.distance_batches[b]
+        let idxs = Vec.with_capacity<u32>(batch.count * 2u64)
+        for k in 0u64..batch.count {
+            let c = sim.distance_constraints[batch.start + k]
+            idxs.push(c.a)
+            idxs.push(c.b)
+        }
+        batches.push(move idxs)
+    }
+    std.sync.ColorGraphProof.verify(move batches, sim.positions.len())
+}
+
+/// Build a verified `std.sync.ColorGraphProof` over `sim.bend_batches`
+/// proving every 4-vertex dihedral-bend color batch touches strictly pairwise-disjoint vertices!
+pub fn XpbdClothSim.build_bend_color_proof(
+    sim: XpbdClothSim,
+) -> Result<std.sync.ColorGraphProof, std.sync.DisjointViolation> {
+    let batches = Vec.with_capacity<Vec<u32>>(sim.bend_batches.len())
+    for b in 0u64..sim.bend_batches.len() {
+        let batch = sim.bend_batches[b]
+        let idxs = Vec.with_capacity<u32>(batch.count * 4u64)
+        for k in 0u64..batch.count {
+            let bc = sim.bend_constraints[batch.start + k]
+            idxs.push(bc.p0)
+            idxs.push(bc.p1)
+            idxs.push(bc.p2)
+            idxs.push(bc.p3)
+        }
+        batches.push(move idxs)
+    }
+    std.sync.ColorGraphProof.verify(move batches, sim.positions.len())
+}
+
+@deterministic
+fn XpbdClothSim.evaluate_tearing(mut sim: XpbdClothSim, max_stretch_ratio: f32) {
+    let newly_torn = Vec.new<[u32; 2]>()
+    for ci in 0u64..sim.distance_constraints.len() {
+        let c = sim.distance_constraints[ci]
+        if c.torn || c.rest_length <= 1.0e-6f32 { continue }
+        let a = c.a.to_u64()
+        let b = c.b.to_u64()
+        if sim.inv_masses[a] == 0.0f32 && sim.inv_masses[b] == 0.0f32 { continue }
+        let dist = vec_len(sim.positions[a].sub(sim.positions[b]))
+        let ratio = dist / c.rest_length
+        if ratio > max_stretch_ratio {
+            sim.distance_constraints[ci].torn = true
+            newly_torn.push([c.a, c.b])
+            sim.tears.push(TearEvent {
+                constraint_index: ci
+                edge_a: c.a
+                edge_b: c.b
+                strain_ratio: ratio
+                position: sim.positions[a].add(sim.positions[b]).scale(0.5f32)
+            })
+        }
+    }
+    if newly_torn.is_empty() { return }
+    for ti_n in 0u64..newly_torn.len() {
+        let ta = newly_torn[ti_n][0u64]
+        let tb = newly_torn[ti_n][1u64]
+        for bi in 0u64..sim.bend_constraints.len() {
+            let bc = sim.bend_constraints[bi]
+            if !bc.active { continue }
+            let has_a = bc.p0 == ta || bc.p1 == ta || bc.p2 == ta || bc.p3 == ta
+            let has_b = bc.p0 == tb || bc.p1 == tb || bc.p2 == tb || bc.p3 == tb
+            if has_a && has_b { sim.bend_constraints[bi].active = false }
+        }
+        for ti in 0u64..sim.triangles.len() {
+            if !sim.triangle_active[ti] { continue }
+            let tr = sim.triangles[ti]
+            let has_a = tr[0u64] == ta || tr[1u64] == ta || tr[2u64] == ta
+            let has_b = tr[0u64] == tb || tr[1u64] == tb || tr[2u64] == tb
+            if has_a && has_b { sim.triangle_active[ti] = false }
+        }
+    }
+}

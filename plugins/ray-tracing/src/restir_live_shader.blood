@@ -1,0 +1,481 @@
+/// The shader between the picture and the indirect light, and its uniforms.
+namespace pe_ray_tracing
+
+// ============================================================================
+// W12-WIRE-1 Live GPU G-Buffer Pack + Radiance Texture & Temporal SVGF Bridge
+// ============================================================================
+//
+// Replaces the synthetic `restir_gi_pt_build_cornell_scene` + `16..64` clamp with
+// full-resolution GPU G-buffer packing directly from `Painter`'s live `canvas.depth`,
+// normals, and `indirect_gbuf` (true unlit surface albedo), plus an `Rgba16Float`
+// resolved radiance texture (with optional real-time Temporal SVGF denoising) for
+// `compose_lit_w12` in `screen.wgsl`!
+
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct GiPtGbufInfoGpu {
+    pub inv_clip: pe_render.Mat4Gpu
+    pub dims_flags: simd<u32, 4> // x=w, y=h, z=normal_mode, w=use_indirect
+    pub eye_near: simd<f32, 4>   // xyz=eye, w=near
+}
+
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct GiPtPrevClipGpu {
+    pub prev_clip: pe_render.Mat4Gpu
+}
+
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct GiPtResolveDimsGpu {
+    pub dims: simd<u32, 4> // x=w, y=h, z=reset_flag, w=0
+}
+
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct GiPtSvgfParamsGpu {
+    pub dims_flags: simd<u32, 4> // x=w, y=h, z=reset, w=step_size (1, 2, 4)
+    pub sigma: simd<f32, 4>      // x=sigma_z, y=phi_n, z=phi_l, w=alpha_min
+}
+
+priv const WGSL_GIPT_LIVE_BRIDGE: str = r#"
+struct GiPtGbufInfo {
+    inv_clip: mat4x4f,
+    dims_flags: vec4u,
+    eye_near: vec4f,
+};
+
+struct GiPtPrevClip {
+    prev_clip: mat4x4f,
+};
+
+struct GiPtSurface {
+    pos_depth: vec4f,
+    norm_rough: vec4f,
+    albedo_metal: vec4f,
+    motion_id: vec4f,
+};
+
+struct GiPtResolveDims {
+    dims: vec4u,
+};
+
+struct GiPtSvgfParams {
+    dims_flags: vec4u,
+    sigma: vec4f,
+};
+
+struct GiPtSvgfHist {
+    rad_age: vec4f,
+    mom_depth_norm: vec4f,
+};
+
+@group(0) @binding(0) var<uniform> gipt_cam: GiPtGbufInfo;
+@group(0) @binding(1) var<uniform> gipt_prev: GiPtPrevClip;
+@group(0) @binding(2) var gipt_depth: texture_depth_2d;
+@group(0) @binding(3) var gipt_normal: texture_2d<f32>;
+@group(0) @binding(4) var gipt_indirect: texture_2d<u32>;
+@group(0) @binding(5) var<storage, read_write> gipt_gbuf: array<GiPtSurface>;
+@group(0) @binding(10) var gipt_albedo: texture_2d<f32>;
+@group(0) @binding(11) var gipt_motion: texture_2d<f32>;
+
+@group(0) @binding(6) var<uniform> gipt_res_u: GiPtResolveDims;
+@group(0) @binding(7) var<storage, read> gipt_rad_in: array<vec4f>;
+@group(0) @binding(8) var gipt_rad_tex: texture_storage_2d<rgba16float, write>;
+
+@group(0) @binding(12) var<uniform> gipt_svgf_u: GiPtSvgfParams;
+@group(0) @binding(13) var<storage, read> gipt_svgf_gbuf: array<GiPtSurface>;
+@group(0) @binding(14) var<storage, read> gipt_hist_prev: array<GiPtSvgfHist>;
+@group(0) @binding(15) var<storage, read_write> gipt_hist_curr: array<GiPtSvgfHist>;
+@group(0) @binding(16) var<storage, read_write> gipt_svgf_out: array<vec4f>;
+@group(0) @binding(17) var<storage, read> gipt_svgf_in: array<vec4f>;
+
+fn gipt_unpack_rgb11(bits: u32) -> vec3f {
+    let s = vec3f(f32(bits & 15u) * (1.0 / 15.0), f32((bits >> 4u) & 15u) * (1.0 / 15.0), f32((bits >> 8u) & 7u) * (1.0 / 7.0));
+    return s * s;
+}
+
+fn gipt_bridge_luma(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+fn gipt_oct_decode(e: vec2f) -> vec3f {
+    var v = vec3f(e.x, e.y, (1.0 - abs(e.x)) - abs(e.y));
+    if v.z < 0.0 {
+        let sx = select(-1.0, 1.0, v.x >= 0.0);
+        let sy = select(-1.0, 1.0, v.y >= 0.0);
+        v = vec3f((1.0 - abs(v.y)) * sx, (1.0 - abs(v.x)) * sy, v.z);
+    }
+    let l = length(v);
+    return select(vec3f(0.0, 1.0, 0.0), v / l, l > 1.0e-6);
+}
+
+fn gipt_pack_oct(n_in: vec3f) -> u32 {
+    let s = abs(n_in.x) + abs(n_in.y) + abs(n_in.z);
+    var p = select(vec2f(0.0), n_in.xy / s, s > 1.0e-6);
+    if n_in.z < 0.0 {
+        let sx = select(-1.0, 1.0, p.x >= 0.0);
+        let sy = select(-1.0, 1.0, p.y >= 0.0);
+        p = vec2f((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sy);
+    }
+    return pack2x16snorm(clamp(p, vec2f(-1.0), vec2f(1.0)));
+}
+
+fn gipt_world_at(px: vec2i, dims: vec2i) -> vec4f {
+    let cpx = clamp(px, vec2i(0), dims - vec2i(1));
+    let z = textureLoad(gipt_depth, cpx, 0);
+    if (z <= 1.0e-6) {
+        return vec4f(0.0, 0.0, 0.0, 0.0);
+    }
+    let uv = (vec2f(cpx) + vec2f(0.5)) / max(vec2f(dims), vec2f(1.0));
+    let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let wh = gipt_cam.inv_clip * vec4f(ndc, z, 1.0);
+    if (abs(wh.w) <= 1.0e-7) {
+        return vec4f(0.0, 0.0, 0.0, 0.0);
+    }
+    let wp = wh.xyz / wh.w;
+    let lin_d = max(length(wp - gipt_cam.eye_near.xyz), 1.0e-4);
+    return vec4f(wp, lin_d);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn gipt_pack_gbuf(@builtin(global_invocation_id) gid: vec3u) {
+    let w = gipt_cam.dims_flags.x;
+    let h = gipt_cam.dims_flags.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let d_dims = max(vec2i(textureDimensions(gipt_depth, 0)), vec2i(1));
+    let px = clamp(vec2i(gid.xy), vec2i(0), d_dims - vec2i(1));
+    let wp4 = gipt_world_at(px, d_dims);
+    if (wp4.w <= 0.0) {
+        gipt_gbuf[idx] = GiPtSurface(
+            vec4f(0.0, 0.0, 0.0, 0.0),
+            vec4f(0.0, 1.0, 0.0, 0.5),
+            vec4f(0.0, 0.0, 0.0, 0.0),
+            vec4f(-1.0, -1.0, 0.0, 0.0),
+        );
+        return;
+    }
+    let wp = wp4.xyz;
+    let n_mode = gipt_cam.dims_flags.z;
+    let n_dims = max(vec2i(textureDimensions(gipt_normal, 0)), vec2i(1));
+    let n_px = clamp(vec2i(gid.xy), vec2i(0), n_dims - vec2i(1));
+
+    var alb = vec3f(0.65, 0.65, 0.65);
+    var metal = 0.0;
+    if (n_mode == 3u) {
+        let a_dims = max(vec2i(textureDimensions(gipt_albedo, 0)), vec2i(1));
+        let a_px = clamp(vec2i(gid.xy), vec2i(0), a_dims - vec2i(1));
+        let asmp = textureLoad(gipt_albedo, a_px, 0);
+        alb = clamp(asmp.rgb, vec3f(0.01), vec3f(1.0));
+        metal = clamp(asmp.a, 0.0, 1.0);
+    } else {
+        let g_dims = vec2i(textureDimensions(gipt_indirect, 0));
+        if (gipt_cam.dims_flags.w != 0u) && (g_dims.x > 1 || g_dims.y > 1) {
+            let g_px = clamp(vec2i(gid.xy), vec2i(0), g_dims - vec2i(1));
+            let raw = textureLoad(gipt_indirect, g_px, 0);
+            if (raw.w & 0x8000u) != 0u {
+                let dt = gipt_unpack_rgb11((raw.w >> 3u) & 2047u);
+                let sw = gipt_unpack_rgb11(((raw.z >> 8u) & 255u) | ((raw.w & 7u) << 8u));
+                let spec_l = max(sw.r, max(sw.g, sw.b));
+                metal = clamp((spec_l - 0.08) * 1.4, 0.0, 1.0);
+                alb = clamp(mix(dt, max(dt, sw), metal), vec3f(0.01), vec3f(1.0));
+            }
+        }
+    }
+
+    let cur_uv = (vec2f(gid.xy) + vec2f(0.5)) / max(vec2f(f32(w), f32(h)), vec2f(1.0));
+    let m_dims = vec2i(textureDimensions(gipt_motion, 0));
+    var prev_uv = vec2f(-1.0, -1.0);
+    var motion_w = 0.0;
+    if (m_dims.x > 1) || (m_dims.y > 1) {
+        let m_px = clamp(vec2i(cur_uv * vec2f(m_dims)), vec2i(0), m_dims - vec2i(1));
+        let ms = textureLoad(gipt_motion, m_px, 0);
+        motion_w = ms.w;
+        prev_uv = cur_uv - ms.xy;
+    } else {
+        let prev_h = gipt_prev.prev_clip * vec4f(wp, 1.0);
+        if (prev_h.w > 1.0e-6) {
+            let pndc = prev_h.xy / prev_h.w;
+            prev_uv = vec2f(pndc.x * 0.5 + 0.5, 0.5 - pndc.y * 0.5);
+        }
+    }
+
+    var n = vec3f(0.0, 1.0, 0.0);
+    var rough = 0.5;
+    let ns = textureLoad(gipt_normal, n_px, 0);
+    var use_deriv = (n_mode == 0u);
+    if (n_mode == 3u) {
+        let oct_n = gipt_oct_decode(ns.xy);
+        if (ns.z > 0.001) || (abs(ns.x) + abs(ns.y) > 1.0e-4) {
+            n = oct_n;
+            rough = clamp(ns.z, 0.04, 1.0);
+        } else {
+            use_deriv = true;
+        }
+    } else if (!use_deriv) {
+        let raw_n = select(ns.xyz * 2.0 - vec3f(1.0), ns.xyz, n_mode == 1u);
+        let nl = length(raw_n);
+        if (nl > 0.05) {
+            n = raw_n / nl;
+            if (ns.w > 0.001) && (ns.w < 0.995) {
+                rough = clamp(ns.w, 0.04, 1.0);
+            } else if (motion_w > 0.01) {
+                rough = clamp((0.71 + (metal * 0.24)) - motion_w, 0.04, 0.95);
+            } else {
+                rough = 0.5;
+            }
+        } else {
+            use_deriv = true;
+        }
+    }
+    if (use_deriv) {
+        let pr = gipt_world_at(px + vec2i(1, 0), d_dims);
+        let pl = gipt_world_at(px - vec2i(1, 0), d_dims);
+        let pd = gipt_world_at(px + vec2i(0, 1), d_dims);
+        let pu = gipt_world_at(px - vec2i(0, 1), d_dims);
+        let dx = select(wp - pl.xyz, pr.xyz - wp, pr.w > 0.0);
+        let dy = select(wp - pu.xyz, pd.xyz - wp, pd.w > 0.0);
+        let cr = cross(dy, dx);
+        let cl = length(cr);
+        if (cl > 1.0e-6) {
+            let cand = cr / cl;
+            n = select(-cand, cand, dot(cand, gipt_cam.eye_near.xyz - wp) >= 0.0);
+        }
+        if (motion_w > 0.01) {
+            rough = clamp((0.71 + (metal * 0.24)) - motion_w, 0.04, 0.95);
+        }
+    }
+
+    gipt_gbuf[idx] = GiPtSurface(
+        wp4,
+        vec4f(n, rough),
+        vec4f(alb, metal),
+        vec4f(prev_uv.x, prev_uv.y, bitcast<f32>(1u), bitcast<f32>(0u)),
+    );
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn gipt_radiance_to_tex(@builtin(global_invocation_id) gid: vec3u) {
+    let w = gipt_res_u.dims.x;
+    let h = gipt_res_u.dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let c = clamp(max(gipt_rad_in[idx].rgb, vec3f(0.0)), vec3f(0.0), vec3f(65000.0));
+    textureStore(gipt_rad_tex, gid.xy, vec4f(c, 1.0));
+}
+
+// Pass 1: Motion-vector reprojected temporal SVGF accumulation with depth + normal disocclusion
+// rejection and temporal luminance moments (`moment1`, `moment2`) -> variance.
+@compute @workgroup_size(8, 8, 1)
+fn gipt_svgf_temporal(@builtin(global_invocation_id) gid: vec3u) {
+    let w = gipt_svgf_u.dims_flags.x;
+    let h = gipt_svgf_u.dims_flags.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let cur_rgb = clamp(max(gipt_rad_in[idx].rgb, vec3f(0.0)), vec3f(0.0), vec3f(65000.0));
+    let surf = gipt_svgf_gbuf[idx];
+    let cur_d = surf.pos_depth.w;
+    let cur_n = surf.norm_rough.xyz;
+    let d_dims = max(vec2i(textureDimensions(gipt_depth, 0)), vec2i(1));
+    let d_px = clamp(vec2i(gid.xy), vec2i(0), d_dims - vec2i(1));
+    let z_raw = textureLoad(gipt_depth, d_px, 0);
+    if (cur_d <= 0.0) || (z_raw <= 1.0e-6) {
+        gipt_hist_curr[idx] = GiPtSvgfHist(vec4f(0.0), vec4f(0.0));
+        gipt_svgf_out[idx] = vec4f(cur_rgb, 0.0);
+        return;
+    }
+
+    let fw = f32(max(w, 1u));
+    let fh = f32(max(h, 1u));
+    let uv = (vec2f(gid.xy) + vec2f(0.5)) / vec2f(fw, fh);
+    let m_dims = vec2i(textureDimensions(gipt_motion, 0));
+    var prev_uv = surf.motion_id.xy;
+    if (m_dims.x > 1) || (m_dims.y > 1) {
+        let m_px = clamp(vec2i(uv * vec2f(m_dims)), vec2i(0), m_dims - vec2i(1));
+        let mv = textureLoad(gipt_motion, m_px, 0).xy;
+        prev_uv = uv - mv;
+    }
+
+    let reset = gipt_svgf_u.dims_flags.z != 0u;
+    var acc_rgb = vec3f(0.0);
+    var acc_m1 = 0.0;
+    var acc_m2 = 0.0;
+    var acc_age = 0.0;
+    var w_sum = 0.0;
+    if (!reset) && (prev_uv.x >= 0.0) && (prev_uv.x < 1.0) && (prev_uv.y >= 0.0) && (prev_uv.y < 1.0) {
+        let pf = (prev_uv * vec2f(fw, fh)) - vec2f(0.5);
+        let p0 = vec2i(floor(pf));
+        let fr = pf - vec2f(p0);
+        let iw = i32(w);
+        let ih = i32(h);
+        for (var oy = 0; oy <= 1; oy = oy + 1) {
+            for (var ox = 0; ox <= 1; ox = ox + 1) {
+                let qx = p0.x + ox;
+                let qy = p0.y + oy;
+                if (qx < 0) || (qx >= iw) || (qy < 0) || (qy >= ih) { continue; }
+                let bw = select(1.0 - fr.x, fr.x, ox == 1) * select(1.0 - fr.y, fr.y, oy == 1);
+                if bw <= 1.0e-5 { continue; }
+                let hrec = gipt_hist_prev[u32(qy) * w + u32(qx)];
+                if hrec.rad_age.w < 0.5 { continue; }
+                let prev_d = hrec.mom_depth_norm.z;
+                if (abs(prev_d - cur_d) / max(cur_d, 0.05)) > 0.10 { continue; }
+                let prev_n = gipt_oct_decode(unpack2x16snorm(bitcast<u32>(hrec.mom_depth_norm.w)));
+                if dot(prev_n, cur_n) < 0.85 { continue; }
+                acc_rgb = acc_rgb + (max(hrec.rad_age.rgb, vec3f(0.0)) * bw);
+                acc_m1 = acc_m1 + (hrec.mom_depth_norm.x * bw);
+                acc_m2 = acc_m2 + (hrec.mom_depth_norm.y * bw);
+                acc_age = acc_age + (hrec.rad_age.w * bw);
+                w_sum = w_sum + bw;
+            }
+        }
+    }
+
+    let cur_lum = gipt_bridge_luma(cur_rgb);
+    var out_rgb = cur_rgb;
+    var out_m1 = cur_lum;
+    var out_m2 = cur_lum * cur_lum;
+    var out_age = 1.0;
+    var out_var = max((cur_lum * cur_lum) * 0.25, 0.01);
+    if w_sum > 1.0e-4 {
+        let inv_w = 1.0 / w_sum;
+        let p_rgb = acc_rgb * inv_w;
+        let p_m1 = acc_m1 * inv_w;
+        let p_m2 = acc_m2 * inv_w;
+        let p_age = acc_age * inv_w;
+        out_age = min(p_age + 1.0, 32.0);
+        let alpha_min = clamp(gipt_svgf_u.sigma.w, 0.05, 1.0);
+        let alpha = max(1.0 / out_age, alpha_min);
+        let alpha_m = max(1.0 / out_age, 0.20);
+        out_rgb = mix(p_rgb, cur_rgb, alpha);
+        out_m1 = mix(p_m1, cur_lum, alpha_m);
+        out_m2 = mix(p_m2, cur_lum * cur_lum, alpha_m);
+        out_var = max(out_m2 - (out_m1 * out_m1), 0.0);
+    }
+
+    let oct_bits = bitcast<f32>(gipt_pack_oct(cur_n));
+    gipt_hist_curr[idx] = GiPtSvgfHist(vec4f(out_rgb, out_age), vec4f(out_m1, out_m2, cur_d, oct_bits));
+    gipt_svgf_out[idx] = vec4f(out_rgb, out_var);
+}
+
+fn gipt_svgf_atrous_eval(gid_xy: vec2u, w: u32, h: u32, step_sz: i32) -> vec4f {
+    let idx = gid_xy.y * w + gid_xy.x;
+    let c_val = gipt_svgf_in[idx];
+    let c_surf = gipt_svgf_gbuf[idx];
+    let c_d = c_surf.pos_depth.w;
+    if c_d <= 0.0 {
+        return vec4f(max(c_val.rgb, vec3f(0.0)), 0.0);
+    }
+    let c_n = c_surf.norm_rough.xyz;
+    let c_lum = gipt_bridge_luma(c_val.rgb);
+    let iw = i32(w);
+    let ih = i32(h);
+    let gx = i32(gid_xy.x);
+    let gy = i32(gid_xy.y);
+
+    var v_sum = 0.0;
+    var v_w = 0.0;
+    for (var vy = -1; vy <= 1; vy = vy + 1) {
+        for (var vx = -1; vx <= 1; vx = vx + 1) {
+            let nx = clamp(gx + vx, 0, iw - 1);
+            let ny = clamp(gy + vy, 0, ih - 1);
+            let kw = f32((2 - abs(vx)) * (2 - abs(vy))) * 0.0625;
+            v_sum = v_sum + (max(gipt_svgf_in[u32(ny) * w + u32(nx)].w, 0.0) * kw);
+            v_w = v_w + kw;
+        }
+    }
+    let var_g = v_sum / max(v_w, 1.0e-5);
+    let sigma_z = max(gipt_svgf_u.sigma.x, 0.01);
+    let phi_n = max(gipt_svgf_u.sigma.y, 1.0);
+    let phi_l = max(gipt_svgf_u.sigma.z, 0.1);
+    let denom_z = (sigma_z * max(c_d, 0.05) * f32(max(step_sz, 1))) + 1.0e-4;
+    let denom_l = (phi_l * sqrt(max(var_g, 0.0) + 1.0e-5)) + 1.0e-3;
+
+    var sum_rgb = vec3f(0.0);
+    var sum_var = 0.0;
+    var w_sum = 0.0;
+    var w2_sum = 0.0;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let nx = clamp(gx + (ox * step_sz), 0, iw - 1);
+            let ny = clamp(gy + (oy * step_sz), 0, ih - 1);
+            let nidx = u32(ny) * w + u32(nx);
+            let kw = f32((2 - abs(ox)) * (2 - abs(oy))) * 0.0625;
+            let q_val = gipt_svgf_in[nidx];
+            var wt = kw;
+            if (ox != 0) || (oy != 0) {
+                let q_surf = gipt_svgf_gbuf[nidx];
+                if q_surf.pos_depth.w <= 0.0 { continue; }
+                let w_n = pow(max(dot(c_n, q_surf.norm_rough.xyz), 0.0), phi_n);
+                let w_z = exp(-abs(c_d - q_surf.pos_depth.w) / denom_z);
+                let w_l = exp(-abs(c_lum - gipt_bridge_luma(q_val.rgb)) / denom_l);
+                wt = kw * w_n * w_z * w_l;
+            }
+            sum_rgb = sum_rgb + (max(q_val.rgb, vec3f(0.0)) * wt);
+            sum_var = sum_var + (max(q_val.w, 0.0) * wt * wt);
+            w_sum = w_sum + wt;
+            w2_sum = w2_sum + (wt * wt);
+        }
+    }
+    return vec4f(sum_rgb / max(w_sum, 1.0e-5), sum_var / max(w2_sum, 1.0e-5));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn gipt_svgf_atrous(@builtin(global_invocation_id) gid: vec3u) {
+    let w = gipt_svgf_u.dims_flags.x;
+    let h = gipt_svgf_u.dims_flags.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let step_sz = max(i32(gipt_svgf_u.dims_flags.w), 1);
+    gipt_svgf_out[gid.y * w + gid.x] = gipt_svgf_atrous_eval(gid.xy, w, h, step_sz);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn gipt_svgf_atrous_final(@builtin(global_invocation_id) gid: vec3u) {
+    let w = gipt_svgf_u.dims_flags.x;
+    let h = gipt_svgf_u.dims_flags.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let step_sz = max(i32(gipt_svgf_u.dims_flags.w), 1);
+    let res = gipt_svgf_atrous_eval(gid.xy, w, h, step_sz);
+    let safe_rgb = clamp(max(res.rgb, vec3f(0.0)), vec3f(0.0), vec3f(65000.0));
+    textureStore(gipt_rad_tex, gid.xy, vec4f(safe_rgb, 1.0));
+}
+"#
+
+/// 64-byte `std140` uniform parameters for the ReSTIR GI/PT <-> NRC secondary-bounce bridge (`< 104 B`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct GiPtNrcBridgeParamsGpu {
+    /// x = tile_w ((w+3)/4), y = tile_h ((h+3)/4), z = max_train_records, w = flags (bit0: warmed, bit1: explicit_sky)
+    pub tile_cfg: simd<u32, 4>
+    /// xyz = world_min, w = path spread termination threshold
+    pub world_min_spread: simd<f32, 4>
+    /// xyz = world_inv_extent, w = max_radiance
+    pub world_inv_maxrad: simd<f32, 4>
+    /// rgb = sky_col (sky-miss HDR radiance), w = bitcast<f32>(light_count)
+    pub sky_col_lights: simd<f32, 4>
+}

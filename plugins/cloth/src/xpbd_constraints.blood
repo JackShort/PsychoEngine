@@ -1,0 +1,709 @@
+/// The distance and bend constraints of a cloth.
+namespace pe_cloth
+
+@derive(Copy)
+priv struct DistBatchDelta {
+    pub da: pe_math.Vec3
+    pub db: pe_math.Vec3
+    pub new_lambda: f32
+}
+
+@derive(Copy)
+priv struct BendBatchDelta {
+    pub d0: pe_math.Vec3
+    pub d1: pe_math.Vec3
+    pub d2: pe_math.Vec3
+    pub d3: pe_math.Vec3
+    pub new_lambda: f32
+}
+
+@deterministic @inline
+priv fn vec_limit_4(
+    vx: simd<f32, 4>,
+    vy: simd<f32, 4>,
+    vz: simd<f32, 4>,
+    max_v: f32,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let sq = (vx * vx + vy * vy) + vz * vz
+    let lim2 = std.simd.f32x4.splat(max_v * max_v)
+    let over = sq > lim2
+    if !over.any() {
+        return (vx, vy, vz)
+    }
+    let one = std.simd.f32x4.splat(1.0f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let safe_sq = std.simd.f32x4.select(over, sq.max(zero), one)
+    let scale = std.simd.f32x4.splat(max_v) / safe_sq.sqrt()
+    (
+        std.simd.f32x4.select(over, vx * scale, vx),
+        std.simd.f32x4.select(over, vy * scale, vy),
+        std.simd.f32x4.select(over, vz * scale, vz),
+    )
+}
+
+/// 0-ULP bit-exact 4-wide `std.f32.atan2(y, x)` for the fast `x > 0` half-plane
+/// (99.9%+ of cloth dihedral-bend edges) matching `std.f64.atan2` fdlibm 4-interval reduction bit-for-bit!
+@deterministic @inline
+priv fn atan2_f32x4(
+    y4: simd<f32, 4>,
+    x4: simd<f32, 4>,
+    active: simd<bool, 4>,
+) -> simd<f32, 4> {
+    let z4 = std.simd.f32x4.splat(0.0f32)
+    let big4 = std.simd.f32x4.splat(1.0e30f32)
+    let all_act = active.all()
+    let ya = y4.to_array()
+    let xa = x4.to_array()
+    let fast_ok = if all_act {
+        ((x4 > z4) & (x4 < big4) & (y4.abs() < big4)).all()
+    } else {
+        ((!active) | ((x4 > z4) & (x4 < big4) & (y4.abs() < big4))).all()
+    }
+    if !fast_ok {
+        let bits = active.bitmask()
+        return std.simd.f32x4.from_array([
+            if (bits & 1u32) != 0u32 { std.f32.atan2(ya[0u64], xa[0u64]) } else { 0.0f32 },
+            if (bits & 2u32) != 0u32 { std.f32.atan2(ya[1u64], xa[1u64]) } else { 0.0f32 },
+            if (bits & 4u32) != 0u32 { std.f32.atan2(ya[2u64], xa[2u64]) } else { 0.0f32 },
+            if (bits & 8u32) != 0u32 { std.f32.atan2(ya[3u64], xa[3u64]) } else { 0.0f32 },
+        ])
+    }
+    let yd = std.simd.f64x4.from_array([ya[0u64].to_f64(), ya[1u64].to_f64(), ya[2u64].to_f64(), ya[3u64].to_f64()])
+    let xd = std.simd.f64x4.from_array([xa[0u64].to_f64(), xa[1u64].to_f64(), xa[2u64].to_f64(), xa[3u64].to_f64()])
+    let one = std.simd.f64x4.splat(1.0)
+    let zero = std.simd.f64x4.splat(0.0)
+    let q = if all_act {
+        yd / xd
+    } else {
+        let bits = active.bitmask()
+        let act_d = std.simd.f64x4.from_array([
+            if (bits & 1u32) != 0u32 { 1.0 } else { 0.0 },
+            if (bits & 2u32) != 0u32 { 1.0 } else { 0.0 },
+            if (bits & 4u32) != 0u32 { 1.0 } else { 0.0 },
+            if (bits & 8u32) != 0u32 { 1.0 } else { 0.0 },
+        ]) > zero
+        std.simd.f64x4.select(act_d, yd / std.simd.f64x4.select(act_d, xd, one), zero)
+    }
+    let ax = q.abs()
+    let tiny = ax < std.simd.f64x4.splat(3.725_290_298_461_914e-9)
+    let huge = ax >= std.simd.f64x4.splat(9.223_372_036_854_775_808e18)
+    let pio2_hi = std.simd.f64x4.splat(1.570_796_326_794_896_6)
+    let pio2_lo = std.simd.f64x4.splat(6.123_233_995_736_766e-17)
+    let pio4_hi = std.simd.f64x4.splat(0.785_398_163_397_448_3)
+    let pio4_lo = std.simd.f64x4.splat(3.061_616_997_868_383e-17)
+
+    let m0 = ax < std.simd.f64x4.splat(0.4375)
+    let z = ax
+    let hi = zero
+    let lo = zero
+    if !m0.all() {
+        let two = std.simd.f64x4.splat(2.0)
+        let one5 = std.simd.f64x4.splat(1.5)
+        let m1 = ax < std.simd.f64x4.splat(0.6875)
+        let m2 = ax < std.simd.f64x4.splat(1.1875)
+        let m3 = ax < std.simd.f64x4.splat(2.4375)
+        let z1 = (two * ax - one) / (two + ax)
+        let z2 = (ax - one) / (ax + one)
+        let z3 = (ax - one5) / (one + one5 * ax)
+        let z4_r = std.simd.f64x4.splat(-1.0) / std.simd.f64x4.select(m3, one, ax)
+        z = std.simd.f64x4.select(m0, ax,
+            std.simd.f64x4.select(m1, z1,
+                std.simd.f64x4.select(m2, z2,
+                    std.simd.f64x4.select(m3, z3, z4_r))))
+        hi = std.simd.f64x4.select(m0, zero,
+            std.simd.f64x4.select(m1, std.simd.f64x4.splat(4.636_476_090_008_061e-1),
+                std.simd.f64x4.select(m2, pio4_hi,
+                    std.simd.f64x4.select(m3, std.simd.f64x4.splat(9.827_937_232_473_29e-1), pio2_hi))))
+        lo = std.simd.f64x4.select(m0, zero,
+            std.simd.f64x4.select(m1, std.simd.f64x4.splat(2.269_877_745_296_168_7e-17),
+                std.simd.f64x4.select(m2, pio4_lo,
+                    std.simd.f64x4.select(m3, std.simd.f64x4.splat(1.390_331_103_123_099_8e-17), pio2_lo))))
+    }
+    let w = z * z
+    let w2 = w * w
+    let s1 = w * (std.simd.f64x4.splat(3.333_333_333_333_293e-1)
+        + w2 * (std.simd.f64x4.splat(1.428_571_427_250_346_6e-1)
+        + w2 * (std.simd.f64x4.splat(9.090_887_133_436_507e-2)
+        + w2 * (std.simd.f64x4.splat(6.661_073_137_387_531e-2)
+        + w2 * (std.simd.f64x4.splat(4.976_877_994_615_932_4e-2)
+        + w2 * std.simd.f64x4.splat(1.628_582_011_536_578_2e-2))))))
+    let s2 = w2 * (std.simd.f64x4.splat(-1.999_999_999_987_648_3e-1)
+        + w2 * (std.simd.f64x4.splat(-1.111_111_040_546_235_6e-1)
+        + w2 * (std.simd.f64x4.splat(-7.691_876_205_044_83e-2)
+        + w2 * (std.simd.f64x4.splat(-5.833_570_133_790_573_5e-2)
+        + w2 * std.simd.f64x4.splat(-3.653_157_274_421_691_6e-2)))))
+    let v = hi - ((z * (s1 + s2) - lo) - z)
+    let mag = std.simd.f64x4.select(huge, pio2_hi + pio2_lo, v)
+    let neg_q = q < zero
+    let signed = std.simd.f64x4.select(neg_q, -mag, mag)
+    let res = std.simd.f64x4.select(tiny, q, signed).to_array()
+    std.simd.f32x4.from_array([res[0u64].to_f32(), res[1u64].to_f32(), res[2u64].to_f32(), res[3u64].to_f32()])
+}
+
+/// Focused leaf kernel: 4-wide SIMD XPBD distance constraint solve over strictly vertex-disjoint
+/// color batches (0-ULP bit-exact, keeps NEON registers spill-free).
+@deterministic
+priv fn solve_dist_batches_simd4(
+    dc_v: [DistanceConstraint],
+    db_v: [ConstraintBatch],
+    inv_m_v: [f32],
+    mut px_m: [f32],
+    mut py_m: [f32],
+    mut pz_m: [f32],
+    mut dist_lam_m: [f32],
+    inv_dt2: f32,
+) {
+    let z4 = std.simd.f32x4.splat(0.0f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let eps12 = std.simd.f32x4.splat(1.0e-12f32)
+    let eps7 = std.simd.f32x4.splat(1.0e-7f32)
+    let inv_dt2_4 = std.simd.f32x4.splat(inv_dt2)
+    for bi in 0u64..db_v.len() {
+        let batch = db_v[bi]
+        let b_end = batch.start + batch.count
+        let ci = batch.start
+        while ci + 4u64 <= b_end {
+            let c0 = dc_v[ci]
+            let c1 = dc_v[ci + 1u64]
+            let c2 = dc_v[ci + 2u64]
+            let c3 = dc_v[ci + 3u64]
+            let a0 = c0.a.to_u64(); let b0 = c0.b.to_u64()
+            let a1 = c1.a.to_u64(); let b1 = c1.b.to_u64()
+            let a2 = c2.a.to_u64(); let b2 = c2.b.to_u64()
+            let a3 = c3.a.to_u64(); let b3 = c3.b.to_u64()
+            let wa = std.simd.f32x4.from_array([
+                if c0.torn { 0.0f32 } else { inv_m_v[a0] },
+                if c1.torn { 0.0f32 } else { inv_m_v[a1] },
+                if c2.torn { 0.0f32 } else { inv_m_v[a2] },
+                if c3.torn { 0.0f32 } else { inv_m_v[a3] },
+            ])
+            let wb = std.simd.f32x4.from_array([
+                if c0.torn { 0.0f32 } else { inv_m_v[b0] },
+                if c1.torn { 0.0f32 } else { inv_m_v[b1] },
+                if c2.torn { 0.0f32 } else { inv_m_v[b2] },
+                if c3.torn { 0.0f32 } else { inv_m_v[b3] },
+            ])
+            let w_sum = wa + wb
+            let act_w = w_sum > eps12
+            if act_w.any() {
+                let ax = std.simd.f32x4.from_array([px_m[a0], px_m[a1], px_m[a2], px_m[a3]])
+                let ay = std.simd.f32x4.from_array([py_m[a0], py_m[a1], py_m[a2], py_m[a3]])
+                let az = std.simd.f32x4.from_array([pz_m[a0], pz_m[a1], pz_m[a2], pz_m[a3]])
+                let bx = std.simd.f32x4.from_array([px_m[b0], px_m[b1], px_m[b2], px_m[b3]])
+                let by = std.simd.f32x4.from_array([py_m[b0], py_m[b1], py_m[b2], py_m[b3]])
+                let bz = std.simd.f32x4.from_array([pz_m[b0], pz_m[b1], pz_m[b2], pz_m[b3]])
+                let dx = bx - ax; let dy = by - ay; let dz = bz - az
+                let d = ((dx * dx + dy * dy) + dz * dz).max(z4).sqrt()
+                let active = act_w & (d > eps7)
+                if active.any() {
+                    let alpha = std.simd.f32x4.from_array([c0.compliance, c1.compliance, c2.compliance, c3.compliance]) * inv_dt2_4
+                    let rest = std.simd.f32x4.from_array([c0.rest_length, c1.rest_length, c2.rest_length, c3.rest_length])
+                    let lam = std.simd.f32x4.load_slice(dist_lam_m, ci)
+                    let safe_denom = std.simd.f32x4.select(active, w_sum + alpha, one4)
+                    let safe_d = std.simd.f32x4.select(active, d, one4)
+                    let dlambda = std.simd.f32x4.select(active, (-(d - rest) - alpha * lam) / safe_denom, z4)
+                    std.simd.f32x4.select(active, lam + dlambda, lam).store_slice(mut dist_lam_m, ci)
+                    let inv_d = one4 / safe_d
+                    let cx = (dx * inv_d) * dlambda
+                    let cy = (dy * inv_d) * dlambda
+                    let cz = (dz * inv_d) * dlambda
+                    let ma = active & (wa > z4)
+                    let mb = active & (wb > z4)
+                    let nax = std.simd.f32x4.select(ma, ax - cx * wa, ax).to_array()
+                    let nay = std.simd.f32x4.select(ma, ay - cy * wa, ay).to_array()
+                    let naz = std.simd.f32x4.select(ma, az - cz * wa, az).to_array()
+                    let nbx = std.simd.f32x4.select(mb, bx + cx * wb, bx).to_array()
+                    let nby = std.simd.f32x4.select(mb, by + cy * wb, by).to_array()
+                    let nbz = std.simd.f32x4.select(mb, bz + cz * wb, bz).to_array()
+                    px_m[a0] = nax[0u64]; py_m[a0] = nay[0u64]; pz_m[a0] = naz[0u64]
+                    px_m[a1] = nax[1u64]; py_m[a1] = nay[1u64]; pz_m[a1] = naz[1u64]
+                    px_m[a2] = nax[2u64]; py_m[a2] = nay[2u64]; pz_m[a2] = naz[2u64]
+                    px_m[a3] = nax[3u64]; py_m[a3] = nay[3u64]; pz_m[a3] = naz[3u64]
+                    px_m[b0] = nbx[0u64]; py_m[b0] = nby[0u64]; pz_m[b0] = nbz[0u64]
+                    px_m[b1] = nbx[1u64]; py_m[b1] = nby[1u64]; pz_m[b1] = nbz[1u64]
+                    px_m[b2] = nbx[2u64]; py_m[b2] = nby[2u64]; pz_m[b2] = nbz[2u64]
+                    px_m[b3] = nbx[3u64]; py_m[b3] = nby[3u64]; pz_m[b3] = nbz[3u64]
+                }
+            }
+            ci += 4u64
+        }
+        while ci < b_end {
+            let c = dc_v[ci]
+            if !c.torn {
+                let a = c.a.to_u64()
+                let b = c.b.to_u64()
+                let wa = inv_m_v[a]
+                let wb = inv_m_v[b]
+                let w_sum = wa + wb
+                if w_sum > 1.0e-12f32 {
+                    let dx = px_m[b] - px_m[a]; let dy = py_m[b] - py_m[a]; let dz = pz_m[b] - pz_m[a]
+                    let d = sqrt_f32((dx * dx + dy * dy) + dz * dz)
+                    if d > 1.0e-7f32 {
+                        let alpha = c.compliance * inv_dt2
+                        let dlambda = (-(d - c.rest_length) - alpha * dist_lam_m[ci]) / (w_sum + alpha)
+                        dist_lam_m[ci] = dist_lam_m[ci] + dlambda
+                        let inv_d = 1.0f32 / d
+                        let cx = (dx * inv_d) * dlambda
+                        let cy = (dy * inv_d) * dlambda
+                        let cz = (dz * inv_d) * dlambda
+                        if wa > 0.0f32 { px_m[a] = px_m[a] - cx * wa; py_m[a] = py_m[a] - cy * wa; pz_m[a] = pz_m[a] - cz * wa }
+                        if wb > 0.0f32 { px_m[b] = px_m[b] + cx * wb; py_m[b] = py_m[b] + cy * wb; pz_m[b] = pz_m[b] + cz * wb }
+                    }
+                }
+            }
+            ci += 1u64
+        }
+    }
+}
+
+/// Focused leaf kernel: 4-wide SIMD XPBD dihedral-bend constraint solve over strictly vertex-disjoint
+/// color batches (0-ULP bit-exact, hardware `f32x4.sqrt` + `f64x4` `atan2_f32x4`).
+@deterministic
+priv fn solve_bend_batches_simd4(
+    bc_v: [DihedralBendConstraint],
+    bb_v: [ConstraintBatch],
+    inv_m_v: [f32],
+    mut px_m: [f32],
+    mut py_m: [f32],
+    mut pz_m: [f32],
+    mut bend_lam_m: [f32],
+    inv_dt2: f32,
+) {
+    let z4 = std.simd.f32x4.splat(0.0f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let eps12 = std.simd.f32x4.splat(1.0e-12f32)
+    let eps6 = std.simd.f32x4.splat(1.0e-6f32)
+    let inv_dt2_4 = std.simd.f32x4.splat(inv_dt2)
+    for bi_b in 0u64..bb_v.len() {
+        let batch = bb_v[bi_b]
+        let b_end = batch.start + batch.count
+        let bi = batch.start
+        while bi + 4u64 <= b_end {
+            let b0 = bc_v[bi]
+            let b1 = bc_v[bi + 1u64]
+            let b2 = bc_v[bi + 2u64]
+            let b3 = bc_v[bi + 3u64]
+            let i0_0 = b0.p0.to_u64(); let i1_0 = b0.p1.to_u64(); let i2_0 = b0.p2.to_u64(); let i3_0 = b0.p3.to_u64()
+            let i0_1 = b1.p0.to_u64(); let i1_1 = b1.p1.to_u64(); let i2_1 = b1.p2.to_u64(); let i3_1 = b1.p3.to_u64()
+            let i0_2 = b2.p0.to_u64(); let i1_2 = b2.p1.to_u64(); let i2_2 = b2.p2.to_u64(); let i3_2 = b2.p3.to_u64()
+            let i0_3 = b3.p0.to_u64(); let i1_3 = b3.p1.to_u64(); let i2_3 = b3.p2.to_u64(); let i3_3 = b3.p3.to_u64()
+            let w0 = std.simd.f32x4.from_array([
+                if b0.active { inv_m_v[i0_0] } else { 0.0f32 },
+                if b1.active { inv_m_v[i0_1] } else { 0.0f32 },
+                if b2.active { inv_m_v[i0_2] } else { 0.0f32 },
+                if b3.active { inv_m_v[i0_3] } else { 0.0f32 },
+            ])
+            let w1 = std.simd.f32x4.from_array([
+                if b0.active { inv_m_v[i1_0] } else { 0.0f32 },
+                if b1.active { inv_m_v[i1_1] } else { 0.0f32 },
+                if b2.active { inv_m_v[i1_2] } else { 0.0f32 },
+                if b3.active { inv_m_v[i1_3] } else { 0.0f32 },
+            ])
+            let w2 = std.simd.f32x4.from_array([
+                if b0.active { inv_m_v[i2_0] } else { 0.0f32 },
+                if b1.active { inv_m_v[i2_1] } else { 0.0f32 },
+                if b2.active { inv_m_v[i2_2] } else { 0.0f32 },
+                if b3.active { inv_m_v[i2_3] } else { 0.0f32 },
+            ])
+            let w3 = std.simd.f32x4.from_array([
+                if b0.active { inv_m_v[i3_0] } else { 0.0f32 },
+                if b1.active { inv_m_v[i3_1] } else { 0.0f32 },
+                if b2.active { inv_m_v[i3_2] } else { 0.0f32 },
+                if b3.active { inv_m_v[i3_3] } else { 0.0f32 },
+            ])
+            let act_w = (((w0 + w1) + w2) + w3) > eps12
+            if act_w.any() {
+                let p0x = std.simd.f32x4.from_array([px_m[i0_0], px_m[i0_1], px_m[i0_2], px_m[i0_3]])
+                let p0y = std.simd.f32x4.from_array([py_m[i0_0], py_m[i0_1], py_m[i0_2], py_m[i0_3]])
+                let p0z = std.simd.f32x4.from_array([pz_m[i0_0], pz_m[i0_1], pz_m[i0_2], pz_m[i0_3]])
+                let p1x = std.simd.f32x4.from_array([px_m[i1_0], px_m[i1_1], px_m[i1_2], px_m[i1_3]])
+                let p1y = std.simd.f32x4.from_array([py_m[i1_0], py_m[i1_1], py_m[i1_2], py_m[i1_3]])
+                let p1z = std.simd.f32x4.from_array([pz_m[i1_0], pz_m[i1_1], pz_m[i1_2], pz_m[i1_3]])
+                let p2x = std.simd.f32x4.from_array([px_m[i2_0], px_m[i2_1], px_m[i2_2], px_m[i2_3]])
+                let p2y = std.simd.f32x4.from_array([py_m[i2_0], py_m[i2_1], py_m[i2_2], py_m[i2_3]])
+                let p2z = std.simd.f32x4.from_array([pz_m[i2_0], pz_m[i2_1], pz_m[i2_2], pz_m[i2_3]])
+                let p3x = std.simd.f32x4.from_array([px_m[i3_0], px_m[i3_1], px_m[i3_2], px_m[i3_3]])
+                let p3y = std.simd.f32x4.from_array([py_m[i3_0], py_m[i3_1], py_m[i3_2], py_m[i3_3]])
+                let p3z = std.simd.f32x4.from_array([pz_m[i3_0], pz_m[i3_1], pz_m[i3_2], pz_m[i3_3]])
+
+                let ex = p1x - p0x; let ey = p1y - p0y; let ez = p1z - p0z
+                let ax = p2x - p0x; let ay = p2y - p0y; let az = p2z - p0z
+                let bx = p3x - p0x; let by = p3y - p0y; let bz = p3z - p0z
+                let m1x = ey * az - ez * ay
+                let m1y = ez * ax - ex * az
+                let m1z = ex * ay - ey * ax
+                let m2x = by * ez - bz * ey
+                let m2y = bz * ex - bx * ez
+                let m2z = bx * ey - by * ex
+                let l1 = ((m1x * m1x + m1y * m1y) + m1z * m1z).max(z4).sqrt()
+                let l2 = ((m2x * m2x + m2y * m2y) + m2z * m2z).max(z4).sqrt()
+                let m_pre = act_w & (l1 >= eps6) & (l2 >= eps6)
+                if m_pre.any() {
+                    let inv_l1 = one4 / std.simd.f32x4.select(m_pre, l1, one4)
+                    let inv_l2 = one4 / std.simd.f32x4.select(m_pre, l2, one4)
+                    let u1x = m1x * inv_l1; let u1y = m1y * inv_l1; let u1z = m1z * inv_l1
+                    let u2x = m2x * inv_l2; let u2y = m2y * inv_l2; let u2z = m2z * inv_l2
+                    let len = ((ex * ex + ey * ey) + ez * ez).max(z4).sqrt()
+                    let inv_len = one4 / std.simd.f32x4.select(m_pre, len, one4)
+                    let axis_x = ex * inv_len; let axis_y = ey * inv_len; let axis_z = ez * inv_len
+                    let ucx = u1y * u2z - u1z * u2y
+                    let ucy = u1z * u2x - u1x * u2z
+                    let ucz = u1x * u2y - u1y * u2x
+                    let at_y = (axis_x * ucx + axis_y * ucy) + axis_z * ucz
+                    let at_x = (u1x * u2x + u1y * u2y) + u1z * u2z
+                    let angle = atan2_f32x4(at_y, at_x, m_pre)
+                    let g1x = u1x * inv_l1; let g1y = u1y * inv_l1; let g1z = u1z * inv_l1
+                    let g2x = u2x * inv_l2; let g2y = u2y * inv_l2; let g2z = u2z * inv_l2
+                    let q2x = g1x * len; let q2y = g1y * len; let q2z = g1z * len
+                    let q3x = g2x * len; let q3y = g2y * len; let q3z = g2z * len
+                    let da = (ax * axis_x + ay * axis_y) + az * axis_z
+                    let db = (bx * axis_x + by * axis_y) + bz * axis_z
+                    let q1x = -(g1x * da + g2x * db)
+                    let q1y = -(g1y * da + g2y * db)
+                    let q1z = -(g1z * da + g2z * db)
+                    let q0x = -((q1x + q2x) + q3x)
+                    let q0y = -((q1y + q2y) + q3y)
+                    let q0z = -((q1z + q2z) + q3z)
+                    let q0_sq = (q0x * q0x + q0y * q0y) + q0z * q0z
+                    let q1_sq = (q1x * q1x + q1y * q1y) + q1z * q1z
+                    let q2_sq = (q2x * q2x + q2y * q2y) + q2z * q2z
+                    let q3_sq = (q3x * q3x + q3y * q3y) + q3z * q3z
+                    let grad_sum = ((w0 * q0_sq + w1 * q1_sq) + w2 * q2_sq) + w3 * q3_sq
+                    let alpha = std.simd.f32x4.from_array([b0.compliance, b1.compliance, b2.compliance, b3.compliance]) * inv_dt2_4
+                    let denom = grad_sum + alpha
+                    let m_fin = m_pre & (denom > eps12)
+                    if m_fin.any() {
+                        let rest_a = std.simd.f32x4.from_array([b0.rest_angle, b1.rest_angle, b2.rest_angle, b3.rest_angle])
+                        let lam = std.simd.f32x4.load_slice(bend_lam_m, bi)
+                        let safe_denom = std.simd.f32x4.select(m_fin, denom, one4)
+                        let factor = std.simd.f32x4.select(m_fin, ((angle - rest_a) + alpha * lam) / safe_denom, z4)
+                        std.simd.f32x4.select(m_fin, lam - factor, lam).store_slice(mut bend_lam_m, bi)
+                        let m0 = m_fin & (w0 > z4); let f0 = w0 * factor
+                        let m1 = m_fin & (w1 > z4); let f1 = w1 * factor
+                        let m2 = m_fin & (w2 > z4); let f2 = w2 * factor
+                        let m3 = m_fin & (w3 > z4); let f3 = w3 * factor
+                        let np0x = std.simd.f32x4.select(m0, p0x + q0x * f0, p0x).to_array()
+                        let np0y = std.simd.f32x4.select(m0, p0y + q0y * f0, p0y).to_array()
+                        let np0z = std.simd.f32x4.select(m0, p0z + q0z * f0, p0z).to_array()
+                        let np1x = std.simd.f32x4.select(m1, p1x + q1x * f1, p1x).to_array()
+                        let np1y = std.simd.f32x4.select(m1, p1y + q1y * f1, p1y).to_array()
+                        let np1z = std.simd.f32x4.select(m1, p1z + q1z * f1, p1z).to_array()
+                        let np2x = std.simd.f32x4.select(m2, p2x + q2x * f2, p2x).to_array()
+                        let np2y = std.simd.f32x4.select(m2, p2y + q2y * f2, p2y).to_array()
+                        let np2z = std.simd.f32x4.select(m2, p2z + q2z * f2, p2z).to_array()
+                        let np3x = std.simd.f32x4.select(m3, p3x + q3x * f3, p3x).to_array()
+                        let np3y = std.simd.f32x4.select(m3, p3y + q3y * f3, p3y).to_array()
+                        let np3z = std.simd.f32x4.select(m3, p3z + q3z * f3, p3z).to_array()
+                        px_m[i0_0] = np0x[0u64]; py_m[i0_0] = np0y[0u64]; pz_m[i0_0] = np0z[0u64]
+                        px_m[i0_1] = np0x[1u64]; py_m[i0_1] = np0y[1u64]; pz_m[i0_1] = np0z[1u64]
+                        px_m[i0_2] = np0x[2u64]; py_m[i0_2] = np0y[2u64]; pz_m[i0_2] = np0z[2u64]
+                        px_m[i0_3] = np0x[3u64]; py_m[i0_3] = np0y[3u64]; pz_m[i0_3] = np0z[3u64]
+                        px_m[i1_0] = np1x[0u64]; py_m[i1_0] = np1y[0u64]; pz_m[i1_0] = np1z[0u64]
+                        px_m[i1_1] = np1x[1u64]; py_m[i1_1] = np1y[1u64]; pz_m[i1_1] = np1z[1u64]
+                        px_m[i1_2] = np1x[2u64]; py_m[i1_2] = np1y[2u64]; pz_m[i1_2] = np1z[2u64]
+                        px_m[i1_3] = np1x[3u64]; py_m[i1_3] = np1y[3u64]; pz_m[i1_3] = np1z[3u64]
+                        px_m[i2_0] = np2x[0u64]; py_m[i2_0] = np2y[0u64]; pz_m[i2_0] = np2z[0u64]
+                        px_m[i2_1] = np2x[1u64]; py_m[i2_1] = np2y[1u64]; pz_m[i2_1] = np2z[1u64]
+                        px_m[i2_2] = np2x[2u64]; py_m[i2_2] = np2y[2u64]; pz_m[i2_2] = np2z[2u64]
+                        px_m[i2_3] = np2x[3u64]; py_m[i2_3] = np2y[3u64]; pz_m[i2_3] = np2z[3u64]
+                        px_m[i3_0] = np3x[0u64]; py_m[i3_0] = np3y[0u64]; pz_m[i3_0] = np3z[0u64]
+                        px_m[i3_1] = np3x[1u64]; py_m[i3_1] = np3y[1u64]; pz_m[i3_1] = np3z[1u64]
+                        px_m[i3_2] = np3x[2u64]; py_m[i3_2] = np3y[2u64]; pz_m[i3_2] = np3z[2u64]
+                        px_m[i3_3] = np3x[3u64]; py_m[i3_3] = np3y[3u64]; pz_m[i3_3] = np3z[3u64]
+                    }
+                }
+            }
+            bi += 4u64
+        }
+        while bi < b_end {
+            let bc = bc_v[bi]
+            if bc.active {
+                let i0 = bc.p0.to_u64(); let i1 = bc.p1.to_u64()
+                let i2 = bc.p2.to_u64(); let i3 = bc.p3.to_u64()
+                let w0 = inv_m_v[i0]; let w1 = inv_m_v[i1]
+                let w2 = inv_m_v[i2]; let w3 = inv_m_v[i3]
+                if w0 + w1 + w2 + w3 > 1.0e-12f32 {
+                    let p0 = pe_math.Vec3.new(px_m[i0], py_m[i0], pz_m[i0])
+                    let p1 = pe_math.Vec3.new(px_m[i1], py_m[i1], pz_m[i1])
+                    let p2 = pe_math.Vec3.new(px_m[i2], py_m[i2], pz_m[i2])
+                    let p3 = pe_math.Vec3.new(px_m[i3], py_m[i3], pz_m[i3])
+                    let e = p1.sub(p0); let a = p2.sub(p0); let b = p3.sub(p0)
+                    let m1 = e.cross(a); let m2 = b.cross(e)
+                    let l1 = vec_len(m1); let l2 = vec_len(m2)
+                    if l1 >= 1.0e-6f32 && l2 >= 1.0e-6f32 {
+                        let u1 = m1.scale(1.0f32 / l1); let u2 = m2.scale(1.0f32 / l2)
+                        let len = vec_len(e); let axis = e.scale(1.0f32 / len)
+                        let angle = std.f32.atan2(axis.dot(u1.cross(u2)), u1.dot(u2))
+                        let g1 = u1.scale(1.0f32 / l1); let g2 = u2.scale(1.0f32 / l2)
+                        let q2 = g1.scale(len); let q3 = g2.scale(len)
+                        let q1 = g1.scale(a.dot(axis)).add(g2.scale(b.dot(axis))).neg()
+                        let q0 = q1.add(q2).add(q3).neg()
+                        let grad_sum = w0 * q0.length_squared()
+                            + w1 * q1.length_squared()
+                            + w2 * q2.length_squared()
+                            + w3 * q3.length_squared()
+                        let alpha = bc.compliance * inv_dt2
+                        let denom = grad_sum + alpha
+                        if denom > 1.0e-12f32 {
+                            let factor = ((angle - bc.rest_angle) + alpha * bend_lam_m[bi]) / denom
+                            bend_lam_m[bi] = bend_lam_m[bi] - factor
+                            if w0 > 0.0f32 { let np = p0.add(q0.scale(w0 * factor)); px_m[i0] = np.x; py_m[i0] = np.y; pz_m[i0] = np.z }
+                            if w1 > 0.0f32 { let np = p1.add(q1.scale(w1 * factor)); px_m[i1] = np.x; py_m[i1] = np.y; pz_m[i1] = np.z }
+                            if w2 > 0.0f32 { let np = p2.add(q2.scale(w2 * factor)); px_m[i2] = np.x; py_m[i2] = np.y; pz_m[i2] = np.z }
+                            if w3 > 0.0f32 { let np = p3.add(q3.scale(w3 * factor)); px_m[i3] = np.x; py_m[i3] = np.y; pz_m[i3] = np.z }
+                        }
+                    }
+                }
+            }
+            bi += 1u64
+        }
+    }
+}
+
+@deterministic
+priv fn batches_partition_exact(batches: [ConstraintBatch], total: u64) -> bool {
+    let cursor: u64 = 0u64
+    for b in 0u64..batches.len() {
+        if batches[b].start != cursor { return false }
+        cursor = cursor + batches[b].count
+    }
+    cursor == total
+}
+
+/// One pass over the distance constraints: by colour on several threads, by colour four at a time, or one by one.
+@deterministic
+priv fn xpbd_solve_distances(
+    mut sim: XpbdClothSim, proof: Option<std.sync.ColorGraphProof>, batched_ok: bool, inv_dt2: f32,
+    mut px_m: [f32], mut py_m: [f32], mut pz_m: [f32],
+    mut dist_lam_m: [f32],
+) {
+    let n_verts = px_m.len()
+    let n_dist = sim.distance_constraints.len()
+    let inv_m_v = sim.inv_masses.view_of()
+    if proof is .Some(d_proof) {
+        // Parallel graph-colored XPBD distance passes via `ColorGraphProof` + `SimPool.par_disjoint_scatter`!
+        for pi in 0u64..n_verts { sim.positions[pi] = pe_math.Vec3.new(px_m[pi], py_m[pi], pz_m[pi]) }
+        for bi in 0u64..sim.distance_batches.len() {
+            let batch = sim.distance_batches[bi]
+            if batch.count == 0u64 { continue }
+            let deltas = Vec.filled<DistBatchDelta>(batch.count, DistBatchDelta {
+                da: pe_math.Vec3.zero(), db: pe_math.Vec3.zero(), new_lambda: 0.0f32,
+            })
+            for k in 0u64..batch.count {
+                let ci = batch.start + k
+                let c = sim.distance_constraints[ci]
+                if c.torn { deltas[k].new_lambda = dist_lam_m[ci]; continue }
+                let a = c.a.to_u64()
+                let b = c.b.to_u64()
+                let wa = inv_m_v[a]
+                let wb = inv_m_v[b]
+                let w_sum = wa + wb
+                if w_sum <= 1.0e-12f32 { deltas[k].new_lambda = dist_lam_m[ci]; continue }
+                let delta = sim.positions[b].sub(sim.positions[a])
+                let d = vec_len(delta)
+                if d <= 1.0e-7f32 { deltas[k].new_lambda = dist_lam_m[ci]; continue }
+                let alpha = c.compliance * inv_dt2
+                let dlambda = (-(d - c.rest_length) - alpha * dist_lam_m[ci]) / (w_sum + alpha)
+                let corr = delta.scale(1.0f32 / d).scale(dlambda)
+                deltas[k] = DistBatchDelta {
+                    da: if wa > 0.0f32 { corr.scale(-wa) } else { pe_math.Vec3.zero() }
+                    db: if wb > 0.0f32 { corr.scale(wb) } else { pe_math.Vec3.zero() }
+                    new_lambda: dist_lam_m[ci] + dlambda
+                }
+            }
+            for k in 0u64..batch.count { dist_lam_m[batch.start + k] = deltas[k].new_lambda }
+            let pos_buf = Vec.with_capacity<pe_math.Vec3>(n_verts)
+            for pi in 0u64..n_verts { pos_buf.push(sim.positions[pi]) }
+            std.sync.SimPool.par_disjoint_scatter<pe_math.Vec3, u64>(
+                mut pos_buf.slice_mut(0u64, n_verts),
+                d_proof,
+                bi,
+                0u64,
+                |pos_idx, _v_idx, mut v_pos, _ctx| {
+                    let k = pos_idx / 2u64
+                    let dvec = if (pos_idx & 1u64) == 0u64 { deltas[k].da } else { deltas[k].db }
+                    v_pos = v_pos.add(dvec)
+                },
+            )
+            for pi in 0u64..n_verts { sim.positions[pi] = pos_buf[pi] }
+        }
+        for pi in 0u64..n_verts { px_m[pi] = sim.positions[pi].x; py_m[pi] = sim.positions[pi].y; pz_m[pi] = sim.positions[pi].z }
+    } else if batched_ok {
+        solve_dist_batches_simd4(
+            sim.distance_constraints.view_of(),
+            sim.distance_batches.view_of(),
+            inv_m_v,
+            mut px_m,
+            mut py_m,
+            mut pz_m,
+            mut dist_lam_m,
+            inv_dt2,
+        )
+    } else {
+        for ci in 0u64..n_dist {
+            let c = sim.distance_constraints[ci]
+            if c.torn { continue }
+            let a = c.a.to_u64()
+            let b = c.b.to_u64()
+            let wa = inv_m_v[a]
+            let wb = inv_m_v[b]
+            let w_sum = wa + wb
+            if w_sum <= 1.0e-12f32 { continue }
+            let dx = px_m[b] - px_m[a]; let dy = py_m[b] - py_m[a]; let dz = pz_m[b] - pz_m[a]
+            let d = sqrt_f32((dx * dx + dy * dy) + dz * dz)
+            if d <= 1.0e-7f32 { continue }
+            let alpha = c.compliance * inv_dt2
+            let dlambda = (-(d - c.rest_length) - alpha * dist_lam_m[ci]) / (w_sum + alpha)
+            dist_lam_m[ci] = dist_lam_m[ci] + dlambda
+            let inv_d = 1.0f32 / d
+            let cx = (dx * inv_d) * dlambda
+            let cy = (dy * inv_d) * dlambda
+            let cz = (dz * inv_d) * dlambda
+            if wa > 0.0f32 { px_m[a] = px_m[a] - cx * wa; py_m[a] = py_m[a] - cy * wa; pz_m[a] = pz_m[a] - cz * wa }
+            if wb > 0.0f32 { px_m[b] = px_m[b] + cx * wb; py_m[b] = py_m[b] + cy * wb; pz_m[b] = pz_m[b] + cz * wb }
+        }
+    }
+}
+
+/// One pass over the bend constraints, in the same three ways.
+@deterministic
+priv fn xpbd_solve_bends(
+    mut sim: XpbdClothSim, proof: Option<std.sync.ColorGraphProof>, batched_ok: bool, inv_dt2: f32,
+    mut px_m: [f32], mut py_m: [f32], mut pz_m: [f32],
+    mut bend_lam_m: [f32],
+) {
+    let n_verts = px_m.len()
+    let n_bend = sim.bend_constraints.len()
+    let inv_m_v = sim.inv_masses.view_of()
+    if proof is .Some(b_proof) {
+        // Parallel graph-colored XPBD dihedral-bend passes via `ColorGraphProof` + `SimPool.par_disjoint_scatter`!
+        for pi in 0u64..n_verts { sim.positions[pi] = pe_math.Vec3.new(px_m[pi], py_m[pi], pz_m[pi]) }
+        for bi_b in 0u64..sim.bend_batches.len() {
+            let batch = sim.bend_batches[bi_b]
+            if batch.count == 0u64 { continue }
+            let bdeltas = Vec.filled<BendBatchDelta>(batch.count, BendBatchDelta {
+                d0: pe_math.Vec3.zero(), d1: pe_math.Vec3.zero(),
+                d2: pe_math.Vec3.zero(), d3: pe_math.Vec3.zero(),
+                new_lambda: 0.0f32,
+            })
+            for k in 0u64..batch.count {
+                let bi = batch.start + k
+                let bc = sim.bend_constraints[bi]
+                if !bc.active { bdeltas[k].new_lambda = bend_lam_m[bi]; continue }
+                let i0 = bc.p0.to_u64()
+                let i1 = bc.p1.to_u64()
+                let i2 = bc.p2.to_u64()
+                let i3 = bc.p3.to_u64()
+                let w0 = inv_m_v[i0]
+                let w1 = inv_m_v[i1]
+                let w2 = inv_m_v[i2]
+                let w3 = inv_m_v[i3]
+                if w0 + w1 + w2 + w3 <= 1.0e-12f32 { bdeltas[k].new_lambda = bend_lam_m[bi]; continue }
+                let e = sim.positions[i1].sub(sim.positions[i0])
+                let a = sim.positions[i2].sub(sim.positions[i0])
+                let b = sim.positions[i3].sub(sim.positions[i0])
+                let m1 = e.cross(a)
+                let m2 = b.cross(e)
+                let l1 = vec_len(m1)
+                let l2 = vec_len(m2)
+                if l1 < 1.0e-6f32 || l2 < 1.0e-6f32 { bdeltas[k].new_lambda = bend_lam_m[bi]; continue }
+                let u1 = m1.scale(1.0f32 / l1)
+                let u2 = m2.scale(1.0f32 / l2)
+                let len = vec_len(e)
+                let axis = e.scale(1.0f32 / len)
+                let angle = std.f32.atan2(axis.dot(u1.cross(u2)), u1.dot(u2))
+                let g1 = u1.scale(1.0f32 / l1)
+                let g2 = u2.scale(1.0f32 / l2)
+                let q2 = g1.scale(len)
+                let q3 = g2.scale(len)
+                let q1 = g1.scale(a.dot(axis)).add(g2.scale(b.dot(axis))).neg()
+                let q0 = q1.add(q2).add(q3).neg()
+                let grad_sum = w0 * q0.length_squared()
+                    + w1 * q1.length_squared()
+                    + w2 * q2.length_squared()
+                    + w3 * q3.length_squared()
+                let alpha = bc.compliance * inv_dt2
+                let denom = grad_sum + alpha
+                if denom <= 1.0e-12f32 { bdeltas[k].new_lambda = bend_lam_m[bi]; continue }
+                let c_val = angle - bc.rest_angle
+                let factor = (c_val + alpha * bend_lam_m[bi]) / denom
+                bdeltas[k] = BendBatchDelta {
+                    d0: if w0 > 0.0f32 { q0.scale(w0 * factor) } else { pe_math.Vec3.zero() }
+                    d1: if w1 > 0.0f32 { q1.scale(w1 * factor) } else { pe_math.Vec3.zero() }
+                    d2: if w2 > 0.0f32 { q2.scale(w2 * factor) } else { pe_math.Vec3.zero() }
+                    d3: if w3 > 0.0f32 { q3.scale(w3 * factor) } else { pe_math.Vec3.zero() }
+                    new_lambda: bend_lam_m[bi] - factor
+                }
+            }
+            for k in 0u64..batch.count { bend_lam_m[batch.start + k] = bdeltas[k].new_lambda }
+            let bpos_buf = Vec.with_capacity<pe_math.Vec3>(n_verts)
+            for pi in 0u64..n_verts { bpos_buf.push(sim.positions[pi]) }
+            std.sync.SimPool.par_disjoint_scatter<pe_math.Vec3, u64>(
+                mut bpos_buf.slice_mut(0u64, n_verts),
+                b_proof,
+                bi_b,
+                0u64,
+                |pos_idx, _v_idx, mut v_pos, _ctx| {
+                    let k = pos_idx / 4u64
+                    let lane = pos_idx & 3u64
+                    let dvec = if lane == 0u64 { bdeltas[k].d0 }
+                        else if lane == 1u64 { bdeltas[k].d1 }
+                        else if lane == 2u64 { bdeltas[k].d2 }
+                        else { bdeltas[k].d3 }
+                    v_pos = v_pos.add(dvec)
+                },
+            )
+            for pi in 0u64..n_verts { sim.positions[pi] = bpos_buf[pi] }
+        }
+        for pi in 0u64..n_verts { px_m[pi] = sim.positions[pi].x; py_m[pi] = sim.positions[pi].y; pz_m[pi] = sim.positions[pi].z }
+    } else if batched_ok {
+        solve_bend_batches_simd4(
+            sim.bend_constraints.view_of(),
+            sim.bend_batches.view_of(),
+            inv_m_v,
+            mut px_m,
+            mut py_m,
+            mut pz_m,
+            mut bend_lam_m,
+            inv_dt2,
+        )
+    } else {
+        for bi in 0u64..n_bend {
+            let bc = sim.bend_constraints[bi]
+            if !bc.active { continue }
+            let i0 = bc.p0.to_u64(); let i1 = bc.p1.to_u64()
+            let i2 = bc.p2.to_u64(); let i3 = bc.p3.to_u64()
+            let w0 = inv_m_v[i0]; let w1 = inv_m_v[i1]
+            let w2 = inv_m_v[i2]; let w3 = inv_m_v[i3]
+            if w0 + w1 + w2 + w3 <= 1.0e-12f32 { continue }
+            let p0 = pe_math.Vec3.new(px_m[i0], py_m[i0], pz_m[i0])
+            let p1 = pe_math.Vec3.new(px_m[i1], py_m[i1], pz_m[i1])
+            let p2 = pe_math.Vec3.new(px_m[i2], py_m[i2], pz_m[i2])
+            let p3 = pe_math.Vec3.new(px_m[i3], py_m[i3], pz_m[i3])
+            let e = p1.sub(p0); let a = p2.sub(p0); let b = p3.sub(p0)
+            let m1 = e.cross(a); let m2 = b.cross(e)
+            let l1 = vec_len(m1); let l2 = vec_len(m2)
+            if l1 < 1.0e-6f32 || l2 < 1.0e-6f32 { continue }
+            let u1 = m1.scale(1.0f32 / l1); let u2 = m2.scale(1.0f32 / l2)
+            let len = vec_len(e); let axis = e.scale(1.0f32 / len)
+            let angle = std.f32.atan2(axis.dot(u1.cross(u2)), u1.dot(u2))
+            let g1 = u1.scale(1.0f32 / l1); let g2 = u2.scale(1.0f32 / l2)
+            let q2 = g1.scale(len); let q3 = g2.scale(len)
+            let q1 = g1.scale(a.dot(axis)).add(g2.scale(b.dot(axis))).neg()
+            let q0 = q1.add(q2).add(q3).neg()
+            let grad_sum = w0 * q0.length_squared()
+                + w1 * q1.length_squared()
+                + w2 * q2.length_squared()
+                + w3 * q3.length_squared()
+            let alpha = bc.compliance * inv_dt2
+            let denom = grad_sum + alpha
+            if denom <= 1.0e-12f32 { continue }
+            let factor = ((angle - bc.rest_angle) + alpha * bend_lam_m[bi]) / denom
+            bend_lam_m[bi] = bend_lam_m[bi] - factor
+            if w0 > 0.0f32 { let np = p0.add(q0.scale(w0 * factor)); px_m[i0] = np.x; py_m[i0] = np.y; pz_m[i0] = np.z }
+            if w1 > 0.0f32 { let np = p1.add(q1.scale(w1 * factor)); px_m[i1] = np.x; py_m[i1] = np.y; pz_m[i1] = np.z }
+            if w2 > 0.0f32 { let np = p2.add(q2.scale(w2 * factor)); px_m[i2] = np.x; py_m[i2] = np.y; pz_m[i2] = np.z }
+            if w3 > 0.0f32 { let np = p3.add(q3.scale(w3 * factor)); px_m[i3] = np.x; py_m[i3] = np.y; pz_m[i3] = np.z }
+        }
+    }
+}

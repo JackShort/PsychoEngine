@@ -1,0 +1,307 @@
+/// Granting, renewing and dropping claims on spots.
+namespace pe_npc
+
+// ============================================================================
+// Claim Management on `NpcStorage` (`claims.rs`)
+// ============================================================================
+
+@deterministic
+pub fn NpcStorage.resolve_spots(
+    st: NpcStorage, plan: NpcPlan, scene: NpcScene, walk: Option<view pe_walk.NavMesh> = .None,
+) -> pe_codec.SortedMap<ResolvedSpot> {
+    let out = pe_codec.SortedMap.with_capacity<ResolvedSpot>(plan.spots.len())
+    let empty_claims = Vec.new<Claim>()
+    for i in 0u64..plan.spots.len() {
+        let .Some(id_v) = plan.spots.key_at(i) else { continue }
+        let .Some(spot) = plan.spots.val_at_view(i) else { continue }
+        let id = id_v.to_owned()
+        let res = match st.claims.get_view(id) {
+            .Some(hs) => spot.resolve(st.moved, scene, hs.view_of(), walk)
+            .None => spot.resolve(st.moved, scene, empty_claims.view_of(), walk)
+        }
+        let _ = out.insert(id, move res)
+    }
+    out
+}
+
+@deterministic
+pub fn NpcStorage.prune_claims(mut st: NpcStorage, s: Scope, tick: u32) {
+    let kept = pe_codec.SortedMap.new<Vec<Claim>>()
+    let skeys = st.claims.keys_cloned()
+    for i in 0u64..skeys.len() {
+        let sid = skeys[i]
+        let .Some(holders) = st.claims.remove(sid) else { continue }
+        let .Some(spot) = s.plan.spots.get_view(sid) else { continue }
+        if !spot.enabled { continue }
+        if spot.root_actor && !spot.chain.is_empty() {
+            if s.pose(spot.chain[0u64].id) is .None { continue }
+        }
+        let next_h = Vec.new<Claim>()
+        for hi in 0u64..holders.len() {
+            let c = holders[hi]
+            let expired = match c.expires { .Some(t) => t <= tick, .None => false }
+            if !expired && s.live(c.holder) && (s.pose(c.holder.id) is .Some(_)) {
+                next_h.push(c.clone_claim())
+            }
+        }
+        if !next_h.is_empty() {
+            let _ = kept.insert(sid.clone(), move next_h)
+        }
+    }
+    st.claims = move kept
+}
+
+@deterministic
+pub fn NpcStorage.refresh_agent_claims(mut st: NpcStorage, s: Scope) {
+    let (akeys, avals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut st.agents, pe_codec.SortedMap.new<AgentState>()))
+    if s.plan.spots.is_empty() || st.claims.is_empty() {
+        for i in 0u64..avals.len() {
+            if !avals[i].view.claims.is_empty() {
+                avals[i].view.claims.clear()
+            }
+        }
+        st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
+        return
+    }
+    let resolved = st.resolve_spots(s.plan, s.scene, s.world_walk)
+    let by_agent = pe_codec.SortedMap.new<Vec<ClaimedSpot>>()
+    for i in 0u64..st.claims.len() {
+        let .Some(sid_v) = st.claims.key_at(i) else { continue }
+        let .Some(holders) = st.claims.val_at_view(i) else { continue }
+        let .Some(spot) = resolved.get_view(sid_v.to_owned()) else { continue }
+        for hi in 0u64..holders.len() {
+            let c = holders[hi]
+            let cs = ClaimedSpot {
+                spot: spot.id.clone()
+                owner: match spot.owner { .Some(o) => .Some(o.clone()), .None => .None }
+                position: spot.position
+                facing: spot.facing
+                tags: clone_str_vec(spot.tags.view_of())
+                priority: c.priority
+                claimed_at: c.claimed_at
+                expires: c.expires
+                snapped: spot.snapped
+                nav_valid: spot.nav_valid
+            }
+            let list = match by_agent.remove(c.holder.id) {
+                .Some(existing) => existing
+                .None => Vec.new<ClaimedSpot>()
+            }
+            list.push(move cs)
+            let _ = by_agent.insert(c.holder.id.clone(), move list)
+        }
+    }
+    for i in 0u64..avals.len() {
+        avals[i].view.claims = match by_agent.remove(akeys[i]) {
+            .Some(list) => list
+            .None => Vec.new<ClaimedSpot>()
+        }
+    }
+    st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
+}
+
+priv struct ValidatedClaim {
+    req: ClaimRequest
+    handle: Handle
+    expires: Option<u32>
+}
+
+pub fn NpcStorage.apply_claims(
+    mut st: NpcStorage,
+    s: Scope,
+    claims: [ClaimRequest],
+    releases: [ReleaseRequest],
+) fails { NpcError } {
+    if claims.is_empty() && releases.is_empty() { return }
+    let claimed_pairs = pe_codec.SortedMap.new<bool>()
+    let released_all = pe_codec.SortedMap.new<bool>()
+    let released_pairs = pe_codec.SortedMap.new<bool>()
+
+    // Pre-validate every release and claim before mutating state
+    for i in 0u64..releases.len() {
+        let r = releases[i]
+        if !valid_npc_name(r.agent) { fail npc_err("npc.releases: invalid agent ${r.agent}") }
+        let _ = s.handle(r.agent)?
+        if r.spot is .Some(spot) {
+            if !s.plan.spots.contains(spot) { fail npc_err("npc.releases.${r.agent}: unknown spot ${spot}") }
+            let _ = released_pairs.insert(slot_key(r.agent, spot), true)
+        } else {
+            let _ = released_all.insert(r.agent.clone(), true)
+        }
+    }
+
+    let validated = Vec.with_capacity<ValidatedClaim>(claims.len())
+    for i in 0u64..claims.len() {
+        let req = claims[i]
+        if !valid_npc_name(req.agent) { fail npc_err("npc.claims: invalid agent ${req.agent}") }
+        let .Some(spot) = s.plan.spots.get_view(req.spot) else {
+            fail npc_err("npc.claims.${req.agent}: unknown spot ${req.spot}")
+        }
+        if req.priority < -1000000i32 || req.priority > 1000000i32 {
+            fail npc_err("npc.claims.${req.agent}.${req.spot}: priority outside ±1,000,000")
+        }
+        if req.lease_ticks is .Some(v) {
+            if v < 1u32 || v > MAX_TICKS {
+                fail npc_err("npc.claims.${req.agent}.${req.spot}: leaseTicks must be 1–${MAX_TICKS}")
+            }
+        }
+        let handle = s.handle(req.agent)?
+        if s.pose(req.agent) is .None {
+            fail npc_err("npc.claims.${req.agent}: actor is inactive or disabled")
+        }
+        let pair_k = slot_key(req.agent, req.spot)
+        if claimed_pairs.contains(pair_k) || released_pairs.contains(pair_k) || released_all.contains(req.agent) {
+            fail npc_err("conflicting_write npc.claims.${req.agent}.${req.spot}")
+        }
+        let _ = claimed_pairs.insert(pair_k, true)
+        let lease: Option<u32> = match req.lease_ticks { .Some(v) => .Some(v), .None => spot.lease_ticks }
+        let expires: Option<u32> = match lease {
+            .Some(n) => {
+                let sum = st.tick.to_u64() + n.to_u64()
+                .Some(if sum > 0xffff_ffffu64 { 0xffff_ffffu32 } else { sum.to_u32() })
+            }
+            .None => .None
+        }
+        validated.push(ValidatedClaim { req: req.clone_req(), handle: move handle, expires })
+    }
+
+    // 1. Apply releases first
+    for i in 0u64..releases.len() {
+        let r = releases[i]
+        if r.spot is .Some(spot_id) {
+            if st.claims.remove(spot_id) is .Some(holders) {
+                let kept = Vec.new<Claim>()
+                for hi in 0u64..holders.len() {
+                    if holders[hi].holder.id != r.agent { kept.push(holders[hi].clone_claim()) }
+                }
+                if !kept.is_empty() { let _ = st.claims.insert(spot_id.clone(), move kept) }
+            }
+        } else {
+            let skeys = st.claims.keys_cloned()
+            for si in 0u64..skeys.len() {
+                let sid = skeys[si]
+                if st.claims.remove(sid) is .Some(holders) {
+                    let kept = Vec.new<Claim>()
+                    for hi in 0u64..holders.len() {
+                        if holders[hi].holder.id != r.agent { kept.push(holders[hi].clone_claim()) }
+                    }
+                    if !kept.is_empty() { let _ = st.claims.insert(sid.clone(), move kept) }
+                }
+            }
+        }
+    }
+
+    // 2. Group claims by spot and resolve deterministically by (priority desc, agent ID asc)
+    let by_spot = pe_codec.SortedMap.new<Vec<ValidatedClaim>>()
+    for i in 0u64..validated.len() {
+        let item = validated[i]
+        let sid = item.req.spot.clone()
+        let list = match by_spot.remove(sid) {
+            .Some(existing) => existing
+            .None => Vec.new<ValidatedClaim>()
+        }
+        list.push(ValidatedClaim { req: item.req.clone_req(), handle: item.handle.clone_handle(), expires: item.expires })
+        let _ = by_spot.insert(sid, move list)
+    }
+
+    let bkeys = by_spot.keys_cloned()
+    for bi in 0u64..bkeys.len() {
+        let spot_id = bkeys[bi]
+        let .Some(contenders) = by_spot.remove(spot_id) else { continue }
+        let .Some(spot) = s.plan.spots.get_view(spot_id) else { continue }
+        if !spot.enabled || (spot.root_actor && !spot.chain.is_empty() && (s.pose(spot.chain[0u64].id) is .None)) {
+            continue
+        }
+        // Sort contenders by (priority desc, agent ID asc)
+        let ci: u64 = 1u64
+        while ci < contenders.len() {
+            let cj = ci
+            while cj > 0u64 {
+                let a = contenders[cj - 1u64].req
+                let b = contenders[cj].req
+                let swap_needed = b.priority > a.priority
+                    || (b.priority == a.priority && (pe_codec.cmp_str_bytes(b.agent, a.agent) is .Less))
+                if !swap_needed { break }
+                contenders.swap(cj - 1u64, cj)
+                cj -= 1u64
+            }
+            ci += 1u64
+        }
+
+        let holders = match st.claims.remove(spot_id) {
+            .Some(h) => h
+            .None => Vec.new<Claim>()
+        }
+        let renewed = pe_codec.SortedMap.new<bool>()
+        let newcomers = Vec.new<ValidatedClaim>()
+        for i in 0u64..contenders.len() {
+            let item = contenders[i]
+            let found_idx: Option<u64> = .None
+            for hi in 0u64..holders.len() {
+                if holders[hi].holder == item.handle { found_idx = .Some(hi); break }
+            }
+            if found_idx is .Some(idx) {
+                holders[idx].priority = item.req.priority
+                holders[idx].claimed_at = st.tick
+                holders[idx].expires = item.expires
+                let _ = renewed.insert(item.handle.id.clone(), true)
+            } else {
+                newcomers.push(ValidatedClaim { req: item.req.clone_req(), handle: item.handle.clone_handle(), expires: item.expires })
+            }
+        }
+        for i in 0u64..newcomers.len() {
+            let item = newcomers[i]
+            if holders.len().to_u32() < spot.capacity {
+                holders.push(Claim {
+                    spot: spot_id.clone()
+                    holder: item.handle.clone_handle()
+                    priority: item.req.priority
+                    claimed_at: st.tick
+                    expires: item.expires
+                })
+            } else if item.req.preempt {
+                // Displace lowest-priority non-renewed holder (ties break by highest ID)
+                let victim: Option<u64> = .None
+                for hi in 0u64..holders.len() {
+                    let h = holders[hi]
+                    if renewed.contains(h.holder.id) || h.priority >= item.req.priority { continue }
+                    let better = match victim {
+                        .None => true
+                        .Some(vi) => {
+                            let vh = holders[vi]
+                            h.priority < vh.priority
+                                || (h.priority == vh.priority && (pe_codec.cmp_str_bytes(h.holder.id, vh.holder.id) is .Greater))
+                        }
+                    }
+                    if better { victim = .Some(hi) }
+                }
+                if victim is .Some(vi) {
+                    // Remove victim at vi
+                    let last = holders.len() - 1u64
+                    for k in vi..last { holders.swap(k, k + 1u64) }
+                    holders.truncate(last)
+                    holders.push(Claim {
+                        spot: spot_id.clone()
+                        holder: item.handle.clone_handle()
+                        priority: item.req.priority
+                        claimed_at: st.tick
+                        expires: item.expires
+                    })
+                }
+            }
+        }
+        // Sort holders by holder.id asc
+        let hi: u64 = 1u64
+        while hi < holders.len() {
+            let hj = hi
+            while hj > 0u64 && (pe_codec.cmp_str_bytes(holders[hj - 1u64].holder.id, holders[hj].holder.id) is .Greater) {
+                holders.swap(hj - 1u64, hj)
+                hj -= 1u64
+            }
+            hi += 1u64
+        }
+        if !holders.is_empty() {
+            let _ = st.claims.insert(spot_id.clone(), move holders)
+        }
+    }
+}

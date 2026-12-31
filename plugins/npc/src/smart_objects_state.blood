@@ -1,0 +1,544 @@
+/// The catalog of smart objects, its grid, and the leases on slots.
+namespace pe_npc
+
+// ============================================================================
+// Deterministic Spatial Grid (`SmartSpatialGrid`) & Catalog (`SmartObjectCatalog`)
+// ============================================================================
+
+/// Compact 16 B grid entry sorted by `(cx, cz, obj_idx, slot_idx)` (< 104 B).
+@derive(Copy, Eq, Show)
+pub struct SmartGridEntry {
+    pub cx: i32
+    pub cz: i32
+    pub obj_idx: u32
+    pub slot_idx: u32
+}
+
+@deterministic
+priv fn cmp_grid_entry(a: SmartGridEntry, b: SmartGridEntry) -> Ordering {
+    if a.cx != b.cx { return if a.cx < b.cx { .Less } else { .Greater } }
+    if a.cz != b.cz { return if a.cz < b.cz { .Less } else { .Greater } }
+    if a.obj_idx != b.obj_idx { return if a.obj_idx < b.obj_idx { .Less } else { .Greater } }
+    if a.slot_idx != b.slot_idx { return if a.slot_idx < b.slot_idx { .Less } else { .Greater } }
+    .Equal
+}
+
+@deterministic
+priv fn sort_grid_entries(mut entries: Vec<SmartGridEntry>) {
+    let n = entries.len()
+    if n <= 1u64 { return }
+    let aux = Vec.filled<SmartGridEntry>(n, entries[0u64])
+    let width: u64 = 1u64
+    while width < n {
+        let lo: u64 = 0u64
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + width * 2u64 < n { lo + width * 2u64 } else { n }
+            let i = lo
+            let j = mid
+            let k = lo
+            while i < mid && j < hi {
+                if !(cmp_grid_entry(entries[j], entries[i]) is .Less) {
+                    aux[k] = entries[i]; i += 1u64
+                } else {
+                    aux[k] = entries[j]; j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { aux[k] = entries[i]; i += 1u64; k += 1u64 }
+            while j < hi { aux[k] = entries[j]; j += 1u64; k += 1u64 }
+            for t in lo..hi { entries[t] = aux[t] }
+            lo += width * 2u64
+        }
+        width *= 2u64
+    }
+}
+
+/// Deterministic XZ spatial grid indexing every slot in `SmartObjectCatalog`.
+pub struct SmartSpatialGrid {
+    pub cell_size: f32
+    pub entries: Vec<SmartGridEntry>
+    pub min_cx: i32
+    pub max_cx: i32
+    pub min_cz: i32
+    pub max_cz: i32
+}
+
+pub fn SmartSpatialGrid.empty(cell_size: f32 = DEFAULT_SMART_GRID_CELL) -> SmartSpatialGrid {
+    SmartSpatialGrid {
+        cell_size: if cell_size > 0.25f32 { cell_size } else { DEFAULT_SMART_GRID_CELL }
+        entries: Vec.new<SmartGridEntry>()
+        min_cx: 0i32, max_cx: -1i32, min_cz: 0i32, max_cz: -1i32,
+    }
+}
+
+pub fn SmartSpatialGrid.clone_grid(g: SmartSpatialGrid) -> SmartSpatialGrid {
+    let entries = Vec.with_capacity<SmartGridEntry>(g.entries.len())
+    for i in 0u64..g.entries.len() { entries.push(g.entries[i]) }
+    SmartSpatialGrid {
+        cell_size: g.cell_size, entries: move entries,
+        min_cx: g.min_cx, max_cx: g.max_cx, min_cz: g.min_cz, max_cz: g.max_cz,
+    }
+}
+
+@deterministic
+@inline
+priv fn smart_cell_coord(v: f32, cell_size: f32) -> i32 {
+    std.f64.floor(v.to_f64() / cell_size.to_f64()).to_i32()
+}
+
+/// Binary search for the first index in `entries` with `(cx, cz) >= (want_cx, want_cz)`.
+@deterministic
+priv fn grid_lower_bound(entries: [SmartGridEntry], want_cx: i32, want_cz: i32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let e = entries[mid]
+        let less = e.cx < want_cx || (e.cx == want_cx && e.cz < want_cz)
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Immutable compiled SmartObject definitions + precomputed world-space slot positions + spatial grid.
+/// Stored in `NpcWorldTables`, which the copies of a state share.
+pub struct SmartObjectCatalog {
+    pub objects: Vec<SmartObjectDef>
+    pub object_index: pe_codec.SortedMap<u32>
+    /// Flat per-object slot world positions (`slot_world_pos[slot_flat_offset[obj] + slot]`).
+    pub slot_offsets: Vec<u32>
+    pub slot_world_pos: Vec<[f32; 3]>
+    pub slot_world_facing: Vec<[f32; 3]>
+    pub slot_keys: Vec<str>
+    pub grid: SmartSpatialGrid
+}
+
+pub fn SmartObjectCatalog.empty(cell_size: f32 = DEFAULT_SMART_GRID_CELL) -> SmartObjectCatalog {
+    SmartObjectCatalog {
+        objects: Vec.new<SmartObjectDef>()
+        object_index: pe_codec.SortedMap.new<u32>()
+        slot_offsets: Vec.new<u32>()
+        slot_world_pos: Vec.new<[f32; 3]>()
+        slot_world_facing: Vec.new<[f32; 3]>()
+        slot_keys: Vec.new<str>()
+        grid: SmartSpatialGrid.empty(cell_size)
+    }
+}
+
+pub fn SmartObjectCatalog.clone_catalog(c: SmartObjectCatalog) -> SmartObjectCatalog {
+    let objs = Vec.with_capacity<SmartObjectDef>(c.objects.len())
+    for i in 0u64..c.objects.len() { objs.push(c.objects[i].clone_obj()) }
+    let ok = Vec.with_capacity<str>(c.object_index.len())
+    let ov = Vec.with_capacity<u32>(c.object_index.len())
+    for i in 0u64..c.object_index.len() {
+        if c.object_index.key_at(i) is .Some(k) && c.object_index.val_at_view(i) is .Some(v) {
+            ok.push(k.to_owned()); let uv: u32 = v; ov.push(uv)
+        }
+    }
+    let offs = Vec.with_capacity<u32>(c.slot_offsets.len())
+    for i in 0u64..c.slot_offsets.len() { offs.push(c.slot_offsets[i]) }
+    let swp = Vec.with_capacity<[f32; 3]>(c.slot_world_pos.len())
+    for i in 0u64..c.slot_world_pos.len() { swp.push(c.slot_world_pos[i]) }
+    let swf = Vec.with_capacity<[f32; 3]>(c.slot_world_facing.len())
+    for i in 0u64..c.slot_world_facing.len() { swf.push(c.slot_world_facing[i]) }
+    SmartObjectCatalog {
+        objects: move objs
+        object_index: pe_codec.SortedMap.from_sorted<u32>(move ok, move ov)
+        slot_offsets: move offs
+        slot_world_pos: move swp
+        slot_world_facing: move swf
+        slot_keys: clone_str_vec(c.slot_keys.view_of())
+        grid: c.grid.clone_grid()
+    }
+}
+
+pub fn SmartObjectCatalog.total_slots(c: SmartObjectCatalog) -> u64 {
+    c.slot_world_pos.len()
+}
+
+pub fn SmartObjectCatalog.register(mut c: SmartObjectCatalog, move obj: SmartObjectDef) fails { NpcError } {
+    if c.objects.len() >= MAX_SMART_OBJECTS { fail npc_err("smartObject catalog exceeds max objects") }
+    if c.object_index.get_view(obj.id) is .Some(existing_idx) {
+        c.objects[existing_idx.to_u64()] = move obj
+    } else {
+        let idx = c.objects.len().to_u32()
+        let _ = c.object_index.insert(obj.id.clone(), idx)
+        c.objects.push(move obj)
+    }
+    c.rebuild_grid()
+}
+
+/// Inserts an object without immediately rebuilding the spatial grid (call `rebuild_grid()` once after bulk loading).
+pub fn SmartObjectCatalog.register_deferred(mut c: SmartObjectCatalog, move obj: SmartObjectDef) fails { NpcError } {
+    if c.objects.len() >= MAX_SMART_OBJECTS { fail npc_err("smartObject catalog exceeds max objects") }
+    if c.object_index.get_view(obj.id) is .Some(existing_idx) {
+        c.objects[existing_idx.to_u64()] = move obj
+    } else {
+        let idx = c.objects.len().to_u32()
+        let _ = c.object_index.insert(obj.id.clone(), idx)
+        c.objects.push(move obj)
+    }
+}
+
+/// Rebuilds precomputed world-space slot transforms and the sorted XZ spatial grid.
+@deterministic
+pub fn SmartObjectCatalog.rebuild_grid(mut c: SmartObjectCatalog) {
+    c.slot_offsets.clear()
+    c.slot_world_pos.clear()
+    c.slot_world_facing.clear()
+    c.slot_keys.clear()
+    let entries = Vec.new<SmartGridEntry>()
+    let cs = c.grid.cell_size
+    let has_any = false
+    let min_cx = 0i32; let max_cx = -1i32; let min_cz = 0i32; let max_cz = -1i32
+
+    for oi in 0u64..c.objects.len() {
+        c.slot_offsets.push(c.slot_world_pos.len().to_u32())
+        let obj = c.objects[oi]
+        let op = vector_d3(obj.position)
+        let or = dquat_from_f32_norm(obj.rotation)
+        for si in 0u64..obj.slots.len() {
+            let sl = obj.slots[si]
+            let wp = position_f3(op.add(or.mul_vec3(vector_d3(sl.local_offset))))
+            let lf = match dvec3_try_normalize(vector_d3(sl.local_facing)) {
+                .Some(n) => n, .None => pe_math.DVec3.new(0.0, 0.0, -1.0)
+            }
+            let wf = position_f3(match dvec3_try_normalize(or.mul_vec3(lf)) {
+                .Some(n) => n, .None => pe_math.DVec3.new(0.0, 0.0, -1.0)
+            })
+            c.slot_world_pos.push(wp)
+            c.slot_world_facing.push(wf)
+            c.slot_keys.push(smart_slot_key(obj.id, sl.id))
+            let cx = smart_cell_coord(wp[0u64], cs)
+            let cz = smart_cell_coord(wp[2u64], cs)
+            if !has_any {
+                has_any = true
+                min_cx = cx; max_cx = cx; min_cz = cz; max_cz = cz
+            } else {
+                if cx < min_cx { min_cx = cx }
+                if cx > max_cx { max_cx = cx }
+                if cz < min_cz { min_cz = cz }
+                if cz > max_cz { max_cz = cz }
+            }
+            entries.push(SmartGridEntry { cx, cz, obj_idx: oi.to_u32(), slot_idx: si.to_u32() })
+        }
+    }
+    sort_grid_entries(mut entries)
+    c.grid = SmartSpatialGrid { cell_size: cs, entries: move entries, min_cx, max_cx, min_cz, max_cz }
+}
+
+/// Floating-origin rebase of all SmartObject positions and spatial grid.
+@deterministic
+pub fn SmartObjectCatalog.shift(mut c: SmartObjectCatalog, delta: [f32; 3]) {
+    if c.objects.is_empty() { return }
+    for i in 0u64..c.objects.len() {
+        pe_plugin.shift_place(mut c.objects[i].position, delta)
+    }
+    c.rebuild_grid()
+}
+
+@deterministic
+pub fn SmartObjectCatalog.find_slot_indices(c: SmartObjectCatalog, object_id: str, slot_id: str) -> Option<(u32, u32)> {
+    let .Some(oi) = c.object_index.get_view(object_id) else { return .None }
+    let obj = c.objects[oi.to_u64()]
+    for si in 0u64..obj.slots.len() {
+        if obj.slots[si].id == slot_id { return .Some((oi, si.to_u32())) }
+    }
+    .None
+}
+
+// ============================================================================
+// Mutable Lease State (`SmartObjectState`) & Atomic Lifecycle Ops
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SmartLease {
+    pub agent_id: str
+    pub team: Option<str>
+    pub object_id: str
+    pub slot_id: str
+    pub priority: i32
+    pub preempt_tier: u8
+    pub claimed_at: u32
+    pub expires_at: u32
+}
+
+pub fn SmartLease.clone_lease(l: SmartLease) -> SmartLease {
+    SmartLease {
+        agent_id: l.agent_id.clone()
+        team: match l.team { .Some(s) => .Some(s.clone()), .None => .None }
+        object_id: l.object_id.clone(), slot_id: l.slot_id.clone(),
+        priority: l.priority, preempt_tier: l.preempt_tier,
+        claimed_at: l.claimed_at, expires_at: l.expires_at,
+    }
+}
+
+pub fn push_json_smart_lease(mut out: std.bytes.Bytes, l: SmartLease) {
+    out.push_str("{\"agent\":"); push_json_str(mut out, l.agent_id)
+    out.push_str(",\"claimedAt\":"); out.push_u64(l.claimed_at.to_u64())
+    out.push_str(",\"expiresAt\":"); out.push_u64(l.expires_at.to_u64())
+    out.push_str(",\"object\":"); push_json_str(mut out, l.object_id)
+    out.push_str(",\"preemptTier\":"); out.push_u64(l.preempt_tier.to_u64())
+    out.push_str(",\"priority\":"); out.push_i64(l.priority.to_i64())
+    out.push_str(",\"slot\":"); push_json_str(mut out, l.slot_id)
+    if l.team is .Some(tm) { out.push_str(",\"team\":"); push_json_str(mut out, tm) }
+    out.push_byte(125u8)
+}
+
+@derive(Eq, Show)
+pub struct SmartExpiredLease {
+    pub agent_id: str
+    pub object_id: str
+    pub slot_id: str
+    pub expired_at: u32
+}
+
+/// Compact mutable lease/cooldown state (lives in `SimState`; zero alloc when empty).
+pub struct SmartObjectState {
+    /// Keyed by `"<object_id>/<slot_id>"` -> sorted list of active holders.
+    pub leases: pe_codec.SortedMap<Vec<SmartLease>>
+    /// Keyed by `"<object_id>/<slot_id>"` -> cooldown end tick (`until_tick`).
+    pub cooldown_until: pe_codec.SortedMap<u32>
+    pub serial: u32
+}
+
+pub fn SmartObjectState.empty() -> SmartObjectState {
+    SmartObjectState {
+        leases: pe_codec.SortedMap.new<Vec<SmartLease>>()
+        cooldown_until: pe_codec.SortedMap.new<u32>()
+        serial: 0u32
+    }
+}
+
+pub fn SmartObjectState.is_empty(s: SmartObjectState) -> bool {
+    s.leases.is_empty() && s.cooldown_until.is_empty() && s.serial == 0u32
+}
+
+pub fn SmartObjectState.clone_state(s: SmartObjectState) -> SmartObjectState {
+    let lk = Vec.with_capacity<str>(s.leases.len())
+    let lv = Vec.with_capacity<Vec<SmartLease>>(s.leases.len())
+    for i in 0u64..s.leases.len() {
+        if s.leases.key_at(i) is .Some(k) && s.leases.val_at_view(i) is .Some(list) {
+            let copy = Vec.with_capacity<SmartLease>(list.len())
+            for j in 0u64..list.len() { copy.push(list[j].clone_lease()) }
+            lk.push(k.to_owned()); lv.push(move copy)
+        }
+    }
+    let ck = Vec.with_capacity<str>(s.cooldown_until.len())
+    let cv = Vec.with_capacity<u32>(s.cooldown_until.len())
+    for i in 0u64..s.cooldown_until.len() {
+        if s.cooldown_until.key_at(i) is .Some(k) && s.cooldown_until.val_at_view(i) is .Some(v) {
+            ck.push(k.to_owned()); let uv: u32 = v; cv.push(uv)
+        }
+    }
+    SmartObjectState {
+        leases: pe_codec.SortedMap.from_sorted<Vec<SmartLease>>(move lk, move lv)
+        cooldown_until: pe_codec.SortedMap.from_sorted<u32>(move ck, move cv)
+        serial: s.serial
+    }
+}
+
+@inline
+pub fn smart_slot_key(object_id: str, slot_id: str) -> str {
+    "${object_id}/${slot_id}"
+}
+
+@deterministic
+priv fn lease_can_preempt(holder: SmartLease, req_priority: i32, req_tier: u8) -> bool {
+    if req_tier != holder.preempt_tier { return req_tier > holder.preempt_tier }
+    req_priority > holder.priority
+}
+
+/// Deterministic comparator picking the weakest holder to evict on preemption:
+/// `(preempt_tier asc -> priority asc -> claimed_at asc -> agent_id asc)`.
+@deterministic
+priv fn lease_weaker(a: SmartLease, b: SmartLease) -> bool {
+    if a.preempt_tier != b.preempt_tier { return a.preempt_tier < b.preempt_tier }
+    if a.priority != b.priority { return a.priority < b.priority }
+    if a.claimed_at != b.claimed_at { return a.claimed_at < b.claimed_at }
+    pe_codec.cmp_str_bytes(a.agent_id, b.agent_id) is .Less
+}
+
+@deterministic
+priv fn sort_leases_canonical(mut list: Vec<SmartLease>) {
+    let i: u64 = 1u64
+    while i < list.len() {
+        let j = i
+        while j > 0u64 {
+            let a = list[j - 1u64]
+            let b = list[j]
+            let b_before_a = if b.preempt_tier != a.preempt_tier { b.preempt_tier > a.preempt_tier }
+                else if b.priority != a.priority { b.priority > a.priority }
+                else if b.claimed_at != a.claimed_at { b.claimed_at < a.claimed_at }
+                else { pe_codec.cmp_str_bytes(b.agent_id, a.agent_id) is .Less }
+            if !b_before_a { break }
+            list.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+@deterministic
+priv fn team_allowed(allowed: [str], team: Option<str>) -> bool {
+    if allowed.is_empty() { return true }
+    match team {
+        .Some(t) => vec_contains_str(allowed, t)
+        .None => false
+    }
+}
+
+// ============================================================================
+// Query, Match, Claim & Release Result DTOs
+// ============================================================================
+
+pub struct SmartSlotQuery {
+    pub agent_id: str
+    pub origin: [f32; 3]
+    pub tags: Vec<str>
+    pub role: Option<str>
+    pub team: Option<str>
+    pub max_distance: f32
+    pub priority: i32
+    pub preempt_tier: u8
+    pub allow_preempt: bool
+}
+
+pub fn SmartSlotQuery.new(agent_id: str, origin: [f32; 3], max_distance: f32) -> SmartSlotQuery {
+    SmartSlotQuery {
+        agent_id: agent_id.clone(), origin: zero_vec3(origin),
+        tags: Vec.new<str>(), role: .None, team: .None,
+        max_distance, priority: 0i32, preempt_tier: 0u8, allow_preempt: false,
+    }
+}
+
+pub fn SmartSlotQuery.from_json(v: std.json.Value) -> SmartSlotQuery fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("smartObjects query expects object") }
+    let q = SmartSlotQuery.new("agent", [0.0f32, 0.0f32, 0.0f32], 32.0f32)
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "agent" || k == "agentId" { q.agent_id = json_as_str(val, k)? }
+        else if k == "origin" || k == "position" { q.origin = zero_vec3(json_as_vec3(val, k)?) }
+        else if k == "tags" { q.tags = json_as_str_vec(val, k)? }
+        else if k == "tag" { q.tags.push(json_as_str(val, k)?) }
+        else if k == "role" { match val { .Null => { q.role = .None }, _ => { q.role = .Some(json_as_str(val, k)?) } } }
+        else if k == "team" { match val { .Null => { q.team = .None }, _ => { q.team = .Some(json_as_str(val, k)?) } } }
+        else if k == "maxDistance" { q.max_distance = json_as_f32(val, k)? }
+        else if k == "priority" { q.priority = json_as_i32(val, k)? }
+        else if k == "preemptTier" { q.preempt_tier = json_as_u32(val, k)?.to_u8() }
+        else if k == "allowPreempt" || k == "preempt" { q.allow_preempt = json_as_bool(val, k)? }
+        else if k == "limit" {} // handled by caller
+        else { fail npc_err("unknown smartObjects query field '${k}'") }
+    }
+    if !f32_in_range(q.max_distance, 0.01f32, 100000.0f32) {
+        fail npc_err("smartObjects query maxDistance must be positive")
+    }
+    q
+}
+
+pub struct SmartSlotMatch {
+    pub object_id: str
+    pub slot_id: str
+    pub role: str
+    pub tags: Vec<str>
+    pub world_position: [f32; 3]
+    pub world_facing: [f32; 3]
+    pub approach: ApproachPose
+    pub anim: AnimPayload
+    pub entry_trajectory: HermiteTrajectory
+    pub exit_trajectory: HermiteTrajectory
+    pub distance: f32
+    pub score: f32
+    pub available: u32
+    pub capacity: u32
+    pub preempt_tier: u8
+    pub requires_preempt: bool
+    pub evict_candidate: Option<str>
+}
+
+pub fn push_json_smart_match(mut out: std.bytes.Bytes, m: SmartSlotMatch) {
+    out.push_str("{\"anim\":"); push_json_anim_payload(mut out, m.anim)
+    out.push_str(",\"approach\":{\"facing\":"); push_json_vec3(mut out, m.approach.facing)
+    out.push_str(",\"position\":"); push_json_vec3(mut out, m.approach.position)
+    out.push_str(",\"tolerance\":"); push_json_f32(mut out, m.approach.tolerance)
+    out.push_str("},\"available\":"); out.push_u64(m.available.to_u64())
+    out.push_str(",\"capacity\":"); out.push_u64(m.capacity.to_u64())
+    out.push_str(",\"distance\":"); push_json_f32(mut out, m.distance)
+    out.push_str(",\"entryTrajectory\":"); push_json_hermite(mut out, m.entry_trajectory)
+    if m.evict_candidate is .Some(ev) { out.push_str(",\"evictCandidate\":"); push_json_str(mut out, ev) }
+    out.push_str(",\"exitTrajectory\":"); push_json_hermite(mut out, m.exit_trajectory)
+    out.push_str(",\"facing\":"); push_json_vec3(mut out, m.world_facing)
+    out.push_str(",\"object\":"); push_json_str(mut out, m.object_id)
+    out.push_str(",\"position\":"); push_json_vec3(mut out, m.world_position)
+    out.push_str(",\"preemptTier\":"); out.push_u64(m.preempt_tier.to_u64())
+    out.push_str(",\"requiresPreempt\":"); out.push_str(if m.requires_preempt { "true" } else { "false" })
+    out.push_str(",\"role\":"); push_json_str(mut out, m.role)
+    out.push_str(",\"score\":"); push_json_f32(mut out, m.score)
+    out.push_str(",\"slot\":"); push_json_str(mut out, m.slot_id)
+    out.push_str(",\"tags\":"); push_json_str_vec(mut out, m.tags.view_of())
+    out.push_byte(125u8)
+}
+
+pub fn SmartSlotMatch.to_json_str(m: SmartSlotMatch) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    push_json_smart_match(mut out, m)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub struct SmartClaimResult {
+    pub granted: bool
+    pub renewed: bool
+    pub preempted: bool
+    pub evicted: Option<str>
+    pub reason: str
+    pub lease: Option<SmartLease>
+    pub anim: Option<AnimPayload>
+    pub entry_trajectory: Option<HermiteTrajectory>
+    pub approach: Option<ApproachPose>
+}
+
+pub fn SmartClaimResult.denied(reason: str) -> SmartClaimResult {
+    SmartClaimResult {
+        granted: false, renewed: false, preempted: false, evicted: .None,
+        reason: reason.clone(), lease: .None, anim: .None, entry_trajectory: .None, approach: .None,
+    }
+}
+
+pub fn SmartClaimResult.to_json_str(r: SmartClaimResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if r.anim is .Some(a) {
+        out.push_str("{\"anim\":"); push_json_anim_payload(mut out, a)
+        out.push_str(",\"entryTrajectory\":")
+    } else {
+        out.push_str("{\"entryTrajectory\":")
+    }
+    match r.entry_trajectory { .Some(tr) => push_json_hermite(mut out, tr), .None => out.push_str("null") }
+    if r.evicted is .Some(ev) { out.push_str(",\"evicted\":"); push_json_str(mut out, ev) }
+    out.push_str(",\"granted\":"); out.push_str(if r.granted { "true" } else { "false" })
+    if r.lease is .Some(l) { out.push_str(",\"lease\":"); push_json_smart_lease(mut out, l) }
+    out.push_str(",\"preempted\":"); out.push_str(if r.preempted { "true" } else { "false" })
+    out.push_str(",\"reason\":"); push_json_str(mut out, r.reason)
+    out.push_str(",\"renewed\":"); out.push_str(if r.renewed { "true" } else { "false" })
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub struct SmartReleaseResult {
+    pub released: u32
+    pub exit_trajectories: Vec<HermiteTrajectory>
+    pub released_keys: Vec<str>
+}
+
+pub fn SmartReleaseResult.to_json_str(r: SmartReleaseResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"exitTrajectories\":[")
+    for i in 0u64..r.exit_trajectories.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_hermite(mut out, r.exit_trajectories[i])
+    }
+    out.push_str("],\"released\":"); out.push_u64(r.released.to_u64())
+    out.push_str(",\"slots\":"); push_json_str_vec(mut out, r.released_keys.view_of())
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}

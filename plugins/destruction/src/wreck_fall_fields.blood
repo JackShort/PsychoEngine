@@ -1,0 +1,605 @@
+/// Fields, strikes and `Wrecks`, which holds all wrecks of a level.
+namespace pe_destruction
+
+// ============================================================================
+// Spatial Fields (`FieldShape`, `FieldFalloff`, `FieldMode`, `WreckField`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum FieldShape {
+    Uniform
+    Sphere
+    Box
+    Slab
+    Cylinder
+    Ray
+}
+
+pub fn FieldShape.as_str(s: FieldShape) -> str {
+    match s {
+        .Uniform => "uniform"
+        .Sphere => "sphere"
+        .Box => "box"
+        .Slab => "slab"
+        .Cylinder => "cylinder"
+        .Ray => "ray"
+    }
+}
+
+pub fn FieldShape.from_str(s: str) -> Option<FieldShape> {
+    if s == "uniform" { .Some(.Uniform) }
+    else if s == "sphere" { .Some(.Sphere) }
+    else if s == "box" { .Some(.Box) }
+    else if s == "slab" { .Some(.Slab) }
+    else if s == "cylinder" { .Some(.Cylinder) }
+    else if s == "ray" { .Some(.Ray) }
+    else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldFalloff {
+    None
+    Linear
+    Quadratic
+}
+
+pub fn FieldFalloff.as_str(f: FieldFalloff) -> str {
+    match f {
+        .None => "none"
+        .Linear => "linear"
+        .Quadratic => "quadratic"
+    }
+}
+
+pub fn FieldFalloff.from_str(s: str) -> Option<FieldFalloff> {
+    if s == "none" { .Some(.None) }
+    else if s == "linear" { .Some(.Linear) }
+    else if s == "quadratic" { .Some(.Quadratic) }
+    else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldMode {
+    Strain
+    Impulse
+    RadialVelocity
+    Crumble
+    Anchor
+    ReleaseAnchor
+    Wake
+    Sleep
+    Repair
+}
+
+pub fn FieldMode.as_str(m: FieldMode) -> str {
+    match m {
+        .Strain => "strain"
+        .Impulse => "impulse"
+        .RadialVelocity => "radialVelocity"
+        .Crumble => "crumble"
+        .Anchor => "anchor"
+        .ReleaseAnchor => "releaseAnchor"
+        .Wake => "wake"
+        .Sleep => "sleep"
+        .Repair => "repair"
+    }
+}
+
+pub fn FieldMode.from_str(s: str) -> Option<FieldMode> {
+    if s == "strain" { .Some(.Strain) }
+    else if s == "impulse" { .Some(.Impulse) }
+    else if s == "radialVelocity" { .Some(.RadialVelocity) }
+    else if s == "crumble" { .Some(.Crumble) }
+    else if s == "anchor" { .Some(.Anchor) }
+    else if s == "releaseAnchor" { .Some(.ReleaseAnchor) }
+    else if s == "wake" { .Some(.Wake) }
+    else if s == "sleep" { .Some(.Sleep) }
+    else if s == "repair" { .Some(.Repair) }
+    else { .None }
+}
+
+@derive(Copy, Eq)
+pub struct WreckField {
+    pub shape: FieldShape
+    pub mode: FieldMode
+    pub falloff: FieldFalloff
+    pub point: [f32; 3]
+    pub to: Option<[f32; 3]>
+    pub extent: [f32; 3]
+    pub amount: f32
+    pub impulse: Option<f32>
+    pub direction: Option<[f32; 3]>
+    pub cause: u32
+    pub delay: u32
+    pub duration: u32
+}
+
+pub fn WreckField.default() -> WreckField {
+    WreckField {
+        shape: .Sphere
+        mode: .Strain
+        falloff: .Quadratic
+        point: [0.0f32, 0.0f32, 0.0f32]
+        to: .None
+        extent: [3.0f32, 3.0f32, 3.0f32]
+        amount: 0.0f32
+        impulse: .None
+        direction: .None
+        cause: 0u32
+        delay: 0u32
+        duration: 1u32
+    }
+}
+
+pub struct ScheduledWreckField {
+    pub id: u32
+    pub target: Option<str>
+    pub start: u32
+    pub end: u32
+    pub field: WreckField
+}
+
+// ============================================================================
+// Strike & Condition & Pieces & Def
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Strike {
+    pub from: [f32; 3]
+    pub to: [f32; 3]
+    pub radius: f32
+    pub damage: f32
+    pub impulse: Option<f32>
+    pub cause: u32
+}
+
+@inline
+@deterministic
+priv fn box_gap(p: [f32; 3], center: [f32; 3], half: [f32; 3]) -> f32 {
+    let dx = pe_math.f32_max(std.f32.abs(p[0u64] - center[0u64]) - half[0u64], 0.0f32)
+    let dy = pe_math.f32_max(std.f32.abs(p[1u64] - center[1u64]) - half[1u64], 0.0f32)
+    let dz = pe_math.f32_max(std.f32.abs(p[2u64] - center[2u64]) - half[2u64], 0.0f32)
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+@deterministic
+pub fn Strike.away(s: Strike, center: [f32; 3], half: [f32; 3]) -> (f32, [f32; 3]) {
+    let wx = s.to[0u64] - s.from[0u64]
+    let wy = s.to[1u64] - s.from[1u64]
+    let wz = s.to[2u64] - s.from[2u64]
+    if wx * wx + wy * wy + wz * wz < 1.0e-8f32 {
+        return (box_gap(s.from, center, half), s.from)
+    }
+    let a = 0.0f32
+    let b = 1.0f32
+    for _ in 0u64..40u64 {
+        let l = a + (b - a) / 3.0f32
+        let r = b - (b - a) / 3.0f32
+        let pl = [s.from[0u64] + wx * l, s.from[1u64] + wy * l, s.from[2u64] + wz * l]
+        let pr = [s.from[0u64] + wx * r, s.from[1u64] + wy * r, s.from[2u64] + wz * r]
+        if box_gap(pl, center, half) <= box_gap(pr, center, half) { b = r } else { a = l }
+    }
+    let t = (a + b) * 0.5f32
+    let p = [s.from[0u64] + wx * t, s.from[1u64] + wy * t, s.from[2u64] + wz * t]
+    (box_gap(p, center, half), p)
+}
+
+@deterministic
+pub fn Strike.inside(s: Strike, m: Motion) -> Strike {
+    Strike {
+        from: m.back(s.from)
+        to: m.back(s.to)
+        radius: s.radius
+        damage: s.damage
+        impulse: s.impulse
+        cause: s.cause
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WreckCondition {
+    pub health: f32
+    pub most: f32
+    pub standing: u64
+    pub pieces: u64
+    pub moving: u64
+    pub top: f32
+    pub broken: bool
+    pub falling: bool
+}
+
+pub struct WreckDef {
+    pub table: WreckTable
+    pub traits: BreakableComponent
+    /// The body that the scene gave it
+    pub body: Option<world.Body>
+    pub seed: u32
+}
+
+// ============================================================================
+// Wreck Simulation Runtime Container (`Wrecks`)
+// ============================================================================
+
+/// The tables of all models that can break. They are read once and nothing in a tick changes them,
+/// so they stand apart from the state and are only looked at.
+pub struct WreckModels {
+    pub defs: pe_codec.SortedMap<WreckDef>
+    /// Only projects with removal timers need to revisit sleeping pieces.
+    pub removes_sleepers: bool
+}
+
+pub fn WreckModels.new() -> WreckModels {
+    WreckModels { defs: pe_codec.SortedMap.new<WreckDef>(), removes_sleepers: false }
+}
+
+/// Which models the scene joined to one another.
+pub fn WreckModels.authored_unions(m: WreckModels) -> pe_codec.SortedMap<Vec<str>> {
+    let out = pe_codec.SortedMap.new<Vec<str>>()
+    let keys = m.defs.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i].clone()
+        if m.defs.get_view(id) is .Some(def) {
+            if def.traits.cluster_group is .Some(grp) {
+                let cur = match out.remove(grp) {
+                    .Some(v) => v
+                    .None => Vec.new<str>()
+                }
+                str_set_insert(mut cur, id.clone())
+                let _ = out.insert(grp.clone(), move cur)
+            }
+        }
+    }
+    out
+}
+
+/// What became of the models. All of it goes into a saved state.
+@derive(Copy)
+pub struct WreckClock {
+    /// Standard holdWrecks stores the first held tick, including zero.
+    pub since: Option<u32> = .None
+    /// An optional solver pause stores the last completed tick instead.
+    pub paused_at: Option<u32> = .None
+    pub standard: bool = false
+    pub skipped: u32 = 0u32
+}
+
+pub fn WreckClock.held(c: WreckClock) -> bool { c.since is .Some(_) }
+pub fn WreckClock.paused(c: WreckClock) -> bool { c.held() || c.paused_at is .Some(_) }
+fn WreckClock.used(c: WreckClock) -> bool { c.paused() || c.skipped != 0u32 }
+
+/// The last completed frame is the one being inspected. The global clock
+/// keeps running for camera, UI and all unrelated bodies while live time stops.
+pub fn WreckClock.effective(c: WreckClock, now: u32) -> u32 {
+    let end = c.paused_at ?? now
+    if c.since is .Some(first) { end = first.saturating_sub(1u32); if end > now { end = now } }
+    if end > c.skipped { end - c.skipped } else { 0u32 }
+}
+
+fn WreckClock.set(mut c: WreckClock, now: u32, paused: bool) -> bool {
+    if paused == c.paused() { return false }
+    c.standard = false
+    let last = if now > 0u32 { now - 1u32 } else { 0u32 }
+    if c.paused_at is .Some(start) {
+        if last > start { c.skipped += last - start }
+        c.paused_at = .None
+    } else { c.paused_at = .Some(last) }
+    true
+}
+
+pub struct Wrecks {
+    pub clock: WreckClock = WreckClock {}
+    /// Only projects with removal timers need to revisit sleeping pieces.
+    pub removes_sleepers: bool
+    pub live: WreckLive
+    pub log: BreakLog
+    pub fields: Vec<ScheduledWreckField>
+    pub next_field: u32
+    pub unions: pe_codec.SortedMap<Vec<str>>
+    pub unions_dirty: bool
+    pub caches: pe_codec.SortedMap<CacheTrack>
+    pub recorders: pe_codec.SortedMap<CacheRecorder>
+    pub playbacks: pe_codec.SortedMap<CachePlayback>
+}
+
+pub fn Wrecks.new() -> Wrecks {
+    Wrecks {
+        removes_sleepers: false
+        live: WreckLive.new()
+        log: BreakLog.default()
+        fields: Vec.new<ScheduledWreckField>()
+        next_field: 0u32
+        unions: pe_codec.SortedMap.new<Vec<str>>()
+        unions_dirty: false
+        caches: pe_codec.SortedMap.new<CacheTrack>()
+        recorders: pe_codec.SortedMap.new<CacheRecorder>()
+        playbacks: pe_codec.SortedMap.new<CachePlayback>()
+    }
+}
+
+/// Add a model that can break to the tables, and to the group that its scene names.
+pub fn Wrecks.register_def(mut w: Wrecks, mut models: WreckModels, id: str, move def: WreckDef) {
+    if def.traits.remove_after_ticks > 0u32 {
+        models.removes_sleepers = true
+        w.removes_sleepers = true
+    }
+    if def.traits.cluster_group is .Some(grp) {
+        let cur = match w.unions.remove(grp) {
+            .Some(v) => v
+            .None => Vec.new<str>()
+        }
+        str_set_insert(mut cur, id.clone())
+        let _ = w.unions.insert(grp.clone(), move cur)
+    }
+    let _ = models.defs.insert(id.clone(), move def)
+}
+
+pub fn Wrecks.is_empty(w: Wrecks) -> bool {
+    !w.clock.used() && w.live.is_empty()
+        && w.log.sequence == 0u32
+        && w.fields.len() == 0u64
+        && !w.unions_dirty
+        && w.caches.len() == 0u64
+        && w.recorders.len() == 0u64
+        && w.playbacks.len() == 0u64
+}
+
+pub fn Wrecks.clear(mut w: Wrecks, models: WreckModels) {
+    w.clock = WreckClock {}
+    w.live = WreckLive.new()
+    w.log = BreakLog.default()
+    w.fields = Vec.new<ScheduledWreckField>()
+    w.next_field = 0u32
+    w.unions = models.authored_unions()
+    w.unions_dirty = false
+    w.caches = pe_codec.SortedMap.new<CacheTrack>()
+    w.recorders = pe_codec.SortedMap.new<CacheRecorder>()
+    w.playbacks = pe_codec.SortedMap.new<CachePlayback>()
+}
+
+priv fn str_set_has(xs: [str], v: str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] == v { return true }
+        if xs[mid] < v { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+pub fn str_set_insert(mut xs: Vec<str>, v: str) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] == v { return }
+        if xs[mid] < v { lo = mid + 1u64 } else { hi = mid }
+    }
+    xs.push(v.clone())
+    let i = xs.len() - 1u64
+    while i > lo {
+        xs[i] = xs[i - 1u64].clone()
+        i -= 1u64
+    }
+    xs[lo] = v.clone()
+}
+
+priv fn str_set_remove(mut xs: Vec<str>, v: str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] == v {
+            let k = mid
+            while k + 1u64 < xs.len() {
+                xs[k] = xs[k + 1u64].clone()
+                k += 1u64
+            }
+            let _ = try xs.pop()
+            return true
+        }
+        if xs[mid] < v { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+pub fn Wrecks.join_union(mut w: Wrecks, models: WreckModels, group: str, targets: [str]) -> u32 {
+    let added: u32 = 0u32
+    for ti in 0u64..targets.len() {
+        let id = targets[ti].clone()
+        if !models.defs.contains(id) { continue }
+        let ukeys = w.unions.keys_cloned()
+        for ui in 0u64..ukeys.len() {
+            let uk = ukeys[ui].clone()
+            if w.unions.remove(uk) is .Some(members) {
+                let _ = str_set_remove(mut members, id)
+                if members.len() > 0u64 {
+                    let _ = w.unions.insert(uk, move members)
+                }
+            }
+        }
+        let cur = match w.unions.remove(group) {
+            .Some(v) => v
+            .None => Vec.new<str>()
+        }
+        str_set_insert(mut cur, id)
+        let _ = w.unions.insert(group.clone(), move cur)
+        added += 1u32
+    }
+    if added > 0u32 {
+        w.unions_dirty = true
+        if w.unions.get_view(group) is .Some(members) {
+            let mids = Vec.with_capacity<str>(members.len())
+            for i in 0u64..members.len() { mids.push(members[i].clone()) }
+            for i in 0u64..mids.len() {
+                if w.live.find(mids[i]) is .Some(row) { w.live.doubt(row) }
+            }
+        }
+    }
+    added
+}
+
+pub fn Wrecks.leave_union(mut w: Wrecks, models: WreckModels, target: str) -> bool {
+    let others = Vec.new<str>()
+    let found = false
+    let ukeys = w.unions.keys_cloned()
+    for ui in 0u64..ukeys.len() {
+        let uk = ukeys[ui].clone()
+        if w.unions.remove(uk) is .Some(members) {
+            if !found && str_set_remove(mut members, target) {
+                found = true
+                for j in 0u64..members.len() { others.push(members[j].clone()) }
+            }
+            if members.len() > 0u64 {
+                let _ = w.unions.insert(uk, move members)
+            }
+        }
+    }
+    if !found { return false }
+    w.unions_dirty = true
+    let affected = Vec.with_capacity<str>(others.len() + 1u64)
+    affected.push(target.clone())
+    for i in 0u64..others.len() { affected.push(others[i].clone()) }
+    for i in 0u64..affected.len() {
+        let id = affected[i].clone()
+        let .Some(def) = models.defs.get_view(id) else { continue }
+        let row = w.live.ensure(id, || Wreck.new(def.table))
+        let now = w.live.edit(row)
+        now[0u64].unsure = true
+        now[0u64].broken = true
+        now[0u64].change()
+    }
+    true
+}
+
+pub fn Wrecks.shift(mut w: Wrecks, by: [f32; 3]) {
+    if !w.log.rows.view().is_empty() {
+        let rows = w.log.rows.edit()
+        for i in 0u64..rows[0u64].len() {
+            for axis in 0u64..3u64 { rows[0u64][i].point[axis] = rows[0u64][i].point[axis] + by[axis] }
+            rows[0u64][i].floor = rows[0u64][i].floor + by[1u64]
+        }
+    }
+    for i in 0u64..w.fields.len() {
+        w.fields[i].field.point[0u64] = w.fields[i].field.point[0u64] + by[0u64]
+        w.fields[i].field.point[1u64] = w.fields[i].field.point[1u64] + by[1u64]
+        w.fields[i].field.point[2u64] = w.fields[i].field.point[2u64] + by[2u64]
+        if w.fields[i].field.to is .Some(to) {
+            w.fields[i].field.to = .Some([to[0u64] + by[0u64], to[1u64] + by[1u64], to[2u64] + by[2u64]])
+        }
+    }
+}
+
+pub fn Wrecks.debris_sources(w: Wrecks, models: WreckModels) -> Vec<WreckDebrisSource> {
+    let out = Vec.new<WreckDebrisSource>()
+    let rows = w.log.rows.view()
+    let playbacks = w.log.playback.view()
+    let n = rows.len()
+    let playback = playbacks.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let row = rows[i]
+        let .Some(def) = models.defs.get_view(row.target) else { continue }
+        if !def.traits.debris { continue }
+        let mat_idx = row.material.to_u64()
+        let mat = if mat_idx < def.table.materials.len() {
+            def.table.materials[mat_idx]
+        } else {
+            def.table.matter
+        }
+        while playback > 0u64 && playbacks[playback - 1u64].0 > row.sequence { playback -= 1u64 }
+        let cached = playback > 0u64 && playbacks[playback - 1u64].0 == row.sequence
+        out.push(WreckDebrisSource {
+            target: row.target.clone()
+            sequence: row.sequence
+            tick: row.tick
+            born: if cached { .Some(playbacks[playback - 1u64].1) } else { .None }
+            clock: w.clock
+            kind_code: row.kind.code()
+            point: row.point
+            size: row.size
+            speed: row.speed
+            floor: row.floor
+            color: row.color
+            dir: row.dir
+            water: row.water
+            matter_count: mat.count
+            matter_style: mat.style
+            matter_color: mat.color
+            matter_finish: mat.finish
+            matter_brittleness: mat.brittleness
+            matter_restitution: mat.restitution
+        })
+    }
+    out
+}
+
+/// Brings what a picture shows of an entity up to date. False if its model is whole, and then `out`
+/// stays as it is.
+pub fn Wrecks.pieces_into(w: Wrecks, models: WreckModels, entity: str, alpha: f32, mut out: world.ShownPieces) -> bool {
+    if !w.playbacks.is_empty() {
+        if w.playbacks.get_view(entity) is .Some(pb) && w.caches.get_view(pb.name) is .Some(tr) {
+            let .Some(def) = models.defs.get_view(entity) else { return false }
+            return pb.show(tr, def.table, if w.clock.held() { 1.0f32 } else { alpha }, mut out)
+        }
+    }
+    let .Some(wk) = w.live.shown(entity) else { return false }
+    let .Some(def) = models.defs.get_view(entity) else { return false }
+    wk.show(def.table, if w.clock.paused() { 1.0f32 } else { alpha }, mut out)
+    true
+}
+
+/// The number that `pieces_into` leaves, without the pieces. The same one means that they lie where they lay.
+pub fn Wrecks.pieces_version(w: Wrecks, models: WreckModels, entity: str, alpha: f32) -> Option<u64> {
+    if !w.playbacks.is_empty() {
+        if w.playback_version(models, entity, if w.clock.held() { 1.0f32 } else { alpha }) is .Some(played) { return played }
+    }
+    let .Some(wk) = w.live.shown(entity) else { return .None }
+    if models.defs.contains(entity) { .Some(wk.picture(wk.moves(), if w.clock.paused() { 1.0f32 } else { alpha })) } else { .None }
+}
+
+/// Whether `pieces_into` has any for `entity` (`Wrecks::broken`).
+pub fn Wrecks.broken(w: Wrecks, models: WreckModels, entity: str) -> bool {
+    if !w.playbacks.is_empty() {
+        if w.playback_version(models, entity, 1.0f32) is .Some(played) { return played is .Some(_) }
+    }
+    w.live.shown(entity) is .Some(_)
+}
+
+pub fn Wrecks.carry_from(mut w: Wrecks, models: WreckModels, from: Wrecks, from_models: WreckModels, wanted_ids: [str]) {
+    w.clock = from.clock
+    for i in 0u64..from.live.len() {
+        let id = from.live.ids()[i].clone()
+        let want = false
+        for wi in 0u64..wanted_ids.len() {
+            if wanted_ids[wi] == id { want = true; break }
+        }
+        if !want { continue }
+        let .Some(da) = from_models.defs.get_view(id) else { continue }
+        let .Some(db) = models.defs.get_view(id) else { continue }
+        let fits = da.table.parts.len() == db.table.parts.len()
+            && da.table.joins.len() == db.table.joins.len()
+            && da.table.mounds.len() == db.table.mounds.len()
+        if !fits { continue }
+        let wk = from.live.at(i).to_owned()
+        let old_groups = move wk.groups
+        wk.groups = Vec.new<LumpGroup>()
+        for gi in 0u64..old_groups.len() {
+            let g = old_groups[gi]
+            let m = g.motion(g.at)
+            for pi in 0u64..g.parts.len() {
+                let p = g.parts[pi]
+                wk.place[p.to_u64()] = .Rests
+                motion_map_set(mut wk.lies, p, m)
+            }
+        }
+        // A level can use another scale or mound layout for the same model.
+        for hi in 0u64..wk.heaps.len() {
+            wk.heaps[hi].solid = .None
+        }
+        wk.change()
+        wk.reshape = true
+        let _ = w.live.insert(move id, move wk)
+    }
+}

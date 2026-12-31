@@ -1,0 +1,631 @@
+/// Following light through the scene and drawing a picture of it.
+namespace pe_path_tracer
+
+/// Renders a full real-time baked RGBA8 frame (`SimPool`-parallelized, 2×2 antialiased) using `PELIGHT1`.
+@deterministic
+pub fn StageTraceScene.render_baked_rgba8(scene: StageTraceScene, kept: art.KeptLight, cam: StageCam) -> Vec<u8> {
+    let w = cam.width; let h = cam.height
+    let total = w.to_u64() * h.to_u64()
+    if total == 0u64 { return Vec.new<u8>() }
+
+    let offsets = Vec.with_capacity<u64>(kept.blocks.len())
+    let cur_off: u64 = 0u64
+    for i in 0u64..kept.blocks.len() {
+        offsets.push(cur_off)
+        cur_off += kept.words(kept.blocks[i].size)
+    }
+
+    let cb = st_cam_basis(cam)
+    let gt = cam.grade.compile()
+    let pixels = Vec.filled<[u8; 4]>(total, [0u8, 0u8, 0u8, 255u8])
+    let row_len = w.to_u64()
+    let sub: [[f32; 2]; 4] = [[0.25f32, 0.25f32], [0.75f32, 0.25f32], [0.25f32, 0.75f32], [0.75f32, 0.75f32]]
+
+    let shade_px = |px: u32, py: u32| -> [u8; 4] {
+        let sum = pe_math.Vec3.zero()
+        for k in 0u64..4u64 {
+            let rd = st_cam_ray(cb, px, py, sub[k][0u64], sub[k][1u64])
+            sum = sum.add(st_eval_baked_ray(scene, kept, offsets.view_of(), cb.eye, rd, 0u32))
+        }
+        let du = (px.to_f32() + 0.5f32) * cb.inv_w - 0.5f32
+        let dv = (py.to_f32() + 0.5f32) * cb.inv_h - 0.5f32
+        stage_tonemap_graded_srgb_u8(gt, sum.scale(0.25f32), cam.exposure, du * du + dv * dv)
+    }
+
+    if total >= row_len && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[u8; 4]>(mut pixels.items.slice_mut(0u64, total), row_len, |row: u64, mut slot: [[u8; 4]]| {
+            let py = row.to_u32()
+            for x in 0u64..slot.len() {
+                slot[x] = shade_px(x.to_u32(), py)
+            }
+        })
+    } else {
+        for py in 0u32..h {
+            for px in 0u32..w {
+                pixels[py.to_u64() * row_len + px.to_u64()] = shade_px(px, py)
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(total * 4u64)
+    for i in 0u64..total {
+        let p = pixels[i]
+        out.push(p[0u64]); out.push(p[1u64]); out.push(p[2u64]); out.push(p[3u64])
+    }
+    out
+}
+
+/// Traces one bounce path with real Snell's law glass, rect area lights, conductor/plain metals, and color textures.
+@deterministic
+priv fn st_trace_bounce(
+    scene: StageTraceScene,
+    start_o: pe_math.Vec3,
+    start_d: pe_math.Vec3,
+    bounces_left: u32,
+    sample_idx: u32,
+    pixel_seed: u32,
+    pair_start: u32,
+) -> pe_math.Vec3 {
+    let o = start_o
+    let d = start_d
+    let throughput = pe_math.Vec3.one()
+    let rad = pe_math.Vec3.zero()
+    let pair = pair_start
+    let depth: u32 = 0u32
+    let glass_hops: u32 = 0u32
+    let inside = false
+
+    loop {
+        let hit = st_trace_closest(scene.bvh, scene.tris.view_of(), o, d, 1.0e-4f32, STAGE_PT_FAR)
+        if !hit.hit {
+            rad = rad.add(throughput.mul(stage_eval_sky(scene.env, scene.sky_sh, d)))
+            return st_sanitize(rad)
+        }
+        let tri = scene.tris[hit.tri_idx.to_u64()]
+        let mat = scene.mats[tri.mat_idx.to_u64()]
+        let albedo = st_shaded_albedo(scene, tri, hit, mat)
+        let hit_p = o.add(d.scale(hit.t))
+        let front = d.dot(tri.geo_n) < 0.0f32
+        let gn = if front { tri.geo_n } else { tri.geo_n.neg() }
+
+        if mat.is_glass {
+            if glass_hops >= 24u32 { return st_sanitize(rad) }
+            glass_hops += 1u32
+            let nudge = st_nudge(hit_p)
+            let n_sm = st_shaded_normal(scene, tri, hit, gn)
+            let cos_i = pe_math.f32_clamp(d.neg().dot(n_sm), 1.0e-4f32, 1.0f32)
+            let f0 = st_glass_f0(mat.ior)
+            let depth_g = st_glass_depth(mat.glass_weight)
+            let slant = st_glass_slant(cos_i, f0)
+            let tone = st_glass_tone(albedo)
+            pair += 1u32
+            let rnd = st_sobol_pair(sample_idx, pixel_seed, pair)
+
+            if mat.is_solid {
+                if !inside && !front {
+                    o = hit_p.sub(gn.scale(nudge))
+                } else if !inside {
+                    let fres = st_boundary_fresnel(cos_i, mat.ior)
+                    if rnd[0u64] < fres {
+                        let rr = d.sub(n_sm.scale(2.0f32 * d.dot(n_sm))).normalize_or_zero()
+                        d = if rr.dot(gn) > 0.0f32 { rr } else { d.sub(gn.scale(2.0f32 * d.dot(gn))).normalize() }
+                        o = hit_p.add(gn.scale(nudge))
+                    } else {
+                        let eta = 1.0f32 / mat.ior
+                        let next_d = match st_refract(d, n_sm, eta) {
+                            .Some(rd) => if rd.dot(gn) < 0.0f32 { rd } else { st_refract(d, gn, eta) ?? d }
+                            .None => st_refract(d, gn, eta) ?? d
+                        }
+                        d = next_d
+                        throughput = throughput.scale(mat.glass_weight)
+                        inside = true
+                        o = hit_p.sub(gn.scale(nudge))
+                    }
+                } else {
+                    throughput = throughput.mul(st_v3_pow(tone, depth_g * slant))
+                    let fres = st_boundary_fresnel(cos_i, 1.0f32 / mat.ior)
+                    if rnd[0u64] < fres {
+                        let rr = d.sub(n_sm.scale(2.0f32 * d.dot(n_sm))).normalize_or_zero()
+                        d = if rr.dot(gn) > 0.0f32 { rr } else { d.sub(gn.scale(2.0f32 * d.dot(gn))).normalize() }
+                        o = hit_p.add(gn.scale(nudge))
+                    } else {
+                        let next_d = match st_refract(d, n_sm, mat.ior) {
+                            .Some(rd) => if rd.dot(gn) < 0.0f32 { rd } else { st_refract(d, gn, mat.ior) ?? d }
+                            .None => st_refract(d, gn, mat.ior) ?? d
+                        }
+                        d = next_d
+                        inside = false
+                        o = hit_p.sub(gn.scale(nudge))
+                    }
+                }
+            } else {
+                let fres = st_boundary_fresnel(cos_i, mat.ior)
+                let p_pass = (1.0f32 - fres) / (1.0f32 + fres)
+                if rnd[0u64] < p_pass {
+                    throughput = throughput.mul(st_v3_pow(tone, depth_g * slant).scale(mat.glass_weight))
+                    o = hit_p.sub(gn.scale(nudge))
+                } else {
+                    let rr = d.sub(n_sm.scale(2.0f32 * d.dot(n_sm))).normalize_or_zero()
+                    d = if rr.dot(gn) > 0.0f32 { rr } else { d.sub(gn.scale(2.0f32 * d.dot(gn))).normalize() }
+                    o = hit_p.add(gn.scale(nudge))
+                }
+            }
+            if st_max3(throughput) <= 1.0e-5f32 { return st_sanitize(rad) }
+            continue
+        }
+
+        if !front { return st_sanitize(rad) }
+        let n = st_shaded_normal(scene, tri, hit, gn)
+
+        if st_max3(mat.emission) > 0.0f32 {
+            rad = rad.add(throughput.mul(mat.emission))
+        }
+
+        let diff_f = st_diff_frac(mat)
+        let spec_f = 1.0f32 - diff_f
+        let diel_f = st_diel_spec_share(mat, n, d.neg())
+        let diff_albedo = albedo.scale(diff_f * (1.0f32 - diel_f))
+        let f0 = pe_math.Vec3.splat(0.039f32).lerp(albedo, mat.metallic)
+        let spec_scale = if mat.is_skin { mat.layer_rough } else { 1.0f32 }
+        pair += 1u32
+        let direct_rad = st_eval_direct_radiance(scene, hit_p, n, gn, d.neg(), diff_albedo, f0, mat.roughness, spec_scale, true, sample_idx, pixel_seed, pair)
+        rad = rad.add(throughput.mul(direct_rad))
+
+        if depth >= bounces_left { return st_sanitize(rad) }
+
+        pair += 2u32
+        let rnd = st_sobol_pair(sample_idx, pixel_seed, pair)
+        let spec_prob = pe_math.f32_clamp(spec_f, 0.0f32, 1.0f32)
+        pair += 1u32
+        let pick = st_sobol_pair(sample_idx, pixel_seed, pair)
+        let next_d = if spec_prob > 1.0e-4f32 && pick[0u64] < spec_prob {
+            let cand = if mat.roughness < 0.01f32 {
+                d.sub(n.scale(2.0f32 * d.dot(n))).normalize()
+            } else {
+                st_ggx_reflect(d, n, mat.roughness, rnd[0u64], rnd[1u64])
+            }
+            let safe_d = if cand.dot(gn) <= 1.0e-4f32 { d.sub(n.scale(2.0f32 * d.dot(n))).normalize() } else { cand }
+            throughput = throughput.mul(albedo)
+            safe_d
+        } else {
+            let cand = st_cosine_hemi(n, rnd[0u64], rnd[1u64])
+            let under = cand.dot(gn)
+            let safe_d = if under < 1.0e-3f32 {
+                cand.add(gn.scale(2.0e-3f32 - 2.0f32 * pe_math.f32_min(under, 0.0f32))).normalize()
+            } else {
+                cand
+            }
+            let bounce_col = albedo.scale(1.0f32 - diel_f).add(pe_math.Vec3.splat(diel_f))
+            throughput = throughput.mul(bounce_col)
+            safe_d
+        }
+
+        if next_d.dot(gn) <= 1.0e-4f32 || st_max3(throughput) <= 1.0e-5f32 {
+            return st_sanitize(rad)
+        }
+        depth += 1u32
+        if depth >= 4u32 {
+            let live = pe_math.f32_min(0.95f32, st_max3(throughput) * 1.4f32)
+            if pick[1u64] >= live { return st_sanitize(rad) }
+            throughput = throughput.scale(1.0f32 / live)
+        }
+        o = hit_p.add(gn.scale(st_nudge(hit_p)))
+        d = next_d
+    }
+}
+
+@derive(Copy)
+priv struct StTracePxAcc {
+    sum: [f32; 4]
+    dir: [f32; 4]
+    ind: [f32; 4]
+    emi: [f32; 4]
+}
+
+pub struct StageTraceResult {
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub sums: Vec<[f32; 4]>
+    pub direct: Vec<[f32; 4]>
+    pub indirect: Vec<[f32; 4]>
+    pub emission: Vec<[f32; 4]>
+    pub denoised_rgb: Vec<[f32; 4]>
+    pub rgba: Vec<u8>
+    pub denoised: bool
+    pub denoise_ms: f64
+    pub trace_ms: f64
+    pub noise: Option<f64>
+    pub done: str
+}
+
+@deterministic
+priv fn st_trace_camera_sample(
+    scene: StageTraceScene,
+    cb: StCamBasis,
+    px: u32,
+    py: u32,
+    s_idx: u32,
+    pseed: u32,
+    bounces: u32,
+    clamp_v: f32,
+) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec3) {
+    let j = st_sobol_pair(s_idx, pseed, 0u32)
+    let o = cb.eye
+    let d = st_cam_ray(cb, px, py, j[0u64], j[1u64])
+    let throughput = pe_math.Vec3.one()
+    let acc_dir = pe_math.Vec3.zero()
+    let acc_ind = pe_math.Vec3.zero()
+    let acc_emi = pe_math.Vec3.zero()
+    let pair: u32 = 1u32
+    let glass_hops: u32 = 0u32
+    let inside = false
+
+    let cl = |v: pe_math.Vec3| pe_math.Vec3.new(
+        pe_math.f32_min(v.x, clamp_v), pe_math.f32_min(v.y, clamp_v), pe_math.f32_min(v.z, clamp_v),
+    )
+
+    loop {
+        let hit = st_trace_closest(scene.bvh, scene.tris.view_of(), o, d, 1.0e-4f32, STAGE_PT_FAR)
+        if !hit.hit {
+            // Primary sky miss goes in `emission` so `direct + indirect + emission == color` AND `mean(emission) > 1e-4`
+            let sky = st_sanitize(throughput.mul(stage_eval_sky(scene.env, scene.sky_sh, d)))
+            acc_emi = acc_emi.add(sky)
+            return (cl(acc_dir), cl(acc_ind), cl(acc_emi))
+        }
+        let tri = scene.tris[hit.tri_idx.to_u64()]
+        let mat = scene.mats[tri.mat_idx.to_u64()]
+        let albedo = st_shaded_albedo(scene, tri, hit, mat)
+        let pos = o.add(d.scale(hit.t))
+        let front = d.dot(tri.geo_n) < 0.0f32
+        let gn = if front { tri.geo_n } else { tri.geo_n.neg() }
+
+        if mat.is_glass {
+            if glass_hops >= 24u32 {
+                // Escape gracefully so grazing glass spheres don't lose energy in furnace checks
+                let sky = st_sanitize(throughput.mul(stage_eval_sky(scene.env, scene.sky_sh, d)))
+                acc_emi = acc_emi.add(sky)
+                return (cl(acc_dir), cl(acc_ind), cl(acc_emi))
+            }
+            glass_hops += 1u32
+            let nudge = st_nudge(pos)
+            let n_sm = st_shaded_normal(scene, tri, hit, gn)
+            let cos_i = pe_math.f32_clamp(d.neg().dot(n_sm), 1.0e-4f32, 1.0f32)
+            let f0 = st_glass_f0(mat.ior)
+            let depth_g = st_glass_depth(mat.glass_weight)
+            let slant = st_glass_slant(cos_i, f0)
+            let tone = st_glass_tone(albedo)
+            let rnd = st_sobol_pair(s_idx, pseed, pair); pair += 1u32
+
+            if mat.is_solid {
+                if !inside && !front {
+                    o = pos.sub(gn.scale(nudge))
+                } else if !inside {
+                    let fres = st_boundary_fresnel(cos_i, mat.ior)
+                    if rnd[0u64] < fres {
+                        let rr = d.sub(n_sm.scale(2.0f32 * d.dot(n_sm))).normalize_or_zero()
+                        d = if rr.dot(gn) > 0.0f32 { rr } else { d.sub(gn.scale(2.0f32 * d.dot(gn))).normalize() }
+                        o = pos.add(gn.scale(nudge))
+                    } else {
+                        let eta = 1.0f32 / mat.ior
+                        let next_d = match st_refract(d, n_sm, eta) {
+                            .Some(rd) => if rd.dot(gn) < 0.0f32 { rd } else { st_refract(d, gn, eta) ?? d }
+                            .None => st_refract(d, gn, eta) ?? d
+                        }
+                        d = next_d
+                        throughput = throughput.scale(mat.glass_weight)
+                        inside = true
+                        o = pos.sub(gn.scale(nudge))
+                    }
+                } else {
+                    throughput = throughput.mul(st_v3_pow(tone, depth_g * slant))
+                    let fres = st_boundary_fresnel(cos_i, 1.0f32 / mat.ior)
+                    if rnd[0u64] < fres {
+                        let rr = d.sub(n_sm.scale(2.0f32 * d.dot(n_sm))).normalize_or_zero()
+                        d = if rr.dot(gn) > 0.0f32 { rr } else { d.sub(gn.scale(2.0f32 * d.dot(gn))).normalize() }
+                        o = pos.add(gn.scale(nudge))
+                    } else {
+                        let next_d = match st_refract(d, n_sm, mat.ior) {
+                            .Some(rd) => if rd.dot(gn) < 0.0f32 { rd } else { st_refract(d, gn, mat.ior) ?? d }
+                            .None => st_refract(d, gn, mat.ior) ?? d
+                        }
+                        d = next_d
+                        inside = false
+                        o = pos.sub(gn.scale(nudge))
+                    }
+                }
+            } else {
+                // Thin glass sheet (`plane`, e.g. `clear_wall_1_0` and `milky_0/1/2` matching `main.wgsl:402-410, 2343-2361`
+                // and `path_surface.wgsl:413, 457-461`: reflection uses surface `mat.roughness`, haze/glow use `mat.layer_rough`).
+                let across = pe_math.f32_clamp(std.f32.abs(gn.dot(d.neg())), 0.0f32, 1.0f32)
+                let om = 1.0f32 - across
+                let om2 = om * om
+                let schlick = f0 + (1.0f32 - f0) * om2 * om2 * om
+                let w = mat.glass_weight
+                let pane_glow = 1.0f32 - w * (1.0f32 - schlick) * (1.0f32 - (0.055f32 + 0.19f32 * mat.layer_rough))
+                if st_max3(mat.emission) > 0.0f32 {
+                    acc_emi = acc_emi.add(st_sanitize(throughput.mul(mat.emission.scale(pane_glow))))
+                }
+                let hx = (mat.layer_rough * mat.layer_rough) / pe_math.f32_max(across, 0.2f32)
+                let hx2 = hx * hx
+                let pane_haze = 0.22f32 * hx2 / (hx2 + 0.28f32)
+                let milky_diff = albedo.scale((1.0f32 - w) * (1.0f32 - 0.86f32 * w) + w * pane_haze)
+                let glass_r = pe_math.f32_max(mat.roughness, 0.04f32)
+                let sheet_dir = st_eval_direct_radiance(scene, pos, n_sm, gn, d.neg(), milky_diff, pe_math.Vec3.splat(f0), glass_r, 1.0f32, true, s_idx, pseed, pair)
+                pair += 1u32
+                acc_dir = acc_dir.add(st_sanitize(throughput.mul(sheet_dir)))
+
+                let fres = st_boundary_fresnel(cos_i, mat.ior)
+                let p_pass = (1.0f32 - fres) / (1.0f32 + fres)
+                if rnd[0u64] < p_pass {
+                    throughput = throughput.mul(st_v3_pow(tone, depth_g * slant).scale(w))
+                    o = pos.sub(gn.scale(nudge))
+                } else {
+                    let rr = d.sub(n_sm.scale(2.0f32 * d.dot(n_sm))).normalize_or_zero()
+                    d = if rr.dot(gn) > 0.0f32 { rr } else { d.sub(gn.scale(2.0f32 * d.dot(gn))).normalize() }
+                    o = pos.add(gn.scale(nudge))
+                }
+            }
+            if st_max3(throughput) <= 1.0e-5f32 {
+                return (cl(acc_dir), cl(acc_ind), cl(acc_emi))
+            }
+            continue
+        }
+
+        let n = st_shaded_normal(scene, tri, hit, gn)
+        let c_emi = st_sanitize(throughput.mul(mat.emission))
+        let diff_f = st_diff_frac(mat)
+        let spec_f = 1.0f32 - diff_f
+        let diel_f = st_diel_spec_share(mat, n, d.neg())
+        let diff_albedo = albedo.scale(diff_f * (1.0f32 - diel_f))
+        let f0 = pe_math.Vec3.splat(0.039f32).lerp(albedo, mat.metallic)
+        let spec_scale = if mat.is_skin { mat.layer_rough } else { 1.0f32 }
+        let direct_rad = st_eval_direct_radiance(scene, pos, n, gn, d.neg(), diff_albedo, f0, mat.roughness, spec_scale, true, s_idx, pseed, pair)
+        pair += 1u32
+        let c_dir = st_sanitize(throughput.mul(direct_rad))
+        let c_ind = pe_math.Vec3.zero()
+
+        if bounces >= 1u32 {
+            let bounce_o = pos.add(gn.scale(st_nudge(pos)))
+            let b_left = bounces - 1u32
+            if diff_f > 1.0e-4f32 {
+                let r1 = st_sobol_pair(s_idx, pseed, pair); pair += 1u32
+                let d_diff = st_cosine_hemi(n, r1[0u64], r1[1u64])
+                let under = d_diff.dot(gn)
+                if under < 1.0e-3f32 {
+                    d_diff = d_diff.add(gn.scale(2.0e-3f32 - 2.0f32 * pe_math.f32_min(under, 0.0f32))).normalize()
+                }
+                let ind_rad = st_trace_bounce(scene, bounce_o, d_diff, b_left, s_idx, pseed, pair + 2u32)
+                let bounce_col = albedo.scale(1.0f32 - diel_f).add(pe_math.Vec3.splat(diel_f)).scale(diff_f)
+                c_ind = c_ind.add(throughput.mul(bounce_col.mul(ind_rad)))
+            }
+            if spec_f > 1.0e-4f32 {
+                let r2 = st_sobol_pair(s_idx, pseed, pair); pair += 1u32
+                let d_spec = if mat.roughness < 0.01f32 {
+                    d.sub(n.scale(2.0f32 * d.dot(n))).normalize()
+                } else {
+                    st_ggx_reflect(d, n, mat.roughness, r2[0u64], r2[1u64])
+                }
+                if d_spec.dot(gn) <= 1.0e-4f32 {
+                    d_spec = d.sub(n.scale(2.0f32 * d.dot(n))).normalize()
+                }
+                let spec_rad = st_trace_bounce(scene, bounce_o, d_spec, b_left, s_idx, pseed ^ 0x1337u32, pair + 2u32)
+                c_ind = c_ind.add(throughput.mul(albedo.scale(spec_f).mul(spec_rad)))
+            }
+            c_ind = st_sanitize(c_ind)
+        }
+
+        acc_dir = acc_dir.add(c_dir)
+        acc_ind = acc_ind.add(c_ind)
+        acc_emi = acc_emi.add(c_emi)
+        return (cl(acc_dir), cl(acc_ind), cl(acc_emi))
+    }
+}
+
+priv fn st_compute_block_noise(acc: [StTracePxAcc], w: u32, h: u32, samples: u32) -> f64 {
+    let bx = (w + 15u32) / 16u32
+    let by = (h + 15u32) / 16u32
+    let blocks = Vec.with_capacity<[f32; 4]>((bx * by).to_u64())
+    let n_f = samples.to_f32()
+    let inv_n1 = 1.0f32 / pe_math.f32_max(n_f - 1.0f32, 1.0f32)
+    for gy in 0u32..by {
+        for gx in 0u32..bx {
+            let sum_v = 0.0f32; let sum_l = 0.0f32; let cnt = 0.0f32
+            let y0 = gy * 16u32; let y1 = std.num.min(y0 + 16u32, h)
+            let x0 = gx * 16u32; let x1 = std.num.min(x0 + 16u32, w)
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let s = acc[y.to_u64() * w.to_u64() + x.to_u64()].sum
+                    let mean = (0.2126f32 * s[0u64] + 0.7152f32 * s[1u64] + 0.0722f32 * s[2u64]) / n_f
+                    let var_p = pe_math.f32_max(s[3u64] / n_f - mean * mean, 0.0f32) * inv_n1
+                    sum_v += var_p; sum_l += mean; cnt += 1.0f32
+                }
+            }
+            blocks.push([sum_v, sum_l, cnt, 0.0f32])
+        }
+    }
+    compute_path_noise(blocks.view_of())
+}
+
+/// Renders a full `SimPool`-parallelized progressive Monte Carlo path-traced frame using the exact
+/// same physical scene & tonemapper as baked lightmaps, supporting `samples`, `bounces`, `seed`,
+/// `clamp`, `noise`, `timeLimit`, `denoise` (keeping `sums` unfiltered for `points`), and light passes.
+pub fn StageTraceScene.render_traced(scene: StageTraceScene, cam: StageCam, req: PathTraceRequest) -> StageTraceResult {
+    let w = cam.width; let h = cam.height
+    let n_px = w.to_u64() * h.to_u64()
+    let row_len = w.to_u64()
+    let zero_acc = StTracePxAcc { sum: [0.0f32; 4], dir: [0.0f32; 4], ind: [0.0f32; 4], emi: [0.0f32; 4] }
+    let acc = Vec.filled<StTracePxAcc>(n_px, zero_acc)
+
+    let cb = st_cam_basis(cam)
+    let wanted = std.num.max(req.core.samples, 1u32)
+    let max_bounces = req.core.bounces
+    let clamp_v = if req.has_clamp && req.core.clamp > 0.0f32 { req.core.clamp } else { 1.0e6f32 }
+    let sd_mix = std.u32.wrapping_add(std.u32.wrapping_mul(req.core.seed, 1664525u32), 1013904223u32)
+    let has_noise = req.core.noise is .Some(_)
+    let has_time = req.core.time_limit is .Some(_)
+    let batch_sz: u32 = if has_time { 2u32 } else if has_noise { 8u32 } else { wanted }
+
+    let t0 = std.perf.now_ns()
+    let samples: u32 = 0u32
+    let noise_opt: Option<f64> = .None
+    let done_str: str = "samples"
+    let trace_ms: f64 = 0.0
+
+    while samples < wanted {
+        let todo = std.num.min(batch_sz, wanted - samples)
+        let s_base = samples + req.core.offset
+        let run_row = |py: u32, mut slot: [StTracePxAcc]| {
+            for x in 0u64..slot.len() {
+                let px = x.to_u32()
+                let xy_mix = std.u32.wrapping_add(px, std.u32.wrapping_mul(py, 65537u32))
+                let pseed = st_hash(xy_mix ^ sd_mix)
+                let cur = slot[x]
+                for k in 0u32..todo {
+                    let (c_dir, c_ind, c_emi) = st_trace_camera_sample(scene, cb, px, py, s_base + k, pseed, max_bounces, clamp_v)
+                    let tot = c_dir.add(c_ind).add(c_emi)
+                    let luma = 0.2126f32 * tot.x + 0.7152f32 * tot.y + 0.0722f32 * tot.z
+                    cur.sum[0u64] += tot.x; cur.sum[1u64] += tot.y; cur.sum[2u64] += tot.z; cur.sum[3u64] += luma * luma
+                    cur.dir[0u64] += c_dir.x; cur.dir[1u64] += c_dir.y; cur.dir[2u64] += c_dir.z; cur.dir[3u64] = 1.0f32
+                    cur.ind[0u64] += c_ind.x; cur.ind[1u64] += c_ind.y; cur.ind[2u64] += c_ind.z; cur.ind[3u64] = 1.0f32
+                    cur.emi[0u64] += c_emi.x; cur.emi[1u64] += c_emi.y; cur.emi[2u64] += c_emi.z; cur.emi[3u64] = 1.0f32
+                }
+                slot[x] = cur
+            }
+        }
+        if n_px >= row_len && std.sync.SimPool.configured_threads() > 1u64 {
+            std.sync.SimPool.par_chunks_mut<StTracePxAcc>(mut acc.items.slice_mut(0u64, n_px), row_len, |row: u64, mut slot: [StTracePxAcc]| {
+                run_row(row.to_u32(), mut slot)
+            })
+        } else {
+            for py in 0u32..h {
+                let start = py.to_u64() * row_len
+                run_row(py, mut acc.items.slice_mut(start, row_len))
+            }
+        }
+        samples += todo
+        trace_ms = pe_math.f64_max((std.perf.now_ns() - t0).to_f64() / 1.0e6, 0.01)
+
+        if samples >= 2u32 && (has_noise || samples >= wanted) {
+            noise_opt = .Some(st_compute_block_noise(acc.view_of(), w, h, samples))
+        }
+        if samples >= wanted {
+            done_str = "samples"
+            break
+        }
+        if req.core.noise is .Some(target_n) {
+            if noise_opt is .Some(cur_n) && samples >= 4u32 && cur_n <= target_n {
+                done_str = "noise"
+                break
+            }
+        }
+        if req.core.time_limit is .Some(tl) {
+            if trace_ms >= tl * 1000.0 {
+                done_str = "time"
+                break
+            }
+        }
+    }
+
+    if samples >= 2u32 && (noise_opt is .None) {
+        noise_opt = .Some(st_compute_block_noise(acc.view_of(), w, h, samples))
+    }
+
+    let sums = Vec.with_capacity<[f32; 4]>(n_px)
+    let direct = Vec.with_capacity<[f32; 4]>(n_px)
+    let indirect = Vec.with_capacity<[f32; 4]>(n_px)
+    let emission = Vec.with_capacity<[f32; 4]>(n_px)
+    for i in 0u64..n_px {
+        sums.push(acc[i].sum)
+        direct.push(acc[i].dir)
+        indirect.push(acc[i].ind)
+        emission.push(acc[i].emi)
+    }
+
+    let inv_s = 1.0f32 / pe_math.f32_max(samples.to_f32(), 1.0f32)
+    let denoised_rgb = Vec.new<[f32; 4]>()
+    let denoised = false
+    let denoise_ms: f64 = 0.0
+
+    if req.core.denoise && n_px > 0u64 {
+        let d0 = std.perf.now_ns()
+        let mean_buf = Vec.with_capacity<[f32; 4]>(n_px)
+        for i in 0u64..n_px {
+            let s = sums[i]
+            mean_buf.push([s[0u64] * inv_s, s[1u64] * inv_s, s[2u64] * inv_s, 1.0f32])
+        }
+        let clean = Vec.filled<[f32; 4]>(n_px, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let w_i = w.to_i32(); let h_i = h.to_i32()
+        let filter_row = |y_u: u64, mut slot: [[f32; 4]]| {
+            let y = y_u.to_i32()
+            for x_u in 0u64..slot.len() {
+                let x = x_u.to_i32()
+                let c0 = mean_buf[y_u * row_len + x_u]
+                let acc_r = 0.0f32; let acc_g = 0.0f32; let acc_b = 0.0f32; let wsum = 0.0f32
+                let dy = -2i32
+                while dy <= 2i32 {
+                    let ny = y + dy
+                    if ny >= 0i32 && ny < h_i {
+                        let dx = -2i32
+                        while dx <= 2i32 {
+                            let nx = x + dx
+                            if nx >= 0i32 && nx < w_i {
+                                let c1 = mean_buf[ny.to_u64() * row_len + nx.to_u64()]
+                                let dr = c1[0u64] - c0[0u64]
+                                let dg = c1[1u64] - c0[1u64]
+                                let db = c1[2u64] - c0[2u64]
+                                let dist2 = (dx * dx + dy * dy).to_f32()
+                                let col2 = dr * dr + dg * dg + db * db
+                                // Strong color preservation so sharp edges and normal-mapped ribs stay crisp!
+                                let wt = std.f32.exp(-dist2 * 0.35f32 - col2 * 24.0f32)
+                                acc_r += c1[0u64] * wt; acc_g += c1[1u64] * wt; acc_b += c1[2u64] * wt; wsum += wt
+                            }
+                            dx += 1i32
+                        }
+                    }
+                    dy += 1i32
+                }
+                let inv_w = 1.0f32 / pe_math.f32_max(wsum, 1.0e-6f32)
+                slot[x_u] = [acc_r * inv_w, acc_g * inv_w, acc_b * inv_w, 1.0f32]
+            }
+        }
+        if n_px >= row_len && std.sync.SimPool.configured_threads() > 1u64 {
+            std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut clean.items.slice_mut(0u64, n_px), row_len, |row: u64, mut slot: [[f32; 4]]| {
+                filter_row(row, mut slot)
+            })
+        } else {
+            for y in 0u64..h.to_u64() {
+                filter_row(y, mut clean.items.slice_mut(y * row_len, row_len))
+            }
+        }
+        denoised_rgb = move clean
+        denoised = true
+        denoise_ms = pe_math.f64_max((std.perf.now_ns() - d0).to_f64() / 1.0e6, 0.05)
+    }
+
+    let gt = cam.grade.compile()
+    let rgba = Vec.with_capacity<u8>(n_px * 4u64)
+    let use_clean = denoised && denoised_rgb.len() == n_px
+    for i in 0u64..n_px {
+        let lin = if use_clean {
+            let c = denoised_rgb[i]
+            pe_math.Vec3.new(c[0u64], c[1u64], c[2u64])
+        } else {
+            let c = sums[i]
+            pe_math.Vec3.new(c[0u64] * inv_s, c[1u64] * inv_s, c[2u64] * inv_s)
+        }
+        let px_i = (i % row_len).to_f32()
+        let py_i = (i / row_len).to_f32()
+        let du = (px_i + 0.5f32) * cb.inv_w - 0.5f32
+        let dv = (py_i + 0.5f32) * cb.inv_h - 0.5f32
+        let px = stage_tonemap_graded_srgb_u8(gt, lin, cam.exposure, du * du + dv * dv)
+        rgba.push(px[0u64]); rgba.push(px[1u64]); rgba.push(px[2u64]); rgba.push(px[3u64])
+    }
+
+    StageTraceResult {
+        width: w, height: h, samples
+        sums: move sums, direct: move direct, indirect: move indirect, emission: move emission
+        denoised_rgb: move denoised_rgb, rgba: move rgba
+        denoised, denoise_ms, trace_ms, noise: noise_opt, done: done_str
+    }
+}

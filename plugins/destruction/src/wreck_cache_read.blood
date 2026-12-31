@@ -1,0 +1,673 @@
+/// Reading saved tracks and a saved state of the wrecks.
+namespace pe_destruction
+
+// ============================================================================
+// Reading a saved state (`wreck_text.blood` writes it), and cache tracks as JSON
+// ============================================================================
+
+priv fn motion_to_json(m: Motion) -> std.json.Value {
+    let o = JObj.new()
+    o.put("t", jvec3(m.t))
+    o.put("q", jvec4(m.q))
+    o.build()
+}
+
+/// A save is a typed record. Older layouts may omit fields with a declared
+/// default, but a value of the wrong type cannot silently reset live physics.
+priv fn saved_fields(v: std.json.Value, fields: [(str, str)], optional: bool) fails { DestructionError } {
+    if !v.is_object() { fail destr_err("breakable models: expected a record") }
+    for i in 0u64..fields.len() {
+        let (key, kind) = fields[i]
+        let .Some(value) = v.get_view(key) else {
+            if optional { continue }
+            fail destr_err("breakable models: missing field $key")
+        }
+        let valid = match kind {
+            "object" => value.is_object()
+            "list" => value is .List { .. }
+            "text" => value is .Str { .. }
+            "bool" => value.as_bool() is .Some(_)
+            "u32" => j_as_u32_exact(value) is .Some(_)
+            "u16" => j_as_u32_exact(value) is .Some(n) && n <= 65535u32
+            "f32" => j_as_f32_finite(value) is .Some(_)
+            "vec3" => j_as_vec3_f32(value) is .Some(_)
+            "optionText" => value is .Null | .Str { .. }
+            "optionU32" => value is .Null || j_as_u32_exact(value) is .Some(_)
+            _ => false
+        }
+        if !valid { fail destr_err("breakable models: bad $key") }
+    }
+}
+
+priv fn motion_from_json(v: std.json.Value) -> Motion fails { DestructionError } {
+    let .Some(t) = jget_vec3(v, "t") else { fail destr_err("bad motion translation") }
+    let .Some(q) = jget_vec4(v, "q") else { fail destr_err("bad motion rotation") }
+    Motion { t, q }
+}
+
+priv fn place_from_json(v: std.json.Value) -> Place fails { DestructionError } {
+    match v {
+        .Str { value } => {
+            if value == "stands" { .Stands }
+            else if value == "loose" { .Loose }
+            else if value == "rests" { .Rests }
+            else if value == "gone" { .Gone }
+            else { fail destr_err("bad place $value") }
+        }
+        .Object { .. } => {
+            if jget(v, "crumbles") is .Some(cv) {
+                let .Some(n) = j_as_u32_exact(cv) else { fail destr_err("bad crumbles") }
+                .Crumbles { left: n }
+            } else {
+                fail destr_err("bad place object")
+            }
+        }
+        _ => fail destr_err("bad place")
+    }
+}
+
+priv fn group_from_json(v: std.json.Value) -> LumpGroup fails { DestructionError } {
+    saved_fields(v, [("id","u32"), ("parts","list"), ("pivot","vec3"), ("at","object"), ("was","object"),
+        ("mark","object"), ("speed","vec3"), ("spin","vec3"), ("solid","bool"), ("free","bool"),
+        ("age","u32"), ("quiet","u32")], false)?
+    saved_fields(v, [("thrown","bool"), ("submerged","bool")], true)?
+    let parts = Vec.new<u32>()
+    if jget(v, "parts") is .Some(pv) {
+        if pv is .List { items } {
+            for i in 0u64..items.len() {
+                let .Some(u) = j_as_u32_exact(items[i]) else { fail destr_err("bad group part") }
+                parts.push(u)
+            }
+        }
+    }
+    let at = match jget(v, "at") { .Some(mv) => motion_from_json(mv)?, .None => Motion.still() }
+    let was = match jget(v, "was") { .Some(mv) => motion_from_json(mv)?, .None => at }
+    let mark = match jget(v, "mark") { .Some(mv) => motion_from_json(mv)?, .None => at }
+    LumpGroup {
+        id: jget_u32(v, "id") ?? 0u32
+        parts: move parts
+        pivot: jget_vec3(v, "pivot") ?? [0.0f32, 0.0f32, 0.0f32]
+        at
+        was
+        mark
+        speed: jget_vec3(v, "speed") ?? [0.0f32, 0.0f32, 0.0f32]
+        spin: jget_vec3(v, "spin") ?? [0.0f32, 0.0f32, 0.0f32]
+        solid: jget_bool(v, "solid") ?? false
+        free: jget_bool(v, "free") ?? false
+        thrown: jget_bool(v, "thrown") ?? false
+        submerged: jget_bool(v, "submerged") ?? false
+        age: jget_u32(v, "age") ?? 0u32
+        quiet: jget_u32(v, "quiet") ?? 0u32
+    }
+}
+
+priv fn parse_u32_decimal(s: str) -> Option<u32> {
+    if s.len() == 0u64 || s.len() > 10u64 || (s.len() > 1u64 && s.byte(0u64) == 48u8) { return .None }
+    let n = s.len()
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > 0xffff_ffffu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
+    saved_fields(v, [("worn","list"), ("place","list"), ("cut","list"), ("lies","object"), ("groups","list"),
+        ("heaps","list"), ("next","u32"), ("version","u32"), ("broken","bool"), ("falling","bool"),
+        ("unsure","bool"), ("reshape","bool"), ("cause","u32")], false)?
+    saved_fields(v, [("holes","list"), ("anchors","object"), ("rest_age","object")], true)?
+    let worn = Vec.new<f32>()
+    if jget(v, "worn") is .Some(wv) {
+        if wv is .List { items } {
+            for i in 0u64..items.len() {
+                let .Some(x) = j_as_f32_finite(items[i]) else { fail destr_err("bad wear") }
+                worn.push(x)
+            }
+        }
+    }
+    let place = Vec.new<Place>()
+    if jget(v, "place") is .Some(pv) {
+        if pv is .List { items } {
+            for i in 0u64..items.len() { place.push(place_from_json(items[i])?) }
+        }
+    }
+    let cut = WreckCuts.new()
+    if jget(v, "cut") is .Some(cv) {
+        if cv is .List { items } {
+            for i in 0u64..items.len() {
+                let .Some(u) = j_as_u32_exact(items[i]) else { fail destr_err("bad join") }
+                cut.insert(u)
+            }
+        }
+    }
+    let lies = Vec.new<PartMotionEntry>()
+    if jget(v, "lies") is .Some(lv) {
+        if lv is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let .Some(p) = parse_u32_decimal(keys[i]) else { fail destr_err("bad lies key") }
+                motion_map_set(mut lies, p, motion_from_json(values[i])?)
+            }
+        }
+    }
+    let groups = Vec.new<LumpGroup>()
+    if jget(v, "groups") is .Some(gv) {
+        if gv is .List { items } {
+            for i in 0u64..items.len() { groups.push(group_from_json(items[i])?) }
+        }
+    }
+    let heaps = Vec.new<Heap>()
+    if jget(v, "heaps") is .Some(hv) {
+        if hv is .List { items } {
+            for i in 0u64..items.len() {
+                saved_fields(items[i], [("shows","f32"), ("showed","f32"), ("holds","f32")], false)?
+                heaps.push(Heap {
+                    shows: jget_f32(items[i], "shows") ?? 0.0f32
+                    showed: jget_f32(items[i], "showed") ?? 0.0f32
+                    holds: jget_f32(items[i], "holds") ?? 0.0f32
+                    solid: .None
+                })
+            }
+        }
+    }
+    let holes = Vec.new<HoleEntry>()
+    if jget(v, "holes") is .Some(hlv) {
+        if hlv is .List { items } {
+            for i in 0u64..items.len() {
+                let .List { items: pair } = items[i] else { fail destr_err("bad hole") }
+                if pair.len() != 2u64 { fail destr_err("bad hole") }
+                let .Some(c) = j_as_vec3_f32(pair[0u64]) else { fail destr_err("bad hole center") }
+                let .Some(r) = j_as_f32_finite(pair[1u64]) else { fail destr_err("bad hole reach") }
+                holes.push(HoleEntry { center: c, reach: r })
+            }
+        }
+    }
+    let anchors = Vec.new<PartBoolEntry>()
+    if jget(v, "anchors") is .Some(av) {
+        if av is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let .Some(p) = parse_u32_decimal(keys[i]) else { fail destr_err("bad anchors key") }
+                let .Some(b) = values[i].as_bool() else { fail destr_err("bad anchor state") }
+                bool_map_set(mut anchors, p, b)
+            }
+        }
+    }
+    let rest_age = Vec.new<PartU32Entry>()
+    if jget(v, "rest_age") is .Some(rv) {
+        if rv is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let .Some(p) = parse_u32_decimal(keys[i]) else { fail destr_err("bad rest_age key") }
+                let .Some(u) = j_as_u32_exact(values[i]) else { fail destr_err("bad rest age") }
+                u32_map_set(mut rest_age, p, u)
+            }
+        }
+    }
+    let out = Wreck {
+        worn: move worn
+        place: move place
+        cut: move cut
+        lies: move lies
+        groups: move groups
+        heaps: move heaps
+        next: jget_u32(v, "next") ?? 1u32
+        version: jget_u32(v, "version") ?? 0u32
+        seen: jget_u32(v, "version") ?? 0u32
+        broken: jget_bool(v, "broken") ?? false
+        falling: jget_bool(v, "falling") ?? false
+        unsure: jget_bool(v, "unsure") ?? false
+        reshape: jget_bool(v, "reshape") ?? false
+        holes: move holes
+        anchors: move anchors
+        rest_age: move rest_age
+        cause: jget_u32(v, "cause") ?? 0u32
+        changing: false
+        solid_gen: 0u64
+    }
+    out.refresh_changing()
+    out
+}
+
+priv fn break_event_from_json(v: std.json.Value) -> BreakEvent fails { DestructionError } {
+    saved_fields(v, [("sequence","u32"), ("tick","u32"), ("target","text"), ("kind","text"), ("point","vec3"),
+        ("size","f32"), ("volume","f32"), ("speed","f32"), ("cause","u32")], false)?
+    saved_fields(v, [("material","u16"), ("floor","f32"), ("color","vec3"), ("dir","vec3"), ("water","bool")], true)?
+    let ks = jget_str(v, "kind") ?? "hit"
+    let .Some(kind) = BreakKind.from_str(ks) else { fail destr_err("bad break kind $ks") }
+    BreakEvent {
+        sequence: jget_u32(v, "sequence") ?? 0u32
+        tick: jget_u32(v, "tick") ?? 0u32
+        target: jget_str(v, "target") ?? ""
+        kind
+        point: jget_vec3(v, "point") ?? [0.0f32, 0.0f32, 0.0f32]
+        size: jget_f32(v, "size") ?? 0.0f32
+        volume: jget_f32(v, "volume") ?? 0.0f32
+        speed: jget_f32(v, "speed") ?? 0.0f32
+        cause: jget_u32(v, "cause") ?? 0u32
+        material: (jget_u32(v, "material") ?? 0u32).to_u16()
+        floor: jget_f32(v, "floor") ?? 0.0f32
+        color: jget_vec3(v, "color") ?? [0.0f32, 0.0f32, 0.0f32]
+        dir: jget_vec3(v, "dir") ?? [0.0f32, 0.0f32, 0.0f32]
+        water: jget_bool(v, "water") ?? false
+    }
+}
+
+priv fn log_from_json(v: std.json.Value) -> BreakLog fails { DestructionError } {
+    saved_fields(v, [("sequence","u32"), ("rows","list")], false)?
+    let rows = Vec.new<BreakEvent>()
+    if jget(v, "rows") is .Some(rv) {
+        if rv is .List { items } {
+            for i in 0u64..items.len() { rows.push(break_event_from_json(items[i])?) }
+        }
+    }
+    let playback = Vec.new<(u32, u32)>()
+    if v.get_view("playback") is .Some(list) {
+        let .List { items } = list else { fail destr_err("breakable models: invalid playback notices") }
+        if items.len() > WRECK_LOG_CAP { fail destr_err("breakable models: too many playback notices") }
+        let next = 0u64
+        for i in 0u64..items.len() {
+            let .List { items: pair } = items[i] else { fail destr_err("breakable models: invalid playback notice") }
+            if pair.len() != 2u64 { fail destr_err("breakable models: invalid playback notice") }
+            let .Some(seq) = j_as_u32_exact(pair[0u64]) else { fail destr_err("breakable models: invalid playback sequence") }
+            let .Some(tick) = j_as_u32_exact(pair[1u64]) else { fail destr_err("breakable models: invalid playback tick") }
+            while next < rows.len() && rows[next].sequence != seq { next += 1u64 }
+            if next >= rows.len() { fail destr_err("breakable models: invalid playback sequence") }
+            next += 1u64
+            playback.push((seq, tick))
+        }
+    }
+    BreakLog { rows: std.Cow.new(move rows), sequence: jget_u32(v, "sequence") ?? 0u32, playback: std.Cow.new(move playback) }
+}
+
+priv fn field_from_json(v: std.json.Value) -> WreckField fails { DestructionError } {
+    let shape = match jget_str(v, "shape") {
+        .Some(s) => {
+            let .Some(sh) = FieldShape.from_str(s) else { fail destr_err("bad field shape") }
+            sh
+        }
+        .None => FieldShape.Sphere
+    }
+    let mode = match jget_str(v, "mode") {
+        .Some(s) => {
+            let .Some(m) = FieldMode.from_str(s) else { fail destr_err("bad field mode") }
+            m
+        }
+        .None => FieldMode.Strain
+    }
+    let falloff = match jget_str(v, "falloff") {
+        .Some(s) => {
+            let .Some(fl) = FieldFalloff.from_str(s) else { fail destr_err("bad field falloff") }
+            fl
+        }
+        .None => FieldFalloff.Quadratic
+    }
+    WreckField {
+        shape
+        mode
+        falloff
+        point: jget_vec3(v, "point") ?? [0.0f32, 0.0f32, 0.0f32]
+        to: jget_vec3(v, "to")
+        extent: jget_vec3(v, "extent") ?? [3.0f32, 3.0f32, 3.0f32]
+        amount: jget_f32(v, "amount") ?? 0.0f32
+        impulse: jget_f32(v, "impulse")
+        direction: jget_vec3(v, "direction")
+        cause: jget_u32(v, "cause") ?? 0u32
+        delay: jget_u32(v, "delay") ?? 0u32
+        duration: jget_u32(v, "duration") ?? 1u32
+    }
+}
+
+pub fn CacheTrack.to_json(tr: CacheTrack) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju32(tr.version.to_u32()))
+    o.put("parts", ju32(tr.parts))
+    o.put("mounds", ju32(tr.mounds))
+    o.put("length", ju32(tr.length))
+    let frames = Vec.with_capacity<std.json.Value>(tr.frames.len())
+    for i in 0u64..tr.frames.len() {
+        let f = tr.frames[i]
+        let fo = JObj.new()
+        fo.put("tick", ju32(f.tick))
+        fo.put("broken", jbool(f.broken))
+        if f.moved.len() > 0u64 {
+            let mv = Vec.with_capacity<std.json.Value>(f.moved.len())
+            for mi in 0u64..f.moved.len() {
+                let p = Vec.with_capacity<std.json.Value>(2u64)
+                p.push(ju32(f.moved[mi].part))
+                p.push(motion_to_json(f.moved[mi].motion))
+                mv.push(jlist(move p))
+            }
+            fo.put("moved", jlist(move mv))
+        }
+        if f.crumbling.len() > 0u64 {
+            let cr = Vec.with_capacity<std.json.Value>(f.crumbling.len())
+            for ci in 0u64..f.crumbling.len() {
+                let p = Vec.with_capacity<std.json.Value>(3u64)
+                p.push(ju32(f.crumbling[ci].part))
+                p.push(ju32(f.crumbling[ci].left))
+                p.push(motion_to_json(f.crumbling[ci].motion))
+                cr.push(jlist(move p))
+            }
+            fo.put("crumbling", jlist(move cr))
+        }
+        if f.gone.len() > 0u64 { fo.put("gone", ju32_list(f.gone.view_of())) }
+        if f.heaps.len() > 0u64 {
+            let hp = Vec.with_capacity<std.json.Value>(f.heaps.len())
+            for hi in 0u64..f.heaps.len() {
+                let p = Vec.with_capacity<std.json.Value>(2u64)
+                p.push(ju32(f.heaps[hi].mound))
+                p.push(jf32(f.heaps[hi].height))
+                hp.push(jlist(move p))
+            }
+            fo.put("heaps", jlist(move hp))
+        }
+        frames.push(fo.build())
+    }
+    o.put("frames", jlist(move frames))
+    if tr.events.len() > 0u64 {
+        let evs = Vec.with_capacity<std.json.Value>(tr.events.len())
+        for i in 0u64..tr.events.len() {
+            let e = tr.events[i]
+            let eo = JObj.new()
+            eo.put("tick", ju32(e.tick))
+            eo.put("kind", jstr(e.kind.as_str()))
+            eo.put("point", jvec3(e.point))
+            eo.put("size", jf32(e.size))
+            eo.put("volume", jf32(e.volume))
+            eo.put("speed", jf32(e.speed))
+            eo.put("cause", ju32(e.cause))
+            if e.material != 0u16 { eo.put("material", ju32(e.material.to_u32())) }
+            if e.color[0u64] != 0.0f32 || e.color[1u64] != 0.0f32 || e.color[2u64] != 0.0f32 { eo.put("color", jvec3(e.color)) }
+            if e.dir[0u64] != 0.0f32 || e.dir[1u64] != 0.0f32 || e.dir[2u64] != 0.0f32 { eo.put("dir", jvec3(e.dir)) }
+            if e.water { eo.put("water", jbool(true)) }
+            evs.push(eo.build())
+        }
+        o.put("events", jlist(move evs))
+    }
+    o.build()
+}
+
+pub fn CacheTrack.from_json(v: std.json.Value) -> CacheTrack fails { DestructionError } {
+    let ver = (jget_u32(v, "version") ?? 0u32).to_u8()
+    let parts = jget_u32(v, "parts") ?? 0u32
+    let mounds = jget_u32(v, "mounds") ?? 0u32
+    let length = jget_u32(v, "length") ?? 0u32
+    let frames = Vec.new<CacheFrame>()
+    if jget(v, "frames") is .Some(fv) {
+        if fv is .List { items } {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let moved = Vec.new<PartMotionEntry>()
+                if jget(it, "moved") is .Some(mv) {
+                    if mv is .List { items: marr } {
+                        for mi in 0u64..marr.len() {
+                            if marr[mi] is .List { items: pair } && pair.len() >= 2u64 {
+                                let p = j_as_u32_exact(pair[0u64]) ?? 0u32
+                                motion_map_set(mut moved, p, motion_from_json(pair[1u64])?)
+                            }
+                        }
+                    }
+                }
+                let crumbling = Vec.new<CacheCrumbleEntry>()
+                if jget(it, "crumbling") is .Some(cv) {
+                    if cv is .List { items: carr } {
+                        for ci in 0u64..carr.len() {
+                            if carr[ci] is .List { items: trip } && trip.len() >= 3u64 {
+                                let p = j_as_u32_exact(trip[0u64]) ?? 0u32
+                                let left = j_as_u32_exact(trip[1u64]) ?? 0u32
+                                crumbling.push(CacheCrumbleEntry { part: p, left, motion: motion_from_json(trip[2u64])? })
+                            }
+                        }
+                    }
+                }
+                let gone = Vec.new<u32>()
+                if jget(it, "gone") is .Some(gv) {
+                    if gv is .List { items: garr } {
+                        for gi in 0u64..garr.len() {
+                            if j_as_u32_exact(garr[gi]) is .Some(p) { gone.push(p) }
+                        }
+                    }
+                }
+                let heaps = Vec.new<CacheHeapEntry>()
+                if jget(it, "heaps") is .Some(hv) {
+                    if hv is .List { items: harr } {
+                        for hi in 0u64..harr.len() {
+                            if harr[hi] is .List { items: pair } && pair.len() >= 2u64 {
+                                let m = j_as_u32_exact(pair[0u64]) ?? 0u32
+                                let h = j_as_f32_finite(pair[1u64]) ?? 0.0f32
+                                heaps.push(CacheHeapEntry { mound: m, height: h })
+                            }
+                        }
+                    }
+                }
+                frames.push(CacheFrame {
+                    tick: jget_u32(it, "tick") ?? 0u32
+                    broken: jget_bool(it, "broken") ?? false
+                    moved: move moved
+                    crumbling: move crumbling
+                    gone: move gone
+                    heaps: move heaps
+                })
+            }
+        }
+    }
+    let events = Vec.new<CacheEvent>()
+    if jget(v, "events") is .Some(evv) {
+        if evv is .List { items } {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let ks = jget_str(it, "kind") ?? "hit"
+                let .Some(kind) = BreakKind.from_str(ks) else { fail destr_err("bad cache event kind") }
+                events.push(CacheEvent {
+                    tick: jget_u32(it, "tick") ?? 0u32
+                    kind
+                    point: jget_vec3(it, "point") ?? [0.0f32, 0.0f32, 0.0f32]
+                    size: jget_f32(it, "size") ?? 0.0f32
+                    volume: jget_f32(it, "volume") ?? 0.0f32
+                    speed: jget_f32(it, "speed") ?? 0.0f32
+                    cause: jget_u32(it, "cause") ?? 0u32
+                    material: (jget_u32(it, "material") ?? 0u32).to_u16()
+                    color: jget_vec3(it, "color") ?? [0.0f32, 0.0f32, 0.0f32]
+                    dir: jget_vec3(it, "dir") ?? [0.0f32, 0.0f32, 0.0f32]
+                    water: jget_bool(it, "water") ?? false
+                })
+            }
+        }
+    }
+    CacheTrack { version: ver, parts, mounds, length, frames: move frames, events: move events }
+}
+
+pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails { DestructionError } {
+    let buf = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() { buf.push(bytes[i]) }
+    let text = std.text.from_utf8(buf) catch {
+        std.Malformed { .. } => fail destr_err("breakable models: invalid utf-8")
+    }
+    let doc = parse_json_str(text)?
+    let live = pe_codec.SortedMap.new<Wreck>()
+    let log = BreakLog.default()
+    let fields = Vec.new<ScheduledWreckField>()
+    let next_field: u32 = 0u32
+    let clock = WreckClock {}
+    let saved_unions: Option<pe_codec.SortedMap<Vec<str>>> = .None
+    let caches = pe_codec.SortedMap.new<CacheTrack>()
+    let recorders = pe_codec.SortedMap.new<CacheRecorder>()
+    let playbacks = pe_codec.SortedMap.new<CachePlayback>()
+
+    match doc {
+        .List { items } => {
+            if items.len() != 2u64 || !items[0u64].is_object() { fail destr_err("breakable models: bad v1 snapshot") }
+            if items[0u64] is .Object { keys, values } {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let _ = live.insert(keys[i].clone(), wreck_from_json(values[i])?)
+                }
+            }
+            log = log_from_json(items[1u64])?
+        }
+        .Object { .. } => {
+            saved_fields(doc, [("live","object"), ("log","object")], false)?
+            saved_fields(doc, [("fields","list"), ("caches","object"), ("recorders","object"),
+                ("playbacks","object"), ("nextField","u32")], true)?
+            if doc.get_view("clock") is .Some(saved) {
+                saved_fields(saved, [("skipped","u32")], false)?
+                saved_fields(saved, [("pausedAt","optionU32"), ("since","optionU32")], true)?
+                clock.standard = saved.get_view("pausedAt") is .None
+                if !clock.standard && saved.get_view("since") is .Some(_) { fail destr_err("breakable models: ambiguous hold clock") }
+                clock.since = jget_u32(saved, "since")
+                clock.skipped = jget_u32(saved, "skipped") ?? 0u32
+                clock.paused_at = jget_u32(saved, "pausedAt")
+                if clock.paused_at is .Some(n) && n < clock.skipped { fail destr_err("breakable models: invalid paused clock") }
+            }
+            if jget(doc, "live") is .Some(lv) {
+                if lv is .Object { keys, values } {
+                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    for i in 0u64..n { let _ = live.insert(keys[i].clone(), wreck_from_json(values[i])?) }
+                }
+            }
+            if jget(doc, "log") is .Some(lgv) { log = log_from_json(lgv)? }
+            if jget(doc, "fields") is .Some(fv) {
+                if fv is .List { items } {
+                    for i in 0u64..items.len() {
+                        let it = items[i]
+                        saved_fields(it, [("id","u32"), ("start","u32"), ("end","u32"), ("field","object")], false)?
+                        saved_fields(it, [("target","optionText")], true)?
+                        let tgt: Option<str> = match jget_str(it, "target") { .Some(s) => .Some(s), .None => .None }
+                        let fld = match jget(it, "field") { .Some(ff) => field_from_json(ff)?, .None => WreckField.default() }
+                        fields.push(ScheduledWreckField {
+                            id: jget_u32(it, "id") ?? 0u32
+                            target: move tgt
+                            start: jget_u32(it, "start") ?? 0u32
+                            end: jget_u32(it, "end") ?? 0u32
+                            field: fld
+                        })
+                    }
+                }
+            }
+            next_field = jget_u32(doc, "nextField") ?? 0u32
+            if jget(doc, "unions") is .Some(uv) && !(uv is .Null) {
+                if !uv.is_object() { fail destr_err("bad saved unions") }
+                if uv is .Object { keys, values } {
+                    let umap = pe_codec.SortedMap.new<Vec<str>>()
+                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    for i in 0u64..n {
+                        let ms = Vec.new<str>()
+                        let .List { items } = values[i] else { fail destr_err("bad saved union") }
+                        for j in 0u64..items.len() {
+                            let .Some(s) = items[j].as_str() else { fail destr_err("bad saved member") }
+                            str_set_insert(mut ms, s.clone())
+                        }
+                        let _ = umap.insert(keys[i].clone(), move ms)
+                    }
+                    saved_unions = .Some(move umap)
+                }
+            }
+            if jget(doc, "caches") is .Some(cv) {
+                if cv is .Object { keys, values } {
+                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    for i in 0u64..n {
+                        let tr = CacheTrack.from_json(values[i])?
+                        tr.validate()?
+                        let _ = caches.insert(keys[i].clone(), move tr)
+                    }
+                }
+            }
+            if jget(doc, "recorders") is .Some(rv) {
+                if rv is .Object { keys, values } {
+                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    for i in 0u64..n {
+                        let it = values[i]
+                        saved_fields(it, [("name","text"), ("startTick","u32"), ("lastLogSeq","u32"), ("wasMoving","bool")], false)?
+                        saved_fields(it, [("lastVersion","optionU32")], true)?
+                        let tr = match jget(it, "track") {
+                            .Some(tv) => CacheTrack.from_json(tv)?
+                            .None => fail destr_err("breakable models: recorder missing track")
+                        }
+                        tr.validate()?
+                        let _ = recorders.insert(keys[i].clone(), CacheRecorder {
+                            name: jget_str(it, "name") ?? ""
+                            start_tick: jget_u32(it, "startTick") ?? 0u32
+                            last_log_seq: jget_u32(it, "lastLogSeq") ?? 0u32
+                            last_version: jget_u32(it, "lastVersion")
+                            was_moving: jget_bool(it, "wasMoving") ?? false
+                            track: move tr
+                        })
+                    }
+                }
+            }
+            if jget(doc, "playbacks") is .Some(pv) {
+                if pv is .Object { keys, values } {
+                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    for i in 0u64..n {
+                        let it = values[i]
+                        saved_fields(it, [("name","text"), ("prevTickF","f32"), ("tickF","f32"), ("rate","f32"),
+                            ("looping","bool"), ("paused","bool"), ("emitEvents","bool"), ("version","u32")], false)?
+                        saved_fields(it, [("lastEmitted","optionU32")], true)?
+                        let _ = playbacks.insert(keys[i].clone(), CachePlayback {
+                            name: jget_str(it, "name") ?? ""
+                            prev_tick_f: jget_f32(it, "prevTickF") ?? 0.0f32
+                            tick_f: jget_f32(it, "tickF") ?? 0.0f32
+                            rate: jget_f32(it, "rate") ?? 1.0f32
+                            looping: jget_bool(it, "looping") ?? false
+                            paused: jget_bool(it, "paused") ?? false
+                            emit_events: jget_bool(it, "emitEvents") ?? true
+                            last_emitted: jget_u32(it, "lastEmitted")
+                            version: jget_u32(it, "version") ?? 1u32
+                        })
+                    }
+                }
+            }
+        }
+        _ => fail destr_err("breakable models: bad snapshot root")
+    }
+
+    let lkeys = live.keys_cloned()
+    for i in 0u64..lkeys.len() {
+        let id = lkeys[i]
+        let .Some(def) = models.defs.get_view(id) else { fail destr_err("$id does not break in this scene") }
+        let .Some(wk) = live.get_view(id) else { continue }
+        let np = def.table.parts.len()
+        let nj = def.table.joins.len()
+        let nm = def.table.mounds.len()
+        if wk.worn.len() != np || wk.place.len() != np || wk.heaps.len() != nm {
+            fail destr_err("$id was saved with other pieces")
+        }
+        if !wk.cut.within(nj) { fail destr_err("$id was saved with other pieces") }
+        for li in 0u64..wk.lies.len() {
+            if wk.lies[li].part.to_u64() >= np { fail destr_err("$id was saved with other pieces") }
+        }
+        for ai in 0u64..wk.anchors.len() {
+            if wk.anchors[ai].part.to_u64() >= np { fail destr_err("$id was saved with other pieces") }
+        }
+        for ri in 0u64..wk.rest_age.len() {
+            if wk.rest_age[ri].part.to_u64() >= np { fail destr_err("$id was saved with other pieces") }
+        }
+        for gi in 0u64..wk.groups.len() {
+            let g = wk.groups[gi]
+            if g.parts.len() == 0u64 { fail destr_err("$id was saved with other pieces") }
+            for pi in 0u64..g.parts.len() {
+                if g.parts[pi].to_u64() >= np { fail destr_err("$id was saved with other pieces") }
+            }
+        }
+    }
+    if fields.len() > MAX_WRECK_FIELDS {
+        fail destr_err("breakable models: too many scheduled fields")
+    }
+    match saved_unions {
+        .Some(u) => { w.unions = move u; w.unions_dirty = true }
+        .None => { w.unions = models.authored_unions(); w.unions_dirty = false }
+    }
+    w.removes_sleepers = models.removes_sleepers
+    w.clock = clock
+    w.live = WreckLive.from_sorted_map(move live)
+    w.log = move log
+    w.fields = move fields
+    w.next_field = next_field
+    w.caches = move caches
+    w.recorders = move recorders
+    w.playbacks = move playbacks
+}

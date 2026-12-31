@@ -1,0 +1,434 @@
+/// `VehiclesSimPlugin`, and the script commands and queries of vehicles.
+namespace pe_vehicles
+
+// ============================================================================
+// `VehiclesSimPlugin: pe_plugin.SimPlugin<VehiclesState>`
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct VehiclesSimPlugin {}
+
+/// Zero-cost dormancy check matching `plugins/vehicles/src/sim.rs::is_active`.
+pub fn VehiclesSimPlugin.is_active(_p: VehiclesSimPlugin, project: ProjectView) -> bool {
+    if project.plugin_configs.get_view("vehicles") is .Some(raw) {
+        if j_as_bool(raw) == .Some(false) { return false }
+        if jget(jclone(raw), "enabled") is .Some(en) {
+            if j_as_bool(en) == .Some(false) { return false }
+        }
+        return true
+    }
+    for i in 0u64..project.entities.len() {
+        let ent = project.entities[i]
+        for k in 0u64..ent.plugin_data.len() {
+            if ent.plugin_data.key_at(k) is .Some(key) {
+                if key.starts_with("vehicles.") { return true }
+            }
+        }
+    }
+    false
+}
+
+impl pe_plugin.SimPlugin<VehiclesState> for VehiclesSimPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn dependencies(_p: Self) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: Self) -> Vec<str> {
+        let out = Vec.with_capacity<str>(2u64)
+        out.push("atmosphere")
+        out.push("ocean")
+        out
+    }
+
+    fn init(_p: Self, seed: u32, config_json: str) -> VehiclesState fails { pe_plugin.PluginError } {
+        let cfg = if config_json.trim().is_empty() || config_json.trim() == "null" {
+            VehiclesConfig.default()
+        } else {
+            let val = std.json.Value.parse(config_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid vehicles config JSON" }
+            }
+            VehiclesConfig.from_json(val) catch {
+                VehiclesError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        VehiclesState.from_project(ProjectView.default(), move cfg, seed) catch {
+            VehiclesError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn pre_physics(_p: Self, mut state: VehiclesState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.step_pre_physics(ctx.tick, ctx.dt) catch {
+            VehiclesError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn post_physics(_p: Self, mut state: VehiclesState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.step_post_physics(ctx.tick, ctx.dt)
+    }
+
+    fn carry(_p: Self, prev: VehiclesState, mut next: VehiclesState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        for i in 0u64..info.carried_entities.len() {
+            let id = info.carried_entities[i]
+            if prev.vehicles.get_view(id) is .Some(v) {
+                let _ = next.vehicles.insert(id.clone(), v.clone_entry())
+            }
+            if prev.roads.get_view(id) is .Some(r) {
+                let _ = next.roads.insert(id.clone(), RoadComponent {
+                    grip: r.grip, rolling: r.rolling, belt: r.belt, reaction: r.reaction, material: r.material,
+                })
+            }
+        }
+        next.rebuild_derived()
+        next.sync_world_anchor()
+    }
+
+    /// Move every world-space coordinate stored in `state` by `delta` metres on floating-origin rebase,
+    /// using Venom's compiler-checked `@world_coord` `std.WorldCoord.shift_frame`!
+    fn shift_frame(_p: Self, mut state: VehiclesState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        let places = state.world_anchor.edit()
+        std.WorldCoord.shift_frame(
+            mut places[0u64],
+            std.WorldPos.new(delta.x.to_f64(), delta.y.to_f64(), delta.z.to_f64()),
+        )
+        let d_arr: [f32; 3] = [delta.x, delta.y, delta.z]
+        let ids = state.vehicles.keys_cloned()
+        for i in 0u64..ids.len() {
+            let id = ids[i]
+            if state.vehicles.remove(id) is .Some(entry) {
+                let wn = if entry.runtime.points.len() < entry.runtime.normals.len() {
+                    entry.runtime.points.len()
+                } else {
+                    entry.runtime.normals.len()
+                }
+                for k in 0u64..wn {
+                    let nrm = entry.runtime.normals[k]
+                    if nrm[0u64] != 0.0f32 || nrm[1u64] != 0.0f32 || nrm[2u64] != 0.0f32 {
+                        let p = entry.runtime.points[k]
+                        entry.runtime.points[k] = norm_v([p[0u64] + d_arr[0u64], p[1u64] + d_arr[1u64], p[2u64] + d_arr[2u64]])
+                    }
+                }
+                let p_opt = std.mem.replace(mut entry.parts, Option<PartsEntry>.None)
+                if p_opt is .Some(parts) {
+                    let cnt = parts.config.count.to_u64()
+                    let pn = if cnt < parts.runtime.point.len() { cnt } else { parts.runtime.point.len() }
+                    if parts.runtime.tick != 0u32 {
+                        for k in 0u64..pn {
+                            let pt = parts.runtime.point[k]
+                            parts.runtime.point[k] = norm_v([pt[0u64] + d_arr[0u64], pt[1u64] + d_arr[1u64], pt[2u64] + d_arr[2u64]])
+                        }
+                    }
+                    let hn = if parts.runtime.height.len() < parts.runtime.provider.len() {
+                        parts.runtime.height.len()
+                    } else {
+                        parts.runtime.provider.len()
+                    }
+                    for k in 0u64..hn {
+                        if parts.runtime.provider[k] != 0u32 {
+                            parts.runtime.height[k] = norm_f32(parts.runtime.height[k] + d_arr[1u64])
+                        }
+                    }
+                    entry.parts = .Some(move parts)
+                }
+                let _ = state.vehicles.insert(id.clone(), move entry)
+            }
+        }
+        state.physics.shift_frame(d_arr)
+        state.sync_world_anchor()
+    }
+}
+
+// ============================================================================
+// All 20 Psychoscript Query & Command Handlers + Script Schema Export
+// ============================================================================
+
+priv fn ack_json(code: u32, tick: u32) -> std.json.Value {
+    let o = JObj.new()
+    o.put("accepted", jbool(code == 0u32))
+    o.put("code", ju32(code))
+    o.put("tick", ju32(tick))
+    o.build()
+}
+
+priv fn arg_str(args: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = jget(args, key) else { return .None }
+    j_as_str(v)
+}
+
+priv fn arg_u32(args: std.json.Value, key: str, default: u32) -> u32 fails { VehiclesError } {
+    let .Some(v) = jget(args, key) else { return default }
+    if j_is_null(v) { return default }
+    parse_u32_field(v, key)?
+}
+
+priv fn arg_i32(args: std.json.Value, key: str, default: i32) -> i32 fails { VehiclesError } {
+    let .Some(v) = jget(args, key) else { return default }
+    if j_is_null(v) { return default }
+    parse_i32_field(v, key)?
+}
+
+priv fn arg_f32(args: std.json.Value, key: str, default: f32) -> f32 fails { VehiclesError } {
+    let .Some(v) = jget(args, key) else { return default }
+    if j_is_null(v) { return default }
+    parse_f32_field(v, key)?
+}
+
+priv fn arg_bool(args: std.json.Value, key: str, default: bool) -> bool fails { VehiclesError } {
+    let .Some(v) = jget(args, key) else { return default }
+    if j_is_null(v) { return default }
+    parse_bool_field(v, key)?
+}
+
+priv fn arg_vec2(args: std.json.Value, key: str, default: [f32; 2]) -> [f32; 2] fails { VehiclesError } {
+    let .Some(v) = jget(args, key) else { return default }
+    if j_is_null(v) { return default }
+    parse_vec2(v, key)?
+}
+
+priv fn arg_vec3(args: std.json.Value, key: str, default: [f32; 3]) -> [f32; 3] fails { VehiclesError } {
+    let .Some(v) = jget(args, key) else { return default }
+    if j_is_null(v) { return default }
+    parse_vec3(v, key)?
+}
+
+priv fn arg_vec4(args: std.json.Value, key: str, default: [f32; 4]) -> [f32; 4] fails { VehiclesError } {
+    let .Some(v) = jget(args, key) else { return default }
+    if j_is_null(v) { return default }
+    parse_vec4(v, key)?
+}
+
+/// Execute any of the 7 vehicle script queries (`budget`, `telemetry`, `wheel`, `wheelById`,
+/// `part`, `events`, `component`).
+pub fn handle_vehicles_query(
+    vs: VehiclesState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+) -> std.json.Value fails { VehiclesError } {
+    if method == "budget" {
+        return budget_query_json(vs.vehicles, vs.config.view(), tick)
+    }
+    if method == "telemetry" {
+        let .Some(target) = arg_str(args, "target") else { fail veh_err("vehicles.telemetry requires target") }
+        let .Some(entry) = vs.vehicles.get_view(target) else { fail veh_err("unknown vehicle ${target}") }
+        return telemetry_query_json(entry)
+    }
+    if method == "wheel" {
+        let .Some(target) = arg_str(args, "target") else { fail veh_err("vehicles.wheel requires target") }
+        let index = arg_u32(args, "index", 0u32)?
+        let .Some(entry) = vs.vehicles.get_view(target) else { fail veh_err("unknown vehicle ${target}") }
+        return wheel_query_json(entry, false, index)
+    }
+    if method == "wheelById" {
+        let .Some(target) = arg_str(args, "target") else { fail veh_err("vehicles.wheelById requires target") }
+        let id = arg_u32(args, "id", 0u32)?
+        let .Some(entry) = vs.vehicles.get_view(target) else { fail veh_err("unknown vehicle ${target}") }
+        return wheel_query_json(entry, true, id)
+    }
+    if method == "part" {
+        let .Some(target) = arg_str(args, "target") else { fail veh_err("vehicles.part requires target") }
+        let id = arg_u32(args, "id", 0u32)?
+        let .Some(entry) = vs.vehicles.get_view(target) else { fail veh_err("unknown vehicle ${target}") }
+        return part_query_json(entry, id)
+    }
+    if method == "events" {
+        let .Some(target) = arg_str(args, "target") else { fail veh_err("vehicles.events requires target") }
+        let after = arg_u32(args, "after", 0u32)?
+        let .Some(entry) = vs.vehicles.get_view(target) else { fail veh_err("unknown vehicle ${target}") }
+        return events_query_json(entry, after)
+    }
+    if method == "component" {
+        let .Some(target) = arg_str(args, "target") else { fail veh_err("vehicles.component requires target") }
+        let .Some(comp) = arg_str(args, "component") else { fail veh_err("vehicles.component requires component") }
+        if comp == "Road" {
+            return match vs.roads.get_view(target) {
+                .Some(r) => r.to_json()
+                .None => jnull()
+            }
+        }
+        let .Some(entry) = vs.vehicles.get_view(target) else { return jnull() }
+        if comp == "Vehicle" { return entry.to_vehicle_json() }
+        if comp == "Ground" { return match entry.ground { .Some(g) => g.to_component_json(), .None => jnull() } }
+        if comp == "Drive" { return match entry.drive { .Some(d) => d.to_component_json(), .None => jnull() } }
+        if comp == "Parts" { return match entry.parts { .Some(p) => p.to_component_json(), .None => jnull() } }
+        if comp == "Mass" { return match entry.mass { .Some(m) => m.to_component_json(), .None => jnull() } }
+        fail veh_err("unknown vehicle component ${comp}")
+    }
+    fail veh_err("unknown vehicles query vehicles.${method}")
+}
+
+/// Execute any of the 13 vehicle script commands (`drive`, `reset`, `fleet`, `shift`, `setAssists`,
+/// `setGroup`, `handover`, `setInputs`, `setChannels`, `setMedium`, `activate`, `detach`, `tune`).
+pub fn handle_vehicles_command(
+    mut vs: VehiclesState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+) -> std.json.Value fails { VehiclesError } {
+    if method == "fleet" {
+        let count = arg_u32(args, "count", 0u32)?.to_u64()
+        let owner = arg_u32(args, "owner", 1u32)?
+        let targets = match jget(args, "targets") {
+            .Some(v) => parse_opt_str_vec(v, "vehicles.fleet.targets")?
+            .None => Vec.new<Option<str>>()
+        }
+        let inputs = match jget(args, "inputs") {
+            .Some(v) => parse_vec4_vec(v, "vehicles.fleet.inputs")?
+            .None => Vec.new<[f32; 4]>()
+        }
+        let code = cmd_fleet(mut vs.vehicles, tick, count, targets.view_of(), inputs.view_of(), owner)
+        return ack_json(code, tick)
+    }
+
+    let .Some(target) = arg_str(args, "target") else { return ack_json(1u32, tick) }
+    let .Some(entry) = vs.vehicles.remove(target) else { return ack_json(1u32, tick) }
+
+    if method == "setMedium" {
+        let res = try exec_set_medium(mut entry, args, tick)
+        let _ = vs.vehicles.insert(target.clone(), move entry)
+        return match res { .Ok(code) => ack_json(code, tick), .Err(e) => fail e }
+    }
+
+    advance_owner(mut entry, tick)
+    let owner_res = try arg_u32(args, "owner", 1u32)
+    let owner = match owner_res {
+        .Ok(o) => o
+        .Err(e) => { let _ = vs.vehicles.insert(target.clone(), move entry); fail e }
+    }
+
+    if method == "setInputs" {
+        let res = try exec_set_inputs(mut entry, args, tick, owner)
+        let _ = vs.vehicles.insert(target.clone(), move entry)
+        return match res { .Ok(code) => ack_json(code, tick), .Err(e) => fail e }
+    }
+    if method == "setChannels" {
+        let res = try exec_set_channels(mut entry, args, tick, owner)
+        let _ = vs.vehicles.insert(target.clone(), move entry)
+        return match res { .Ok(code) => ack_json(code, tick), .Err(e) => fail e }
+    }
+
+    if owner != entry.vehicle.owner {
+        let _ = vs.vehicles.insert(target.clone(), move entry)
+        return ack_json(2u32, tick)
+    }
+
+    let code_res = try exec_owned_command(mut entry, method, args, tick)
+    let _ = vs.vehicles.insert(target.clone(), move entry)
+    match code_res {
+        .Ok(code) => ack_json(code, tick)
+        .Err(e) => fail e
+    }
+}
+
+priv fn exec_set_medium(mut entry: VehicleEntry, args: std.json.Value, tick: u32) -> u32 fails { VehiclesError } {
+    let wheel = arg_bool(args, "wheel", false)?
+    let part_id = arg_u32(args, "id", 0u32)?
+    let provider = arg_u32(args, "provider", 0u32)?
+    let stamp = arg_u32(args, "stamp", tick)?
+    let velocity = arg_vec3(args, "velocity", [0.0f32, 0.0f32, 0.0f32])?
+    let wetness = arg_f32(args, "wetness", 0.0f32)?
+    if wheel {
+        if !arr3_in_range(velocity, -1000.0f32, 1000.0f32) || !in_range_f32(wetness, 0.0f32, 1.0f32) {
+            return 6u32
+        }
+        return apply_wheel_medium(mut entry, tick, part_id, provider, stamp, velocity, wetness)
+    }
+    let height = arg_f32(args, "height", 0.0f32)?
+    let water = arg_bool(args, "water", false)?
+    cmd_set_medium(mut entry, tick, part_id, provider, stamp, height, velocity, wetness, water)
+}
+
+priv fn exec_set_inputs(mut entry: VehicleEntry, args: std.json.Value, tick: u32, owner: u32) -> u32 fails { VehiclesError } {
+    let id = arg_u32(args, "id", 0u32)?
+    let value = arg_vec2(args, "value", [0.0f32, 0.0f32])?
+    cmd_set_inputs(mut entry, tick, id, owner, value)
+}
+
+priv fn exec_set_channels(mut entry: VehicleEntry, args: std.json.Value, tick: u32, owner: u32) -> u32 fails { VehiclesError } {
+    let mask = arg_u32(args, "mask", 0u32)?
+    let values = match jget(args, "values") {
+        .Some(v) => parse_vec2_vec(v, "vehicles.setChannels.values")?
+        .None => Vec.new<[f32; 2]>()
+    }
+    cmd_set_channels(mut entry, tick, owner, mask, values.view_of())
+}
+
+priv fn exec_owned_command(mut entry: VehicleEntry, method: str, args: std.json.Value, tick: u32) -> u32 fails { VehiclesError } {
+    if method == "drive" {
+        let throttle = arg_f32(args, "throttle", 0.0f32)?
+        let steer = arg_f32(args, "steer", 0.0f32)?
+        let brake = arg_f32(args, "brake", 0.0f32)?
+        let park = arg_f32(args, "park", 0.0f32)?
+        if !in_range_f32(throttle, -1.0f32, 1.0f32) || !in_range_f32(steer, -1.0f32, 1.0f32)
+            || !in_range_f32(brake, 0.0f32, 1.0f32) || !in_range_f32(park, 0.0f32, 1.0f32)
+        {
+            return 6u32
+        }
+        if throttle < 0.0f32 && entry.drive.is_some() { return 7u32 }
+        entry.runtime.input_tick = tick
+        entry.vehicle.controls = norm_q([throttle, steer, brake, park])
+        return 0u32
+    }
+    if method == "reset" {
+        entry.vehicle.controls = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        entry.runtime.rack = 0.0f32
+        entry.runtime.ready = false
+        entry.runtime.tire_thermal.clear()
+        entry.runtime.tracks = .None
+        parts_reset(mut entry)
+        power_reset(mut entry)
+        let g_opt = std.mem.replace(mut entry.ground, Option<GroundEntry>.None)
+        if g_opt is .Some(g) {
+            g.config.group_inputs = [0.0f32, 0.0f32, 0.0f32]
+            entry.ground = .Some(move g)
+        }
+        return 0u32
+    }
+    if method == "shift" {
+        let gear = arg_i32(args, "gear", 0i32)?
+        return power_shift(mut entry, tick, gear)
+    }
+    if method == "setAssists" {
+        let abs = arg_f32(args, "abs", -1.0f32)?
+        let traction = arg_f32(args, "traction", -1.0f32)?
+        let stability = arg_f32(args, "stability", -1.0f32)?
+        return cmd_set_assists(mut entry, abs, traction, stability)
+    }
+    if method == "setGroup" {
+        let group = arg_u32(args, "group", 0u32)?
+        let steer = arg_f32(args, "steer", 0.0f32)?
+        return cmd_set_group(mut entry, tick, group, steer)
+    }
+    if method == "handover" {
+        let to = arg_u32(args, "to", 0u32)?
+        let at = arg_u32(args, "at", 0u32)?
+        return cmd_handover(mut entry, tick, to, at)
+    }
+    if method == "detach" {
+        let id = arg_u32(args, "id", 0u32)?
+        let wheel = arg_bool(args, "wheel", false)?
+        return cmd_toggle_part(mut entry, tick, id, wheel, true)
+    }
+    if method == "activate" {
+        let id = arg_u32(args, "id", 0u32)?
+        let wheel = arg_bool(args, "wheel", false)?
+        return cmd_toggle_part(mut entry, tick, id, wheel, false)
+    }
+    if method == "tune" {
+        let id = arg_u32(args, "id", 0u32)?
+        let wheel = arg_bool(args, "wheel", false)?
+        let field = arg_u32(args, "field", 0u32)?
+        let value = arg_vec4(args, "value", [0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+        return cmd_tune(mut entry, id, wheel, field, value)
+    }
+    fail veh_err("unknown vehicles command vehicles.${method}")
+}
+
+/// Complete list of all 20 script methods (13 commands + 7 queries) matching `sim.rs::script_schema`.
+pub fn vehicles_script_methods() -> Vec<(str, str)> {
+    let methods = vehicles_world_methods()
+    [(m.name.clone(), if m.command { "command" } else { "query" }) for m in methods]
+}

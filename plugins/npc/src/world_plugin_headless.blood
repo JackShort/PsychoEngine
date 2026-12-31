@@ -1,0 +1,257 @@
+/// The plugin in a run without a picture.
+namespace pe_npc
+
+// ============================================================================
+// Headless Runner Integration Entrypoints (Zero `engine -> pe_npc` Dependency)
+// ============================================================================
+
+priv struct HeadlessNoServices {}
+
+impl world.PluginServices for HeadlessNoServices {}
+
+priv fn npc_plugin_error_str(e: pe_plugin.PluginError) -> str {
+    match e {
+        .InvalidCommand { reason } => reason.clone()
+        .ValidationFailed { reason } => reason.clone()
+        .RestoreFailed { reason } => reason.clone()
+        .Refused { message, .. } => message.clone()
+        .UnknownMethod { plugin, method } => "unknown method '${method}' on plugin '${plugin}'"
+        _ => "npc plugin error"
+    }
+}
+
+priv fn npc_headless_load_state(
+    project: world.Project,
+    state_b64: str,
+    seed: u32,
+    terrain: world.Terrain,
+) -> Result<SimState, str> {
+    let cfg_json = project.game.plugin_configs.get_cloned(NPC_PLUGIN_ID) ?? ""
+    let st = world.WorldPlugin.start(Sim<HeadlessNoServices> {}, project, cfg_json, seed, terrain) catch {
+        e => return .Err(npc_plugin_error_str(e))
+    }
+    if !state_b64.is_empty() {
+        let raw = pe_codec.base64_decode(state_b64) catch {
+            _ => return .Err("corrupt npc snapshot base64")
+        }
+        pe_plugin.PluginState.restore(mut st, raw.view_of()) catch {
+            e => return .Err(npc_plugin_error_str(e))
+        }
+    }
+    .Ok(move st)
+}
+
+priv fn npc_headless_tick(tick: u32, seed: u32, play: world.Arcade) -> world.PluginTick {
+    let at = world.PluginTick.at(tick, seed, play.water_y)
+    at.weather = play.weather
+    at
+}
+
+/// Whether `project` has active NPC AI config or entity `Policy`/`Spot` components.
+pub fn npc_project_is_active(project: world.Project) -> bool {
+    world.WorldPlugin.is_active(Sim<HeadlessNoServices> {}, project)
+}
+
+/// Evaluate perception against the linked world before any game callback.
+/// The independent navigation hint is sampled after physics, when the pose
+/// and all sibling services have advanced.
+pub fn sense_frame<O: world.PluginServices>(
+    mut st: SimState, at: world.PluginTick, play: world.Arcade, others: O,
+) -> Result<str, str> {
+    if !st.npc.enabled { return .Ok("") }
+    let has_plan = {
+        let tables = st.tables.view()
+        tables.plan is .Some(_)
+    }
+    if !has_plan { return .Ok("") }
+    let .Some(stor) = st.storage.take() else { return .Err("Missing NPC state") }
+    let walk_view = world.PluginServices.current_walk(others)
+    let walk_ref: Option<view pe_walk.NavMesh> = match walk_view { .Some(wv) => .Some(wv.keeper.mesh()), .None => .None }
+    let result: Result<str, str> = {
+        let tables = st.tables.view()
+        match tables.plan {
+            .Some(plan) => {
+                let scene = build_live_npc_scene(
+                    st.world_id, st.has_levels, tables, at, play.terrain, others, play.physics, play.poses, true, true,
+                )
+                match try stor.sense_world(plan, scene, at.tick, play.physics, play.terrain, walk_ref) {
+                    .Ok(_) => {
+                        if !tables.state_trees.is_empty() && !st.state_tree_agents.view().is_empty() {
+                            let bound = st.state_tree_agents.edit()
+                            let _ = stor.evaluate_state_trees(tables.state_trees, mut bound[0u64], scene, plan.config.trace_depth)
+                        }
+                        .Ok(stor.frame_with_spots_json(plan, scene, walk_ref))
+                    }
+                    .Err(e) => .Err(e.message)
+                }
+            }
+            .None => .Ok("")
+        }
+    }
+    st.storage = .Some(move stor)
+    result
+}
+
+/// Pre-script fixed-tick sense + claim refresh + declarative policy evaluation + auto-trace.
+/// Returns `(sensed_state_b64, npc_frame_with_spots_json)`.
+pub fn npc_headless_sense(
+    project: world.Project,
+    state_b64: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<(str, str), str> {
+    let st = npc_headless_load_state(project, state_b64, seed, play.terrain)?
+    world.WorldPlugin.refresh(Sim<HeadlessNoServices> {}, mut st, play.terrain, play.physics, play.poses) catch {
+        e => return .Err(npc_plugin_error_str(e))
+    }
+    let others = HeadlessNoServices {}
+    if st.npc.enabled { st.npc.probe_world_nav(tick, play.physics, play.poses, others) }
+    let frame_json = sense_frame(mut st, npc_headless_tick(tick, seed, play), play, others)?
+    if frame_json.is_empty() { frame_json = "{\"agents\":{},\"decide\":[],\"sense\":[],\"spots\":{}}" }
+    let snap_bytes = pe_plugin.PluginState.snapshot(st)
+    .Ok((pe_codec.base64_encode(snap_bytes.view_of()), frame_json))
+}
+
+/// Post-script NPC intent commit (`claims`, `releases`, `write`, `forget`, `share`, `sounds`, `decisions`)
+/// and scored spatial query evaluation (`requests.<key>.type == "spots"` -> `hits_json` for next tick's `results`).
+/// Returns `(committed_state_b64, hits_json)`.
+pub fn npc_headless_commit_and_queries(
+    project: world.Project,
+    state_b64: str,
+    tick: u32,
+    seed: u32,
+    npc_changes_json: str,
+    queries_json: str,
+    play: world.Arcade,
+) -> Result<(str, str), str> {
+    let st = npc_headless_load_state(project, state_b64, seed, play.terrain)?
+    world.WorldPlugin.refresh(Sim<HeadlessNoServices> {}, mut st, play.terrain, play.physics, play.poses) catch {
+        e => return .Err(npc_plugin_error_str(e))
+    }
+    let at = npc_headless_tick(tick, seed, play)
+    let others = HeadlessNoServices {}
+    let scene = build_live_npc_scene(
+        st.world_id, st.has_levels, st.tables.view(), at, play.terrain, others, play.physics, play.poses,
+    )
+    let trimmed_ch = npc_changes_json.trim()
+    let batch = if !trimmed_ch.is_empty() && trimmed_ch != "{}" && trimmed_ch != "null" {
+        NpcChanges.from_json_str(trimmed_ch) catch {
+            e => return .Err(e.message)
+        }
+    } else {
+        NpcChanges.default()
+    }
+    let has_plan = {
+        let tables = st.tables.view()
+        tables.plan is .Some(_)
+    }
+    if has_plan {
+        if st.storage.take() is .Some(stor) {
+            let cres: Result<(), NpcError> = {
+                let tables = st.tables.view()
+                match tables.plan {
+                    .Some(plan) => try stor.commit(plan, scene, batch)
+                    .None => .Ok(())
+                }
+            }
+            st.storage = .Some(move stor)
+            if cres is .Err(e) { return .Err(e.message) }
+        }
+    }
+    let hits_json = "{}"
+    let trimmed_q = queries_json.trim()
+    if !trimmed_q.is_empty() && trimmed_q != "{}" && trimmed_q != "null" {
+        let qobj = parse_json_str(trimmed_q) catch {
+            e => return .Err(e.message)
+        }
+        if qobj is .Object { keys, values } {
+            let hb = std.bytes.Bytes.with_capacity(512u64)
+            hb.push_byte(123u8)
+            let emitted = 0u64
+            for i in 0u64..keys.len() {
+                let qk = keys[i]
+                let qv = values[i]
+                if json_get_field(qv, "type") is .Some(.Str { value: "spots" }) {
+                    let sq = SpotsQuery.from_json(qv) catch {
+                        e => return .Err("requests.${qk}: ${e.message}")
+                    }
+                    let tables = st.tables.view()
+                    let report = run_spots_query(
+                        scene,
+                        tables.plan,
+                        st.storage.clone(),
+                        sq,
+                    ) catch {
+                        e => return .Err("requests.${qk}: ${e.message}")
+                    }
+                    if emitted > 0u64 { hb.push_byte(44u8) }
+                    push_json_str(mut hb, qk)
+                    hb.push_byte(58u8)
+                    hb.push_str(report.to_json_str())
+                    emitted += 1u64
+                }
+            }
+            hb.push_byte(125u8)
+            if emitted > 0u64 {
+                hits_json = std.text.from_utf8_lossy(hb.view_of())
+            }
+        }
+    }
+    let snap_bytes = pe_plugin.PluginState.snapshot(st)
+    .Ok((pe_codec.base64_encode(snap_bytes.view_of()), hits_json))
+}
+
+/// Live actor NPC inspection JSON (`play.actors(fields=["npc"])`) from serialized `SimState` base64.
+pub fn npc_headless_inspect_actor(
+    project: world.Project,
+    state_b64: str,
+    actor_id: str,
+) -> Option<str> {
+    let terrain = project.game.terrain_or_default()
+    let .Ok(st) = npc_headless_load_state(project, state_b64, project.game.seed, terrain) else {
+        return .None
+    }
+    let .Some(stor) = st.storage else { return .None }
+    let .Some(ag) = stor.agents.get_view(actor_id) else { return .None }
+    .Some(ag.inspect_json())
+}
+
+/// Evaluates a live `npc.spots(run=...)` scored spatial query against a committed run without advancing it.
+pub fn npc_headless_live_spots(
+    project: world.Project,
+    state_b64: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+    query_json: str,
+    run_id: str,
+    revision: str,
+) -> Result<str, str> {
+    let qval = parse_json_str(query_json) catch { e => return .Err(e.message) }
+    let query = SpotsQuery.from_json(qval) catch { e => return .Err(e.message) }
+    let st = npc_headless_load_state(project, state_b64, seed, play.terrain)?
+    world.WorldPlugin.refresh(Sim<HeadlessNoServices> {}, mut st, play.terrain, play.physics, play.poses) catch {
+        e => return .Err(npc_plugin_error_str(e))
+    }
+    let at = npc_headless_tick(tick, seed, play)
+    let others = HeadlessNoServices {}
+    let scene = build_live_npc_scene(
+        st.world_id, st.has_levels, st.tables.view(), at, play.terrain, others, play.physics, play.poses,
+    )
+    let tables = st.tables.view()
+    let report = run_spots_query(
+        scene,
+        tables.plan,
+        st.storage.clone(),
+        query,
+    ) catch { e => return .Err(e.message) }
+    let rep_json = report.to_json_str()
+    let inner_slice: [u8] = rep_json
+    let inner_body = if inner_slice.len() >= 2u64 {
+        std.text.from_utf8_lossy(inner_slice[1u64..(inner_slice.len() - 1u64)])
+    } else { "" }
+    let rev_enc = std.json.Value.encode(std.json.Value.Str { value: revision.clone() })
+    let run_enc = std.json.Value.encode(std.json.Value.Str { value: run_id.clone() })
+    .Ok("{\"revision\":${rev_enc},\"source\":\"live\",\"run\":${run_enc},\"tick\":${tick},${inner_body}}")
+}

@@ -1,0 +1,757 @@
+/// The compute shader of hair.
+namespace pe_hair
+
+// ---------------------------------------------------------------------------
+// 6. Complete Core WGSL 1.0 Compute Shader Suite (`WGSL_HAIR_GROOM`)
+//    6 Passes: `hair_guide_xpbd`, `hair_strand_interp`, `hair_dsm_clear`,
+//    `hair_dsm_front_depth`, `hair_dsm_raster`, `hair_dsm_resolve_marschner`
+// ---------------------------------------------------------------------------
+
+pub const WGSL_HAIR_GROOM: str = r#"
+const MAX_GUIDE_CVS: u32 = 16u;
+const DSM_LAYERS: u32 = 4u;
+const DSM_TAU_FIXED_SCALE: f32 = 1024.0;
+const DSM_DEPTH_CLEAR_BITS: u32 = 0x3f800000u;
+const HAIR_PI: f32 = 3.14159265;
+const HAIR_TAU: f32 = 6.28318530;
+
+struct HairControlPoint {
+    pos_width: vec4f,
+    tan_s: vec4f,
+}
+
+struct HairStrandDesc {
+    guides_start: vec4u,
+    weights_clump: vec4f,
+    meta_seed_uv: vec4u,
+}
+
+struct HairGuideVertex {
+    pos_inv_mass: vec4f,
+    prev_rest_len: vec4f,
+    tangent_stiff: vec4f,
+    rest_pos_s: vec4f,
+}
+
+struct HairColliderCapsule {
+    a_radius: vec4f,
+    b_radius: vec4f,
+}
+
+struct HairSimParams {
+    counts: vec4u,
+    sim_dt: vec4f,
+    gravity_time: vec4f,
+    wind_turb: vec4f,
+    interp_params: vec4f,
+    root_drag: vec4f,
+}
+
+struct HairDsmParams {
+    light_view_proj: mat4x4f,
+    dsm_dims: vec4u,
+    dsm_optics: vec4f,
+}
+
+struct HairMaterialParams {
+    light_dir_intensity: vec4f,
+    light_color_ambient: vec4f,
+    camera_pos_ior: vec4f,
+    pigment_params: vec4f,
+    roughness_params: vec4f,
+    dye_tint: vec4f,
+}
+
+struct HairShadedSample {
+    radiance_t_dsm: vec4f,
+    diag_terms: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> sim_params: HairSimParams;
+@group(0) @binding(1) var<uniform> dsm_params: HairDsmParams;
+@group(0) @binding(2) var<uniform> mat_params: HairMaterialParams;
+@group(0) @binding(3) var<storage, read_write> guides: array<HairGuideVertex>;
+@group(0) @binding(4) var<storage, read> colliders: array<HairColliderCapsule>;
+@group(0) @binding(5) var<storage, read> strands: array<HairStrandDesc>;
+@group(0) @binding(6) var<storage, read> rest_cvs: array<HairControlPoint>;
+@group(0) @binding(7) var<storage, read_write> live_cvs: array<HairControlPoint>;
+@group(0) @binding(8) var<storage, read_write> dsm_front: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read_write> dsm_layers: array<atomic<u32>>;
+@group(0) @binding(10) var<storage, read_write> shaded_out: array<HairShadedSample>;
+
+fn hg_norm_or(v: vec3f, fallback: vec3f) -> vec3f {
+    let l2 = dot(v, v);
+    if (l2 > 1e-12) {
+        return v * inverseSqrt(l2);
+    }
+    return fallback;
+}
+
+fn hg_hash_u32(inp: u32) -> u32 {
+    var v = inp ^ 0x9e3779b9u;
+    v = (v ^ (v >> 16u)) * 0x7feb352du;
+    v = (v ^ (v >> 15u)) * 0x846ca68bu;
+    return v ^ (v >> 16u);
+}
+
+fn hg_hash_snorm(inp: u32) -> f32 {
+    let u = f32(hg_hash_u32(inp) & 0x00ffffffu) / 16777216.0;
+    return (u * 2.0) - 1.0;
+}
+
+fn hg_project_capsule(pt: vec3f, cap: HairColliderCapsule, margin: f32) -> vec3f {
+    let pa = cap.a_radius.xyz;
+    let pb = cap.b_radius.xyz;
+    let ab = pb - pa;
+    let ab_len2 = dot(ab, ab);
+    var seg_t = 0.0;
+    if (ab_len2 > 1e-8) {
+        seg_t = clamp(dot(pt - pa, ab) / ab_len2, 0.0, 1.0);
+    }
+    let closest = pa + (ab * seg_t);
+    let cap_r = mix(cap.a_radius.w, cap.b_radius.w, seg_t) + margin;
+    let diff = pt - closest;
+    let d2 = dot(diff, diff);
+    if (d2 < (cap_r * cap_r)) {
+        if (d2 > 1e-10) {
+            return closest + (diff * (cap_r * inverseSqrt(d2)));
+        }
+        return closest + vec3f(0.0, cap_r, 0.0);
+    }
+    return pt;
+}
+
+// ===========================================================================
+// PASS 1: `hair_guide_xpbd` — Cosserat XPBD Guide Strand Simulation
+// Gravity + Wind Turbulence + Root Pinning + Stretch + Bend + Capsule Collision
+// ===========================================================================
+@compute @workgroup_size(64, 1, 1)
+fn hair_guide_xpbd(@builtin(global_invocation_id) gid: vec3u) {
+    let guide_id = gid.x;
+    let guide_count = sim_params.counts.x;
+    let n_cvs = min(sim_params.counts.y, MAX_GUIDE_CVS);
+    let col_count = min(sim_params.counts.w, arrayLength(&colliders));
+    if ((guide_id >= guide_count) || (n_cvs < 2u)) {
+        return;
+    }
+
+    let base = guide_id * n_cvs;
+    var p: array<vec3f, 16>;
+    var prev_p: array<vec3f, 16>;
+    var rest_p: array<vec3f, 16>;
+    var rlen: array<f32, 16>;
+    var invm: array<f32, 16>;
+    var stiff: array<f32, 16>;
+    var param_s: array<f32, 16>;
+
+    let root_off = sim_params.root_drag.xyz;
+    for (var i = 0u; i < n_cvs; i = i + 1u) {
+        let gv = guides[base + i];
+        p[i] = gv.pos_inv_mass.xyz;
+        invm[i] = gv.pos_inv_mass.w;
+        prev_p[i] = gv.prev_rest_len.xyz;
+        rlen[i] = gv.prev_rest_len.w;
+        stiff[i] = gv.tangent_stiff.w;
+        rest_p[i] = gv.rest_pos_s.xyz + root_off;
+        param_s[i] = gv.rest_pos_s.w;
+    }
+
+    let dt = clamp(sim_params.sim_dt.x, 1e-4, 0.05);
+    let damping = clamp(sim_params.sim_dt.y, 0.0, 0.5);
+    let stretch_comp = max(sim_params.sim_dt.z, 0.0);
+    let bend_k_base = clamp(sim_params.sim_dt.w, 0.0, 0.95);
+    let grav = sim_params.gravity_time.xyz;
+    let sim_t = sim_params.gravity_time.w;
+    let wind_base = sim_params.wind_turb.xyz;
+    let wind_turb = sim_params.wind_turb.w;
+    let substeps = clamp(u32(sim_params.interp_params.w + 0.5), 1u, 8u);
+    let sdt = dt / f32(substeps);
+    let sdt2 = sdt * sdt;
+    let sub_damp = clamp(damping / f32(substeps), 0.0, 0.25);
+    let drag_c = clamp(sim_params.root_drag.w, 0.0, 0.25);
+
+    for (var sub = 0u; sub < substeps; sub = sub + 1u) {
+        // 1. Root pinning
+        p[0u] = rest_p[0u];
+        prev_p[0u] = rest_p[0u];
+
+        // 2. Verlet prediction with gravity, turbulent wind, and aerodynamic drag
+        for (var i = 1u; i < n_cvs; i = i + 1u) {
+            if (invm[i] <= 0.0) {
+                p[i] = rest_p[i];
+                prev_p[i] = rest_p[i];
+                continue;
+            }
+            var vel = (p[i] - prev_p[i]) * (1.0 - sub_damp);
+            let spd2 = dot(vel, vel);
+            if (spd2 > 0.04) {
+                vel = vel * (0.20 * inverseSqrt(spd2));
+            }
+            let phase = (sim_t * 3.1) + dot(p[i], vec3f(7.3, 5.1, 6.7)) + (f32(guide_id) * 0.17);
+            let gust = vec3f(sin(phase), 0.35 * cos(phase * 1.37), cos(phase * 0.83));
+            let tip_w = 0.25 + (0.75 * param_s[i]);
+            let wind_acc = (wind_base + (gust * wind_turb)) * tip_w;
+            let drag_acc = -vel * (drag_c / max(sdt, 1e-4));
+            prev_p[i] = p[i];
+            p[i] = p[i] + vel + ((grav + wind_acc + drag_acc) * sdt2);
+        }
+
+        // 3. Cosserat XPBD stretch + angular bend + 2-hop curvature constraints (2 Gauss-Seidel sweeps)
+        let alpha_s = stretch_comp / max(sdt2, 1e-8);
+        for (var iter = 0u; iter < 2u; iter = iter + 1u) {
+            // 3a. Stretch constraints
+            for (var i = 1u; i < n_cvs; i = i + 1u) {
+                let delta = p[i] - p[i - 1u];
+                let d_cur = length(delta);
+                let err = d_cur - rlen[i];
+                let w0 = invm[i - 1u];
+                let w1 = invm[i];
+                let denom = w0 + w1 + alpha_s;
+                if ((d_cur > 1e-6) && (denom > 1e-8)) {
+                    let corr = (delta / d_cur) * (err / denom);
+                    p[i - 1u] = p[i - 1u] + (corr * w0);
+                    p[i] = p[i] - (corr * w1);
+                }
+            }
+
+            // 3b. Substep-invariant Cosserat angular bend (follow-the-leader + root-weighted rest shape)
+            for (var i = 1u; i < n_cvs; i = i + 1u) {
+                if (invm[i] <= 0.0) {
+                    continue;
+                }
+                let rest_edge = hg_norm_or(rest_p[i] - rest_p[i - 1u], vec3f(0.0, -1.0, 0.0));
+                var target_dir = rest_edge;
+                if (i >= 2u) {
+                    let parent_dir = hg_norm_or(p[i - 1u] - p[i - 2u], rest_edge);
+                    target_dir = hg_norm_or(mix(parent_dir, rest_edge, 0.15 * (1.0 - param_s[i])), parent_dir);
+                }
+                let target_pt = p[i - 1u] + (target_dir * rlen[i]);
+                let root_falloff = (1.0 - param_s[i]) * (1.0 - param_s[i]);
+                let bk = clamp(bend_k_base * stiff[i] * (0.12 + (0.88 * root_falloff)) * (sdt * 6.0), 0.0, 0.25);
+                p[i] = mix(p[i], target_pt, bk);
+            }
+
+            // 3c. 2-hop Cosserat bending distance constraint
+            for (var i = 2u; i < n_cvs; i = i + 1u) {
+                let rest_span = length(rest_p[i] - rest_p[i - 2u]);
+                let cur_vec = p[i] - p[i - 2u];
+                let cur_span = length(cur_vec);
+                if (cur_span > 1e-6) {
+                    let span_err = (cur_span - rest_span) * clamp(bend_k_base * stiff[i] * (sdt * 4.0), 0.0, 0.15);
+                    let w0 = invm[i - 2u];
+                    let w2 = invm[i];
+                    let wsum = w0 + w2;
+                    if (wsum > 1e-6) {
+                        let c2 = (cur_vec / cur_span) * (span_err / wsum);
+                        p[i - 2u] = p[i - 2u] + (c2 * w0);
+                        p[i] = p[i] - (c2 * w2);
+                    }
+                }
+            }
+        }
+
+        // 4. Tapered head/neck/shoulder capsule collision projection
+        for (var i = 1u; i < n_cvs; i = i + 1u) {
+            if (invm[i] <= 0.0) {
+                continue;
+            }
+            var cur = p[i];
+            for (var ci = 0u; ci < col_count; ci = ci + 1u) {
+                cur = hg_project_capsule(cur, colliders[ci], 0.002);
+            }
+            p[i] = cur;
+        }
+
+        // 5. Final root-to-tip inextensibility pass so segment lengths stay exact after collision
+        p[0u] = rest_p[0u];
+        for (var i = 1u; i < n_cvs; i = i + 1u) {
+            let delta = p[i] - p[i - 1u];
+            let d_cur = length(delta);
+            if (d_cur > 1e-6) {
+                p[i] = p[i - 1u] + (delta * (rlen[i] / d_cur));
+            }
+        }
+        // Keep pushed CVs outside capsule after final inextensibility pass
+        for (var i = 1u; i < n_cvs; i = i + 1u) {
+            var cur = p[i];
+            for (var ci = 0u; ci < col_count; ci = ci + 1u) {
+                cur = hg_project_capsule(cur, colliders[ci], 0.0015);
+            }
+            p[i] = cur;
+        }
+    }
+
+    // 6. Compute smooth per-CV unit tangents (dp/ds) and write back guide buffer
+    for (var i = 0u; i < n_cvs; i = i + 1u) {
+        var raw_t = vec3f(0.0, -1.0, 0.0);
+        if (i == 0u) {
+            raw_t = p[1u] - p[0u];
+        } else if ((i + 1u) == n_cvs) {
+            raw_t = p[i] - p[i - 1u];
+        } else {
+            raw_t = p[i + 1u] - p[i - 1u];
+        }
+        let unit_t = hg_norm_or(raw_t, vec3f(0.0, -1.0, 0.0));
+        guides[base + i].pos_inv_mass = vec4f(p[i], invm[i]);
+        guides[base + i].prev_rest_len = vec4f(prev_p[i], rlen[i]);
+        guides[base + i].tangent_stiff = vec4f(unit_t, stiff[i]);
+    }
+}
+
+// ===========================================================================
+// PASS 2: `hair_strand_interp` — 100k+ Parallel Render Strand Interpolation
+// Barycentric 3-Guide Deformation + Clumping + Helical Curl/Frizz + dp/ds
+// ===========================================================================
+@compute @workgroup_size(64, 1, 1)
+fn hair_strand_interp(@builtin(global_invocation_id) gid: vec3u) {
+    let strand_id = gid.x;
+    let strand_count = sim_params.counts.z;
+    let guide_cvs = min(sim_params.counts.y, MAX_GUIDE_CVS);
+    let col_count = min(sim_params.counts.w, arrayLength(&colliders));
+    if ((strand_id >= strand_count) || (guide_cvs < 2u)) {
+        return;
+    }
+
+    let desc = strands[strand_id];
+    let g0 = desc.guides_start.x;
+    let g1 = desc.guides_start.y;
+    let g2 = desc.guides_start.z;
+    let cv_start = desc.guides_start.w;
+    let cv_count = min(desc.meta_seed_uv.x, MAX_GUIDE_CVS);
+    if (cv_count < 2u) {
+        return;
+    }
+
+    let w0 = desc.weights_clump.x;
+    let w1 = desc.weights_clump.y;
+    let w2 = desc.weights_clump.z;
+    let clump_w = desc.weights_clump.w * sim_params.interp_params.x;
+    let frizz_seed = desc.meta_seed_uv.y;
+    let packed_fc = desc.meta_seed_uv.w;
+    let frizz_amp = (f32(packed_fc & 0xffffu) / 65535.0) * 0.05 * sim_params.interp_params.y;
+    let curl_freq = (f32((packed_fc >> 16u) & 0xffffu) / 65535.0) * 8.0;
+    let curl_amp = sim_params.interp_params.z;
+    let seed_phase = (f32(hg_hash_u32(frizz_seed) & 0xffffu) / 65535.0) * HAIR_TAU;
+    let root_off = sim_params.root_drag.xyz;
+
+    var s_pos: array<vec3f, 16>;
+    var s_width: array<f32, 16>;
+    var s_param: array<f32, 16>;
+    var guide_t_fallback: array<vec3f, 16>;
+
+    let g0_base = g0 * guide_cvs;
+    let g1_base = g1 * guide_cvs;
+    let g2_base = g2 * guide_cvs;
+
+    for (var k = 0u; k < cv_count; k = k + 1u) {
+        let rest_cv = rest_cvs[cv_start + k];
+        let rest_pos = rest_cv.pos_width.xyz + root_off;
+        let width_m = rest_cv.pos_width.w;
+        let s_val = rest_cv.tan_s.w;
+        let gk = min(k, guide_cvs - 1u);
+
+        let gv0 = guides[g0_base + gk];
+        let gv1 = guides[g1_base + gk];
+        let gv2 = guides[g2_base + gk];
+
+        let disp0 = gv0.pos_inv_mass.xyz - (gv0.rest_pos_s.xyz + root_off);
+        let disp1 = gv1.pos_inv_mass.xyz - (gv1.rest_pos_s.xyz + root_off);
+        let disp2 = gv2.pos_inv_mass.xyz - (gv2.rest_pos_s.xyz + root_off);
+        let disp = (disp0 * w0) + (disp1 * w1) + (disp2 * w2);
+
+        var pos = rest_pos + disp;
+
+        // Smooth root-to-tip clumping toward primary guide g0 (strictly 0 at root s=0)
+        let clump_t = clamp(clump_w * (s_val * s_val), 0.0, 0.85);
+        pos = mix(pos, gv0.pos_inv_mass.xyz, clump_t);
+
+        // Local Bishop orthonormal basis around blended guide tangent for curl + frizz
+        let g_tan = hg_norm_or(
+            (gv0.tangent_stiff.xyz * w0) + (gv1.tangent_stiff.xyz * w1) + (gv2.tangent_stiff.xyz * w2),
+            vec3f(0.0, -1.0, 0.0),
+        );
+        guide_t_fallback[k] = g_tan;
+        var ref_v = vec3f(0.0, 1.0, 0.0);
+        if (abs(g_tan.y) > 0.92) {
+            ref_v = vec3f(1.0, 0.0, 0.0);
+        }
+        let b1 = hg_norm_or(cross(g_tan, ref_v), vec3f(1.0, 0.0, 0.0));
+        let b2 = cross(g_tan, b1);
+
+        let angle = (s_val * curl_freq * HAIR_TAU) + seed_phase;
+        let curl_r = curl_amp * s_val;
+        let fx = hg_hash_snorm(frizz_seed ^ (k * 0x9e3779b1u + 13u)) * frizz_amp * s_val;
+        let fy = hg_hash_snorm(frizz_seed ^ (k * 0x85ebca77u + 37u)) * frizz_amp * s_val;
+        pos = pos + (b1 * ((cos(angle) * curl_r) + fx)) + (b2 * ((sin(angle) * curl_r) + fy));
+
+        // Guard interpolated child CVs against head-capsule interpenetration
+        if (k > 0u) {
+            for (var ci = 0u; ci < col_count; ci = ci + 1u) {
+                pos = hg_project_capsule(pos, colliders[ci], 0.001);
+            }
+        }
+
+        s_pos[k] = pos;
+        s_width[k] = width_m;
+        s_param[k] = s_val;
+    }
+
+    // Compute smooth centered-difference unit tangents dp/ds and write deformed live CVs
+    for (var k = 0u; k < cv_count; k = k + 1u) {
+        var raw_t = vec3f(0.0, -1.0, 0.0);
+        if (k == 0u) {
+            raw_t = s_pos[1u] - s_pos[0u];
+        } else if ((k + 1u) == cv_count) {
+            raw_t = s_pos[k] - s_pos[k - 1u];
+        } else {
+            raw_t = s_pos[k + 1u] - s_pos[k - 1u];
+        }
+        let unit_t = hg_norm_or(raw_t, guide_t_fallback[k]);
+        live_cvs[cv_start + k] = HairControlPoint(vec4f(s_pos[k], s_width[k]), vec4f(unit_t, s_param[k]));
+    }
+}
+
+// ===========================================================================
+// PASS 3A: `hair_dsm_clear` — Clears 4-Layer Deep Shadow Map Buffers
+// ===========================================================================
+@compute @workgroup_size(8, 8, 1)
+fn hair_dsm_clear(@builtin(global_invocation_id) gid: vec3u) {
+    let dsm_w = dsm_params.dsm_dims.x;
+    let dsm_h = dsm_params.dsm_dims.y;
+    if ((gid.x >= dsm_w) || (gid.y >= dsm_h)) {
+        return;
+    }
+    let px = (gid.y * dsm_w) + gid.x;
+    atomicStore(&dsm_front[px], DSM_DEPTH_CLEAR_BITS);
+    let lbase = px * DSM_LAYERS;
+    atomicStore(&dsm_layers[lbase + 0u], 0u);
+    atomicStore(&dsm_layers[lbase + 1u], 0u);
+    atomicStore(&dsm_layers[lbase + 2u], 0u);
+    atomicStore(&dsm_layers[lbase + 3u], 0u);
+}
+
+fn hg_world_to_dsm(wp: vec3f) -> vec4f {
+    let clip = dsm_params.light_view_proj * vec4f(wp, 1.0);
+    let inv_w = 1.0 / max(abs(clip.w), 1e-6);
+    let ndc = clip.xyz * inv_w;
+    let uv_x = (ndc.x * 0.5) + 0.5;
+    let uv_y = 0.5 - (ndc.y * 0.5);
+    let valid_flag = select(0.0, 1.0, (clip.w > 1e-5) && (ndc.z >= 0.0) && (ndc.z <= 1.0));
+    return vec4f(uv_x, uv_y, clamp(ndc.z, 0.0, 1.0), valid_flag);
+}
+
+// ===========================================================================
+// PASS 3B: `hair_dsm_front_depth` — Lock-Free Atomic Min Front Depth Pass
+// ===========================================================================
+@compute @workgroup_size(64, 1, 1)
+fn hair_dsm_front_depth(@builtin(global_invocation_id) gid: vec3u) {
+    let strand_id = gid.x;
+    let strand_count = dsm_params.dsm_dims.z;
+    if (strand_id >= strand_count) {
+        return;
+    }
+    let desc = strands[strand_id];
+    let cv_start = desc.guides_start.w;
+    let cv_count = min(desc.meta_seed_uv.x, MAX_GUIDE_CVS);
+    if (cv_count < 2u) {
+        return;
+    }
+    let dsm_w = dsm_params.dsm_dims.x;
+    let dsm_h = dsm_params.dsm_dims.y;
+    let fw = f32(dsm_w);
+    let fh = f32(dsm_h);
+
+    var prev_proj = hg_world_to_dsm(live_cvs[cv_start].pos_width.xyz);
+    for (var k = 1u; k < cv_count; k = k + 1u) {
+        let cur_proj = hg_world_to_dsm(live_cvs[cv_start + k].pos_width.xyz);
+        if ((prev_proj.w > 0.5) && (cur_proj.w > 0.5)) {
+            let p0 = vec2f(prev_proj.x * fw, prev_proj.y * fh);
+            let p1 = vec2f(cur_proj.x * fw, cur_proj.y * fh);
+            let seg_px = length(p1 - p0);
+            let steps = clamp(u32(ceil(seg_px)) + 1u, 1u, 64u);
+            let inv_steps = 1.0 / f32(steps);
+            for (var st = 0u; st < steps; st = st + 1u) {
+                let frac = (f32(st) + 0.5) * inv_steps;
+                let sp = mix(p0, p1, frac);
+                let sz = mix(prev_proj.z, cur_proj.z, frac);
+                let ix = i32(floor(sp.x));
+                let iy = i32(floor(sp.y));
+                if ((ix >= 0) && (iy >= 0) && (u32(ix) < dsm_w) && (u32(iy) < dsm_h)) {
+                    let px_idx = (u32(iy) * dsm_w) + u32(ix);
+                    let z_bits = bitcast<u32>(clamp(sz, 0.0, 1.0));
+                    atomicMin(&dsm_front[px_idx], z_bits);
+                }
+            }
+        }
+        prev_proj = cur_proj;
+    }
+}
+
+// ===========================================================================
+// PASS 3C: `hair_dsm_raster` — Lock-Free 4-Layer Optical Extinction Splat
+// ===========================================================================
+@compute @workgroup_size(64, 1, 1)
+fn hair_dsm_raster(@builtin(global_invocation_id) gid: vec3u) {
+    let strand_id = gid.x;
+    let strand_count = dsm_params.dsm_dims.z;
+    if (strand_id >= strand_count) {
+        return;
+    }
+    let desc = strands[strand_id];
+    let cv_start = desc.guides_start.w;
+    let cv_count = min(desc.meta_seed_uv.x, MAX_GUIDE_CVS);
+    if (cv_count < 2u) {
+        return;
+    }
+    let dsm_w = dsm_params.dsm_dims.x;
+    let dsm_h = dsm_params.dsm_dims.y;
+    let fw = f32(dsm_w);
+    let fh = f32(dsm_h);
+    let depth_range_m = max(dsm_params.dsm_optics.x, 0.01);
+    let layer_thick_m = max(dsm_params.dsm_optics.y, 1e-4);
+    let ext_scale = max(dsm_params.dsm_optics.z, 0.0);
+    let texel_world_m = max(dsm_params.dsm_optics.w, 1e-5);
+
+    var prev_cv = live_cvs[cv_start];
+    var prev_proj = hg_world_to_dsm(prev_cv.pos_width.xyz);
+    for (var k = 1u; k < cv_count; k = k + 1u) {
+        let cur_cv = live_cvs[cv_start + k];
+        let cur_proj = hg_world_to_dsm(cur_cv.pos_width.xyz);
+        if ((prev_proj.w > 0.5) && (cur_proj.w > 0.5)) {
+            let p0 = vec2f(prev_proj.x * fw, prev_proj.y * fh);
+            let p1 = vec2f(cur_proj.x * fw, cur_proj.y * fh);
+            let seg_px = length(p1 - p0);
+            let steps = clamp(u32(ceil(seg_px)) + 1u, 1u, 64u);
+            let inv_steps = 1.0 / f32(steps);
+            let step_len_px = max(seg_px * inv_steps, 0.05);
+            let avg_diam_m = 0.5 * (prev_cv.pos_width.w + cur_cv.pos_width.w);
+            let base_dtau = clamp((avg_diam_m / texel_world_m) * step_len_px * ext_scale, 0.0002, 1.0);
+            let fixed_dtau = max(u32(round(base_dtau * DSM_TAU_FIXED_SCALE)), 1u);
+
+            for (var st = 0u; st < steps; st = st + 1u) {
+                let frac = (f32(st) + 0.5) * inv_steps;
+                let sp = mix(p0, p1, frac);
+                let sz = mix(prev_proj.z, cur_proj.z, frac);
+                let ix = i32(floor(sp.x));
+                let iy = i32(floor(sp.y));
+                if ((ix >= 0) && (iy >= 0) && (u32(ix) < dsm_w) && (u32(iy) < dsm_h)) {
+                    let px_idx = (u32(iy) * dsm_w) + u32(ix);
+                    let z_front = bitcast<f32>(atomicLoad(&dsm_front[px_idx]));
+                    let dz_m = max(sz - z_front, 0.0) * depth_range_m;
+                    let bin_idx = min(u32(floor(dz_m / layer_thick_m)), 3u);
+                    atomicAdd(&dsm_layers[(px_idx * DSM_LAYERS) + bin_idx], fixed_dtau);
+                }
+            }
+        }
+        prev_cv = cur_cv;
+        prev_proj = cur_proj;
+    }
+}
+
+// ===========================================================================
+// PASS 4: `hair_dsm_resolve_marschner` — Continuous DSM + Marschner + Zinke
+// ===========================================================================
+fn hg_sample_dsm_texel(px_x: u32, px_y: u32, z_light: f32) -> vec3f {
+    let dsm_w = dsm_params.dsm_dims.x;
+    let dsm_h = dsm_params.dsm_dims.y;
+    let cx = min(px_x, dsm_w - 1u);
+    let cy = min(px_y, dsm_h - 1u);
+    let px = (cy * dsm_w) + cx;
+    let front_bits = atomicLoad(&dsm_front[px]);
+    if (front_bits >= DSM_DEPTH_CLEAR_BITS) {
+        return vec3f(1.0, 0.0, 0.0);
+    }
+    let z_front = bitcast<f32>(front_bits);
+    let depth_range_m = max(dsm_params.dsm_optics.x, 0.01);
+    let layer_thick_m = max(dsm_params.dsm_optics.y, 1e-4);
+    let dz_m = max(((z_light - z_front) * depth_range_m) - 0.0025, 0.0);
+
+    let lbase = px * DSM_LAYERS;
+    let inv_scale = 1.0 / DSM_TAU_FIXED_SCALE;
+    let tau0 = f32(atomicLoad(&dsm_layers[lbase + 0u])) * inv_scale;
+    let tau1 = f32(atomicLoad(&dsm_layers[lbase + 1u])) * inv_scale;
+    let tau2 = f32(atomicLoad(&dsm_layers[lbase + 2u])) * inv_scale;
+    let tau3 = f32(atomicLoad(&dsm_layers[lbase + 3u])) * inv_scale;
+    let tau_total = tau0 + tau1 + tau2 + tau3;
+
+    let u_depth = dz_m / layer_thick_m;
+    var tau_cum = 0.0;
+    if (u_depth <= 1.0) {
+        tau_cum = tau0 * u_depth;
+    } else if (u_depth <= 2.0) {
+        tau_cum = tau0 + (tau1 * (u_depth - 1.0));
+    } else if (u_depth <= 3.0) {
+        tau_cum = tau0 + tau1 + (tau2 * (u_depth - 2.0));
+    } else {
+        tau_cum = tau0 + tau1 + tau2 + (tau3 * clamp(u_depth - 3.0, 0.0, 1.0));
+    }
+    return vec3f(exp(-tau_cum), tau_cum, tau_total);
+}
+
+fn hg_sample_dsm_bilinear(wp: vec3f) -> vec3f {
+    let proj = hg_world_to_dsm(wp);
+    if ((proj.w < 0.5) || (proj.x < 0.0) || (proj.x > 1.0) || (proj.y < 0.0) || (proj.y > 1.0)) {
+        return vec3f(1.0, 0.0, 0.0);
+    }
+    let dsm_w = dsm_params.dsm_dims.x;
+    let dsm_h = dsm_params.dsm_dims.y;
+    let fx = (proj.x * f32(dsm_w)) - 0.5;
+    let fy = (proj.y * f32(dsm_h)) - 0.5;
+    let x0 = u32(clamp(i32(floor(fx)), 0, i32(dsm_w) - 1));
+    let y0 = u32(clamp(i32(floor(fy)), 0, i32(dsm_h) - 1));
+    let x1 = min(x0 + 1u, dsm_w - 1u);
+    let y1 = min(y0 + 1u, dsm_h - 1u);
+    let wx = clamp(fx - floor(fx), 0.0, 1.0);
+    let wy = clamp(fy - floor(fy), 0.0, 1.0);
+
+    let s00 = hg_sample_dsm_texel(x0, y0, proj.z);
+    let s10 = hg_sample_dsm_texel(x1, y0, proj.z);
+    let s01 = hg_sample_dsm_texel(x0, y1, proj.z);
+    let s11 = hg_sample_dsm_texel(x1, y1, proj.z);
+    let top_v = mix(s00, s10, wx);
+    let bot_v = mix(s01, s11, wx);
+    return mix(top_v, bot_v, wy);
+}
+
+fn hg_gauss_pdf(beta: f32, x_val: f32) -> f32 {
+    let b = max(beta, 0.03);
+    let inv_norm = 1.0 / (2.50662827 * b);
+    return inv_norm * exp(-(x_val * x_val) / (2.0 * b * b));
+}
+
+fn hg_fresnel_schlick(cos_t: f32, f0: f32) -> f32 {
+    let om = clamp(1.0 - cos_t, 0.0, 1.0);
+    let om2 = om * om;
+    return f0 + ((1.0 - f0) * (om2 * om2 * om));
+}
+
+fn hg_sigma_a() -> vec3f {
+    let eu = max(mat_params.pigment_params.x, 0.0);
+    let ph = max(mat_params.pigment_params.y, 0.0);
+    let mel = (vec3f(0.419, 0.697, 1.370) * eu) + (vec3f(0.187, 0.400, 1.050) * ph);
+    let dye_mix = clamp(mat_params.pigment_params.z, 0.0, 1.0);
+    var base = mel;
+    if (dye_mix > 0.0) {
+        let dye_c = clamp(mat_params.dye_tint.xyz, vec3f(0.0), vec3f(1.0));
+        let dye_sig = (300.0 * (vec3f(1.0) - (0.75 * sqrt(dye_c)))) * 0.012;
+        base = mix(mel, dye_sig, dye_mix);
+    }
+    return base * max(mat_params.dye_tint.w, 0.01);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn hair_dsm_resolve_marschner(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(num_workgroups) num_wg: vec3u,
+) {
+    let idx = (gid.y * (num_wg.x * 64u)) + gid.x;
+    let total_cvs = dsm_params.dsm_dims.w;
+    if (idx >= total_cvs) {
+        return;
+    }
+
+    let cv = live_cvs[idx];
+    let wp = cv.pos_width.xyz;
+    let tan_v = hg_norm_or(cv.tan_s.xyz, vec3f(0.0, -1.0, 0.0));
+    let l_dir = hg_norm_or(mat_params.light_dir_intensity.xyz, vec3f(0.0, 1.0, 0.0));
+    let v_dir = hg_norm_or(mat_params.camera_pos_ior.xyz - wp, vec3f(0.0, 0.0, 1.0));
+
+    // Continuous 2x2 bilinear Deep Shadow Map transmittance & optical depth
+    let dsm_res = hg_sample_dsm_bilinear(wp);
+    let t_dsm = clamp(dsm_res.x, 0.0, 1.0);
+    let tau_dsm = max(dsm_res.y, 0.0);
+    let tau_total = max(dsm_res.z, 0.0);
+
+    let ior = max(mat_params.camera_pos_ior.w, 1.1);
+    let alpha = mat_params.pigment_params.w;
+    let beta_m = clamp(mat_params.roughness_params.x, 0.06, 1.0);
+    let beta_n = clamp(mat_params.roughness_params.y, 0.08, 1.0);
+    let dual_gain = max(mat_params.roughness_params.z, 0.0);
+    let back_gain = max(mat_params.roughness_params.w, 0.0);
+    let sigma_a = hg_sigma_a();
+
+    // Fiber longitudinal angles
+    let sin_ti = clamp(dot(l_dir, tan_v), -0.999, 0.999);
+    let sin_tr = clamp(dot(v_dir, tan_v), -0.999, 0.999);
+    let theta_i = asin(sin_ti);
+    let theta_r = asin(sin_tr);
+    let theta_h = 0.5 * (theta_i + theta_r);
+    let theta_d = 0.5 * (theta_r - theta_i);
+    let cos_td = max(cos(theta_d), 0.12);
+    let sin_td = sin(theta_d);
+
+    // Fiber azimuthal angle phi in [0, pi]
+    let l_perp = l_dir - (tan_v * sin_ti);
+    let v_perp = v_dir - (tan_v * sin_tr);
+    let lp_len = sqrt(max(dot(l_perp, l_perp), 1e-8));
+    let vp_len = sqrt(max(dot(v_perp, v_perp), 1e-8));
+    let cos_phi = clamp(dot(l_perp, v_perp) / (lp_len * vp_len), -1.0, 1.0);
+    let phi = acos(cos_phi);
+    let cos_half_phi = cos(0.5 * phi);
+
+    // Bravais modified IOR & dielectric F0
+    let eta_p = sqrt(max((ior * ior) - (sin_td * sin_td), 1.01)) / cos_td;
+    let f0_r = (ior - 1.0) / (ior + 1.0);
+    let f0 = f0_r * f0_r;
+
+    // Marschner longitudinal lobes M_R, M_TT, M_TRT
+    let m_r = hg_gauss_pdf(beta_m, theta_h + (2.0 * alpha));
+    let m_tt = hg_gauss_pdf(0.5 * beta_m, theta_h - alpha);
+    let m_trt = hg_gauss_pdf(2.0 * beta_m, theta_h - (4.0 * alpha));
+
+    // R lobe (uncolored cuticle specular reflection)
+    let f_r = hg_fresnel_schlick(cos_td * cos_half_phi, f0);
+    let n_r = 0.25 * max(cos_half_phi, 0.0);
+    let s_r = vec3f(m_r * f_r * n_r);
+
+    // TT lobe (direct transmission through hair shaft)
+    let h_tt = clamp(cos_half_phi / (1.0 + (1.0 / eta_p)), 0.0, 0.98);
+    let sin_gt = clamp(h_tt / eta_p, 0.0, 0.98);
+    let cos_gt = sqrt(max(1.0 - (sin_gt * sin_gt), 0.02));
+    let path_tt = (2.0 * cos_gt) / cos_td;
+    let att_tt = exp(-sigma_a * path_tt);
+    let f_tt_1 = 1.0 - hg_fresnel_schlick(cos_td * sqrt(max(1.0 - (h_tt * h_tt), 0.02)), f0);
+    let f_tt = f_tt_1 * f_tt_1;
+    let b_ntt = max(0.35 * beta_n, 0.14);
+    let d_phi_tt = HAIR_PI - phi;
+    let n_tt = (1.0 / (HAIR_TAU * b_ntt)) * exp(-(d_phi_tt * d_phi_tt) / (2.0 * b_ntt * b_ntt));
+    let s_tt = att_tt * (m_tt * f_tt * n_tt);
+
+    // TRT lobe (colored secondary internal reflection + caustic glint)
+    let path_trt = (4.0 * 0.78) / cos_td;
+    let att_trt = exp(-sigma_a * path_trt);
+    let f_trt = (1.0 - f0) * (1.0 - f0) * hg_fresnel_schlick(cos_td * 0.5, f0);
+    let n_trt = 0.15915494 + (0.35 * hg_gauss_pdf(max(beta_n, 0.20), phi - 0.65));
+    let s_trt = att_trt * (m_trt * f_trt * n_trt);
+
+    let inv_cos2 = 1.0 / max(cos_td * cos_td, 0.15);
+    let s_direct = (s_r + s_tt + s_trt) * inv_cos2;
+
+    // Zinke Dual-Scattering (global multiple-scattering forward transmittance + local back scatter)
+    let af = ((1.0 - f0) * (1.0 - f0)) * exp(-sigma_a * 1.15);
+    let ab = vec3f(f0) + ((((1.0 - f0) * (1.0 - f0)) * f0) * exp(-sigma_a * 2.3));
+    let psi_global = max(exp(-tau_dsm * (vec3f(1.0) - (af * 0.85))) - vec3f(t_dsm), vec3f(0.0));
+    let vol_density = 1.0 - exp(-tau_total);
+    let m_scatter = 0.25 + (0.75 * hg_gauss_pdf(min(beta_m * 2.2, 0.95), theta_h));
+    let fwd_phase = 0.35 + (0.65 * (0.5 - (0.5 * cos_phi)));
+    let back_phase = 0.35 + (0.65 * (0.5 + (0.5 * cos_phi)));
+    let local_bounce = ((ab * 0.65) + ((af * af) * 0.35)) * vol_density;
+    let dual_rgb = (((psi_global * af) * fwd_phase) + ((local_bounce * (t_dsm * back_phase * back_gain)))) * (m_scatter * dual_gain);
+
+    let light_rad = mat_params.light_color_ambient.xyz * mat_params.light_dir_intensity.w;
+    let direct_rad = (light_rad * s_direct) * t_dsm;
+    let dual_rad = light_rad * dual_rgb;
+    let amb_rad = (vec3f(0.15) + (af * 0.85)) * (mat_params.light_color_ambient.w * (0.30 + (0.70 * t_dsm)));
+    let total_rgb = direct_rad + dual_rad + amb_rad;
+
+    let luma_w = vec3f(0.2126, 0.7152, 0.0722);
+    let r_luma = dot(s_r * inv_cos2, luma_w) * mat_params.light_dir_intensity.w;
+    let tt_luma = dot(s_tt * inv_cos2, luma_w) * mat_params.light_dir_intensity.w;
+    let ds_luma = dot(dual_rad, luma_w);
+
+    shaded_out[idx] = HairShadedSample(
+        vec4f(total_rgb, t_dsm),
+        vec4f(r_luma, tt_luma, ds_luma, tau_dsm),
+    );
+}
+"#

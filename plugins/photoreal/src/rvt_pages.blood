@@ -1,0 +1,472 @@
+/// `RvtPagePool`: which pages of the ground are in memory.
+namespace pe_photoreal
+
+// ---------------------------------------------------------------------------
+// 4. O(1) LRU Physical Page Pool & Mipmapped Page Table (`RvtPagePool`)
+// ---------------------------------------------------------------------------
+
+/// Metadata for one physical `136 x 136` page slot (`48 B < 104 B`).
+@derive(Copy, Eq, Show)
+pub struct RvtPhysicalSlot {
+    pub phys_x: u32
+    pub phys_y: u32
+    pub occupied: bool = false
+    pub pinned: bool = false
+    pub dirty: bool = false
+    pub queued: bool = false
+    pub vpage_x: u32 = 0u32
+    pub vpage_y: u32 = 0u32
+    pub mip: u32 = 0u32
+    pub flat_pt_idx: u32 = RVT_NONE_SLOT
+    pub last_used_frame: u64 = 0u64
+    pub lru_prev: u32 = RVT_NONE_SLOT
+    pub lru_next: u32 = RVT_NONE_SLOT
+}
+
+@derive(Copy, Eq, Show)
+priv struct RvtDirtyRect {
+    pub dirty: bool = false
+    pub min_x: u32 = 0u32
+    pub min_y: u32 = 0u32
+    pub max_x: u32 = 0u32
+    pub max_y: u32 = 0u32
+}
+
+/// CPU-side O(1) LRU physical page pool and full mipmapped indirection table mirror.
+/// Maintains exact coarse-mip fallback entries so shaders resolve any world coordinate in O(1).
+pub struct RvtPagePool {
+    pub cfg: RvtConfig
+    pub page_table_res: u32
+    pub mip_count: u32
+    pub capacity: u32
+    pub mip_offsets: [u32; 10]
+    pub mip_sides: [u32; 10]
+    pub total_pt_entries: u32
+    /// Direct physical slot index (`0..cap-1` or `RVT_NONE_SLOT`) for each virtual `(vx, vy, mip)`.
+    pub resident_slot: Vec<u32>
+    /// Resolved `FMT_R32UINT` page table words (including coarse-mip fallback) mirrored to GPU.
+    pub pte_words: Vec<u32>
+    pub slots: Vec<RvtPhysicalSlot>
+    pub free_stack: Vec<u32>
+    pub lru_head: u32 = RVT_NONE_SLOT
+    pub lru_tail: u32 = RVT_NONE_SLOT
+    pub resident_count: u32 = 0u32
+    pub peak_resident_count: u32 = 0u32
+    pub pending_bake_slots: Vec<u32>
+    dirty_rects: [RvtDirtyRect; 10]
+    pub total_hits: u64 = 0u64
+    pub total_misses: u64 = 0u64
+    pub total_evictions: u64 = 0u64
+    pub total_bakes: u64 = 0u64
+}
+
+pub fn RvtPagePool.new(raw_cfg: RvtConfig) -> RvtPagePool {
+    let cfg = raw_cfg.clamped()
+    let pt_res = cfg.page_table_res()
+    let mips = cfg.mip_count()
+    let cap = cfg.phys_capacity()
+
+    let mip_offsets: [u32; 10] = [0u32; 10]
+    let mip_sides: [u32; 10] = [1u32; 10]
+    let cursor = 0u32
+    for m in 0u32..mips {
+        let side = std.num.max(pt_res >> m, 1u32)
+        mip_offsets[m.to_u64()] = cursor
+        mip_sides[m.to_u64()] = side
+        cursor += side * side
+    }
+
+    let slots = Vec.with_capacity<RvtPhysicalSlot>(cap.to_u64())
+    let free_stack = Vec.with_capacity<u32>(cap.to_u64())
+    for i in 0u32..cap {
+        slots.push(RvtPhysicalSlot {
+            phys_x: i % cfg.phys_pages_x
+            phys_y: i / cfg.phys_pages_x
+        })
+    }
+    let idx = cap
+    while idx > 0u32 {
+        idx -= 1u32
+        free_stack.push(idx)
+    }
+
+    let dirty_rects: [RvtDirtyRect; 10] = [RvtDirtyRect {}; 10]
+    RvtPagePool {
+        cfg
+        page_table_res: pt_res
+        mip_count: mips
+        capacity: cap
+        mip_offsets
+        mip_sides
+        total_pt_entries: cursor
+        resident_slot: Vec.filled<u32>(cursor.to_u64(), RVT_NONE_SLOT)
+        pte_words: Vec.filled<u32>(cursor.to_u64(), 0u32)
+        slots: move slots
+        free_stack: move free_stack
+        pending_bake_slots: Vec.with_capacity<u32>(cfg.max_bakes_per_frame.to_u64())
+        dirty_rects
+    }
+}
+
+@inline
+pub fn RvtPagePool.flat_index(p: view RvtPagePool, vx: u32, vy: u32, mip: u32) -> Option<u32> {
+    if mip >= p.mip_count { return .None }
+    let side = p.mip_sides[mip.to_u64()]
+    if vx >= side || vy >= side { return .None }
+    .Some(p.mip_offsets[mip.to_u64()] + vy * side + vx)
+}
+
+priv fn RvtPagePool.mark_dirty_texel(mut p: RvtPagePool, mip: u32, vx: u32, vy: u32) {
+    let m = mip.to_u64()
+    if !p.dirty_rects[m].dirty {
+        p.dirty_rects[m] = RvtDirtyRect { dirty: true, min_x: vx, min_y: vy, max_x: vx, max_y: vy }
+    } else {
+        if vx < p.dirty_rects[m].min_x { p.dirty_rects[m].min_x = vx }
+        if vy < p.dirty_rects[m].min_y { p.dirty_rects[m].min_y = vy }
+        if vx > p.dirty_rects[m].max_x { p.dirty_rects[m].max_x = vx }
+        if vy > p.dirty_rects[m].max_y { p.dirty_rects[m].max_y = vy }
+    }
+}
+
+priv fn RvtPagePool.propagate_fallback(mut p: RvtPagePool, vx: u32, vy: u32, mip: u32, fallback_pte: u32) {
+    // Non-recursive iterative top-down propagation over descendants of `(vx, vy, mip)`.
+    let .Some(root_idx) = p.flat_index(vx, vy, mip) else { return }
+    if p.pte_words[root_idx.to_u64()] != fallback_pte {
+        p.pte_words[root_idx.to_u64()] = fallback_pte
+        p.mark_dirty_texel(mip, vx, vy)
+    }
+    if mip == 0u32 { return }
+    let child_pte = fallback_pte & ~RVT_PTE_EXACT
+    let cur_mip = mip
+    while cur_mip > 0u32 {
+        cur_mip -= 1u32
+        let shift = mip - cur_mip
+        let span = 1u32 << shift
+        let x0 = vx << shift
+        let y0 = vy << shift
+        let side = p.mip_sides[cur_mip.to_u64()]
+        let base = p.mip_offsets[cur_mip.to_u64()]
+        for dy in 0u32..span {
+            let cy = y0 + dy
+            if cy >= side { continue }
+            for dx in 0u32..span {
+                let cx = x0 + dx
+                if cx >= side { continue }
+                let cidx = (base + cy * side + cx).to_u64()
+                if p.resident_slot[cidx] != RVT_NONE_SLOT {
+                    // Direct resident child overrides any coarser ancestor.
+                    continue
+                }
+                // Pull from immediate parent in case an intermediate level is directly resident.
+                let pmip = cur_mip + 1u32
+                let pside = p.mip_sides[pmip.to_u64()]
+                let pbase = p.mip_offsets[pmip.to_u64()]
+                let pidx = (pbase + (cy >> 1u32) * pside + (cx >> 1u32)).to_u64()
+                let desired = if pmip == mip { child_pte } else { p.pte_words[pidx] & ~RVT_PTE_EXACT }
+                if p.pte_words[cidx] != desired {
+                    p.pte_words[cidx] = desired
+                    p.mark_dirty_texel(cur_mip, cx, cy)
+                }
+            }
+        }
+    }
+}
+
+priv fn RvtPagePool.lru_unlink(mut p: RvtPagePool, slot_idx: u32) {
+    let prev = p.slots[slot_idx.to_u64()].lru_prev
+    let next = p.slots[slot_idx.to_u64()].lru_next
+    if prev != RVT_NONE_SLOT {
+        p.slots[prev.to_u64()].lru_next = next
+    } else if p.lru_head == slot_idx {
+        p.lru_head = next
+    }
+    if next != RVT_NONE_SLOT {
+        p.slots[next.to_u64()].lru_prev = prev
+    } else if p.lru_tail == slot_idx {
+        p.lru_tail = prev
+    }
+    p.slots[slot_idx.to_u64()].lru_prev = RVT_NONE_SLOT
+    p.slots[slot_idx.to_u64()].lru_next = RVT_NONE_SLOT
+}
+
+priv fn RvtPagePool.lru_push_front(mut p: RvtPagePool, slot_idx: u32) {
+    let old_head = p.lru_head
+    p.slots[slot_idx.to_u64()].lru_prev = RVT_NONE_SLOT
+    p.slots[slot_idx.to_u64()].lru_next = old_head
+    if old_head != RVT_NONE_SLOT {
+        p.slots[old_head.to_u64()].lru_prev = slot_idx
+    } else {
+        p.lru_tail = slot_idx
+    }
+    p.lru_head = slot_idx
+}
+
+/// Marks a resident physical slot as most-recently-used in O(1).
+pub fn RvtPagePool.touch(mut p: RvtPagePool, slot_idx: u32, frame: u64) {
+    if slot_idx >= p.capacity { return }
+    p.slots[slot_idx.to_u64()].last_used_frame = frame
+    if p.lru_head == slot_idx { return }
+    p.lru_unlink(slot_idx)
+    p.lru_push_front(slot_idx)
+}
+
+/// Converts a world-space `(x, z)` coordinate into the virtual page `(vx, vy)` at `mip`.
+pub fn RvtPagePool.world_to_vpage(p: view RvtPagePool, world_x: f32, world_z: f32, mip: u32) -> (u32, u32) {
+    let m = std.num.min(mip, p.mip_count - 1u32)
+    let side = p.mip_sides[m.to_u64()]
+    let u = pe_math.f32_clamp((world_x - p.cfg.world_origin_x) / p.cfg.world_size_x, 0.0f32, 0.999999f32)
+    let v = pe_math.f32_clamp((world_z - p.cfg.world_origin_z) / p.cfg.world_size_z, 0.0f32, 0.999999f32)
+    let vx = std.num.min(std.f32.floor(u * side.to_f32()).to_u32(), side - 1u32)
+    let vy = std.num.min(std.f32.floor(v * side.to_f32()).to_u32(), side - 1u32)
+    (vx, vy)
+}
+
+/// Computes the world-space rectangle `(min_x, min_z, size_x, size_z)` of virtual page `(vx, vy, mip)`.
+pub fn RvtPagePool.vpage_world_rect(p: view RvtPagePool, vx: u32, vy: u32, mip: u32) -> (f32, f32, f32, f32) {
+    let m = std.num.min(mip, p.mip_count - 1u32)
+    let side_f = p.mip_sides[m.to_u64()].to_f32()
+    let tw = p.cfg.world_size_x / side_f
+    let th = p.cfg.world_size_z / side_f
+    (p.cfg.world_origin_x + vx.to_f32() * tw, p.cfg.world_origin_z + vy.to_f32() * th, tw, th)
+}
+
+/// Ensures the coarsest `1 x 1` root page (`mip = mip_count - 1`) is resident and pinned so
+/// every virtual lookup has a valid coarse fallback.
+pub fn RvtPagePool.pin_root_page(mut p: RvtPagePool, frame: u64) -> Option<u32> {
+    let root_mip = p.mip_count - 1u32
+    let .Some(root_idx) = p.flat_index(0u32, 0u32, root_mip) else { return .None }
+    let existing = p.resident_slot[root_idx.to_u64()]
+    if existing != RVT_NONE_SLOT {
+        p.slots[existing.to_u64()].pinned = true
+        p.touch(existing, frame)
+        return .Some(existing)
+    }
+    let res = p.request_single(0u32, 0u32, root_mip, frame, true, false)
+    let slot = p.resident_slot[root_idx.to_u64()]
+    if slot != RVT_NONE_SLOT {
+        let _ = res
+        return .Some(slot)
+    }
+    .None
+}
+
+/// Marks all resident physical pages overlapping world rectangle `[min_x, max_x] x [min_z, max_z]`
+/// as dirty so they are re-baked cleanly under the per-frame budget (e.g. when VT decals change).
+pub fn RvtPagePool.invalidate_world_rect(
+    mut p: RvtPagePool,
+    min_x: f32,
+    min_z: f32,
+    max_x: f32,
+    max_z: f32,
+) -> u32 {
+    let invalidated = 0u32
+    for si in 0u64..p.slots.len() {
+        let s = p.slots[si]
+        if !s.occupied { continue }
+        let (tx, tz, tw, th) = p.vpage_world_rect(s.vpage_x, s.vpage_y, s.mip)
+        // Expand by 4-texel border margin so decals near a page border also re-bake neighbors.
+        let bx = tw * (RVT_PAGE_BORDER.to_f32() / RVT_PAGE_SIZE.to_f32())
+        let bz = th * (RVT_PAGE_BORDER.to_f32() / RVT_PAGE_SIZE.to_f32())
+        if max_x >= tx - bx && min_x <= tx + tw + bx && max_z >= tz - bz && min_z <= tz + th + bz {
+            p.slots[si].dirty = true
+            invalidated += 1u32
+        }
+    }
+    invalidated
+}
+
+/// Marks every currently resident physical page dirty (e.g. after changing terrain splat layers).
+pub fn RvtPagePool.invalidate_all_resident(mut p: RvtPagePool) -> u32 {
+    let count = 0u32
+    for si in 0u64..p.slots.len() {
+        if p.slots[si].occupied {
+            p.slots[si].dirty = true
+            count += 1u32
+        }
+    }
+    count
+}
+
+priv fn RvtPagePool.enqueue_slot_for_bake(mut p: RvtPagePool, slot_idx: u32) -> bool {
+    if p.slots[slot_idx.to_u64()].queued { return false }
+    if p.pending_bake_slots.len().to_u32() >= p.cfg.max_bakes_per_frame { return false }
+    p.slots[slot_idx.to_u64()].queued = true
+    p.pending_bake_slots.push(slot_idx)
+    true
+}
+
+priv fn RvtPagePool.find_eviction_victim(p: view RvtPagePool, frame: u64, allow_same_frame: bool) -> u32 {
+    let cand = p.lru_tail
+    while cand != RVT_NONE_SLOT {
+        let s = p.slots[cand.to_u64()]
+        if !s.pinned && (allow_same_frame || s.last_used_frame < frame) {
+            return cand
+        }
+        cand = s.lru_prev
+    }
+    RVT_NONE_SLOT
+}
+
+priv fn RvtPagePool.evict_slot(mut p: RvtPagePool, slot_idx: u32) {
+    let victim = p.slots[slot_idx.to_u64()]
+    if !victim.occupied { return }
+    let old_idx = victim.flat_pt_idx
+    if old_idx != RVT_NONE_SLOT {
+        p.resident_slot[old_idx.to_u64()] = RVT_NONE_SLOT
+        let parent_pte = if victim.mip + 1u32 < p.mip_count {
+            let pm = victim.mip + 1u32
+            match p.flat_index(victim.vpage_x >> 1u32, victim.vpage_y >> 1u32, pm) {
+                .Some(pidx) => p.pte_words[pidx.to_u64()] & ~RVT_PTE_EXACT
+                .None => 0u32
+            }
+        } else {
+            0u32
+        }
+        p.propagate_fallback(victim.vpage_x, victim.vpage_y, victim.mip, parent_pte)
+    }
+    p.lru_unlink(slot_idx)
+    p.slots[slot_idx.to_u64()].occupied = false
+    p.slots[slot_idx.to_u64()].dirty = false
+    p.slots[slot_idx.to_u64()].queued = false
+    p.slots[slot_idx.to_u64()].flat_pt_idx = RVT_NONE_SLOT
+    p.resident_count -= 1u32
+    p.total_evictions += 1u64
+}
+
+priv fn RvtPagePool.request_single(
+    mut p: RvtPagePool,
+    vx: u32,
+    vy: u32,
+    mip: u32,
+    frame: u64,
+    pin: bool,
+    respect_budget: bool,
+) -> (bool, bool, bool, bool) {
+    // Returns `(was_hit, was_evicted, was_queued_bake, was_deferred)`.
+    let .Some(fidx) = p.flat_index(vx, vy, mip) else { return (false, false, false, false) }
+    let cur = p.resident_slot[fidx.to_u64()]
+    if cur != RVT_NONE_SLOT {
+        p.touch(cur, frame)
+        if pin { p.slots[cur.to_u64()].pinned = true }
+        p.total_hits += 1u64
+        if p.slots[cur.to_u64()].dirty {
+            if !respect_budget || p.pending_bake_slots.len().to_u32() < p.cfg.max_bakes_per_frame {
+                let q = p.enqueue_slot_for_bake(cur)
+                return (true, false, q, false)
+            }
+            return (true, false, false, true)
+        }
+        return (true, false, false, false)
+    }
+
+    p.total_misses += 1u64
+    if respect_budget && p.pending_bake_slots.len().to_u32() >= p.cfg.max_bakes_per_frame {
+        return (false, false, false, true)
+    }
+
+    let slot_idx = RVT_NONE_SLOT
+    let evicted = false
+    if !p.free_stack.is_empty() {
+        slot_idx = p.free_stack.pop() catch { NotFound => RVT_NONE_SLOT }
+    } else {
+        let victim = p.find_eviction_victim(frame, false)
+        if victim == RVT_NONE_SLOT {
+            return (false, false, false, false)
+        }
+        p.evict_slot(victim)
+        slot_idx = victim
+        evicted = true
+    }
+
+    if slot_idx == RVT_NONE_SLOT { return (false, false, false, false) }
+    let sx = p.slots[slot_idx.to_u64()].phys_x
+    let sy = p.slots[slot_idx.to_u64()].phys_y
+    p.slots[slot_idx.to_u64()].occupied = true
+    p.slots[slot_idx.to_u64()].pinned = pin
+    p.slots[slot_idx.to_u64()].dirty = true
+    p.slots[slot_idx.to_u64()].queued = false
+    p.slots[slot_idx.to_u64()].vpage_x = vx
+    p.slots[slot_idx.to_u64()].vpage_y = vy
+    p.slots[slot_idx.to_u64()].mip = mip
+    p.slots[slot_idx.to_u64()].flat_pt_idx = fidx
+    p.slots[slot_idx.to_u64()].last_used_frame = frame
+    p.lru_push_front(slot_idx)
+    p.resident_slot[fidx.to_u64()] = slot_idx
+    p.resident_count += 1u32
+    if p.resident_count > p.peak_resident_count { p.peak_resident_count = p.resident_count }
+
+    let exact_pte = rvt_pack_pte(sx, sy, mip, true)
+    p.propagate_fallback(vx, vy, mip, exact_pte)
+    let queued = p.enqueue_slot_for_bake(slot_idx)
+    (false, evicted, queued, false)
+}
+
+/// Processes a batch of virtual page requests through the O(1) LRU allocator, respecting
+/// `cfg.max_bakes_per_frame` so GPU bake cost never spikes.
+pub fn RvtPagePool.update_demand(
+    mut p: RvtPagePool,
+    requests: [RvtPageRequest],
+    frame: u64,
+) -> RvtDemandResult {
+    let out = RvtDemandResult {}
+    // Also re-queue any previously invalidated resident pages up to budget.
+    for si in 0u64..p.slots.len() {
+        if p.pending_bake_slots.len().to_u32() >= p.cfg.max_bakes_per_frame { break }
+        if p.slots[si].occupied && p.slots[si].dirty && !p.slots[si].queued {
+            if p.enqueue_slot_for_bake(si.to_u32()) {
+                out.queued_bakes += 1u32
+                out.dirty_re_bakes += 1u32
+            }
+        }
+    }
+
+    for i in 0u64..requests.len() {
+        let req = requests[i]
+        if req.mip >= p.mip_count { continue }
+        let side = p.mip_sides[req.mip.to_u64()]
+        if req.vpage_x >= side || req.vpage_y >= side { continue }
+        out.processed += 1u32
+        let (hit, ev, q, deferred) = p.request_single(req.vpage_x, req.vpage_y, req.mip, frame, false, true)
+        if hit {
+            out.hits += 1u32
+            if q {
+                out.queued_bakes += 1u32
+                out.dirty_re_bakes += 1u32
+            } else if deferred {
+                out.deferred_by_budget += 1u32
+            }
+        } else if deferred {
+            out.deferred_by_budget += 1u32
+        } else if q {
+            out.allocated += 1u32
+            out.queued_bakes += 1u32
+            if ev { out.evicted += 1u32 }
+        } else {
+            out.skipped_in_use += 1u32
+        }
+    }
+    out
+}
+
+/// Drains the queued physical slots into GPU `RvtBakeJobGpu` descriptors and clears their dirty flags.
+pub fn RvtPagePool.take_bake_jobs(mut p: RvtPagePool) -> Vec<RvtBakeJobGpu> {
+    let n = p.pending_bake_slots.len()
+    let jobs = Vec.with_capacity<RvtBakeJobGpu>(n)
+    for i in 0u64..n {
+        let si = p.pending_bake_slots[i].to_u64()
+        let s = p.slots[si]
+        if !s.occupied { continue }
+        let (tx, tz, tw, th) = p.vpage_world_rect(s.vpage_x, s.vpage_y, s.mip)
+        jobs.push(RvtBakeJobGpu {
+            phys_vpage: u32x4(s.phys_x, s.phys_y, s.vpage_x, s.vpage_y)
+            mip_counts: u32x4(s.mip, p.mip_sides[s.mip.to_u64()], 0u32, 0u32)
+            world_tile: f32x4(tx, tz, tw, th)
+            layer_mask: u32x4(0xffff_ffffu32, 0xffff_ffffu32, 0u32, 0u32)
+        })
+        p.slots[si].dirty = false
+        p.slots[si].queued = false
+        p.total_bakes += 1u64
+    }
+    p.pending_bake_slots.clear()
+    jobs
+}

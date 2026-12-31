@@ -1,0 +1,477 @@
+/// Reading a tree from JSON and checking its links.
+namespace pe_npc
+
+// ============================================================================
+// JSON Schema Loader, Iterative Flattening Compiler & Strict Validation
+// ============================================================================
+
+priv fn parse_task_json(v: std.json.Value, mut conditions: Vec<TreeCondition>) -> TreeTask fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("stateTree task expects object") }
+    let name: str = "task"
+    let kind_opt: Option<TaskKind> = .None
+    let t = TreeTask.default("task", .EmitIntent)
+    let has_explicit_phase = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "name" { name = json_as_str(val, k)? }
+        else if k == "kind" { kind_opt = .Some(TaskKind.from_str(json_as_str(val, k)?)?) }
+        else if k == "onEnter" { t.on_enter = json_as_bool(val, k)?; has_explicit_phase = true }
+        else if k == "onTick" { t.on_tick = json_as_bool(val, k)?; has_explicit_phase = true }
+        else if k == "onExit" { t.on_exit = json_as_bool(val, k)?; has_explicit_phase = true }
+        else if k == "action" { t.action = json_as_str(val, k)? }
+        else if k == "target" { match val { .Null => { t.target = .None }, _ => { t.target = .Some(json_as_str(val, k)?) } } }
+        else if k == "priority" { t.priority = json_as_i32(val, k)? }
+        else if k == "durationTicks" || k == "duration" { t.duration_ticks = json_as_u32(val, k)? }
+        else if k == "key" || k == "blackboardKey" { match val { .Null => { t.blackboard_key = .None }, _ => { t.blackboard_key = .Some(json_as_str(val, k)?) } } }
+        else if k == "value" || k == "blackboardValue" { match val { .Null => { t.blackboard_val = .None }, _ => { t.blackboard_val = .Some(CondVal.from_json(val)) } } }
+        else if k == "tag" || k == "blackboardTag" { match val { .Null => { t.blackboard_tag = .None }, _ => { t.blackboard_tag = .Some(json_as_str(val, k)?) } } }
+        else if k == "condition" {
+            if conditions.len() >= MAX_STATETREE_CONDITIONS { fail npc_err("stateTree exceeds max conditions") }
+            let idx = conditions.len().to_u32()
+            conditions.push(TreeCondition.from_json(val)?)
+            t.cond_idx = idx
+        }
+        else if k == "failOnFalse" { t.fail_on_false = json_as_bool(val, k)? }
+        else if k == "payload" { match val { .Null => { t.payload_json = .None }, _ => { t.payload_json = .Some(std.text.show(val)) } } }
+        else { fail npc_err("unknown stateTree task field '${k}'") }
+    }
+    let .Some(kind) = kind_opt else { fail npc_err("stateTree task missing kind") }
+    t.name = name
+    t.kind = kind
+    if t.action == "task" { t.action = t.name.clone() }
+    if !has_explicit_phase {
+        match kind {
+            .Delay | .CheckCondition => { t.on_enter = false; t.on_tick = true; t.on_exit = false }
+            .EmitIntent | .WriteBlackboard | .ClaimSmartSlot => { t.on_enter = true; t.on_tick = false; t.on_exit = false }
+        }
+    }
+    t
+}
+
+priv fn parse_transition_json(
+    v: std.json.Value,
+    authored_index: u32,
+    mut conditions: Vec<TreeCondition>,
+) -> TreeTransition fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("stateTree transition expects object") }
+    let trigger = TransitionTrigger.OnTick
+    let event: Option<str> = .None
+    let target_opt: Option<str> = .None
+    let priority = 0i32
+    let interrupt = false
+    let cooldown_ticks = 0u32
+    let reason: Option<str> = .None
+    let cond_start = conditions.len().to_u32()
+    let cond_len = 0u16
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "trigger" { trigger = TransitionTrigger.from_str(json_as_str(val, k)?)? }
+        else if k == "event" { match val { .Null => { event = .None }, _ => { event = .Some(json_as_str(val, k)?) } } }
+        else if k == "to" || k == "target" { target_opt = .Some(json_as_str(val, k)?) }
+        else if k == "priority" { priority = json_as_i32(val, k)? }
+        else if k == "interrupt" { interrupt = json_as_bool(val, k)? }
+        else if k == "cooldownTicks" || k == "cooldown" { cooldown_ticks = json_as_u32(val, k)? }
+        else if k == "reason" { match val { .Null => { reason = .None }, _ => { reason = .Some(json_as_str(val, k)?) } } }
+        else if k == "when" || k == "conditions" {
+            let .List { items } = val else { fail npc_err("stateTree transition.when expects array") }
+            if conditions.len() + items.len() > MAX_STATETREE_CONDITIONS {
+                fail npc_err("stateTree exceeds max conditions")
+            }
+            cond_start = conditions.len().to_u32()
+            for j in 0u64..items.len() { conditions.push(TreeCondition.from_json(items[j])?) }
+            cond_len = items.len().to_u16()
+        }
+        else { fail npc_err("unknown stateTree transition field '${k}'") }
+    }
+    let .Some(target_name) = target_opt else { fail npc_err("stateTree transition missing target/to") }
+    if trigger is .OnEvent && (event is .None) {
+        fail npc_err("stateTree onEvent transition requires event name")
+    }
+    TreeTransition {
+        trigger, event: move event, target_name, target: STATETREE_NONE,
+        priority, cond_start, cond_len, interrupt, cooldown_ticks, reason: move reason, authored_index,
+    }
+}
+
+priv struct PendingNodeBuild {
+    json_val: std.json.Value
+    parent_idx: u16
+    depth: u8
+    is_subtree_root: bool
+    subtree_key: Option<str>
+}
+
+priv fn sort_transitions_slice(mut transitions: Vec<TreeTransition>, start: u64, count: u64) {
+    if count <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < count {
+        let j = i
+        while j > 0u64 {
+            let a = transitions[start + j - 1u64]
+            let b = transitions[start + j]
+            let swap_needed = b.priority > a.priority || (b.priority == a.priority && b.authored_index < a.authored_index)
+            if !swap_needed { break }
+            transitions.swap(start + j - 1u64, start + j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Parses and compiles a hierarchical JSON StateTree into flat cache-friendly index storage.
+/// Uses an iterative worklist (zero stack recursion!) and validates all targets, linked subtrees,
+/// depth bounds (<= 8), and linked subtree acyclicity.
+pub fn StateTree.from_json(v: std.json.Value) -> StateTree fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("stateTree expects JSON object") }
+    let tree_id: str = "statetree"
+    let root_val_opt: Option<std.json.Value> = .None
+    let evaluators = Vec.new<TreeEvaluator>()
+    let subtree_keys = Vec.new<str>()
+    let subtree_vals = Vec.new<std.json.Value>()
+
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "id" || k == "name" { tree_id = json_as_str(val, k)? }
+        else if k == "root" { root_val_opt = .Some(val.clone()) }
+        else if k == "evaluators" {
+            let .List { items } = val else { fail npc_err("stateTree.evaluators expects array") }
+            if items.len() > MAX_STATETREE_EVALUATORS { fail npc_err("stateTree exceeds max evaluators") }
+            for j in 0u64..items.len() { evaluators.push(TreeEvaluator.from_json(items[j])?) }
+        }
+        else if k == "subtrees" {
+            let .Object { keys: sk, values: sv } = val else { fail npc_err("stateTree.subtrees expects object") }
+            for j in 0u64..sk.len() {
+                subtree_keys.push(sk[j].clone())
+                subtree_vals.push(sv[j].clone())
+            }
+        }
+        else { fail npc_err("unknown stateTree field '${k}'") }
+    }
+    let .Some(root_val) = root_val_opt else { fail npc_err("stateTree missing root node") }
+
+    let nodes = Vec.new<StateNode>()
+    let transitions = Vec.new<TreeTransition>()
+    let conditions = Vec.new<TreeCondition>()
+    let tasks = Vec.new<TreeTask>()
+    let score_terms = Vec.new<ScoreTerm>()
+    let node_index = pe_codec.SortedMap.new<u16>()
+    let subtree_roots = pe_codec.SortedMap.new<u16>()
+
+    // Iterative worklist (LIFO stack so pre-order index layout stays cache-friendly!)
+    let stack = Vec.new<PendingNodeBuild>()
+    // Push subtrees first (popped after main tree), in reverse order
+    let si = subtree_keys.len()
+    while si > 0u64 {
+        si -= 1u64
+        stack.push(PendingNodeBuild {
+            json_val: subtree_vals[si].clone(), parent_idx: STATETREE_NONE, depth: 0u8,
+            is_subtree_root: true, subtree_key: .Some(subtree_keys[si].clone()),
+        })
+    }
+    stack.push(PendingNodeBuild {
+        json_val: move root_val, parent_idx: STATETREE_NONE, depth: 0u8,
+        is_subtree_root: false, subtree_key: .None,
+    })
+
+    while !stack.is_empty() {
+        let item = stack.pop() catch { NotFound => break }
+        if item.depth.to_u64() >= STATETREE_MAX_DEPTH {
+            fail npc_err("stateTree exceeds max depth ${STATETREE_MAX_DEPTH}")
+        }
+        if nodes.len() >= MAX_STATETREE_NODES { fail npc_err("stateTree exceeds max states") }
+        let .Object { keys: nk, values: nv } = item.json_val else {
+            fail npc_err("stateTree node expects object")
+        }
+
+        let id_opt: Option<str> = .None
+        let kind = if item.is_subtree_root { StateKind.Subtree } else { StateKind.State }
+        let selection = SelectionBehavior.ChildrenInOrder
+        let linked_name: Option<str> = .None
+        let enter_cond_start = conditions.len().to_u32()
+        let enter_cond_len = 0u16
+        let task_start = tasks.len().to_u32()
+        let task_len = 0u16
+        let trans_start = transitions.len().to_u32()
+        let trans_len = 0u16
+        let score_start = score_terms.len().to_u32()
+        let score_len = 0u16
+        let min_ticks = 0u32
+        let timeout_ticks = 0u32
+        let cooldown_ticks = 0u32
+        let priority = 0i32
+        let interruptible = true
+        let utility_base = 0.0f32
+        let utility_stay_bonus = 0.0f32
+        let tag: Option<str> = .None
+        let data_json: Option<str> = .None
+        let child_vals = Vec.new<std.json.Value>()
+
+        for i in 0u64..nk.len() {
+            let k = nk[i]; let val = nv[i]
+            if k == "id" || k == "name" { id_opt = .Some(json_as_str(val, k)?) }
+            else if k == "kind" { kind = StateKind.from_str(json_as_str(val, k)?)? }
+            else if k == "selection" { selection = SelectionBehavior.from_str(json_as_str(val, k)?)? }
+            else if k == "linkedSubtree" || k == "subtree" {
+                match val { .Null => { linked_name = .None }, _ => { linked_name = .Some(json_as_str(val, k)?) } }
+            }
+            else if k == "enterConditions" || k == "when" {
+                let .List { items } = val else { fail npc_err("stateTree enterConditions expects array") }
+                if conditions.len() + items.len() > MAX_STATETREE_CONDITIONS { fail npc_err("stateTree exceeds max conditions") }
+                enter_cond_start = conditions.len().to_u32()
+                for j in 0u64..items.len() { conditions.push(TreeCondition.from_json(items[j])?) }
+                enter_cond_len = items.len().to_u16()
+            }
+            else if k == "tasks" {
+                let .List { items } = val else { fail npc_err("stateTree tasks expects array") }
+                if tasks.len() + items.len() > MAX_STATETREE_TASKS { fail npc_err("stateTree exceeds max tasks") }
+                task_start = tasks.len().to_u32()
+                for j in 0u64..items.len() { tasks.push(parse_task_json(items[j], mut conditions)?) }
+                task_len = items.len().to_u16()
+            }
+            else if k == "transitions" {
+                let .List { items } = val else { fail npc_err("stateTree transitions expects array") }
+                if transitions.len() + items.len() > MAX_STATETREE_TRANSITIONS { fail npc_err("stateTree exceeds max transitions") }
+                trans_start = transitions.len().to_u32()
+                for j in 0u64..items.len() {
+                    transitions.push(parse_transition_json(items[j], j.to_u32(), mut conditions)?)
+                }
+                trans_len = items.len().to_u16()
+                sort_transitions_slice(mut transitions, trans_start.to_u64(), trans_len.to_u64())
+            }
+            else if k == "score" {
+                let .List { items } = val else { fail npc_err("stateTree score expects array") }
+                score_start = score_terms.len().to_u32()
+                for j in 0u64..items.len() { score_terms.push(ScoreTerm.from_json(items[j])?) }
+                score_len = items.len().to_u16()
+            }
+            else if k == "minTicks" { min_ticks = json_as_u32(val, k)? }
+            else if k == "timeoutTicks" || k == "timeout" { timeout_ticks = json_as_u32(val, k)? }
+            else if k == "cooldownTicks" || k == "cooldown" { cooldown_ticks = json_as_u32(val, k)? }
+            else if k == "priority" { priority = json_as_i32(val, k)? }
+            else if k == "interruptible" { interruptible = json_as_bool(val, k)? }
+            else if k == "baseScore" || k == "utilityBase" { utility_base = json_as_f32(val, k)? }
+            else if k == "stayBonus" || k == "utilityStayBonus" { utility_stay_bonus = json_as_f32(val, k)? }
+            else if k == "tag" { match val { .Null => { tag = .None }, _ => { tag = .Some(json_as_str(val, k)?) } } }
+            else if k == "data" { match val { .Null => { data_json = .None }, _ => { data_json = .Some(std.text.show(val)) } } }
+            else if k == "children" {
+                let .List { items } = val else { fail npc_err("stateTree children expects array") }
+                for j in 0u64..items.len() { child_vals.push(items[j].clone()) }
+            }
+            else { fail npc_err("unknown stateTree node field '${k}'") }
+        }
+
+        let id = match id_opt {
+            .Some(s) => s
+            .None => match item.subtree_key {
+                .Some(sk) => sk.clone()
+                .None => fail npc_err("stateTree node missing id")
+            }
+        }
+        if !valid_npc_name(id) { fail npc_err("invalid stateTree node id '${id}'") }
+        if node_index.contains(id) { fail npc_err("duplicate stateTree node id '${id}'") }
+        if kind is .Linked && (linked_name is .None) {
+            fail npc_err("stateTree linked node '${id}' missing linkedSubtree")
+        }
+
+        let node_idx = nodes.len().to_u16()
+        let _ = node_index.insert(id.clone(), node_idx)
+        if item.subtree_key is .Some(sk) {
+            if subtree_roots.contains(sk) { fail npc_err("duplicate stateTree subtree '${sk}'") }
+            let _ = subtree_roots.insert(sk.clone(), node_idx)
+        }
+
+        // Link into parent's child chain preserving authored order
+        if item.parent_idx != STATETREE_NONE {
+            let pidx = item.parent_idx.to_u64()
+            if nodes[pidx].first_child == STATETREE_NONE {
+                nodes[pidx].first_child = node_idx
+            } else {
+                let cur = nodes[pidx].first_child
+                while nodes[cur.to_u64()].next_sibling != STATETREE_NONE {
+                    cur = nodes[cur.to_u64()].next_sibling
+                }
+                nodes[cur.to_u64()].next_sibling = node_idx
+            }
+            nodes[pidx].child_count += 1u16
+        }
+
+        nodes.push(StateNode {
+            id, kind, selection, parent: item.parent_idx, depth: item.depth,
+            first_child: STATETREE_NONE, next_sibling: STATETREE_NONE, child_count: 0u16,
+            linked_root: STATETREE_NONE, linked_name: move linked_name,
+            enter_cond_start, enter_cond_len, task_start, task_len,
+            trans_start, trans_len, score_start, score_len,
+            min_ticks, timeout_ticks, cooldown_ticks, priority, interruptible,
+            utility_base, utility_stay_bonus, tag: move tag, data_json: move data_json,
+        })
+
+        // Push children in reverse order onto LIFO stack so first child pops first
+        let ci = child_vals.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            stack.push(PendingNodeBuild {
+                json_val: child_vals[ci].clone(), parent_idx: node_idx, depth: item.depth + 1u8,
+                is_subtree_root: false, subtree_key: .None,
+            })
+        }
+    }
+
+    // Resolve linked subtrees, transition targets, and evaluator state indices
+    for i in 0u64..nodes.len() {
+        if nodes[i].linked_name is .Some(lname) {
+            let .Some(sroot) = subtree_roots.get_view(lname) else {
+                fail npc_err("stateTree node '${nodes[i].id}' references unknown linkedSubtree '${lname}'")
+            }
+            nodes[i].linked_root = sroot
+        }
+        if nodes[i].kind is .Group && nodes[i].child_count == 0u16 {
+            fail npc_err("stateTree group '${nodes[i].id}' must have at least one child")
+        }
+    }
+    for i in 0u64..transitions.len() {
+        let tname = transitions[i].target_name
+        let .Some(tidx) = node_index.get_view(tname) else {
+            fail npc_err("stateTree transition targets unknown state '${tname}'")
+        }
+        transitions[i].target = tidx
+    }
+    for i in 0u64..evaluators.len() {
+        if evaluators[i].target_state is .Some(sname) {
+            let .Some(sidx) = node_index.get_view(sname) else {
+                fail npc_err("stateTree evaluator '${evaluators[i].name}' references unknown state '${sname}'")
+            }
+            evaluators[i].target_state_idx = sidx
+        }
+    }
+
+    // Validate no linked subtree cycles and total expanded depth <= STATETREE_MAX_DEPTH
+    let tree = StateTree {
+        id: tree_id, root: 0u16, nodes: move nodes, transitions: move transitions,
+        conditions: move conditions, tasks: move tasks, evaluators: move evaluators,
+        score_terms: move score_terms, node_index: move node_index, subtree_roots: move subtree_roots,
+    }
+    tree.validate_links()?
+    tree
+}
+
+pub fn StateTree.from_json_str(text: str) -> StateTree fails { NpcError } {
+    StateTree.from_json(parse_json_str(text)?)?
+}
+
+/// Iterative DFS validating linked subtree acyclicity & expanded depth <= STATETREE_MAX_DEPTH.
+priv fn StateTree.validate_links(tree: StateTree) fails { NpcError } {
+    let n = tree.nodes.len()
+    if n == 0u64 { fail npc_err("stateTree has no nodes") }
+    // Walk from every Linked node to verify no cycle and bounded depth
+    for i in 0u64..n {
+        if !(tree.nodes[i].kind is .Linked) { continue }
+        let visited = Vec.new<u16>()
+        let cur = i.to_u16()
+        let hops: u64 = 0u64
+        while cur != STATETREE_NONE {
+            for vi in 0u64..visited.len() {
+                if visited[vi] == cur {
+                    fail npc_err("stateTree linkedSubtree cycle detected at '${tree.nodes[cur.to_u64()].id}'")
+                }
+            }
+            visited.push(cur)
+            hops += 1u64
+            if hops >= STATETREE_MAX_DEPTH {
+                fail npc_err("stateTree linkedSubtree nesting exceeds max depth ${STATETREE_MAX_DEPTH}")
+            }
+            let nd = tree.nodes[cur.to_u64()]
+            if nd.kind is .Linked { cur = nd.linked_root } else { break }
+        }
+    }
+    // Check that every reachable node from root including linked subtrees fits in depth <= 8
+    let stk_node = Vec.new<u16>()
+    let stk_depth = Vec.new<u64>()
+    let stk_mask = Vec.new<u64>() // link-visit depth guard
+    stk_node.push(tree.root)
+    stk_depth.push(0u64)
+    stk_mask.push(0u64)
+    while !stk_node.is_empty() {
+        let u = stk_node.pop() catch { NotFound => break }
+        let d = stk_depth.pop() catch { NotFound => break }
+        let lv = stk_mask.pop() catch { NotFound => break }
+        if d >= STATETREE_MAX_DEPTH {
+            fail npc_err("stateTree expanded depth at '${tree.nodes[u.to_u64()].id}' exceeds ${STATETREE_MAX_DEPTH}")
+        }
+        let nd = tree.nodes[u.to_u64()]
+        if nd.kind is .Linked && nd.linked_root != STATETREE_NONE {
+            if lv >= STATETREE_MAX_DEPTH { fail npc_err("stateTree linkedSubtree cycle detected") }
+            stk_node.push(nd.linked_root)
+            stk_depth.push(d + 1u64)
+            stk_mask.push(lv + 1u64)
+        }
+        let ch = nd.first_child
+        while ch != STATETREE_NONE {
+            stk_node.push(ch)
+            stk_depth.push(d + 1u64)
+            stk_mask.push(lv)
+            ch = tree.nodes[ch.to_u64()].next_sibling
+        }
+    }
+}
+
+/// Canonical deterministic BLAKE3 fingerprint of a compiled `StateTree`.
+@deterministic
+pub fn StateTree.fingerprint(tree: StateTree) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(tree.id)
+    h.update_u64_le(tree.nodes.len())
+    for i in 0u64..tree.nodes.len() {
+        let n = tree.nodes[i]
+        h.update_str(n.id)
+        h.update_str(n.kind.name())
+        h.update_str(n.selection.name())
+        h.update_u32_le(n.parent.to_u32())
+        h.update_u32_le(n.linked_root.to_u32())
+        h.update_u32_le(n.min_ticks)
+        h.update_u32_le(n.timeout_ticks)
+        h.update_u32_le(n.cooldown_ticks)
+        h.update_u32_le(n.priority.to_u32())
+        h.update_f32_le(zero_f32(n.utility_base))
+        h.update_f32_le(zero_f32(n.utility_stay_bonus))
+    }
+    h.update_u64_le(tree.transitions.len())
+    for i in 0u64..tree.transitions.len() {
+        let t = tree.transitions[i]
+        h.update_str(t.trigger.name())
+        h.update_u32_le(t.target.to_u32())
+        h.update_u32_le(t.priority.to_u32())
+        h.update_u32_le(t.cond_start)
+        h.update_u32_le(t.cond_len.to_u32())
+        h.update_u32_le(t.cooldown_ticks)
+    }
+    h.update_u64_le(tree.tasks.len())
+    for i in 0u64..tree.tasks.len() {
+        let tk = tree.tasks[i]
+        h.update_str(tk.name)
+        h.update_str(tk.kind.name())
+        h.update_str(tk.action)
+        h.update_u32_le(tk.duration_ticks)
+    }
+    h.update_u64_le(tree.evaluators.len())
+    for i in 0u64..tree.evaluators.len() {
+        let ev = tree.evaluators[i]
+        h.update_str(ev.name)
+        h.update_str(ev.kind.name())
+        h.update_str(ev.output_key)
+    }
+    h.finish_hex()
+}
+
+pub fn StateTree.describe_json(tree: StateTree) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"conditions\":"); out.push_u64(tree.conditions.len())
+    out.push_str(",\"digest\":"); push_json_str(mut out, tree.fingerprint())
+    out.push_str(",\"evaluators\":"); out.push_u64(tree.evaluators.len())
+    out.push_str(",\"id\":"); push_json_str(mut out, tree.id)
+    out.push_str(",\"nodes\":"); out.push_u64(tree.nodes.len())
+    out.push_str(",\"subtrees\":"); out.push_u64(tree.subtree_roots.len())
+    out.push_str(",\"tasks\":"); out.push_u64(tree.tasks.len())
+    out.push_str(",\"transitions\":"); out.push_u64(tree.transitions.len())
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}

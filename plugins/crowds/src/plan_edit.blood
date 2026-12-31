@@ -1,0 +1,512 @@
+/// Changing the walk graph and marking what has to be worked out again.
+namespace pe_crowds
+
+// ============================================================================
+// Graph Mutation, Incremental Dirty-Tile Invalidation & Flow Field Config
+// ============================================================================
+
+@deterministic
+pub fn Planner.compatible(pl: Planner, id: u64, profile: u32) -> bool {
+    if id == 0u64 || id >= pl.alias.len() { return false }
+    let k = pl.alias[id].to_u64()
+    k > 0u64 && k < pl.fields.len() && pl.fields[k].profile == profile
+}
+
+/// Incremental dirty-tile & upstream-subtree invalidation for a single dynamic edge change
+/// on large maps (`n > HIER_NODE_THRESHOLD`). Leaves all unaffected tiles 100% clean.
+@deterministic
+priv fn Planner.invalidate_edge_incremental(mut pl: Planner, k: u64, tick: u32, link: u32, reopen: bool) -> bool {
+    let n = pl.n.to_u64()
+    if n <= HIER_NODE_THRESHOLD.to_u64() || link == 0u32 || link.to_u64() >= pl.edges.len() {
+        return false
+    }
+    if pl.fields[k].status != STATUS_MOVING && !(pl.fields[k].status == STATUS_INVALIDATED && pl.fields[k].inc_dirty) {
+        return false
+    }
+    pl.ensure_hierarchy()
+    if !pl.hier.valid { return false }
+    let tc = pl.hier.tile_count.to_u64()
+    pl.fields[k].ensure_nodes(n)
+    pl.fields[k].ensure_local(n, tc)
+    pl.fields[k].macro_valid = false
+
+    let ed = pl.edges[link.to_u64()]
+    let u = ed.from.to_u64()
+    let v = ed.to.to_u64()
+    if u < 1u64 || u > n || v < 1u64 || v > n { return false }
+
+    if !reopen {
+        // Closed edge: only cells in the settled shortest-path subtree rooted at `u` can change!
+        if pl.fields[k].done[u] == 0u8 || pl.fields[k].link[u] != link {
+            pl.fields[k].revision = pl.revision
+            return true
+        }
+        let bfs = Vec.new<u32>()
+        bfs.push(u.to_u32())
+        pl.fields[k].done[u] = 0u8
+        pl.fields[k].dist[u] = INF
+        pl.fields[k].link[u] = 0u32
+        pl.fields[k].local_done[u] = 0u8
+        pl.fields[k].dirty_nodes.push(u.to_u32())
+        let tu = pl.hier.node_tile[u]
+        if tu != NO_TILE && tu.to_u64() < tc && pl.fields[k].tile_state[tu.to_u64()] != 1u8 {
+            pl.fields[k].tile_state[tu.to_u64()] = 1u8
+            pl.fields[k].dirty_tiles_rebuilt = pl.fields[k].dirty_tiles_rebuilt + 1u32
+        }
+        let head: u64 = 0u64
+        while head < bfs.len() {
+            let x = bfs[head].to_u64()
+            head += 1u64
+            let lk = pl.nodes[x].head
+            while lk != 0u32 {
+                let inc = pl.edges[lk.to_u64()]
+                let j = inc.from.to_u64()
+                if j >= 1u64 && j <= n && pl.fields[k].done[j] != 0u8 && pl.fields[k].link[j] == lk {
+                    pl.fields[k].done[j] = 0u8
+                    pl.fields[k].dist[j] = INF
+                    pl.fields[k].link[j] = 0u32
+                    pl.fields[k].local_done[j] = 0u8
+                    pl.fields[k].dirty_nodes.push(j.to_u32())
+                    let tj = pl.hier.node_tile[j]
+                    if tj != NO_TILE && tj.to_u64() < tc && pl.fields[k].tile_state[tj.to_u64()] != 1u8 {
+                        pl.fields[k].tile_state[tj.to_u64()] = 1u8
+                        pl.fields[k].dirty_tiles_rebuilt = pl.fields[k].dirty_tiles_rebuilt + 1u32
+                    }
+                    bfs.push(j.to_u32())
+                }
+                lk = inc.next
+            }
+        }
+        let was_moving = pl.fields[k].status == STATUS_MOVING
+        pl.fields[k].inc_dirty = true
+        pl.fields[k].heap_valid = false
+        pl.fields[k].status = STATUS_INVALIDATED
+        pl.fields[k].start = tick
+        pl.fields[k].revision = pl.revision
+        pl.fields[k].work = 0u32
+        if was_moving { pl.fields[k].invalidations = pl.fields[k].invalidations + 1u32 }
+        return true
+    }
+
+    // Reopened edge: shortest-path distances can only decrease!
+    let p_radius = pl.fields[k].radius
+    let p_allow = pl.fields[k].allow
+    if ed.width < 2.0f32 * p_radius || (ed.flags & (p_allow ^ U32_MAX)) != 0u32 {
+        pl.fields[k].revision = pl.revision
+        return true
+    }
+    let may_improve = if pl.fields[k].done[v] != 0u8 {
+        let extra = pe_math.f32_min(pl.fields[k].penalty * pl.fields[k].density[v], pl.fields[k].penalty)
+        let change = if pl.fields[k].prior[u] != 0u32 && pl.fields[k].prior[u] != link { pl.fields[k].threshold } else { 0.0f32 }
+        let cand = pl.fields[k].dist[v] + ed.cost + extra + change
+        cand < pl.fields[k].dist[u] || (cand == pl.fields[k].dist[u] && link < pl.fields[k].link[u])
+    } else {
+        pl.fields[k].inc_dirty
+    }
+    if !may_improve {
+        pl.fields[k].revision = pl.revision
+        return true
+    }
+    pl.fields[k].reopen_nodes.push(u.to_u32())
+    let tu = pl.hier.node_tile[u]
+    if tu != NO_TILE && tu.to_u64() < tc && pl.fields[k].tile_state[tu.to_u64()] != 1u8 {
+        pl.fields[k].tile_state[tu.to_u64()] = 1u8
+        pl.fields[k].dirty_tiles_rebuilt = pl.fields[k].dirty_tiles_rebuilt + 1u32
+    }
+    let was_moving = pl.fields[k].status == STATUS_MOVING
+    pl.fields[k].inc_dirty = true
+    pl.fields[k].heap_valid = false
+    pl.fields[k].status = STATUS_INVALIDATED
+    pl.fields[k].start = tick
+    pl.fields[k].revision = pl.revision
+    pl.fields[k].work = 0u32
+    if was_moving { pl.fields[k].invalidations = pl.fields[k].invalidations + 1u32 }
+    true
+}
+
+@deterministic
+pub fn Planner.invalidate(mut pl: Planner, tick: u32, link: u32, reopen: bool) {
+    pl.revision = pl.revision + 1u32
+    let node_count = pl.n.to_u64()
+    if link != 0u32 && pl.hier.valid {
+        pl.hier.macro_dirty = true
+    }
+    for k in 1u64..pl.fields.len() {
+        if pl.fields[k].goal == 0u32 { continue }
+        if link != 0u32 && pl.invalidate_edge_incremental(k, tick, link, reopen) {
+            continue
+        }
+        let uses_link: bool = false
+        if link != 0u32 {
+            for j in 0u64..pl.fields[k].link.len() {
+                if pl.fields[k].link[j] == link { uses_link = true; break }
+            }
+        }
+        if link == 0u32 || reopen || pl.fields[k].status != STATUS_MOVING || uses_link {
+            pl.fields[k].reset(tick, pl.revision, true, node_count)
+        } else {
+            pl.fields[k].revision = pl.revision
+        }
+    }
+}
+
+@deterministic
+pub fn Planner.set_nodes(
+    mut pl: Planner,
+    first: u64,
+    count: u64,
+    points: [[f32; 3]],
+    floors: [u32],
+    tick: u32,
+) -> Ack {
+    if pl.nav.profile != 0u32 { return ack_err(18u32, pl.nav.profile) }
+    if first == 0u64 || count == 0u64 || first + count > pl.max_nodes + 1u64 {
+        return ack_err(6u32, pl.max_nodes.to_u32())
+    }
+    if points.len() < count { return ack_err(4u32, count.to_u32()) }
+    let needed = first + count
+    while pl.nodes.len() < needed { pl.nodes.push(NavNode.default()) }
+    for j in 0u64..count {
+        let fl = if j < floors.len() { floors[j] } else { 0u32 }
+        let prev = pl.nodes[first + j]
+        pl.nodes[first + j] = NavNode { pos: points[j], floor: fl, head: prev.head, valid: 1u32 }
+    }
+    pl.n = u32_max(pl.n, (first + count - 1u64).to_u32())
+    pl.hier.valid = false
+    pl.invalidate(tick, 0u32, false)
+    ack_ok(pl.revision)
+}
+
+@deterministic
+priv fn valid_node_ref(pl: Planner, v: f32) -> bool {
+    if !std.f32.is_finite(v) || v <= 0.0f32 || v > pl.max_nodes.to_f32() { return false }
+    let idx = v.to_u64()
+    idx.to_f32() == v && idx < pl.nodes.len() && pl.nodes[idx].valid != 0u32
+}
+
+@deterministic
+pub fn Planner.set_links(
+    mut pl: Planner,
+    first: u64,
+    count: u64,
+    rows: [[f32; 4]],
+    masks: [u32],
+    tick: u32,
+) -> Ack {
+    if pl.nav.profile != 0u32 { return ack_err(18u32, pl.nav.profile) }
+    if first == 0u64 || count == 0u64 || first + count > pl.max_edges + 1u64 {
+        return ack_err(6u32, pl.max_edges.to_u32())
+    }
+    if rows.len() < count { return ack_err(4u32, count.to_u32()) }
+    for j in 0u64..count {
+        let a = rows[j][0u64]
+        let b = rows[j][1u64]
+        let cost = rows[j][2u64]
+        let width = rows[j][3u64]
+        if !valid_node_ref(pl, a) || !valid_node_ref(pl, b) || a == b
+            || !std.f32.is_finite(cost) || !std.f32.is_finite(width)
+            || cost <= 0.0f32 || width <= 0.0f32 || cost > 100_000.0f32
+        {
+            return ack_err(7u32, (first + j).to_u32())
+        }
+    }
+    let needed = first + count
+    while pl.edges.len() < needed { pl.edges.push(NavEdge.default()) }
+    for j in 0u64..count {
+        let a = rows[j][0u64].to_u32()
+        let b = rows[j][1u64].to_u32()
+        let cost = rows[j][2u64]
+        let width = rows[j][3u64]
+        let fl = if j < masks.len() { masks[j] } else { 0u32 }
+        pl.edges[first + j] = NavEdge {
+            from: a, to: b, cost, width, flags: fl, open: 1u32
+            next: 0u32, link: 0u32, blocker: 0u32, attributes: 0u32
+        }
+    }
+    pl.e = u32_max(pl.e, (first + count - 1u64).to_u32())
+    let node_hi = if pl.nodes.len() > 0u64 { u64_min(pl.n.to_u64(), pl.nodes.len() - 1u64) } else { 0u64 }
+    for i in 0u64..(node_hi + 1u64) { pl.nodes[i].head = 0u32 }
+    let i: u64 = pl.e.to_u64()
+    while i >= 1u64 {
+        let to = pl.edges[i].to
+        if to != 0u32 {
+            let to_idx = to.to_u64()
+            pl.edges[i].next = pl.nodes[to_idx].head
+            pl.nodes[to_idx].head = i.to_u32()
+        }
+        i -= 1u64
+    }
+    pl.hier.valid = false
+    pl.invalidate(tick, 0u32, false)
+    ack_ok(pl.revision)
+}
+
+@deterministic
+pub fn Planner.set_link_open(mut pl: Planner, id: u64, open: bool, tick: u32) -> Ack {
+    if pl.nav.profile != 0u32 { return ack_err(18u32, pl.nav.profile) }
+    if id == 0u64 || id >= pl.edges.len() || pl.edges[id].from == 0u32 {
+        return ack_err(7u32, id.to_u32())
+    }
+    let open_u: u32 = if open { 1u32 } else { 0u32 }
+    if open_u != pl.edges[id].open {
+        pl.edges[id].open = open_u
+        pl.invalidate(tick, id.to_u32(), open)
+    }
+    ack_ok(pl.revision)
+}
+
+@deterministic
+pub fn Planner.configure_flow_field(
+    mut pl: Planner,
+    id: u64,
+    goal: u64,
+    profile: u32,
+    radius: f32,
+    region_id: u32,
+    policy: u32,
+    allow: u32,
+    budget: u32,
+    interval: u32,
+    smoothing: f32,
+    penalty: f32,
+    threshold: f32,
+    tick: u32,
+) -> Ack {
+    if id == 0u64 || id > pl.max_fields { return ack_err(6u32, pl.max_fields.to_u32()) }
+    if goal == 0u64 || goal >= pl.nodes.len() || pl.nodes[goal].valid == 0u32 {
+        return ack_err(7u32, goal.to_u32())
+    }
+    if pl.nav.profile != 0u32 && (pl.nav.profile != profile || radius > pl.nav.radius + 0.0001f32) {
+        return ack_err(5u32, pl.nav.profile)
+    }
+    while pl.alias.len() <= id { pl.alias.push(0u32) }
+    for k in 1u64..pl.fields.len() {
+        let f = pl.fields[k]
+        if f.goal == goal.to_u32()
+            && f.profile == profile
+            && f.region_id == region_id
+            && f.policy == policy
+            && f.radius == radius
+            && f.allow == allow
+            && f.interval == interval
+            && f.smoothing == smoothing
+            && f.penalty == penalty
+            && f.threshold == threshold
+        {
+            pl.fields[k].hits = pl.fields[k].hits + 1u32
+            pl.alias[id] = k.to_u32()
+            return ack_ok(k.to_u32())
+        }
+    }
+    if pl.fields.is_empty() { pl.fields.push(FlowField.empty()) }
+    let free_slot: Option<u64> = .None
+    for k in 1u64..pl.fields.len() {
+        let in_use: bool = false
+        for i in 1u64..pl.alias.len() {
+            if i != id && pl.alias[i] == k.to_u32() { in_use = true; break }
+        }
+        if !in_use { free_slot = .Some(k); break }
+    }
+    let k = match free_slot {
+        .Some(slot) => slot
+        .None => {
+            if pl.fields.len() <= pl.max_fields {
+                pl.fields.push(FlowField.new(pl.n.to_u64()))
+                pl.fields.len() - 1u64
+            } else {
+                return ack_err(6u32, pl.max_fields.to_u32())
+            }
+        }
+    }
+    pl.alias[id] = k.to_u32()
+    let node_count = pl.n.to_u64()
+    pl.fields[k].ensure_nodes(node_count)
+    pl.fields[k].goal = goal.to_u32()
+    pl.fields[k].profile = profile
+    pl.fields[k].region_id = region_id
+    pl.fields[k].policy = policy
+    pl.fields[k].allow = allow
+    pl.fields[k].radius = radius
+    pl.fields[k].budget = u32_max(budget, 1u32)
+    pl.fields[k].interval = interval
+    pl.fields[k].smoothing = smoothing
+    pl.fields[k].penalty = penalty
+    pl.fields[k].threshold = threshold
+    pl.fields[k].hits = 0u32
+    pl.fields[k].invalidations = 0u32
+    pl.fields[k].expansions = 0u32
+    pl.fields[k].macro_expansions = 0u32
+    pl.fields[k].dirty_tiles_rebuilt = 0u32
+    pl.fields[k].local_tiles_solved = 0u32
+    for j in 0u64..pl.fields[k].prior.len() { pl.fields[k].prior[j] = 0u32 }
+    for j in 0u64..pl.fields[k].density.len() { pl.fields[k].density[j] = 0.0f32 }
+    pl.fields[k].reset(tick, pl.revision, false, node_count)
+    ack_ok(k.to_u32())
+}
+
+@deterministic
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    .None
+}
+
+@deterministic
+pub fn parse_revision_words(hex_str: str) -> [u32; 8] {
+    let bytes: [u8] = hex_str
+    if bytes.len() != 64u64 { return [0u32; 8] }
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let .Some(hi) = hex_nibble(bytes[i * 2u64]) else { return [0u32; 8] }
+        let .Some(lo) = hex_nibble(bytes[i * 2u64 + 1u64]) else { return [0u32; 8] }
+        raw[i] = ((hi << 4u32) | lo).to_u8()
+    }
+    let words: [u32; 8] = [0u32; 8]
+    for w in 0u64..8u64 {
+        let b = w * 4u64
+        words[w] = raw[b].to_u32()
+            | (raw[b + 1u64].to_u32() << 8u32)
+            | (raw[b + 2u64].to_u32() << 16u32)
+            | (raw[b + 3u64].to_u32() << 24u32)
+    }
+    words
+}
+
+/// Import a baked or live walk navigation surface profile into the planner (`plan.rs::import_surface`).
+@deterministic
+pub fn Planner.import_surface_profile(
+    mut pl: Planner,
+    prof: WalkSurfaceProfileView,
+    tick: u32,
+    ignore: Option<str>,
+    baked: bool,
+) -> Ack {
+    if baked {
+        if ignore is .Some(ign) { return ack_err(4u32, fnv1a_key(ign)) }
+    }
+    let token = fnv1a_key(prof.name)
+    if pl.n != 0u32 && pl.nav.profile != token {
+        return ack_err(18u32, pl.nav.profile)
+    }
+    let static_rev = parse_revision_words(prof.mesh_revision_hex)
+    let live_rev = if baked { [0u32; 8] } else { parse_revision_words(prof.nav_revision_hex) }
+    let total_cells = prof.cells.len()
+    if total_cells > pl.max_nodes { return ack_err(6u32, total_cells.to_u32()) }
+    let total_edges: u64 = 0u64
+    for i in 0u64..total_cells { total_edges += prof.cells[i].edges.len() }
+    if total_edges > pl.max_edges { return ack_err(6u32, total_edges.to_u32()) }
+
+    let flags: u32 = if baked { 0u32 } else { NAV_LIVE }
+    if prof.terrain { flags = flags | NAV_TERRAIN }
+    if prof.has_wade_depth { flags = flags | NAV_WADE }
+    if !prof.is_walk_medium { flags = flags | NAV_VOLUME }
+    let clearance_radius = prof.radius + prof.padding
+
+    let new_nav = NavProfileInfo {
+        profile: token
+        tick
+        flags
+        cell_count: total_cells.to_u32()
+        edge_count: total_edges.to_u32()
+        link_count: prof.links.len().to_u32()
+        radius: prof.radius
+        body_height: prof.height
+        clearance_radius
+        static_revision: static_rev
+        live_revision: live_rev
+    }
+    if pl.nav.profile == token
+        && pl.nav.static_revision == static_rev
+        && pl.nav.live_revision == live_rev
+    {
+        pl.nav = new_nav
+        return ack_ok(token)
+    }
+
+    pl.n = total_cells.to_u32()
+    pl.e = total_edges.to_u32()
+    pl.nav = new_nav
+    pl.nodes = Vec.filled<NavNode>(total_cells + 1u64, NavNode.default())
+    pl.edges = Vec.filled<NavEdge>(total_edges + 1u64, NavEdge.default())
+    pl.available = 0u32
+    pl.blocked = 0u32
+    pl.accepted = 0u32
+
+    for i in 0u64..total_cells {
+        let row = prof.cells[i]
+        let blocked_live = !baked && row.blocked
+        let free = !row.removed && !blocked_live
+        if free { pl.available = pl.available + 1u32 }
+        let support = match row.support { .Some(s) => fnv1a_key(s), .None => 0u32 }
+        pl.nodes[i + 1u64] = NavNode {
+            pos: row.foot
+            floor: support
+            head: 0u32
+            valid: if free { 1u32 } else { 0u32 }
+        }
+    }
+
+    let edge_idx: u64 = 0u64
+    for i in 0u64..total_cells {
+        let from = (i + 1u64).to_u32()
+        let row = prof.cells[i]
+        for ei in 0u64..row.edges.len() {
+            let ed = row.edges[ei]
+            edge_idx += 1u64
+            let to = ed.to + 1u32
+            let cost_mm = u32_max(ed.cost_mm, 1u32).to_f32()
+            let width = clearance_radius * 2.0f32
+            let e_flags: u32 = if baked { 0u32 } else { NAV_LIVE }
+            if ed.diagonal { e_flags = e_flags | NAV_DIAGONAL }
+            let link_key: u32 = 0u32
+            let blocker_key: u32 = 0u32
+            let edge_blocked: bool = false
+            if ed.link is .Some(lk) {
+                e_flags = e_flags | NAV_LINK
+                let lki = lk.to_u64()
+                if lki < prof.links.len() {
+                    let meta = prof.links[lki]
+                    width = meta.width
+                    link_key = fnv1a_key(meta.id)
+                    let hop = meta.kind == "jump" || meta.kind == "drop" || meta.kind == "climb" || meta.kind == "ladder"
+                    if hop {
+                        e_flags = e_flags | NAV_UNAVAILABLE | NAV_BLOCKED
+                        edge_blocked = true
+                    } else if !baked && !meta.open {
+                        e_flags = e_flags | NAV_BLOCKED
+                        blocker_key = match meta.blocker_body { .Some(b) => fnv1a_key(b), .None => 0u32 }
+                        edge_blocked = true
+                    }
+                } else {
+                    e_flags = e_flags | NAV_UNAVAILABLE | NAV_BLOCKED
+                    edge_blocked = true
+                }
+            }
+            let free = !edge_blocked
+                && pl.nodes[from.to_u64()].valid != 0u32
+                && to.to_u64() <= total_cells
+                && pl.nodes[to.to_u64()].valid != 0u32
+            if !free { e_flags = e_flags | NAV_BLOCKED }
+            if free { pl.accepted = pl.accepted + 1u32 } else { pl.blocked = pl.blocked + 1u32 }
+            let to_idx = u64_min(to.to_u64(), pl.nodes.len() - 1u64)
+            pl.edges[edge_idx] = NavEdge {
+                from, to
+                cost: cost_mm * 0.001f32
+                width
+                flags: 0u32
+                open: if free { 1u32 } else { 0u32 }
+                next: pl.nodes[to_idx].head
+                link: link_key
+                blocker: blocker_key
+                attributes: e_flags
+            }
+            pl.nodes[to_idx].head = edge_idx.to_u32()
+        }
+    }
+    pl.e = edge_idx.to_u32()
+    pl.nav.edge_count = pl.e
+    pl.hier.valid = false
+    pl.invalidate(tick, 0u32, true)
+    ack_ok(token)
+}

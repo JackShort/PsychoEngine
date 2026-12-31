@@ -1,0 +1,585 @@
+/// Working out flow fields step by step, routes and queries.
+namespace pe_crowds
+
+// ============================================================================
+// O(log N) Heap Seeding, Expansion & Hierarchical Advance
+// ============================================================================
+
+/// Rebuilds the binary min-heap from `dist`/`done` (after PECR restore) or seeds boundary
+/// neighbors of accumulated incremental dirty / reopened nodes.
+@deterministic
+priv fn Planner.prepare_heap(mut pl: Planner, k: u64) {
+    let node_count = pl.n.to_u64()
+    pl.fields[k].ensure_nodes(node_count)
+    if pl.fields[k].inc_dirty {
+        pl.ensure_hierarchy()
+        pl.fields[k].heap.clear()
+        let p_radius = pl.fields[k].radius
+        let p_allow = pl.fields[k].allow
+        let p_penalty = pl.fields[k].penalty
+        let p_threshold = pl.fields[k].threshold
+        let goal = pl.fields[k].goal
+
+        // 1. Seed dirty subtree cells from clean outgoing neighbors
+        let nd = pl.fields[k].dirty_nodes.len()
+        for di in 0u64..nd {
+            let j = pl.fields[k].dirty_nodes[di].to_u64()
+            if j < 1u64 || j > node_count || pl.fields[k].done[j] != 0u8 { continue }
+            if j.to_u32() == goal {
+                pl.fields[k].dist[j] = 0.0f32
+                pl.fields[k].link[j] = 0u32
+            } else if pl.hier.valid {
+                let f0 = pl.hier.fwd_off[j].to_u64()
+                let f1 = pl.hier.fwd_off[j + 1u64].to_u64()
+                for fi in f0..f1 {
+                    let eid = pl.hier.fwd_edges[fi]
+                    let ed = pl.edges[eid.to_u64()]
+                    let w = ed.to.to_u64()
+                    if ed.open != 0u32
+                        && ed.width >= 2.0f32 * p_radius
+                        && (ed.flags & (p_allow ^ U32_MAX)) == 0u32
+                        && w >= 1u64 && w <= node_count
+                        && pl.fields[k].done[w] != 0u8
+                    {
+                        let extra = pe_math.f32_min(p_penalty * pl.fields[k].density[w], p_penalty)
+                        let change = if pl.fields[k].prior[j] != 0u32 && pl.fields[k].prior[j] != eid { p_threshold } else { 0.0f32 }
+                        let cand = pl.fields[k].dist[w] + ed.cost + extra + change
+                        if cand < pl.fields[k].dist[j] || (cand == pl.fields[k].dist[j] && eid < pl.fields[k].link[j]) {
+                            pl.fields[k].dist[j] = cand
+                            pl.fields[k].link[j] = eid
+                        }
+                    }
+                }
+            }
+            if pl.fields[k].dist[j] < INF {
+                heap_push(mut pl.fields[k].heap, HeapItem { dist: pl.fields[k].dist[j], node: j.to_u32() })
+            }
+        }
+        pl.fields[k].dirty_nodes.clear()
+
+        // 2. Seed reopened shortcut endpoints
+        let nr = pl.fields[k].reopen_nodes.len()
+        let any_reopen = nr > 0u64
+        for ri in 0u64..nr {
+            let u = pl.fields[k].reopen_nodes[ri].to_u64()
+            if u < 1u64 || u > node_count || !pl.hier.valid { continue }
+            let f0 = pl.hier.fwd_off[u].to_u64()
+            let f1 = pl.hier.fwd_off[u + 1u64].to_u64()
+            let improved = false
+            for fi in f0..f1 {
+                let eid = pl.hier.fwd_edges[fi]
+                let ed = pl.edges[eid.to_u64()]
+                let w = ed.to.to_u64()
+                if ed.open != 0u32
+                    && ed.width >= 2.0f32 * p_radius
+                    && (ed.flags & (p_allow ^ U32_MAX)) == 0u32
+                    && w >= 1u64 && w <= node_count
+                    && pl.fields[k].done[w] != 0u8
+                {
+                    let extra = pe_math.f32_min(p_penalty * pl.fields[k].density[w], p_penalty)
+                    let change = if pl.fields[k].prior[u] != 0u32 && pl.fields[k].prior[u] != eid { p_threshold } else { 0.0f32 }
+                    let cand = pl.fields[k].dist[w] + ed.cost + extra + change
+                    if cand < pl.fields[k].dist[u] {
+                        pl.fields[k].dist[u] = cand
+                        pl.fields[k].link[u] = eid
+                        pl.fields[k].done[u] = 0u8
+                        pl.fields[k].local_done[u] = 0u8
+                        improved = true
+                    } else if cand == pl.fields[k].dist[u] && eid < pl.fields[k].link[u] {
+                        pl.fields[k].link[u] = eid
+                    }
+                }
+            }
+            if improved {
+                heap_push(mut pl.fields[k].heap, HeapItem { dist: pl.fields[k].dist[u], node: u.to_u32() })
+            }
+        }
+        pl.fields[k].reopen_nodes.clear()
+        pl.fields[k].inc_dirty = false
+        pl.fields[k].heap_valid = true
+        pl.fields[k].heap_can_reopen = any_reopen
+        return
+    }
+    if pl.fields[k].heap_valid { return }
+    pl.fields[k].heap.clear()
+    for j in 1u64..(node_count + 1u64) {
+        if pl.fields[k].done[j] == 0u8 && pl.fields[k].dist[j] < INF {
+            heap_push(mut pl.fields[k].heap, HeapItem { dist: pl.fields[k].dist[j], node: j.to_u32() })
+        }
+    }
+    pl.fields[k].heap_valid = true
+}
+
+@deterministic
+priv fn Planner.expand(mut pl: Planner, k: u64) {
+    let node_count = pl.n.to_u64()
+    pl.fields[k].ensure_nodes(node_count)
+    if !pl.fields[k].heap_valid || pl.fields[k].inc_dirty { pl.prepare_heap(k) }
+
+    let best: f32 = INF
+    let v: u64 = 0u64
+    while heap_pop(mut pl.fields[k].heap) is .Some(top) {
+        let cand_v = top.node.to_u64()
+        if cand_v < 1u64 || cand_v > node_count { continue }
+        if pl.fields[k].done[cand_v] != 0u8 { continue }
+        if top.dist > pl.fields[k].dist[cand_v] { continue }
+        best = top.dist
+        v = cand_v
+        break
+    }
+    if v == 0u64 {
+        pl.fields[k].status = STATUS_MOVING
+        pl.fields[k].heap_can_reopen = false
+        for t in 0u64..pl.fields[k].tile_state.len() {
+            if pl.fields[k].tile_state[t] == 1u8 { pl.fields[k].tile_state[t] = 0u8 }
+        }
+        return
+    }
+    pl.fields[k].done[v] = 1u8
+    pl.fields[k].visits = pl.fields[k].visits + 1u32
+    pl.fields[k].expansions = pl.fields[k].expansions + 1u32
+    pl.fields[k].work = pl.fields[k].work + 1u32
+    let p_radius = pl.fields[k].radius
+    let p_allow = pl.fields[k].allow
+    let p_penalty = pl.fields[k].penalty
+    let p_threshold = pl.fields[k].threshold
+    let p_dens_v = pl.fields[k].density[v]
+    let can_reopen = pl.fields[k].heap_can_reopen
+    let link = pl.nodes[v].head
+    while link != 0u32 {
+        let edge = pl.edges[link.to_u64()]
+        let j = edge.from.to_u64()
+        if edge.open != 0u32
+            && edge.width >= 2.0f32 * p_radius
+            && (edge.flags & (p_allow ^ U32_MAX)) == 0u32
+        {
+            let j_done = pl.fields[k].done[j] != 0u8
+            if !j_done || can_reopen {
+                let extra = pe_math.f32_min(p_penalty * p_dens_v, p_penalty)
+                let change = if pl.fields[k].prior[j] != 0u32 && pl.fields[k].prior[j] != link {
+                    p_threshold
+                } else {
+                    0.0f32
+                }
+                let candidate = best + edge.cost + extra + change
+                if candidate < pl.fields[k].dist[j] {
+                    pl.fields[k].dist[j] = candidate
+                    pl.fields[k].link[j] = link
+                    if j_done {
+                        pl.fields[k].done[j] = 0u8
+                        if j < pl.fields[k].local_done.len() { pl.fields[k].local_done[j] = 0u8 }
+                        if pl.hier.valid && j < pl.hier.node_tile.len() {
+                            let tj = pl.hier.node_tile[j]
+                            if tj != NO_TILE && tj.to_u64() < pl.fields[k].tile_state.len() {
+                                pl.fields[k].tile_state[tj.to_u64()] = 1u8
+                            }
+                        }
+                    }
+                    heap_push(mut pl.fields[k].heap, HeapItem { dist: candidate, node: edge.from })
+                } else if candidate == pl.fields[k].dist[j] && link < pl.fields[k].link[j] {
+                    pl.fields[k].link[j] = link
+                    if !j_done {
+                        heap_push(mut pl.fields[k].heap, HeapItem { dist: candidate, node: edge.from })
+                    }
+                }
+            }
+        }
+        link = edge.next
+    }
+}
+
+@deterministic
+pub fn Planner.advance(mut pl: Planner, tick: u32, members: [Member], ids: [u32]) {
+    let pending: u64 = 0u64
+    let node_count = pl.n.to_u64()
+    let use_hier = pl.n > HIER_NODE_THRESHOLD
+    if use_hier { pl.ensure_hierarchy() }
+
+    for k in 1u64..pl.fields.len() {
+        pl.fields[k].work = 0u32
+        if pl.fields[k].goal == 0u32 { continue }
+        let gidx = pl.fields[k].goal.to_u64()
+        if (gidx >= pl.nodes.len() || pl.nodes[gidx].valid == 0u32) && tick > pl.fields[k].start {
+            pl.fields[k].status = STATUS_UNREACHABLE
+            continue
+        }
+        if pl.fields[k].status == STATUS_INVALIDATED && tick > pl.fields[k].start {
+            pl.fields[k].status = STATUS_PLANNING
+        }
+        if pl.fields[k].status == STATUS_MOVING
+            && pl.fields[k].interval != 0u32
+            && u32_sat_sub(tick, pl.fields[k].start) >= pl.fields[k].interval
+        {
+            pl.fields[k].ensure_nodes(node_count)
+            let qty = Vec.filled<u32>(node_count + 1u64, 0u32)
+            for idx in 0u64..ids.len() {
+                let m = members[ids[idx].to_u64()]
+                if m.enabled != 0u32
+                    && m.field.to_u64() < pl.alias.len()
+                    && pl.alias[m.field.to_u64()] == k.to_u32()
+                    && m.cell.to_u64() < qty.len()
+                {
+                    qty[m.cell.to_u64()] = qty[m.cell.to_u64()] + 1u32
+                }
+            }
+            let sm = pl.fields[k].smoothing
+            for j in 0u64..qty.len() {
+                pl.fields[k].density[j] = pl.fields[k].density[j]
+                    + sm * (qty[j].to_f32() / 4.0f32 - pl.fields[k].density[j])
+            }
+            for j in 0u64..pl.fields[k].link.len() {
+                pl.fields[k].prior[j] = pl.fields[k].link[j]
+            }
+            pl.fields[k].reset(tick, pl.revision, false, node_count)
+        }
+        if pl.fields[k].status == STATUS_PLANNING {
+            if use_hier {
+                if !pl.fields[k].macro_valid { pl.solve_macro_field(k) }
+                // Solve shared Level-2 local tiled flow fields for every tile containing active crowd members
+                let tc = pl.hier.tile_count.to_u64()
+                pl.fields[k].ensure_local(node_count, tc)
+                for idx in 0u64..ids.len() {
+                    let m = members[ids[idx].to_u64()]
+                    if m.enabled == 0u32 || m.field.to_u64() >= pl.alias.len() || pl.alias[m.field.to_u64()] != k.to_u32() {
+                        continue
+                    }
+                    let tid = if m.cell != 0u32 && m.cell.to_u64() < pl.hier.node_tile.len() {
+                        if pl.fields[k].done[m.cell.to_u64()] != 0u8 { continue }
+                        pl.hier.node_tile[m.cell.to_u64()]
+                    } else {
+                        let tx = tile_coord_of(m.pos[0u64], pl.hier.min_x, pl.hier.inv_dx, pl.hier.grid_w)
+                        let tz = tile_coord_of(m.pos[2u64], pl.hier.min_z, pl.hier.inv_dz, pl.hier.grid_h)
+                        tz * pl.hier.grid_w + tx
+                    }
+                    if tid != NO_TILE && tid.to_u64() < tc && pl.fields[k].tile_state[tid.to_u64()] != 2u8 {
+                        pl.solve_local_tile(k, tid)
+                    }
+                }
+            }
+            pending += 1u64
+        }
+    }
+
+    let remaining = if use_hier {
+        u32_max(pl.expansions_per_tick, HIER_DEFAULT_EXPANSIONS_PER_TICK * 2u32)
+    } else {
+        pl.expansions_per_tick
+    }
+    let active_f: u32 = if pl.fields.len() > 1u64 { (pl.fields.len() - 1u64).to_u32() } else { 0u32 }
+    while remaining > 0u32 && pending > 0u64 && active_f > 0u32 {
+        pl.cursor = pl.cursor % active_f + 1u32
+        let k = pl.cursor.to_u64()
+        let eff_budget = if use_hier { u32_max(pl.fields[k].budget, HIER_DEFAULT_EXPANSIONS_PER_TICK) } else { pl.fields[k].budget }
+        if pl.fields[k].status != STATUS_PLANNING || pl.fields[k].work >= eff_budget {
+            continue
+        }
+        pl.expand(k)
+        remaining -= 1u32
+        if pl.fields[k].status != STATUS_PLANNING || pl.fields[k].work >= eff_budget {
+            pending -= 1u64
+        }
+    }
+}
+
+/// Solves a flow field completely (Level-1 macro graph + full O(log N) heap convergence).
+@deterministic
+pub fn Planner.solve_field_complete(mut pl: Planner, field_handle: u64, tick: u32) {
+    let k = if field_handle < pl.alias.len() { pl.alias[field_handle].to_u64() } else { 0u64 }
+    if k == 0u64 || k >= pl.fields.len() || pl.fields[k].goal == 0u32 { return }
+    if pl.n > HIER_NODE_THRESHOLD {
+        pl.ensure_hierarchy()
+        if !pl.fields[k].macro_valid { pl.solve_macro_field(k) }
+    }
+    if pl.fields[k].status == STATUS_INVALIDATED && tick > pl.fields[k].start {
+        pl.fields[k].status = STATUS_PLANNING
+    }
+    if pl.fields[k].status != STATUS_PLANNING { return }
+    pl.prepare_heap(k)
+    let limit = pl.n.to_u64() * 2u64 + 64u64
+    let step: u64 = 0u64
+    while pl.fields[k].status == STATUS_PLANNING && step < limit {
+        pl.expand(k)
+        step += 1u64
+    }
+}
+
+/// Returns `(tile_count, region_count, macro_expansions, dirty_tiles_rebuilt, local_tiles_solved)`.
+@deterministic
+pub fn Planner.hierarchy_stats(pl: Planner, field_handle: u64) -> (u32, u32, u32, u32, u32) {
+    let k = if field_handle < pl.alias.len() { pl.alias[field_handle].to_u64() } else { 0u64 }
+    let pk = if k < pl.fields.len() { k } else { 0u64 }
+    let p = pl.fields[pk]
+    (pl.hier.tile_count, pl.hier.region_count, p.macro_expansions, p.dirty_tiles_rebuilt, p.local_tiles_solved)
+}
+
+// ============================================================================
+// Routing (Exact Global Flow Field + Level-2 Shared Tiled HPA* Fallback)
+// ============================================================================
+
+@deterministic
+pub fn Planner.route_at(pl: Planner, mut members: [Member], id: u64, g: Group, dest: [f32; 3]) -> ([f32; 3], u32) {
+    let field_slot = if g.field.to_u64() < pl.alias.len() { pl.alias[g.field.to_u64()].to_u64() } else { 0u64 }
+    members[id].field = g.field
+    if field_slot == 0u64 || field_slot >= pl.fields.len() {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_INVALIDATED)
+    }
+    let p = pl.fields[field_slot]
+    if p.status == STATUS_INVALIDATED || p.goal == 0u32 {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_INVALIDATED)
+    }
+    if p.radius < members[id].radius - 0.0001f32 || p.profile != g.profile {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_OVERSIZE)
+    }
+    if p.goal.to_u64() >= pl.nodes.len()
+        || pl.nodes[p.goal.to_u64()].valid == 0u32
+        || (members[id].cell != 0u32 && (members[id].cell.to_u64() >= pl.nodes.len() || pl.nodes[members[id].cell.to_u64()].valid == 0u32))
+    {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_UNREACHABLE)
+    }
+    if members[id].cell == 0u32 {
+        members[id].cell = pl.find_nearest_node(members[id].pos)
+    }
+    if members[id].next != 0u32 {
+        let d = v_sub(pl.nodes[members[id].next.to_u64()].pos, members[id].pos)
+        let tol = pe_math.f32_max(g.limits[3u64], 0.12f32)
+        if v_length(if g.volume != 0u32 { d } else { flat(d) }) <= tol {
+            members[id].cell = members[id].next
+            members[id].next = 0u32
+        }
+    }
+    let j = members[id].cell.to_u64()
+    if j == 0u64 {
+        members[id].next = 0u32
+        return (members[id].pos, if p.status == STATUS_MOVING { STATUS_UNREACHABLE } else { STATUS_PLANNING })
+    }
+    if members[id].cell == p.goal {
+        if j < p.done.len() && p.done[j] != 0u8 {
+            members[id].next = 0u32
+            return (dest, STATUS_MOVING)
+        }
+        if j < p.local_done.len() && p.local_done[j] != 0u8 {
+            members[id].next = 0u32
+            return (dest, STATUS_MOVING)
+        }
+    }
+    let global_ready = j < p.done.len() && p.done[j] != 0u8
+    let local_ready = !global_ready && j < p.local_done.len() && p.local_done[j] != 0u8
+    if !global_ready && !local_ready {
+        members[id].next = 0u32
+        return (members[id].pos, if p.status == STATUS_MOVING { STATUS_UNREACHABLE } else { STATUS_PLANNING })
+    }
+    let lk = if global_ready { p.link[j] } else { p.local_link[j] }
+    let edge = pl.edges[lk.to_u64()]
+    if edge.open == 0u32 || edge.from != members[id].cell {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_INVALIDATED)
+    }
+    members[id].next = edge.to
+    let pos = pl.nodes[edge.to.to_u64()].pos
+    let delta = v_sub(pos, members[id].pos)
+    let rem_base = if global_ready {
+        p.dist[edge.to.to_u64()]
+    } else if edge.to.to_u64() < p.local_done.len() && p.local_done[edge.to.to_u64()] != 0u8 {
+        p.local_dist[edge.to.to_u64()]
+    } else {
+        pe_math.f32_max(p.local_dist[j] - edge.cost, 0.0f32)
+    }
+    members[id].remaining = v_length(if g.volume != 0u32 { delta } else { flat(delta) }) + rem_base
+    (pos, STATUS_MOVING)
+}
+
+@deterministic
+pub fn Planner.route(pl: Planner, mut m: Member, g: Group, dest: [f32; 3]) -> ([f32; 3], u32) {
+    let field_slot = if g.field.to_u64() < pl.alias.len() { pl.alias[g.field.to_u64()].to_u64() } else { 0u64 }
+    m.field = g.field
+    if field_slot == 0u64 || field_slot >= pl.fields.len() {
+        m.next = 0u32
+        return (m.pos, STATUS_INVALIDATED)
+    }
+    let p = pl.fields[field_slot]
+    if p.status == STATUS_INVALIDATED || p.goal == 0u32 {
+        m.next = 0u32
+        return (m.pos, STATUS_INVALIDATED)
+    }
+    if p.radius < m.radius - 0.0001f32 || p.profile != g.profile {
+        m.next = 0u32
+        return (m.pos, STATUS_OVERSIZE)
+    }
+    if p.goal.to_u64() >= pl.nodes.len()
+        || pl.nodes[p.goal.to_u64()].valid == 0u32
+        || (m.cell != 0u32 && (m.cell.to_u64() >= pl.nodes.len() || pl.nodes[m.cell.to_u64()].valid == 0u32))
+    {
+        m.next = 0u32
+        return (m.pos, STATUS_UNREACHABLE)
+    }
+    if m.cell == 0u32 {
+        m.cell = pl.find_nearest_node(m.pos)
+    }
+    if m.next != 0u32 {
+        let d = v_sub(pl.nodes[m.next.to_u64()].pos, m.pos)
+        let tol = pe_math.f32_max(g.limits[3u64], 0.12f32)
+        if v_length(if g.volume != 0u32 { d } else { flat(d) }) <= tol {
+            m.cell = m.next
+            m.next = 0u32
+        }
+    }
+    let j = m.cell.to_u64()
+    if j == 0u64 {
+        m.next = 0u32
+        return (m.pos, if p.status == STATUS_MOVING { STATUS_UNREACHABLE } else { STATUS_PLANNING })
+    }
+    if m.cell == p.goal {
+        if (j < p.done.len() && p.done[j] != 0u8) || (j < p.local_done.len() && p.local_done[j] != 0u8) {
+            m.next = 0u32
+            return (dest, STATUS_MOVING)
+        }
+    }
+    let global_ready = j < p.done.len() && p.done[j] != 0u8
+    let local_ready = !global_ready && j < p.local_done.len() && p.local_done[j] != 0u8
+    if !global_ready && !local_ready {
+        m.next = 0u32
+        return (m.pos, if p.status == STATUS_MOVING { STATUS_UNREACHABLE } else { STATUS_PLANNING })
+    }
+    let lk = if global_ready { p.link[j] } else { p.local_link[j] }
+    let edge = pl.edges[lk.to_u64()]
+    if edge.open == 0u32 || edge.from != m.cell {
+        m.next = 0u32
+        return (m.pos, STATUS_INVALIDATED)
+    }
+    m.next = edge.to
+    let pos = pl.nodes[edge.to.to_u64()].pos
+    let delta = v_sub(pos, m.pos)
+    let rem_base = if global_ready {
+        p.dist[edge.to.to_u64()]
+    } else if edge.to.to_u64() < p.local_done.len() && p.local_done[edge.to.to_u64()] != 0u8 {
+        p.local_dist[edge.to.to_u64()]
+    } else {
+        pe_math.f32_max(p.local_dist[j] - edge.cost, 0.0f32)
+    }
+    m.remaining = v_length(if g.volume != 0u32 { delta } else { flat(delta) }) + rem_base
+    (pos, STATUS_MOVING)
+}
+
+// ============================================================================
+// Inspection Queries (100% Backwards-Compatible JSON Schemas)
+// ============================================================================
+
+pub fn Planner.query_surface_info(pl: Planner) -> std.json.Value {
+    let p = pl.nav
+    let o = JObj.new()
+    o.put("tick", ju32(p.tick))
+    o.put("profile", ju32(p.profile))
+    o.put("cells", ju32(p.cell_count))
+    o.put("edges", ju32(p.edge_count))
+    o.put("links", ju32(p.link_count))
+    o.put("accepted", ju32(pl.accepted))
+    o.put("available", ju32(pl.available))
+    o.put("blocked", ju32(pl.blocked))
+    o.put("revision", ju32(pl.revision))
+    o.put("radius", jf32(p.radius))
+    o.put("height", jf32(p.body_height))
+    o.put("staticRevision", ju32_slice(p.static_revision))
+    o.put("liveRevision", ju32_slice(p.live_revision))
+    o.build()
+}
+
+pub fn Planner.query_edge(pl: Planner, id: u64) -> std.json.Value {
+    let edge = if id < pl.edges.len() { pl.edges[id] } else { NavEdge.default() }
+    let o = JObj.new()
+    o.put("source", ju32(edge.from))
+    o.put("target", ju32(edge.to))
+    o.put("open", jbool(edge.open != 0u32))
+    o.put("cost", jf32(edge.cost))
+    o.put("width", jf32(edge.width))
+    o.put("link", ju32(edge.link))
+    o.put("blocker", ju32(edge.blocker))
+    o.put("flags", ju32(edge.attributes))
+    o.build()
+}
+
+pub fn Planner.query_flow_cell(pl: Planner, field_handle: u64, id: u64) -> std.json.Value {
+    let k = if field_handle < pl.alias.len() { pl.alias[field_handle].to_u64() } else { 0u64 }
+    let pk = if k < pl.fields.len() { k } else { 0u64 }
+    let p = pl.fields[pk]
+    let global_done = id < p.done.len() && p.done[id] != 0u8
+    let local_done = !global_done && id < p.local_done.len() && p.local_done[id] != 0u8
+    let done = global_done || local_done
+    let status = if done {
+        if id.to_u32() == p.goal { STATUS_ARRIVED } else { STATUS_MOVING }
+    } else if p.status == STATUS_MOVING {
+        STATUS_UNREACHABLE
+    } else {
+        p.status
+    }
+    let link_id = if global_done { p.link[id] } else if local_done { p.local_link[id] } else { 0u32 }
+    let dist_val = if global_done { p.dist[id] } else if local_done { p.local_dist[id] } else { -1.0f32 }
+    let next = if done && link_id.to_u64() < pl.edges.len() { pl.edges[link_id.to_u64()].to } else { 0u32 }
+    let node = if id < pl.nodes.len() { pl.nodes[id] } else { NavNode.default() }
+    let dir = if next != 0u32 && next.to_u64() < pl.nodes.len() {
+        v_unit(v_sub(pl.nodes[next.to_u64()].pos, node.pos))
+    } else {
+        ZERO
+    }
+    let dens = if id < p.density.len() { p.density[id] } else { 0.0f32 }
+    let o = JObj.new()
+    o.put("status", ju32(status))
+    o.put("revision", ju32(p.revision))
+    o.put("distance", jf32(dist_val))
+    o.put("next", ju32(next))
+    o.put("link", ju32(link_id))
+    o.put("direction", jvec3(dir))
+    o.put("floor", ju32(node.floor))
+    o.put("settled", jbool(done))
+    o.put("density", jf32(dens))
+    o.put("point", jvec3(node.pos))
+    o.build()
+}
+
+pub fn Planner.query_planner(pl: Planner, field_handle: u64, groups: [Group], tick: u32) -> std.json.Value {
+    let k = if field_handle < pl.alias.len() { pl.alias[field_handle].to_u64() } else { 0u64 }
+    let pk = if k < pl.fields.len() { k } else { 0u64 }
+    let p = pl.fields[pk]
+    let waiting: u32 = 0u32
+    for fi in 1u64..pl.fields.len() {
+        let st = pl.fields[fi].status
+        if st == STATUS_PLANNING || st == STATUS_INVALIDATED { waiting += 1u32 }
+    }
+    let shared: u32 = 0u32
+    for gi in 1u64..groups.len() {
+        let g = groups[gi]
+        if g.active != 0u32 && g.field.to_u64() < pl.alias.len() && pl.alias[g.field.to_u64()] == k.to_u32() {
+            shared += 1u32
+        }
+    }
+    let o = JObj.new()
+    o.put("status", ju32(p.status))
+    o.put("revision", ju32(p.revision))
+    o.put("field", ju32(k.to_u32()))
+    o.put("age", ju32(if p.status == STATUS_MOVING { 0u32 } else { u32_sat_sub(tick, p.start) }))
+    o.put("hits", ju32(p.hits))
+    o.put("expansions", ju32(p.expansions))
+    o.put("invalidations", ju32(p.invalidations))
+    o.put("work", ju32(p.work))
+    o.put("goal", ju32(p.goal))
+    o.put("waiting", ju32(waiting))
+    o.put("shared", ju32(shared))
+    o.build()
+}
+
+pub fn Planner.query_hierarchy(pl: Planner, field_handle: u64) -> std.json.Value {
+    let (tiles, regions, macro_exps, dirty_rebuilt, local_solved) = pl.hierarchy_stats(field_handle)
+    let o = JObj.new()
+    o.put("valid", jbool(pl.hier.valid))
+    o.put("gridWidth", ju32(pl.hier.grid_w))
+    o.put("gridHeight", ju32(pl.hier.grid_h))
+    o.put("tiles", ju32(tiles))
+    o.put("regions", ju32(regions))
+    o.put("macroExpansions", ju32(macro_exps))
+    o.put("dirtyTilesRebuilt", ju32(dirty_rebuilt))
+    o.put("localTilesSolved", ju32(local_solved))
+    o.build()
+}

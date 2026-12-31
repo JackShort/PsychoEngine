@@ -1,0 +1,684 @@
+/// The running state of a vehicle.
+namespace pe_vehicles
+
+// ============================================================================
+// Live Per-Entity Runtime State Structs (Stored in `VehiclesState`)
+// ============================================================================
+
+pub struct VehicleRuntime {
+    pub ready: bool
+    pub rack: f32
+    pub contacts: u32
+    pub speed: f32
+    pub lateral_speed: f32
+    pub yaw_rate: f32
+    pub motor_rpm: f32
+    pub drive_kw: f32
+    pub downforce: f32
+    pub drag: [f32; 3]
+    pub wheels: Vec<[f32; 4]>
+    pub forces: Vec<[f32; 4]>
+    pub slip: Vec<[f32; 4]>
+    pub torques: Vec<[f32; 4]>
+    pub points: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub support: Vec<u32>
+    pub material: Vec<u32>
+    pub contact_speed: Vec<[f32; 3]>
+    pub pending_owner: u32
+    pub handover_tick: u32
+    pub input_tick: u32
+    pub tick: u32
+    pub result_tick: u32
+    pub previous: [f32; 4]
+    pub acceleration: [f32; 3]
+    pub proper_g: [f32; 3]
+    pub rates: [f32; 3]
+    pub kinematics: [f32; 4]
+    pub landing: [f32; 4]
+    pub events: Vec<[f32; 4]>
+    pub sequence: u32
+    pub assisted: [f32; 4]
+    pub pull: [[f32; 3]; 2]
+    pub foreseen: Option<[[f32; 3]; 2]>
+    pub tire_thermal: Vec<TireThermal>
+    pub tracks: Option<TrackRuntime>
+}
+
+pub fn VehicleRuntime.for_count(count: u64) -> VehicleRuntime {
+    let n = if count > DEFAULT_SLOTS { count } else { DEFAULT_SLOTS }
+    VehicleRuntime {
+        ready: false, rack: 0.0f32, contacts: 0u32, speed: 0.0f32,
+        lateral_speed: 0.0f32, yaw_rate: 0.0f32, motor_rpm: 0.0f32, drive_kw: 0.0f32,
+        downforce: 0.0f32, drag: [0.0f32, 0.0f32, 0.0f32],
+        wheels: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        forces: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        slip: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        torques: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        points: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+        normals: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+        support: Vec.filled<u32>(n, 0u32),
+        material: Vec.filled<u32>(n, 0u32),
+        contact_speed: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+        pending_owner: 0u32, handover_tick: 0u32, input_tick: 0u32,
+        tick: 0u32, result_tick: 0u32,
+        previous: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        acceleration: [0.0f32, 0.0f32, 0.0f32], proper_g: [0.0f32, 0.0f32, 0.0f32],
+        rates: [0.0f32, 0.0f32, 0.0f32],
+        kinematics: [0.0f32, 0.0f32, 0.0f32, 0.0f32], landing: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        events: Vec.new<[f32; 4]>(), sequence: 0u32,
+        assisted: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        pull: [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]],
+        foreseen: .None,
+        tire_thermal: Vec.new<TireThermal>(),
+        tracks: .None,
+    }
+}
+
+priv fn clone_thermal_vec(src: [TireThermal]) -> Vec<TireThermal> {
+    if src.len() == 0u64 { return Vec.new<TireThermal>() }
+    let out = Vec.with_capacity<TireThermal>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn VehicleRuntime.clone_rt(r: VehicleRuntime) -> VehicleRuntime {
+    VehicleRuntime {
+        ready: r.ready, rack: r.rack, contacts: r.contacts, speed: r.speed,
+        lateral_speed: r.lateral_speed, yaw_rate: r.yaw_rate, motor_rpm: r.motor_rpm,
+        drive_kw: r.drive_kw, downforce: r.downforce, drag: r.drag,
+        wheels: clone_v4_vec(r.wheels.view_of()), forces: clone_v4_vec(r.forces.view_of()),
+        slip: clone_v4_vec(r.slip.view_of()), torques: clone_v4_vec(r.torques.view_of()),
+        points: clone_v3_vec(r.points.view_of()), normals: clone_v3_vec(r.normals.view_of()),
+        support: clone_u32_vec(r.support.view_of()), material: clone_u32_vec(r.material.view_of()),
+        contact_speed: clone_v3_vec(r.contact_speed.view_of()),
+        pending_owner: r.pending_owner, handover_tick: r.handover_tick,
+        input_tick: r.input_tick, tick: r.tick, result_tick: r.result_tick,
+        previous: r.previous, acceleration: r.acceleration, proper_g: r.proper_g,
+        rates: r.rates, kinematics: r.kinematics, landing: r.landing,
+        events: clone_v4_vec(r.events.view_of()), sequence: r.sequence,
+        assisted: r.assisted, pull: r.pull, foreseen: r.foreseen,
+        tire_thermal: clone_thermal_vec(r.tire_thermal.view_of()),
+        tracks: match r.tracks { .Some(t) => .Some(t.clone_rt()), .None => .None },
+    }
+}
+
+pub fn VehicleRuntime.ensure_len(mut r: VehicleRuntime, count: u64) {
+    let n = if count > DEFAULT_SLOTS { count } else { DEFAULT_SLOTS }
+    if r.wheels.len() < n {
+        r.wheels.reserve(n - r.wheels.len())
+        while r.wheels.len() < n { r.wheels.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.forces.len() < n {
+        r.forces.reserve(n - r.forces.len())
+        while r.forces.len() < n { r.forces.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.slip.len() < n {
+        r.slip.reserve(n - r.slip.len())
+        while r.slip.len() < n { r.slip.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.torques.len() < n {
+        r.torques.reserve(n - r.torques.len())
+        while r.torques.len() < n { r.torques.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.points.len() < n {
+        r.points.reserve(n - r.points.len())
+        while r.points.len() < n { r.points.push([0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.normals.len() < n {
+        r.normals.reserve(n - r.normals.len())
+        while r.normals.len() < n { r.normals.push([0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.support.len() < n {
+        r.support.reserve(n - r.support.len())
+        while r.support.len() < n { r.support.push(0u32) }
+    }
+    if r.material.len() < n {
+        r.material.reserve(n - r.material.len())
+        while r.material.len() < n { r.material.push(0u32) }
+    }
+    if r.contact_speed.len() < n {
+        r.contact_speed.reserve(n - r.contact_speed.len())
+        while r.contact_speed.len() < n { r.contact_speed.push([0.0f32, 0.0f32, 0.0f32]) }
+    }
+}
+
+pub struct GroundRuntime {
+    pub detached: Vec<u32>
+    pub assistance: Vec<[f32; 2]>
+    pub condition: Vec<f32>
+    pub contact_limit: Vec<u32>
+    pub wet_stamp: Vec<u32>
+    pub wet_source: Vec<u32>
+    pub wind_stamp: u32
+    pub wind_source: u32
+}
+
+pub fn GroundRuntime.for_count(count: u64) -> GroundRuntime {
+    let n = if count > DEFAULT_SLOTS { count } else { DEFAULT_SLOTS }
+    GroundRuntime {
+        detached: Vec.filled<u32>(n, 0u32)
+        assistance: Vec.filled<[f32; 2]>(n, [0.0f32, 0.0f32])
+        condition: Vec.filled<f32>(n, 0.0f32)
+        contact_limit: Vec.filled<u32>(n, 0u32)
+        wet_stamp: Vec.filled<u32>(n, 0u32)
+        wet_source: Vec.filled<u32>(n, 0u32)
+        wind_stamp: 0u32
+        wind_source: 0u32
+    }
+}
+
+pub fn GroundRuntime.clone_rt(r: GroundRuntime) -> GroundRuntime {
+    GroundRuntime {
+        detached: clone_u32_vec(r.detached.view_of()),
+        assistance: clone_v2_vec(r.assistance.view_of()),
+        condition: clone_f32_vec(r.condition.view_of()),
+        contact_limit: clone_u32_vec(r.contact_limit.view_of()),
+        wet_stamp: clone_u32_vec(r.wet_stamp.view_of()),
+        wet_source: clone_u32_vec(r.wet_source.view_of()),
+        wind_stamp: r.wind_stamp, wind_source: r.wind_source,
+    }
+}
+
+pub fn GroundRuntime.ensure_len(mut r: GroundRuntime, count: u64) {
+    let n = if count > DEFAULT_SLOTS { count } else { DEFAULT_SLOTS }
+    while r.detached.len() < n { r.detached.push(0u32) }
+    while r.assistance.len() < n { r.assistance.push([0.0f32, 0.0f32]) }
+    while r.condition.len() < n { r.condition.push(0.0f32) }
+    while r.contact_limit.len() < n { r.contact_limit.push(0u32) }
+    while r.wet_stamp.len() < n { r.wet_stamp.push(0u32) }
+    while r.wet_source.len() < n { r.wet_source.push(0u32) }
+}
+
+pub struct DriveRuntime {
+    pub crank: f32
+    pub remaining: u32
+    pub next_shift: u32
+    pub shaft: f32
+    pub slip: f32
+    pub engagement: f32
+    pub engine_torque: f32
+    pub axle_torque: f32
+    pub phase: f32
+    pub axles: Vec<[f32; 4]>
+}
+
+pub fn DriveRuntime.default() -> DriveRuntime {
+    DriveRuntime {
+        crank: 0.0f32, remaining: 0u32, next_shift: 0u32, shaft: 0.0f32, slip: 0.0f32,
+        engagement: 0.0f32, engine_torque: 0.0f32, axle_torque: 0.0f32, phase: 0.0f32,
+        axles: Vec.filled<[f32; 4]>(DEFAULT_AXLES, [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+    }
+}
+
+pub fn DriveRuntime.clone_rt(r: DriveRuntime) -> DriveRuntime {
+    DriveRuntime {
+        crank: r.crank, remaining: r.remaining, next_shift: r.next_shift,
+        shaft: r.shaft, slip: r.slip, engagement: r.engagement,
+        engine_torque: r.engine_torque, axle_torque: r.axle_torque, phase: r.phase,
+        axles: clone_v4_vec(r.axles.view_of()),
+    }
+}
+
+pub struct PartsRuntime {
+    pub provider: Vec<u32>
+    pub stamp: Vec<u32>
+    pub height: Vec<f32>
+    pub flow: Vec<[f32; 3]>
+    pub wetness: Vec<f32>
+    pub applied: Vec<[f32; 2]>
+    pub force: Vec<[f32; 3]>
+    pub moment: Vec<[f32; 3]>
+    pub point: Vec<[f32; 3]>
+    pub velocity: Vec<[f32; 3]>
+    pub relative: Vec<[f32; 3]>
+    pub motion: Vec<[f32; 4]>
+    pub state: Vec<[f32; 4]>
+    pub limit: Vec<u32>
+    pub source: Vec<u32>
+    pub source_tick: Vec<u32>
+    pub available: Vec<u32>
+    pub body: Vec<u32>
+    pub tick: u32
+    pub detached: Vec<u32>
+    pub input_tick: Vec<u32>
+}
+
+pub fn PartsRuntime.for_count(count: u64) -> PartsRuntime {
+    let n = if count > DEFAULT_SLOTS { count } else { DEFAULT_SLOTS }
+    PartsRuntime {
+        provider: Vec.filled<u32>(n, 0u32)
+        stamp: Vec.filled<u32>(n, 0u32)
+        height: Vec.filled<f32>(n, 0.0f32)
+        flow: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        wetness: Vec.filled<f32>(n, 0.0f32)
+        applied: Vec.filled<[f32; 2]>(n, [0.0f32, 0.0f32])
+        force: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        moment: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        point: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        velocity: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        relative: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        motion: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        state: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        limit: Vec.filled<u32>(n, 0u32)
+        source: Vec.filled<u32>(n, 0u32)
+        source_tick: Vec.filled<u32>(n, 0u32)
+        available: Vec.filled<u32>(n, 0u32)
+        body: Vec.filled<u32>(n, 0u32)
+        tick: 0u32
+        detached: Vec.filled<u32>(n, 0u32)
+        input_tick: Vec.filled<u32>(n, 0u32)
+    }
+}
+
+pub fn PartsRuntime.clone_rt(r: PartsRuntime) -> PartsRuntime {
+    PartsRuntime {
+        provider: clone_u32_vec(r.provider.view_of()), stamp: clone_u32_vec(r.stamp.view_of()),
+        height: clone_f32_vec(r.height.view_of()), flow: clone_v3_vec(r.flow.view_of()),
+        wetness: clone_f32_vec(r.wetness.view_of()), applied: clone_v2_vec(r.applied.view_of()),
+        force: clone_v3_vec(r.force.view_of()), moment: clone_v3_vec(r.moment.view_of()),
+        point: clone_v3_vec(r.point.view_of()), velocity: clone_v3_vec(r.velocity.view_of()),
+        relative: clone_v3_vec(r.relative.view_of()), motion: clone_v4_vec(r.motion.view_of()),
+        state: clone_v4_vec(r.state.view_of()), limit: clone_u32_vec(r.limit.view_of()),
+        source: clone_u32_vec(r.source.view_of()), source_tick: clone_u32_vec(r.source_tick.view_of()),
+        available: clone_u32_vec(r.available.view_of()), body: clone_u32_vec(r.body.view_of()),
+        tick: r.tick, detached: clone_u32_vec(r.detached.view_of()),
+        input_tick: clone_u32_vec(r.input_tick.view_of()),
+    }
+}
+
+pub fn PartsRuntime.ensure_len(mut r: PartsRuntime, count: u64) {
+    let n = if count > DEFAULT_SLOTS { count } else { DEFAULT_SLOTS }
+    while r.provider.len() < n { r.provider.push(0u32) }
+    while r.stamp.len() < n { r.stamp.push(0u32) }
+    while r.height.len() < n { r.height.push(0.0f32) }
+    while r.flow.len() < n { r.flow.push([0.0f32, 0.0f32, 0.0f32]) }
+    while r.wetness.len() < n { r.wetness.push(0.0f32) }
+    while r.applied.len() < n { r.applied.push([0.0f32, 0.0f32]) }
+    while r.force.len() < n { r.force.push([0.0f32, 0.0f32, 0.0f32]) }
+    while r.moment.len() < n { r.moment.push([0.0f32, 0.0f32, 0.0f32]) }
+    while r.point.len() < n { r.point.push([0.0f32, 0.0f32, 0.0f32]) }
+    while r.velocity.len() < n { r.velocity.push([0.0f32, 0.0f32, 0.0f32]) }
+    while r.relative.len() < n { r.relative.push([0.0f32, 0.0f32, 0.0f32]) }
+    while r.motion.len() < n { r.motion.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    while r.state.len() < n { r.state.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    while r.limit.len() < n { r.limit.push(0u32) }
+    while r.source.len() < n { r.source.push(0u32) }
+    while r.source_tick.len() < n { r.source_tick.push(0u32) }
+    while r.available.len() < n { r.available.push(0u32) }
+    while r.body.len() < n { r.body.push(0u32) }
+    while r.detached.len() < n { r.detached.push(0u32) }
+    while r.input_tick.len() < n { r.input_tick.push(0u32) }
+}
+
+pub struct MassRuntime {
+    pub current: [f32; 4]
+    pub current_inertia: [f32; 3]
+    pub current_principal: [f32; 3]
+    pub current_orientation: [f32; 4]
+    pub handoff_energy: [f32; 4]
+    pub handoff_tick: u32
+    pub mask: u32
+    pub attached: Vec<bool>
+    pub updated: u32
+}
+
+pub fn MassRuntime.default() -> MassRuntime {
+    MassRuntime {
+        current: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        current_inertia: [0.0f32, 0.0f32, 0.0f32]
+        current_principal: [0.0f32, 0.0f32, 0.0f32]
+        current_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        handoff_energy: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        handoff_tick: 0u32
+        mask: 0u32
+        attached: Vec.new<bool>()
+        updated: 0u32
+    }
+}
+
+pub fn MassRuntime.clone_rt(r: MassRuntime) -> MassRuntime {
+    MassRuntime {
+        current: r.current, current_inertia: r.current_inertia,
+        current_principal: r.current_principal, current_orientation: r.current_orientation,
+        handoff_energy: r.handoff_energy, handoff_tick: r.handoff_tick,
+        mask: r.mask, attached: clone_bool_vec(r.attached.view_of()), updated: r.updated,
+    }
+}
+
+// ============================================================================
+// Entry Wrappers & Complete `VehicleEntry`
+// ============================================================================
+
+pub struct GroundEntry {
+    pub config: GroundComponent
+    pub runtime: GroundRuntime
+}
+
+pub fn GroundEntry.new_for_wheels(move config: GroundComponent, wheel_count: u64) -> GroundEntry {
+    config.ensure_len(wheel_count)
+    GroundEntry { config: move config, runtime: GroundRuntime.for_count(wheel_count) }
+}
+
+pub fn GroundEntry.clone_entry(g: GroundEntry) -> GroundEntry {
+    GroundEntry { config: g.config.clone_comp(), runtime: g.runtime.clone_rt() }
+}
+
+pub fn GroundEntry.is_slot_active(g: GroundEntry, i: u64) -> bool { g.config.is_slot_active(i) }
+pub fn GroundEntry.set_slot_active(mut g: GroundEntry, i: u64, on: bool, count: u64) { g.config.set_slot_active(i, on, count) }
+
+pub fn GroundEntry.to_component_json(g: GroundEntry) -> std.json.Value {
+    let o = JObj.new()
+    o.put("ids", ju32_slice(g.config.ids.view_of()))
+    o.put("active", ju32(g.config.active))
+    o.put("detached", ju32_slice(g.runtime.detached.view_of()))
+    o.put("axes", jvec3_slice(g.config.axes.view_of()))
+    o.put("widths", jf32_slice(g.config.widths.view_of()))
+    o.put("groups", ju32_slice(g.config.groups.view_of()))
+    o.put("groupInputs", jvec3(g.config.group_inputs))
+    o.put("axle", ju32_slice(g.config.axle.view_of()))
+    o.put("curve", jvec4_slice(g.config.curve.view_of()))
+    o.put("driveScale", jf32_slice(g.config.drive_scale.view_of()))
+    o.put("assistance", jvec2_slice(g.runtime.assistance.view_of()))
+    o.put("condition", jf32_slice(g.runtime.condition.view_of()))
+    o.put("contactLimit", ju32_slice(g.runtime.contact_limit.view_of()))
+    o.put("surfaceWet", jf32_slice(g.config.surface_wet.view_of()))
+    o.put("wetStamp", ju32_slice(g.runtime.wet_stamp.view_of()))
+    o.put("wetSource", ju32_slice(g.runtime.wet_source.view_of()))
+    o.put("wind", jvec3(g.config.wind))
+    o.put("windStamp", ju32(g.runtime.wind_stamp))
+    o.put("windSource", ju32(g.runtime.wind_source))
+    o.put("ambient", jvec3(g.config.ambient))
+    o.put("aeroPoint", jvec3(g.config.aero_point))
+    o.put("normalArea", jvec3(g.config.normal_area))
+    o.build()
+}
+
+pub struct DriveEntry {
+    pub config: DriveComponent
+    pub runtime: DriveRuntime
+}
+
+pub fn DriveEntry.new(move config: DriveComponent) -> DriveEntry {
+    config.pending_gear = config.gear
+    DriveEntry { config: move config, runtime: DriveRuntime.default() }
+}
+
+pub fn DriveEntry.clone_entry(d: DriveEntry) -> DriveEntry {
+    DriveEntry { config: d.config.clone_comp(), runtime: d.runtime.clone_rt() }
+}
+
+pub fn DriveEntry.to_component_json(d: DriveEntry) -> std.json.Value {
+    let o = JObj.new()
+    o.put("model", ju32(d.config.model))
+    o.put("automatic", jbool(d.config.automatic))
+    o.put("curve", jvec2_slice(d.config.curve.view_of()))
+    o.put("idleRPM", jf32(d.config.idle_rpm))
+    o.put("redline", jf32(d.config.redline))
+    o.put("inertia", jf32(d.config.inertia))
+    o.put("engineBrake", jf32(d.config.engine_brake))
+    o.put("clutch", jf32(d.config.clutch))
+    o.put("capacity", jf32(d.config.capacity))
+    o.put("gearCount", ju32(d.config.gear_count))
+    o.put("gear", ji32(d.config.gear))
+    o.put("pendingGear", ji32(d.config.pending_gear))
+    o.put("ratios", jf32_slice(d.config.ratios.view_of()))
+    o.put("reverse", jf32(d.config.reverse))
+    o.put("finalDrive", jf32(d.config.final_drive))
+    o.put("upRPM", jf32(d.config.up_rpm))
+    o.put("downRPM", jf32(d.config.down_rpm))
+    o.put("shiftTicks", ju32(d.config.shift_ticks))
+    o.put("lockout", ju32(d.config.lockout))
+    o.put("differential", ju32(d.config.differential))
+    o.put("bias", jf32(d.config.bias))
+    o.put("topSpeed", jf32(d.config.top_speed))
+    o.put("lateralAid", jf32(d.config.lateral_aid))
+    o.put("yawAid", jf32(d.config.yaw_aid))
+    o.put("crank", jf32(d.runtime.crank))
+    o.put("remaining", ju32(d.runtime.remaining))
+    o.put("nextShift", ju32(d.runtime.next_shift))
+    o.put("shaft", jf32(d.runtime.shaft))
+    o.put("slip", jf32(d.runtime.slip))
+    o.put("engagement", jf32(d.runtime.engagement))
+    o.put("engineTorque", jf32(d.runtime.engine_torque))
+    o.put("axleTorque", jf32(d.runtime.axle_torque))
+    o.put("phase", jf32(d.runtime.phase))
+    o.put("axles", jvec4_slice(d.runtime.axles.view_of()))
+    o.build()
+}
+
+pub struct PartsEntry {
+    pub config: PartsComponent
+    pub runtime: PartsRuntime
+}
+
+pub fn PartsEntry.new(move config: PartsComponent) -> PartsEntry {
+    config.ensure_len()
+    let cnt = config.count.to_u64()
+    PartsEntry { config: move config, runtime: PartsRuntime.for_count(cnt) }
+}
+
+pub fn PartsEntry.clone_entry(p: PartsEntry) -> PartsEntry {
+    PartsEntry { config: p.config.clone_comp(), runtime: p.runtime.clone_rt() }
+}
+
+pub fn PartsEntry.is_slot_active(p: PartsEntry, i: u64) -> bool { p.config.is_slot_active(i) }
+pub fn PartsEntry.set_slot_active(mut p: PartsEntry, i: u64, on: bool, count: u64) { p.config.set_slot_active(i, on, count) }
+
+pub fn PartsEntry.to_component_json(p: PartsEntry) -> std.json.Value {
+    let o = JObj.new()
+    o.put("count", ju32(p.config.count))
+    o.put("ids", ju32_slice(p.config.ids.view_of()))
+    o.put("kind", ju32_slice(p.config.kind.view_of()))
+    o.put("mounts", jvec3_slice(p.config.mounts.view_of()))
+    o.put("axes", jvec3_slice(p.config.axes.view_of()))
+    o.put("up", jvec3_slice(p.config.up.view_of()))
+    o.put("tuning", jvec4_slice(p.config.tuning.view_of()))
+    o.put("extra", jvec4_slice(p.config.extra.view_of()))
+    o.put("lift", jvec4_slice(p.config.lift.view_of()))
+    o.put("drag", jvec4_slice(p.config.drag.view_of()))
+    o.put("controls", jvec2_slice(p.config.controls.view_of()))
+    o.put("owner", ju32(p.config.owner))
+    o.put("wind", jvec3(p.config.wind))
+    o.put("mask", ju32(p.config.mask))
+    o.put("active", ju32(p.config.active))
+    o.put("hold", ju32(p.config.hold))
+    o.put("provider", ju32_slice(p.runtime.provider.view_of()))
+    o.put("stamp", ju32_slice(p.runtime.stamp.view_of()))
+    o.put("height", jf32_slice(p.runtime.height.view_of()))
+    o.put("flow", jvec3_slice(p.runtime.flow.view_of()))
+    o.put("wetness", jf32_slice(p.runtime.wetness.view_of()))
+    o.put("applied", jvec2_slice(p.runtime.applied.view_of()))
+    o.put("force", jvec3_slice(p.runtime.force.view_of()))
+    o.put("moment", jvec3_slice(p.runtime.moment.view_of()))
+    o.put("point", jvec3_slice(p.runtime.point.view_of()))
+    o.put("velocity", jvec3_slice(p.runtime.velocity.view_of()))
+    o.put("relative", jvec3_slice(p.runtime.relative.view_of()))
+    o.put("motion", jvec4_slice(p.runtime.motion.view_of()))
+    o.put("state", jvec4_slice(p.runtime.state.view_of()))
+    o.put("limit", ju32_slice(p.runtime.limit.view_of()))
+    o.put("source", ju32_slice(p.runtime.source.view_of()))
+    o.put("sourceTick", ju32_slice(p.runtime.source_tick.view_of()))
+    o.put("available", ju32_slice(p.runtime.available.view_of()))
+    o.put("body", ju32_slice(p.runtime.body.view_of()))
+    o.put("tick", ju32(p.runtime.tick))
+    o.put("detached", ju32_slice(p.runtime.detached.view_of()))
+    o.put("inputTick", ju32_slice(p.runtime.input_tick.view_of()))
+    o.build()
+}
+
+pub struct MassEntry {
+    pub config: MassComponent
+    pub runtime: MassRuntime
+}
+
+pub fn MassEntry.new(move config: MassComponent) -> MassEntry {
+    config.ensure_len()
+    MassEntry { config: move config, runtime: MassRuntime.default() }
+}
+
+pub fn MassEntry.clone_entry(m: MassEntry) -> MassEntry {
+    MassEntry { config: m.config.clone_comp(), runtime: m.runtime.clone_rt() }
+}
+
+pub fn MassEntry.to_component_json(m: MassEntry) -> std.json.Value {
+    let o = JObj.new()
+    o.put("count", ju32(m.config.count))
+    o.put("base", jvec4(m.config.base))
+    o.put("inertia", jvec3(m.config.inertia))
+    o.put("wheelSlotOffset", ju32(m.config.wheel_slot_offset))
+    o.put("slots", ju32_slice(m.config.slots.view_of()))
+    o.put("free", jopt_str_slice(m.config.free.view_of()))
+    o.put("solids", jvec4_slice(m.config.solids.view_of()))
+    o.put("moments", jvec3_slice(m.config.moments.view_of()))
+    o.put("fixedProducts", jvec3(m.config.fixed_products))
+    o.put("products", jvec3_slice(m.config.products.view_of()))
+    o.put("current", jvec4(m.runtime.current))
+    o.put("currentInertia", jvec3(m.runtime.current_inertia))
+    o.put("currentPrincipal", jvec3(m.runtime.current_principal))
+    o.put("currentOrientation", jvec4(m.runtime.current_orientation))
+    o.put("handoffEnergy", jvec4(m.runtime.handoff_energy))
+    o.put("handoffTick", ju32(m.runtime.handoff_tick))
+    o.put("mask", ju32(m.runtime.mask))
+    o.put("updated", ju32(m.runtime.updated))
+    o.build()
+}
+
+pub struct VehicleEntry {
+    pub vehicle: VehicleComponent
+    pub runtime: VehicleRuntime
+    pub ground: Option<GroundEntry>
+    pub drive: Option<DriveEntry>
+    pub parts: Option<PartsEntry>
+    pub mass: Option<MassEntry>
+}
+
+pub fn VehicleEntry.new(
+    move vehicle: VehicleComponent,
+    move ground: Option<GroundComponent>,
+    move drive: Option<DriveComponent>,
+    move parts: Option<PartsComponent>,
+    move mass: Option<MassComponent>,
+) -> VehicleEntry {
+    vehicle.ensure_len()
+    let wc = vehicle.count.to_u64()
+    VehicleEntry {
+        vehicle: move vehicle
+        runtime: VehicleRuntime.for_count(wc)
+        ground: match move ground { .Some(g) => .Some(GroundEntry.new_for_wheels(move g, wc)), .None => .None }
+        drive: match move drive { .Some(d) => .Some(DriveEntry.new(move d)), .None => .None }
+        parts: match move parts { .Some(p) => .Some(PartsEntry.new(move p)), .None => .None }
+        mass: match move mass { .Some(m) => .Some(MassEntry.new(move m)), .None => .None }
+    }
+}
+
+pub fn VehicleEntry.clone_entry(e: VehicleEntry) -> VehicleEntry {
+    VehicleEntry {
+        vehicle: e.vehicle.clone_comp()
+        runtime: e.runtime.clone_rt()
+        ground: match e.ground { .Some(g) => .Some(g.clone_entry()), .None => .None }
+        drive: match e.drive { .Some(d) => .Some(d.clone_entry()), .None => .None }
+        parts: match e.parts { .Some(p) => .Some(p.clone_entry()), .None => .None }
+        mass: match e.mass { .Some(m) => .Some(m.clone_entry()), .None => .None }
+    }
+}
+
+pub fn VehicleEntry.ensure_len(mut e: VehicleEntry) {
+    e.vehicle.ensure_len()
+    let wc = e.vehicle.count.to_u64()
+    e.runtime.ensure_len(wc)
+    let g_opt = std.mem.replace(mut e.ground, Option<GroundEntry>.None)
+    if g_opt is .Some(g) {
+        g.config.ensure_len(wc)
+        g.runtime.ensure_len(wc)
+        e.ground = .Some(move g)
+    }
+    let p_opt = std.mem.replace(mut e.parts, Option<PartsEntry>.None)
+    if p_opt is .Some(p) {
+        p.config.ensure_len()
+        let pc = p.config.count.to_u64()
+        p.runtime.ensure_len(pc)
+        e.parts = .Some(move p)
+    }
+    let m_opt = std.mem.replace(mut e.mass, Option<MassEntry>.None)
+    if m_opt is .Some(m) {
+        m.config.ensure_len()
+        e.mass = .Some(move m)
+    }
+}
+
+pub fn VehicleEntry.to_vehicle_json(e: VehicleEntry) -> std.json.Value {
+    let o = JObj.new()
+    let c = e.vehicle
+    o.put("count", ju32(c.count))
+    o.put("sweep", jbool(c.sweep))
+    o.put("mask", ju32(c.mask))
+    o.put("mounts", jvec4_slice(c.mounts.view_of()))
+    o.put("struts", jvec4_slice(c.struts.view_of()))
+    o.put("rubber", jvec4_slice(c.rubber.view_of()))
+    o.put("roles", jvec4_slice(c.roles.view_of()))
+    o.put("antiRoll", jf32_slice(c.anti_roll.view_of()))
+    o.put("rebound", jf32(c.rebound))
+    o.put("bumpStop", jf32(c.bump_stop))
+    o.put("steerLimit", jf32(c.steer_limit))
+    o.put("steerRate", jf32(c.steer_rate))
+    o.put("speedFade", jf32(c.speed_fade))
+    o.put("ackermann", jf32(c.ackermann))
+    o.put("motorTorque", jf32(c.motor_torque))
+    o.put("powerKW", jf32(c.power_kw))
+    o.put("reduction", jf32(c.reduction))
+    o.put("efficiency", jf32(c.efficiency))
+    o.put("rpmLimit", jf32(c.rpm_limit))
+    o.put("coupling", jf32(c.coupling))
+    o.put("brakeTorque", jf32(c.brake_torque))
+    o.put("parkTorque", jf32(c.park_torque))
+    o.put("traction", jf32(c.traction))
+    o.put("abs", jf32(c.abs))
+    o.put("stability", jf32(c.stability))
+    o.put("terrain", jvec2(c.terrain))
+    o.put("wetLoss", jf32(c.wet_loss))
+    o.put("aero", jvec2(c.aero))
+    o.put("owner", ju32(c.owner))
+    o.put("hold", ju32(c.hold))
+    o.put("controls", jvec4(c.controls))
+    if c.tire_model == TIRE_MODEL_PACEJKA { o.put("tireModel", jstr("pacejka")) }
+    if c.drive_train == DRIVE_TRAIN_TRACKED { o.put("driveTrain", jstr("tracked")) }
+    if c.pacejka is .Some(p) { o.put("pacejka", p.to_json_norm0()) }
+    if c.track is .Some(t) { o.put("track", t.to_json_norm0()) }
+
+    let rt = e.runtime
+    o.put("ready", jbool(rt.ready))
+    o.put("rack", jf32(rt.rack))
+    o.put("contacts", ju32(rt.contacts))
+    o.put("speed", jf32(rt.speed))
+    o.put("lateralSpeed", jf32(rt.lateral_speed))
+    o.put("yawRate", jf32(rt.yaw_rate))
+    o.put("motorRPM", jf32(rt.motor_rpm))
+    o.put("driveKW", jf32(rt.drive_kw))
+    o.put("downforce", jf32(rt.downforce))
+    o.put("drag", jvec3(rt.drag))
+    o.put("wheels", jvec4_slice(rt.wheels.view_of()))
+    o.put("forces", jvec4_slice(rt.forces.view_of()))
+    o.put("slip", jvec4_slice(rt.slip.view_of()))
+    o.put("torques", jvec4_slice(rt.torques.view_of()))
+    o.put("points", jvec3_slice(rt.points.view_of()))
+    o.put("normals", jvec3_slice(rt.normals.view_of()))
+    o.put("support", ju32_slice(rt.support.view_of()))
+    o.put("material", ju32_slice(rt.material.view_of()))
+    o.put("contactSpeed", jvec3_slice(rt.contact_speed.view_of()))
+    o.put("pendingOwner", ju32(rt.pending_owner))
+    o.put("handoverTick", ju32(rt.handover_tick))
+    o.put("inputTick", ju32(rt.input_tick))
+    o.put("tick", ju32(rt.tick))
+    o.put("resultTick", ju32(rt.result_tick))
+    o.put("previous", jvec4(rt.previous))
+    o.put("acceleration", jvec3(rt.acceleration))
+    o.put("properG", jvec3(rt.proper_g))
+    o.put("rates", jvec3(rt.rates))
+    o.put("kinematics", jvec4(rt.kinematics))
+    o.put("landing", jvec4(rt.landing))
+    o.put("events", jvec4_slice(rt.events.view_of()))
+    o.put("sequence", ju32(rt.sequence))
+    o.put("assisted", jvec4(rt.assisted))
+    o.build()
+}

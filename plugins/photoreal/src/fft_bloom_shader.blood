@@ -1,0 +1,578 @@
+/// The compute shader of the bloom.
+namespace pe_photoreal
+
+// ---------------------------------------------------------------------------
+// 3. Inline WGSL 2D Radix-2 Stockham FFT & Fraunhofer Aperture PSF Shaders
+// ---------------------------------------------------------------------------
+
+pub const WGSL_FFT_BLOOM: str = r#"
+struct FftBloomParams {
+    dims_grid: vec4u,      // (grid_n, log2_n, src_w, src_h)
+    pad_blades: vec4u,     // (zero_pad_margin, blade_count, dst_w, dst_h)
+    aperture_opt: vec4f,   // (aperture_radius, blade_curvature, rotation_rad, chromatic_dispersion)
+    glare_dust: vec4f,     // (dust_scratch_strength, glare_weight, glare_radius, inv_n)
+    bloom_ctrl: vec4f,     // (bloom_threshold, bloom_knee, bloom_intensity, mode_scale)
+};
+
+@group(0) @binding(0) var<uniform> fft_params: FftBloomParams;
+@group(0) @binding(1) var<storage, read_write> fft_buf_a: array<vec2f>;
+@group(0) @binding(2) var<storage, read_write> fft_buf_b: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> psf_freq_buf: array<vec2f>;
+@group(0) @binding(4) var<storage, read_write> psf_spatial_buf: array<vec2f>;
+@group(0) @binding(5) var<storage, read_write> psf_row_sums: array<f32>;
+@group(0) @binding(6) var<storage, read_write> psf_chan_sums: array<f32>;
+@group(0) @binding(7) var scene_hdr_tex: texture_2d<f32>;
+@group(0) @binding(8) var dst_hdr_tex: texture_storage_2d<rgba16float, write>;
+
+const FFT_PI: f32 = 3.14159265358979323846;
+const FFT_TAU: f32 = 6.28318530717958647692;
+
+// 8 KiB total workgroup shared memory (`2 * 512 * 8 B <= 16 KiB` WebGPU baseline limit!)
+var<workgroup> smem_a: array<vec2f, 512>;
+var<workgroup> smem_b: array<vec2f, 512>;
+
+fn fft_cmul(a: vec2f, b: vec2f) -> vec2f {
+    return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+fn fft_plane_idx(c: u32, y: u32, x: u32, n: u32) -> u32 {
+    return ((c * n) + y) * n + x;
+}
+
+/// Executes in-shared-memory 1D Radix-2 Stockham Auto-Sorting FFT over `smem_a[0..n)`.
+/// Returns `true` if final output resides in `smem_b`, `false` if in `smem_a`.
+fn fft_stockham_1d(tid: u32, n: u32, log2_n: u32, dir_sign: f32) -> bool {
+    let half_n = n >> 1u;
+    var m: u32 = 1u;
+    for (var s: u32 = 0u; s < log2_n; s = s + 1u) {
+        let even = (s & 1u) == 0u;
+        if (tid < half_n) {
+            let k = tid & (m - 1u);
+            let j = tid - k;
+            let out0 = (j << 1u) + k;
+            let out1 = out0 + m;
+            let angle = dir_sign * FFT_TAU * f32(k) / f32(m << 1u);
+            let w = vec2f(cos(angle), sin(angle));
+            var u = vec2f(0.0);
+            var v = vec2f(0.0);
+            if (even) {
+                u = smem_a[tid];
+                v = smem_a[tid + half_n];
+            } else {
+                u = smem_b[tid];
+                v = smem_b[tid + half_n];
+            }
+            let wv = fft_cmul(w, v);
+            if (even) {
+                smem_b[out0] = u + wv;
+                smem_b[out1] = u - wv;
+            } else {
+                smem_a[out0] = u + wv;
+                smem_a[out1] = u - wv;
+            }
+        }
+        workgroupBarrier();
+        m = m << 1u;
+    }
+    return (log2_n & 1u) == 1u;
+}
+
+// ===========================================================================
+// APERTURE PSF BAKE KERNELS (Run Once When Aperture Parameters Change!)
+// ===========================================================================
+
+fn fft_polygon_sdf(p_in: vec2f, blades: u32, radius: f32, curvature: f32, rot: f32) -> f32 {
+    let cr = cos(rot);
+    let sr = sin(rot);
+    let p = vec2f(p_in.x * cr - p_in.y * sr, p_in.x * sr + p_in.y * cr);
+    let nf = f32(max(blades, 3u));
+    let sector = FFT_TAU / nf;
+    let ang = atan2(p.y, p.x);
+    let local_a = (ang - sector * floor((ang + 0.5 * sector) / sector));
+    let r_p = length(p);
+    let poly_d = r_p * cos(local_a) - radius * cos(0.5 * sector);
+    let circ_d = r_p - radius;
+    return mix(poly_d, circ_d, clamp(curvature, 0.0, 0.45));
+}
+
+/// Step B1: Synthesizes procedural polygonal N-blade optical pupil (with chromatic wavelength scaling
+/// & subtle microscopic dust specks + diffraction scratch streaks) into `fft_buf_a`.
+@compute @workgroup_size(8, 8, 1)
+fn fft_bake_pupil(@builtin(global_invocation_id) gid: vec3u) {
+    let n = fft_params.dims_grid.x;
+    let c = gid.z;
+    if (gid.x >= n || gid.y >= n || c >= 3u) {
+        return;
+    }
+    let nf = f32(n);
+    let uv = (vec2f(f32(gid.x), f32(gid.y)) - vec2f(nf * 0.5)) / nf;
+
+    // Chromatic Fraunhofer scaling: red wavelength > green > blue -> slightly smaller pupil for red
+    // produces wider red diffraction starburst spikes & subtle prism fringing!
+    let disp = fft_params.aperture_opt.w;
+    let chan_offset = select(select(1.0, 0.0, c == 1u), -1.0, c == 2u);
+    let wave_scale = 1.0 + disp * chan_offset;
+    let rad_c = fft_params.aperture_opt.x / max(wave_scale, 0.5);
+
+    let blades = fft_params.pad_blades.y;
+    let curv = fft_params.aperture_opt.y;
+    let rot = fft_params.aperture_opt.z;
+    let sdf = fft_polygon_sdf(uv, blades, rad_c, curv, rot);
+
+    // Smooth anti-aliased pupil aperture edge (~1.25 texels)
+    let aa_w = 1.25 / nf;
+    var trans = 1.0 - smoothstep(-aa_w, aa_w, sdf);
+
+    // Subtle lens dust specks & micro-scratch diffraction streaks
+    let dust_str = fft_params.glare_dust.x;
+    if (dust_str > 1e-4 && trans > 1e-4) {
+        // 3 deterministic microscopic dust occluders inside pupil
+        let d0 = length(uv - vec2f(rad_c * 0.34, -rad_c * 0.22)) / max(rad_c * 0.09, 1e-4);
+        let d1 = length(uv - vec2f(-rad_c * 0.28, rad_c * 0.31)) / max(rad_c * 0.07, 1e-4);
+        let d2 = length(uv - vec2f(rad_c * 0.12, rad_c * 0.44)) / max(rad_c * 0.06, 1e-4);
+        let speck = (1.0 - smoothstep(0.6, 1.0, d0)) * 0.55
+            + (1.0 - smoothstep(0.6, 1.0, d1)) * 0.45
+            + (1.0 - smoothstep(0.6, 1.0, d2)) * 0.40;
+        // 2 thin diagonal micro-scratches casting faint diffraction streaks
+        let s_line0 = abs(uv.x * 0.866 + uv.y * 0.5 - rad_c * 0.08);
+        let s_line1 = abs(uv.x * 0.342 - uv.y * 0.940 + rad_c * 0.11);
+        let scratch = (exp(-pow(s_line0 / (1.8 / nf), 2.0)) + 0.7 * exp(-pow(s_line1 / (1.8 / nf), 2.0))) * 0.35;
+        let occ = clamp((speck + scratch) * dust_str, 0.0, 0.85);
+        trans = trans * (1.0 - occ);
+    }
+
+    fft_buf_a[fft_plane_idx(c, gid.y, gid.x, n)] = vec2f(trans, 0.0);
+}
+
+/// Step B2 (vertical half): Forward vertical 1D FFT `fft_buf_b -> fft_buf_a` (raw, no multiply).
+@compute @workgroup_size(256, 1, 1)
+fn fft_vert_fwd_raw(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(workgroup_id) wgid: vec3u,
+) {
+    let n = fft_params.dims_grid.x;
+    let log2_n = fft_params.dims_grid.y;
+    let x = wgid.y;
+    let c = wgid.z;
+    if (x >= n || c >= 3u) { return; }
+    let tid = lid.x;
+
+    if (tid < n) {
+        smem_a[tid] = fft_buf_b[fft_plane_idx(c, tid, x, n)];
+    }
+    if (tid + 256u < n) {
+        smem_a[tid + 256u] = fft_buf_b[fft_plane_idx(c, tid + 256u, x, n)];
+    }
+    workgroupBarrier();
+
+    let use_b = fft_stockham_1d(tid, n, log2_n, -1.0);
+
+    if (tid < n) {
+        let v = select(smem_a[tid], smem_b[tid], use_b);
+        fft_buf_a[fft_plane_idx(c, tid, x, n)] = v;
+    }
+    if (tid + 256u < n) {
+        let v = select(smem_a[tid + 256u], smem_b[tid + 256u], use_b);
+        fft_buf_a[fft_plane_idx(c, tid + 256u, x, n)] = v;
+    }
+}
+
+/// Step B3a: Computes Fraunhofer PSF intensity `|U(x,y)|^2` + optional wide-angle Mie glare halo,
+/// stores unnormalized spatial PSF into `psf_spatial_buf`, and reduces each row's sum into `psf_row_sums`.
+@compute @workgroup_size(256, 1, 1)
+fn fft_psf_intensity_row_sum(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(workgroup_id) wgid: vec3u,
+) {
+    let n = fft_params.dims_grid.x;
+    let y = wgid.y;
+    let c = wgid.z;
+    if (y >= n || c >= 3u) { return; }
+    let tid = lid.x;
+    let nf = f32(n);
+    let half_n = n >> 1u;
+    let dy = select(f32(y), f32(y) - nf, y > half_n);
+
+    // Peak diffraction energy scales ~ (aperture_area)^2; scale by inv_n^2 for clean dynamic range
+    let inv_n2 = fft_params.glare_dust.w * fft_params.glare_dust.w;
+    let glare_w = fft_params.glare_dust.y;
+    let glare_sig = max(fft_params.glare_dust.z * nf, 1.0);
+
+    var partial = 0.0;
+
+    if (tid < n) {
+        let idx = fft_plane_idx(c, y, tid, n);
+        let u = fft_buf_a[idx];
+        let fraun = dot(u, u) * inv_n2;
+        let dx = select(f32(tid), f32(tid) - nf, tid > half_n);
+        let r = sqrt(dx * dx + dy * dy);
+        // Subtle Mie optical glare halo blended smoothly around Fraunhofer diffraction core
+        let glare = glare_w * exp(-r / glare_sig) * (1.0 / (1.0 + 0.08 * r * r));
+        let val = max(fraun + glare * 0.25, 0.0);
+        psf_spatial_buf[idx] = vec2f(val, 0.0);
+        partial = partial + val;
+    }
+    if (tid + 256u < n) {
+        let x2 = tid + 256u;
+        let idx2 = fft_plane_idx(c, y, x2, n);
+        let u2 = fft_buf_a[idx2];
+        let fraun2 = dot(u2, u2) * inv_n2;
+        let dx2 = select(f32(x2), f32(x2) - nf, x2 > half_n);
+        let r2 = sqrt(dx2 * dx2 + dy * dy);
+        let glare2 = glare_w * exp(-r2 / glare_sig) * (1.0 / (1.0 + 0.08 * r2 * r2));
+        let val2 = max(fraun2 + glare2 * 0.25, 0.0);
+        psf_spatial_buf[idx2] = vec2f(val2, 0.0);
+        partial = partial + val2;
+    }
+
+    smem_a[tid] = vec2f(partial, 0.0);
+    workgroupBarrier();
+
+    // Tree reduction over 256 threads for exact per-row PSF energy sum
+    var stride: u32 = 128u;
+    for (var step: u32 = 0u; step < 8u; step = step + 1u) {
+        if (tid < stride) {
+            smem_a[tid].x = smem_a[tid].x + smem_a[tid + stride].x;
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (tid == 0u) {
+        psf_row_sums[c * n + y] = smem_a[0u].x;
+    }
+}
+
+/// Step B3b: Reduces per-row sums into exact per-channel total PSF energy `psf_chan_sums[0..3]`.
+@compute @workgroup_size(256, 1, 1)
+fn fft_psf_total_sum(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(workgroup_id) wgid: vec3u,
+) {
+    let n = fft_params.dims_grid.x;
+    let c = wgid.z;
+    if (c >= 3u) { return; }
+    let tid = lid.x;
+
+    var acc = 0.0;
+    if (tid < n) { acc = acc + psf_row_sums[c * n + tid]; }
+    if (tid + 256u < n) { acc = acc + psf_row_sums[c * n + tid + 256u]; }
+    smem_a[tid] = vec2f(acc, 0.0);
+    workgroupBarrier();
+
+    var stride: u32 = 128u;
+    for (var step: u32 = 0u; step < 8u; step = step + 1u) {
+        if (tid < stride) {
+            smem_a[tid].x = smem_a[tid].x + smem_a[tid + stride].x;
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (tid == 0u) {
+        psf_chan_sums[c] = max(smem_a[0u].x, 1e-8);
+    }
+}
+
+/// Step B3c: Normalizes spatial PSF strictly to unit energy (`sum(PSF_c) == 1.0`) and copies to `fft_buf_a`.
+@compute @workgroup_size(8, 8, 1)
+fn fft_psf_normalize(@builtin(global_invocation_id) gid: vec3u) {
+    let n = fft_params.dims_grid.x;
+    let c = gid.z;
+    if (gid.x >= n || gid.y >= n || c >= 3u) { return; }
+    let idx = fft_plane_idx(c, gid.y, gid.x, n);
+    let inv_sum = 1.0 / max(psf_chan_sums[c], 1e-8);
+    let norm_val = psf_spatial_buf[idx].x * inv_sum;
+    let v = vec2f(norm_val, 0.0);
+    psf_spatial_buf[idx] = v;
+    fft_buf_a[idx] = v;
+}
+
+/// Step B4: Forward vertical 1D FFT of normalized spatial PSF (`fft_buf_b -> psf_freq_buf`).
+@compute @workgroup_size(256, 1, 1)
+fn fft_vert_fwd_to_psf(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(workgroup_id) wgid: vec3u,
+) {
+    let n = fft_params.dims_grid.x;
+    let log2_n = fft_params.dims_grid.y;
+    let x = wgid.y;
+    let c = wgid.z;
+    if (x >= n || c >= 3u) { return; }
+    let tid = lid.x;
+
+    if (tid < n) {
+        smem_a[tid] = fft_buf_b[fft_plane_idx(c, tid, x, n)];
+    }
+    if (tid + 256u < n) {
+        smem_a[tid + 256u] = fft_buf_b[fft_plane_idx(c, tid + 256u, x, n)];
+    }
+    workgroupBarrier();
+
+    let use_b = fft_stockham_1d(tid, n, log2_n, -1.0);
+
+    if (tid < n) {
+        let v = select(smem_a[tid], smem_b[tid], use_b);
+        psf_freq_buf[fft_plane_idx(c, tid, x, n)] = v;
+    }
+    if (tid + 256u < n) {
+        let v = select(smem_a[tid + 256u], smem_b[tid + 256u], use_b);
+        psf_freq_buf[fft_plane_idx(c, tid + 256u, x, n)] = v;
+    }
+}
+
+// ===========================================================================
+// LIVE 5-PASS REAL-TIME GPU 2D FFT CONVOLUTION BLOOM PIPELINE
+// ===========================================================================
+
+fn fft_soft_bright_pass(rgb: vec3f, threshold: f32, knee: f32) -> vec3f {
+    if (threshold <= 1e-6) {
+        return max(rgb, vec3f(0.0));
+    }
+    let luma = max(max(rgb.r, rgb.g), rgb.b);
+    let k = max(knee, 1e-4);
+    let soft = clamp(luma - threshold + k, 0.0, 2.0 * k);
+    let contrib = max(luma - threshold, (soft * soft) / (4.0 * k));
+    let scale = contrib / max(luma, 1e-5);
+    return max(rgb * scale, vec3f(0.0));
+}
+
+fn fft_sample_hdr_bilinear(uv: vec2f, src_w: u32, src_h: u32) -> vec3f {
+    let fw = f32(src_w);
+    let fh = f32(src_h);
+    let fx = uv.x * fw - 0.5;
+    let fy = uv.y * fh - 0.5;
+    let max_x = i32(src_w) - 1;
+    let max_y = i32(src_h) - 1;
+    let x0 = clamp(i32(floor(fx)), 0, max_x);
+    let y0 = clamp(i32(floor(fy)), 0, max_y);
+    let x1 = clamp(x0 + 1, 0, max_x);
+    let y1 = clamp(y0 + 1, 0, max_y);
+    let wx = clamp(fx - floor(fx), 0.0, 1.0);
+    let wy = clamp(fy - floor(fy), 0.0, 1.0);
+    let c00 = textureLoad(scene_hdr_tex, vec2i(x0, y0), 0).rgb;
+    let c10 = textureLoad(scene_hdr_tex, vec2i(x1, y0), 0).rgb;
+    let c01 = textureLoad(scene_hdr_tex, vec2i(x0, y1), 0).rgb;
+    let c11 = textureLoad(scene_hdr_tex, vec2i(x1, y1), 0).rgb;
+    return mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
+}
+
+/// Pass 1: Bright-pass threshold + zero-padded downsample into complex `vec2<f32>` RGB planes (`fft_buf_a`).
+@compute @workgroup_size(8, 8, 1)
+fn fft_bright_pass_pad(@builtin(global_invocation_id) gid: vec3u) {
+    let n = fft_params.dims_grid.x;
+    if (gid.x >= n || gid.y >= n) { return; }
+    let pad = fft_params.pad_blades.x;
+    let active_n = max(n - 2u * pad, 1u);
+    let src_w = fft_params.dims_grid.z;
+    let src_h = fft_params.dims_grid.w;
+
+    var rgb = vec3f(0.0);
+    if (gid.x >= pad && gid.x < (n - pad) && gid.y >= pad && gid.y < (n - pad)) {
+        let lx = gid.x - pad;
+        let ly = gid.y - pad;
+        if (pad == 0u && src_w == n && src_h == n) {
+            rgb = textureLoad(scene_hdr_tex, vec2i(i32(lx), i32(ly)), 0).rgb;
+        } else {
+            let uv = vec2f((f32(lx) + 0.5) / f32(active_n), (f32(ly) + 0.5) / f32(active_n));
+            rgb = fft_sample_hdr_bilinear(uv, src_w, src_h);
+        }
+        rgb = fft_soft_bright_pass(rgb, fft_params.bloom_ctrl.x, fft_params.bloom_ctrl.y);
+    }
+
+    fft_buf_a[fft_plane_idx(0u, gid.y, gid.x, n)] = vec2f(rgb.r, 0.0);
+    fft_buf_a[fft_plane_idx(1u, gid.y, gid.x, n)] = vec2f(rgb.g, 0.0);
+    fft_buf_a[fft_plane_idx(2u, gid.y, gid.x, n)] = vec2f(rgb.b, 0.0);
+}
+
+/// Pass 2: Forward horizontal 1D Radix-2 Stockham FFT (`fft_buf_a -> fft_buf_b`).
+@compute @workgroup_size(256, 1, 1)
+fn fft_horiz_fwd(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(workgroup_id) wgid: vec3u,
+) {
+    let n = fft_params.dims_grid.x;
+    let log2_n = fft_params.dims_grid.y;
+    let y = wgid.y;
+    let c = wgid.z;
+    if (y >= n || c >= 3u) { return; }
+    let tid = lid.x;
+
+    if (tid < n) {
+        smem_a[tid] = fft_buf_a[fft_plane_idx(c, y, tid, n)];
+    }
+    if (tid + 256u < n) {
+        smem_a[tid + 256u] = fft_buf_a[fft_plane_idx(c, y, tid + 256u, n)];
+    }
+    workgroupBarrier();
+
+    let use_b = fft_stockham_1d(tid, n, log2_n, -1.0);
+
+    if (tid < n) {
+        let v = select(smem_a[tid], smem_b[tid], use_b);
+        fft_buf_b[fft_plane_idx(c, y, tid, n)] = v;
+    }
+    if (tid + 256u < n) {
+        let v = select(smem_a[tid + 256u], smem_b[tid + 256u], use_b);
+        fft_buf_b[fft_plane_idx(c, y, tid + 256u, n)] = v;
+    }
+}
+
+/// Pass 3: Forward vertical 1D Stockham FFT + Frequency-Domain Complex Multiply with Aperture PSF OTF!
+@compute @workgroup_size(256, 1, 1)
+fn fft_vert_fwd_mul(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(workgroup_id) wgid: vec3u,
+) {
+    let n = fft_params.dims_grid.x;
+    let log2_n = fft_params.dims_grid.y;
+    let x = wgid.y;
+    let c = wgid.z;
+    if (x >= n || c >= 3u) { return; }
+    let tid = lid.x;
+
+    if (tid < n) {
+        smem_a[tid] = fft_buf_b[fft_plane_idx(c, tid, x, n)];
+    }
+    if (tid + 256u < n) {
+        smem_a[tid + 256u] = fft_buf_b[fft_plane_idx(c, tid + 256u, x, n)];
+    }
+    workgroupBarrier();
+
+    let use_b = fft_stockham_1d(tid, n, log2_n, -1.0);
+
+    if (tid < n) {
+        let idx = fft_plane_idx(c, tid, x, n);
+        let f_val = select(smem_a[tid], smem_b[tid], use_b);
+        fft_buf_a[idx] = fft_cmul(f_val, psf_freq_buf[idx]);
+    }
+    if (tid + 256u < n) {
+        let y2 = tid + 256u;
+        let idx2 = fft_plane_idx(c, y2, x, n);
+        let f_val2 = select(smem_a[y2], smem_b[y2], use_b);
+        fft_buf_a[idx2] = fft_cmul(f_val2, psf_freq_buf[idx2]);
+    }
+}
+
+/// Pass 4: Inverse vertical 1D Stockham FFT with `1/N` normalization (`fft_buf_a -> fft_buf_b`).
+@compute @workgroup_size(256, 1, 1)
+fn fft_vert_inv(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(workgroup_id) wgid: vec3u,
+) {
+    let n = fft_params.dims_grid.x;
+    let log2_n = fft_params.dims_grid.y;
+    let inv_n = fft_params.glare_dust.w;
+    let x = wgid.y;
+    let c = wgid.z;
+    if (x >= n || c >= 3u) { return; }
+    let tid = lid.x;
+
+    if (tid < n) {
+        smem_a[tid] = fft_buf_a[fft_plane_idx(c, tid, x, n)];
+    }
+    if (tid + 256u < n) {
+        smem_a[tid + 256u] = fft_buf_a[fft_plane_idx(c, tid + 256u, x, n)];
+    }
+    workgroupBarrier();
+
+    let use_b = fft_stockham_1d(tid, n, log2_n, 1.0);
+
+    if (tid < n) {
+        let v = select(smem_a[tid], smem_b[tid], use_b) * inv_n;
+        fft_buf_b[fft_plane_idx(c, tid, x, n)] = v;
+    }
+    if (tid + 256u < n) {
+        let v = select(smem_a[tid + 256u], smem_b[tid + 256u], use_b) * inv_n;
+        fft_buf_b[fft_plane_idx(c, tid + 256u, x, n)] = v;
+    }
+}
+
+/// Pass 5a: Inverse horizontal 1D Stockham FFT with `1/N` normalization (`fft_buf_b -> fft_buf_a`).
+@compute @workgroup_size(256, 1, 1)
+fn fft_horiz_inv(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(workgroup_id) wgid: vec3u,
+) {
+    let n = fft_params.dims_grid.x;
+    let log2_n = fft_params.dims_grid.y;
+    let inv_n = fft_params.glare_dust.w;
+    let y = wgid.y;
+    let c = wgid.z;
+    if (y >= n || c >= 3u) { return; }
+    let tid = lid.x;
+
+    if (tid < n) {
+        smem_a[tid] = fft_buf_b[fft_plane_idx(c, y, tid, n)];
+    }
+    if (tid + 256u < n) {
+        smem_a[tid + 256u] = fft_buf_b[fft_plane_idx(c, y, tid + 256u, n)];
+    }
+    workgroupBarrier();
+
+    let use_b = fft_stockham_1d(tid, n, log2_n, 1.0);
+
+    if (tid < n) {
+        let v = select(smem_a[tid], smem_b[tid], use_b) * inv_n;
+        fft_buf_a[fft_plane_idx(c, y, tid, n)] = v;
+    }
+    if (tid + 256u < n) {
+        let v = select(smem_a[tid + 256u], smem_b[tid + 256u], use_b) * inv_n;
+        fft_buf_a[fft_plane_idx(c, y, tid + 256u, n)] = v;
+    }
+}
+
+fn fft_sample_convolved_rgb(fx: f32, fy: f32, n: u32) -> vec3f {
+    let max_i = i32(n) - 1;
+    let x0 = clamp(i32(floor(fx)), 0, max_i);
+    let y0 = clamp(i32(floor(fy)), 0, max_i);
+    let x1 = clamp(x0 + 1, 0, max_i);
+    let y1 = clamp(y0 + 1, 0, max_i);
+    let wx = clamp(fx - floor(fx), 0.0, 1.0);
+    let wy = clamp(fy - floor(fy), 0.0, 1.0);
+
+    var out = vec3f(0.0);
+    for (var c: u32 = 0u; c < 3u; c = c + 1u) {
+        let v00 = fft_buf_a[fft_plane_idx(c, u32(y0), u32(x0), n)].x;
+        let v10 = fft_buf_a[fft_plane_idx(c, u32(y0), u32(x1), n)].x;
+        let v01 = fft_buf_a[fft_plane_idx(c, u32(y1), u32(x0), n)].x;
+        let v11 = fft_buf_a[fft_plane_idx(c, u32(y1), u32(x1), n)].x;
+        let val = mix(mix(v00, v10, wx), mix(v01, v11, wx), wy);
+        if (c == 0u) { out.r = val; } else if (c == 1u) { out.g = val; } else { out.b = val; }
+    }
+    return max(out, vec3f(0.0));
+}
+
+/// Pass 5b: Energy-conserving bilinear upsample + additive composite onto HDR color buffer (`dst_hdr_tex`).
+@compute @workgroup_size(8, 8, 1)
+fn fft_composite_hdr(@builtin(global_invocation_id) gid: vec3u) {
+    let dst_w = fft_params.pad_blades.z;
+    let dst_h = fft_params.pad_blades.w;
+    if (gid.x >= dst_w || gid.y >= dst_h) { return; }
+
+    let n = fft_params.dims_grid.x;
+    let pad = fft_params.pad_blades.x;
+    let active_n = max(n - 2u * pad, 1u);
+    let intensity = fft_params.bloom_ctrl.z;
+
+    let coord = vec2i(i32(gid.x), i32(gid.y));
+    let scene_rgba = textureLoad(scene_hdr_tex, coord, 0);
+
+    var bloom_rgb = vec3f(0.0);
+    if (pad == 0u && dst_w == n && dst_h == n) {
+        bloom_rgb = max(vec3f(
+            fft_buf_a[fft_plane_idx(0u, gid.y, gid.x, n)].x,
+            fft_buf_a[fft_plane_idx(1u, gid.y, gid.x, n)].x,
+            fft_buf_a[fft_plane_idx(2u, gid.y, gid.x, n)].x,
+        ), vec3f(0.0));
+    } else {
+        let u = (f32(gid.x) + 0.5) / f32(dst_w);
+        let v = (f32(gid.y) + 0.5) / f32(dst_h);
+        let fx = f32(pad) + u * f32(active_n) - 0.5;
+        let fy = f32(pad) + v * f32(active_n) - 0.5;
+        bloom_rgb = fft_sample_convolved_rgb(fx, fy, n);
+    }
+
+    // Energy-conserving additive bloom composite onto HDR color buffer
+    let composited = scene_rgba.rgb + bloom_rgb * intensity;
+    textureStore(dst_hdr_tex, coord, vec4f(composited, scene_rgba.a));
+}
+"#

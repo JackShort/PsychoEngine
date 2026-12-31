@@ -1,0 +1,666 @@
+/// Choosing, measuring and applying the collapses of a mesh.
+namespace pe_modeler
+
+/// Hold open edges and attribute/material seam edges in place, and stick non-manifold edges.
+@deterministic
+fn LevelsWeb.lines(mut w: LevelsWeb) {
+    for t in 0u64..w.triangles.len() {
+        if w.triangles[t][0u64] == LEVELS_NONE { continue }
+        let tu = t.to_u32()
+        for k in 0u64..3u64 {
+            let own = w.triangles[t]
+            let i = own[k]
+            let j = own[(k + 1u64) % 3u64]
+            let u = w.point[i.to_u64()]
+            let v = w.point[j.to_u64()]
+            let sides = w.sides(u, v)
+            if sides.len() > 2u64 {
+                w.stuck[u.to_u64()] = true
+                w.stuck[v.to_u64()] = true
+            }
+            let other: Option<u32> = .None
+            for si in 0u64..sides.len() {
+                if sides[si] != tu { other = .Some(sides[si]); break }
+            }
+            let weight = match other {
+                .None => LEVELS_OPEN
+                .Some(o) => {
+                    let theirs = w.triangles[o.to_u64()]
+                    let has_i = theirs[0u64] == i || theirs[1u64] == i || theirs[2u64] == i
+                    let has_j = theirs[0u64] == j || theirs[1u64] == j || theirs[2u64] == j
+                    if w.mesh.material(t) == w.mesh.material(o.to_u64()) && has_i && has_j {
+                        continue
+                    }
+                    LEVELS_LINE
+                }
+            }
+            let c = w.place(tu)
+            let normal = kernel.unit_or_zero(DVec3.cross(c[1u64] - c[0u64], c[2u64] - c[0u64]))
+            let p = w.points[u.to_u64()]
+            let q = w.points[v.to_u64()]
+            let line = LevelsQuadric.plane(
+                kernel.unit_or_zero(DVec3.cross(q - p, normal)),
+                p,
+                kernel.distance_squared(p, q) * weight * 0.5,
+            )
+            w.surface[u.to_u64()].add(line)
+            w.surface[v.to_u64()].add(line)
+        }
+    }
+}
+
+/// Accumulate plane and attribute quadrics for triangle `t` into its corners.
+@deterministic
+fn LevelsWeb.measure(mut w: LevelsWeb, t: u64) {
+    let tri = w.triangles[t]
+    if tri[0u64] == LEVELS_NONE { return }
+    let place = w.place(t.to_u32())
+    let cross = tri_cross(place)
+    let area = DVec3.length(cross) * 0.5
+    if area < 1.0e-16 { return }
+
+    let own = LevelsValues { sums: [], squares: LevelsQuadric.zero(), weight: area }
+    let add_attr = |id: u32, x0: f64, x1: f64, x2: f64| {
+        if x0 != 0.0 || x1 != 0.0 || x2 != 0.0 {
+            let (g, d) = levels_slope(place, cross, [x0, x1, x2])
+            own.add(id, g, d, area)
+        }
+    }
+
+    let (w0, w1, w2) = (tri[0u64].to_u64(), tri[1u64].to_u64(), tri[2u64].to_u64())
+    if !w.mesh.normals.is_empty() {
+        let (n0, n1, n2) = (w.mesh.normals[w0], w.mesh.normals[w1], w.mesh.normals[w2])
+        add_attr(LEVELS_ATTR_NORMAL + 0u32, n0.x.to_f64() * w.costs.normal, n1.x.to_f64() * w.costs.normal, n2.x.to_f64() * w.costs.normal)
+        add_attr(LEVELS_ATTR_NORMAL + 1u32, n0.y.to_f64() * w.costs.normal, n1.y.to_f64() * w.costs.normal, n2.y.to_f64() * w.costs.normal)
+        add_attr(LEVELS_ATTR_NORMAL + 2u32, n0.z.to_f64() * w.costs.normal, n1.z.to_f64() * w.costs.normal, n2.z.to_f64() * w.costs.normal)
+    }
+    if !w.mesh.colors.is_empty() {
+        let (c0, c1, c2) = (w.mesh.colors[w0], w.mesh.colors[w1], w.mesh.colors[w2])
+        for k in 0u64..4u64 {
+            add_attr(LEVELS_ATTR_COLOR + k.to_u32(), c0[k].to_f64() * w.costs.color, c1[k].to_f64() * w.costs.color, c2[k].to_f64() * w.costs.color)
+        }
+    }
+    for s in 0u64..w.mesh.uvs.len() {
+        let scale = w.metres[s] * w.costs.texture
+        let (u0, u1, u2) = (w.mesh.uvs[s].at[w0], w.mesh.uvs[s].at[w1], w.mesh.uvs[s].at[w2])
+        add_attr(LEVELS_ATTR_UV + (s * 2u64).to_u32(), u0[0u64].to_f64() * scale, u1[0u64].to_f64() * scale, u2[0u64].to_f64() * scale)
+        add_attr(LEVELS_ATTR_UV + (s * 2u64 + 1u64).to_u32(), u0[1u64].to_f64() * scale, u1[1u64].to_f64() * scale, u2[1u64].to_f64() * scale)
+    }
+    if !w.mesh.weights.is_empty() {
+        let joints: Vec<u16> = []
+        let corners: [u64; 3] = [w0, w1, w2]
+        for ci in 0u64..3u64 {
+            let cw = corners[ci]
+            for k in 0u64..4u64 {
+                if w.mesh.weights[cw][k] > 0.0f32 {
+                    let j = w.mesh.joints[cw][k]
+                    if !joints.contains(j) { joints.push(j) }
+                }
+            }
+        }
+        joints.sort_unstable()
+        for ji in 0u64..joints.len() {
+            let j = joints[ji]
+            let sum_j = |cw: u64| -> f64 {
+                let s = 0.0
+                for k in 0u64..4u64 {
+                    if w.mesh.joints[cw][k] == j { s += w.mesh.weights[cw][k].to_f64() }
+                }
+                s * w.costs.weight
+            }
+            add_attr(LEVELS_ATTR_JOINT + j.to_u32(), sum_j(w0), sum_j(w1), sum_j(w2))
+        }
+    }
+
+    let normal = kernel.unit_or_zero(cross)
+    for k in 0u64..3u64 {
+        let cw = tri[k].to_u64()
+        let p = w.point[cw].to_u64()
+        w.surface[p].add(LevelsQuadric.plane(normal, place[0u64], area))
+        w.surface[p].add(LevelsQuadric.point(place[k], area * LEVELS_STAY))
+        w.area[p] += area
+        w.values[cw].join(own)
+    }
+}
+
+/// Wedges at two points that become one, a pair for each side of the edge.
+@deterministic
+pub fn LevelsWeb.pairs(w: LevelsWeb, u: u32, v: u32, sides: [u32]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0u64..sides.len() {
+        let t = sides[i]
+        if w.corner(t, u) is .Some(ku) && w.corner(t, v) is .Some(kv) {
+            let pair = (w.triangles[t.to_u64()][ku], w.triangles[t.to_u64()][kv])
+            if !out.contains(pair) { out.push(pair) }
+        }
+    }
+    out.sort_unstable()
+    out
+}
+
+@deterministic
+pub fn LevelsWeb.wedges(w: LevelsWeb, p: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let list = w.around[p.to_u64()]
+    for i in 0u64..list.len() {
+        let t = list[i]
+        if w.corner(t, p) is .Some(k) {
+            let cw = w.triangles[t.to_u64()][k]
+            if !out.contains(cw) { out.push(cw) }
+        }
+    }
+    out.sort_unstable()
+    out
+}
+
+/// Where the two ends of an edge would meet, and what that costs.
+@deterministic
+pub fn LevelsWeb.plan(w: LevelsWeb, u: u32, v: u32) -> Option<LevelsPlan> {
+    let fu = w.stuck[u.to_u64()]
+    let fv = w.stuck[v.to_u64()]
+    if fu && fv { return .None }
+    let (kept, gone) = if fv { (v, u) } else { (u, v) }
+    let sides = w.sides(kept, gone)
+    let sum = w.surface[kept.to_u64()]
+    sum.add(w.surface[gone.to_u64()])
+    let pairs = w.pairs(kept, gone, sides.view_of())
+    let grps = wedge_groups(pairs.view_of())
+    for gi in 0u64..grps.len() {
+        let all = LevelsValues.empty()
+        for wi in 0u64..grps[gi].len() {
+            all.join(w.values[grps[gi][wi].to_u64()])
+        }
+        sum.add(all.quadric())
+    }
+    let in_pairs = |cw: u32| -> bool {
+        for pi in 0u64..pairs.len() {
+            if pairs[pi].0 == cw || pairs[pi].1 == cw { return true }
+        }
+        false
+    }
+    for cw in w.wedges(kept) {
+        if !in_pairs(cw) { sum.add(w.values[cw.to_u64()].quadric()) }
+    }
+    for cw in w.wedges(gone) {
+        if !in_pairs(cw) { sum.add(w.values[cw.to_u64()].quadric()) }
+    }
+    let p = w.points[kept.to_u64()]
+    let r = w.points[gone.to_u64()]
+    let at = if fu || fv {
+        p
+    } else {
+        let dist_pr = kernel.distance(p, r)
+        let best_pt = p
+        let best_cost = sum.at(p)
+        let consider = |cand: DVec3| {
+            let c = sum.at(cand)
+            if c < best_cost { best_cost = c; best_pt = cand }
+        }
+        if sum.best() is .Some(opt) {
+            if kernel.max(kernel.distance(opt, p), kernel.distance(opt, r)) < 1.5 * dist_pr {
+                consider(opt)
+            }
+        }
+        consider((p + r) * 0.5)
+        consider(r)
+        best_pt
+    }
+    let area = kernel.max(w.area[kept.to_u64()] + w.area[gone.to_u64()], 1.0e-300)
+    .Some(LevelsPlan {
+        kept
+        gone
+        at
+        cost: sum.at(at) / area + 1.0e-7 * kernel.distance_squared(p, r)
+    })
+}
+
+/// Points next to both ends of an edge without a triangle there (a tunnel or neck).
+@deterministic
+pub fn LevelsWeb.loops(w: LevelsWeb, u: u32, v: u32, sides: [u32]) -> Vec<u32> {
+    let a = w.next(u)
+    let b = w.next(v)
+    let out: Vec<u32> = []
+    for i in 0u64..a.len() {
+        let q = a[i]
+        if b.contains(q) {
+            let in_side = false
+            for si in 0u64..sides.len() {
+                if w.corner(sides[si], q) is .Some(_) { in_side = true; break }
+            }
+            if !in_side { out.push(q) }
+        }
+    }
+    out
+}
+
+/// Detach a collapsed triangle from all three corners while we still know them (`d6b0e7696`, ER-120).
+@deterministic
+pub fn LevelsWeb.remove(mut w: LevelsWeb, t: u32) {
+    let ti = t.to_u64()
+    let old = w.triangles[ti]
+    w.triangles[ti] = [LEVELS_NONE, LEVELS_NONE, LEVELS_NONE]
+    if old[0u64] != LEVELS_NONE {
+        // Unlink all three corners while we still know them. The point
+        // opposite a collapsed edge may lose its last incident face.
+        for k in 0u64..3u64 {
+            let p = w.point[old[k].to_u64()].to_u64()
+            retain_u32(mut w.around[p], t)
+        }
+        w.live -= 1u64
+        w.left[w.group[ti].to_u64()] -= 1u64
+        w.witnesses[ti] = []
+    }
+}
+
+/// Take away whole shells.
+@deterministic
+pub fn LevelsWeb.drop_shell(mut w: LevelsWeb, list: [u32]) {
+    for i in 0u64..list.len() {
+        let tri = w.triangles[list[i].to_u64()]
+        for k in 0u64..3u64 {
+            let cw = tri[k]
+            if cw != LEVELS_NONE {
+                let p = w.point[cw.to_u64()].to_u64()
+                w.stamp[p] += 1u32
+                w.around[p] = []
+            }
+        }
+    }
+    for i in 0u64..list.len() {
+        w.remove(list[i])
+    }
+}
+
+/// Apply edge collapse `plan`, returning the points whose surroundings changed (`d6b0e7696`, ER-120).
+@deterministic
+pub fn LevelsWeb.apply(
+    mut w: LevelsWeb,
+    plan: LevelsPlan,
+    move witnesses: Vec<(u32, Vec<LevelsWitness>)>,
+) -> Vec<u32> {
+    let u = plan.kept
+    let v = plan.gone
+    let sides = w.sides(u, v)
+    let loops = w.loops(u, v, sides.view_of())
+
+    // Around each tunnel, the triangles that become neighbours: one from
+    // each end, whichever run opposite ways along the edge.
+    let mates: Vec<(u32, u32, u32)> = []
+    for li in 0u64..loops.len() {
+        let lp = loops[li]
+        let leaves = |t: u32| -> bool {
+            if w.corner(t, lp) is .Some(k) {
+                let next_w = w.triangles[t.to_u64()][(k + 1u64) % 3u64]
+                let np = w.point[next_w.to_u64()]
+                np == u || np == v
+            } else {
+                false
+            }
+        }
+        let u_sides = w.sides(u, lp)
+        let v_sides = w.sides(v, lp)
+        for ai in 0u64..u_sides.len() {
+            let a = u_sides[ai]
+            let la = leaves(a)
+            for bi in 0u64..v_sides.len() {
+                let b = v_sides[bi]
+                if la != leaves(b) {
+                    mates.push((a, lp, b))
+                    mates.push((b, lp, a))
+                    break
+                }
+            }
+        }
+    }
+
+    let pairs = w.pairs(u, v, sides.view_of())
+    let to: Vec<(u32, u32)> = []
+    let grps = wedge_groups(pairs.view_of())
+    for gi in 0u64..grps.len() {
+        let grp = grps[gi]
+        let first = grp[0u64]
+        let best_w = first
+        let best_d = kernel.distance_squared(kernel.single.wide(w.mesh.positions[w.from[first.to_u64()].to_u64()]), plan.at + w.middle)
+        for wi in 1u64..grp.len() {
+            let cand = grp[wi]
+            let d = kernel.distance_squared(kernel.single.wide(w.mesh.positions[w.from[cand.to_u64()].to_u64()]), plan.at + w.middle)
+            if d < best_d { best_d = d; best_w = cand }
+        }
+        let chosen_from = w.from[best_w.to_u64()]
+        for wi in 1u64..grp.len() {
+            let cw = grp[wi]
+            let add = w.values[cw.to_u64()].clone_vals()
+            w.values[cw.to_u64()] = LevelsValues.empty()
+            w.values[first.to_u64()].join(add)
+            to.push((cw, first))
+        }
+        w.from[first.to_u64()] = chosen_from
+    }
+
+    for si in 0u64..sides.len() {
+        w.remove(sides[si])
+    }
+
+    let moved = w.around[v.to_u64()].clone()
+    w.around[v.to_u64()] = []
+    let u_cur = w.around[u.to_u64()].clone()
+    let combined = Vec.with_capacity<u32>(moved.len() + u_cur.len())
+    for i in 0u64..moved.len() { combined.push(moved[i]) }
+    for i in 0u64..u_cur.len() { combined.push(u_cur[i]) }
+
+    for ci in 0u64..combined.len() {
+        let t = combined[ci]
+        let ti = t.to_u64()
+        for k in 0u64..3u64 {
+            let cw = w.triangles[ti][k]
+            for mi in 0u64..to.len() {
+                if to[mi].0 == cw { cw = to[mi].1; break }
+            }
+            w.triangles[ti][k] = cw
+            if w.point[cw.to_u64()] == v {
+                w.point[cw.to_u64()] = u
+            }
+        }
+        if !w.around[u.to_u64()].contains(t) {
+            w.around[u.to_u64()].push(t)
+        }
+    }
+
+    let q = w.surface[v.to_u64()]
+    let area = w.area[v.to_u64()]
+    w.surface[u.to_u64()].add(q)
+    w.area[u.to_u64()] += area
+    w.points[u.to_u64()] = plan.at
+    w.stamp[u.to_u64()] += 1u32
+    w.stamp[v.to_u64()] += 1u32
+
+    if w.room.take() is .Some(room) {
+        let u_list = w.around[u.to_u64()].clone()
+        for i in 0u64..u_list.len() {
+            let t = u_list[i]
+            room.put(t, w.place(t))
+        }
+        w.room = .Some(move room)
+    }
+
+    for i in 0u64..witnesses.len() {
+        let (t, list) = (witnesses[i].0, witnesses[i].1.clone())
+        w.witnesses[t.to_u64()] = move list
+    }
+
+    let changed: Vec<u32> = [u]
+    if !loops.is_empty() {
+        let to_cut = Vec.with_capacity<u32>(1u64 + loops.len())
+        to_cut.push(u)
+        for i in 0u64..loops.len() { to_cut.push(loops[i]) }
+        for i in 0u64..to_cut.len() {
+            let p = to_cut[i]
+            changed.push(p)
+            let made = w.cut(p, mates.view_of())
+            for mi in 0u64..made.len() { changed.push(made[mi]) }
+        }
+        let kept_changed: Vec<u32> = []
+        for i in 0u64..changed.len() {
+            let p = changed[i]
+            if !w.around[p.to_u64()].is_empty() { kept_changed.push(p) }
+        }
+        kept_changed.sort_unstable()
+        kept_changed.dedup()
+        return kept_changed
+    }
+    changed
+}
+
+/// Give every fan of triangles around a pinch point a point of its own.
+@deterministic
+priv fn LevelsWeb.cut(mut w: LevelsWeb, p: u32, mates: [(u32, u32, u32)]) -> Vec<u32> {
+    let rest = w.around[p.to_u64()].clone()
+    let made: Vec<u32> = []
+    let fans: Vec<Vec<u32>> = []
+    while !rest.is_empty() {
+        let start = rest[rest.len() - 1u64]
+        rest.truncate(rest.len() - 1u64)
+        let fan: Vec<u32> = [start]
+        let i = 0u64
+        while i < fan.len() {
+            let t = fan[i]
+            i += 1u64
+            let ids = w.ids(t)
+            for k in 0u64..3u64 {
+                let q = ids[k]
+                if q == p { continue }
+                let at = w.sides(p, q)
+                let near: Option<u32> = if at.len() == 2u64 {
+                    if at[0u64] != t { .Some(at[0u64]) } else { .Some(at[1u64]) }
+                } else {
+                    let found: Option<u32> = .None
+                    for mi in 0u64..mates.len() {
+                        if mates[mi].0 == t && (mates[mi].1 == p || mates[mi].1 == q) {
+                            found = .Some(mates[mi].2)
+                            break
+                        }
+                    }
+                    found
+                }
+                if near is .Some(o) {
+                    for ri in 0u64..rest.len() {
+                        if rest[ri] == o {
+                            let last_idx = rest.len() - 1u64
+                            let picked = rest[ri]
+                            rest[ri] = rest[last_idx]
+                            rest.truncate(last_idx)
+                            fan.push(picked)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        fans.push(move fan)
+    }
+    fans.sort_by(|a: Vec<u32>, b: Vec<u32>| -> Ordering {
+        let by_len = Ord.cmp(b.len(), a.len())
+        if by_len != .Equal { by_len } else { Ord.cmp(a[0u64], b[0u64]) }
+    })
+    for fi in 1u64..fans.len() {
+        let fan = fans[fi].clone()
+        let new_p = w.points.len().to_u32()
+        w.points.push(w.points[p.to_u64()])
+        w.surface.push(w.surface[p.to_u64()].clone())
+        w.area.push(w.area[p.to_u64()])
+        w.stuck.push(false)
+        w.stamp.push(0u32)
+        retain_u32_not_in(mut w.around[p.to_u64()], fan.view_of())
+        let copies: Vec<(u32, u32)> = []
+        for ti in 0u64..fan.len() {
+            let t = fan[ti]
+            let .Some(c) = w.corner(t, p) else { continue }
+            let cw = w.triangles[t.to_u64()][c]
+            let known: Option<u32> = .None
+            for ci in 0u64..copies.len() {
+                if copies[ci].0 == cw { known = .Some(copies[ci].1); break }
+            }
+            let copy = match known {
+                .Some(existing) => existing
+                .None => {
+                    let nc = w.point.len().to_u32()
+                    w.point.push(new_p)
+                    w.values.push(w.values[cw.to_u64()].clone_vals())
+                    w.from.push(w.from[cw.to_u64()])
+                    copies.push((cw, nc))
+                    nc
+                }
+            }
+            w.triangles[t.to_u64()][c] = copy
+        }
+        w.around.push(move fan)
+        made.push(new_p)
+    }
+    w.stamp[p.to_u64()] += 1u32
+    made
+}
+
+/// Points next to `p`, each once, in sorted order.
+@deterministic
+pub fn LevelsWeb.next(w: LevelsWeb, p: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let list = w.around[p.to_u64()]
+    for i in 0u64..list.len() {
+        let tri = w.triangles[list[i].to_u64()]
+        for k in 0u64..3u64 {
+            let q = w.point[tri[k].to_u64()]
+            if q != p { out.push(q) }
+        }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// Connected shells of live triangles.
+@deterministic
+pub fn LevelsWeb.shells(w: LevelsWeb) -> Vec<Vec<u32>> {
+    let of = Vec.filled<u32>(w.points.len(), LEVELS_NONE)
+    let out: Vec<Vec<u32>> = []
+    for start_i in 0u64..w.points.len() {
+        if of[start_i] != LEVELS_NONE || w.around[start_i].is_empty() {
+            continue
+        }
+        let start = start_i.to_u32()
+        let k = out.len().to_u32()
+        of[start_i] = k
+        let open: Vec<u32> = [start]
+        let own: Vec<u32> = []
+        while !open.is_empty() {
+            let p = open[open.len() - 1u64]
+            open.truncate(open.len() - 1u64)
+            let inc = w.around[p.to_u64()]
+            for ii in 0u64..inc.len() {
+                let t = inc[ii]
+                let tri = w.triangles[t.to_u64()]
+                if tri[0u64] != LEVELS_NONE && tri[1u64] != LEVELS_NONE && tri[2u64] != LEVELS_NONE
+                    && w.point[tri[0u64].to_u64()] == p
+                {
+                    own.push(t)
+                }
+            }
+            let nbrs = w.next(p)
+            for ni in 0u64..nbrs.len() {
+                let q = nbrs[ni]
+                if of[q.to_u64()] == LEVELS_NONE {
+                    of[q.to_u64()] = k
+                    open.push(q)
+                }
+            }
+        }
+        own.sort_unstable()
+        out.push(move own)
+    }
+    out
+}
+
+/// Whether removing `list` still leaves at least one triangle in every `(piece, material)` group.
+@deterministic
+pub fn LevelsWeb.spares(w: LevelsWeb, list: [u32]) -> bool {
+    let counts = Map.new<u32, u64>()
+    for i in 0u64..list.len() {
+        let g = w.group[list[i].to_u64()]
+        let cur = counts.get_cloned(g) ?? 0u64
+        counts.insert(g, cur + 1u64)
+    }
+    for i in 0u64..list.len() {
+        let g = w.group[list[i].to_u64()]
+        let used = counts.get_cloned(g) ?? 0u64
+        if w.left[g.to_u64()] <= used { return false }
+    }
+    true
+}
+
+/// Extract the simplified mesh, per-vertex original index (`from`), and per-triangle original index (`of`).
+@deterministic
+pub fn LevelsWeb.to_mesh(w: LevelsWeb) -> (LevelsMesh, Vec<u32>, Vec<u32>) {
+    let out = LevelsMesh.empty()
+    for ui in 0u64..w.mesh.uvs.len() {
+        out.uvs.push(LevelsUvSet { name: w.mesh.uvs[ui].name.clone(), at: [] })
+    }
+    let remap = Vec.filled<u32>(w.point.len(), LEVELS_NONE)
+    let from: Vec<u32> = []
+    let of: Vec<u32> = []
+    for t in 0u64..w.triangles.len() {
+        let tri = w.triangles[t]
+        if tri[0u64] == LEVELS_NONE { continue }
+        let own: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0u64..3u64 {
+            let cw = tri[k].to_u64()
+            if remap[cw] == LEVELS_NONE {
+                remap[cw] = from.len().to_u32()
+                let old = w.from[cw]
+                from.push(old)
+                let at = w.points[w.point[cw].to_u64()]
+                let old_i = old.to_u64()
+                let still = kernel.distance_squared(kernel.single.wide(w.mesh.positions[old_i]) - w.middle, at) < 1.0e-16
+                out.positions.push(if still { w.mesh.positions[old_i] } else { kernel.single.of(at + w.middle) })
+                let own_v = w.values[cw]
+                let nrm = DVec3.ZERO
+                let col: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+                let uvs = Vec.filled<[f64; 2]>(w.mesh.uvs.len(), [0.0, 0.0])
+                let evals = own_v.eval(at)
+                for ei in 0u64..evals.len() {
+                    let (id, val) = evals[ei]
+                    if id >= LEVELS_ATTR_JOINT {
+                        // Skin weights re-normalized below if present.
+                    } else if id >= LEVELS_ATTR_UV {
+                        let s = ((id - LEVELS_ATTR_UV) / 2u32).to_u64()
+                        let c = ((id - LEVELS_ATTR_UV) % 2u32).to_u64()
+                        if s < uvs.len() { uvs[s][c] = val / (w.metres[s] * w.costs.texture) }
+                    } else if id >= LEVELS_ATTR_COLOR {
+                        let c = (id - LEVELS_ATTR_COLOR).to_u64()
+                        if c < 4u64 { col[c] = val / w.costs.color }
+                    } else if id == 0u32 {
+                        nrm = DVec3.new(val / w.costs.normal, nrm.y, nrm.z)
+                    } else if id == 1u32 {
+                        nrm = DVec3.new(nrm.x, val / w.costs.normal, nrm.z)
+                    } else if id == 2u32 {
+                        nrm = DVec3.new(nrm.x, nrm.y, val / w.costs.normal)
+                    }
+                }
+                let keep_orig = still || own_v.weight <= 0.0
+                if old_i < w.mesh.normals.len() {
+                    let orig_n = w.mesh.normals[old_i]
+                    out.normals.push(if keep_orig { orig_n } else { kernel.single.of(kernel.normalize_or(nrm, kernel.single.wide(orig_n))) })
+                }
+                if old_i < w.mesh.colors.len() {
+                    let orig_c = w.mesh.colors[old_i]
+                    out.colors.push(if keep_orig {
+                        orig_c
+                    } else {
+                        [
+                            kernel.clamp(col[0u64], 0.0, 1.0).to_f32(),
+                            kernel.clamp(col[1u64], 0.0, 1.0).to_f32(),
+                            kernel.clamp(col[2u64], 0.0, 1.0).to_f32(),
+                            kernel.clamp(col[3u64], 0.0, 1.0).to_f32(),
+                        ]
+                    })
+                }
+                for si in 0u64..out.uvs.len() {
+                    out.uvs[si].at.push(if keep_orig {
+                        w.mesh.uvs[si].at[old_i]
+                    } else {
+                        [uvs[si][0u64].to_f32(), uvs[si][1u64].to_f32()]
+                    })
+                }
+                if old_i < w.mesh.weights.len() {
+                    out.joints.push(w.mesh.joints[old_i])
+                    out.weights.push(w.mesh.weights[old_i])
+                }
+            }
+            own[k] = remap[cw]
+        }
+        out.triangles.push(own)
+        if !w.mesh.materials.is_empty() {
+            out.materials.push(w.mesh.materials[t])
+        }
+        of.push(t.to_u32())
+    }
+    (move out, move from, move of)
+}

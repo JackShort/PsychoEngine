@@ -1,0 +1,653 @@
+/// The state of the plugin in the world, its script methods, and the scene of a tick.
+namespace pe_npc
+
+pub const PNAI_MAGIC: u32 = 0x49414e50u32 // "PNAI" LE
+pub const PNAI_VERSION: u32 = 1u32
+pub const PNX2_MAGIC: u32 = 0x32584e50u32 // "PNX2" LE (optional StateTree + SmartObjects trailer)
+pub const PNX2_VERSION: u32 = 1u32
+
+/// The compiled plan, the baked walking mesh and the entities of a project.
+pub struct NpcWorldTables {
+    pub plan: Option<NpcPlan>
+    pub walk_mesh: Option<NpcWalkMesh>
+    pub entities: Vec<NpcEntity>
+    pub atmosphere: Option<NpcAtmosphere>
+    pub base_fog: f32
+    pub walk_config_json: Option<str>
+    pub water_y: f32
+    /// The behaviour trees that commands or authored config loaded
+    pub state_trees: pe_codec.SortedMap<StateTree>
+    /// The objects an agent can take a place at
+    pub smart_catalog: SmartObjectCatalog
+    /// Named EQS 2.0 spatial query templates (`play.npc.eqsTemplates`)
+    pub eqs_templates_json: pe_codec.SortedMap<str>
+}
+
+pub fn NpcWorldTables.empty() -> NpcWorldTables {
+    NpcWorldTables {
+        plan: .None
+        walk_mesh: .None
+        entities: Vec.new<NpcEntity>()
+        atmosphere: .None
+        base_fog: 0.0f32
+        walk_config_json: .None
+        water_y: -1000.0f32
+        state_trees: pe_codec.SortedMap.new<StateTree>()
+        smart_catalog: SmartObjectCatalog.empty()
+        eqs_templates_json: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub struct SimState {
+    pub npc: NpcPluginState
+    pub storage: Option<NpcStorage>
+    pub pending: NpcChanges
+    /// The AI commit occurs before physics. Only the plugin foot probe
+    /// remains after physics on a linked scripting tick.
+    pub committed_tick: Option<u32> = .None
+    /// What the project gives. The copies of a state share it, and only a bake of the walking mesh writes it.
+    pub tables: std.Cow<NpcWorldTables>
+    pub world_id: str
+    pub has_levels: bool
+    /// Where each agent stands in its behaviour tree
+    pub state_tree_agents: std.Cow<pe_codec.SortedMap<StateTreeInstance>>
+    /// Who holds which place of an object, and until when
+    pub smart_state: std.Cow<SmartObjectState>
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+// ============================================================================
+// World -> NPC Adapter Helpers (Zero-Copy Queries on `world.Physics` / `world.Poses`)
+// ============================================================================
+
+/// Extracts `NpcEntity` descriptors from a `world.Project` (including `npc.Policy` & `npc.Spot`
+/// `plugin_data` or `custom_json` entries).
+pub fn project_npc_entities(project: world.Project) -> Vec<NpcEntity> {
+    let out = Vec.with_capacity<NpcEntity>(project.scene.entities.len())
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let ent = NpcEntity.new(e.id, e.transform.translation)
+        ent.parent = match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
+        ent.tags = clone_str_vec(e.tags.view_of())
+        ent.rotation = e.transform.rotation
+        ent.scale = e.transform.scale
+        if e.driver is .Some(dr) {
+            ent.has_driver = true
+            ent.driver_hidden = dr.hidden
+        }
+        if e.body is .Some(b) {
+            ent.body = .Some(world_body_to_npc(b))
+        }
+        ent.has_plugin_data = !e.plugin_data.is_empty()
+        ent.visible = match e.visual { .Some(v) => v.visible, .None => true }
+        // Accept `npc.Policy` / `Policy` from either `plugin_data` or `custom_json`
+        ent.policy_json = match e.plugin_data.get_cloned("npc.Policy") {
+            .Some(s) => .Some(s)
+            .None => match e.custom_json.get_cloned("Policy") {
+                .Some(s) => .Some(s)
+                .None => e.custom_json.get_cloned("npc.Policy")
+            }
+        }
+        ent.spot_json = match e.plugin_data.get_cloned("npc.Spot") {
+            .Some(s) => .Some(s)
+            .None => match e.custom_json.get_cloned("Spot") {
+                .Some(s) => .Some(s)
+                .None => e.custom_json.get_cloned("npc.Spot")
+            }
+        }
+        ent.state_tree_json = match e.plugin_data.get_cloned("npc.StateTree") {
+            .Some(s) => .Some(s)
+            .None => match e.custom_json.get_cloned("StateTree") {
+                .Some(s) => .Some(s)
+                .None => e.custom_json.get_cloned("npc.StateTree")
+            }
+        }
+        ent.smart_object_json = match e.plugin_data.get_cloned("npc.SmartObject") {
+            .Some(s) => .Some(s)
+            .None => match e.custom_json.get_cloned("SmartObject") {
+                .Some(s) => .Some(s)
+                .None => e.custom_json.get_cloned("npc.SmartObject")
+            }
+        }
+        out.push(move ent)
+    }
+    out
+}
+
+/// Converts a `world.Shape` to an `NpcShape` (bounding complex meshes/compounds tightly).
+@deterministic
+pub fn world_shape_to_npc(shape: world.Shape) -> NpcShape {
+    match shape {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Cylinder { .. } | .Cone { .. } => {
+            match shape.revolved_bounds() {
+                .Some((lo, hi)) => .Box {
+                    half_extents: [
+                        pe_math.f32_max((hi[0u64] - lo[0u64]) * 0.5f32, 0.05f32),
+                        pe_math.f32_max((hi[1u64] - lo[1u64]) * 0.5f32, 0.05f32),
+                        pe_math.f32_max((hi[2u64] - lo[2u64]) * 0.5f32, 0.05f32),
+                    ]
+                }
+                .None => .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+            }
+        }
+        .Mesh { vertices, .. } | .Convex { vertices, .. } => {
+            if vertices.is_empty() { return .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] } }
+            let lo = vertices[0u64]
+            let hi = vertices[0u64]
+            for i in 1u64..vertices.len() {
+                let v = vertices[i]
+                for a in 0u64..3u64 {
+                    if v[a] < lo[a] { lo[a] = v[a] }
+                    if v[a] > hi[a] { hi[a] = v[a] }
+                }
+            }
+            .Box {
+                half_extents: [
+                    pe_math.f32_max((hi[0u64] - lo[0u64]) * 0.5f32, 0.05f32),
+                    pe_math.f32_max((hi[1u64] - lo[1u64]) * 0.5f32, 0.05f32),
+                    pe_math.f32_max((hi[2u64] - lo[2u64]) * 0.5f32, 0.05f32),
+                ]
+            }
+        }
+        .Compound { parts } => {
+            let max_e: [f32; 3] = [0.5f32, 0.5f32, 0.5f32]
+            for i in 0u64..parts.len() {
+                match world_shape_to_npc(parts[i]) {
+                    .Sphere { radius } => {
+                        for a in 0u64..3u64 { if radius > max_e[a] { max_e[a] = radius } }
+                    }
+                    .Box { half_extents } => {
+                        for a in 0u64..3u64 { if half_extents[a] > max_e[a] { max_e[a] = half_extents[a] } }
+                    }
+                    .Capsule { radius, half_height } => {
+                        if radius > max_e[0u64] { max_e[0u64] = radius }
+                        if radius + half_height > max_e[1u64] { max_e[1u64] = radius + half_height }
+                        if radius > max_e[2u64] { max_e[2u64] = radius }
+                    }
+                }
+            }
+            .Box { half_extents: max_e }
+        }
+    }
+}
+
+@deterministic
+pub fn world_body_to_npc(b: world.Body) -> NpcBody {
+    NpcBody {
+        kind: match b.kind {
+            .Static => .Static
+            .Kinematic => .Kinematic
+            .Dynamic => .Dynamic
+        }
+        shape: world_shape_to_npc(b.shape)
+        sensor: b.sensor
+        layer: b.layer
+        mask: b.mask
+    }
+}
+
+/// Converts a `world.Terrain` into an `NpcTerrain`, preserving real hills/islands/valley/brushes/heightfield.
+@deterministic
+pub fn world_terrain_to_npc(terrain: world.Terrain) -> NpcTerrain {
+    if terrain.form is .Void {
+        NpcTerrain.void()
+    } else if terrain.is_flat_plane() {
+        NpcTerrain {
+            form: .Flat
+            elevation: terrain.elevation
+            slope_x: 0.0f32
+            slope_z: 0.0f32
+            world_terrain: .None
+        }
+    } else {
+        NpcTerrain {
+            form: .Flat
+            elevation: terrain.elevation
+            slope_x: 0.0f32
+            slope_z: 0.0f32
+            world_terrain: .Some(terrain.clone_terrain())
+        }
+    }
+}
+
+/// Converts a `pe_walk.NavMesh` (baked on real `world.Terrain` & `world.Physics`) into an `NpcWalkMesh`
+/// so `spots` queries & `snapToNav` claims operate on the real voxelized 3D walkable cells!
+pub fn walk_mesh_from_pe_walk(mesh: pe_walk.NavMesh) -> Option<NpcWalkMesh> {
+    if mesh.layers.is_empty() { return .None }
+    let prof_name = if mesh.layers.contains("walk") {
+        "walk"
+    } else {
+        match mesh.layers.key_at(0u64) { .Some(k) => k.to_owned(), .None => return .None }
+    }
+    let .Some(layer) = mesh.layers.get_view(prof_name) else { return .None }
+    let cols = layer.grid.width.to_u32()
+    let rows = layer.grid.height.to_u32()
+    if cols == 0u32 || rows == 0u32 { return .None }
+    let cell = layer.grid.spacing[0u64]
+    let n = cols.to_u64() * rows.to_u64()
+    let heights = Vec.filled<Option<f32>>(n, .None)
+    for i in 0u64..layer.spans.len() {
+        let sp = layer.spans.at(i)
+        if sp.dead() { continue }
+        let idx = sp.column
+        if idx < n {
+            let y = canon_f32(sp.at[1u64])
+            // Prefer lowest walkable floor when multiple decks share a grid column.
+            match heights[idx] {
+                .Some(old) => if y < old { heights[idx] = .Some(y) }
+                .None => { heights[idx] = .Some(y) }
+            }
+        }
+    }
+    .Some(NpcWalkMesh {
+        profile: prof_name
+        bounds: layer.grid.bounds
+        cell
+        cols
+        rows
+        heights: move heights
+    })
+}
+
+/// Bakes an `NpcWalkMesh` directly from `game.play.navigation` JSON over real `world.Terrain` + `world.Physics`.
+pub fn bake_npc_walk_mesh_from_world(
+    nav_json_opt: Option<str>,
+    terrain: world.Terrain,
+    water_y: f32,
+    physics: world.Physics,
+) -> Option<NpcWalkMesh> {
+    let .Some(text) = nav_json_opt else { return .None }
+    let val = std.json.Value.parse(text) catch { _ => return .None }
+    let wcfg = pe_walk.WalkConfig.from_json_value(val) catch { _ => return .None }
+    let mesh = pe_walk.NavMesh.bake(wcfg, terrain, water_y, physics) catch { _ => return .None }
+    walk_mesh_from_pe_walk(mesh)
+}
+
+/// Builds a live `NpcScene` from real `world.Physics`, `world.Poses`, `world.Terrain`, and `NpcWorldTables`.
+/// When `skip_physics == true`, skips copying all physics bodies because callers raycast directly on `world.Physics` BVH!
+pub fn build_live_npc_scene<O: world.PluginServices>(
+    world_id: str,
+    has_levels: bool,
+    tables: NpcWorldTables,
+    at: world.PluginTick,
+    terrain: world.Terrain,
+    others: O,
+    physics: world.Physics,
+    poses: world.Poses,
+    borrow_walk: bool = false,
+    skip_physics: bool = false,
+) -> NpcScene {
+    let scene = NpcScene.new(world_id)
+    scene.has_levels = has_levels
+    scene.terrain = world_terrain_to_npc(terrain)
+    scene.weather = NpcWeather {
+        fog: at.weather.fog
+        rain: at.weather.rain
+        snow: at.weather.snow
+        wind: at.weather.wind
+        lightning: at.weather.lightning
+    }
+    // Incorporate sibling atmosphere visibility if available
+    if world.PluginServices.air(others, pe_math.Vec3.zero(), at.tick.to_f32() * at.dt) is .Some(air_sample) {
+        if air_sample.fog > scene.weather.fog { scene.weather.fog = air_sample.fog }
+        if air_sample.rain > scene.weather.rain { scene.weather.rain = air_sample.rain }
+        if air_sample.snow > scene.weather.snow { scene.weather.snow = air_sample.snow }
+    }
+    scene.atmosphere = match tables.atmosphere {
+        .Some(a) => .Some(a.clone_atmo())
+        .None => .None
+    }
+    scene.physics.plane = match physics.config.plane {
+        .Some(.Xy) => .Some(.Xy)
+        .Some(.Xz) => .Some(.Xz)
+        .None => .None
+    }
+    scene.physics.terrain_layer = physics.config.terrain_layer
+    scene.walk_mesh = if borrow_walk { .None } else { match tables.walk_mesh {
+        .Some(m) => .Some(m.clone_mesh())
+        .None => .None
+    } }
+    // Tag map from authored entity metadata
+    for i in 0u64..tables.entities.len() {
+        let ent = tables.entities[i]
+        if !ent.tags.is_empty() {
+            let _ = scene.actor_tags.insert(ent.id.clone(), clone_str_vec(ent.tags.view_of()))
+        }
+    }
+    // Live physics bodies (skipped when caller queries live `world.Physics` BVH directly!)
+    if !skip_physics {
+        let n_phys = pe_walk.WalkBodies.len(physics)
+        for i in 0u64..n_phys {
+            let name = pe_walk.WalkBodies.name(physics, i).to_owned()
+            if physics.body_ref(name) is .Some(bref) {
+                if physics.body_at(bref) is .Some(entry) {
+                    let nb = world_body_to_npc(entry.body.view())
+                    scene.physics.insert(name, nb, entry.pose.translation, entry.pose.rotation)
+                    if !entry.pose.enabled {
+                        scene.physics.set_enabled(name, false)
+                    }
+                }
+            }
+        }
+    } else {
+        // Record only disabled bodies so `scene.pose(id)` matches `Scope.pose(id)` everywhere (e.g. `spots`)!
+        for i in 0u64..physics.entries.len() {
+            let row: view std.Cow<world.BodyEntry> = physics.entries[i]
+            let entry: view world.BodyEntry = row.view()
+            if !entry.pose.enabled {
+                scene.physics.insert(entry.id, NpcBody.kinematic_sphere(0.1f32), entry.pose.translation, entry.pose.rotation)
+                scene.physics.set_enabled(entry.id, false)
+            }
+        }
+    }
+    // Live actor poses & live generations from `world.Poses`
+    let n_poses = poses.len()
+    for i in 0u64..n_poses {
+        let .Some(id_v) = poses.key_at(i) else { continue }
+        let .Some(ap) = poses.val_at_view(i) else { continue }
+        let id = id_v.to_owned()
+        let pres = Presentation {
+            translation: ap.at.translation
+            rotation: ap.at.rotation
+            scale: ap.at.scale
+            visible: ap.look.visible && !poses.is_off(i)
+            opacity: ap.look.opacity
+            emission: ap.look.emission
+        }
+        let _ = scene.poses.insert(id.clone(), pres)
+        let gen = match poses.id_of(id) {
+            .Some(aid) => aid.generation
+            .None => 1u32
+        }
+        let _ = scene.generations.insert(id, gen)
+    }
+    scene
+}
+
+/// SDK scoring is available even when there are no agents or NPC policies.
+/// Actor tags come from the current script plan, including level-local actors.
+pub fn scene_spots<O: world.PluginServices>(
+    others: O, tables: NpcWorldTables, storage: Option<NpcStorage>, value: std.json.Value,
+    at: world.PluginTick, a: world.Arcade, actors: [world.ScriptActor],
+) -> Result<str, str> {
+    let query = resolve_spots_query_with_templates(value, tables.eqs_templates_json) catch { e => return .Err(e.message) }
+    let scene = build_live_npc_scene(
+        a.sdk.world_id, a.runtime.levels is .Some(_), tables, at, a.terrain, others, a.physics, a.poses, true, true,
+    )
+    for actor in actors {
+        if !actor.tags.is_empty() {
+            let _ = scene.actor_tags.insert(actor.id.clone(), clone_str_vec(actor.tags.view_of()))
+        }
+    }
+    let report = score_world_spots(
+        scene, tables.plan, storage, query, world.PluginServices.current_walk(others), a.terrain, a.physics,
+    ) catch { e => return .Err(e.message) }
+    .Ok(report.to_json_str())
+}
+
+/// Builds an initial `world.Physics` from `project` entities placed on `terrain` for tick-0 init.
+priv fn npc_initial_physics(project: world.Project, terrain: world.Terrain) -> world.Physics fails { pe_plugin.PluginError } {
+    let cfg = match project.game.play {
+        .Some(pl) => pl.physics.clone_config()
+        .None => world.PhysicsConfig.default()
+    }
+    let .Ok(phys) = world.Physics.new(cfg) else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "invalid physics config for npc" }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let .Some(b) = e.body else { continue }
+        let wp = world.authored_world_pose(project, terrain, i)
+        let _ = phys.insert(e.id, b, wp.translation, wp.rotation)
+    }
+    phys
+}
+
+/// Builds an initial `NpcScene` from `project` + `terrain` at tick 0 (before `world.Physics` exists).
+pub fn build_authored_npc_scene(
+    project: world.Project,
+    terrain: world.Terrain,
+    entities: [NpcEntity],
+    move walk_mesh: Option<NpcWalkMesh>,
+) -> NpcScene {
+    let scene = NpcScene.new(project.game.id)
+    scene.has_levels = false
+    scene.terrain = world_terrain_to_npc(terrain)
+    scene.weather = NpcWeather {
+        fog: project.game.environment.fog
+        rain: project.game.environment.rain
+        snow: project.game.environment.weather().snow
+        wind: project.game.environment.wind
+        lightning: project.game.environment.weather().lightning
+    }
+    scene.walk_mesh = walk_mesh
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let ent = entities[i]
+        let wp = world.authored_world_pose(project, terrain, i)
+        if !ent.tags.is_empty() {
+            let _ = scene.actor_tags.insert(e.id.clone(), clone_str_vec(ent.tags.view_of()))
+        }
+        if e.body is .Some(b) {
+            let nb = world_body_to_npc(b)
+            scene.physics.insert(e.id, nb, wp.translation, wp.rotation)
+            if !b.enabled { scene.physics.set_enabled(e.id, false) }
+        }
+        if ent.is_actor() || ent.has_plugin_data {
+            let pres = Presentation {
+                translation: wp.translation
+                rotation: wp.rotation
+                scale: wp.scale
+                visible: ent.visible && !ent.driver_hidden
+                opacity: match e.visual { .Some(v) => v.opacity, .None => 1.0f32 }
+                emission: match e.visual { .Some(v) => v.emission, .None => 1.0f32 }
+            }
+            let _ = scene.poses.insert(e.id.clone(), pres)
+            let _ = scene.generations.insert(e.id.clone(), 1u32)
+        }
+    }
+    scene
+}
+
+// ============================================================================
+// Extended `game.pluginConfigs.npc` Parser (Supports `{enabled?, probeEvery?, ai?: NpcConfig}`)
+// ============================================================================
+
+/// Parses `game.pluginConfigs.npc`: supports boolean, `null`, `{enabled?, probeEvery?}`,
+/// OR `{enabled?, probeEvery?, ai?: NpcConfig}` (for projects carrying full AI config in pluginConfigs).
+pub fn parse_npc_plugin_and_ai_config(text: str) -> (NpcPluginConfig, Option<NpcConfig>) fails { NpcError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed == "null" {
+        return (NpcPluginConfig.default(), .None)
+    }
+    let val = parse_json_str(trimmed)?
+    match val {
+        .Null => (NpcPluginConfig.default(), .None)
+        .Bool { value } => (NpcPluginConfig { enabled: value, probe_every: 1u32 }, .None)
+        .Object { keys, values } => {
+            let cfg = NpcPluginConfig.default()
+            let ai_opt: Option<NpcConfig> = .None
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "enabled" { cfg.enabled = json_as_bool(values[i], k)? }
+                else if k == "probeEvery" { cfg.probe_every = json_as_u32(values[i], k)? }
+                else if k == "ai" {
+                    if !(values[i] is .Null) {
+                        let ai = NpcConfig.from_json(values[i])?
+                        validate_config(ai)?
+                        ai_opt = .Some(move ai)
+                    }
+                } else {
+                    fail npc_err("invalid npc plugin config: unknown field '${k}'")
+                }
+            }
+            cfg.validate()?
+            (cfg, move ai_opt)
+        }
+        _ => fail npc_err("game.pluginConfigs.npc must be a boolean or config object")
+    }
+}
+
+priv fn npc_project_has_entity_components(project: world.Project) -> bool {
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if e.plugin_data.contains("npc.Policy") || e.plugin_data.contains("npc.Spot")
+            || e.plugin_data.contains("npc.StateTree") || e.plugin_data.contains("npc.SmartObject")
+            || e.custom_json.contains("Policy") || e.custom_json.contains("Spot")
+            || e.custom_json.contains("StateTree") || e.custom_json.contains("SmartObject")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn npc_explicitly_disabled(project: world.Project) -> bool {
+    let .Some(raw) = project.game.plugin_configs.get_view(NPC_PLUGIN_ID) else { return false }
+    let trimmed = raw.trim()
+    if trimmed == "false" { return true }
+    let val = parse_json_str(trimmed) catch { _ => return false }
+    match val {
+        .Bool { value } => !value
+        .Object { .. } => json_get_field(val, "enabled") is .Some(.Bool { value: false })
+        _ => false
+    }
+}
+
+// ============================================================================
+// Script Methods Schema (`WorldPlugin.methods`)
+// ============================================================================
+
+pub fn npc_world_methods() -> Vec<world.PluginMethod> {
+    let out = Vec.with_capacity<world.PluginMethod>(16u64)
+    out.push(world.PluginMethod {
+        name: "stats", command: false
+        about: "Return NPC plugin probe statistics and active agent counts."
+        args_json: "{\"type\":\"object\"}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "hint", command: false
+        about: "Return the latest navigation walkability probe hint for one actor ID."
+        args_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}"
+        result_json: "{\"type\":[\"object\",\"null\"]}"
+    })
+    out.push(world.PluginMethod {
+        name: "frame", command: false
+        about: "Return the current tick NPC observation frame (agents, sense, decide)."
+        args_json: "{\"type\":\"object\"}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "agent", command: false
+        about: "Inspect one NPC agent's observation, policy cursor, facts, claims, probes, and traces."
+        args_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}"
+        result_json: "{\"type\":[\"object\",\"null\"]}"
+    })
+    out.push(world.PluginMethod {
+        name: "spots", command: false
+        about: "Run a deterministic scored spatial query (type: spots) against the live simulation."
+        args_json: "{\"type\":\"object\"}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "claims", command: false
+        about: "List all active claimable spots and their live world positions and holders."
+        args_json: "{\"type\":\"object\"}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "facts", command: false
+        about: "Read an agent's current typed memory facts."
+        args_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}"
+        result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "traces", command: false
+        about: "Read an agent's recent policy & decision traces."
+        args_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}"
+        result_json: "{\"type\":\"array\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "claimSpot", command: true
+        about: "Reserve a claimable spot for an agent with optional priority, leaseTicks, and preempt."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\",\"spot\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "releaseSpot", command: true
+        about: "Release one or all spot claims held by an agent."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "write", command: true
+        about: "Write a declared typed memory fact for an agent."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\",\"key\",\"value\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "forget", command: true
+        about: "Forget a declared memory fact for an agent."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\",\"key\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "share", command: true
+        about: "Share a declared memory fact to teammates or other agents."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\",\"key\",\"to\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "sound", command: true
+        about: "Emit a gameplay sound stimulus for hearing perception."
+        args_json: "{\"type\":\"object\",\"required\":[\"category\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "decision", command: true
+        about: "Record an explicit decision trace for an agent."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\",\"selected\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "commit", command: true
+        about: "Commit a batch of NPC changes atomically ({write?, forget?, share?, sounds?, decisions?, claims?, releases?})."
+        args_json: "{\"type\":\"object\"}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "stateTree", command: false
+        about: "Inspect an agent's active Hierarchical StateTree cursor, path, blackboard, and intents, or list loaded StateTrees."
+        args_json: "{\"type\":\"object\"}", result_json: "{\"type\":[\"object\",\"null\"]}"
+    })
+    out.push(world.PluginMethod {
+        name: "stateTreeLoad", command: true
+        about: "Compile and register a Hierarchical StateTree JSON definition into NPC runtime tables."
+        args_json: "{\"type\":\"object\",\"required\":[\"id\",\"root\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "stateTreeBind", command: true
+        about: "Bind an NPC agent to a loaded Hierarchical StateTree by tree ID."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\",\"tree\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "stateTreeEvent", command: true
+        about: "Post a named OnEvent trigger to an agent's active Hierarchical StateTree."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\",\"event\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "smartObjects", command: false
+        about: "Query SmartObjects via spatial grid (find_best_slot/find_slots) with animation/IK payloads and Hermite entry/exit trajectories, or return catalog summary."
+        args_json: "{\"type\":\"object\"}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "smartObjectRegister", command: true
+        about: "Register a spatial SmartObject definition with typed slots, anim/IK payloads, and Hermite trajectories."
+        args_json: "{\"type\":\"object\",\"required\":[\"id\",\"position\",\"slots\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "smartObjectClaim", command: true
+        about: "Atomically claim or preempt a SmartObject slot with priority, tier, team, and leaseTicks."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\",\"object\",\"slot\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "smartObjectRelease", command: true
+        about: "Atomically release one or all SmartObject slot leases held by an agent and return exit trajectories."
+        args_json: "{\"type\":\"object\",\"required\":[\"agent\"]}", result_json: "{\"type\":\"object\"}"
+    })
+    out
+}

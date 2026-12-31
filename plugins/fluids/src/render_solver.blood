@@ -1,0 +1,565 @@
+/// The resources and programs of the coarse and the detailed solver on the graphics card.
+namespace pe_fluids
+
+// ============================================================================
+// Coarse GPU Resources (~17.6 MiB, 9 Passes)
+// ============================================================================
+
+pub struct CoarseGpu {
+    pub slots: u32
+    pub flow_stride: u32
+    pub dispatch_parcels: u32
+
+    pub uniform: pe_gpu_abi.Buffer
+    pub flow: pe_gpu_abi.Buffer
+    pub kernels: pe_gpu_abi.Buffer
+    pub diagnostics: pe_gpu_abi.Buffer
+
+    pub fields: pe_gpu_abi.Texture
+    pub fields_view: pe_gpu_abi.TextureView
+    pub lit: pe_gpu_abi.Texture
+    pub lit_view: pe_gpu_abi.TextureView
+    pub radiance: pe_gpu_abi.Texture
+    pub radiance_view: pe_gpu_abi.TextureView
+    pub ranges: pe_gpu_abi.Texture
+    pub ranges_view: pe_gpu_abi.TextureView
+    pub scattering: pe_gpu_abi.Texture
+    pub scattering_view: pe_gpu_abi.TextureView
+    pub clamp_sampler: pe_gpu_abi.Sampler
+
+    pub clear_bgl: pe_gpu_abi.BindGroupLayout
+    pub clear_mass_pipe: pe_gpu_abi.ComputePipeline
+    pub clear_mass_bg: pe_gpu_abi.BindGroup
+    pub splat_pipe: pe_gpu_abi.ComputePipeline
+    pub reconstruct_bgl: pe_gpu_abi.BindGroupLayout
+    pub reconstruct_pipe: pe_gpu_abi.ComputePipeline
+    pub reconstruct_bg: pe_gpu_abi.BindGroup
+    pub illuminate_bgl: pe_gpu_abi.BindGroupLayout
+    pub illuminate_pipe: pe_gpu_abi.ComputePipeline
+    pub illuminate_bg: pe_gpu_abi.BindGroup
+    pub survey_bgl: pe_gpu_abi.BindGroupLayout
+    pub survey_pipe: pe_gpu_abi.ComputePipeline
+    pub survey_bg: pe_gpu_abi.BindGroup
+
+    pub integrate_bgl: pe_gpu_abi.BindGroupLayout
+    pub integrate_pipe: pe_gpu_abi.ComputePipeline
+    pub integrate_bg: pe_gpu_abi.BindGroup
+    pub resolve_bgl: pe_gpu_abi.BindGroupLayout
+    pub resolve_pipe: pe_gpu_abi.RenderPipeline
+    pub glints_pipe: pe_gpu_abi.RenderPipeline
+    pub resolve_bg: pe_gpu_abi.BindGroup
+    pub spray_bgl: pe_gpu_abi.BindGroupLayout
+    pub spray_pipe: pe_gpu_abi.RenderPipeline
+    pub spray_bg: pe_gpu_abi.BindGroup
+}
+
+/// What the coarse fluid is drawn with. The card's compiler needs long for it and it takes no graphics
+/// memory to speak of, so it can be there before the first drop is.
+pub struct CoarsePrograms {
+    pub clear_bgl: pe_gpu_abi.BindGroupLayout
+    pub clear_mass_pipe: pe_gpu_abi.ComputePipeline
+    pub splat_pipe: pe_gpu_abi.ComputePipeline
+    pub reconstruct_bgl: pe_gpu_abi.BindGroupLayout
+    pub reconstruct_pipe: pe_gpu_abi.ComputePipeline
+    pub illuminate_bgl: pe_gpu_abi.BindGroupLayout
+    pub illuminate_pipe: pe_gpu_abi.ComputePipeline
+    pub survey_bgl: pe_gpu_abi.BindGroupLayout
+    pub survey_pipe: pe_gpu_abi.ComputePipeline
+    pub integrate_bgl: pe_gpu_abi.BindGroupLayout
+    pub integrate_pipe: pe_gpu_abi.ComputePipeline
+    pub resolve_bgl: pe_gpu_abi.BindGroupLayout
+    pub resolve_pipe: pe_gpu_abi.RenderPipeline
+    pub glints_pipe: pe_gpu_abi.RenderPipeline
+    pub spray_bgl: pe_gpu_abi.BindGroupLayout
+    pub spray_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn CoarsePrograms.new(mut d: pe_gpu_abi.GpuDevice, frame_bgl: pe_gpu_abi.BindGroupLayout) -> CoarsePrograms fails { pe_plugin.PluginError } {
+    let cs = pe_gpu_abi.STAGE_COMPUTE
+    let vf = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+    let fr = pe_gpu_abi.STAGE_FRAGMENT
+    let clear_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_rw(2u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let clear_mass_pipe = mk_cs_pipe(mut d, "pe-fluids.clearMass", clear_bgl, wgsl_clear_mass())?
+    let splat_pipe = mk_cs_pipe(mut d, "pe-fluids.splat", clear_bgl, wgsl_splat())?
+    let reconstruct_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_stex2d(2u32, cs), bgl_storage_rw(3u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let reconstruct_pipe = mk_cs_pipe(mut d, "pe-fluids.reconstruct", reconstruct_bgl, wgsl_reconstruct())?
+    let illuminate_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_tex2d(2u32, cs),
+        bgl_sam(3u32, cs), bgl_stex2d(4u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let illuminate_pipe = mk_cs_pipe(mut d, "pe-fluids.illuminate", illuminate_bgl, wgsl_illuminate())?
+    let survey_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_tex2d(2u32, cs),
+        bgl_sam(3u32, cs), bgl_storage_rw(4u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let survey_pipe = mk_cs_pipe(mut d, "pe-fluids.survey", survey_bgl, wgsl_survey())?
+    let integrate_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_tex2d(2u32, cs), bgl_sam(3u32, cs),
+        bgl_tex2d(4u32, cs), bgl_stex2d(5u32, cs), bgl_stex2d(6u32, cs), bgl_stex2d(7u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let integrate_pipe = mk_cs_linked_pipe(mut d, "pe-fluids.integrate", frame_bgl, integrate_bgl, wgsl_integrate())?
+    let resolve_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf), bgl_tex2d(2u32, fr), bgl_tex2d(3u32, fr),
+        bgl_tex2d(4u32, fr), bgl_sam(5u32, fr), bgl_tex2d(6u32, fr), bgl_tex2d(7u32, fr),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let resolve_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.resolve", frame_bgl, resolve_bgl, wgsl_resolve(), RP_BLEND_NONE, false, false, false)?
+    let glints_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.glints", frame_bgl, resolve_bgl, wgsl_glints(), RP_BLEND_ADDITIVE, false, true, false)?
+    let spray_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let spray_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.spray", frame_bgl, spray_bgl, wgsl_spray(), RP_BLEND_ALPHA, true, true, false)?
+    CoarsePrograms {
+        clear_bgl, clear_mass_pipe, splat_pipe, reconstruct_bgl, reconstruct_pipe, illuminate_bgl,
+        illuminate_pipe, survey_bgl, survey_pipe, integrate_bgl, integrate_pipe, resolve_bgl, resolve_pipe,
+        glints_pipe, spray_bgl, spray_pipe
+    }
+}
+
+pub fn CoarseGpu.new(
+    mut d: pe_gpu_abi.GpuDevice,
+    programs: CoarsePrograms,
+    scene_copy_view: pe_gpu_abi.TextureView,
+) -> CoarseGpu fails { pe_plugin.PluginError } {
+    let CoarsePrograms {
+        clear_bgl, clear_mass_pipe, splat_pipe, reconstruct_bgl, reconstruct_pipe, illuminate_bgl,
+        illuminate_pipe, survey_bgl, survey_pipe, integrate_bgl, integrate_pipe, resolve_bgl,
+        resolve_pipe, glints_pipe, spray_bgl, spray_pipe
+    } = programs
+    let slots = GPU_SLOTS.to_u32()
+    let flow_stride = GPU_FLOW_ROWS_PER_SLOT.to_u32()
+
+    let uniform = d.create_buffer("pe-fluids.uniform", gpu.BufferDesc {
+        size: UNIFORM_STRIDE * UNIFORM_SLOTS
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let flow = mk_storage_buf(mut d, "pe-fluids.flow", slots.to_u64() * flow_stride.to_u64() * 16u64, gpu.BUF_COPY_DST)?
+    let kernels = mk_storage_buf(mut d, "pe-fluids.kernels", slots.to_u64() * POOL_CELLS * 4u64, 0u32)?
+    let diagnostics = mk_storage_buf(mut d, "pe-fluids.diagnostics", slots.to_u64() * 16u64 * 16u64, gpu.BUF_COPY_SRC)?
+
+    let f_ext = coarse_fields_extent(slots, DEFAULT_MAX_TEX_DIM)
+    let w_ext = coarse_window_extent(slots, DEFAULT_MAX_TEX_DIM)
+    let (fields, fields_view) = mk_rw_tex(mut d, f_ext[0u64], f_ext[1u64])?
+    let (lit, lit_view) = mk_rw_tex(mut d, f_ext[0u64], f_ext[1u64])?
+    let (radiance, radiance_view) = mk_rw_tex(mut d, w_ext[0u64], w_ext[1u64])?
+    let (ranges, ranges_view) = mk_rw_tex(mut d, w_ext[0u64], w_ext[1u64])?
+    let (scattering, scattering_view) = mk_rw_tex(mut d, w_ext[0u64], w_ext[1u64])?
+
+    let clamp_sampler = d.create_sampler(pe_gpu_abi.SamplerDesc {
+        address_mode: 0u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // 1 & 2. clearMass & splat
+    let clear_mass_bg = d.create_bind_group(clear_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, uniform), bg_buf(1u32, flow), bg_buf(2u32, kernels),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // 3. reconstruct
+    let reconstruct_bg = d.create_bind_group(reconstruct_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, uniform), bg_buf(1u32, flow), bg_tex(2u32, fields_view), bg_buf(3u32, kernels),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // 4. illuminate
+    let illuminate_bg = d.create_bind_group(illuminate_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, uniform), bg_buf(1u32, flow), bg_tex(2u32, fields_view),
+        bg_sam(3u32, clamp_sampler), bg_tex(4u32, lit_view),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // 5. survey
+    let survey_bg = d.create_bind_group(survey_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, uniform), bg_buf(1u32, flow), bg_tex(2u32, lit_view),
+        bg_sam(3u32, clamp_sampler), bg_buf(4u32, diagnostics),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // 6. integrate (core-linked @group(0) Frame + @group(1) fluids)
+    let integrate_bg = d.create_bind_group(integrate_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, uniform), bg_buf(1u32, flow), bg_tex(2u32, lit_view), bg_sam(3u32, clamp_sampler),
+        bg_tex(4u32, scene_copy_view), bg_tex(5u32, radiance_view), bg_tex(6u32, ranges_view), bg_tex(7u32, scattering_view),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // 7 & 8. resolve & glints (core-linked @group(0) Frame + @group(1) fluids)
+    let resolve_bg = d.create_bind_group(resolve_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, uniform), bg_buf(1u32, flow), bg_tex(2u32, radiance_view), bg_tex(3u32, ranges_view),
+        bg_tex(4u32, scattering_view), bg_sam(5u32, clamp_sampler), bg_tex(6u32, scene_copy_view), bg_tex(7u32, lit_view),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // 9. spray (core-linked @group(0) Frame + @group(1) fluids)
+    let spray_bg = d.create_bind_group(spray_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, uniform), bg_buf(1u32, flow),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    CoarseGpu {
+        slots, flow_stride, dispatch_parcels: 96u32,
+        uniform, flow, kernels, diagnostics,
+        fields, fields_view, lit, lit_view, radiance, radiance_view,
+        ranges, ranges_view, scattering, scattering_view, clamp_sampler,
+        clear_bgl, clear_mass_pipe, clear_mass_bg, splat_pipe,
+        reconstruct_bgl, reconstruct_pipe, reconstruct_bg,
+        illuminate_bgl, illuminate_pipe, illuminate_bg,
+        survey_bgl, survey_pipe, survey_bg,
+        integrate_bgl, integrate_pipe, integrate_bg,
+        resolve_bgl, resolve_pipe, glints_pipe, resolve_bg,
+        spray_bgl, spray_pipe, spray_bg,
+    }
+}
+
+pub fn CoarseGpu.rebuild_scene_bgs(
+    mut c: CoarseGpu,
+    mut d: pe_gpu_abi.GpuDevice,
+    scene_copy_view: pe_gpu_abi.TextureView,
+) fails { pe_plugin.PluginError } {
+    let _ = d.retire_resource(c.integrate_bg.lease)
+    let _ = d.retire_resource(c.resolve_bg.lease)
+    c.integrate_bg = d.create_bind_group(c.integrate_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, c.uniform), bg_buf(1u32, c.flow), bg_tex(2u32, c.lit_view), bg_sam(3u32, c.clamp_sampler),
+        bg_tex(4u32, scene_copy_view), bg_tex(5u32, c.radiance_view), bg_tex(6u32, c.ranges_view), bg_tex(7u32, c.scattering_view),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    c.resolve_bg = d.create_bind_group(c.resolve_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, c.uniform), bg_buf(1u32, c.flow), bg_tex(2u32, c.radiance_view), bg_tex(3u32, c.ranges_view),
+        bg_tex(4u32, c.scattering_view), bg_sam(5u32, c.clamp_sampler), bg_tex(6u32, scene_copy_view), bg_tex(7u32, c.lit_view),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+pub fn CoarseGpu.ensure_layout(
+    mut c: CoarseGpu,
+    mut d: pe_gpu_abi.GpuDevice,
+    scene_copy_view: pe_gpu_abi.TextureView,
+    wanted_slots: u32,
+    wanted_stride: u32,
+) -> bool fails { pe_plugin.PluginError } {
+    let min_s = GPU_SLOTS.to_u32()
+    let max_s = max_coarse_slots(DEFAULT_MAX_TEX_DIM, DEFAULT_MAX_STORAGE_BINDING)
+    let target_slots = if wanted_slots < min_s { min_s } else if wanted_slots > max_s { max_s } else { wanted_slots }
+    let max_stride_hw = ((DEFAULT_MAX_STORAGE_BINDING / 16u64) / target_slots.to_u64()).to_u32()
+    let min_st = GPU_FLOW_ROWS_PER_SLOT.to_u32()
+    let cap_st = if max_stride_hw > min_st { max_stride_hw } else { min_st }
+    let st0 = if wanted_stride > min_st { wanted_stride } else { min_st }
+    let target_stride = if st0 < cap_st { st0 } else { cap_st }
+
+    let grow_slots = target_slots > c.slots
+    let grow_stride = target_stride > c.flow_stride
+    if !grow_slots && !grow_stride { return false }
+
+    if target_slots > c.slots { c.slots = target_slots }
+    if target_stride > c.flow_stride { c.flow_stride = target_stride }
+
+    let _ = d.retire_resource(c.flow.lease)
+    c.flow = mk_storage_buf(mut d, "pe-fluids.flow", c.slots.to_u64() * c.flow_stride.to_u64() * 16u64, gpu.BUF_COPY_DST)?
+
+    if grow_slots {
+        let _ = d.retire_resource(c.kernels.lease)
+        let _ = d.retire_resource(c.diagnostics.lease)
+        c.kernels = mk_storage_buf(mut d, "pe-fluids.kernels", c.slots.to_u64() * POOL_CELLS * 4u64, 0u32)?
+        c.diagnostics = mk_storage_buf(mut d, "pe-fluids.diagnostics", c.slots.to_u64() * 16u64 * 16u64, gpu.BUF_COPY_SRC)?
+
+        let _ = d.retire_resource(c.fields_view.lease); let _ = d.retire_resource(c.fields.lease)
+        let _ = d.retire_resource(c.lit_view.lease); let _ = d.retire_resource(c.lit.lease)
+        let _ = d.retire_resource(c.radiance_view.lease); let _ = d.retire_resource(c.radiance.lease)
+        let _ = d.retire_resource(c.ranges_view.lease); let _ = d.retire_resource(c.ranges.lease)
+        let _ = d.retire_resource(c.scattering_view.lease); let _ = d.retire_resource(c.scattering.lease)
+
+        let f_ext = coarse_fields_extent(c.slots, DEFAULT_MAX_TEX_DIM)
+        let w_ext = coarse_window_extent(c.slots, DEFAULT_MAX_TEX_DIM)
+        let (f, fv) = mk_rw_tex(mut d, f_ext[0u64], f_ext[1u64])?; c.fields = f; c.fields_view = fv
+        let (l, lv) = mk_rw_tex(mut d, f_ext[0u64], f_ext[1u64])?; c.lit = l; c.lit_view = lv
+        let (ra, rav) = mk_rw_tex(mut d, w_ext[0u64], w_ext[1u64])?; c.radiance = ra; c.radiance_view = rav
+        let (rg, rgv) = mk_rw_tex(mut d, w_ext[0u64], w_ext[1u64])?; c.ranges = rg; c.ranges_view = rgv
+        let (sc, scv) = mk_rw_tex(mut d, w_ext[0u64], w_ext[1u64])?; c.scattering = sc; c.scattering_view = scv
+    }
+
+    let _ = d.retire_resource(c.clear_mass_bg.lease)
+    let _ = d.retire_resource(c.reconstruct_bg.lease)
+    let _ = d.retire_resource(c.illuminate_bg.lease)
+    let _ = d.retire_resource(c.survey_bg.lease)
+    let _ = d.retire_resource(c.spray_bg.lease)
+
+    c.clear_mass_bg = d.create_bind_group(c.clear_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, c.uniform), bg_buf(1u32, c.flow), bg_buf(2u32, c.kernels),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    c.reconstruct_bg = d.create_bind_group(c.reconstruct_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, c.uniform), bg_buf(1u32, c.flow), bg_tex(2u32, c.fields_view), bg_buf(3u32, c.kernels),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    c.illuminate_bg = d.create_bind_group(c.illuminate_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, c.uniform), bg_buf(1u32, c.flow), bg_tex(2u32, c.fields_view),
+        bg_sam(3u32, c.clamp_sampler), bg_tex(4u32, c.lit_view),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    c.survey_bg = d.create_bind_group(c.survey_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, c.uniform), bg_buf(1u32, c.flow), bg_tex(2u32, c.lit_view),
+        bg_sam(3u32, c.clamp_sampler), bg_buf(4u32, c.diagnostics),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    c.spray_bg = d.create_bind_group(c.spray_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_uniform(0u32, c.uniform), bg_buf(1u32, c.flow),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    c.rebuild_scene_bgs(mut d, scene_copy_view)?
+    true
+}
+
+// ============================================================================
+// Lazily-Allocated Detailed 3D GPU Solver Resources (~46.2 MiB, 21 Pipelines)
+// ============================================================================
+
+pub struct DetailGpu {
+    pub slots: u32
+    pub sun_cols: u32
+    pub sun_rows: u32
+    pub atlas_h: u32
+    pub glow_h: u32
+    pub bricks: u32
+    pub particles: u32
+
+    pub spec: pe_gpu_abi.Buffer
+    pub ground: pe_gpu_abi.Buffer
+    pub ctl: pe_gpu_abi.Buffer
+    pub tally: pe_gpu_abi.Buffer
+    pub cells: pe_gpu_abi.Buffer
+    pub bodies: pe_gpu_abi.Buffer
+    pub fine: pe_gpu_abi.Buffer
+    pub press: pe_gpu_abi.Buffer
+    pub rhs: pe_gpu_abi.Buffer
+    pub mask: pe_gpu_abi.Buffer
+    pub bricks_buf: pe_gpu_abi.Buffer
+
+    pub va: pe_gpu_abi.Texture
+    pub va_view: pe_gpu_abi.TextureView
+    pub vb: pe_gpu_abi.Texture
+    pub vb_view: pe_gpu_abi.TextureView
+    pub vc: pe_gpu_abi.Texture
+    pub vc_view: pe_gpu_abi.TextureView
+    pub sa: pe_gpu_abi.Texture
+    pub sa_view: pe_gpu_abi.TextureView
+    pub sb: pe_gpu_abi.Texture
+    pub sb_view: pe_gpu_abi.TextureView
+    pub sc: pe_gpu_abi.Texture
+    pub sc_view: pe_gpu_abi.TextureView
+    pub sheet: pe_gpu_abi.Texture
+    pub sheet_view: pe_gpu_abi.TextureView
+    pub draft: pe_gpu_abi.Texture
+    pub draft_view: pe_gpu_abi.TextureView
+    pub glow: pe_gpu_abi.Texture
+    pub glow_view: pe_gpu_abi.TextureView
+    pub sunmap: pe_gpu_abi.Texture
+    pub sunmap_view: pe_gpu_abi.TextureView
+
+    pub setup_bgl: pe_gpu_abi.BindGroupLayout
+    pub setup_pipe: pe_gpu_abi.ComputePipeline
+    pub setup_bg: pe_gpu_abi.BindGroup
+    pub gas_advect_bgl: pe_gpu_abi.BindGroupLayout
+    pub gas_advect_pipe: pe_gpu_abi.ComputePipeline
+    pub gas_advect_bg: pe_gpu_abi.BindGroup
+    pub gas_force_pipe: pe_gpu_abi.ComputePipeline
+    pub gas_force_bg: pe_gpu_abi.BindGroup
+    pub scatter_pipe: pe_gpu_abi.ComputePipeline
+    pub scatter_bg: pe_gpu_abi.BindGroup
+    pub prepare_pipe: pe_gpu_abi.ComputePipeline
+    pub prepare_bg: pe_gpu_abi.BindGroup
+    pub viscous_pipe: pe_gpu_abi.ComputePipeline
+    pub viscous_bg: pe_gpu_abi.BindGroup
+    pub divergence_pipe: pe_gpu_abi.ComputePipeline
+    pub divergence_bg: pe_gpu_abi.BindGroup
+    pub relax_pipe: pe_gpu_abi.ComputePipeline
+    pub relax_bg: pe_gpu_abi.BindGroup
+    pub restrict_pipe: pe_gpu_abi.ComputePipeline
+    pub restrict_bg: pe_gpu_abi.BindGroup
+    pub lift_pipe: pe_gpu_abi.ComputePipeline
+    pub lift_bg: pe_gpu_abi.BindGroup
+    pub project_pipe: pe_gpu_abi.ComputePipeline
+    pub project_bg: pe_gpu_abi.BindGroup
+    pub move_bgl: pe_gpu_abi.BindGroupLayout
+    pub move_pipe: pe_gpu_abi.ComputePipeline
+    pub move_bg: pe_gpu_abi.BindGroup
+    pub spread_pipe: pe_gpu_abi.ComputePipeline
+    pub spread_bg: pe_gpu_abi.BindGroup
+    pub skin_pipe: pe_gpu_abi.ComputePipeline
+    pub skin_a_bg: pe_gpu_abi.BindGroup
+    pub skin_b_bg: pe_gpu_abi.BindGroup
+    pub reduce_bgl: pe_gpu_abi.BindGroupLayout
+    pub reduce_pipe: pe_gpu_abi.ComputePipeline
+    pub reduce_bg: pe_gpu_abi.BindGroup
+    pub glow_pipe: pe_gpu_abi.ComputePipeline
+    pub glow_bg: pe_gpu_abi.BindGroup
+    pub shade_pipe: pe_gpu_abi.ComputePipeline
+    pub shade_bg: pe_gpu_abi.BindGroup
+
+    pub march_bgl: pe_gpu_abi.BindGroupLayout
+    pub march_pipe: pe_gpu_abi.ComputePipeline
+    pub march_bg: pe_gpu_abi.BindGroup
+    pub dim_bgl: pe_gpu_abi.BindGroupLayout
+    pub dim_pipe: pe_gpu_abi.RenderPipeline
+    pub dim_bg: pe_gpu_abi.BindGroup
+    pub detail_bgl: pe_gpu_abi.BindGroupLayout
+    pub detail_pipe: pe_gpu_abi.RenderPipeline
+    pub detail_bg: pe_gpu_abi.BindGroup
+    pub drops_pipe: pe_gpu_abi.RenderPipeline
+    pub drops_bg: pe_gpu_abi.BindGroup
+}
+
+/// What the detailed fluid is solved and drawn with. It stays when the pools below get another size.
+pub struct DetailPrograms {
+    pub setup_bgl: pe_gpu_abi.BindGroupLayout
+    pub setup_pipe: pe_gpu_abi.ComputePipeline
+    pub gas_advect_bgl: pe_gpu_abi.BindGroupLayout
+    pub gas_advect_pipe: pe_gpu_abi.ComputePipeline
+    pub gas_force_bgl: pe_gpu_abi.BindGroupLayout
+    pub gas_force_pipe: pe_gpu_abi.ComputePipeline
+    pub scatter_bgl: pe_gpu_abi.BindGroupLayout
+    pub scatter_pipe: pe_gpu_abi.ComputePipeline
+    pub prepare_bgl: pe_gpu_abi.BindGroupLayout
+    pub prepare_pipe: pe_gpu_abi.ComputePipeline
+    pub viscous_bgl: pe_gpu_abi.BindGroupLayout
+    pub viscous_pipe: pe_gpu_abi.ComputePipeline
+    pub divergence_bgl: pe_gpu_abi.BindGroupLayout
+    pub divergence_pipe: pe_gpu_abi.ComputePipeline
+    pub relax_bgl: pe_gpu_abi.BindGroupLayout
+    pub relax_pipe: pe_gpu_abi.ComputePipeline
+    pub restrict_bgl: pe_gpu_abi.BindGroupLayout
+    pub restrict_pipe: pe_gpu_abi.ComputePipeline
+    pub lift_bgl: pe_gpu_abi.BindGroupLayout
+    pub lift_pipe: pe_gpu_abi.ComputePipeline
+    pub project_bgl: pe_gpu_abi.BindGroupLayout
+    pub project_pipe: pe_gpu_abi.ComputePipeline
+    pub move_bgl: pe_gpu_abi.BindGroupLayout
+    pub move_pipe: pe_gpu_abi.ComputePipeline
+    pub spread_bgl: pe_gpu_abi.BindGroupLayout
+    pub spread_pipe: pe_gpu_abi.ComputePipeline
+    pub skin_bgl: pe_gpu_abi.BindGroupLayout
+    pub skin_pipe: pe_gpu_abi.ComputePipeline
+    pub reduce_bgl: pe_gpu_abi.BindGroupLayout
+    pub reduce_pipe: pe_gpu_abi.ComputePipeline
+    pub glow_bgl: pe_gpu_abi.BindGroupLayout
+    pub glow_pipe: pe_gpu_abi.ComputePipeline
+    pub shade_bgl: pe_gpu_abi.BindGroupLayout
+    pub shade_pipe: pe_gpu_abi.ComputePipeline
+    pub march_bgl: pe_gpu_abi.BindGroupLayout
+    pub march_pipe: pe_gpu_abi.ComputePipeline
+    pub dim_bgl: pe_gpu_abi.BindGroupLayout
+    pub dim_pipe: pe_gpu_abi.RenderPipeline
+    pub detail_bgl: pe_gpu_abi.BindGroupLayout
+    pub detail_pipe: pe_gpu_abi.RenderPipeline
+    pub drops_bgl: pe_gpu_abi.BindGroupLayout
+    pub drops_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn DetailPrograms.new(mut d: pe_gpu_abi.GpuDevice, frame_bgl: pe_gpu_abi.BindGroupLayout) -> DetailPrograms fails { pe_plugin.PluginError } {
+    let cs = pe_gpu_abi.STAGE_COMPUTE
+    let vf = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+    let fr = pe_gpu_abi.STAGE_FRAGMENT
+    let vs = pe_gpu_abi.STAGE_VERTEX
+    let setup_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_storage_rw(3u32, cs), bgl_storage_rw(4u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let setup_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.setup", setup_bgl, wgsl_d_setup())?
+    let gas_advect_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs), bgl_storage_ro(3u32, cs),
+        bgl_tex2d(4u32, cs), bgl_tex2d(5u32, cs), bgl_sam(6u32, cs), bgl_stex2d(7u32, cs), bgl_stex2d(8u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let gas_advect_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.gasAdvect", gas_advect_bgl, wgsl_d_gas_advect())?
+    let gas_force_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_tex2d(3u32, cs), bgl_tex2d(4u32, cs), bgl_tex2d(5u32, cs), bgl_tex2d(6u32, cs),
+        bgl_storage_ro(7u32, cs), bgl_sam(8u32, cs), bgl_stex2d(9u32, cs), bgl_stex2d(10u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let gas_force_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.gasForce", gas_force_bgl, wgsl_d_gas_force())?
+    let scatter_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_storage_ro(3u32, cs), bgl_storage_rw(4u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let scatter_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.scatter", scatter_bgl, wgsl_d_scatter())?
+    let prepare_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_storage_ro(3u32, cs), bgl_storage_ro(4u32, cs), bgl_tex2d(5u32, cs), bgl_sam(6u32, cs),
+        bgl_storage_rw(7u32, cs), bgl_storage_rw(8u32, cs), bgl_stex2d(9u32, cs), bgl_stex2d(10u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let prepare_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.prepare", prepare_bgl, wgsl_d_prepare())?
+    let viscous_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_storage_ro(3u32, cs), bgl_tex2d(4u32, cs), bgl_storage_rw(5u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let viscous_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.viscous", viscous_bgl, wgsl_d_viscous())?
+    let divergence_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_storage_ro(3u32, cs), bgl_tex2d(4u32, cs), bgl_storage_rw(5u32, cs),
+        bgl_storage_rw(6u32, cs), bgl_storage_rw(7u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let divergence_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.divergence", divergence_bgl, wgsl_d_divergence())?
+    let relax_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_storage_ro(3u32, cs), bgl_storage_ro(4u32, cs), bgl_storage_ro(5u32, cs), bgl_storage_rw(6u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let relax_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.relax", relax_bgl, wgsl_d_relax())?
+    let restrict_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_storage_ro(3u32, cs), bgl_storage_ro(4u32, cs), bgl_storage_rw(5u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let restrict_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.restrict", restrict_bgl, wgsl_d_restrict())?
+    let lift_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_rw(2u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let lift_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.lift", lift_bgl, wgsl_d_lift())?
+    let project_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs), bgl_storage_ro(3u32, cs),
+        bgl_tex2d(4u32, cs), bgl_tex2d(5u32, cs), bgl_storage_rw(6u32, cs),
+        bgl_stex2d(7u32, cs), bgl_stex2d(8u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let project_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.project", project_bgl, wgsl_d_project())?
+    let move_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs), bgl_storage_ro(3u32, cs),
+        bgl_storage_ro(4u32, cs), bgl_tex2d(5u32, cs), bgl_tex2d(6u32, cs),
+        bgl_storage_rw(7u32, cs), bgl_storage_rw(8u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let move_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.move", move_bgl, wgsl_d_move())?
+    let spread_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs), bgl_storage_rw(3u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let spread_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.spread", spread_bgl, wgsl_d_spread())?
+    let skin_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_tex2d(2u32, cs),
+        bgl_storage_rw(3u32, cs), bgl_stex2d(4u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let skin_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.skin", skin_bgl, wgsl_d_skin())?
+    let reduce_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_tex2d(3u32, cs), bgl_tex2d(4u32, cs), bgl_storage_rw(5u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let reduce_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.reduce", reduce_bgl, wgsl_d_reduce())?
+    let glow_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs), bgl_stex2d(3u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let glow_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.glow", glow_bgl, wgsl_d_glow())?
+    let shade_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_tex2d(2u32, cs),
+        bgl_tex2d(3u32, cs), bgl_sam(4u32, cs), bgl_stex2d(5u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let shade_pipe = mk_cs_pipe(mut d, "pe-fluids.detail.shade", shade_bgl, wgsl_d_shade())?
+    let march_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, cs), bgl_storage_ro(1u32, cs), bgl_storage_ro(2u32, cs),
+        bgl_tex2d(3u32, cs), bgl_tex2d(4u32, cs), bgl_tex2d(5u32, cs), bgl_tex2d(6u32, cs), bgl_tex2d(7u32, cs),
+        bgl_sam(8u32, cs), bgl_tex2d(9u32, cs), bgl_stex2d(10u32, cs), bgl_stex2d(11u32, cs), bgl_stex2d(12u32, cs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let march_pipe = mk_cs_linked_pipe(mut d, "pe-fluids.detail.march", frame_bgl, march_bgl, wgsl_d_march())?
+    let dim_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf), bgl_tex2d(2u32, fr), bgl_tex2d(3u32, fr),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let dim_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.detail.dim", frame_bgl, dim_bgl, wgsl_d_dim(), RP_BLEND_ALPHA, false, true, false)?
+    let detail_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf), bgl_tex2d(2u32, fr), bgl_tex2d(3u32, fr),
+        bgl_tex2d(4u32, fr), bgl_tex2d(5u32, fr), bgl_tex2d(6u32, fr), bgl_sam(7u32, fr), bgl_tex2d(8u32, fr),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let detail_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.detail.detail", frame_bgl, detail_bgl, wgsl_d_detail(), RP_BLEND_NONE, false, true, true)?
+    let drops_bgl = d.create_layout([
+        bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf), bgl_storage_ro(2u32, vs),
+        bgl_tex2d(3u32, vs), bgl_sam(4u32, vs),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let drops_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.detail.drops", frame_bgl, drops_bgl, wgsl_d_drops(), RP_BLEND_ALPHA, true, true, false)?
+    DetailPrograms {
+        setup_bgl, setup_pipe, gas_advect_bgl, gas_advect_pipe, gas_force_bgl, gas_force_pipe, scatter_bgl,
+        scatter_pipe, prepare_bgl, prepare_pipe, viscous_bgl, viscous_pipe, divergence_bgl, divergence_pipe,
+        relax_bgl, relax_pipe, restrict_bgl, restrict_pipe, lift_bgl, lift_pipe, project_bgl, project_pipe,
+        move_bgl, move_pipe, spread_bgl, spread_pipe, skin_bgl, skin_pipe, reduce_bgl, reduce_pipe, glow_bgl,
+        glow_pipe, shade_bgl, shade_pipe, march_bgl, march_pipe, dim_bgl, dim_pipe, detail_bgl, detail_pipe,
+        drops_bgl, drops_pipe
+    }
+}

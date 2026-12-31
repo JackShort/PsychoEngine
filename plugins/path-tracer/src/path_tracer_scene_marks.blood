@@ -1,0 +1,523 @@
+/// Rays through the packed scene, and marking glass, closed bodies and panes.
+namespace pe_path_tracer
+
+// ---------------------------------------------------------------------------
+// CPU BVH Ray Traversal & Möller–Trumbore Intersection (`scene.rs::{nearest, meet}`)
+// ---------------------------------------------------------------------------
+
+/// Möller–Trumbore intersection returning `(t, u, v)` when `u >= 0 && v >= 0 && u + v <= 1 && t > 0`.
+@deterministic
+pub fn path_scene_meet_bary(t: PathTriangleGpu, o: pe_math.Vec3, d: pe_math.Vec3) -> Option<(f32, f32, f32)> {
+    let a = pt_tri_a(t)
+    let e1 = pt_tri_e1(t)
+    let e2 = pt_tri_e2(t)
+    let q = d.cross(e2)
+    let det = e1.dot(q)
+    if std.f32.abs(det) < 1.0e-20f32 { return .None }
+    let inv = 1.0f32 / det
+    let s = o.sub(a)
+    let u = s.dot(q) * inv
+    if u < 0.0f32 || u > 1.0f32 { return .None }
+    let r = s.cross(e1)
+    let v = d.dot(r) * inv
+    if v < 0.0f32 || u + v > 1.0f32 { return .None }
+    let hit = e2.dot(r) * inv
+    if hit > 0.0f32 { .Some((hit, u, v)) } else { .None }
+}
+
+/// Möller–Trumbore hit distance matching `scene.rs::meet`.
+@deterministic
+pub fn path_scene_meet(t: PathTriangleGpu, o: pe_math.Vec3, d: pe_math.Vec3) -> Option<f32> {
+    match path_scene_meet_bary(t, o, d) {
+        .Some((hit, _, _)) => .Some(hit)
+        .None => .None
+    }
+}
+
+@inline
+priv fn pt_safe_inv(v: f32) -> f32 {
+    if std.f32.abs(v) > 1.0e-20f32 { 1.0f32 / v } else { 1.0e20f32 }
+}
+
+@inline
+priv fn pt_slab_hit(lo: pe_math.Vec3, hi: pe_math.Vec3, o: pe_math.Vec3, inv: pe_math.Vec3, range: f32, eps: f32) -> bool {
+    let ax = (lo.x - o.x) * inv.x
+    let bx = (hi.x - o.x) * inv.x
+    let ay = (lo.y - o.y) * inv.y
+    let by = (hi.y - o.y) * inv.y
+    let az = (lo.z - o.z) * inv.z
+    let bz = (hi.z - o.z) * inv.z
+    let lx = pe_math.f32_min(ax, bx); let ux = pe_math.f32_max(ax, bx)
+    let ly = pe_math.f32_min(ay, by); let uy = pe_math.f32_max(ay, by)
+    let lz = pe_math.f32_min(az, bz); let uz = pe_math.f32_max(az, bz)
+    let near = pe_math.f32_max(pe_math.f32_max(pe_math.f32_max(lx, ly), lz), 0.0f32)
+    let far = pe_math.f32_min(pe_math.f32_min(pe_math.f32_min(ux, uy), uz), range)
+    near <= far * eps
+}
+
+/// Nearest triangle along a ray `(o, d)` in `[least, most)`, matching `scene.rs::nearest`.
+@deterministic
+pub fn path_scene_nearest(
+    nodes: [PathNodeGpu],
+    triangles: [PathTriangleGpu],
+    o: pe_math.Vec3,
+    d: pe_math.Vec3,
+    least: f32,
+    most: f32,
+) -> Option<(f32, u64)> {
+    if nodes.len() == 0u64 { return .None }
+    let inv = pe_math.Vec3.new(pt_safe_inv(d.x), pt_safe_inv(d.y), pt_safe_inv(d.z))
+    let stack: Vec<u32> = [0u32]
+    let best: Option<(f32, u64)> = .None
+    let range = most
+    while !stack.is_empty() {
+        let i = stack.pop() catch { _ => break }
+        let n = nodes[i.to_u64()]
+        for side in 0u32..2u32 {
+            let lo = if side == 0u32 { pt_node_lo(n) } else { pt_node_lo2(n) }
+            let hi = if side == 0u32 { pt_node_hi(n) } else { pt_node_hi2(n) }
+            let first = if side == 0u32 { pt_node_first(n) } else { pt_node_first2(n) }
+            let count = if side == 0u32 { pt_node_count(n) } else { pt_node_count2(n) }
+            if !pt_slab_hit(lo, hi, o, inv, range, 1.000_001f32) { continue }
+            if count == 0u32 {
+                stack.push(first)
+                continue
+            }
+            for k in first.to_u64()..(first + count).to_u64() {
+                if path_scene_meet(triangles[k], o, d) is .Some(t) {
+                    if t >= least && t < range {
+                        range = t
+                        best = .Some((t, k))
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Walks the BVH returning `(nearest_hit, max_stack_depth)` matching `scene.rs::tests::walk`.
+@deterministic
+pub fn path_scene_walk(
+    nodes: [PathNodeGpu],
+    triangles: [PathTriangleGpu],
+    o: pe_math.Vec3,
+    d: pe_math.Vec3,
+) -> (Option<f32>, u64) {
+    if nodes.len() == 0u64 { return (.None, 0u64) }
+    let inv = pe_math.Vec3.new(pt_safe_inv(d.x), pt_safe_inv(d.y), pt_safe_inv(d.z))
+    let stack: Vec<u32> = [0u32]
+    let best: Option<f32> = .None
+    let deepest = 0u64
+    while !stack.is_empty() {
+        let i = stack.pop() catch { _ => break }
+        let n = nodes[i.to_u64()]
+        for side in 0u32..2u32 {
+            let lo = if side == 0u32 { pt_node_lo(n) } else { pt_node_lo2(n) }
+            let hi = if side == 0u32 { pt_node_hi(n) } else { pt_node_hi2(n) }
+            let first = if side == 0u32 { pt_node_first(n) } else { pt_node_first2(n) }
+            let count = if side == 0u32 { pt_node_count(n) } else { pt_node_count2(n) }
+            if !pt_slab_hit(lo, hi, o, inv, PT_FAR, 1.000_000_4f32) { continue }
+            if count == 0u32 {
+                stack.push(first)
+                if stack.len() > deepest { deepest = stack.len() }
+            } else {
+                for k in first.to_u64()..(first + count).to_u64() {
+                    if path_scene_meet(triangles[k], o, d) is .Some(hit) {
+                        best = match best {
+                            .Some(prev) => .Some(pe_math.f32_min(prev, hit))
+                            .None => .Some(hit)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (best, deepest)
+}
+
+// ---------------------------------------------------------------------------
+// Solid Glass, Closed Body & Thin Pane Detection (`scene.rs::mark_{solids,bodies,panes}`)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn pt_pos_key(points: [f32], at: u64) -> (u64, u32) {
+    let q0 = std.f32.to_bits(points[at] + 0.0f32)
+    let q1 = std.f32.to_bits(points[at + 1u64] + 0.0f32)
+    let q2 = std.f32.to_bits(points[at + 2u64] + 0.0f32)
+    (q0.to_u64() | (q1.to_u64() << 32u64), q2)
+}
+
+@inline
+priv fn pt_key_lt(a: (u64, u32), b: (u64, u32)) -> bool {
+    if a.0 != b.0 { a.0 < b.0 } else { a.1 < b.1 }
+}
+
+@inline
+priv fn pt_dvec_cross_dot(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], o: [f64; 3]) -> f64 {
+    let ax = p0[0u64] - o[0u64]; let ay = p0[1u64] - o[1u64]; let az = p0[2u64] - o[2u64]
+    let bx = p1[0u64] - o[0u64]; let by = p1[1u64] - o[1u64]; let bz = p1[2u64] - o[2u64]
+    let cx = p2[0u64] - o[0u64]; let cy = p2[1u64] - o[1u64]; let cz = p2[2u64] - o[2u64]
+    let rx = by * cz - bz * cy
+    let ry = bz * cx - bx * cz
+    let rz = bx * cy - by * cx
+    ax * rx + ay * ry + az * rz
+}
+
+/// Marks glass placements that enclose a watertight volume (`scene.rs::mark_solids`).
+@deterministic
+pub fn path_scene_mark_solids(points: [f32], mut flags: [u32], glass: [Vec<u32>]) -> u64 {
+    let solids = 0u64
+    for gi in 0u64..glass.len() {
+        let list: view Vec<u32> = glass[gi]
+        let edges = std.Map.new<((u64, u32), (u64, u32)), i32>()
+        let edge_keys: Vec<((u64, u32), (u64, u32))> = []
+        let volume = 0.0
+        let has_origin = false
+        let origin: [f64; 3] = [0.0; 3]
+        for li in 0u64..list.len() {
+            let tri = list[li].to_u64()
+            let at = tri * PT_POINT_WORDS
+            let q0: [f64; 3] = [points[at].to_f64(), points[at + 1u64].to_f64(), points[at + 2u64].to_f64()]
+            let q1: [f64; 3] = [points[at + 3u64].to_f64(), points[at + 4u64].to_f64(), points[at + 5u64].to_f64()]
+            let q2: [f64; 3] = [points[at + 6u64].to_f64(), points[at + 7u64].to_f64(), points[at + 8u64].to_f64()]
+            if !has_origin { origin = q0; has_origin = true }
+            volume += pt_dvec_cross_dot(q0, q1, q2, origin)
+            let ks: [(u64, u32); 3] = [pt_pos_key(points, at), pt_pos_key(points, at + 3u64), pt_pos_key(points, at + 6u64)]
+            for ei in 0u64..3u64 {
+                let a = ks[ei]
+                let b = ks[(ei + 1u64) % 3u64]
+                if a != b {
+                    let fwd = pt_key_lt(a, b)
+                    let ek = if fwd { (a, b) } else { (b, a) }
+                    let delta = if fwd { 1i32 } else { -1i32 }
+                    match edges.get_cloned(ek) {
+                        .Some(prev) => { let _ = edges.insert(ek, prev + delta) }
+                        .None => {
+                            let _ = edges.insert(ek, delta)
+                            edge_keys.push(ek)
+                        }
+                    }
+                }
+            }
+        }
+        let all_zero = !edge_keys.is_empty() && volume != 0.0
+        if all_zero {
+            for ei in 0u64..edge_keys.len() {
+                if (edges.get_cloned(edge_keys[ei]) ?? 0i32) != 0i32 {
+                    all_zero = false
+                    break
+                }
+            }
+        }
+        if all_zero {
+            solids += 1u64
+            let add_flag = PT_FLAG_SOLID | (if volume < 0.0 { PT_FLAG_FLIP } else { 0u32 })
+            for li in 0u64..list.len() {
+                flags[list[li].to_u64()] |= add_flag
+            }
+        }
+    }
+    solids
+}
+
+priv fn pt_uf_top(mut root: [u32], i0: u32) -> u32 {
+    let i = i0
+    while root[i.to_u64()] != i {
+        let p = root[i.to_u64()]
+        root[i.to_u64()] = root[p.to_u64()]
+        i = root[i.to_u64()]
+    }
+    i
+}
+
+/// Marks closed opaque bodies with outward faces for baking (`scene.rs::mark_bodies`).
+/// Forgives up to 2% open edges (`open * 50 <= total && signed_vol > 0`).
+@deterministic
+pub fn path_scene_mark_bodies(points: [f32], mut flags: [u32], lists: [(Vec<u32>, bool)]) -> u64 {
+    let found = 0u64
+    for li in 0u64..lists.len() {
+        let list: view Vec<u32> = lists[li].0
+        let mirrored = lists[li].1
+        let ids = std.Map.new<(u64, u32), u32>()
+        let root: Vec<u32> = []
+        let faces: Vec<[u32; 3]> = Vec.with_capacity<([u32; 3])>(list.len())
+        for ti in 0u64..list.len() {
+            let tri = list[ti].to_u64()
+            let at = tri * PT_POINT_WORDS
+            let face: [u32; 3] = [0u32; 3]
+            for k in 0u64..3u64 {
+                let pk = pt_pos_key(points, at + k * 3u64)
+                let vid = match ids.get_cloned(pk) {
+                    .Some(id) => id
+                    .None => {
+                        let id = root.len().to_u32()
+                        root.push(id)
+                        let _ = ids.insert(pk, id)
+                        id
+                    }
+                }
+                face[k] = vid
+            }
+            let a = pt_uf_top(mut root.items.slice_mut(0u64, root.len()), face[0u64])
+            for k in 1u64..3u64 {
+                let b = pt_uf_top(mut root.items.slice_mut(0u64, root.len()), face[k])
+                root[b.to_u64()] = a
+            }
+            faces.push(face)
+        }
+        let body_open = std.Map.new<u32, i32>()
+        let body_total = std.Map.new<u32, i32>()
+        let body_vol = std.Map.new<u32, f64>()
+        let body_keys: Vec<u32> = []
+        let edges = std.Map.new<(u32, u32), i32>()
+        let edge_keys: Vec<(u32, u32)> = []
+        let has_origin = false
+        let origin: [f64; 3] = [0.0; 3]
+        for ti in 0u64..list.len() {
+            let tri = list[ti].to_u64()
+            let at = tri * PT_POINT_WORDS
+            let q0: [f64; 3] = [points[at].to_f64(), points[at + 1u64].to_f64(), points[at + 2u64].to_f64()]
+            let q1: [f64; 3] = [points[at + 3u64].to_f64(), points[at + 4u64].to_f64(), points[at + 5u64].to_f64()]
+            let q2: [f64; 3] = [points[at + 6u64].to_f64(), points[at + 7u64].to_f64(), points[at + 8u64].to_f64()]
+            if !has_origin { origin = q0; has_origin = true }
+            let face = faces[ti]
+            let b_id = pt_uf_top(mut root.items.slice_mut(0u64, root.len()), face[0u64])
+            if body_total.get_cloned(b_id) is .None {
+                body_keys.push(b_id)
+                let _ = body_open.insert(b_id, 0i32)
+                let _ = body_total.insert(b_id, 0i32)
+                let _ = body_vol.insert(b_id, 0.0)
+            }
+            let prev_vol = body_vol.get_cloned(b_id) ?? 0.0
+            let _ = body_vol.insert(b_id, prev_vol + pt_dvec_cross_dot(q0, q1, q2, origin))
+            let added_edges = 0i32
+            for k in 0u64..3u64 {
+                let a = face[k]
+                let b = face[(k + 1u64) % 3u64]
+                if a != b {
+                    added_edges += 1i32
+                    let ek = if a < b { (a, b) } else { (b, a) }
+                    let delta = if a < b { 1i32 } else { -1i32 }
+                    match edges.get_cloned(ek) {
+                        .Some(prev) => { let _ = edges.insert(ek, prev + delta) }
+                        .None => {
+                            let _ = edges.insert(ek, delta)
+                            edge_keys.push(ek)
+                        }
+                    }
+                }
+            }
+            let prev_tot = body_total.get_cloned(b_id) ?? 0i32
+            let _ = body_total.insert(b_id, prev_tot + added_edges)
+        }
+        for ei in 0u64..edge_keys.len() {
+            let ek = edge_keys[ei]
+            let n = edges.get_cloned(ek) ?? 0i32
+            let abs_n = if n < 0i32 { -n } else { n }
+            let b_id = pt_uf_top(mut root.items.slice_mut(0u64, root.len()), ek.0)
+            let prev_open = body_open.get_cloned(b_id) ?? 0i32
+            let _ = body_open.insert(b_id, prev_open + abs_n)
+        }
+        let body_closed = std.Map.new<u32, bool>()
+        for bi in 0u64..body_keys.len() {
+            let b_id = body_keys[bi]
+            let op = body_open.get_cloned(b_id) ?? 0i32
+            let tot = body_total.get_cloned(b_id) ?? 0i32
+            let vol = body_vol.get_cloned(b_id) ?? 0.0
+            let signed_vol = if mirrored { -vol } else { vol }
+            let is_closed = op * 50i32 <= tot && signed_vol > 0.0
+            let _ = body_closed.insert(b_id, is_closed)
+            if is_closed { found += 1u64 }
+        }
+        for ti in 0u64..list.len() {
+            let b_id = pt_uf_top(mut root.items.slice_mut(0u64, root.len()), faces[ti][0u64])
+            if body_closed.get_cloned(b_id) ?? false {
+                flags[list[ti].to_u64()] |= PT_FLAG_BODY
+            }
+        }
+    }
+    found
+}
+
+/// Finds the two opposite faces of each glass pane and measures thickness (`scene.rs::mark_panes`).
+/// Returns `(panes_by_triangle, found_face_count)` and sets `PT_FLAG_SOLID` (and `PT_FLAG_FLIP` if flipped).
+@deterministic
+pub fn path_scene_mark_panes(points: [f32], mut flags: [u32], glass: [(Vec<u32>, bool)]) -> (Vec<f32>, u64) {
+    let out: Vec<f32> = []
+    let found = 0u64
+    let probes: [[f32; 2]; 4] = [
+        [1.0f32 / 3.0f32, 1.0f32 / 3.0f32],
+        [0.1f32, 0.1f32],
+        [0.8f32, 0.1f32],
+        [0.1f32, 0.8f32],
+    ]
+    for gi in 0u64..glass.len() {
+        let list: view Vec<u32> = glass[gi].0
+        let mirrored = glass[gi].1
+        let m = list.len()
+        if m == 0u64 { continue }
+        let own = Vec.with_capacity<f32>(m * PT_POINT_WORDS)
+        for li in 0u64..m {
+            let base = list[li].to_u64() * PT_POINT_WORDS
+            for k in 0u64..PT_POINT_WORDS { own.push(points[base + k]) }
+        }
+        let zero_flags = Vec.filled<u32>(m, 0u32)
+        let empty_panes: [f32; 0] = []
+        let (nodes, triangles) = path_scene_build(own.view_of(), zero_flags.view_of(), empty_panes)
+
+        // Connected components of triangles sharing corners
+        let piece = Vec.with_capacity<u32>(m)
+        for i in 0u64..m { piece.push(i.to_u32()) }
+        let corners = std.Map.new<(u64, u32), u32>()
+        for i in 0u64..m {
+            for k in 0u64..3u64 {
+                let pk = pt_pos_key(own.view_of(), i * PT_POINT_WORDS + k * 3u64)
+                let j = match corners.get_cloned(pk) {
+                    .Some(prev) => prev
+                    .None => {
+                        let _ = corners.insert(pk, i.to_u32())
+                        i.to_u32()
+                    }
+                }
+                let a = pt_uf_top(mut piece.items.slice_mut(0u64, m), i.to_u32())
+                let b = pt_uf_top(mut piece.items.slice_mut(0u64, m), j)
+                piece[a.to_u64()] = b
+            }
+        }
+        let sizes = Vec.filled<PtSpan>(m, pt_span_none())
+        for ti in 0u64..triangles.len() {
+            let t = triangles[ti]
+            let a = pt_tri_a(t)
+            let e1 = pt_tri_e1(t)
+            let e2 = pt_tri_e2(t)
+            let at = pt_uf_top(mut piece.items.slice_mut(0u64, m), pt_tri_id(t)).to_u64()
+            let p0 = a
+            let p1 = a.add(e1)
+            let p2 = a.add(e2)
+            sizes[at] = pt_span_add(sizes[at], PtSpan { lo: p0.min(p1).min(p2), hi: p0.max(p1).max(p2) })
+        }
+        for ti in 0u64..triangles.len() {
+            let t = triangles[ti]
+            let i = pt_tri_id(t).to_u64()
+            if i >= m { continue }
+            let global = list[i].to_u64()
+            let known = flags[global] & (PT_FLAG_SOLID | PT_FLAG_FLIP)
+            let flip = if (known & PT_FLAG_SOLID) != 0u32 { (known & PT_FLAG_FLIP) != 0u32 } else { mirrored }
+            let a = pt_tri_a(t)
+            let e1 = pt_tri_e1(t)
+            let e2 = pt_tri_e2(t)
+            let cross_n = e1.cross(e2)
+            let cross_len = cross_n.length()
+            if cross_len <= 1.0e-20f32 { continue }
+            let into = cross_n.scale((if flip { 1.0f32 } else { -1.0f32 }) / cross_len)
+            let at = pt_uf_top(mut piece.items.slice_mut(0u64, m), i.to_u32()).to_u64()
+            let size = sizes[at].hi.sub(sizes[at].lo).length()
+            if size <= 0.0f32 { continue }
+            let thick: Option<f32> = .None
+            for pi in 0u64..4u64 {
+                let w = probes[pi]
+                let o = a.add(e1.scale(w[0u64])).add(e2.scale(w[1u64]))
+                if path_scene_nearest(nodes.view_of(), triangles.view_of(), o, into, size * 1.0e-6f32, size * PT_PANE_RATIO) is .Some((far, k)) {
+                    let kt = triangles[k]
+                    let kcross = pt_tri_e1(kt).cross(pt_tri_e2(kt))
+                    let klen = kcross.length()
+                    if klen > 1.0e-20f32 {
+                        let out_n = kcross.scale(1.0f32 / klen)
+                        let sgn = if flip { -1.0f32 } else { 1.0f32 }
+                        if out_n.dot(into) * sgn > 0.5f32 {
+                            thick = .Some(far)
+                            break
+                        }
+                    }
+                }
+            }
+            if thick is .Some(th) {
+                while out.len() < flags.len() { out.push(0.0f32) }
+                out[global] = th
+                flags[global] |= PT_FLAG_SOLID | (if flip { PT_FLAG_FLIP } else { 0u32 })
+                found += 1u64
+            }
+        }
+    }
+    (move out, found)
+}
+
+// ---------------------------------------------------------------------------
+// GGX Multiscattering Energy Table (`scene.rs::lobe_table`, Turquin 2019)
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn pt_ggx_lambda(w: pe_math.Vec3, alpha: f32) -> f32 {
+    let z2 = pe_math.f32_max(w.z * w.z, 1.0e-12f32)
+    0.5f32 * (std.f32.sqrt(1.0f32 + alpha * alpha * (w.x * w.x + w.y * w.y) / z2) - 1.0f32)
+}
+
+@deterministic
+pub fn path_visible_normal(v: pe_math.Vec3, a: f32, u0: f32, u1: f32) -> pe_math.Vec3 {
+    let s = pe_math.Vec3.new(a * v.x, a * v.y, v.z).normalize()
+    let q = s.x * s.x + s.y * s.y
+    let t1 = if q > 1.0e-20f32 {
+        let inv = 1.0f32 / std.f32.sqrt(q)
+        pe_math.Vec3.new(-s.y * inv, s.x * inv, 0.0f32)
+    } else {
+        pe_math.Vec3.unit_x()
+    }
+    let t2 = s.cross(t1)
+    let r = std.f32.sqrt(u0)
+    let phi = pe_math.TAU_F32 * u1
+    let (sp, cp) = std.f32.sin_cos(phi)
+    let x = r * cp
+    let b = 0.5f32 * (1.0f32 + s.z)
+    let y = (1.0f32 - b) * std.f32.sqrt(pe_math.f32_max(1.0f32 - x * x, 0.0f32)) + b * r * sp
+    let z = std.f32.sqrt(pe_math.f32_max(1.0f32 - x * x - y * y, 0.0f32))
+    let m = t1.scale(x).add(t2.scale(y)).add(s.scale(z))
+    pe_math.Vec3.new(a * m.x, a * m.y, pe_math.f32_max(m.z, 1.0e-6f32)).normalize()
+}
+
+/// 16x16 (256-entry) GGX visible-normal directional albedo & Schlick Fresnel edge share table
+/// matching `scene.rs::lobe_table` 1:1 (Turquin 2019).
+@deterministic
+pub fn path_lobe_table() -> Vec<[f32; 2]> {
+    let n_samples = 512u32
+    let out = Vec.with_capacity<[f32; 2]>(256u64)
+    for j in 0u32..16u32 {
+        let r = j.to_f32() / 15.0f32
+        let alpha = pe_math.f32_max(r * r, 0.0016f32)
+        for i in 0u32..16u32 {
+            let c = pe_math.f32_max(i.to_f32() / 15.0f32, 0.01f32)
+            let v = pe_math.Vec3.new(std.f32.sqrt(pe_math.f32_max(1.0f32 - c * c, 0.0f32)), 0.0f32, c)
+            let lv = pt_ggx_lambda(v, alpha)
+            let all = 0.0
+            let edge = 0.0
+            for k in 0u32..n_samples {
+                let u0 = (k.to_f32() + 0.5f32) / n_samples.to_f32()
+                let u1 = reverse_bits_u32(k).to_f32() / 4294967296.0f32
+                let h = path_visible_normal(v, alpha, u0, u1)
+                let vh = v.dot(h)
+                let l = h.scale(2.0f32 * vh).sub(v)
+                if l.z <= 0.0f32 { continue }
+                let g = ((1.0f32 + lv) / (1.0f32 + lv + pt_ggx_lambda(l, alpha))).to_f64()
+                let om = pe_math.f32_clamp(1.0f32 - vh, 0.0f32, 1.0f32).to_f64()
+                let om2 = om * om
+                let om5 = om2 * om2 * om
+                all += g
+                edge += g * om5
+            }
+            out.push([(all / n_samples.to_f64()).to_f32(), (edge / n_samples.to_f64()).to_f32()])
+        }
+    }
+    out
+}
+
+/// Packs the 256-entry `[f32; 2]` lobe table into the `128 × vec4f` uniform array of `PathRun.energy`.
+@deterministic
+pub fn path_lobe_table_vec4(table: [[f32; 2]]) -> [simd<f32, 4>; 128] {
+    let out: [simd<f32, 4>; 128] = [pe_render.f32x4_zero(); 128]
+    for i in 0u64..128u64 {
+        let a = if i * 2u64 < table.len() { table[i * 2u64] } else { [0.0f32, 0.0f32] }
+        let b = if i * 2u64 + 1u64 < table.len() { table[i * 2u64 + 1u64] } else { [0.0f32, 0.0f32] }
+        out[i] = pe_render.f32x4(a[0u64], a[1u64], b[0u64], b[1u64])
+    }
+    out
+}

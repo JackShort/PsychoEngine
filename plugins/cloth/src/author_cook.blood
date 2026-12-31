@@ -1,0 +1,725 @@
+/// Cooking materials, anchors, budgets and records, and loading a cooked document.
+namespace pe_cloth
+
+priv fn cook_material(p: CookedPattern, m: CookedMesh, doc: std.json.Value) -> (std.json.Value, std.json.Value) fails { ClothError } {
+    let palette = jparse(PRESETS_JSON)?
+    let preset = cook_name(jget(p.material, "preset") ?? jnull(), "material.preset")?
+    let .Some(chosen) = jget(palette, preset) else {
+        fail cook_err("material.preset", "unknown preset ${preset}")
+    }
+    match p.material {
+        .Object { keys, values } => {
+            let k_n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..k_n {
+                let k = keys[i]
+                if k == "preset" { continue }
+                if mat_bounds(k).is_none() { fail cook_err("material.${k}", "unknown property") }
+                jset(mut chosen, k, jclone(values[i]))
+            }
+        }
+        _ => fail cook_err("material", "expected an object")
+    }
+
+    let n = m.xyz.len()
+    let e = m.links.len()
+    let h = m.hinges.len()
+    let data = pe_codec.SortedMap.new<Vec<f64>>()
+    let mnames = all_mat_names()
+    for mi in 0u64..9u64 {
+        let prop = mnames[mi]
+        let .Some((lo, hi)) = mat_bounds(prop) else { continue }
+        let val = cook_scalar(jget(chosen, prop) ?? jnull(), prop, lo, hi)?
+        let sz = if prop == "weft" || prop == "warp" || prop == "shear" || prop == "grain" { e }
+            else if prop == "bend" { h } else { n }
+        let _ = data.insert(prop.clone(), Vec.filled<f64>(sz, val))
+    }
+
+    let regions = Vec.filled<u32>(n, 0u32)
+    let edge_grp = Vec.filled<u32>(e, 0u32)
+    let overlap: u64 = 0u64
+    for gi in 0u64..m.groups.len() {
+        if m.groups.key_at(gi) is .Some(gname) && m.groups.val_at_view(gi) is .Some(sel) {
+            let tok = stable_token(gname.to_owned())?
+            for k in 0u64..sel.indices.len() {
+                let vi = sel.indices[k]
+                if regions[vi] == 0u32 { regions[vi] = tok } else { overlap += 1u64 }
+            }
+        }
+    }
+    for gi in 0u64..m.edge_groups.len() {
+        if m.edge_groups.key_at(gi) is .Some(gname) && m.edge_groups.val_at_view(gi) is .Some(sel) {
+            let tok = stable_token(gname.to_owned())?
+            for k in 0u64..sel.len() {
+                let ei = sel[k]
+                if edge_grp[ei] != 0u32 { fail cook_err(gname.to_owned(), "an edge belongs to two material groups") }
+                edge_grp[ei] = tok
+            }
+        }
+    }
+
+    let written = pe_codec.SortedMap.new<bool>()
+    let maps_out = Vec.new<std.json.Value>()
+    let map_allowed: [str; 5] = ["property", "value", "group", "edgeGroup", "overwrite"]
+    let empty_m = Vec.new<std.json.Value>()
+    let maps_v = jget(doc, "maps") ?? jlist(move empty_m)
+    match maps_v {
+        .List { items } => {
+            if items.len() > SAFE_MAX_COUNT { fail cook_err("maps", "expected 0..${SAFE_MAX_COUNT} entries") }
+            for mi in 0u64..items.len() {
+                let entry = items[mi]
+                cook_check_fields(entry, "maps", map_allowed)?
+                let prop = cook_name(jget(entry, "property") ?? jnull(), "maps.property")?
+                let .Some((lo, hi)) = mat_bounds(prop) else { fail cook_err("maps.property", "unsupported property") }
+                let value = cook_scalar(jget(entry, "value") ?? jnull(), "maps.value", lo, hi)?
+                let replace = match jget(entry, "overwrite") { .Some(x) => cook_flag(x, "overwrite")?, .None => false }
+                let line = prop == "weft" || prop == "warp" || prop == "shear" || prop == "grain"
+                let aff_idx = Vec.new<u64>()
+                let aff_w = Vec.new<f64>()
+                let has_g = jhas(entry, "group")
+                let has_eg = jhas(entry, "edgeGroup")
+                if has_g && !has_eg {
+                    let g = cook_name(jget(entry, "group") ?? jnull(), "maps.group")?
+                    let .Some(wm) = m.groups.get_view(g) else { fail cook_err("maps.group", "missing ${g}") }
+                    if line || prop == "bend" {
+                        let cnt = if line { e } else { h }
+                        for j in 0u64..cnt {
+                            let a = if line { m.links[j][0u64] } else { m.hinges[j][0u64] }
+                            let b = if line { m.links[j][1u64] } else { m.hinges[j][1u64] }
+                            if wm.get(a) is .Some(wa) && wm.get(b) is .Some(wb) {
+                                aff_idx.push(j)
+                                aff_w.push(if wa < wb { wa } else { wb })
+                            }
+                        }
+                    } else {
+                        for k in 0u64..wm.indices.len() {
+                            aff_idx.push(wm.indices[k])
+                            aff_w.push(wm.weights[k])
+                        }
+                    }
+                } else if !has_g && has_eg && (line || prop == "bend") {
+                    let g = cook_name(jget(entry, "edgeGroup") ?? jnull(), "maps.edgeGroup")?
+                    let .Some(targs) = m.edge_groups.get_view(g) else { fail cook_err("maps.edgeGroup", "missing ${g}") }
+                    for k in 0u64..targs.len() {
+                        let j = targs[k]
+                        if line {
+                            aff_idx.push(j); aff_w.push(1.0)
+                        } else {
+                            let lk = m.links[j]
+                            for bi in 0u64..h {
+                                let ha = m.hinges[bi][0u64]; let hb = m.hinges[bi][1u64]
+                                let lo_h = if ha < hb { ha } else { hb }
+                                let hi_h = if ha < hb { hb } else { ha }
+                                if lo_h == lk[0u64] && hi_h == lk[1u64] {
+                                    aff_idx.push(bi); aff_w.push(1.0); break
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    fail cook_err("maps", "choose one compatible group or edgeGroup")
+                }
+                if aff_idx.is_empty() { fail cook_err(prop, "map selected no matching nodes or constraints") }
+                if data.remove(prop) is .Some(vals) {
+                    for k in 0u64..aff_idx.len() {
+                        let idx = aff_idx[k]; let w = aff_w[k]
+                        let wkey = "${prop}:${idx}"
+                        if written.contains(wkey) && !replace {
+                            let _ = data.insert(prop.clone(), move vals)
+                            fail cook_err(prop, "overlapping maps, set overwrite explicitly")
+                        }
+                        let _ = written.insert(move wkey, true)
+                        vals[idx] = vals[idx] * (1.0 - w) + value * w
+                    }
+                    let _ = data.insert(prop.clone(), move vals)
+                }
+                let mo = JObj.new()
+                mo.put("property", jstr(prop))
+                mo.put("affected", ju64(aff_idx.len()))
+                maps_out.push(mo.build())
+            }
+        }
+        _ => fail cook_err("maps", "expected array")
+    }
+
+    let .Some(dens) = data.get_view("density") else { fail cook_err("material", "missing density") }
+    let .Some(thick) = data.get_view("thickness") else { fail cook_err("material", "missing thickness") }
+    let .Some(fric) = data.get_view("friction") else { fail cook_err("material", "missing friction") }
+    let .Some(damp) = data.get_view("damping") else { fail cook_err("material", "missing damping") }
+    let .Some(weft) = data.get_view("weft") else { fail cook_err("material", "missing weft") }
+    let .Some(warp) = data.get_view("warp") else { fail cook_err("material", "missing warp") }
+    let .Some(shear) = data.get_view("shear") else { fail cook_err("material", "missing shear") }
+    let .Some(bend) = data.get_view("bend") else { fail cook_err("material", "missing bend") }
+    let .Some(grain) = data.get_view("grain") else { fail cook_err("material", "missing grain") }
+
+    let mass = Vec.filled<f64>(n, 0.0)
+    for fi in 0u64..m.faces.len() {
+        let face = m.faces[fi]
+        let area = m.areas[fi]
+        for k in 0u64..3u64 {
+            let vi = face[k]
+            mass[vi] = mass[vi] + area * dens[vi] / 3.0
+        }
+    }
+    let total: f64 = 0.0
+    for i in 0u64..n {
+        if mass[i] < 1.0e-10 || mass[i] > 1.0e6 {
+            fail cook_err("material.mass", "per-node mass outside the guest range")
+        }
+        total = total + mass[i]
+    }
+    let center: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    for i in 0u64..n { center = pt_add(center, pt_mul(m.xyz[i], mass[i] / total)) }
+
+    let fab_j = Vec.with_capacity<std.json.Value>(n)
+    let mass_j = Vec.with_capacity<std.json.Value>(n)
+    for i in 0u64..n {
+        fab_j.push(jvec4_f64([dens[i], thick[i], fric[i], damp[i]]))
+        mass_j.push(jf64(mass[i]))
+    }
+    let comp_j = Vec.with_capacity<std.json.Value>(e)
+    let grain_j = Vec.with_capacity<std.json.Value>(e)
+    for i in 0u64..e {
+        comp_j.push(jvec4_f64([weft[i], warp[i], shear[i], 0.0]))
+        let rad = grain[i] * COOK_PI / 180.0
+        grain_j.push(jvec2_f64([std.f64.cos(rad), std.f64.sin(rad)]))
+    }
+    let bend_j = Vec.with_capacity<std.json.Value>(h)
+    for i in 0u64..h { bend_j.push(jf64(bend[i])) }
+
+    let rec = JObj.new()
+    rec.put("fabric", jlist(move fab_j))
+    rec.put("mass", jlist(move mass_j))
+    rec.put("compliance", jlist(move comp_j))
+    rec.put("bend", jlist(move bend_j))
+    rec.put("grain", jlist(move grain_j))
+    rec.put("region", ju32_slice(regions.view_of()))
+    rec.put("edgeGroup", ju32_slice(edge_grp.view_of()))
+
+    let facts = JObj.new()
+    facts.put("preset", jstr(preset))
+    facts.put("properties", move chosen)
+    facts.put("massKg", jf64(total))
+    facts.put("centreLocalM", jvec3_f64(center))
+    facts.put("maps", jlist(move maps_out))
+    facts.put("overlappingRegionSelections", ju64(overlap))
+    (rec.build(), facts.build())
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    let bs: [u8] = s
+    if bs.len() != 8u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..8u64 {
+        let c = bs[i]
+        let d: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+            else { return .None }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+priv fn swap_bytes_u32(v: u32) -> u32 {
+    ((v & 0x0000_00ffu32) << 24u32)
+        | ((v & 0x0000_ff00u32) << 8u32)
+        | ((v & 0x00ff_0000u32) >> 8u32)
+        | ((v & 0xff00_0000u32) >> 24u32)
+}
+
+priv fn fingerprint_mesh_id(raw: std.json.Value) -> [u32; 8] fails { ClothError } {
+    let val = cook_name(raw, "rig.meshId")?
+    let bs: [u8] = val
+    if bs.len() != 64u64 { fail cook_err("rig.meshId", "expected a 64-digit hexadecimal mesh identity") }
+    let words = [0u32; 8]
+    let any_nz = false
+    for k in 0u64..8u64 {
+        let chunk = std.text.from_utf8_lossy(bs[8u64 * k..8u64 * k + 8u64])
+        let .Some(n) = parse_hex_u32(chunk) else {
+            fail cook_err("rig.meshId", "expected a 64-digit hexadecimal mesh identity")
+        }
+        let sw = swap_bytes_u32(n)
+        words[k] = sw
+        if sw != 0u32 { any_nz = true }
+    }
+    if !any_nz { fail cook_err("rig.meshId", "zero is reserved") }
+    words
+}
+
+priv fn cook_anchors(p: CookedPattern, mut m: CookedMesh, doc: std.json.Value) -> std.json.Value fails { ClothError } {
+    let entries = match p.attachments {
+        .List { items } => {
+            if items.len() > SAFE_MAX_COUNT { fail cook_err("attachments", "expected 0..${SAFE_MAX_COUNT} entries") }
+            let cp = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { cp.push(jclone(items[i])) }
+            move cp
+        }
+        _ => fail cook_err("attachments", "expected array")
+    }
+    let n = m.xyz.len()
+    let count = entries.len()
+    let ids = pe_codec.SortedMap.new<u32>()
+    let slots = Vec.filled<u32>(n, 0u32)
+    let targets = Vec.new<std.json.Value>()
+    for _ in 0u64..count { targets.push(jnull()) }
+    let numbers = Vec.filled<u32>(count, 0u32)
+    let spaces = Vec.filled<u32>(count, 0u32)
+    let nodes = Vec.filled<u32>(count, 0u32)
+    let modes = Vec.filled<u32>(count, 0u32)
+    let automatic = Vec.filled<bool>(count, false)
+    let params = Vec.filled<[f64; 4]>(count, [0.0, 0.0, 0.0, 0.0])
+    let normal = Vec.filled<[f64; 3]>(n, [0.0, 0.0, 1.0])
+    let local = Vec.filled<[f64; 3]>(n, [0.0, 0.0, 0.0])
+    let weights = Vec.filled<f64>(n, 0.0)
+    let parts = Vec.filled<u32>(count, 0u32)
+    let assets = Vec.filled<u32>(count, 0u32)
+    let words = Vec.filled<u32>(count * 8u64, 0u32)
+    let animated = false
+
+    let has_rig = jhas(doc, "rig")
+    let rig = jget(doc, "rig") ?? jnull()
+    if has_rig {
+        if !j_is_object(rig) { fail cook_err("rig", "expected an object") }
+        if jget(rig, "stale") is .Some(v) {
+            if cook_flag(v, "stale")? { fail cook_err("rig", "renew the stale or unbound placement before attaching") }
+        }
+        if jget(rig, "bound") is .Some(v) {
+            if !cook_flag(v, "bound")? { fail cook_err("rig", "renew the stale or unbound placement before attaching") }
+        }
+    }
+
+    let att_allowed: [str; 18] = [
+        "id", "vertices", "group", "target", "local", "world", "bone", "socket",
+        "mode", "transform", "weight", "transfer", "compliance", "maxDistance",
+        "radius", "offset", "normal", "partKey",
+    ]
+    let auth_ok = match jget(p.solver, "authority") {
+        .Some(v) => j_as_bool(v) ?? true
+        .None => true
+    }
+
+    for k in 0u64..count {
+        let item = entries[k]
+        cook_check_fields(item, "attachment", att_allowed)?
+        let id = cook_name(jget(item, "id") ?? jnull(), "attachment.id")?
+        numbers[k] = allocate_token(mut ids, id)?
+        if jget(item, "target") is .Some(tv) {
+            if !j_is_null(tv) { targets[k] = jstr(cook_name(tv, id)?) }
+        }
+        let sp_cnt: u32 = (if jhas(item, "world") { 1u32 } else { 0u32 })
+            + (if jhas(item, "socket") { 1u32 } else { 0u32 })
+            + (if jhas(item, "bone") { 1u32 } else { 0u32 })
+        if sp_cnt > 1u32 { fail cook_err(id, "choose one attachment space") }
+        let space: u32 = if jhas(item, "world") { 1u32 } else if jhas(item, "socket") { 2u32 } else if jhas(item, "bone") { 3u32 } else { 0u32 }
+        spaces[k] = space
+        if space == 1u32 && !j_is_null(targets[k]) { fail cook_err(id, "world attachment has no target") }
+        let has_manual = jhas(item, "local")
+        let has_xform = jhas(item, "transform")
+        if has_xform {
+            let t_allowed: [str; 2] = ["offset", "orientation"]
+            cook_check_fields(jget(item, "transform") ?? jnull(), id, t_allowed)?
+        }
+        if (has_manual && has_xform) || (space == 1u32 && (has_manual || has_xform)) {
+            fail cook_err(id, "choose a single attachment coordinate source")
+        }
+        if space < 2u32 && jhas(item, "partKey") { fail cook_err(id, "partKey needs a joint") }
+        if space >= 2u32 {
+            let key = if space == 2u32 { "socket" } else { "bone" }
+            let label = cook_name(jget(item, key) ?? jnull(), id)?
+            if j_is_null(rig) || (!has_manual && !has_xform) {
+                fail cook_err(id, "skeletal anchors require an inspected rig and bind coordinates")
+            }
+            if j_is_null(targets[k]) { fail cook_err(id, "target must match the inspected actor") }
+            if jget(rig, "entity") is .Some(re) {
+                if j_as_str(re) != j_as_str(targets[k]) { fail cook_err(id, "target must match the inspected actor") }
+            }
+            let dict = jget(rig, key) ?? jnull()
+            let jinfo = jget(dict, label) ?? jnull()
+            nodes[k] = cook_uint(jget(jinfo, "poseKey") ?? jnull(), "rig.poseKey", 0u64, 4_294_967_295u64)?.to_u32()
+            let pk_val = jget(item, "partKey") ?? (jget(rig, "partKey") ?? jnull())
+            parts[k] = cook_uint(pk_val, "rig.partKey", 1u64, 4_294_967_295u64)?.to_u32()
+            assets[k] = cook_uint(jget(rig, "assetKey") ?? jnull(), "rig.assetKey", 1u64, 4_294_967_295u64)?.to_u32()
+            let mw = fingerprint_mesh_id(jget(rig, "meshId") ?? jnull())?
+            for wi in 0u64..8u64 { words[8u64 * k + wi] = mw[wi] }
+            animated = true
+        }
+        let mode_s = cook_option(item, "mode", "pin")?
+        modes[k] = if mode_s == "pin" { 0u32 }
+            else if mode_s == "tether" { 1u32 }
+            else if mode_s == "drive" { 2u32 }
+            else if mode_s == "backstop" { 3u32 }
+            else if mode_s == "maxDistance" { 4u32 }
+            else { fail cook_err(id, "unsupported attachment mode") }
+        let xfer = cook_option(item, "transfer", "none")?
+        if xfer == "auto" {
+            if !j_is_null(targets[k]) || space != 0u32 || !auth_ok {
+                fail cook_err(id, "automatic transfer requires the authoritative owner")
+            }
+            automatic[k] = true
+        } else if xfer == "script" || xfer == "none" {
+            automatic[k] = false
+        } else {
+            fail cook_err(id, "automatic transfer requires the authoritative owner")
+        }
+        params[k] = [
+            cook_numeric(item, "compliance", 0.0, 0.0, 25.0)?,
+            cook_numeric(item, "maxDistance", 0.0, 0.0, 10_000.0)?,
+            cook_numeric(item, "radius", 0.0, 0.0, 10_000.0)?,
+            cook_numeric(item, "offset", 0.0, -10_000.0, 10_000.0)?,
+        ]
+        let dir: [f64; 3] = match jget(item, "normal") {
+            .Some(nv) => cook_point(nv, id)?
+            .None => [0.0f64, 0.0f64, 1.0f64]
+        }
+        let dlen = pt_len(dir)
+        if dlen < 1.0e-9 { fail cook_err(id, "zero-length attachment normal") }
+        dir = pt_mul(dir, 1.0 / dlen)
+
+        let sel = if jhas(item, "group") && !jhas(item, "vertices") {
+            let g = cook_name(jget(item, "group") ?? jnull(), id)?
+            let .Some(wm) = m.groups.get_view(g) else { fail cook_err(id, "missing group") }
+            let cp = CookedWeightMap.new()
+            for ci in 0u64..wm.indices.len() { let _ = cp.insert(wm.indices[ci], wm.weights[ci]) }
+            move cp
+        } else if !jhas(item, "group") && jhas(item, "vertices") {
+            cook_parse_weights(m.index, jget(item, "vertices") ?? jnull(), id)?
+        } else {
+            fail cook_err(id, "select one group or a list of vertex IDs")
+        }
+        let wt = cook_numeric(item, "weight", 1.0, 0.0, 1.0)?
+        let xform_obj = match jget(item, "transform") {
+            .Some(tv) => if j_is_object(tv) && jlen(tv) > 0u64 { move tv } else { jclone(p.fabric) }
+            .None => jclone(p.fabric)
+        }
+        let q = cook_rotation(jget(xform_obj, "orientation"))?
+        let origin: [f64; 3] = match jget(xform_obj, "offset") {
+            .Some(ov) => cook_point(ov, id)?
+            .None => [0.0f64, 0.0f64, 0.0f64]
+        }
+        let supplied: Option<std.json.Value> = match jget(item, "local") {
+            .Some(lv) => .Some(move lv)
+            .None => jget(item, "world")
+        }
+        for si in 0u64..sel.indices.len() {
+            let vi = sel.indices[si]
+            let w = sel.weights[si]
+            if slots[vi] != 0u32 { fail cook_err(id, "node ${m.labels[vi]} already has an attachment") }
+            slots[vi] = (k + 1u64).to_u32()
+            weights[vi] = wt * w
+            normal[vi] = dir
+            local[vi] = match supplied {
+                .Some(sv) => if j_is_object(sv) {
+                    cook_point(jget(sv, m.labels[vi]) ?? jnull(), id)?
+                } else {
+                    cook_point(sv, id)?
+                }
+                .None => pt_add(pt_rotate(m.xyz[vi], q), origin)
+            }
+        }
+    }
+    if has_rig && !animated { fail cook_err("rig", "an inspected rig requires at least one matching bone or socket") }
+    let att_ids_obj = JObj.new()
+    for i in 0u64..ids.len() {
+        if ids.key_at(i) is .Some(k) && ids.val_at_view(i) is .Some(v) {
+            att_ids_obj.put(k.to_owned(), ju32(v))
+        }
+    }
+    jset(mut m.names, "attachments", att_ids_obj.build())
+
+    let params_j = Vec.with_capacity<std.json.Value>(count)
+    for k in 0u64..count { params_j.push(jvec4_f64(params[k])) }
+    let local_j = Vec.with_capacity<std.json.Value>(n)
+    let normal_j = Vec.with_capacity<std.json.Value>(n)
+    let weight_j = Vec.with_capacity<std.json.Value>(n)
+    for i in 0u64..n {
+        local_j.push(jvec3_f64(local[i]))
+        normal_j.push(jvec3_f64(normal[i]))
+        weight_j.push(jf64(weights[i]))
+    }
+    let rec = JObj.new()
+    rec.put("count", ju64(count))
+    rec.put("ids", ju32_slice(numbers.view_of()))
+    rec.put("targets", jlist(move targets))
+    rec.put("spaces", ju32_slice(spaces.view_of()))
+    rec.put("nodes", ju32_slice(nodes.view_of()))
+    rec.put("modes", ju32_slice(modes.view_of()))
+    rec.put("auto", jbool_slice(automatic.view_of()))
+    rec.put("params", jlist(move params_j))
+    rec.put("slots", ju32_slice(slots.view_of()))
+    rec.put("local", jlist(move local_j))
+    rec.put("normal", jlist(move normal_j))
+    rec.put("weight", jlist(move weight_j))
+    if animated {
+        rec.put("parts", ju32_slice(parts.view_of()))
+        rec.put("assets", ju32_slice(assets.view_of()))
+        rec.put("meshWords", ju32_slice(words.view_of()))
+    }
+    rec.build()
+}
+
+priv fn cook_budget(m: CookedMesh, p: CookedPattern, anchors: std.json.Value) -> std.json.Value fails { ClothError } {
+    let authority = match jget(p.solver, "authority") { .Some(v) => j_as_bool(v) ?? true, .None => true }
+    let any_auto = match jget(anchors, "auto") ?? jnull() {
+        .List { items } => {
+            let found = false
+            for i in 0u64..items.len() { if j_as_bool(items[i]) == .Some(true) { found = true; break } }
+            found
+        }
+        _ => false
+    }
+    let fab_xfer = match jget(p.fabric, "transfer") { .Some(v) => (j_as_f64(v) ?? 0.0) > 0.0, .None => false }
+    let ret_imp = match jget(p.solver, "returnImpulse") { .Some(v) => (j_as_f64(v) ?? 0.0) > 0.0, .None => false }
+    let transfer = fab_xfer || ret_imp || any_auto
+    if !authority && transfer {
+        fail cook_err("solver.authority", "reaction forces require an authoritative surface")
+    }
+    let qual = match jget(p.solver, "quality") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let reduced = !authority && qual > 0u64
+    let steps = if reduced { 1u64 } else { cook_integer(p.solver, "substeps", 2u64, 1u64, 64u64)? }
+    let iterations = if reduced { 1u64 } else { cook_integer(p.solver, "iterations", 2u64, 1u64, 64u64)? }
+    let n = m.xyz.len()
+    let triangles = m.faces.len()
+    let seams = match jget(m.stitches, "count") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let col_owner: u64 = if (match jget(p.fabric, "collideOwner") { .Some(v) => j_as_bool(v) ?? false, .None => false }) { 1u64 } else { 0u64 }
+    let sup_cnt: u64 = match jget(p.fabric, "supports") ?? jnull() {
+        .List { items } => {
+            let c: u64 = 0u64
+            for i in 0u64..items.len() { if !j_is_null(items[i]) { c += 1u64 } }
+            c
+        }
+        _ => 0u64
+    }
+    let obstacles = col_owner + sup_cnt
+    let scene: u64 = if (match jget(p.solver, "sceneContact") { .Some(v) => j_as_bool(v) ?? false, .None => false }) { 1u64 } else { 0u64 }
+    let continuous: u64 = if (match jget(p.solver, "continuous") { .Some(v) => j_as_bool(v) ?? false, .None => false }) { 1u64 } else { 0u64 }
+    let paired: u64 = if (match jget(p.solver, "selfContact") { .Some(v) => j_as_bool(v) ?? false, .None => false }) { 1u64 } else { 0u64 }
+    let contacts = cook_integer(p.solver, "contactBudget", 64u64, 1u64, SAFE_MAX_COUNT)?
+    let extra_c = if contacts > 128u64 { contacts - 128u64 } else { 0u64 }
+    let work = 68_000u64
+        + extra_c * 3200u64
+        + n * 4800u64
+        + triangles * 1950u64
+        + steps * iterations * (m.links.len() * 520u64 + m.hinges.len() * 770u64 + seams * 500u64)
+        + steps * (
+            n * (1300u64 + obstacles * (640u64 + continuous * 1400u64) + scene * 850u64)
+            + continuous * obstacles * (n * 170u64 + triangles * 1380u64)
+            + paired * n * triangles * 780u64
+        )
+    let casts = steps * n * scene
+    if work > SAFE_MAX_U32.to_u64() { fail cook_err("solver", "work ${work} exceeds safe integer budget ${SAFE_MAX_U32}") }
+    if casts > SAFE_MAX_U32.to_u64() { fail cook_err("solver.sceneContact", "${casts} scene casts exceed safe integer budget ${SAFE_MAX_U32}") }
+    let active = match jget(p.solver, "active") { .Some(v) => j_as_bool(v) ?? true, .None => true }
+
+    let o = JObj.new()
+    o.put("active", jbool(active))
+    o.put("work", ju64(if active { work } else { 0u64 }))
+    o.put("activeWork", ju64(work))
+    o.put("contactCapacity", ju64(if active { contacts } else { 0u64 }))
+    o.put("activeContactCapacity", ju64(contacts))
+    o.put("sceneCasts", ju64(if active { casts } else { 0u64 }))
+    o.put("activeSceneCasts", ju64(casts))
+    o.put("substeps", ju64(steps))
+    o.put("iterations", ju64(iterations))
+    o.put("obstacles", ju64(obstacles))
+    o.put("authority", jbool(authority))
+    o.put("transfer", jbool(transfer))
+    o.put("scope", jstr("One surface. The running scene shares work, cast and vertex limits."))
+    o.build()
+}
+
+priv fn pad_mini_field(mut val: std.json.Value, id: str, field: str, target_len: u64) {
+    let .Some(cur) = jget(val, field) else { return }
+    match cur {
+        .List { items } => {
+            if items.len() >= target_len { return }
+            let out = Vec.with_capacity<std.json.Value>(target_len)
+            for i in 0u64..items.len() { out.push(jclone(items[i])) }
+            for _ in items.len()..target_len {
+                let filler = if (id == "Surface" && field == "rest") || (id == "Anchors" && field == "local") {
+                    jvec3_f64([0.0, 0.0, 0.0])
+                } else if id == "Anchors" && field == "normal" {
+                    jvec3_f64([0.0, 0.0, 1.0])
+                } else if (id == "Surface" && field == "uv") || (id == "Render" && field == "uv") {
+                    jvec2_f64([0.0, 0.0])
+                } else if (id == "Surface" && field == "directions") || (id == "Textile" && field == "grain") {
+                    jvec2_f64([1.0, 0.0])
+                } else if (id == "Textile" && (field == "fabric" || field == "compliance"))
+                    || (id == "Render" && field == "mapA")
+                    || (id == "Anchors" && field == "params")
+                {
+                    jvec4_f64([0.0, 0.0, 0.0, 0.0])
+                } else if id == "Anchors" && field == "targets" {
+                    jnull()
+                } else if id == "Anchors" && field == "auto" {
+                    jbool(false)
+                } else if (id == "Textile" && (field == "mass" || field == "bend"))
+                    || (id == "Anchors" && field == "weight")
+                    || (id == "Stitches" && (field == "compliance" || field == "load"))
+                {
+                    jf64(0.0)
+                } else {
+                    ju32(0u32)
+                }
+                out.push(move filler)
+            }
+            jset(mut val, field, jlist(move out))
+        }
+        _ => {}
+    }
+}
+
+priv fn cook_records(
+    m: CookedMesh,
+    p: CookedPattern,
+    anchors: std.json.Value,
+    textile: std.json.Value,
+    controls: std.json.Value,
+    doc: std.json.Value,
+) -> (std.json.Value, str) fails { ClothError } {
+    let att_cnt = match jget(anchors, "count") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let st_cnt = match jget(m.stitches, "count") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let ren_v = match jget(m.render, "vertices") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let ren_t = match jget(m.render, "triangles") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let fits = m.xyz.len() <= 16u64
+        && m.faces.len() <= 24u64
+        && m.links.len() <= 40u64
+        && m.hinges.len() <= 36u64
+        && att_cnt <= 4u64
+        && st_cnt <= 8u64
+        && ren_v <= 64u64
+        && ren_t <= 64u64
+    let mode = cook_option(doc, "compact", "auto")?
+    let compact = if mode == "auto" { fits }
+        else if mode == "mini" {
+            if !fits { fail cook_err("compact", "surface exceeds mini capacities") }
+            true
+        } else if mode == "full" { false }
+        else { fail cook_err("compact", "choose auto, mini or full") }
+
+    let records = jobj_empty()
+    jset(mut records, "Fabric", jclone(p.fabric))
+    let names: [str; 5] = ["Surface", "Textile", "Render", "Anchors", "Stitches"]
+    for i in 0u64..5u64 {
+        let id = names[i]
+        let payload = if i == 0u64 { jclone(m.surface) }
+            else if i == 1u64 { jclone(textile) }
+            else if i == 2u64 { jclone(m.render) }
+            else if i == 3u64 { jclone(anchors) }
+            else { jclone(m.stitches) }
+        if jget(payload, "count") is .Some(cv) {
+            if j_as_u64(cv) == .Some(0u64) { continue }
+        }
+        if compact {
+            let key = "Mini${id}"
+            if id == "Render" {
+                jremove(mut payload, "mapB")
+                jremove(mut payload, "indices")
+            }
+            if jget(controls, key) is .Some(mini_spec) {
+                match mini_spec {
+                    .Object { keys, values } => {
+                        let kn = if keys.len() < values.len() { keys.len() } else { values.len() }
+                        for ki in 0u64..kn {
+                            let lim = j_as_u64(values[ki]) ?? 0u64
+                            pad_mini_field(mut payload, id, keys[ki], lim)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            jset(mut records, key, move payload)
+        } else {
+            jset(mut records, id, move payload)
+        }
+    }
+    (move records, if compact { "mini" } else { "full" })
+}
+
+priv fn cook_load(p: CookedPattern, m: CookedMesh, textile: std.json.Value, wind_val: std.json.Value) -> std.json.Value fails { ClothError } {
+    let wind = cook_vec3(wind_val, "wind", -340.0, 340.0)?
+    if pt_len(wind) > 340.0 { fail cook_err("wind", "magnitude exceeds 340 m/s") }
+    let q = cook_rotation(jget(p.fabric, "orientation"))?
+    let origin: [f64; 3] = match jget(p.fabric, "offset") {
+        .Some(ov) => cook_point(ov, "fabric.offset")?
+        .None => [0.0f64, 0.0f64, 0.0f64]
+    }
+    let pressure = cook_numeric(p.fabric, "pressure", 1.18, 0.0, 3.0)?
+    let skin = cook_numeric(p.fabric, "skin", 0.03, 0.0, 0.45)?
+    let lift = cook_numeric(p.solver, "lift", 0.0, -3.0, 3.0)?
+
+    let fab_rows = jget(textile, "fabric") ?? jnull()
+    let dens = Vec.filled<f64>(m.xyz.len(), 0.2)
+    match fab_rows {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: row } => {
+                        if row.len() > 0u64 && i < dens.len() { dens[i] = j_as_f64(row[0u64]) ?? 0.2 }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let force: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let torque: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let first: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let area_normal: f64 = 0.0
+    let total_area: f64 = 0.0
+    for fi in 0u64..m.faces.len() {
+        let f = m.faces[fi]
+        let area = m.areas[fi]
+        total_area = total_area + area
+        let a = pt_rotate(m.xyz[f[0u64]], q)
+        let b = pt_rotate(m.xyz[f[1u64]], q)
+        let c = pt_rotate(m.xyz[f[2u64]], q)
+        let normal = pt_mul(pt_cross(pt_sub(b, a), pt_sub(c, a)), 0.5 / area)
+        let vn = pt_dot(wind, normal)
+        let tangent = pt_sub(wind, pt_mul(normal, vn))
+        let vt = pt_len(tangent)
+        let k0 = 0.6125 * pressure * std.f64.abs(vn)
+        let k1 = 0.6125 * skin * vt
+        let lift_axis = pt_sub(pt_mul(normal, pt_dot(wind, wind)), pt_mul(wind, vn))
+        let la_len = pt_len(lift_axis)
+        let denom_la = if la_len > 1.0e-12 { la_len } else { 1.0e-12 }
+        let lift_load = pt_mul(lift_axis, 0.6125 * lift * vn * vt / denom_la)
+        let rho = (dens[f[0u64]] + dens[f[1u64]] + dens[f[2u64]]) / 3.0
+
+        let f0 = pt_mul(pt_add(pt_add(pt_mul(normal, vn * k0), pt_mul(tangent, k1)), lift_load), area)
+        let dt = 1.0 / 60.0
+        let f1_push = pt_mul(normal, vn * k0 / (1.0 + dt * k0 / rho))
+        let f1_drag = pt_mul(tangent, k1 / (1.0 + dt * k1 / rho))
+        let f1 = pt_mul(pt_add(pt_add(f1_push, f1_drag), lift_load), area)
+        let center = pt_add(origin, pt_mul(pt_add(a, pt_add(b, c)), 1.0 / 3.0))
+        force = pt_add(force, f0)
+        torque = pt_add(torque, pt_cross(center, f0))
+        first = pt_add(first, f1)
+        area_normal = area_normal + area * std.f64.abs(vn) * k0
+    }
+
+    let o = JObj.new()
+    o.put("windMps", jvec3_f64(wind))
+    o.put("forceN", jvec3_f64(force))
+    o.put("torqueNm", jvec3_f64(torque))
+    o.put("firstTick60HzN", jvec3_f64(first))
+    o.put("meanAbsPressurePa", jf64(if total_area > 0.0 { area_normal / total_area } else { 0.0 }))
+    o.put("reference", jstr("Fixed rest mesh, owner at origin with identity rotation. Uniform air. No shelter, gravity, motion, contact, or weather field."))
+    o.build()
+}
+
+priv fn cook_references(fabric: std.json.Value, anchors: std.json.Value) -> Vec<str> {
+    let seen = pe_codec.SortedMap.new<bool>()
+    if jget(fabric, "supports") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_as_str(items[i]) is .Some(s) { let _ = seen.insert(s, true) }
+        }
+    }
+    if jget(anchors, "targets") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_as_str(items[i]) is .Some(s) { let _ = seen.insert(s, true) }
+        }
+    }
+    seen.keys_cloned()
+}

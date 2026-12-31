@@ -1,0 +1,715 @@
+/// The refraction worked out on the processor, which the shader repeats.
+namespace pe_ray_tracing
+
+@deterministic
+pub fn rt_sample_ggx_vndf_cpu(v_loc: pe_math.Vec3, alpha: f32, u0: f32, u1: f32) -> pe_math.Vec3 {
+    let stretched = pe_math.vec3(alpha * v_loc.x, alpha * v_loc.y, v_loc.z)
+    let sz = pe_math.f32_max(stretched.length(), 1.0e-6f32)
+    let s = 1.0f32 + std.f32.sqrt(v_loc.x * v_loc.x + v_loc.y * v_loc.y)
+    let a2 = alpha * alpha
+    let s2 = s * s
+    let k = (1.0f32 - a2) * s2 / pe_math.f32_max(s2 + a2 * v_loc.z * v_loc.z, 1.0e-6f32)
+    let iv = stretched.scale(1.0f32 / sz)
+    let b = k * iv.z
+    let (sn, cs) = pe_math.libm_sin_cos_f32(RT_TAU * u0)
+    let z = 1.0f32 - u1 * (1.0f32 + b)
+    let r = std.f32.sqrt(pe_math.f32_clamp(1.0f32 - z * z, 0.0f32, 1.0f32))
+    let h = pe_math.vec3(r * cs, r * sn, z).add(iv)
+    let raw = pe_math.vec3(alpha * h.x, alpha * h.y, pe_math.f32_max(1.0e-6f32, h.z))
+    let rn = raw.normalize_or_zero()
+    if rn.length_squared() > 0.5f32 { rn } else { pe_math.Vec3.unit_z() }
+}
+
+@deterministic
+priv fn rt_lobe_frame_cpu(n: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec3) {
+    let s = if n.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let a = -1.0f32 / (s + n.z)
+    let b = n.x * n.y * a
+    (pe_math.vec3(1.0f32 + s * n.x * n.x * a, s * b, -s * n.x), pe_math.vec3(b, s + n.y * n.y * a, -n.y), n)
+}
+
+@deterministic
+priv fn rt_shade_hit_cpu(hit: art.RayHit, cfg: RtTranslucencyConfig) -> pe_math.Vec3 {
+    let s0 = cfg.sun_dir.normalize_or_zero()
+    let sun_dir = if s0.length_squared() > 0.5f32 { s0 } else { pe_math.vec3(0.3f32, 0.88f32, 0.36f32).normalize() }
+    let ndl = pe_math.f32_max(hit.normal.dot(sun_dir), 0.0f32)
+    let ambient = cfg.sky_horizon.lerp(cfg.sky_zenith, 0.5f32).scale(0.28f32)
+    let direct = pe_math.vec3(1.0f32, 0.96f32, 0.90f32).scale(ndl * cfg.sun_intensity * 0.31831f32)
+    hit.albedo.mul(direct.add(ambient)).add(hit.albedo.scale(hit.emission)).max(pe_math.Vec3.zero()).min(pe_math.Vec3.splat(32.0f32))
+}
+
+@derive(Copy)
+priv struct RtChannelRefrCpu {
+    rad: pe_math.Vec3
+    path_len: f32
+    fresnel_entry: f32
+    tir_hit: bool
+    scene_hit: bool
+    bounces_taken: u32
+}
+
+@deterministic
+priv fn rt_trace_thick_channel_cpu(
+    rows: [art.RayRow],
+    base: u64,
+    tree_end: u64,
+    surf_p: pe_math.Vec3,
+    inc_dir: pe_math.Vec3,
+    n_shade: pe_math.Vec3,
+    n_geo: pe_math.Vec3,
+    ior_c: f32,
+    thickness: f32,
+    sigma_a: pe_math.Vec3,
+    surf_tint: pe_math.Vec3,
+    max_bounces: u32,
+    cfg: RtTranslucencyConfig,
+) -> RtChannelRefrCpu {
+    let v_dir = inc_dir.neg()
+    let cos_raw = v_dir.dot(n_shade)
+    let entering = cos_raw >= 0.0f32
+    let n_orient = if entering { n_shade } else { n_shade.neg() }
+    let n_geo_o = if v_dir.dot(n_geo) >= 0.0f32 { n_geo } else { n_geo.neg() }
+    let eta_i = if entering { 1.0f32 } else { ior_c }
+    let eta_t = if entering { ior_c } else { 1.0f32 }
+    let fr0 = rt_fresnel_dielectric_cpu(std.f32.abs(cos_raw), eta_i, eta_t)
+    if fr0.tir {
+        return RtChannelRefrCpu { rad: pe_math.Vec3.zero(), path_len: 0.0f32, fresnel_entry: 1.0f32, tir_hit: true, scene_hit: false, bounces_taken: 0u32 }
+    }
+    let eta = eta_i / pe_math.f32_max(eta_t, 1.0e-4f32)
+    let dir_t = inc_dir.scale(eta).add(n_orient.scale(eta * std.f32.abs(cos_raw) - fr0.cos_t)).normalize_or_zero()
+    let max_dist = pe_math.f32_max(cfg.max_ray_dist, 1.0f32)
+
+    if !entering {
+        let ext_o = surf_p.sub(n_geo_o.scale(0.004f32))
+        match art.trace_rays(rows, base, tree_end, ext_o, dir_t, 0.002f32, max_dist) {
+            .Some(eh) => return RtChannelRefrCpu { rad: rt_shade_hit_cpu(eh, cfg).mul(surf_tint), path_len: 0.0f32, fresnel_entry: fr0.f_exact, tir_hit: false, scene_hit: true, bounces_taken: 1u32 }
+            .None => return RtChannelRefrCpu { rad: rt_eval_sky_cpu(dir_t, cfg).mul(surf_tint), path_len: 0.0f32, fresnel_entry: fr0.f_exact, tir_hit: false, scene_hit: false, bounces_taken: 1u32 }
+        }
+    }
+
+    let cur_p = surf_p.sub(n_geo_o.scale(0.004f32))
+    let cur_d = dir_t
+    let throughput = surf_tint
+    let accum_rad = pe_math.Vec3.zero()
+    let total_path = 0.0f32
+    let tir_any = false
+    let escaped_any = false
+    let hit_scene_any = false
+    let bounces_done = 0u32
+
+    for b in 0u32..max_bounces {
+        bounces_done = b + 1u32
+        match art.trace_rays(rows, base, tree_end, cur_p, cur_d, 0.002f32, max_dist) {
+            .Some(in_h) => {
+                if in_h.front {
+                    if !escaped_any { total_path += in_h.t }
+                    let beer = rt_beer_lambert_cpu(sigma_a, in_h.t)
+                    accum_rad = accum_rad.add(throughput.mul(beer).mul(rt_shade_hit_cpu(in_h, cfg)))
+                    hit_scene_any = true
+                    escaped_any = true
+                    break
+                }
+                let seg = in_h.t
+                if !escaped_any { total_path += seg }
+                throughput = throughput.mul(rt_beer_lambert_cpu(sigma_a, seg))
+                let exit_p = cur_p.add(cur_d.scale(seg))
+                let n_inward = in_h.normal
+                let cos_exit = pe_math.f32_clamp(cur_d.neg().dot(n_inward), 0.0f32, 1.0f32)
+                let fr_exit = rt_fresnel_dielectric_cpu(cos_exit, ior_c, 1.0f32)
+                if fr_exit.tir {
+                    if !escaped_any { tir_any = true }
+                    cur_d = rt_reflect_cpu(cur_d, n_inward).normalize_or_zero()
+                    cur_p = exit_p.add(n_inward.scale(0.004f32))
+                    if b + 1u32 == max_bounces {
+                        match art.trace_rays(rows, base, tree_end, cur_p, cur_d, 0.002f32, max_dist) {
+                            .Some(eh) => { accum_rad = accum_rad.add(throughput.mul(rt_shade_hit_cpu(eh, cfg))); hit_scene_any = true }
+                            .None => { accum_rad = accum_rad.add(throughput.mul(rt_eval_sky_cpu(cur_d, cfg))) }
+                        }
+                    }
+                    continue
+                }
+                let dir_out = cur_d.scale(ior_c).add(n_inward.scale(ior_c * cos_exit - fr_exit.cos_t)).normalize_or_zero()
+                let ext_o = exit_p.sub(n_inward.scale(0.004f32))
+                match art.trace_rays(rows, base, tree_end, ext_o, dir_out, 0.002f32, max_dist) {
+                    .Some(eh) => { accum_rad = accum_rad.add(throughput.scale(1.0f32 - fr_exit.f_exact).mul(rt_shade_hit_cpu(eh, cfg))); hit_scene_any = true }
+                    .None => { accum_rad = accum_rad.add(throughput.scale(1.0f32 - fr_exit.f_exact).mul(rt_eval_sky_cpu(dir_out, cfg))) }
+                }
+                escaped_any = true
+                if b + 1u32 < max_bounces && fr_exit.f_exact > 0.02f32 {
+                    throughput = throughput.scale(fr_exit.f_exact)
+                    cur_d = rt_reflect_cpu(cur_d, n_inward).normalize_or_zero()
+                    cur_p = exit_p.add(n_inward.scale(0.004f32))
+                    continue
+                }
+                break
+            }
+            .None => {
+                let slab_path = thickness / pe_math.f32_max(std.f32.abs(cur_d.dot(n_orient)), 0.15f32)
+                total_path += slab_path
+                let beer = rt_beer_lambert_cpu(sigma_a, slab_path)
+                let exit_p = cur_p.add(cur_d.scale(slab_path))
+                match art.trace_rays(rows, base, tree_end, exit_p, inc_dir, 0.002f32, max_dist) {
+                    .Some(eh) => { accum_rad = accum_rad.add(throughput.mul(beer).mul(rt_shade_hit_cpu(eh, cfg))); hit_scene_any = true }
+                    .None => { accum_rad = accum_rad.add(throughput.mul(beer).mul(rt_eval_sky_cpu(inc_dir, cfg))) }
+                }
+                break
+            }
+        }
+    }
+    RtChannelRefrCpu { rad: accum_rad, path_len: total_path, fresnel_entry: fr0.f_exact, tir_hit: tir_any, scene_hit: hit_scene_any, bounces_taken: bounces_done }
+}
+
+/// 1:1 `@deterministic` CPU reference for Pass 1 (`rt_water_translucency_trace`) on one pixel.
+@deterministic
+pub fn rt_trace_surface_cpu(
+    rows: [art.RayRow],
+    base_row: u32,
+    tree_rows: u32,
+    surf: RtTranslucencySurfaceGpu,
+    cam_pos: pe_math.Vec3,
+    wave_time: f32,
+    cfg: RtTranslucencyConfig,
+    px: u32,
+    py: u32,
+    frame_idx: u32,
+) -> RtTranslucencyHitGpu {
+    let fm = std.simd.u32x4.to_array(surf.flags_meta)
+    let sflags = fm[0u64]
+    if (sflags & RT_SURF_ACTIVE) == 0u32 { return RtTranslucencyHitGpu.zero() }
+
+    let pd = std.simd.f32x4.to_array(surf.pos_depth)
+    let gn_a = std.simd.f32x4.to_array(surf.geo_normal_ior)
+    let sn_a = std.simd.f32x4.to_array(surf.shading_normal_rough)
+    let sa_a = std.simd.f32x4.to_array(surf.sigma_a_thickness)
+    let td_a = std.simd.f32x4.to_array(surf.tint_dispersion)
+
+    let world_p = pe_math.vec3(pd[0u64], pd[1u64], pd[2u64])
+    let inc_dir = world_p.sub(cam_pos).normalize_or_zero()
+    let v_dir = inc_dir.neg()
+    let n_geo = pe_math.vec3(gn_a[0u64], gn_a[1u64], gn_a[2u64]).normalize_or_zero()
+    let n_shade = pe_math.vec3(sn_a[0u64], sn_a[1u64], sn_a[2u64]).normalize_or_zero()
+
+    let is_water = (sflags & RT_SURF_WATER) != 0u32
+    let is_thin = (sflags & RT_SURF_THIN_GLASS) != 0u32
+    let is_thick = (sflags & RT_SURF_THICK_REFRACTIVE) != 0u32
+
+    if is_water && ((sflags & RT_SURF_WAVE_PERTURB) != 0u32) && cfg.wave_normal_scale > 1.0e-5f32 {
+        let (_, c1) = pe_math.libm_sin_cos_f32(world_p.x * 2.1f32 + world_p.z * 1.4f32 + wave_time * 1.7f32)
+        let (_, c2) = pe_math.libm_sin_cos_f32(world_p.x * -3.3f32 + world_p.z * 2.9f32 - wave_time * 2.3f32)
+        let (_, c3) = pe_math.libm_sin_cos_f32(world_p.x * 5.7f32 + world_p.z * -4.8f32 + wave_time * 3.1f32)
+        let dhdx = (c1 * 2.1f32 * 0.45f32 + c2 * -3.3f32 * 0.30f32 + c3 * 5.7f32 * 0.15f32) * cfg.wave_normal_scale
+        let dhdz = (c1 * 1.4f32 * 0.45f32 + c2 * 2.9f32 * 0.30f32 + c3 * -4.8f32 * 0.15f32) * cfg.wave_normal_scale
+        let pert = n_shade.add(pe_math.vec3(-dhdx, 0.0f32, -dhdz)).normalize_or_zero()
+        if pert.length_squared() > 0.5f32 {
+            n_shade = if pert.dot(n_geo) < 0.25f32 { n_geo.lerp(pert, 0.5f32).normalize_or_zero() } else { pert }
+        }
+    }
+
+    let rough = pe_math.f32_clamp(if sn_a[3u64] < 0.0f32 { cfg.default_roughness } else { sn_a[3u64] }, 0.0f32, 1.0f32)
+    let def_ior = if is_water { cfg.water_ior } else { cfg.glass_ior }
+    let ior = if gn_a[3u64] <= 0.01f32 { def_ior } else { gn_a[3u64] }
+    let sigma_a = if sa_a[0u64] < 0.0f32 || sa_a[1u64] < 0.0f32 || sa_a[2u64] < 0.0f32 {
+        cfg.sigma_a_water
+    } else {
+        pe_math.vec3(sa_a[0u64], sa_a[1u64], sa_a[2u64])
+    }
+    let thickness = pe_math.f32_max(sa_a[3u64], 0.005f32)
+    let surf_tint = pe_math.vec3(td_a[0u64], td_a[1u64], td_a[2u64]).max(pe_math.Vec3.zero()).min(pe_math.Vec3.one())
+    let max_dist = pe_math.f32_max(cfg.max_ray_dist, 1.0f32)
+    let max_bounces = if fm[2u64] == 0u32 { std.num.max(1u32, std.num.min(cfg.max_bounces, 4u32)) } else { std.num.min(fm[2u64], 4u32) }
+
+    let cos_raw = v_dir.dot(n_shade)
+    let entering = cos_raw >= 0.0f32
+    let n_orient = if entering { n_shade } else { n_shade.neg() }
+    let n_geo_o = if v_dir.dot(n_geo) >= 0.0f32 { n_geo } else { n_geo.neg() }
+    let cos_i = pe_math.f32_clamp(std.f32.abs(cos_raw), 0.0f32, 1.0f32)
+    let eta_i = if entering { 1.0f32 } else { ior }
+    let eta_t = if entering { ior } else { 1.0f32 }
+
+    let refl_dir = rt_reflect_cpu(inc_dir, n_orient).normalize_or_zero()
+    if rough > 0.015f32 {
+        let (bx, by, bz) = rt_lobe_frame_cpu(n_orient)
+        let vx = bx.dot(v_dir)
+        let vy = by.dot(v_dir)
+        let vz = pe_math.f32_max(0.02f32, bz.dot(v_dir))
+        let v_loc = pe_math.vec3(vx, vy, vz).normalize_or_zero()
+        let alpha = pe_math.f32_clamp(rough * rough, 0.0016f32, 1.0f32)
+        let (u0, u1) = rt_sample_noise_cpu(px, py, frame_idx, 1u32)
+        let h_loc = rt_sample_ggx_vndf_cpu(v_loc, alpha, u0, u1)
+        let l_loc = rt_reflect_cpu(v_loc.neg(), h_loc)
+        refl_dir = bx.scale(l_loc.x).add(by.scale(l_loc.y)).add(bz.scale(l_loc.z)).normalize_or_zero()
+        let sink = refl_dir.dot(n_geo_o)
+        if sink < 0.01f32 {
+            refl_dir = refl_dir.add(n_geo_o.scale(0.015f32 - sink)).normalize_or_zero()
+        }
+    }
+
+    let base = base_row.to_u64()
+    let tree_end = base + tree_rows.to_u64()
+    let refl_o = world_p.add(n_geo_o.scale(0.004f32))
+    let (refl_rad, refl_dist, refl_scene) = match art.trace_rays(rows, base, tree_end, refl_o, refl_dir, 0.002f32, max_dist) {
+        .Some(rh) => (rt_shade_hit_cpu(rh, cfg), rh.t, true)
+        .None => (rt_eval_sky_cpu(refl_dir, cfg), max_dist, false)
+    }
+
+    let fresnel_val = 0.0f32
+    let refr_rad = pe_math.Vec3.zero()
+    let opt_path = 0.0f32
+    let hit_flags = RT_HIT_VALID | (if refl_scene { RT_HIT_REFL_SCENE } else { 0u32 })
+    let internal_bounces = 0u32
+    let do_disp = is_thick && ((sflags & RT_SURF_DISPERSION) != 0u32) && cfg.enable_dispersion
+    let delta_ior = if td_a[3u64] < 0.0f32 { cfg.delta_ior } else { td_a[3u64] }
+
+    if is_water {
+        let fr = rt_fresnel_dielectric_cpu(cos_i, eta_i, eta_t)
+        fresnel_val = fr.f_exact
+        if fr.tir {
+            hit_flags = hit_flags | RT_HIT_TIR
+        } else {
+            let eta = eta_i / pe_math.f32_max(eta_t, 1.0e-4f32)
+            let refr_dir = inc_dir.scale(eta).add(n_orient.scale(eta * cos_i - fr.cos_t)).normalize_or_zero()
+            let refr_o = world_p.sub(n_geo_o.scale(0.004f32))
+            match art.trace_rays(rows, base, tree_end, refr_o, refr_dir, 0.002f32, max_dist) {
+                .Some(rh) => {
+                    hit_flags = hit_flags | RT_HIT_REFR_SCENE
+                    opt_path = rh.t
+                    let sub_p = refr_o.add(refr_dir.scale(rh.t))
+                    let sub_rad = rt_shade_hit_cpu(rh, cfg)
+                    let caust = rt_underwater_caustic_cpu(sub_p, opt_path, wave_time, cfg.sun_dir, cfg.enable_caustics)
+                    let beer = rt_beer_lambert_cpu(sigma_a, opt_path)
+                    refr_rad = beer.mul(surf_tint).mul(sub_rad).scale(caust)
+                }
+                .None => {
+                    opt_path = max_dist
+                    let beer = rt_beer_lambert_cpu(sigma_a, pe_math.f32_min(max_dist, 24.0f32))
+                    refr_rad = beer.mul(surf_tint).mul(rt_eval_sky_cpu(refr_dir, cfg))
+                }
+            }
+            internal_bounces = 1u32
+        }
+    } else if is_thin {
+        let fr = rt_fresnel_dielectric_cpu(cos_i, eta_i, eta_t)
+        fresnel_val = fr.f_exact
+        if fr.tir {
+            hit_flags = hit_flags | RT_HIT_TIR
+        } else {
+            let eta = eta_i / pe_math.f32_max(eta_t, 1.0e-4f32)
+            let refr_dir = inc_dir.scale(eta).add(n_orient.scale(eta * cos_i - fr.cos_t)).normalize_or_zero()
+            opt_path = thickness / pe_math.f32_max(fr.cos_t, 0.2f32)
+            let shift_o = world_p.add(refr_dir.sub(inc_dir).scale(thickness)).sub(n_geo_o.scale(0.004f32))
+            let beer = rt_beer_lambert_cpu(sigma_a, opt_path)
+            match art.trace_rays(rows, base, tree_end, shift_o, inc_dir, 0.002f32, max_dist) {
+                .Some(bh) => { hit_flags = hit_flags | RT_HIT_REFR_SCENE; refr_rad = beer.mul(surf_tint).mul(rt_shade_hit_cpu(bh, cfg)) }
+                .None => { refr_rad = beer.mul(surf_tint).mul(rt_eval_sky_cpu(inc_dir, cfg)) }
+            }
+            internal_bounces = 1u32
+        }
+    } else if do_disp && delta_ior > 1.0e-5f32 {
+        let ch_r = rt_trace_thick_channel_cpu(rows, base, tree_end, world_p, inc_dir, n_shade, n_geo, pe_math.f32_max(1.01f32, ior - delta_ior), thickness, sigma_a, surf_tint, max_bounces, cfg)
+        let ch_g = rt_trace_thick_channel_cpu(rows, base, tree_end, world_p, inc_dir, n_shade, n_geo, pe_math.f32_max(1.01f32, ior), thickness, sigma_a, surf_tint, max_bounces, cfg)
+        let ch_b = rt_trace_thick_channel_cpu(rows, base, tree_end, world_p, inc_dir, n_shade, n_geo, pe_math.f32_max(1.01f32, ior + delta_ior), thickness, sigma_a, surf_tint, max_bounces, cfg)
+        fresnel_val = ch_g.fresnel_entry
+        refr_rad = pe_math.vec3(ch_r.rad.x, ch_g.rad.y, ch_b.rad.z)
+        opt_path = ch_g.path_len
+        internal_bounces = std.num.max(ch_r.bounces_taken, std.num.max(ch_g.bounces_taken, ch_b.bounces_taken))
+        hit_flags = hit_flags | RT_HIT_DISPERSED
+        if ch_r.tir_hit || ch_g.tir_hit || ch_b.tir_hit { hit_flags = hit_flags | RT_HIT_TIR }
+        if ch_r.scene_hit || ch_g.scene_hit || ch_b.scene_hit { hit_flags = hit_flags | RT_HIT_REFR_SCENE }
+    } else {
+        let ch = rt_trace_thick_channel_cpu(rows, base, tree_end, world_p, inc_dir, n_shade, n_geo, ior, thickness, sigma_a, surf_tint, max_bounces, cfg)
+        fresnel_val = ch.fresnel_entry
+        refr_rad = ch.rad
+        opt_path = ch.path_len
+        internal_bounces = ch.bounces_taken
+        if ch.tir_hit { hit_flags = hit_flags | RT_HIT_TIR }
+        if ch.scene_hit { hit_flags = hit_flags | RT_HIT_REFR_SCENE }
+    }
+
+    let l_out = refl_rad.scale(fresnel_val).add(refr_rad.scale(1.0f32 - fresnel_val))
+    RtTranslucencyHitGpu {
+        refl_rad_dist: f32x4(refl_rad.x, refl_rad.y, refl_rad.z, refl_dist)
+        refr_rad_path: f32x4(refr_rad.x, refr_rad.y, refr_rad.z, opt_path)
+        combined_fresnel: f32x4(l_out.x, l_out.y, l_out.z, fresnel_val)
+        flags_diag: u32x4(hit_flags, internal_bounces, 0u32, 0u32)
+    }
+}
+
+/// Computes virtual reflection parallax previous-frame UV for a reflector point and hit distance.
+@deterministic
+pub fn rt_virtual_reflection_uv_cpu(
+    prev_view_proj: pe_math.Mat4,
+    cam_pos: pe_math.Vec3,
+    world_pos: pe_math.Vec3,
+    refl_hit_dist: f32,
+) -> Option<pe_math.Vec2> {
+    let to_surf = world_pos.sub(cam_pos)
+    let view_d = pe_math.f32_max(to_surf.length(), 1.0e-3f32)
+    let virtual_p = cam_pos.add(to_surf.scale((view_d + pe_math.f32_max(refl_hit_dist, 0.0f32)) / view_d))
+    let ch = prev_view_proj.mul_vec4(pe_math.vec4(virtual_p.x, virtual_p.y, virtual_p.z, 1.0f32))
+    if ch.w <= 1.0e-5f32 { return .None }
+    let u = (ch.x / ch.w) * 0.5f32 + 0.5f32
+    let v = 0.5f32 - (ch.y / ch.w) * 0.5f32
+    if u < 0.0f32 || u > 1.0f32 || v < 0.0f32 || v > 1.0f32 { return .None }
+    .Some(pe_math.Vec2.new(u, v))
+}
+
+@deterministic
+priv fn rt_sample_hist_cpu(hist: [RtTranslucencyHistoryGpu], uv: pe_math.Vec2, w: u32, h: u32) -> RtTranslucencyHistoryGpu {
+    let fx = pe_math.f32_clamp(uv.x * w.to_f32() - 0.5f32, 0.0f32, (w - 1u32).to_f32())
+    let fy = pe_math.f32_clamp(uv.y * h.to_f32() - 0.5f32, 0.0f32, (h - 1u32).to_f32())
+    let x0 = std.f32.floor(fx).to_u32()
+    let y0 = std.f32.floor(fy).to_u32()
+    let x1 = std.num.min(x0 + 1u32, w - 1u32)
+    let y1 = std.num.min(y0 + 1u32, h - 1u32)
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let lerp4 = |a: simd<f32, 4>, b: simd<f32, 4>, t: f32| -> simd<f32, 4> {
+        let aa = std.simd.f32x4.to_array(a)
+        let ba = std.simd.f32x4.to_array(b)
+        f32x4(
+            aa[0u64] + (ba[0u64] - aa[0u64]) * t,
+            aa[1u64] + (ba[1u64] - aa[1u64]) * t,
+            aa[2u64] + (ba[2u64] - aa[2u64]) * t,
+            aa[3u64] + (ba[3u64] - aa[3u64]) * t,
+        )
+    }
+    let h00 = hist[(y0 * w + x0).to_u64()]
+    let h10 = hist[(y0 * w + x1).to_u64()]
+    let h01 = hist[(y1 * w + x0).to_u64()]
+    let h11 = hist[(y1 * w + x1).to_u64()]
+    RtTranslucencyHistoryGpu {
+        refl_rad_dist: lerp4(lerp4(h00.refl_rad_dist, h10.refl_rad_dist, tx), lerp4(h01.refl_rad_dist, h11.refl_rad_dist, tx), ty)
+        refr_rad_var: lerp4(lerp4(h00.refr_rad_var, h10.refr_rad_var, tx), lerp4(h01.refr_rad_var, h11.refr_rad_var, tx), ty)
+        moments_history: lerp4(lerp4(h00.moments_history, h10.moments_history, tx), lerp4(h01.moments_history, h11.moments_history, tx), ty)
+        resolved_out: lerp4(lerp4(h00.resolved_out, h10.resolved_out, tx), lerp4(h01.resolved_out, h11.resolved_out, tx), ty)
+    }
+}
+
+/// 1:1 `@deterministic` CPU reference for Pass 2 (`rt_translucency_denoise`) over a full frame.
+@deterministic
+pub fn rt_denoise_frame_cpu(
+    surfaces: [RtTranslucencySurfaceGpu],
+    hits: [RtTranslucencyHitGpu],
+    hist_prev: [RtTranslucencyHistoryGpu],
+    cam_pos: pe_math.Vec3,
+    prev_view_proj: pe_math.Mat4,
+    cfg: RtTranslucencyConfig,
+    frame_idx: u32,
+    temporal_reset: bool,
+    atrous_step: u32,
+) -> (Vec<RtTranslucencyHistoryGpu>, Vec<pe_math.Vec4>) {
+    let w = cfg.width
+    let h = cfg.height
+    let n = (w * h).to_u64()
+    let hist_curr = Vec.filled<RtTranslucencyHistoryGpu>(n, RtTranslucencyHistoryGpu.zero())
+    let denoised = Vec.filled<pe_math.Vec4>(n, pe_math.Vec4.zero())
+    let step_i = std.num.max(atrous_step, 1u32).to_i32()
+    let kw: [f32; 3] = [0.25f32, 0.5f32, 0.25f32]
+
+    for py in 0u32..h {
+        for px in 0u32..w {
+            let idx = (py * w + px).to_u64()
+            let surf = surfaces[idx]
+            let fm = std.simd.u32x4.to_array(surf.flags_meta)
+            let sflags = fm[0u64]
+            if (sflags & RT_SURF_ACTIVE) == 0u32 { continue }
+
+            let hit = hits[idx]
+            let hr = std.simd.f32x4.to_array(hit.refl_rad_dist)
+            let ht = std.simd.f32x4.to_array(hit.refr_rad_path)
+            let hf = std.simd.f32x4.to_array(hit.combined_fresnel)
+            let pd = std.simd.f32x4.to_array(surf.pos_depth)
+            let sn = std.simd.f32x4.to_array(surf.shading_normal_rough)
+
+            let center_refl = pe_math.vec3(hr[0u64], hr[1u64], hr[2u64])
+            let center_dist = pe_math.f32_max(hr[3u64], 0.05f32)
+            let center_refr = pe_math.vec3(ht[0u64], ht[1u64], ht[2u64])
+            let center_f = hf[3u64]
+            let center_p = pe_math.vec3(pd[0u64], pd[1u64], pd[2u64])
+            let center_depth = pe_math.f32_max(pd[3u64], 0.01f32)
+            let center_n = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64]).normalize_or_zero()
+            let center_rough = pe_math.f32_clamp(sn[3u64], 0.0f32, 1.0f32)
+            let center_class = sflags & (RT_SURF_WATER | RT_SURF_THIN_GLASS | RT_SURF_THICK_REFRACTIVE)
+            let center_mat = fm[1u64]
+
+            let nb_rm = pe_math.Vec3.zero()
+            let nb_rsq = pe_math.Vec3.zero()
+            let nb_tm = pe_math.Vec3.zero()
+            let nb_tsq = pe_math.Vec3.zero()
+            let nb_cnt = 0.0f32
+            for dy in -1i32..2i32 {
+                for dx in -1i32..2i32 {
+                    let qx = if px.to_i32() + dx < 0i32 { 0u32 } else if px.to_i32() + dx >= w.to_i32() { w - 1u32 } else { (px.to_i32() + dx).to_u32() }
+                    let qy = if py.to_i32() + dy < 0i32 { 0u32 } else if py.to_i32() + dy >= h.to_i32() { h - 1u32 } else { (py.to_i32() + dy).to_u32() }
+                    let qi = (qy * w + qx).to_u64()
+                    let qs = surfaces[qi]
+                    let qfm = std.simd.u32x4.to_array(qs.flags_meta)
+                    if (qfm[0u64] & RT_SURF_ACTIVE) == 0u32 { continue }
+                    if (qfm[0u64] & (RT_SURF_WATER | RT_SURF_THIN_GLASS | RT_SURF_THICK_REFRACTIVE)) != center_class { continue }
+                    if qfm[1u64] != center_mat { continue }
+                    let qsn = std.simd.f32x4.to_array(qs.shading_normal_rough)
+                    let qn = pe_math.vec3(qsn[0u64], qsn[1u64], qsn[2u64]).normalize_or_zero()
+                    if center_n.dot(qn) < 0.85f32 { continue }
+                    let qhr = std.simd.f32x4.to_array(hits[qi].refl_rad_dist)
+                    let qht = std.simd.f32x4.to_array(hits[qi].refr_rad_path)
+                    let qr = pe_math.vec3(qhr[0u64], qhr[1u64], qhr[2u64])
+                    let qt = pe_math.vec3(qht[0u64], qht[1u64], qht[2u64])
+                    nb_rm = nb_rm.add(qr)
+                    nb_rsq = nb_rsq.add(qr.mul(qr))
+                    nb_tm = nb_tm.add(qt)
+                    nb_tsq = nb_tsq.add(qt.mul(qt))
+                    nb_cnt += 1.0f32
+                }
+            }
+            nb_cnt = pe_math.f32_max(nb_cnt, 1.0f32)
+            nb_rm = nb_rm.scale(1.0f32 / nb_cnt)
+            nb_rsq = nb_rsq.scale(1.0f32 / nb_cnt)
+            nb_tm = nb_tm.scale(1.0f32 / nb_cnt)
+            nb_tsq = nb_tsq.scale(1.0f32 / nb_cnt)
+            let rv = nb_rsq.sub(nb_rm.mul(nb_rm)).max(pe_math.Vec3.zero())
+            let tv = nb_tsq.sub(nb_tm.mul(nb_tm)).max(pe_math.Vec3.zero())
+            let refl_std = pe_math.vec3(std.f32.sqrt(rv.x), std.f32.sqrt(rv.y), std.f32.sqrt(rv.z))
+            let refr_std = pe_math.vec3(std.f32.sqrt(tv.x), std.f32.sqrt(tv.y), std.f32.sqrt(tv.z))
+            let local_var = pe_math.f32_max(rt_luma_cpu(rv), 1.0e-5f32)
+
+            let spatial_strength = rt_smoothstep_cpu(0.015f32, 0.08f32, center_rough)
+            let sum_refl = center_refl
+            let sum_refr = center_refr
+            let sum_dist = center_dist
+            let w_total = 1.0f32
+            let center_luma = rt_luma_cpu(center_refl)
+            let luma_denom = pe_math.f32_max(cfg.sigma_luma * std.f32.sqrt(local_var), 0.04f32)
+
+            if spatial_strength > 1.0e-4f32 {
+                for dy in -1i32..2i32 {
+                    for dx in -1i32..2i32 {
+                        if dx == 0i32 && dy == 0i32 { continue }
+                        let qx = px.to_i32() + dx * step_i
+                        let qy = py.to_i32() + dy * step_i
+                        if qx < 0i32 || qx >= w.to_i32() || qy < 0i32 || qy >= h.to_i32() { continue }
+                        let qi = (qy.to_u32() * w + qx.to_u32()).to_u64()
+                        let qs = surfaces[qi]
+                        let qfm = std.simd.u32x4.to_array(qs.flags_meta)
+                        if (qfm[0u64] & RT_SURF_ACTIVE) == 0u32 { continue }
+                        if (qfm[0u64] & (RT_SURF_WATER | RT_SURF_THIN_GLASS | RT_SURF_THICK_REFRACTIVE)) != center_class { continue }
+                        if qfm[1u64] != center_mat { continue }
+                        let qsn = std.simd.f32x4.to_array(qs.shading_normal_rough)
+                        let qpd = std.simd.f32x4.to_array(qs.pos_depth)
+                        let qn = pe_math.vec3(qsn[0u64], qsn[1u64], qsn[2u64]).normalize_or_zero()
+                        let qd = pe_math.f32_max(qpd[3u64], 0.01f32)
+                        let qrv = pe_math.f32_clamp(qsn[3u64], 0.0f32, 1.0f32)
+                        let qhr = std.simd.f32x4.to_array(hits[qi].refl_rad_dist)
+                        let qht = std.simd.f32x4.to_array(hits[qi].refr_rad_path)
+                        let qr = pe_math.vec3(qhr[0u64], qhr[1u64], qhr[2u64])
+                        let qt = pe_math.vec3(qht[0u64], qht[1u64], qht[2u64])
+
+                        let w_n = std.f32.pow(pe_math.f32_max(center_n.dot(qn), 0.0f32), cfg.sigma_normal)
+                        let w_z = pe_math.libm_exp_f32(-std.f32.abs(center_depth - qd) / pe_math.f32_max(cfg.sigma_depth * center_depth, 1.0e-4f32))
+                        let w_r = pe_math.libm_exp_f32(-std.f32.abs(center_rough - qrv) / pe_math.f32_max(cfg.sigma_roughness, 0.01f32))
+                        let w_l = pe_math.libm_exp_f32(-std.f32.abs(center_luma - rt_luma_cpu(qr)) / luma_denom)
+                        let kg = kw[(dx + 1i32).to_u64()] * kw[(dy + 1i32).to_u64()] * 4.0f32
+                        let wt = spatial_strength * kg * w_n * w_z * w_r * w_l
+                        sum_refl = sum_refl.add(qr.scale(wt))
+                        sum_refr = sum_refr.add(qt.scale(wt))
+                        sum_dist += pe_math.f32_max(qhr[3u64], 0.05f32) * wt
+                        w_total += wt
+                    }
+                }
+            }
+
+            let refl_sp = sum_refl.scale(1.0f32 / w_total)
+            let refr_sp = sum_refr.scale(1.0f32 / w_total)
+            let dist_sp = sum_dist / w_total
+
+            let refl_out = refl_sp
+            let refr_out = refr_sp
+            let m1 = rt_luma_cpu(refl_sp)
+            let m2 = m1 * m1
+            let hist_len = 1.0f32
+            let var_out = local_var
+
+            if !temporal_reset && frame_idx > 0u32 && hist_prev.len() == n {
+                let p_virt = rt_virtual_reflection_uv_cpu(prev_view_proj, cam_pos, center_p, dist_sp)
+                let p_surf = rt_virtual_reflection_uv_cpu(prev_view_proj, cam_pos, center_p, 0.0f32)
+                if !(p_virt is .None) || !(p_surf is .None) {
+                    let uv_refl = match p_virt {
+                        .Some(uv) => if center_rough < 0.35f32 || p_surf is .None { uv } else { p_surf ?? uv }
+                        .None => p_surf ?? pe_math.Vec2.new(0.5f32, 0.5f32)
+                    }
+                    let uv_refr = match p_surf {
+                        .Some(uv) => uv
+                        .None => p_virt ?? pe_math.Vec2.new(0.5f32, 0.5f32)
+                    }
+                    let hr_h = rt_sample_hist_cpu(hist_prev, uv_refl, w, h)
+                    let ht_h = rt_sample_hist_cpu(hist_prev, uv_refr, w, h)
+                    let hr_m = std.simd.f32x4.to_array(hr_h.moments_history)
+                    let ht_o = std.simd.f32x4.to_array(ht_h.resolved_out)
+                    let prev_depth = pe_math.f32_max(ht_o[3u64], 0.01f32)
+                    let depth_ok = std.f32.abs(prev_depth - center_depth) <= pe_math.f32_max(cfg.sigma_depth * center_depth * 3.0f32, 0.25f32)
+                    if hr_m[2u64] > 0.5f32 && depth_ok {
+                        let clamp_k = 0.35f32 + (2.25f32 - 0.35f32) * rt_smoothstep_cpu(0.015f32, 0.12f32, center_rough)
+                        let pad = pe_math.Vec3.splat(0.01f32)
+                        let r_lo = nb_rm.sub(refl_std.scale(clamp_k)).sub(pad).max(pe_math.Vec3.zero())
+                        let r_hi = nb_rm.add(refl_std.scale(clamp_k)).add(pad)
+                        let t_lo = nb_tm.sub(refr_std.scale(clamp_k)).sub(pad).max(pe_math.Vec3.zero())
+                        let t_hi = nb_tm.add(refr_std.scale(clamp_k)).add(pad)
+
+                        let pr_a = std.simd.f32x4.to_array(hr_h.refl_rad_dist)
+                        let pt_a = std.simd.f32x4.to_array(ht_h.refr_rad_var)
+                        let prev_refl_c = pe_math.vec3(pr_a[0u64], pr_a[1u64], pr_a[2u64]).max(r_lo).min(r_hi)
+                        let prev_refr_c = pe_math.vec3(pt_a[0u64], pt_a[1u64], pt_a[2u64]).max(t_lo).min(t_hi)
+                        hist_len = pe_math.f32_min(hr_m[2u64] + 1.0f32, 32.0f32)
+                        if center_rough <= 0.015f32 {
+                            refl_out = refl_sp
+                            refr_out = refr_sp
+                            m1 = rt_luma_cpu(refl_out)
+                            m2 = m1 * m1
+                            var_out = 0.0f32
+                        } else {
+                            let alpha = pe_math.f32_max(pe_math.f32_clamp(cfg.temporal_alpha_min, 0.02f32, 1.0f32), 1.0f32 / hist_len)
+                            refl_out = prev_refl_c.lerp(refl_sp, alpha)
+                            refr_out = prev_refr_c.lerp(refr_sp, alpha)
+                            let l_cur = rt_luma_cpu(refl_sp)
+                            m1 = hr_m[0u64] + (l_cur - hr_m[0u64]) * alpha
+                            m2 = hr_m[1u64] + (l_cur * l_cur - hr_m[1u64]) * alpha
+                            var_out = pe_math.f32_max(0.0f32, m2 - m1 * m1)
+                        }
+                    }
+                }
+            }
+
+            let l_final = refl_out.scale(center_f).add(refr_out.scale(1.0f32 - center_f))
+            hist_curr[idx] = RtTranslucencyHistoryGpu {
+                refl_rad_dist: f32x4(refl_out.x, refl_out.y, refl_out.z, dist_sp)
+                refr_rad_var: f32x4(refr_out.x, refr_out.y, refr_out.z, var_out)
+                moments_history: f32x4(m1, m2, hist_len, center_f)
+                resolved_out: f32x4(l_final.x, l_final.y, l_final.z, center_depth)
+            }
+            denoised[idx] = pe_math.vec4(l_final.x, l_final.y, l_final.z, center_f)
+        }
+    }
+    (move hist_curr, move denoised)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Reusable Canonical Verification Scene Builder (Shared by CPU & Metal GPU)
+// ---------------------------------------------------------------------------
+
+priv fn rt_box_triangles(cx: f32, cy: f32, cz: f32, hx: f32, hy: f32, hz: f32, albedo: pe_math.Vec3, emission: f32) -> Vec<art.RayTriangle> {
+    let out = Vec.with_capacity<art.RayTriangle>(12u64)
+    let center = pe_math.vec3(cx, cy, cz)
+    let ext = [hx, hy, hz]
+    for axis in 0u64..3u64 {
+        for sign in [-1.0f32, 1.0f32] {
+            let n_arr = [0.0f32; 3]
+            n_arr[axis] = sign
+            let a_arr = [0.0f32; 3]
+            a_arr[(axis + 1u64) % 3u64] = 1.0f32
+            let b_arr = [0.0f32; 3]
+            b_arr[(axis + 2u64) % 3u64] = 1.0f32
+            let n = pe_math.Vec3.from_array(n_arr)
+            let u = pe_math.Vec3.from_array(a_arr).scale(ext[(axis + 1u64) % 3u64])
+            let v = pe_math.Vec3.from_array(b_arr).scale(ext[(axis + 2u64) % 3u64])
+            let fc = center.add(n.scale(ext[axis]))
+            let q0 = fc.sub(u).sub(v)
+            let q1 = fc.add(u).sub(v)
+            let q2 = fc.add(u).add(v)
+            let q3 = fc.sub(u).add(v)
+            out.push(art.RayTriangle { points: [q0, q1, q2], albedo, emission, two_sided: false }.facing(n))
+            out.push(art.RayTriangle { points: [q0, q2, q3], albedo, emission, two_sided: false }.facing(n))
+        }
+    }
+    out
+}
+
+/// Builds a closed triangular glass prism extruded along Y in `[y_min, y_max]` from 3 XZ vertices
+/// `(p0, p1, p2)` in counter-clockwise order (outward-pointing closed normals so internal rays
+/// hit back faces with `front == false` for exact exit-interface refraction & TIR!).
+pub fn rt_prism_triangles_xz(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    p2: [f32; 2],
+    y_min: f32,
+    y_max: f32,
+) -> Vec<art.RayTriangle> {
+    let out = Vec.with_capacity<art.RayTriangle>(8u64)
+    let pts = [p0, p1, p2]
+    let cx = (p0[0u64] + p1[0u64] + p2[0u64]) / 3.0f32
+    let cz = (p0[1u64] + p1[1u64] + p2[1u64]) / 3.0f32
+    let glass_alb = pe_math.vec3(0.95f32, 0.98f32, 0.99f32)
+    // Top & bottom triangular caps
+    let b0 = pe_math.vec3(p0[0u64], y_min, p0[1u64])
+    let b1 = pe_math.vec3(p1[0u64], y_min, p1[1u64])
+    let b2 = pe_math.vec3(p2[0u64], y_min, p2[1u64])
+    let t0 = pe_math.vec3(p0[0u64], y_max, p0[1u64])
+    let t1 = pe_math.vec3(p1[0u64], y_max, p1[1u64])
+    let t2 = pe_math.vec3(p2[0u64], y_max, p2[1u64])
+    out.push(art.RayTriangle { points: [b0, b1, b2], albedo: glass_alb, emission: 0.0f32, two_sided: false }.facing(pe_math.vec3(0.0f32, -1.0f32, 0.0f32)))
+    out.push(art.RayTriangle { points: [t0, t1, t2], albedo: glass_alb, emission: 0.0f32, two_sided: false }.facing(pe_math.vec3(0.0f32, 1.0f32, 0.0f32)))
+    // 3 vertical side quads with guaranteed outward normal
+    for e in 0u64..3u64 {
+        let a = pts[e]
+        let b = pts[(e + 1u64) % 3u64]
+        let dx = b[0u64] - a[0u64]
+        let dz = b[1u64] - a[1u64]
+        let mx = 0.5f32 * (a[0u64] + b[0u64])
+        let mz = 0.5f32 * (a[1u64] + b[1u64])
+        let n_cand = pe_math.vec3(dz, 0.0f32, -dx).normalize_or_zero()
+        let out_n = if n_cand.x * (mx - cx) + n_cand.z * (mz - cz) >= 0.0f32 { n_cand } else { n_cand.neg() }
+        let va = pe_math.vec3(a[0u64], y_min, a[1u64])
+        let vb = pe_math.vec3(b[0u64], y_min, b[1u64])
+        let vc = pe_math.vec3(b[0u64], y_max, b[1u64])
+        let vd = pe_math.vec3(a[0u64], y_max, a[1u64])
+        out.push(art.RayTriangle { points: [va, vb, vc], albedo: glass_alb, emission: 0.0f32, two_sided: false }.facing(out_n))
+        out.push(art.RayTriangle { points: [va, vc, vd], albedo: glass_alb, emission: 0.0f32, two_sided: false }.facing(out_n))
+    }
+    out
+}
+
+/// Builds the canonical W10-G4 verification `TraceMesh` scene:
+/// - Red reflective pillar (`z = -9`, bright red), Green pillar (`x = -9`, bright green),
+///   Blue pillar (`x = +9`, bright blue)
+/// - Shallow submerged yellow seabed (`y = -1.0`) and deep submerged yellow seabed (`y = -6.0`)
+/// - Thick transmissive 30° dispersive wedge glass prism (`z = -4.5 .. -5.5`) + RGB dispersive backdrop panels
+/// - Thick transmissive 45°-45°-90° right-angle TIR glass prism (`z = 2.5 .. 4.5`) redirecting to Green pillar!
+pub fn rt_translucency_build_test_scene() -> pe_render.TraceMesh {
+    let lib = pe_render.TraceLibrary.new(4096u64)
+    let id_mat = pe_math.Mat4.identity()
+    let white = pe_math.Vec3.one()
+
+    // 1. Red, Green, Blue reflective pillars above water (`y >= 0`)
+    let red_tris = rt_box_triangles(0.0f32, 4.0f32, -10.0f32, 2.2f32, 4.0f32, 1.0f32, pe_math.vec3(0.95f32, 0.04f32, 0.03f32), 2.5f32)
+    let green_tris = rt_box_triangles(-10.0f32, 4.0f32, 2.0f32, 1.0f32, 4.0f32, 4.0f32, pe_math.vec3(0.04f32, 0.95f32, 0.05f32), 2.5f32)
+    let blue_tris = rt_box_triangles(10.0f32, 4.0f32, 0.0f32, 1.0f32, 4.0f32, 3.0f32, pe_math.vec3(0.04f32, 0.12f32, 0.96f32), 2.5f32)
+
+    // 2. Submerged yellow seabeds below water (`y = 0`): shallow at `y = -1.0` and deep at `y = -6.0`
+    let yellow_sand = pe_math.vec3(0.96f32, 0.88f32, 0.24f32)
+    let shallow_bed = rt_box_triangles(0.0f32, -1.5f32, 0.0f32, 4.0f32, 0.5f32, 4.0f32, yellow_sand, 1.6f32)
+    let deep_bed = rt_box_triangles(8.0f32, -6.5f32, 0.0f32, 4.0f32, 0.5f32, 4.0f32, yellow_sand, 1.6f32)
+
+    // 3. Thick 10° dispersive wedge glass prism centered around `(0, 3.0, -5.0)`:
+    //    Front face on z = -4.5 (x in [-4.0, 2.5]), back face from (-4.0, -4.5) to (2.5, -5.6461)
+    //    (exact back-face outward normal = (-sin 10°, 0, -cos 10°), thickness ~0.80 m at x = 0.5).
+    //    A steep 45° incident ray (+0.7071, 0, -0.7071) at (0.0, 3.0, -4.5) refracts cleanly
+    //    below critical angle and fans R (n=1.48), G (n=1.52), B (n=1.56) onto three separate
+    //    spectral bands along z = -14.0!
+    let disp_prism = rt_prism_triangles_xz([-4.0f32, -4.5f32], [2.5f32, -4.5f32], [2.5f32, -5.64613f32], 2.0f32, 4.0f32)
+
+    // Dispersive RGB spectral target bands at z = -14.0 catching refracted R/G/B rays separately.
+    let band_r = rt_box_triangles(13.98f32, 3.0f32, -14.2f32, 0.28f32, 2.5f32, 0.2f32, pe_math.vec3(0.98f32, 0.03f32, 0.03f32), 4.0f32)
+    let band_g = rt_box_triangles(14.60f32, 3.0f32, -14.2f32, 0.28f32, 2.5f32, 0.2f32, pe_math.vec3(0.03f32, 0.98f32, 0.03f32), 4.0f32)
+    let band_b = rt_box_triangles(15.31f32, 3.0f32, -14.2f32, 0.32f32, 2.5f32, 0.2f32, pe_math.vec3(0.03f32, 0.05f32, 0.98f32), 4.0f32)
+
+    // 4. Thick 45°-45°-90° right-angle TIR prism at `(0, 3.0, 3.5)`:
+    //    Front face on z = 4.5 (x in [-1.0, 1.0]), hypotenuse connecting (1.0, 4.5) -> (-1.0, 2.5)
+    //    (exact 45° back face > arcsin(1/1.52) = 41.14°!), side exit face on x = -1.0 -> Green pillar!
+    let tir_prism = rt_prism_triangles_xz([-1.0f32, 4.5f32], [1.0f32, 4.5f32], [-1.0f32, 2.5f32], 2.0f32, 4.0f32)
+
+    let all_models = [red_tris, green_tris, blue_tris, shallow_bed, deep_bed, disp_prism, band_r, band_g, band_b, tir_prism]
+    for i in 0u64..all_models.len() {
+        if lib.model(all_models[i].view_of(), [], .None) is .Some(mid) {
+            let _ = lib.place(pe_render.TraceInstance.still(mid, id_mat, white, 0.0f32, 3000u32 + i.to_u32()))
+        }
+    }
+    pe_render.assemble_trace([lib], 0u32)
+}

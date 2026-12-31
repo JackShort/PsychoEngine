@@ -169,6 +169,9 @@ LARGE_STRUCT_HINTS = (
     "Physics", "Poses", "Terrain", "Keeper", "Mesh", "Model",
 )
 
+# `world_plugin.blood` and the parts it is split into (`world_plugin_step.blood`).
+WORLD_PLUGIN_FILE_RE = re.compile(r"/world_plugin(?:_\w+)?(?<!_tests)\.blood$")
+
 # Guard 3 forbidden per-tick copy patterns.
 FORBIDDEN_COPY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PluginState.snapshot", re.compile(r"\bPluginState\.snapshot\s*\(")),
@@ -230,7 +233,7 @@ TEMP_VIEW_SCALAR_METHODS = frozenset({
 LEGACY_TEMP_VIEW_INDEX_BY_FILE: dict[str, int] = {
     "plugins/audio/src/sim.blood": 7,
     "plugins/audio/src/sim_snapshot.blood": 1,
-    "plugins/destruction/src/schema.blood": 2,
+    "plugins/destruction/src/schema_config.blood": 2,
     "plugins/fluids/src/observe.blood": 1,
     "plugins/fluids/src/sim.blood": 2,
     "plugins/terrain/src/terrain_state.blood": 2,
@@ -1136,7 +1139,7 @@ def _is_box_source(src_expr: str, fn_context: str, rel_path: str) -> bool:
     leaf = src_expr.split(".")[-1]
     if leaf in KNOWN_BOX_VAR_NAMES:
         return True
-    if rel_path in PLUGIN_HELPER_FILES or rel_path.endswith("/world_plugin.blood"):
+    if rel_path in PLUGIN_HELPER_FILES or WORLD_PLUGIN_FILE_RE.search(rel_path):
         if re.search(rf"\.Some\(\s*{re.escape(leaf)}\s*\)", fn_context):
             return True
     # Explicit `Box<T>` param or `try_box_take<std.Box<T>>` in the same function
@@ -1205,7 +1208,7 @@ def guard_box_value_copy(
         if "[0" not in text and not _ZERO_INDEX_RE.search(text):
             continue
         has_view0 = bool(_VIEW0_PREFILTER_RE.search(text))
-        is_plugin_helper = rel in PLUGIN_HELPER_FILES or rel.endswith("/world_plugin.blood")
+        is_plugin_helper = rel in PLUGIN_HELPER_FILES or WORLD_PLUGIN_FILE_RE.search(rel)
         file_has_box_kw = (
             "Box" in text
             or "try_box_take" in text
@@ -1354,7 +1357,7 @@ def guard_box_value_copy(
 
         # 2d. PluginSet & world_plugin helper audit: forbid ANY `let ... = <expr>.view_of()[0u64]`
         # inside `clone_*`, `*duplicate*` helpers.
-        if has_view0 and (rel in PLUGIN_HELPER_FILES or rel.endswith("/world_plugin.blood")):
+        if has_view0 and (rel in PLUGIN_HELPER_FILES or WORLD_PLUGIN_FILE_RE.search(rel)):
             helper_fns = extract_named_functions(
                 text,
                 masked,
@@ -1420,7 +1423,7 @@ def guard_plugin_copy_purity(
     world_plugin_files = [
         (p, rel)
         for p, rel in cache.blood_files("plugins")
-        if rel.count("/") == 3 and rel.endswith("/src/world_plugin.blood")
+        if rel.count("/") == 3 and WORLD_PLUGIN_FILE_RE.search(rel)
     ]
 
     always_fn_pat = r"(?:duplicate|clone_state)"
@@ -1428,7 +1431,8 @@ def guard_plugin_copy_purity(
 
     for path, rel in world_plugin_files:
         plugin_name = path.parent.parent.name
-        checked_plugins.append(plugin_name)
+        if plugin_name not in checked_plugins:
+            checked_plugins.append(plugin_name)
         text = cache.read_text(path)
         if (
             "PluginState.snapshot" not in text
@@ -2904,142 +2908,6 @@ LEGACY_MAX_FILE_LOC: dict[str, int] = {
     "packages/sound/src/stream.blood": 1143,
     "packages/unwrap/src/bend.blood": 1033,
     "packages/unwrap/src/grow.blood": 1063,
-    "plugins/atmosphere/src/author.blood": 1836,
-    "plugins/atmosphere/src/edit.blood": 1371,
-    "plugins/atmosphere/src/hillaire.blood": 2597,
-    "plugins/atmosphere/src/render.blood": 1809,
-    "plugins/atmosphere/src/schema.blood": 1866,
-    "plugins/atmosphere/src/sim.blood": 846,
-    "plugins/atmosphere/src/sky.blood": 1139,
-    "plugins/atmosphere/src/weather_surface.blood": 1734,
-    "plugins/cloth/src/author.blood": 2791,
-    "plugins/cloth/src/controls.blood": 805,
-    "plugins/cloth/src/hair_ties.blood": 1408,
-    "plugins/cloth/src/indexed.blood": 980,
-    "plugins/cloth/src/render.blood": 822,
-    "plugins/cloth/src/schema.blood": 2582,
-    "plugins/cloth/src/shader_text.blood": 2812,
-    "plugins/cloth/src/sim.blood": 1490,
-    "plugins/cloth/src/surface.blood": 912,
-    "plugins/cloth/src/xpbd.blood": 3431,
-    "plugins/cloth/src/xpbd_surroundings.blood": 979,
-    "plugins/crowds/src/author.blood": 1670,
-    "plugins/crowds/src/math.blood": 844,
-    "plugins/crowds/src/orca.blood": 1657,
-    "plugins/crowds/src/plan.blood": 2088,
-    "plugins/crowds/src/schema.blood": 1538,
-    "plugins/crowds/src/sim.blood": 2345,
-    "plugins/crowds/src/steer.blood": 2301,
-    "plugins/crowds/src/world_plugin.blood": 1368,
-    "plugins/crowds/src/zones.blood": 1172,
-    "plugins/deformer/src/corrective.blood": 931,
-    "plugins/deformer/src/lib.blood": 1045,
-    "plugins/destruction/src/cook.blood": 1358,
-    "plugins/destruction/src/cook_solid.blood": 990,
-    "plugins/destruction/src/damage.blood": 1717,
-    "plugins/destruction/src/debris.blood": 849,
-    "plugins/destruction/src/gpu_debris.blood": 2118,
-    "plugins/destruction/src/graph.blood": 1249,
-    "plugins/destruction/src/runtime_slice.blood": 2059,
-    "plugins/destruction/src/schema.blood": 1675,
-    "plugins/destruction/src/sim.blood": 1968,
-    "plugins/destruction/src/wreck_cache.blood": 1768,
-    "plugins/destruction/src/wreck_fall.blood": 4006,
-    "plugins/destruction/src/wreck_table.blood": 1401,
-    "plugins/fluid-studio/src/author.blood": 3028,
-    "plugins/fluid-studio/src/film.blood": 978,
-    "plugins/fluid-studio/src/ground.blood": 903,
-    "plugins/fluid-studio/src/heterogeneous_gpu.blood": 1636,
-    "plugins/fluid-studio/src/mesh.blood": 1026,
-    "plugins/fluid-studio/src/multigrid.blood": 845,
-    "plugins/fluid-studio/src/order_codec.blood": 1109,
-    "plugins/fluid-studio/src/painter.blood": 2150,
-    "plugins/fluid-studio/src/recipe_eval.blood": 2375,
-    "plugins/fluid-studio/src/solver.blood": 2875,
-    "plugins/fluid-studio/src/sparse_volume.blood": 2160,
-    "plugins/fluids/src/author.blood": 1907,
-    "plugins/fluids/src/edit.blood": 980,
-    "plugins/fluids/src/heterogeneous_volume.blood": 1753,
-    "plugins/fluids/src/render.blood": 2304,
-    "plugins/fluids/src/schema.blood": 2604,
-    "plugins/fluids/src/sim.blood": 1843,
-    "plugins/fluids/src/solve.blood": 1316,
-    "plugins/fluids/src/transport.blood": 1469,
-    "plugins/hair/src/hair_groom.blood": 3494,
-    "plugins/hair/src/stage_bridge.blood": 1124,
-    "plugins/insights/src/insights_ui.blood": 931,
-    "plugins/light-baker/src/bake.blood": 2266,
-    "plugins/light-baker/src/finish.blood": 913,
-    "plugins/light-baker/src/gpu_chunk.blood": 1194,
-    "plugins/light-baker/src/light.blood": 996,
-    "plugins/light-baker/src/radiance.blood": 1446,
-    "plugins/light-baker/src/room.blood": 1065,
-    "plugins/modeler/src/dynamic_mesh.blood": 3150,
-    "plugins/modeler/src/levels_collapse.blood": 1398,
-    "plugins/modeler/src/live_hand.blood": 1346,
-    "plugins/modeler/src/place.blood": 823,
-    "plugins/modeler/src/textures.blood": 1003,
-    "plugins/nanite-ext/src/nanite_assemblies.blood": 2034,
-    "plugins/nanite-ext/src/nanite_tessellation.blood": 1401,
-    "plugins/nanite-ext/src/provider.blood": 1368,
-    "plugins/navigation/src/author.blood": 1905,
-    "plugins/navigation/src/sim.blood": 1150,
-    "plugins/npc/src/author.blood": 1445,
-    "plugins/npc/src/claims.blood": 901,
-    "plugins/npc/src/facts.blood": 913,
-    "plugins/npc/src/perception.blood": 1298,
-    "plugins/npc/src/policy.blood": 1803,
-    "plugins/npc/src/schema.blood": 1226,
-    "plugins/npc/src/smart_objects.blood": 1732,
-    "plugins/npc/src/spots.blood": 3290,
-    "plugins/npc/src/statetree.blood": 2518,
-    "plugins/npc/src/world_adapter.blood": 1847,
-    "plugins/npc/src/world_plugin.blood": 2365,
-    "plugins/ocean/src/author.blood": 1373,
-    "plugins/ocean/src/hydrology.blood": 877,
-    "plugins/ocean/src/render.blood": 1653,
-    "plugins/ocean/src/schema.blood": 1279,
-    "plugins/ocean/src/sim.blood": 1645,
-    "plugins/ocean/src/waves.blood": 921,
-    "plugins/path-tracer/src/baked_eval.blood": 2591,
-    "plugins/path-tracer/src/gpu_path_tracer.blood": 2918,
-    "plugins/path-tracer/src/painter_path.blood": 1138,
-    "plugins/path-tracer/src/path_tracer.blood": 1501,
-    "plugins/path-tracer/src/path_tracer_bake.blood": 2320,
-    "plugins/path-tracer/src/path_tracer_cpu.blood": 2569,
-    "plugins/path-tracer/src/path_tracer_scene.blood": 1197,
-    "plugins/photoreal/src/eye_photoreal.blood": 1348,
-    "plugins/photoreal/src/fft_bloom.blood": 1537,
-    "plugins/photoreal/src/provider.blood": 1627,
-    "plugins/photoreal/src/rvt.blood": 3220,
-    "plugins/photoreal/src/sss_profiles.blood": 1178,
-    "plugins/physics-debugger/src/cvd_codec.blood": 1385,
-    "plugins/physics-debugger/src/cvd_session.blood": 841,
-    "plugins/ray-tracing/src/area_shadow_stochastic.blood": 1019,
-    "plugins/ray-tracing/src/hwrt_tlas.blood": 1703,
-    "plugins/ray-tracing/src/neural_radiance_cache.blood": 1560,
-    "plugins/ray-tracing/src/provider.blood": 1616,
-    "plugins/ray-tracing/src/restir_di.blood": 5789,
-    "plugins/ray-tracing/src/restir_gi_pt.blood": 7131,
-    "plugins/ray-tracing/src/rt_translucency.blood": 3475,
-    "plugins/ui/src/author.blood": 949,
-    "plugins/ui/src/common_ui.blood": 1161,
-    "plugins/ui/src/reactive_store.blood": 880,
-    "plugins/ui/src/sim.blood": 1366,
-    "plugins/ui/src/virtual_list.blood": 1001,
-    "plugins/vegetation/src/author.blood": 2301,
-    "plugins/vegetation/src/bend.blood": 861,
-    "plugins/vegetation/src/ecology.blood": 1155,
-    "plugins/vegetation/src/schema.blood": 1857,
-    "plugins/vegetation/src/sim.blood": 3250,
-    "plugins/vegetation/src/spatial_bend.blood": 1333,
-    "plugins/vehicles/src/author.blood": 2260,
-    "plugins/vehicles/src/schema.blood": 2890,
-    "plugins/vehicles/src/sim.blood": 2148,
-    "plugins/vehicles/src/world_bridge.blood": 1679,
-    "plugins/vehicles/src/world_plugin.blood": 1079,
-    "plugins/video/src/cutscene_video.blood": 1235,
-    "plugins/vsm/src/vsm.blood": 2664,
     "targets/author-worker/src/gpu_diagnose_host.blood": 1319,
     "targets/author-worker/src/gpu_fluid_host.blood": 4072,
     "targets/author-worker/src/gpu_path_tracer_host.blood": 1481,

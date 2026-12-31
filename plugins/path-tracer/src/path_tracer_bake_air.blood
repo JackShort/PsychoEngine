@@ -1,0 +1,504 @@
+/// Which tiles to bake again, air probes and reflection cubes.
+namespace pe_path_tracer
+
+// ---------------------------------------------------------------------------
+// 3. `again.rs`: Incremental Re-Bake Tile Diffing
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct BakeBox3 {
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+}
+
+@deterministic
+pub fn bake_box_distance(a: BakeBox3, b: BakeBox3) -> f32 {
+    a.lo.sub(b.hi).max(b.lo.sub(a.hi)).max(pe_math.Vec3.zero()).length()
+}
+
+@deterministic
+pub fn bake_box_near(b: BakeBox3, change: BakeBox3) -> bool {
+    let reach = pe_math.f32_min(change.hi.sub(change.lo).length() * BAKE_AGAIN_REACH, BAKE_AGAIN_FAR)
+    bake_box_distance(b, change) < reach
+}
+
+@inline
+pub fn bake_tiles(size: [u32; 2]) -> [u64; 2] {
+    [
+        ((size[0u64] + BAKE_AGAIN_TILE - 1u32) / BAKE_AGAIN_TILE).to_u64(),
+        ((size[1u64] + BAKE_AGAIN_TILE - 1u32) / BAKE_AGAIN_TILE).to_u64(),
+    ]
+}
+
+@inline
+pub fn bake_tile_of(at: [u32; 2], size: [u32; 2]) -> u64 {
+    let tw = bake_tiles(size)[0u64]
+    (at[1u64] / BAKE_AGAIN_TILE).to_u64() * tw + (at[0u64] / BAKE_AGAIN_TILE).to_u64()
+}
+
+/// Tiles of a part that keep the light of the last bake (`again.rs::Stays`).
+pub struct BakeStays {
+    pub tiles: Vec<bool>
+    pub words: Vec<u32>
+}
+
+pub fn BakeStays.new(changed: [bool], size: [u32; 2], move words: Vec<u32>) -> BakeStays {
+    let ts = bake_tiles(size)
+    let w = ts[0u64]
+    let h = ts[1u64]
+    let out = Vec.with_capacity<bool>(w * h)
+    for i in 0u64..(w * h) {
+        let tx = i % w
+        let ty = i / w
+        let y0 = if ty > 0u64 { ty - 1u64 } else { 0u64 }
+        let y1 = std.num.min(ty + 1u64, h - 1u64)
+        let x0 = if tx > 0u64 { tx - 1u64 } else { 0u64 }
+        let x1 = std.num.min(tx + 1u64, w - 1u64)
+        let any_chg = false
+        for y in y0..(y1 + 1u64) {
+            for x in x0..(x1 + 1u64) {
+                if changed[y * w + x] { any_chg = true; break }
+            }
+            if any_chg { break }
+        }
+        out.push(!any_chg)
+    }
+    BakeStays { tiles: move out, words: move words }
+}
+
+pub fn BakeStays.holds(s: BakeStays, texel: u32, size: [u32; 2]) -> bool {
+    s.tiles[bake_tile_of([texel % size[0u64], texel / size[0u64]], size)]
+}
+
+/// Removes kept texels from `cover.texels` and seeds `field` with their prior baked light (`again.rs::Stays::open`).
+pub fn BakeStays.open(s: BakeStays, mut cover: BakeCover, mut field: BakeField, faces: [BakeFace]) {
+    let area = field.chart.len()
+    let layers = s.words.len() / area
+    let normals = std.Map.new<u32, pe_math.Vec3>()
+    for fi in 0u64..faces.len() {
+        let _ = normals.insert(faces[fi].id, bake_face_normal(faces[fi]))
+    }
+    let kept_texels: Vec<BakeTexel> = []
+    for ti in 0u64..cover.texels.len() {
+        let t = cover.texels[ti]
+        let i = t.index.to_u64()
+        if s.holds(t.index, field.size) {
+            let ws: [u32; 4] = [0u32; 4]
+            for k in 0u64..layers { ws[k] = s.words[k * area + i] }
+            let v = bake_field_value(ws[0u64..layers])
+            let n = normals.get_cloned(t.spots[0u64].id) ?? pe_math.Vec3.unit_y()
+            let color: [f32; 3] = [
+                v[0u64] + std.f32.abs(pe_math.Vec3.new(v[3u64], v[4u64], v[5u64]).dot(n)),
+                v[1u64] + std.f32.abs(pe_math.Vec3.new(v[6u64], v[7u64], v[8u64]).dot(n)),
+                v[2u64] + std.f32.abs(pe_math.Vec3.new(v[9u64], v[10u64], v[11u64]).dot(n)),
+            ]
+            field.known[i] = true
+            field.value[i] = v
+            field.bright[i] = bake_brightness(color)
+        } else {
+            kept_texels.push(t)
+        }
+    }
+    cover.texels = move kept_texels
+}
+
+/// Copies unchanged tile words back bit-for-bit (`again.rs::Stays::close`).
+pub fn BakeStays.close(s: BakeStays, mut words: [u32], size: [u32; 2]) {
+    let area = size[0u64].to_u64() * size[1u64].to_u64()
+    for i in 0u64..words.len() {
+        if s.holds((i % area).to_u32(), size) {
+            words[i] = s.words[i]
+        }
+    }
+}
+
+/// One sampled texel compared against a prior bake (`again.rs::Found`).
+@derive(Copy, Eq, Show)
+pub struct BakeFound {
+    pub at: [u32; 2]
+    pub more: [f32; 3]
+    pub was: f32
+    pub error: f32
+}
+
+@inline
+priv fn bake_beyond(value: f32, most: f32) -> bool {
+    std.f32.is_nan(value) || std.f32.is_nan(most) || value > most
+}
+
+/// Returns a per-tile boolean mask marking tiles whose light differs from the previous bake (`again.rs::changed`).
+@deterministic
+pub fn bake_changed(found: [BakeFound], size: [u32; 2]) -> Vec<bool> {
+    let ts = bake_tiles(size)
+    let out = Vec.filled<bool>(ts[0u64] * ts[1u64], false)
+    let sum_was = 0.0f32
+    for i in 0u64..found.len() { sum_was += found[i].was }
+    let usual = sum_was / std.num.max(found.len(), 1u64).to_f32()
+    let whole = std.num.max(std.num.max(size[0u64], size[1u64]), 1u32)
+    let sides: Vec<u32> = []
+    for si in 0u64..3u64 {
+        if BAKE_AGAIN_SQUARES[si] < whole { sides.push(BAKE_AGAIN_SQUARES[si]) }
+    }
+    sides.push(whole)
+    let smallest = std.num.min(BAKE_AGAIN_SQUARES[0u64], whole)
+
+    for si in 0u64..sides.len() {
+        let side = sides[si]
+        let squares = std.Map.new<(u32, u32), Vec<u64>>()
+        let sq_keys: Vec<(u32, u32)> = []
+        for fi in 0u64..found.len() {
+            let f = found[fi]
+            if out[bake_tile_of(f.at, size)] { continue }
+            let key = (f.at[0u64] / side, f.at[1u64] / side)
+            let list = match squares.get_view(key) {
+                .Some(prev) => {
+                    let c = Vec.with_capacity<u64>(prev.len() + 1u64)
+                    for m in 0u64..prev.len() { c.push(prev[m]) }
+                    move c
+                }
+                .None => {
+                    sq_keys.push(key)
+                    Vec.new<u64>()
+                }
+            }
+            list.push(fi)
+            let _ = squares.insert(key, move list)
+        }
+        for ki in 0u64..sq_keys.len() {
+            let .Some(s) = squares.get_view(sq_keys[ki]) else { continue }
+            let n = s.len().to_f32()
+            let was_sum = 0.0f32
+            let err2_sum = 0.0f32
+            for j in 0u64..s.len() {
+                let f = found[s[j]]
+                was_sum += f.was
+                err2_sum += f.error * f.error
+            }
+            let floor = BAKE_AGAIN_LEAST * (was_sum / n + 0.01f32 * usual)
+            let chance = err2_sum / (n * n)
+            let is_other = false
+            if s.len() >= 8u64 {
+                for k in 0u64..3u64 {
+                    let mean_sum = 0.0f32
+                    for j in 0u64..s.len() { mean_sum += found[s[j]].more[k] }
+                    let mean = mean_sum / n
+                    let sp_sum = 0.0f32
+                    for j in 0u64..s.len() {
+                        let d = found[s[j]].more[k] - mean
+                        sp_sum += d * d
+                    }
+                    let spread = sp_sum / pe_math.f32_max(n - 1.0f32, 1.0f32) / n
+                    let lim = pe_math.f32_max(floor, 6.0f32 * std.f32.sqrt(pe_math.f32_max(spread, chance)))
+                    if bake_beyond(std.f32.abs(mean), lim) {
+                        is_other = true
+                        break
+                    }
+                }
+            }
+            if !is_other && side == smallest {
+                let singles = 0u64
+                for j in 0u64..s.len() {
+                    let f = found[s[j]]
+                    let thr = 6.0f32 * f.error + 0.15f32 * (f.was + 0.01f32 * usual)
+                    if bake_beyond(std.f32.abs(f.more[0u64]), thr)
+                        || bake_beyond(std.f32.abs(f.more[1u64]), thr)
+                        || bake_beyond(std.f32.abs(f.more[2u64]), thr)
+                    {
+                        singles += 1u64
+                    }
+                }
+                if singles >= 3u64 { is_other = true }
+            }
+            if is_other {
+                for j in 0u64..s.len() {
+                    out[bake_tile_of(found[s[j]].at, size)] = true
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns the even (normal-independent) RGB part of stored baked words (`again.rs::even`).
+@deterministic
+pub fn bake_even_words(words: [u32]) -> [f32; 3] {
+    let v = bake_field_value(words)
+    [v[0u64], v[1u64], v[2u64]]
+}
+
+// ---------------------------------------------------------------------------
+// 4. `air.rs`: 3D Spherical-Harmonic Air Probes (`path_air`)
+// ---------------------------------------------------------------------------
+
+/// Fills `[lo, hi]` with an air probe grid staying within `BAKE_AIR_MOST` (32,768) probes (`air.rs::fill`).
+@deterministic
+pub fn bake_air_fill(lo: pe_math.Vec3, hi: pe_math.Vec3, spacing0: f32) -> art.LightAirGrid {
+    let size = hi.sub(lo).max(pe_math.Vec3.splat(0.1f32))
+    let spacing = spacing0
+    while true {
+        let cx = pe_math.f32_max(std.f32.ceil(size.x / spacing), 1.0f32)
+        let cy = pe_math.f32_max(std.f32.ceil(size.y / spacing), 1.0f32)
+        let cz = pe_math.f32_max(std.f32.ceil(size.z / spacing), 1.0f32)
+        let dims: [u32; 3] = [cx.to_u32() + 1u32, cy.to_u32() + 1u32, cz.to_u32() + 1u32]
+        let air = art.LightAirGrid {
+            dims
+            origin: [lo.x, lo.y, lo.z]
+            step: [size.x / cx, size.y / cy, size.z / cz]
+        }
+        if air.count() <= BAKE_AIR_MOST { return air }
+        spacing *= 1.05f32
+    }
+    art.LightAirGrid { dims: [1u32, 1u32, 1u32], origin: [lo.x, lo.y, lo.z], step: [size.x, size.y, size.z] }
+}
+
+/// Plans the air probe grid enclosing all lit chunks (`air.rs::plan`).
+@deterministic
+pub fn bake_air_plan(corners: [f32], chunks: [PathChunkGpu], places: [u32], spacing: f32) -> Option<art.LightAirGrid> {
+    if spacing <= 0.0f32 { return .None }
+    let lo = pe_math.Vec3.splat(PT_INF)
+    let hi = pe_math.Vec3.splat(PT_NEG_INF)
+    for ci in 0u64..chunks.len() {
+        let c = chunks[ci]
+        let pl = c.placement.to_u64()
+        if pl >= places.len() || places[pl] == 0u32 { continue }
+        for t in c.out..(c.out + c.triangles) {
+            let base = t.to_u64() * PT_POINT_WORDS
+            for k in 0u64..3u64 {
+                let off = base + k * 3u64
+                let p = pe_math.Vec3.new(corners[off], corners[off + 1u64], corners[off + 2u64])
+                lo = lo.min(p)
+                hi = hi.max(p)
+            }
+        }
+    }
+    if lo.x <= hi.x {
+        .Some(bake_air_fill(lo, hi.add(pe_math.Vec3.new(0.0f32, BAKE_AIR_HEAD, 0.0f32)), spacing))
+    } else {
+        .None
+    }
+}
+
+priv fn bake_air_distances(r: [f32], at: u64) -> (pe_math.Vec3, pe_math.Vec3) {
+    let ahead = pe_math.Vec3.new(pe_math.f32_max(r[11u64], 1.0e-5f32), pe_math.f32_max(r[15u64], 1.0e-5f32), pe_math.f32_max(r[19u64], 1.0e-5f32))
+    let back = pe_math.Vec3.new(pe_math.f32_max(r[23u64], 1.0e-5f32), pe_math.f32_max(r[27u64], 1.0e-5f32), pe_math.f32_max(r[31u64], 1.0e-5f32))
+    let p = pe_math.Vec3.new(r[at] / ahead.x, r[at + 1u64] / ahead.y, r[at + 2u64] / ahead.z)
+    let m = pe_math.Vec3.new(r[at + 4u64] / back.x, r[at + 5u64] / back.y, r[at + 6u64] / back.z)
+    (p, m)
+}
+
+priv fn bake_air_look(r: [f32]) -> (f32, f32) {
+    let (plus, minus) = bake_air_distances(r, 20u64)
+    let mn = plus.min(minus)
+    let near = pe_math.f32_min(pe_math.f32_min(mn.x, mn.y), mn.z)
+    (r[3u64] / pe_math.f32_max(r[7u64], 1.0f32), near)
+}
+
+@inline
+priv fn bk_pack_two_f16(a: f32, b: f32) -> u32 {
+    let lo = pe_math.f16_from_f32(pe_math.f32_clamp(a, -65000.0f32, 65000.0f32)).to_u32()
+    let hi = pe_math.f16_from_f32(pe_math.f32_clamp(b, -65000.0f32, 65000.0f32)).to_u32()
+    lo | (hi << 16u32)
+}
+
+/// Packs one settled air probe's 36-float shader row into 16 `u32` words matching `light.wgsl::Probe` (`air.rs::pack`).
+@deterministic
+pub fn bake_air_pack(r: [f32], at: pe_math.Vec3, valid: bool) -> [u32; 16] {
+    let n = pe_math.f32_max(r[7u64], 1.0f32)
+    let light = pe_math.Vec3.new(r[4u64] / n, r[5u64] / n, r[6u64] / n)
+    let lr = pe_math.Vec3.new(r[8u64] * BAKE_AIR_LEAN.x / n, r[9u64] * BAKE_AIR_LEAN.y / n, r[10u64] * BAKE_AIR_LEAN.z / n)
+    let lg = pe_math.Vec3.new(r[12u64] * BAKE_AIR_LEAN.x / n, r[13u64] * BAKE_AIR_LEAN.y / n, r[14u64] * BAKE_AIR_LEAN.z / n)
+    let lb = pe_math.Vec3.new(r[16u64] * BAKE_AIR_LEAN.x / n, r[17u64] * BAKE_AIR_LEAN.y / n, r[18u64] * BAKE_AIR_LEAN.z / n)
+    let high = r[35u64] / n / pe_math.f32_max(bake_brightness([light.x, light.y, light.z]), 1.0e-6f32)
+    let balance = std.f32.round(pe_math.f32_clamp(high, -0.5f32, 1.0f32) * 2047.0f32).to_i32().to_u32()
+    let (p, m) = bake_air_distances(r, 20u64)
+    let (p2, m2) = bake_air_distances(r, 28u64)
+    let flags = (if valid { 1u32 } else { 0u32 }) | (std.num.min(n.to_u32(), 1023u32) << 1u32) | (balance << 20u32)
+    [
+        std.f32.to_bits(at.x), std.f32.to_bits(at.y), std.f32.to_bits(at.z), flags,
+        bk_pack_two_f16(light.x, light.y), bk_pack_two_f16(light.z, lr.z),
+        bk_pack_two_f16(lr.x, lg.x), bk_pack_two_f16(lb.x, lg.z),
+        bk_pack_two_f16(lr.y, lg.y), bk_pack_two_f16(lb.y, lb.z),
+        bk_pack_two_f16(p.x, p.y), bk_pack_two_f16(p.z, m.x),
+        bk_pack_two_f16(m.y, m.z), bk_pack_two_f16(p2.x, p2.y),
+        bk_pack_two_f16(p2.z, m2.x), bk_pack_two_f16(m2.y, m2.z),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 5. `mirror.rs`: Baked Reflection Cube Maps & GGX Prefilter Chain (`path_mirror`)
+// ---------------------------------------------------------------------------
+
+priv fn bk_ilog2(v: u32) -> u32 {
+    if v == 0u32 { 0u32 } else { 31u32 - std.u32.leading_zeros(v) }
+}
+
+/// Plans reflection cube captures for environment probes (`mirror.rs::plan`).
+@deterministic
+pub fn bake_mirror_plan(volumes: [world.ReflectionProbe], edge: u32) -> (Option<art.LightMirrorSpec>, Option<str>) {
+    if volumes.len() == 0u64 || edge == 0u32 { return (.None, .None) }
+    if volumes.len() > BAKE_MIRROR_MOST {
+        return (.None, .Some("the level has ${volumes.len()} reflection volumes, and a bake holds ${BAKE_MIRROR_MOST}"))
+    }
+    let captures = Vec.with_capacity<[f32; 3]>(volumes.len())
+    for i in 0u64..volumes.len() {
+        let o = volumes[i].origin()
+        captures.push([o.x, o.y, o.z])
+    }
+    let out = art.LightMirrorSpec { side: edge, levels: 0u32, captures: move captures }
+    while true {
+        out.levels = bk_ilog2(out.side) - 1u32
+        if out.total_texels() * 4u64 <= BAKE_MIRROR_BYTES || out.side <= 16u32 {
+            return (.Some(move out), .None)
+        }
+        out.side /= 2u32
+    }
+    (.None, .None)
+}
+
+/// Direction of a texel on cube face `0..6` (`+X, -X, +Y, -Y, +Z, -Z`, `mirror.rs::direction`).
+@deterministic
+pub fn bake_cube_direction(face: u64, p: [f32; 2]) -> pe_math.Vec3 {
+    let x = p[0u64]
+    let y = p[1u64]
+    match face {
+        0u64 => pe_math.Vec3.new(1.0f32, -y, -x)
+        1u64 => pe_math.Vec3.new(-1.0f32, -y, x)
+        2u64 => pe_math.Vec3.new(x, 1.0f32, y)
+        3u64 => pe_math.Vec3.new(x, -1.0f32, -y)
+        4u64 => pe_math.Vec3.new(x, -y, 1.0f32)
+        _ => pe_math.Vec3.new(-x, -y, -1.0f32)
+    }
+}
+
+/// Inverse of `bake_cube_direction`: maps direction `d` back to `(face, [u, v])` in `[-1, 1]^2` (`mirror.rs::place`).
+@deterministic
+pub fn bake_cube_place(d: pe_math.Vec3) -> (u64, [f32; 2]) {
+    let ax = std.f32.abs(d.x)
+    let ay = std.f32.abs(d.y)
+    let az = std.f32.abs(d.z)
+    let axis: u64 = if ax >= ay && ax >= az { 0u64 } else if ay >= az { 1u64 } else { 2u64 }
+    let comp = match axis { 0u64 => d.x, 1u64 => d.y, _ => d.z }
+    let neg: u64 = if comp < 0.0f32 { 1u64 } else { 0u64 }
+    let face = axis * 2u64 + neg
+    let m = pe_math.f32_max(std.f32.abs(comp), 1.0e-20f32)
+    let p: [f32; 2] = match face {
+        0u64 => [-d.z / m, -d.y / m]
+        1u64 => [d.z / m, -d.y / m]
+        2u64 => [d.x / m, d.z / m]
+        3u64 => [d.x / m, -d.z / m]
+        4u64 => [d.x / m, -d.y / m]
+        _ => [-d.x / m, -d.y / m]
+    }
+    (face, p)
+}
+
+/// Unit direction at the center of cube texel `i` (`0..6*side*side`, `mirror.rs::center`).
+@deterministic
+pub fn bake_cube_center(side: u64, i: u64) -> pe_math.Vec3 {
+    let s2 = side * side
+    let face = i / s2
+    let fx = ((i % side).to_f32() + 0.5f32) * 2.0f32 / side.to_f32() - 1.0f32
+    let fy = (((i / side) % side).to_f32() + 0.5f32) * 2.0f32 / side.to_f32() - 1.0f32
+    bake_cube_direction(face, [fx, fy]).normalize()
+}
+
+/// Box-downsamples a cube map by 2x (`mirror.rs::half`).
+@deterministic
+pub fn bake_cube_half(from: [pe_math.Vec3], side: u64) -> Vec<pe_math.Vec3> {
+    let small = side / 2u64
+    let s2 = small * small
+    let out = Vec.with_capacity<pe_math.Vec3>(6u64 * s2)
+    for i in 0u64..(6u64 * s2) {
+        let f = i / s2
+        let y0 = ((i / small) % small) * 2u64
+        let x0 = (i % small) * 2u64
+        let a00 = from[(f * side + y0) * side + x0]
+        let a10 = from[(f * side + y0) * side + x0 + 1u64]
+        let a01 = from[(f * side + y0 + 1u64) * side + x0]
+        let a11 = from[(f * side + y0 + 1u64) * side + x0 + 1u64]
+        out.push(a00.add(a10).add(a01).add(a11).scale(0.25f32))
+    }
+    out
+}
+
+/// Bilinearly samples a cube map level along direction `d` (`mirror.rs::sample`).
+@deterministic
+pub fn bake_cube_sample(from: [pe_math.Vec3], side: u64, d: pe_math.Vec3) -> pe_math.Vec3 {
+    let (face, p) = bake_cube_place(d)
+    let sf = side.to_f32()
+    let x = pe_math.f32_clamp((p[0u64] + 1.0f32) * 0.5f32 * sf - 0.5f32, 0.0f32, sf - 1.0f32)
+    let y = pe_math.f32_clamp((p[1u64] + 1.0f32) * 0.5f32 * sf - 0.5f32, 0.0f32, sf - 1.0f32)
+    let x0 = std.f32.floor(x).to_u64()
+    let y0 = std.f32.floor(y).to_u64()
+    let x1 = std.num.min(x0 + 1u64, side - 1u64)
+    let y1 = std.num.min(y0 + 1u64, side - 1u64)
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let c00 = from[(face * side + y0) * side + x0]
+    let c10 = from[(face * side + y0) * side + x1]
+    let c01 = from[(face * side + y1) * side + x0]
+    let c11 = from[(face * side + y1) * side + x1]
+    let top = c00.scale(1.0f32 - fx).add(c10.scale(fx))
+    let bot = c01.scale(1.0f32 - fx).add(c11.scale(fx))
+    top.scale(1.0f32 - fy).add(bot.scale(fy))
+}
+
+priv fn bk_orthonormal_pair(n: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+    let s = if n.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let a = -1.0f32 / (s + n.z)
+    let b = n.x * n.y * a
+    (pe_math.Vec3.new(1.0f32 + s * n.x * n.x * a, s * b, -s * n.x), pe_math.Vec3.new(b, s + n.y * n.y * a, -n.y))
+}
+
+/// Prefilters a base cube map into `count` GGX mip levels (`mirror.rs::levels`).
+@deterministic
+pub fn bake_cube_levels(move first: Vec<pe_math.Vec3>, side_u32: u32, count: u32) -> Vec<pe_math.Vec3> {
+    let side = side_u32.to_u64()
+    let chain: Vec<Vec<pe_math.Vec3>> = [move first]
+    while (side >> chain.len()) > 0u64 {
+        let prev_idx = chain.len() - 1u64
+        let prev_side = side >> prev_idx
+        let next = bake_cube_half(chain[prev_idx].view_of(), prev_side)
+        chain.push(move next)
+    }
+    let out: Vec<pe_math.Vec3> = []
+    for i in 0u64..chain[0u64].len() { out.push(chain[0u64][i]) }
+    let inv_ln2 = 1.0f32 / std.f32.ln(2.0f32)
+    for l in 1u32..count {
+        let r = BAKE_MIRROR_ROUGHEST * l.to_f32() / (count - 1u32).to_f32()
+        let alpha = r * r
+        let a2 = alpha * alpha
+        let taps: Vec<(pe_math.Vec3, u64)> = []
+        for i in 0u32..BAKE_MIRROR_TAPS {
+            let u = (i.to_f32() + 0.5f32) / BAKE_MIRROR_TAPS.to_f32()
+            let v = reverse_bits_u32(i).to_f32() / 4294967296.0f32
+            let c2 = (1.0f32 - u) / (1.0f32 + (a2 - 1.0f32) * u)
+            let c = std.f32.sqrt(pe_math.f32_max(c2, 0.0f32))
+            let s = std.f32.sqrt(pe_math.f32_max(1.0f32 - c2, 0.0f32))
+            let (sv, cv) = std.f32.sin_cos(v * pe_math.TAU_F32)
+            let to = pe_math.Vec3.new(2.0f32 * c * s * cv, 2.0f32 * c * s * sv, 2.0f32 * c2 - 1.0f32)
+            if to.z <= 0.0f32 { continue }
+            let denom = c2 * (a2 - 1.0f32) + 1.0f32
+            let density = a2 / (pe_math.PI_F32 * denom * denom) * 0.25f32
+            let texels = 6.0f32 * (side * side).to_f32() / (4.0f32 * pe_math.PI_F32 * BAKE_MIRROR_TAPS.to_f32() * density)
+            let mip_f = pe_math.f32_clamp(0.5f32 * std.f32.ln(pe_math.f32_max(texels, 1.0e-12f32)) * inv_ln2 + 0.5f32, 0.0f32, (chain.len() - 1u64).to_f32())
+            taps.push((to, mip_f.to_u64()))
+        }
+        let own = side >> l.to_u64()
+        for i in 0u64..(6u64 * own * own) {
+            let n = bake_cube_center(own, i)
+            let (a, b) = bk_orthonormal_pair(n)
+            let sum = pe_math.Vec3.zero()
+            let weight = 0.0f32
+            for ti in 0u64..taps.len() {
+                let tv = taps[ti].0
+                let lvl = taps[ti].1
+                let dir = a.scale(tv.x).add(b.scale(tv.y)).add(n.scale(tv.z))
+                sum = sum.add(bake_cube_sample(chain[lvl].view_of(), side >> lvl, dir).scale(tv.z))
+                weight += tv.z
+            }
+            out.push(if weight > 0.0f32 { sum.scale(1.0f32 / weight) } else { sum })
+        }
+    }
+    out
+}

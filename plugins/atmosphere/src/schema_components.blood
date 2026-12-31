@@ -1,0 +1,648 @@
+/// The components of the atmosphere on entities, and the checks of a project.
+namespace pe_atmosphere
+
+// ============================================================================
+// Entity Components (`atmosphere.WeatherRegion`, `CloudVolume`, `SurfaceReceiver`, `LightningAnchor`)
+// ============================================================================
+
+@derive(Eq)
+pub struct WeatherRegionComponent {
+    pub id: u32
+    pub shape: u32
+    pub radii: [f32; 3]
+    pub priority: i32
+    pub fade: f32
+    pub offset: [f32; 3]
+    pub follow: bool
+    pub orient: bool
+    pub density: Option<f32>
+    pub extinction: Option<f32>
+    pub wind: Option<[f32; 3]>
+    pub coverage: Option<f32>
+    pub rain: Option<f32>
+    pub snow: Option<f32>
+    pub direct: Option<f32>
+    pub ambient: Option<f32>
+    pub hail: Option<f32>
+    pub gust: Option<[f32; 3]>
+    pub turbulence: Option<f32>
+    pub scale: Option<f32>
+    pub period: Option<f32>
+    pub flow: Option<FlowConfig>
+    pub precip: Option<PrecipConfig>
+}
+
+pub fn WeatherRegionComponent.default() -> WeatherRegionComponent {
+    WeatherRegionComponent {
+        id: 1u32, shape: 1u32, radii: [50.0f32, 50.0f32, 50.0f32], priority: 0i32,
+        fade: 0.0f32, offset: [0.0f32, 0.0f32, 0.0f32], follow: true, orient: true,
+        density: .None, extinction: .None, wind: .None, coverage: .None, rain: .None,
+        snow: .None, direct: .None, ambient: .None, hail: .None, gust: .None,
+        turbulence: .None, scale: .None, period: .None, flow: .None, precip: .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct CloudVolumeComponent {
+    pub id: u32
+    pub extent: [f32; 3]
+    pub shape: u32
+    pub seed: u32
+    pub coverage: f32
+    pub density: f32
+    pub anvil: f32
+    pub erosion: f32
+    pub softness: f32
+    pub deformation: f32
+    pub drift: [f32; 3]
+    pub shadow: f32
+    pub procedural: bool
+    pub layer: u32
+    pub offset: [f32; 3]
+    pub follow: bool
+}
+
+pub fn CloudVolumeComponent.default() -> CloudVolumeComponent {
+    CloudVolumeComponent {
+        id: 1u32, extent: [100.0f32, 40.0f32, 100.0f32], shape: 3u32, seed: 9u32,
+        coverage: 0.85f32, density: 1.0f32, anvil: 0.0f32, erosion: 0.25f32,
+        softness: 0.2f32, deformation: 0.1f32, drift: [0.0f32, 0.0f32, 0.0f32],
+        shadow: 0.55f32, procedural: false, layer: 1u32, offset: [0.0f32, 0.0f32, 0.0f32],
+        follow: true,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceReceiverComponent {
+    pub id: u32
+    pub radii: [f32; 3]
+    pub wetness: f32
+    pub standing: f32
+    pub snow_cover: f32
+    pub shelter: bool
+    pub offset: [f32; 3]
+    pub follow: bool
+    pub orient: bool
+}
+
+pub fn SurfaceReceiverComponent.default() -> SurfaceReceiverComponent {
+    SurfaceReceiverComponent {
+        id: 1u32, radii: [50.0f32, 50.0f32, 50.0f32], wetness: 0.0f32,
+        standing: 0.0f32, snow_cover: 0.0f32, shelter: false,
+        offset: [0.0f32, 0.0f32, 0.0f32], follow: true, orient: true,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LightningAnchorComponent {
+    pub id: u32
+    pub start_tick: u32
+    pub height: f32
+    pub intensity: f32
+    pub attack: u32
+    pub decay: u32
+    pub seed: u32
+    pub speed: f32
+    pub cue: u32
+    pub light_lumens: f32
+    pub light_radius: f32
+    pub offset: [f32; 3]
+}
+
+pub fn LightningAnchorComponent.default() -> LightningAnchorComponent {
+    LightningAnchorComponent {
+        id: 1u32, start_tick: 0u32, height: 80.0f32, intensity: 1.0f32,
+        attack: 1u32, decay: 15u32, seed: 9u32, speed: 343.0f32, cue: 0u32,
+        light_lumens: 0.0f32, light_radius: 32.0f32, offset: [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+/// Entity view passed during declarative project initialization / validation (decoupled from `world`).
+pub struct AtmosphereEntityView {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub weather_region: Option<WeatherRegionComponent>
+    pub cloud_volume: Option<CloudVolumeComponent>
+    pub surface_receiver: Option<SurfaceReceiverComponent>
+    pub lightning_anchor: Option<LightningAnchorComponent>
+}
+
+pub fn AtmosphereEntityView.new(id: str, translation: [f32; 3], rotation: [f32; 4]) -> AtmosphereEntityView {
+    AtmosphereEntityView {
+        id: id.clone()
+        translation
+        rotation
+        weather_region: .None
+        cloud_volume: .None
+        surface_receiver: .None
+        lightning_anchor: .None
+    }
+}
+
+/// Project view passed during declarative initialization / validation / authoring.
+pub struct AtmosphereProjectView {
+    pub plugin_config_raw: Option<str>
+    pub baseline_weather: world.Weather
+    pub sky_env: SkyEnvironment
+    pub entities: Vec<AtmosphereEntityView>
+}
+
+pub fn AtmosphereProjectView.default() -> AtmosphereProjectView {
+    AtmosphereProjectView {
+        plugin_config_raw: .None
+        baseline_weather: world.Weather.default()
+        sky_env: SkyEnvironment.default()
+        entities: Vec.new<AtmosphereEntityView>()
+    }
+}
+
+// ============================================================================
+// Validation Helpers (Exact Rust Parity)
+// ============================================================================
+
+@deterministic
+@inline
+pub fn valid_range(v: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(v) && v >= lo && v <= hi
+}
+
+@deterministic
+@inline
+pub fn valid_vec3(v: [f32; 3], lo: f32, hi: f32) -> bool {
+    valid_range(v[0u64], lo, hi)
+        && valid_range(v[1u64], lo, hi)
+        && valid_range(v[2u64], lo, hi)
+}
+
+@deterministic
+@inline
+pub fn vec3_len(v: [f32; 3]) -> f32 {
+    std.f32.sqrt((v[0u64] * v[0u64]) + (v[1u64] * v[1u64]) + (v[2u64] * v[2u64]))
+}
+
+@deterministic
+pub fn valid_unit_quat(q: [f32; 4]) -> bool {
+    if !(valid_range(q[0u64], -1.0f32, 1.0f32)
+        && valid_range(q[1u64], -1.0f32, 1.0f32)
+        && valid_range(q[2u64], -1.0f32, 1.0f32)
+        && valid_range(q[3u64], -1.0f32, 1.0f32))
+    {
+        return false
+    }
+    let len2: f32 = (((q[0u64] * q[0u64]) + (q[1u64] * q[1u64])) + (q[2u64] * q[2u64])) + (q[3u64] * q[3u64])
+    std.f32.abs(std.f32.sqrt(len2) - 1.0f32) <= 1.0e-3f32
+}
+
+pub fn FlowConfig.validate(f: FlowConfig, prefix: str) fails { AtmosphereError } {
+    if !valid_vec3(f.axis, -1.0f32, 1.0f32) || vec3_len(f.axis) < 0.00001f32 {
+        fail atmo_err("$prefix.axis must be a nonzero vector with components in [-1, 1]")
+    }
+    if !valid_range(f.radius, 0.001f32, 100_000.0f32) {
+        fail atmo_err("$prefix.radius must be within [0.001, 100000] m")
+    }
+    if !valid_range(f.radial, -120.0f32, 120.0f32) || !valid_range(f.swirl, -120.0f32, 120.0f32) {
+        fail atmo_err("$prefix.radial/swirl must be within [-120, 120] m/s")
+    }
+    if !valid_range(f.falloff, 0.05f32, 20.0f32) {
+        fail atmo_err("$prefix.falloff must be within [0.05, 20]")
+    }
+}
+
+pub fn PrecipConfig.validate(p: PrecipConfig, prefix: str) fails { AtmosphereError } {
+    if !valid_vec3(p.size, 0.0001f32, 2.0f32) {
+        fail atmo_err("$prefix.size must be within [0.0001, 2] m")
+    }
+    if !valid_vec3(p.speed, 0.01f32, 200.0f32) {
+        fail atmo_err("$prefix.speed must be within [0.01, 200] m/s")
+    }
+    if !valid_vec3(p.response, 0.0f32, 4.0f32) {
+        fail atmo_err("$prefix.response must be within [0, 4]")
+    }
+    if !valid_range(p.impact, 0.0f32, 1.0f32) || !valid_range(p.splash, 0.0f32, 1.0f32) {
+        fail atmo_err("$prefix.impact/splash must be within [0, 1]")
+    }
+}
+
+priv fn validate_optional_weather_fields(
+    prefix: str,
+    density: Option<f32>,
+    extinction: Option<f32>,
+    wind: Option<[f32; 3]>,
+    coverage: Option<f32>,
+    rain: Option<f32>,
+    snow: Option<f32>,
+    direct: Option<f32>,
+    ambient: Option<f32>,
+    hail: Option<f32>,
+    gust: Option<[f32; 3]>,
+    turbulence: Option<f32>,
+    scale: Option<f32>,
+    period: Option<f32>,
+) fails { AtmosphereError } {
+    if density is .Some(v) && !valid_range(v, 0.0f32, 4.0f32) { fail atmo_err("$prefix.density must be within [0, 4]") }
+    if extinction is .Some(v) && !valid_range(v, 0.0f32, 1.0f32) { fail atmo_err("$prefix.extinction must be within [0, 1]") }
+    if wind is .Some(v) && !valid_vec3(v, -120.0f32, 120.0f32) { fail atmo_err("$prefix.wind must be within [-120, 120] m/s") }
+    if coverage is .Some(v) && !valid_range(v, 0.0f32, 1.0f32) { fail atmo_err("$prefix.coverage must be within [0, 1]") }
+    if rain is .Some(v) && !valid_range(v, 0.0f32, 1.0f32) { fail atmo_err("$prefix.rain must be within [0, 1]") }
+    if snow is .Some(v) && !valid_range(v, 0.0f32, 1.0f32) { fail atmo_err("$prefix.snow must be within [0, 1]") }
+    if direct is .Some(v) && !valid_range(v, 0.0f32, 4.0f32) { fail atmo_err("$prefix.direct must be within [0, 4]") }
+    if ambient is .Some(v) && !valid_range(v, 0.0f32, 4.0f32) { fail atmo_err("$prefix.ambient must be within [0, 4]") }
+    if hail is .Some(v) && !valid_range(v, 0.0f32, 1.0f32) { fail atmo_err("$prefix.hail must be within [0, 1]") }
+    if gust is .Some(v) && !valid_vec3(v, -120.0f32, 120.0f32) { fail atmo_err("$prefix.gust must be within [-120, 120] m/s") }
+    if turbulence is .Some(v) && !valid_range(v, 0.0f32, 120.0f32) { fail atmo_err("$prefix.turbulence must be within [0, 120]") }
+    if scale is .Some(v) && !valid_range(v, 0.1f32, 100_000.0f32) { fail atmo_err("$prefix.scale must be within [0.1, 100000] m") }
+    if period is .Some(v) && !valid_range(v, 0.05f32, 3600.0f32) { fail atmo_err("$prefix.period must be within [0.05, 3600] s") }
+}
+
+pub fn GlobalRegionConfig.validate(g: GlobalRegionConfig) fails { AtmosphereError } {
+    validate_optional_weather_fields(
+        "atmosphere.global",
+        g.density, g.extinction, g.wind, g.coverage, g.rain, g.snow, g.direct,
+        g.ambient, g.hail, g.gust, g.turbulence, g.scale, g.period,
+    )?
+    if g.precip is .Some(p) { p.validate("atmosphere.global.precip")? }
+}
+
+pub fn RegionConfig.validate(r: RegionConfig, prefix: str) fails { AtmosphereError } {
+    if r.id == 0u32 || r.id > U24 { fail atmo_err("$prefix.id must be within [1, 16777215]") }
+    if !valid_vec3(r.center, -100_000.0f32, 100_000.0f32) { fail atmo_err("$prefix.center must be within [-100000, 100000] m") }
+    if !valid_vec3(r.radii, 0.001f32, 100_000.0f32) { fail atmo_err("$prefix.radii must be within [0.001, 100000] m") }
+    if !valid_unit_quat(r.rotation) { fail atmo_err("$prefix.rotation must be a unit XYZW quaternion") }
+    if r.shape < 1u32 || r.shape > 3u32 { fail atmo_err("$prefix.shape must be 1 (box), 2 (sphere), or 3 (ellipsoid)") }
+    if r.priority < -32768i32 || r.priority > 32767i32 { fail atmo_err("$prefix.priority must be within [-32768, 32767]") }
+    let max_fade = if r.shape == 2u32 {
+        r.radii[0u64]
+    } else {
+        pe_math.f32_min(pe_math.f32_min(r.radii[0u64], r.radii[1u64]), r.radii[2u64])
+    }
+    if !valid_range(r.fade, 0.0f32, max_fade) {
+        fail atmo_err("$prefix.fade exceeds smallest active radius")
+    }
+    validate_optional_weather_fields(
+        prefix, r.density, r.extinction, r.wind, r.coverage, r.rain, r.snow, r.direct,
+        r.ambient, r.hail, r.gust, r.turbulence, r.scale, r.period,
+    )?
+    if r.flow is .Some(f) { f.validate("$prefix.flow")? }
+    if r.precip is .Some(p) { p.validate("$prefix.precip")? }
+    if !valid_vec3(r.attach_offset, -100_000.0f32, 100_000.0f32) {
+        fail atmo_err("$prefix.attachOffset must be within [-100000, 100000] m")
+    }
+}
+
+pub fn CloudConfig.validate(c: CloudConfig, prefix: str) fails { AtmosphereError } {
+    if c.id == 0u32 || c.id > U24 { fail atmo_err("$prefix.id must be within [1, 16777215]") }
+    if !valid_vec3(c.center, -100_000.0f32, 100_000.0f32) { fail atmo_err("$prefix.center must be within [-100000, 100000] m") }
+    if !valid_vec3(c.extent, 0.001f32, 100_000.0f32) { fail atmo_err("$prefix.extent must be within [0.001, 100000] m") }
+    if c.shape < 1u32 || c.shape > 4u32 { fail atmo_err("$prefix.shape must be within [1, 4]") }
+    if c.seed > U24 { fail atmo_err("$prefix.seed must be within [0, 16777215]") }
+    if !valid_range(c.coverage, 0.0f32, 1.0f32)
+        || !valid_range(c.density, 0.0f32, 4.0f32)
+        || !valid_range(c.anvil, 0.0f32, 1.0f32)
+        || !valid_range(c.erosion, 0.0f32, 1.0f32)
+        || !valid_range(c.softness, 0.0f32, 1.0f32)
+        || !valid_range(c.deformation, 0.0f32, 1.0f32)
+        || !valid_range(c.shadow, 0.0f32, 1.0f32)
+    {
+        fail atmo_err("$prefix scalar cloud parameter out of range")
+    }
+    if !valid_vec3(c.drift, -120.0f32, 120.0f32) { fail atmo_err("$prefix.drift must be within [-120, 120] m/s") }
+    if c.layer < 1u32 || c.layer > 2u32 { fail atmo_err("$prefix.layer must be 1 or 2") }
+    if !valid_vec3(c.attach_offset, -100_000.0f32, 100_000.0f32) {
+        fail atmo_err("$prefix.attachOffset must be within [-100000, 100000] m")
+    }
+}
+
+pub fn SurfaceConfig.validate(s: SurfaceConfig, prefix: str) fails { AtmosphereError } {
+    if s.id == 0u32 || s.id > U24 { fail atmo_err("$prefix.id must be within [1, 16777215]") }
+    if !valid_vec3(s.center, -100_000.0f32, 100_000.0f32) { fail atmo_err("$prefix.center must be within [-100000, 100000] m") }
+    if !valid_vec3(s.radii, 0.001f32, 100_000.0f32) { fail atmo_err("$prefix.radii must be within [0.001, 100000] m") }
+    if !valid_unit_quat(s.rotation) { fail atmo_err("$prefix.rotation must be a unit XYZW quaternion") }
+    if !valid_range(s.wetness, 0.0f32, 1.0f32)
+        || !valid_range(s.standing, 0.0f32, 1.0f32)
+        || !valid_range(s.snow_cover, 0.0f32, 1.0f32)
+    {
+        fail atmo_err("$prefix.wetness/standing/snowCover must be within [0, 1]")
+    }
+    if !valid_vec3(s.attach_offset, -100_000.0f32, 100_000.0f32) {
+        fail atmo_err("$prefix.attachOffset must be within [-100000, 100000] m")
+    }
+}
+
+pub fn StrikeConfig.validate(e: StrikeConfig, prefix: str) fails { AtmosphereError } {
+    if e.id == 0u32 || e.id > U24 { fail atmo_err("$prefix.id must be within [1, 16777215]") }
+    if e.start_tick > U24 || e.seed > U24 || e.cue > U24 { fail atmo_err("$prefix.startTick/seed/cue must be within [0, 16777215]") }
+    if !valid_vec3(e.point, -100_000.0f32, 100_000.0f32) || !valid_vec3(e.listener, -100_000.0f32, 100_000.0f32) {
+        fail atmo_err("$prefix.point/listener must be within [-100000, 100000] m")
+    }
+    if !valid_range(e.height, 0.01f32, 100_000.0f32) { fail atmo_err("$prefix.height must be within [0.01, 100000] m") }
+    if !valid_range(e.intensity, 0.0f32, 1.0f32) { fail atmo_err("$prefix.intensity must be within [0, 1]") }
+    if e.attack > 3600u32 || e.decay < 1u32 || e.decay > 3600u32 { fail atmo_err("$prefix.attack must be 0..=3600 and decay 1..=3600") }
+    if !valid_range(e.speed, 1.0f32, 10_000.0f32) { fail atmo_err("$prefix.speed must be within [1, 10000] m/s") }
+    if !valid_range(e.light_lumens, 0.0f32, 200_000.0f32) || !valid_range(e.light_radius, 0.1f32, 100.0f32) {
+        fail atmo_err("$prefix.lightLumens (0..=200000) or lightRadius (0.1..=100) out of range")
+    }
+    if e.light_lumens > 0.0f32
+        && (std.f32.abs(e.point[0u64]) > 10_000.0f32
+            || std.f32.abs(e.point[1u64]) > 10_000.0f32
+            || std.f32.abs(e.point[2u64]) > 10_000.0f32)
+    {
+        fail atmo_err("$prefix.point must lie within +/-10000 m when lightLumens > 0")
+    }
+}
+
+pub fn WeatherRegionComponent.validate(c: WeatherRegionComponent) fails { AtmosphereError } {
+    let cfg = RegionConfig {
+        id: c.id, center: [0.0f32, 0.0f32, 0.0f32], radii: c.radii,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], shape: c.shape, priority: c.priority,
+        fade: c.fade, density: c.density, extinction: c.extinction, wind: c.wind,
+        coverage: c.coverage, rain: c.rain, snow: c.snow, direct: c.direct,
+        ambient: c.ambient, hail: c.hail, gust: c.gust, turbulence: c.turbulence,
+        scale: c.scale, period: c.period, flow: c.flow, precip: c.precip,
+        attach: .None, attach_offset: c.offset, attach_orient: c.orient,
+    }
+    cfg.validate(COMP_WEATHER_REGION)?
+}
+
+pub fn CloudVolumeComponent.validate(c: CloudVolumeComponent) fails { AtmosphereError } {
+    let cfg = CloudConfig {
+        id: c.id, center: [0.0f32, 0.0f32, 0.0f32], extent: c.extent, shape: c.shape,
+        seed: c.seed, coverage: c.coverage, density: c.density, anvil: c.anvil,
+        erosion: c.erosion, softness: c.softness, deformation: c.deformation,
+        drift: c.drift, shadow: c.shadow, procedural: c.procedural, layer: c.layer,
+        attach: .None, attach_offset: c.offset,
+    }
+    cfg.validate(COMP_CLOUD_VOLUME)?
+}
+
+pub fn SurfaceReceiverComponent.validate(c: SurfaceReceiverComponent) fails { AtmosphereError } {
+    let cfg = SurfaceConfig {
+        id: c.id, center: [0.0f32, 0.0f32, 0.0f32], radii: c.radii,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], wetness: c.wetness,
+        standing: c.standing, snow_cover: c.snow_cover, shelter: c.shelter,
+        attach: .None, attach_offset: c.offset, attach_orient: c.orient,
+    }
+    cfg.validate(COMP_SURFACE_RECEIVER)?
+}
+
+pub fn LightningAnchorComponent.validate(c: LightningAnchorComponent) fails { AtmosphereError } {
+    let cfg = StrikeConfig {
+        id: c.id, start_tick: c.start_tick, point: c.offset,
+        height: c.height, intensity: c.intensity, attack: c.attack, decay: c.decay,
+        seed: c.seed, listener: [0.0f32, 0.0f32, 0.0f32], speed: c.speed,
+        cue: c.cue, light_lumens: c.light_lumens, light_radius: c.light_radius,
+    }
+    cfg.validate(COMP_LIGHTNING_ANCHOR)?
+}
+
+priv fn u32_list_contains(xs: [u32], needle: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+pub fn AtmosphereConfig.validate(cfg: AtmosphereConfig) fails { AtmosphereError } {
+    if cfg.preset is .Some(p) {
+        if !(p == "harbour" || p == "mountain") {
+            fail atmo_err("atmosphere.preset must be \"harbour\" or \"mountain\"")
+        }
+    }
+    if cfg.seed > U24 { fail atmo_err("atmosphere.seed must be within [0, 16777215]") }
+    if !valid_vec3(cfg.center, -100_000.0f32, 100_000.0f32) {
+        fail atmo_err("atmosphere.center must be within [-100000, 100000] m")
+    }
+    if !valid_vec3(cfg.span, 0.01f32, 200_000.0f32) {
+        fail atmo_err("atmosphere.span must be within [0.01, 200000] m")
+    }
+    let total: u64 = 1u64
+    for i in 0u64..3u64 {
+        let r = cfg.resolution[i]
+        if r < 1u32 || r > MAX_GRID_AXIS {
+            fail atmo_err("atmosphere.resolution components must be within [1, 512]")
+        }
+        total = total * r.to_u64()
+        let lo = cfg.center[i] - cfg.span[i] * 0.5f32
+        let hi = cfg.center[i] + cfg.span[i] * 0.5f32
+        if hi > 100_000.0f32 || lo < -100_000.0f32 || (hi - lo) < 0.01f32 || !valid_range(cfg.fade, 0.0f32, (hi - lo) * 0.5f32) {
+            fail atmo_err("atmosphere.span/fade exceeds +/-100000 m field limits or half shortest span")
+        }
+    }
+    if total > MAX_GRID_CELLS.to_u64() {
+        fail atmo_err("atmosphere.resolution product exceeds 16777216 cells")
+    }
+    if cfg.lanes < 1u32 || cfg.lanes > LANE_ALL {
+        fail atmo_err("atmosphere.lanes must be within [1, 255]")
+    }
+    if !valid_vec3(cfg.wind_axis, -1.0f32, 1.0f32) {
+        fail atmo_err("atmosphere.windAxis components must be within [-1, 1]")
+    }
+    if (cfg.lanes & LANE_WIND) != 0u32 && vec3_len(cfg.wind_axis) < 0.00001f32 {
+        fail atmo_err("atmosphere.windAxis must be nonzero when wind lane (bit 4) is enabled")
+    }
+    if cfg.effects > EFFECT_ALL { fail atmo_err("atmosphere.effects must be within [0, 63]") }
+    if !valid_range(cfg.flash_gain, 0.0f32, 1.0f32) { fail atmo_err("atmosphere.flashGain must be within [0, 1]") }
+    if cfg.layers < 1u32 || cfg.layers > 2u32 { fail atmo_err("atmosphere.layers must be 1 or 2") }
+    if cfg.optics is .Some(o) { if o.fault() is .Some(why) { fail atmo_err(why) } }
+    if cfg.sky_clouds is .Some(c) { if c.fault() is .Some(why) { fail atmo_err(why) } }
+    if cfg.global is .Some(g) { g.validate()? }
+    if cfg.regions.len() > CAP { fail atmo_err("atmosphere supports at most 1000000 local regions") }
+    if cfg.clouds.len() > CAP { fail atmo_err("atmosphere supports at most 1000000 cloud banks") }
+    if cfg.surfaces.len() > CAP { fail atmo_err("atmosphere supports at most 1000000 surface receivers") }
+    if cfg.strikes.len() > CAP { fail atmo_err("atmosphere supports at most 1000000 lightning strikes") }
+
+    let r_ids = Vec.with_capacity<u32>(cfg.regions.len())
+    for i in 0u64..cfg.regions.len() {
+        cfg.regions[i].validate("atmosphere.regions")?
+        if u32_list_contains(r_ids.view_of(), cfg.regions[i].id) {
+            fail atmo_err("duplicate atmosphere region id")
+        }
+        r_ids.push(cfg.regions[i].id)
+    }
+    let c_ids = Vec.with_capacity<u32>(cfg.clouds.len())
+    for i in 0u64..cfg.clouds.len() {
+        cfg.clouds[i].validate("atmosphere.clouds")?
+        if u32_list_contains(c_ids.view_of(), cfg.clouds[i].id) {
+            fail atmo_err("duplicate atmosphere cloud id")
+        }
+        c_ids.push(cfg.clouds[i].id)
+    }
+    let s_ids = Vec.with_capacity<u32>(cfg.surfaces.len())
+    for i in 0u64..cfg.surfaces.len() {
+        cfg.surfaces[i].validate("atmosphere.surfaces")?
+        if u32_list_contains(s_ids.view_of(), cfg.surfaces[i].id) {
+            fail atmo_err("duplicate atmosphere surface id")
+        }
+        s_ids.push(cfg.surfaces[i].id)
+    }
+    let e_ids = Vec.with_capacity<u32>(cfg.strikes.len())
+    for i in 0u64..cfg.strikes.len() {
+        cfg.strikes[i].validate("atmosphere.strikes")?
+        if u32_list_contains(e_ids.view_of(), cfg.strikes[i].id) {
+            fail atmo_err("duplicate atmosphere strike id")
+        }
+        e_ids.push(cfg.strikes[i].id)
+    }
+}
+
+/// True when the atmosphere plugin is active on `project` (zero-cost dormancy when omitted or `false`).
+pub fn is_project_active(project: AtmosphereProjectView) -> bool {
+    if project.plugin_config_raw is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed == "false" { return false }
+        return true
+    }
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        if e.weather_region is .Some(_)
+            || e.cloud_volume is .Some(_)
+            || e.surface_receiver is .Some(_)
+            || e.lightning_anchor is .Some(_)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate project-level atmosphere configuration, entity components, attach targets, and caps.
+pub fn validate_project_issues(project: AtmosphereProjectView) -> Vec<ValidationIssue> {
+    let issues = Vec.new<ValidationIssue>()
+    let entity_ids = Vec.with_capacity<str>(project.entities.len())
+    for i in 0u64..project.entities.len() {
+        entity_ids.push(project.entities[i].id.clone())
+    }
+    let region_count: u64 = 0u64
+    let cloud_count: u64 = 0u64
+    let surface_count: u64 = 0u64
+    let strike_count: u64 = 0u64
+
+    if project.plugin_config_raw is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed != "false" {
+            let parsed = try AtmosphereConfig.from_json_str(raw)
+            match parsed {
+                .Ok(cfg) => {
+                    let vres = try cfg.validate()
+                    if vres is .Err(e) {
+                        issues.push(ValidationIssue {
+                            rule: "atmosphere.config"
+                            path: "game.pluginConfigs.atmosphere"
+                            message: e.message.clone()
+                        })
+                    }
+                    region_count += cfg.regions.len()
+                    cloud_count += cfg.clouds.len()
+                    surface_count += cfg.surfaces.len()
+                    strike_count += cfg.strikes.len()
+                    for i in 0u64..cfg.regions.len() {
+                        if cfg.regions[i].attach is .Some(target) {
+                            let found = str_list_contains(entity_ids.view_of(), target)
+                            if !found {
+                                issues.push(ValidationIssue {
+                                    rule: "atmosphere.attach"
+                                    path: "game.pluginConfigs.atmosphere.regions.attach"
+                                    message: "attached entity not found in scene"
+                                })
+                            }
+                        }
+                    }
+                    for i in 0u64..cfg.clouds.len() {
+                        if cfg.clouds[i].attach is .Some(target) {
+                            if !str_list_contains(entity_ids.view_of(), target) {
+                                issues.push(ValidationIssue {
+                                    rule: "atmosphere.attach"
+                                    path: "game.pluginConfigs.atmosphere.clouds.attach"
+                                    message: "attached entity not found in scene"
+                                })
+                            }
+                        }
+                    }
+                    for i in 0u64..cfg.surfaces.len() {
+                        if cfg.surfaces[i].attach is .Some(target) {
+                            if !str_list_contains(entity_ids.view_of(), target) {
+                                issues.push(ValidationIssue {
+                                    rule: "atmosphere.attach"
+                                    path: "game.pluginConfigs.atmosphere.surfaces.attach"
+                                    message: "attached entity not found in scene"
+                                })
+                            }
+                        }
+                    }
+                }
+                .Err(e) => {
+                    issues.push(ValidationIssue {
+                        rule: "atmosphere.config"
+                        path: "game.pluginConfigs.atmosphere"
+                        message: e.message.clone()
+                    })
+                }
+            }
+        }
+    }
+
+    for i in 0u64..project.entities.len() {
+        let ent = project.entities[i]
+        if ent.weather_region is .Some(c) {
+            region_count += 1u64
+            if (try c.validate()) is .Err(e) {
+                issues.push(ValidationIssue {
+                    rule: "atmosphere.component"
+                    path: "scene.entities.WeatherRegion"
+                    message: e.message.clone()
+                })
+            }
+        }
+        if ent.cloud_volume is .Some(c) {
+            cloud_count += 1u64
+            if (try c.validate()) is .Err(e) {
+                issues.push(ValidationIssue {
+                    rule: "atmosphere.component"
+                    path: "scene.entities.CloudVolume"
+                    message: e.message.clone()
+                })
+            }
+        }
+        if ent.surface_receiver is .Some(c) {
+            surface_count += 1u64
+            if (try c.validate()) is .Err(e) {
+                issues.push(ValidationIssue {
+                    rule: "atmosphere.component"
+                    path: "scene.entities.SurfaceReceiver"
+                    message: e.message.clone()
+                })
+            }
+        }
+        if ent.lightning_anchor is .Some(c) {
+            strike_count += 1u64
+            if (try c.validate()) is .Err(e) {
+                issues.push(ValidationIssue {
+                    rule: "atmosphere.component"
+                    path: "scene.entities.LightningAnchor"
+                    message: e.message.clone()
+                })
+            }
+        }
+    }
+
+    if region_count > CAP {
+        issues.push(ValidationIssue { rule: "atmosphere.capacity", path: "scene.entities", message: "atmosphere region count exceeds capacity" })
+    }
+    if cloud_count > CAP {
+        issues.push(ValidationIssue { rule: "atmosphere.capacity", path: "scene.entities", message: "atmosphere cloud count exceeds capacity" })
+    }
+    if surface_count > CAP {
+        issues.push(ValidationIssue { rule: "atmosphere.capacity", path: "scene.entities", message: "atmosphere surface count exceeds capacity" })
+    }
+    if strike_count > CAP {
+        issues.push(ValidationIssue { rule: "atmosphere.capacity", path: "scene.entities", message: "atmosphere strike count exceeds capacity" })
+    }
+    issues
+}
+
+priv fn str_list_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}

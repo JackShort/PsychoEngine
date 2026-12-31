@@ -1,0 +1,547 @@
+/// Strikes: releasing, crumbling and settling the parts of a wreck.
+namespace pe_destruction
+
+// ============================================================================
+// Internal scene helpers & Wreck physics/fracture methods
+// ============================================================================
+
+fn scene_roll(seed: u32, part: u64, tick: u32, lane: u32) -> f32 {
+    wreck_random(seed, part.to_i32(), tick.to_i32(), 7i32, lane)
+}
+
+priv fn scene_tell_part<G: WreckLand>(
+    id: str,
+    def: WreckDef,
+    base: Motion,
+    land: G,
+    tick: u32,
+    mut log: BreakLog,
+    kind: BreakKind,
+    at: [f32; 3],
+    size: f32,
+    volume: f32,
+    speed: f32,
+    cause: u32,
+    part_opt: Option<u64>,
+    dir: [f32; 3],
+    water: bool,
+    floor_override: Option<f32>,
+) {
+    let wp = base.at(at)
+    let floor = match floor_override {
+        .Some(f) => f
+        .None => pe_math.f32_max(WreckLand.height_at(land, wp[0u64], wp[2u64]), base.t[1u64] + def.table.floor)
+    }
+    let (mat, col) = match part_opt {
+        .Some(pi) => {
+            if pi < def.table.parts.len() {
+                (def.table.parts[pi].material, def.table.parts[pi].color)
+            } else {
+                (0u16, def.table.matter.color)
+            }
+        }
+        .None => (0u16, def.table.matter.color)
+    }
+    let d = pe_math.Vec3.from_array(dir).normalize_or_zero().to_array()
+    log.add(BreakEvent {
+        sequence: 0u32
+        tick
+        target: id.clone()
+        kind
+        point: wp
+        size
+        volume
+        speed
+        cause
+        material: mat
+        floor
+        color: col
+        dir: d
+        water
+    })
+}
+
+priv fn wreck_crumble<G: WreckLand>(
+    mut w: Wreck,
+    id: str,
+    def: WreckDef,
+    base: Motion,
+    land: G,
+    tick: u32,
+    mut log: BreakLog,
+    part: u64,
+    at: Motion,
+    speed: f32,
+) {
+    let t = def.table
+    let p = t.parts[part]
+    motion_map_set(mut w.lies, part.to_u32(), at)
+    w.place[part] = .Crumbles { left: WRECK_CRUMBLE_TICKS }
+    let middle = at.at(p.center)
+    let half_len = pe_math.Vec3.from_array(p.half).length()
+    w.holes.push(HoleEntry { center: middle, reach: half_len })
+    w.broken = true
+    w.changing = true
+
+    // Sort mounds that still have room nearest-first in XZ plane, tie-break by index
+    let nm = t.mounds.len()
+    let near = Vec.with_capacity<u64>(nm)
+    let dists = Vec.with_capacity<f32>(nm)
+    for i in 0u64..nm {
+        if w.heaps[i].holds == 1.0f32 { continue }
+        near.push(i)
+        let dx = t.mounds[i].at[0u64] - middle[0u64]
+        let dz = t.mounds[i].at[2u64] - middle[2u64]
+        dists.push(std.f32.sqrt(dx * dx + dz * dz))
+    }
+    let nn = near.len()
+    for i in 1u64..nn {
+        let ki = near[i]
+        let kd_f = dists[i]
+        let kd = f32_total_order_key(kd_f)
+        let j = i
+        while j > 0u64 {
+            let prev = near[j - 1u64]
+            let pd_f = dists[j - 1u64]
+            let pd = f32_total_order_key(pd_f)
+            if pd > kd || (pd == kd && prev > ki) {
+                near[j] = prev
+                dists[j] = pd_f
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        near[j] = ki
+        dists[j] = kd_f
+    }
+    let vol = p.volume * t.rubble * 1.35f32
+    for ni in 0u64..nn {
+        let mi = near[ni]
+        let h = w.heaps[mi]
+        let mv = t.mounds[mi].volume
+        let fits = pe_math.f32_clamp((1.0f32 - h.holds) * mv, 0.0f32, vol)
+        let holds = pe_math.f32_min(h.holds + fits / mv, 1.0f32)
+        if h.holds != holds {
+            h.holds = holds
+            h.solid = .None
+        }
+        w.heaps[mi] = h
+        vol -= fits
+        if vol <= 0.0f32 { break }
+    }
+    w.reshape = true
+    let max_h = pe_math.f32_max(p.half[0u64], pe_math.f32_max(p.half[1u64], p.half[2u64]))
+    scene_tell_part(
+        id, def, base, land, tick, mut log,
+        .Crumble, middle, max_h, p.volume, speed, w.cause, .Some(part),
+        [0.0f32, 1.0f32, 0.0f32], false, .None,
+    )
+}
+
+fn wreck_release<G: WreckLand>(
+    mut w: Wreck,
+    id: str,
+    def: WreckDef,
+    base: Motion,
+    land: G,
+    tick: u32,
+    mut log: BreakLog,
+    move parts: Vec<u32>,
+    from: Motion,
+    speed: [f32; 3],
+    spin: [f32; 3],
+    free: bool,
+) {
+    let t = def.table
+    let weight: f64 = 0.0f64
+    let sx: f64 = 0.0f64
+    let sy: f64 = 0.0f64
+    let sz: f64 = 0.0f64
+    for i in 0u64..parts.len() {
+        let p_u32 = parts[i]
+        let pi = p_u32.to_u64()
+        let m = t.mass[pi].to_f64()
+        let pt = t.parts[pi]
+        weight += m
+        sx += pt.center[0u64].to_f64() * m
+        sy += pt.center[1u64].to_f64() * m
+        sz += pt.center[2u64].to_f64() * m
+        w.holes.push(HoleEntry {
+            center: from.at(pt.center)
+            reach: pe_math.Vec3.from_array(pt.half).length()
+        })
+        w.place[pi] = .Loose
+        if w.lies.len() > 0u64 { motion_map_remove(mut w.lies, p_u32) }
+        if w.rest_age.len() > 0u64 { u32_map_remove(mut w.rest_age, p_u32) }
+    }
+    let pivot = [(sx / weight).to_f32(), (sy / weight).to_f32(), (sz / weight).to_f32()]
+    let at = Motion { t: from.at(pivot), q: from.q }
+    let reach: f32 = 0.0f32
+    let volume: f32 = 0.0f32
+    for i in 0u64..parts.len() {
+        let pt = t.parts[parts[i].to_u64()]
+        let dx = pt.center[0u64] - pivot[0u64]
+        let dy = pt.center[1u64] - pivot[1u64]
+        let dz = pt.center[2u64] - pivot[2u64]
+        let r = std.f32.sqrt(dx * dx + dy * dy + dz * dz) + pe_math.Vec3.from_array(pt.half).length()
+        if r > reach { reach = r }
+        volume += pt.volume
+    }
+    let rep: Option<u64> = if parts.len() > 0u64 { .Some(parts[0u64].to_u64()) } else { .None }
+    let spd_len = pe_math.Vec3.from_array(speed).length()
+    scene_tell_part(
+        id, def, base, land, tick, mut log,
+        .Loose, at.t, reach, volume, spd_len, w.cause, rep, speed, false, .None,
+    )
+    w.groups.push(LumpGroup {
+        id: w.next
+        parts: move parts
+        pivot
+        at
+        was: at
+        mark: at
+        speed
+        spin
+        solid: false
+        free
+        thrown: false
+        submerged: false
+        age: 0u32
+        quiet: 0u32
+    })
+    w.next += 1u32
+    w.broken = true
+    w.reshape = true
+}
+
+fn wreck_lumps(w: Wreck, t: WreckTable, parts: [u32]) -> Vec<Vec<u32>> {
+    let open = Vec.with_capacity<u32>(parts.len())
+    for i in 0u64..parts.len() { let _ = u32_set_insert(mut open, parts[i]) }
+    let out = Vec.new<Vec<u32>>()
+    while open.len() > 0u64 {
+        let first = open[0u64]
+        let _ = u32_set_remove(mut open, first)
+        let lump = Vec.new<u32>()
+        lump.push(first)
+        let at: u64 = 0u64
+        while at < lump.len() {
+            let cur = lump[at].to_u64()
+            let adj = t.touch[cur]
+            for k in 0u64..adj.len() {
+                let ji = adj[k]
+                let other = t.joins[ji.to_u64()].other(cur).to_u32()
+                if !w.cut.has(ji) && u32_set_remove(mut open, other) {
+                    lump.push(other)
+                }
+            }
+            at += 1u64
+        }
+        u32_set_sort_dedup(mut lump)
+        out.push(move lump)
+    }
+    out
+}
+
+/// How a blow meets a wreck, in the frame of the wreck.
+priv struct WreckAim {
+    blow: Strike
+    /// How far it passes from each piece, and where it is nearest to it.
+    away: Vec<f32>
+    near: Vec<[f32; 3]>
+    reach: f32
+}
+
+/// `.None` where the blow reaches nothing, so that nothing has to be written.
+priv fn wreck_aim(w: Wreck, def: WreckDef, base: Motion, blow_world: Strike, named: bool) -> Option<WreckAim> {
+    let t = def.table
+    let blow = blow_world.inside(base)
+    let n = t.parts.len()
+    let inf = 1.0f32 / 0.0f32
+    let away_d = Vec.with_capacity<f32>(n)
+    let away_p = Vec.with_capacity<[f32; 3]>(n)
+    let nearest = inf
+    for i in 0u64..n {
+        let p = t.parts[i]
+        let (d, pt) = match w.place[i] {
+            .Stands => {
+                if !p.low { blow.away(p.center, p.half) } else { (inf, [0.0f32, 0.0f32, 0.0f32]) }
+            }
+            .Rests => {
+                match motion_map_get(w.lies.view_of(), i.to_u32()) {
+                    .Some(m) => {
+                        let mh = pe_math.f32_min(p.half[0u64], pe_math.f32_min(p.half[1u64], p.half[2u64]))
+                        blow.away(m.at(p.center), [mh, mh, mh])
+                    }
+                    .None => (inf, [0.0f32, 0.0f32, 0.0f32])
+                }
+            }
+            _ => (inf, [0.0f32, 0.0f32, 0.0f32])
+        }
+        away_d.push(d)
+        away_p.push(pt)
+        if w.stands(i) && !p.low && d < nearest { nearest = d }
+    }
+    let reach = pe_math.f32_max(blow.radius, 0.05f32)
+    if nearest >= reach {
+        if !named || !std.f32.is_finite(nearest) { return .None }
+        reach = nearest + t.pitch * 0.25f32
+    }
+    .Some(WreckAim { blow, away: move away_d, near: move away_p, reach })
+}
+
+priv fn wreck_strike_one<G: WreckLand>(
+    mut w: Wreck,
+    id: str,
+    def: WreckDef,
+    base: Motion,
+    land: G,
+    tick: u32,
+    mut log: BreakLog,
+    move aim: WreckAim,
+) -> u64 {
+    let t = def.table
+    let blow = aim.blow
+    let n = t.parts.len()
+    let away_d = move aim.away
+    let away_p = move aim.near
+    let reach = aim.reach
+    w.cause = blow.cause
+    let left = blow.damage / def.traits.health
+    let took = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { took.push(0.0f32) }
+    let knocked = Vec.new<u64>()
+    let weight_idx = Vec.new<u64>()
+    let weight_val = Vec.new<f32>()
+    for _ in 0u64..12u64 {
+        if left <= 1.0e-7f32 { break }
+        // What lies there wears out too, but takes nothing off what the building gets.
+        weight_idx.clear()
+        weight_val.clear()
+        let all: f32 = 0.0f32
+        for i in 0u64..n {
+            if w.worn[i] < 1.0f32 && away_d[i] < reach {
+                let u = 1.0f32 - away_d[i] / reach
+                let wt = pe_math.f32_max(u * u, 1.0e-3f32)
+                if w.stands(i) { all += wt }
+                weight_idx.push(i)
+                weight_val.push(wt)
+            }
+        }
+        if all > 0.0f32 {
+            let spent: f32 = 0.0f32
+            for wi in 0u64..weight_idx.len() {
+                let i = weight_idx[wi]
+                let wt = weight_val[wi]
+                let gets = pe_math.f32_min(left * wt / all / t.share[i], 1.0f32 - w.worn[i])
+                w.worn[i] = w.worn[i] + gets
+                took[i] = took[i] + gets
+                if w.stands(i) { spent += gets * t.share[i] }
+                if w.worn[i] >= 0.9999f32 {
+                    w.worn[i] = 1.0f32
+                    knocked.push(i)
+                }
+            }
+            left -= spent
+        } else {
+            let any_left = false
+            for i in 0u64..n {
+                if w.stands(i) && !t.parts[i].low && w.worn[i] < 1.0f32 { any_left = true; break }
+            }
+            if !any_left { break }
+        }
+        reach += t.pitch * 0.5f32
+    }
+    w.unsure = true
+    let prop = def.traits.propagation
+    if prop > 0.0f32 {
+        let extra = Vec.with_capacity<f32>(n)
+        for _ in 0u64..n { extra.push(0.0f32) }
+        for i in 0u64..n {
+            if took[i] <= 1.0e-6f32 { continue }
+            let adj = t.touch[i]
+            for k in 0u64..adj.len() {
+                let ji = adj[k]
+                if w.cut.has(ji) { continue }
+                let other = t.joins[ji.to_u64()].other(i)
+                if w.stands(other) && !t.parts[other].low && w.worn[other] < 1.0f32 {
+                    let mult = cluster_multiplier(t, ji.to_u64(), def.traits.cluster_strength)
+                    extra[other] = extra[other] + (took[i] * prop * 0.45f32) / mult
+                }
+            }
+        }
+        for i in 0u64..n {
+            if extra[i] > 1.0e-6f32 && w.worn[i] < 1.0f32 {
+                w.worn[i] = pe_math.f32_min(w.worn[i] + extra[i], 1.0f32)
+                took[i] = took[i] + extra[i]
+                if w.worn[i] >= 0.9999f32 {
+                    w.worn[i] = 1.0f32
+                    knocked.push(i)
+                }
+            }
+        }
+    }
+    let beam = pe_math.Vec3.new(
+        blow.to[0u64] - blow.from[0u64],
+        blow.to[1u64] - blow.from[1u64],
+        blow.to[2u64] - blow.from[2u64],
+    ).normalize_or_zero()
+    for ki in 0u64..knocked.len() {
+        let idx = knocked[ki]
+        let adj = t.touch[idx]
+        for k in 0u64..adj.len() { w.cut.insert(adj[k]) }
+    }
+    let rad_clamped = pe_math.f32_max(blow.radius, 0.05f32)
+    let klen_f = if knocked.len() > 0u64 { knocked.len().to_f32() } else { 1.0f32 }
+    for ki in 0u64..knocked.len() {
+        let i = knocked[ki]
+        let p = t.parts[i]
+        if w.place[i] is .Rests {
+            let at = motion_map_get(w.lies.view_of(), i.to_u32()) ?? Motion.still()
+            wreck_crumble(mut w, id, def, base, land, tick, mut log, i, at, 0.0f32)
+            continue
+        }
+        let close = 1.0f32 - pe_math.f32_min(away_d[i] / rad_clamped, 1.0f32)
+        let mat_i = t.part_matter(i)
+        if scene_roll(def.seed, i, tick, 1u32) < 0.2f32 + 0.45f32 * mat_i.brittleness * close {
+            wreck_crumble(mut w, id, def, base, land, tick, mut log, i, Motion.still(), 0.0f32)
+            continue
+        }
+        let pc = pe_math.Vec3.from_array(p.center)
+        let out_raw = pc.sub(pe_math.Vec3.from_array(away_p[i]))
+        let out_v = unit_or_up(out_raw)
+        let wall_raw = pe_math.Vec3.new(p.center[0u64] - t.center[0u64], 0.0f32, p.center[2u64] - t.center[2u64])
+        let wall = wall_raw.normalize_or_zero()
+        let way_sum = wall
+            .add(out_v.scale(0.35f32))
+            .add(beam.scale(0.3f32))
+            .add(pe_math.Vec3.new(0.0f32, 0.1f32 + 0.4f32 * scene_roll(def.seed, i, tick, 2u32), 0.0f32))
+        let way = unit_or_up(way_sum)
+        let speed = match blow.impulse {
+            .Some(imp) => pe_math.f32_min(imp * pe_math.f32_min(took[i], 1.0f32) / klen_f / t.mass[i], 40.0f32)
+            .None => 4.0f32 + 4.0f32 * scene_roll(def.seed, i, tick, 3u32)
+        }
+        let max_h = pe_math.f32_max(pe_math.f32_max(p.half[0u64], pe_math.f32_max(p.half[1u64], p.half[2u64])), 0.3f32)
+        let spin_scale = pe_math.f32_min(speed / max_h, 3.0f32)
+        let turn = [
+            (scene_roll(def.seed, i, tick, 4u32) - 0.5f32) * spin_scale,
+            (scene_roll(def.seed, i, tick, 5u32) - 0.5f32) * spin_scale,
+            (scene_roll(def.seed, i, tick, 6u32) - 0.5f32) * spin_scale,
+        ]
+        let wspeed = base.out(way.scale(speed)).to_array()
+        let single = Vec.with_capacity<u32>(1u64)
+        single.push(i.to_u32())
+        wreck_release(mut w, id, def, base, land, tick, mut log, move single, Motion.still(), wspeed, turn, false)
+        let last_i = w.groups.len() - 1u64
+        w.groups[last_i].thrown = true
+    }
+    if knocked.len() == 0u64 {
+        let spot = [
+            (blow.from[0u64] + blow.to[0u64]) * 0.5f32,
+            (blow.from[1u64] + blow.to[1u64]) * 0.5f32,
+            (blow.from[2u64] + blow.to[2u64]) * 0.5f32,
+        ]
+        scene_tell_part(
+            id, def, base, land, tick, mut log,
+            .Hit, spot, blow.radius, 0.0f32, 0.0f32, blow.cause, .None,
+            [0.0f32, 1.0f32, 0.0f32], false, .None,
+        )
+    } else {
+        w.change()
+    }
+    knocked.len()
+}
+
+priv fn wreck_settle<G: WreckLand>(
+    mut w: Wreck,
+    id: str,
+    def: WreckDef,
+    base: Motion,
+    land: G,
+    tick: u32,
+    mut log: BreakLog,
+    gravity: [f32; 3],
+) {
+    let t = def.table
+    w.unsure = false
+    let count = t.parts.len()
+    if !w.falling && w.broken && w.left(t) <= def.traits.collapse {
+        w.falling = true
+        let top = t.floor
+        // As a sum begins in the Rust engine. It shows in the saved text when nothing stands any more
+        let volume = -0.0f32
+        for i in 0u64..count {
+            if w.stands(i) {
+                top = pe_math.f32_max(top, t.parts[i].center[1u64] + t.parts[i].half[1u64])
+                volume += t.parts[i].volume
+            }
+        }
+        scene_tell_part(
+            id, def, base, land, tick, mut log,
+            .Collapse, [0.0f32, (t.floor + top) * 0.5f32, 0.0f32], t.radius, volume, 0.0f32, w.cause, .None,
+            [0.0f32, 1.0f32, 0.0f32], false, .None,
+        )
+    }
+    if w.falling {
+        // The lowest pieces give way one after the other, and all above comes down on them.
+        let needs_support = false
+        for i in 0u64..count {
+            if !w.stands(i) { continue }
+            if !w.is_anchored(t, i) {
+                needs_support = true
+            } else if !t.parts[i].low {
+                if scene_roll(def.seed, i, tick, 8u32) < 0.22f32 {
+                    let adj = t.touch[i]
+                    for k in 0u64..adj.len() { w.cut.insert(adj[k]) }
+                    wreck_crumble(mut w, id, def, base, land, tick, mut log, i, Motion.still(), 0.0f32)
+                }
+                w.unsure = true
+            }
+        }
+        // Every remaining piece has a direct path to ground. No weight
+        // passes through a join and no unsupported lump can detach.
+        if !needs_support {
+            w.change()
+            return
+        }
+    }
+    let stands_m = Vec.with_capacity<bool>(count)
+    let anc_m = Vec.with_capacity<bool>(count)
+    for i in 0u64..count {
+        stands_m.push(w.stands(i))
+        anc_m.push(w.is_anchored(t, i))
+    }
+    // Each support pass visits the same joins repeatedly. Expand the sorted
+    // cuts once for that pass, preserving the order of every accumulation.
+    let joined_m = Vec.filled<bool>(t.joins.len(), true)
+    w.cut.mark_broken(mut joined_m)
+    let carried = carry_anchored_masks(t, stands_m.view_of(), joined_m.view_of(), anc_m.view_of())
+
+    let over_r = Vec.new<f32>()
+    let over_j = Vec.new<u32>()
+    let worst: f32 = 0.0f32
+    for j in 0u64..t.joins.len() {
+        if carried.force[j] > 0.0f32 {
+            let cap = join_strength(t, j, def.traits.reserve, w.firm(t, j), def.traits.cluster_strength)
+            let ratio = carried.force[j] / cap
+            if ratio > 1.0f32 {
+                over_r.push(ratio)
+                over_j.push(j.to_u32())
+                if ratio > worst { worst = ratio }
+            }
+        }
+    }
+    if worst > 0.0f32 && w.broken {
+        let cut_thr = worst * 0.8f32
+        for k in 0u64..over_r.len() {
+            if over_r[k] >= cut_thr { w.cut.insert(over_j[k]) }
+        }
+        w.unsure = true
+    }
+    let loose = Vec.new<u32>()
+    for i in 0u64..count {
+        if w.stands(i) && !carried.held[i] { loose.push(i.to_u32()) }
+    }
+    wreck_detach(mut w, id, def, base, land, tick, mut log, loose.view_of(), gravity)
+    w.change()
+}

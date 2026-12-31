@@ -1,0 +1,488 @@
+/// The script commands of vegetation, and dispatching its queries.
+namespace pe_vegetation
+
+// ============================================================================
+// Psychoscript Commands (8) & Queries (9) — 1:1 with `sim.rs`
+// ============================================================================
+
+priv fn arg_u32(args: std.json.Value, key: str, default: u32) -> u32 {
+    let .Some(v) = jget(args, key) else { return default }
+    if v.as_u64() is .Some(u) {
+        if u <= 4_294_967_295u64 { return u.to_u32() }
+    }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 && f <= 4_294_967_295.0 { return f.to_u64().to_u32() }
+    }
+    default
+}
+
+priv fn arg_f32(args: std.json.Value, key: str, default: f32) -> f32 {
+    let .Some(v) = jget(args, key) else { return default }
+    match v.as_f64() {
+        .Some(f) => f.to_f32()
+        .None => default
+    }
+}
+
+priv fn arg_vec2(args: std.json.Value, key: str, default: [f32; 2]) -> [f32; 2] {
+    let .Some(v) = jget(args, key) else { return default }
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { return default }
+            [items[0u64].as_f64().unwrap_or(0.0).to_f32(), items[1u64].as_f64().unwrap_or(0.0).to_f32()]
+        }
+        _ => default
+    }
+}
+
+priv fn arg_vec3(args: std.json.Value, key: str, default: [f32; 3]) -> [f32; 3] {
+    let .Some(v) = jget(args, key) else { return default }
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { return default }
+            [
+                items[0u64].as_f64().unwrap_or(0.0).to_f32(),
+                items[1u64].as_f64().unwrap_or(0.0).to_f32(),
+                items[2u64].as_f64().unwrap_or(0.0).to_f32(),
+            ]
+        }
+        _ => default
+    }
+}
+
+priv fn arg_vec4(args: std.json.Value, key: str, default: [f32; 4]) -> [f32; 4] {
+    let .Some(v) = jget(args, key) else { return default }
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { return default }
+            [
+                items[0u64].as_f64().unwrap_or(0.0).to_f32(),
+                items[1u64].as_f64().unwrap_or(0.0).to_f32(),
+                items[2u64].as_f64().unwrap_or(0.0).to_f32(),
+                items[3u64].as_f64().unwrap_or(0.0).to_f32(),
+            ]
+        }
+        _ => default
+    }
+}
+
+pub fn VegetationState.execute_command(
+    mut s: VegetationState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+) -> std.json.Value fails { VegError } {
+    let next_t = s.tick.saturating_add(1u32)
+    let eff_tick = if tick > next_t { tick } else { next_t }
+    if method == "species" { return s.cmd_species(args, eff_tick) }
+    if method == "remove" { return s.cmd_remove(args, eff_tick) }
+    if method == "airflow" { return s.cmd_airflow(args, eff_tick) }
+    if method == "climate" { return s.cmd_climate(args) }
+    if method == "calendar" { return s.cmd_calendar(args, eff_tick) }
+    if method == "disturb" { return s.cmd_area_edit(args, false, eff_tick)? }
+    if method == "sow" { return s.cmd_area_edit(args, true, eff_tick)? }
+    if method == "trample" { return s.cmd_trample(args, tick) }
+    fail veg_err("unknown plugin command vegetation.${method}")
+}
+
+pub fn VegetationState.execute_query_with_fields<A: pe_plugin.AtmosphereField, W: pe_plugin.WaterField>(
+    s: VegetationState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+    atmosphere: Option<A>,
+    water: Option<W>,
+) -> std.json.Value fails { VegError } {
+    if method == "page" { return s.query_page(args) }
+    if method == "progress" { return s.query_progress() }
+    if method == "phenotype" { return s.query_phenotype(args) }
+    if method == "flow" { return s.query_flow() }
+    if method == "status" { return s.query_status() }
+    if method == "plant" { return s.query_plant(args) }
+    if method == "site" { return s.query_site<A, W>(args, tick, stage, atmosphere, water)? }
+    if method == "survey" { return s.query_survey<W>(args, tick, stage, water)? }
+    if method == "bend" { return s.query_bend(args)? }
+    fail veg_err("unknown plugin query vegetation.${method}")
+}
+
+pub fn VegetationState.execute_query_with_services<O: world.PluginServices>(
+    s: VegetationState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    if method == "page" { return s.query_page(args) }
+    if method == "progress" { return s.query_progress() }
+    if method == "phenotype" { return s.query_phenotype(args) }
+    if method == "flow" { return s.query_flow() }
+    if method == "status" { return s.query_status() }
+    if method == "plant" { return s.query_plant(args) }
+    if method == "site" { return s.query_site_services<O>(args, tick, stage, others)? }
+    if method == "survey" { return s.query_survey_services<O>(args, tick, stage, others)? }
+    if method == "bend" { return s.query_bend(args)? }
+    fail veg_err("unknown plugin query vegetation.${method}")
+}
+
+pub fn VegetationState.execute_query_world<O: world.PluginServices>(
+    s: VegetationState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    terrain: world.Terrain,
+    water_y: f32,
+    weather: VegStageWeather,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    if method == "page" { return s.query_page(args) }
+    if method == "progress" { return s.query_progress() }
+    if method == "phenotype" { return s.query_phenotype(args) }
+    if method == "flow" { return s.query_flow() }
+    if method == "status" { return s.query_status() }
+    if method == "plant" { return s.query_plant(args) }
+    if method == "site" { return s.query_site_world<O>(args, tick, terrain, water_y, weather, others)? }
+    if method == "survey" { return s.query_survey_world<O>(args, tick, terrain, water_y, others)? }
+    if method == "bend" { return s.query_bend(args)? }
+    fail veg_err("unknown plugin query vegetation.${method}")
+}
+
+pub fn VegetationState.execute_query_plain(
+    s: VegetationState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+) -> std.json.Value fails { VegError } {
+    s.execute_query_with_fields<NoAtmosphereField, NoWaterField>(
+        method, args, tick, stage, Option<NoAtmosphereField>.None, Option<NoWaterField>.None,
+    )?
+}
+
+priv fn VegetationState.cmd_species(mut s: VegetationState, args: std.json.Value, eff_tick: u32) -> std.json.Value {
+    let slot = arg_u32(args, "slot", 0u32)
+    if slot < 1u32 || slot.to_u64() > TRAITS_CAP {
+        let o = JObj.new()
+        o.put("accepted", jbool(false))
+        o.put("effectiveTick", ju32(eff_tick))
+        return o.build()
+    }
+    let traits = Traits {
+        species: arg_u32(args, "species", 0u32)
+        guild: arg_u32(args, "guild", 0u32)
+        days: arg_u32(args, "matureDays", 0u32)
+        height: arg_f32(args, "heightM", 0.0f32)
+        radius: arg_f32(args, "radiusM", 0.0f32)
+        winter: arg_f32(args, "winterCover", 0.0f32)
+        open: arg_vec2(args, "leafOn", [0.0f32, 0.0f32])
+        shed: arg_vec2(args, "leafOff", [0.0f32, 0.0f32])
+        flower: arg_vec2(args, "flower", [0.0f32, 0.0f32])
+        stages: arg_vec4(args, "sizeAtQuarters", [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        summer: arg_vec3(args, "summerColor", [0.0f32, 0.0f32, 0.0f32])
+        autumn: arg_vec3(args, "fallColor", [0.0f32, 0.0f32, 0.0f32])
+    }
+    let accepted = false
+    if traits.is_valid() {
+        let current = match s.book.view().get(slot) {
+            .Some(t) => t
+            .None => Traits.empty()
+        }
+        let unique = !s.book.view().has_species_in_other_slot(slot, traits.species)
+        if unique && (current.species == 0u32 || (current.species == traits.species && current.guild == traits.guild)) {
+            let entry_copy = SpeciesBookEntry { slot, traits: traits.clone_val() }
+            let own = s.book.edit()
+            own[0u64].insert(slot, move traits)
+            if s.dirty < 1u32 { s.dirty = 1u32 }
+            accepted = true
+        }
+    }
+    let o = JObj.new()
+    o.put("accepted", jbool(accepted))
+    o.put("effectiveTick", ju32(eff_tick))
+    o.build()
+}
+
+priv fn VegetationState.cmd_remove(mut s: VegetationState, args: std.json.Value, eff_tick: u32) -> std.json.Value {
+    let plot_id: str = match jget(args, "plot") {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    let event = arg_u32(args, "event", 0u32)
+    let mr0 = s.config.view().budgets.max_retired.to_u64()
+    let max_retired = if mr0 < MAX_RETIRED { mr0 } else { MAX_RETIRED }
+    let ok = false
+    let stamp = eff_tick
+    let stable: u32 = 0u32
+
+    if event != 0u32 && !plot_id.is_empty() {
+        let found_idx: i64 = -1i64
+        for i in 0u64..s.plants.len() {
+            if s.plants[i].entity_id == plot_id {
+                found_idx = i.to_i64()
+                break
+            }
+        }
+        if found_idx >= 0i64 {
+            let ui = found_idx.to_u64()
+            stable = s.plants[ui].stable
+            let ret_idx: i64 = -1i64
+            for ri in 0u64..s.retired.len() {
+                if s.retired[ri][0u64] == stable || s.retired[ri][1u64] == event {
+                    ret_idx = ri.to_i64()
+                    break
+                }
+            }
+            if ret_idx >= 0i64 {
+                let row = s.retired[ret_idx.to_u64()]
+                ok = row[0u64] == stable && row[1u64] == event
+                stamp = row[2u64]
+            } else if s.retired.len() < max_retired {
+                s.retired.push([stable, event, stamp])
+                let p = s.plants[ui].clone_val()
+                if p.species != 0u32 {
+                    s.losses = s.losses.saturating_add(1u32)
+                }
+                p.lose(1.0f32)
+                p.removed = event
+                p.seed = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                s.plants[ui] = move p
+                if s.dirty < 1u32 { s.dirty = 1u32 }
+                s.edits = s.edits.saturating_add(1u32)
+                ok = true
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("accepted", jbool(ok))
+    o.put("stable", ju32(stable))
+    o.put("effectiveTick", ju32(stamp))
+    o.put("event", ju32(event))
+    o.build()
+}
+
+priv fn VegetationState.cmd_airflow(mut s: VegetationState, args: std.json.Value, eff_tick: u32) -> std.json.Value {
+    let enabled = match jget(args, "enabled") {
+        .Some(.Bool { value }) => value
+        _ => false
+    }
+    let source = arg_u32(args, "sourceTick", 0u32)
+    let mean = arg_vec3(args, "mean", [0.0f32, 0.0f32, 0.0f32])
+    let gust = arg_vec3(args, "gust", [0.0f32, 0.0f32, 0.0f32])
+    let response = arg_u32(args, "responseTicks", 0u32)
+
+    let valid_vecs = valid_vec3(mean, -256.0f32, 256.0f32)
+        && valid_vec3(gust, -256.0f32, 256.0f32)
+        && response <= 3600u32
+    let ok = valid_vecs && (!enabled || (source <= s.tick && (!s.climate.wind.enabled || source >= s.climate.wind.source)))
+    if ok {
+        s.climate.wind.received = eff_tick
+        s.climate.wind.source = source
+        s.climate.wind.enabled = enabled
+        s.climate.wind.mean = mean
+        s.climate.wind.gust = gust
+        s.climate.wind.response = response
+    }
+    let o = JObj.new()
+    o.put("accepted", jbool(ok))
+    o.build()
+}
+
+priv fn VegetationState.cmd_climate(mut s: VegetationState, args: std.json.Value) -> std.json.Value {
+    let mean = arg_f32(args, "mean", s.climate.mean)
+    let amplitude = arg_f32(args, "amplitude", s.climate.amplitude)
+    let rain = arg_f32(args, "rain", s.climate.rain)
+    let water_table = arg_f32(args, "waterTable", s.climate.water)
+    let solar = arg_f32(args, "solar", s.climate.solar)
+    let weather = arg_f32(args, "weather", s.climate.coupling)
+
+    let valid = valid_range(mean, -60.0f32, 60.0f32)
+        && valid_range(amplitude, 0.0f32, 50.0f32)
+        && valid_range(rain, 0.0f32, 100.0f32)
+        && valid_range(water_table, -10_000.0f32, 10_000.0f32)
+        && valid_range(solar, 0.0f32, 2.0f32)
+        && valid_range(weather, 0.0f32, 1.0f32)
+    let o = JObj.new()
+    if !valid {
+        o.put("accepted", jbool(false))
+        return o.build()
+    }
+    s.climate.mean = mean
+    s.climate.amplitude = amplitude
+    s.climate.rain = rain
+    s.climate.water = water_table
+    s.climate.solar = solar
+    s.climate.coupling = weather
+    if s.dirty < 1u32 { s.dirty = 1u32 }
+    o.put("accepted", jbool(true))
+    o.build()
+}
+
+priv fn VegetationState.cmd_calendar(mut s: VegetationState, args: std.json.Value, eff_tick: u32) -> std.json.Value {
+    let day = arg_u32(args, "day", s.day)
+    let interval = arg_u32(args, "interval", s.interval)
+    let days = arg_u32(args, "days", s.days)
+    let o = JObj.new()
+    if day > 364u32 || interval < 1u32 || interval > 3600u32 || days > 7u32 {
+        o.put("accepted", jbool(false))
+        o.put("effectiveTick", ju32(eff_tick))
+        return o.build()
+    }
+    s.day = day
+    s.interval = interval
+    s.days = days
+    s.dirty = 2u32
+    o.put("accepted", jbool(true))
+    o.put("effectiveTick", ju32(eff_tick))
+    o.build()
+}
+
+priv fn VegetationState.cmd_area_edit(
+    mut s: VegetationState,
+    args: std.json.Value,
+    sow: bool,
+    eff_tick: u32,
+) -> std.json.Value fails { VegError } {
+    let center = arg_vec2(args, "center", [0.0f32, 0.0f32])
+    let radius = arg_f32(args, "radius", 0.01f32)
+    let amount = arg_f32(args, "amount", 0.0f32)
+    let guild = arg_u32(args, "guild", 1u32)
+
+    if !valid_vec2(center, -10_000.0f32, 10_000.0f32)
+        || !valid_range(radius, 0.01f32, 10_000.0f32)
+        || !valid_range(amount, 0.0f32, 1.0f32)
+        || (sow && (guild < 1u32 || guild > 4u32))
+    {
+        fail veg_err("invalid area edit arguments")
+    }
+
+    let affected: u32 = 0u32
+    let stable: [u32; 16] = [0u32; 16]
+    let r2 = radius * radius
+    for i in 0u64..s.plants.len() {
+        let p = s.plants[i].clone_val()
+        let dx = center[0u64] - p.x
+        let dz = center[1u64] - p.z
+        let falloff = unit(2.0f32 - 2.0f32 * (dx * dx + dz * dz) / r2)
+        if falloff <= 0.0f32 || amount == 0.0f32 || p.removed != 0u32 { continue }
+        let dose = falloff * amount
+        if sow {
+            let k = guild.to_u64() - 1u64
+            p.seed[k] = unit(p.seed[k] + dose)
+        } else {
+            if p.species == 0u32 { continue }
+            p.lose(dose)
+            for k in 0u64..4u64 {
+                p.seed[k] = p.seed[k] * (1.0f32 - 0.5f32 * dose)
+            }
+            if p.species == 0u32 {
+                s.losses = s.losses.saturating_add(1u32)
+            }
+        }
+        if affected < 16u32 {
+            stable[affected.to_u64()] = p.stable
+        }
+        affected += 1u32
+        s.plants[i] = move p
+    }
+    s.edits = s.edits.saturating_add(1u32)
+    if s.dirty < 1u32 { s.dirty = 1u32 }
+    let o = JObj.new()
+    o.put("affected", ju32(affected))
+    o.put("effectiveTick", ju32(eff_tick))
+    o.put("ids", ju32_list(stable))
+    o.put("truncated", jbool(affected > 16u32))
+    o.build()
+}
+
+priv fn VegetationState.cmd_trample(mut s: VegetationState, args: std.json.Value, tick: u32) -> std.json.Value {
+    let pt_fallback = arg_vec2(args, "point", [0.0f32, 0.0f32])
+    let to = arg_vec2(args, "to", pt_fallback)
+    let from = arg_vec2(args, "from", to)
+    let radius = arg_f32(args, "radius", 0.6f32)
+    let strength = arg_f32(args, "strength", 1.0f32)
+    let heading = arg_vec2(args, "heading", [0.0f32, 1.0f32])
+
+    let o = JObj.new()
+    if !valid_vec2(from, -10_000.0f32, 10_000.0f32)
+        || !valid_vec2(to, -10_000.0f32, 10_000.0f32)
+        || !valid_range(radius, 0.01f32, 32.0f32)
+        || !valid_range(strength, 0.0f32, 1.0f32)
+    {
+        o.put("accepted", jbool(false))
+        o.put("activeContacts", ju64(s.contacts.len()))
+        return o.build()
+    }
+    let raw_max = s.config.view().budgets.max_bend_contacts.to_u64()
+    let max_contacts = if raw_max < MAX_BEND_CONTACTS { raw_max } else { MAX_BEND_CONTACTS }
+    let contact = BendContact {
+        from
+        to
+        radius
+        strength
+        heading: safe_dir_xz(heading)
+        born_tick: tick
+    }
+    s.push_or_merge_contact(contact, max_contacts)
+    s.rebuild_gpu_bend_sources()
+    o.put("accepted", jbool(true))
+    o.put("activeContacts", ju64(s.contacts.len()))
+    o.build()
+}
+
+pub fn VegetationState.query_page(s: VegetationState, args: std.json.Value) -> std.json.Value {
+    let raw_off = arg_u32(args, "offset", 0u32)
+    let offset = if raw_off.to_u64() < ECO_MAX { raw_off } else { ECO_MAX.to_u32() }
+    let total = s.plants.len().to_u32()
+    let start = if total < offset { total } else { offset }
+    let end_cand = start + 32u32
+    let end = if total < end_cand { total } else { end_cand }
+
+    let plots = Vec.with_capacity<std.json.Value>(32u64)
+    for _ in 0u64..32u64 { plots.push(jnull()) }
+    let stable: [u32; 32] = [0u32; 32]
+    let species: [u32; 32] = [0u32; 32]
+    let removed: [bool; 32] = [false; 32]
+    let age_days: [u32; 32] = [0u32; 32]
+    let size: [f32; 32] = [0.0f32; 32]
+    let leaves: [f32; 32] = [0.0f32; 32]
+    let flowering: [f32; 32] = [0.0f32; 32]
+    let health: [f32; 32] = [0.0f32; 32]
+    let tint_items = Vec.with_capacity<std.json.Value>(32u64)
+    for _ in 0u64..32u64 { tint_items.push(jvec3([0.0f32, 0.0f32, 0.0f32])) }
+
+    let idx: u64 = 0u64
+    let pi: u64 = start.to_u64()
+    while pi < end.to_u64() {
+        let p = s.plants[pi]
+        plots[idx] = jstr(p.entity_id)
+        stable[idx] = p.stable
+        species[idx] = p.public_species(s.book.view())
+        removed[idx] = p.removed != 0u32
+        age_days[idx] = p.age
+        size[idx] = p.size
+        leaves[idx] = p.leaves
+        flowering[idx] = p.flowering
+        health[idx] = p.health
+        tint_items[idx] = jvec3(p.tint(s.day, s.book.view()))
+        idx += 1u64
+        pi += 1u64
+    }
+
+    let o = JObj.new()
+    o.put("tick", ju32(s.tick))
+    o.put("total", ju32(total))
+    o.put("count", ju32(end - start))
+    o.put("next", ju32(end))
+    o.put("plots", jlist(move plots))
+    o.put("stable", ju32_list(stable))
+    o.put("species", ju32_list(species))
+    o.put("removed", jbool_list(removed))
+    o.put("ageDays", ju32_list(age_days))
+    o.put("size", jf32_list(size))
+    o.put("leaves", jf32_list(leaves))
+    o.put("flowering", jf32_list(flowering))
+    o.put("health", jf32_list(health))
+    o.put("tint", jlist(move tint_items))
+    o.build()
+}

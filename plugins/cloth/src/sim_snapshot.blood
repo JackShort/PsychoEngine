@@ -1,0 +1,683 @@
+/// The saved form of a `ClothState`.
+namespace pe_cloth
+
+// ============================================================================
+// Canonical Little-Endian Binary Snapshot / Restore (`b"PECL"`, v2)
+// ============================================================================
+
+priv struct SnapWriter {
+    pub bytes: Vec<u8>
+}
+
+priv fn SnapWriter.new() -> SnapWriter {
+    SnapWriter { bytes: Vec.with_capacity<u8>(4096u64) }
+}
+
+priv fn SnapWriter.put_bytes(mut w: SnapWriter, bs: [u8]) {
+    for i in 0u64..bs.len() { w.bytes.push(bs[i]) }
+}
+
+priv fn SnapWriter.put_bool(mut w: SnapWriter, v: bool) { w.bytes.push(if v { 1u8 } else { 0u8 }) }
+
+priv fn SnapWriter.put_u32(mut w: SnapWriter, v: u32) {
+    w.bytes.push((v & 0xffu32).to_u8())
+    w.bytes.push(((v >> 8u32) & 0xffu32).to_u8())
+    w.bytes.push(((v >> 16u32) & 0xffu32).to_u8())
+    w.bytes.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn SnapWriter.put_f32(mut w: SnapWriter, v: f32) {
+    w.put_u32(std.f32.to_bits(norm_zero(v)))
+}
+
+priv fn SnapWriter.put_vec3(mut w: SnapWriter, v: pe_math.Vec3) {
+    w.put_f32(v.x)
+    w.put_f32(v.y)
+    w.put_f32(v.z)
+}
+
+priv fn SnapWriter.put_f32s(mut w: SnapWriter, xs: [f32]) {
+    for i in 0u64..xs.len() { w.put_f32(xs[i]) }
+}
+
+priv fn SnapWriter.put_str(mut w: SnapWriter, s: str) {
+    let bs: [u8] = s
+    w.put_u32(bs.len().to_u32())
+    w.put_bytes(bs)
+}
+
+priv fn SnapWriter.put_opt_str(mut w: SnapWriter, s: Option<str>) {
+    match s {
+        .Some(v) => { w.put_bool(true); w.put_str(v) }
+        .None => w.put_bool(false)
+    }
+}
+
+priv fn SnapWriter.put_metrics(mut w: SnapWriter, m: Metrics) {
+    w.put_vec3(m.air)
+    w.put_vec3(m.reaction)
+    w.put_vec3(m.torque)
+    w.put_vec3(m.center)
+    w.put_vec3(m.wind)
+    w.put_f32s(m.strain[0u64..3u64])
+    w.put_f32(m.tension)
+    w.put_f32(m.opening)
+    w.put_f32(m.area)
+    w.put_f32(m.pascals)
+    w.put_f32(m.depth)
+    w.put_f32(m.kinetic)
+    w.put_f32(m.speed)
+    w.put_u32(m.fixed)
+    w.put_u32(m.contacts)
+    w.put_u32(m.transferred)
+    w.put_vec3(m.requested)
+    w.put_u32(m.clipped)
+}
+
+priv fn SnapWriter.put_flow(mut w: SnapWriter, f: Flow) {
+    w.put_bool(f.active)
+    w.put_bool(f.pending)
+    w.put_u32(f.source_tick)
+    w.put_u32(f.received_tick)
+    w.put_u32(f.response)
+    w.put_vec3(f.mean)
+    w.put_vec3(f.gust)
+}
+
+priv fn SnapWriter.put_tracked(mut w: SnapWriter, t: Tracked) {
+    w.put_opt_str(t.id)
+    w.put_vec3(t.center)
+    w.put_f32s(t.rotation[0u64..4u64])
+}
+
+priv struct SnapReader {
+    pub data: [u8]
+    pub pos: u64
+}
+
+priv fn SnapReader.new(data: [u8]) -> SnapReader {
+    SnapReader { data, pos: 0u64 }
+}
+
+priv fn SnapReader.remaining(r: SnapReader) -> u64 {
+    if r.data.len() > r.pos { r.data.len() - r.pos } else { 0u64 }
+}
+
+priv fn SnapReader.take(mut r: SnapReader, n: u64) -> [u8] fails { pe_plugin.PluginError } {
+    if n > r.remaining() {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "truncated cloth snapshot" }
+    }
+    let start = r.pos
+    r.pos = r.pos + n
+    r.data[start..r.pos]
+}
+
+priv fn SnapReader.u8(mut r: SnapReader) -> u8 fails { pe_plugin.PluginError } {
+    let b = r.take(1u64)?
+    b[0u64]
+}
+
+priv fn SnapReader.bool(mut r: SnapReader) -> bool fails { pe_plugin.PluginError } {
+    let v = r.u8()?
+    if v == 0u8 { return false }
+    if v == 1u8 { return true }
+    fail pe_plugin.PluginError.RestoreFailed { reason: "invalid bool byte in cloth snapshot" }
+}
+
+priv fn SnapReader.u32(mut r: SnapReader) -> u32 fails { pe_plugin.PluginError } {
+    let b = r.take(4u64)?
+    b[0u64].to_u32()
+        | (b[1u64].to_u32() << 8u32)
+        | (b[2u64].to_u32() << 16u32)
+        | (b[3u64].to_u32() << 24u32)
+}
+
+priv fn SnapReader.f32(mut r: SnapReader) -> f32 fails { pe_plugin.PluginError } {
+    let v = std.f32.from_bits(r.u32()?)
+    if !std.f32.is_finite(v) {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "non-finite float in cloth snapshot" }
+    }
+    norm_zero(v)
+}
+
+priv fn SnapReader.vec3(mut r: SnapReader) -> pe_math.Vec3 fails { pe_plugin.PluginError } {
+    let x = r.f32()?
+    let y = r.f32()?
+    let z = r.f32()?
+    pe_math.Vec3.new(x, y, z)
+}
+
+priv fn SnapReader.string(mut r: SnapReader, max_len: u64) -> str fails { pe_plugin.PluginError } {
+    let len = r.u32()?.to_u64()
+    if len > max_len {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "string exceeds limit in cloth snapshot" }
+    }
+    let bytes = r.take(len)?
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn SnapReader.opt_str(mut r: SnapReader, max_len: u64) -> Option<str> fails { pe_plugin.PluginError } {
+    if r.bool()? { .Some(r.string(max_len)?) } else { .None }
+}
+
+priv fn SnapReader.metrics(mut r: SnapReader) -> Metrics fails { pe_plugin.PluginError } {
+    let air = r.vec3()?
+    let reaction = r.vec3()?
+    let torque = r.vec3()?
+    let center = r.vec3()?
+    let wind = r.vec3()?
+    let s0 = r.f32()?; let s1 = r.f32()?; let s2 = r.f32()?
+    let tension = r.f32()?
+    let opening = r.f32()?
+    let area = r.f32()?
+    let pascals = r.f32()?
+    let depth = r.f32()?
+    let kinetic = r.f32()?
+    let speed = r.f32()?
+    let fixed = r.u32()?
+    let contacts = r.u32()?
+    let transferred = r.u32()?
+    let requested = r.vec3()?
+    let clipped = r.u32()?
+    Metrics {
+        air, reaction, torque, center, wind, strain: [s0, s1, s2],
+        tension, opening, area, pascals, depth, kinetic, speed,
+        fixed, contacts, transferred, requested, clipped,
+    }
+}
+
+priv fn SnapReader.flow(mut r: SnapReader) -> Flow fails { pe_plugin.PluginError } {
+    let active = r.bool()?
+    let pending = r.bool()?
+    let source_tick = r.u32()?
+    let received_tick = r.u32()?
+    let response = r.u32()?
+    let mean = r.vec3()?
+    let gust = r.vec3()?
+    Flow { active, pending, source_tick, received_tick, response, mean, gust }
+}
+
+priv fn SnapReader.tracked(mut r: SnapReader) -> Tracked fails { pe_plugin.PluginError } {
+    let id = r.opt_str(256u64)?
+    let center = r.vec3()?
+    let r0 = r.f32()?; let r1 = r.f32()?; let r2 = r.f32()?; let r3 = r.f32()?
+    Tracked { id, center, rotation: [r0, r1, r2, r3] }
+}
+
+impl pe_plugin.PluginState for ClothState {
+    fn snapshot(s: ClothState) -> Vec<u8> {
+        let w = SnapWriter.new()
+        w.put_bytes(SNAPSHOT_MAGIC[0u64..4u64])
+        w.put_u32(SNAPSHOT_VERSION)
+        w.put_u32(s.tick)
+        w.put_u32(s.seed)
+
+        // Config as exact serde_json-compatible JSON (struct field order, -0.0 -> 0)
+        let cfg_str = jencode_ordered(s.config.view().to_json_norm0())
+        let cfg_bytes: [u8] = cfg_str
+        w.put_u32(cfg_bytes.len().to_u32())
+        w.put_bytes(cfg_bytes)
+
+        // Panels (SortedMap canonical lexicographical order)
+        w.put_u32(s.panels.len().to_u32())
+        for i in 0u64..s.panels.len() {
+            if s.panels.key_at(i) is .Some(id) && s.panels.val_at_view(i) is .Some(p) {
+                w.put_str(id)
+                w.put_u32(p.tick)
+                w.put_u32(p.broken)
+                w.put_u32(p.pins)
+                w.put_vec3(p.origin)
+                w.put_f32s(p.pattern[0u64..8u64])
+                for k in 0u64..PAT_N { w.put_vec3(p.x[k]) }
+                for k in 0u64..PAT_N { w.put_vec3(p.v[k]) }
+                w.put_f32s(p.rest[0u64..PAT_EDGES])
+                w.put_metrics(p.m)
+                w.put_flow(p.flow)
+            }
+        }
+
+        // Sheets (SortedMap canonical lexicographical order)
+        w.put_u32(s.sheets.len().to_u32())
+        for i in 0u64..s.sheets.len() {
+            if s.sheets.key_at(i) is .Some(id) && s.sheets.val_at_view(i) is .Some(sh) {
+                w.put_str(id)
+                w.put_u32(sh.tick)
+                w.put_u32(sh.topology)
+                w.put_u32(sh.binding)
+                w.put_bool(sh.active)
+                w.put_bool(sh.authority)
+                w.put_u32(sh.quality)
+                w.put_u32(sh.substeps)
+                w.put_u32(sh.iterations)
+                w.put_u32(sh.n)
+                w.put_u32(sh.triangles)
+                w.put_u32(sh.constraints)
+                w.put_u32(sh.rv)
+                w.put_u32(sh.rf)
+                w.put_u32(sh.limit)
+                w.put_u32(sh.seams)
+                w.put_u32(sh.mounts)
+                w.put_u32(sh.broken)
+                w.put_u32(sh.events)
+                w.put_bool(sh.restart)
+                w.put_vec3(sh.origin)
+                w.put_vec3(sh.rebase)
+                w.put_u32(sh.packet_bytes)
+                let n = if sh.n.to_u64() < sh.x.len() { sh.n.to_u64() } else { sh.x.len() }
+                for k in 0u64..n {
+                    w.put_vec3(sh.x[k])
+                    w.put_vec3(sh.v[k])
+                    w.put_vec3(sh.target[k])
+                    w.put_u32(sh.pinned[k])
+                    w.put_f32(sh.strain[k])
+                    w.put_f32(sh.masses[k])
+                    w.put_f32(sh.depth[k])
+                }
+                let mounts = if sh.mounts.to_u64() < sh.bind.len() { sh.mounts.to_u64() } else { sh.bind.len() }
+                for k in 0u64..mounts {
+                    let a = sh.bind[k]
+                    w.put_u32(a.id)
+                    w.put_bool(a.attached)
+                    w.put_bool(a.automatic)
+                    w.put_str(a.body)
+                    w.put_u32(a.mode)
+                    w.put_u32(a.space)
+                    w.put_bool(a.relocated)
+                    w.put_vec3(a.point)
+                    w.put_f32(a.strength)
+                    w.put_f32(a.distance)
+                    w.put_f32(a.compliance)
+                    w.put_vec3(a.reaction)
+                    w.put_vec3(a.torque)
+                    w.put_vec3(a.application)
+                    w.put_f32(a.error)
+                    w.put_u32(a.count)
+                    w.put_bool(a.submitted)
+                    w.put_bool(a.queued)
+                    w.put_f32(a.scale)
+                }
+                let seams = if sh.seams.to_u64() < sh.weld.len() { sh.seams.to_u64() } else { sh.weld.len() }
+                for k in 0u64..seams {
+                    let st = sh.weld[k]
+                    w.put_u32(st.id)
+                    w.put_u32(st.segment)
+                    w.put_u32(st.at)
+                    w.put_u32(st.cause)
+                    w.put_u32(st.over)
+                    w.put_u32(st.duration)
+                    w.put_f32(st.tension)
+                    w.put_f32(st.gap)
+                    w.put_u32(st.a)
+                    w.put_u32(st.b)
+                }
+                let ev = if sh.events.to_u64() < sh.history.len() { sh.events.to_u64() } else { sh.history.len() }
+                for k in 0u64..ev { w.put_u32(sh.history[k]) }
+                w.put_tracked(sh.previous0)
+                w.put_tracked(sh.previous1)
+                w.put_tracked(sh.previous2)
+                w.put_u32(sh.edits.len().to_u32())
+                for k in 0u64..sh.edits.len() {
+                    let ed = sh.edits[k]
+                    w.put_u32(ed.region_id)
+                    w.put_u32(ed.property)
+                    w.put_f32(ed.value)
+                }
+                w.put_metrics(sh.m)
+                w.put_flow(sh.flow)
+                let st = sh.stats
+                w.put_u32(st.contacts)
+                w.put_u32(st.checks)
+                w.put_u32(st.self_hits)
+                w.put_u32(st.sweeps)
+                w.put_f32(st.residual)
+                w.put_u32(st.exhausted)
+                w.put_u32(st.clipped)
+                w.put_f32(st.mass)
+                w.put_f32(st.pin_error)
+                w.put_u32(st.samples)
+                w.put_u32(st.teleported)
+                w.put_u32(st.work)
+                w.put_u32(st.panels)
+                w.put_u32(st.limiting)
+                w.put_u32(st.rejections)
+                w.put_u32(st.first_rejected)
+                w.put_u32(st.initial_tests)
+                w.put_u32(st.initial_overlaps)
+                w.put_f32(st.initial_depth)
+                w.put_u32(st.coupled_hits)
+            }
+        }
+
+        // Garment history (sorted by slot)
+        w.put_u32(s.garment_history.entries.len().to_u32())
+        for i in 0u64..s.garment_history.entries.len() {
+            w.put_u32(s.garment_history.entries[i].slot.to_u32())
+            w.put_tracked(s.garment_history.entries[i].tracked)
+        }
+
+        // Bone history (sorted by (entity, node))
+        w.put_u32(s.bone_history.entries.len().to_u32())
+        for i in 0u64..s.bone_history.entries.len() {
+            let e = s.bone_history.entries[i]
+            w.put_str(e.entity)
+            w.put_u32(e.node)
+            w.put_u32(e.tick)
+            w.put_f32s(e.mat[0u64..16u64])
+        }
+
+        // Entity mutable record flags
+        w.put_u32(s.entity_records.len().to_u32())
+        for i in 0u64..s.entity_records.len() {
+            if s.entity_records.key_at(i) is .Some(id) && s.entity_records.val_at_view(i) is .Some(rec) {
+                w.put_str(id)
+                let rest = rec.rest.view()
+                let surf_active = match rest.surface { .Some(sf) => sf.active, .None => false }
+                w.put_bool(surf_active)
+                match rec.quality_range {
+                    .Some(qr) => {
+                        w.put_bool(true)
+                        w.put_f32(qr.distance)
+                        w.put_bool(qr.selected)
+                        w.put_bool(qr.at_distance)
+                        w.put_u32(qr.representation)
+                        w.put_u32(qr.refusal)
+                    }
+                    .None => w.put_bool(false)
+                }
+            }
+        }
+
+        // Only a world whose origin has moved emits the trailing 12-byte frame vector.
+        if s.frame.x != 0.0f32 || s.frame.y != 0.0f32 || s.frame.z != 0.0f32 {
+            w.put_vec3(s.frame)
+        }
+        w.bytes
+    }
+
+    fn restore(mut s: ClothState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let r = SnapReader.new(bytes)
+        let magic = r.take(4u64)?
+        if magic[0u64] != SNAPSHOT_MAGIC[0u64]
+            || magic[1u64] != SNAPSHOT_MAGIC[1u64]
+            || magic[2u64] != SNAPSHOT_MAGIC[2u64]
+            || magic[3u64] != SNAPSHOT_MAGIC[3u64]
+        {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid cloth snapshot magic" }
+        }
+        let version = r.u32()?
+        if version != SNAPSHOT_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported cloth snapshot version" }
+        }
+        let tick = r.u32()?
+        let seed = r.u32()?
+
+        let cfg_len = r.u32()?.to_u64()
+        if cfg_len > 64u64 * 1024u64 * 1024u64 || cfg_len > r.remaining() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "cloth snapshot config exceeds limit" }
+        }
+        let cfg_bytes = r.take(cfg_len)?
+        let cfg_str = std.text.from_utf8_lossy(cfg_bytes)
+        let cfg_val = std.json.Value.parse(cfg_str) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid cloth snapshot config JSON" }
+        }
+        let config = ClothConfig.from_json(cfg_val) catch {
+            e => fail pe_plugin.PluginError.RestoreFailed { reason: e.message }
+        }
+        config.validate() catch {
+            e => fail pe_plugin.PluginError.RestoreFailed { reason: e.message }
+        }
+
+        let panel_count = r.u32()?.to_u64()
+        if panel_count > SAFE_MAX_COUNT || panel_count > r.remaining() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "cloth snapshot panel count exceeds limit" }
+        }
+        let panels = pe_codec.SortedMap.new<Panel>()
+        for _ in 0u64..panel_count {
+            let id = r.string(256u64)?
+            let p = Panel.new(id)
+            p.tick = r.u32()?
+            p.broken = r.u32()?
+            p.pins = r.u32()?
+            p.origin = r.vec3()?
+            for k in 0u64..8u64 { p.pattern[k] = r.f32()? }
+            for k in 0u64..PAT_N { p.x[k] = r.vec3()? }
+            for k in 0u64..PAT_N { p.v[k] = r.vec3()? }
+            for k in 0u64..PAT_EDGES { p.rest[k] = r.f32()? }
+            p.m = r.metrics()?
+            p.flow = r.flow()?
+            let _ = panels.insert(id, move p)
+        }
+
+        let sheet_count = r.u32()?.to_u64()
+        if sheet_count > SAFE_MAX_COUNT || sheet_count > r.remaining() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "cloth snapshot sheet count exceeds limit" }
+        }
+        let sheets = pe_codec.SortedMap.new<Sheet>()
+        for _ in 0u64..sheet_count {
+            let id = r.string(256u64)?
+            let sh = Sheet.new(id)
+            sh.tick = r.u32()?
+            sh.topology = r.u32()?
+            sh.binding = r.u32()?
+            sh.active = r.bool()?
+            sh.authority = r.bool()?
+            sh.quality = r.u32()?
+            sh.substeps = r.u32()?
+            sh.iterations = r.u32()?
+            sh.n = r.u32()?
+            sh.triangles = r.u32()?
+            sh.constraints = r.u32()?
+            sh.rv = r.u32()?
+            sh.rf = r.u32()?
+            sh.limit = r.u32()?
+            sh.seams = r.u32()?
+            sh.mounts = r.u32()?
+            sh.broken = r.u32()?
+            sh.events = r.u32()?
+            sh.restart = r.bool()?
+            sh.origin = r.vec3()?
+            sh.rebase = r.vec3()?
+            sh.packet_bytes = r.u32()?
+            let n = sh.n.to_u64()
+            let mounts = sh.mounts.to_u64()
+            let seams = sh.seams.to_u64()
+            let events = sh.events.to_u64()
+            if n > SAFE_MAX_COUNT || mounts > SAFE_MAX_COUNT || seams > SAFE_MAX_COUNT || events > SAFE_MAX_COUNT
+                || n > r.remaining() / 52u64
+                || mounts > r.remaining() / 64u64
+                || seams > r.remaining() / 40u64
+                || events > r.remaining() / 4u64
+            {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "cloth snapshot sheet array bounds exceeded" }
+            }
+            sh.x = Vec.with_capacity<pe_math.Vec3>(n)
+            sh.v = Vec.with_capacity<pe_math.Vec3>(n)
+            sh.target = Vec.with_capacity<pe_math.Vec3>(n)
+            sh.pinned = Vec.with_capacity<u32>(n)
+            sh.strain = Vec.with_capacity<f32>(n)
+            sh.masses = Vec.with_capacity<f32>(n)
+            sh.depth = Vec.with_capacity<f32>(n)
+            for _ in 0u64..n {
+                sh.x.push(r.vec3()?)
+                sh.v.push(r.vec3()?)
+                sh.target.push(r.vec3()?)
+                sh.pinned.push(r.u32()?)
+                sh.strain.push(r.f32()?)
+                sh.masses.push(r.f32()?)
+                sh.depth.push(r.f32()?)
+            }
+            sh.bind = Vec.with_capacity<Attachment>(mounts)
+            for _ in 0u64..mounts {
+                sh.bind.push(Attachment {
+                    id: r.u32()?
+                    attached: r.bool()?
+                    automatic: r.bool()?
+                    body: r.string(256u64)?
+                    mode: r.u32()?
+                    space: r.u32()?
+                    relocated: r.bool()?
+                    point: r.vec3()?
+                    strength: r.f32()?
+                    distance: r.f32()?
+                    compliance: r.f32()?
+                    reaction: r.vec3()?
+                    torque: r.vec3()?
+                    application: r.vec3()?
+                    error: r.f32()?
+                    count: r.u32()?
+                    submitted: r.bool()?
+                    queued: r.bool()?
+                    scale: r.f32()?
+                })
+            }
+            sh.weld = Vec.with_capacity<Stitch>(seams)
+            for _ in 0u64..seams {
+                sh.weld.push(Stitch {
+                    id: r.u32()?
+                    segment: r.u32()?
+                    at: r.u32()?
+                    cause: r.u32()?
+                    over: r.u32()?
+                    duration: r.u32()?
+                    tension: r.f32()?
+                    gap: r.f32()?
+                    a: r.u32()?
+                    b: r.u32()?
+                })
+            }
+            sh.history = Vec.with_capacity<u32>(events)
+            for _ in 0u64..events { sh.history.push(r.u32()?) }
+            sh.previous0 = r.tracked()?
+            sh.previous1 = r.tracked()?
+            sh.previous2 = r.tracked()?
+            let edit_count = r.u32()?.to_u64()
+            if edit_count > SAFE_MAX_COUNT || edit_count > r.remaining() / 12u64 {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "cloth snapshot sheet edits count exceeds limit" }
+            }
+            sh.edits = Vec.with_capacity<Edit>(edit_count)
+            for _ in 0u64..edit_count {
+                sh.edits.push(Edit {
+                    region_id: r.u32()?
+                    property: r.u32()?
+                    value: r.f32()?
+                })
+            }
+            sh.m = r.metrics()?
+            sh.flow = r.flow()?
+            sh.stats = Measured {
+                contacts: r.u32()?
+                checks: r.u32()?
+                self_hits: r.u32()?
+                sweeps: r.u32()?
+                residual: r.f32()?
+                exhausted: r.u32()?
+                clipped: r.u32()?
+                mass: r.f32()?
+                pin_error: r.f32()?
+                samples: r.u32()?
+                teleported: r.u32()?
+                work: r.u32()?
+                panels: r.u32()?
+                limiting: r.u32()?
+                rejections: r.u32()?
+                first_rejected: r.u32()?
+                initial_tests: r.u32()?
+                initial_overlaps: r.u32()?
+                initial_depth: r.f32()?
+                coupled_hits: r.u32()?
+            }
+            let _ = sheets.insert(id, move sh)
+        }
+
+        let gh_count = r.u32()?.to_u64()
+        if gh_count > SAFE_MAX_COUNT || gh_count > r.remaining() / 4u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "cloth snapshot garment history count exceeds limit" }
+        }
+        let garment_history = GarmentHistory.new()
+        for _ in 0u64..gh_count {
+            let slot = r.u32()?.to_u64()
+            let tr = r.tracked()?
+            garment_history.insert(slot, move tr)
+        }
+
+        let bh_count = r.u32()?.to_u64()
+        if bh_count > SAFE_MAX_COUNT || bh_count > r.remaining() / 64u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "cloth snapshot bone history count exceeds limit" }
+        }
+        let bone_history = BoneHistory.new()
+        for _ in 0u64..bh_count {
+            let ent = r.string(256u64)?
+            let node = r.u32()?
+            let t = r.u32()?
+            let mat = [0.0f32; 16]
+            for k in 0u64..16u64 { mat[k] = r.f32()? }
+            bone_history.insert_raw(ent, node, t, mat)
+        }
+
+        let rec_count = r.u32()?.to_u64()
+        if rec_count > SAFE_MAX_COUNT || rec_count > r.remaining() / 4u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "cloth snapshot entity records count exceeds limit" }
+        }
+        let rec_ids = Vec.with_capacity<str>(rec_count)
+        let rec_act = Vec.with_capacity<bool>(rec_count)
+        let rec_has_qr = Vec.with_capacity<bool>(rec_count)
+        let rec_qr_dist = Vec.with_capacity<f32>(rec_count)
+        let rec_qr_sel = Vec.with_capacity<bool>(rec_count)
+        let rec_qr_at = Vec.with_capacity<bool>(rec_count)
+        let rec_qr_rep = Vec.with_capacity<u32>(rec_count)
+        let rec_qr_ref = Vec.with_capacity<u32>(rec_count)
+        for _ in 0u64..rec_count {
+            rec_ids.push(r.string(256u64)?)
+            rec_act.push(r.bool()?)
+            let has_qr = r.bool()?
+            rec_has_qr.push(has_qr)
+            if has_qr {
+                rec_qr_dist.push(r.f32()?)
+                rec_qr_sel.push(r.bool()?)
+                rec_qr_at.push(r.bool()?)
+                rec_qr_rep.push(r.u32()?)
+                rec_qr_ref.push(r.u32()?)
+            } else {
+                rec_qr_dist.push(0.0f32)
+                rec_qr_sel.push(false)
+                rec_qr_at.push(false)
+                rec_qr_rep.push(0u32)
+                rec_qr_ref.push(0u32)
+            }
+        }
+
+        let frame = if r.pos == bytes.len() { pe_math.Vec3.zero() } else { r.vec3()? }
+        if r.pos != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in cloth snapshot" }
+        }
+
+        s.tick = tick
+        s.seed = seed
+        s.config = std.Cow.new(move config)
+        s.panels = move panels
+        s.sheets = move sheets
+        s.garment_history = move garment_history
+        s.bone_history = move bone_history
+        s.frame = frame
+        for i in 0u64..rec_count {
+            let id = rec_ids[i]
+            if s.entity_records.remove(id) is .Some(rec) {
+                let _ = rec.set_active(rec_act[i])
+                if rec_has_qr[i] {
+                    if rec.quality_range is .Some(qr_v) {
+                        let qr = qr_v.clone_comp()
+                        qr.distance = rec_qr_dist[i]
+                        qr.selected = rec_qr_sel[i]
+                        qr.at_distance = rec_qr_at[i]
+                        qr.representation = rec_qr_rep[i]
+                        qr.refusal = rec_qr_ref[i]
+                        rec.quality_range = .Some(move qr)
+                    }
+                }
+                let _ = s.entity_records.insert(id.clone(), move rec)
+            }
+        }
+        s.rebuild_derived()
+        s.sync_world_anchor()
+    }
+}

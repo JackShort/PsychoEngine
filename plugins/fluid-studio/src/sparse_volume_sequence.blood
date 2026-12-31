@@ -1,0 +1,547 @@
+/// A sequence of sparse volumes, and the bricks that stay in memory.
+namespace pe_fluid_studio
+
+// ============================================================================
+// Streaming Temporal Keyframe Animation + O(1) LRU Resident Brick Pool
+// ============================================================================
+
+/// Compressed delta keyframe storing only bricks that changed vs the previous frame.
+pub struct SvtDeltaFrame {
+    pub frame_index: u32
+    pub time: f32
+    pub cell: f32
+    pub origin: [f32; 3]
+    pub channel_mask: u32
+    pub quant_mode: u32
+    pub min_brick: [i32; 3]
+    pub brick_dims: [u32; 3]
+    pub ops: Vec<SvtDeltaOp>
+    pub payloads: Vec<Vec<u8>>
+    pub reused_bricks: u32
+    pub updated_bricks: u32
+    pub removed_bricks: u32
+    /// Fast coordinate -> `(source_frame_idx, payload_idx)` index resolved at ingest for O(1) streaming!
+    pub brick_map: SvtBrickHash
+    pub brick_source_frame: Vec<u32>
+    pub brick_payload_idx: Vec<u32>
+    pub brick_places: Vec<[i32; 3]>
+}
+
+/// Streaming temporal SVT sequence with frame-to-frame delta brick deduplication.
+pub struct SparseVolumeSequence {
+    pub fps: f32
+    pub frames: Vec<SvtDeltaFrame>
+    pub total_payload_bytes: u64
+    pub raw_svt1_bytes: u64
+    pub total_reused_bricks: u64
+    pub total_stored_bricks: u64
+}
+
+pub fn SparseVolumeSequence.new(fps: f32) -> SparseVolumeSequence {
+    SparseVolumeSequence {
+        fps: if fps > 0.0f32 { fps } else { 24.0f32 }
+        frames: Vec.new<SvtDeltaFrame>()
+        total_payload_bytes: 0u64
+        raw_svt1_bytes: 0u64
+        total_reused_bricks: 0u64
+        total_stored_bricks: 0u64
+    }
+}
+
+/// Appends a keyframe to the sequence, deduplicating unchanged bricks against the previous frame
+/// by 64-bit content hash (zero voxel bytes stored for unchanged bricks!).
+@deterministic
+pub fn SparseVolumeSequence.push_frame(mut seq: SparseVolumeSequence, sv: SparseVolume) {
+    let fidx = seq.frames.len().to_u32()
+    let raw_bytes = sv.encode_svt1().len()
+    seq.raw_svt1_bytes += raw_bytes
+
+    let ops = Vec.new<SvtDeltaOp>()
+    let payloads = Vec.new<Vec<u8>>()
+    let brick_map = SvtBrickHash.with_capacity(sv.bricks.len())
+    let brick_source_frame = Vec.with_capacity<u32>(sv.bricks.len())
+    let brick_payload_idx = Vec.with_capacity<u32>(sv.bricks.len())
+    let brick_places = Vec.with_capacity<[i32; 3]>(sv.bricks.len())
+
+    let reused: u32 = 0u32
+    let updated: u32 = 0u32
+    let removed: u32 = 0u32
+
+    // Encode all candidate changed bricks (parallelizable on SimPool!)
+    let nb = sv.bricks.len()
+    let reuse_flags = Vec.filled<bool>(nb, false)
+    let reuse_src_frame = Vec.filled<u32>(nb, fidx)
+    let reuse_src_pay = Vec.filled<u32>(nb, 0u32)
+
+    if fidx > 0u32 {
+        let prev_i = (fidx - 1u32).to_u64()
+        let prev_frame = seq.frames[prev_i]
+        for bi in 0u64..nb {
+            let p = sv.bricks[bi].meta.place
+            let ch = sv.bricks[bi].meta.content_hash
+            if prev_frame.brick_map.get(p) is .Some(prev_entry) {
+                let prev_op_hash = prev_frame.ops[prev_entry.to_u64()].content_hash
+                if prev_op_hash == ch {
+                    reuse_flags[bi] = true
+                    reuse_src_frame[bi] = prev_frame.brick_source_frame[prev_entry.to_u64()]
+                    reuse_src_pay[bi] = prev_frame.brick_payload_idx[prev_entry.to_u64()]
+                }
+            }
+        }
+        // Record bricks that vanished since previous frame
+        for pi in 0u64..prev_frame.brick_places.len() {
+            let pp = prev_frame.brick_places[pi]
+            if sv.brick_hash.get(pp) is .None {
+                ops.push(SvtDeltaOp {
+                    op: SVT_DELTA_REMOVE, pad0: 0u8, pad1: 0u16, place: pp, payload_index: 0u32, content_hash: 0u64
+                })
+                removed += 1u32
+            }
+        }
+    }
+
+    // Parallel compress all updated/new bricks with SimPool
+    let comp_slots = Vec.with_capacity<Vec<u8>>(nb)
+    for _ in 0u64..nb { comp_slots.push(Vec.new<u8>()) }
+    if nb >= SVT_PAR_THRESHOLD && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Vec<u8>>(
+            mut comp_slots.items.slice_mut(0u64, nb),
+            1u64,
+            |bi: u64, mut slot: [Vec<u8>]| {
+                if !reuse_flags[bi] {
+                    slot[0u64] = encode_brick_bytes(sv.bricks[bi])
+                }
+            },
+        )
+    } else {
+        for bi in 0u64..nb {
+            if !reuse_flags[bi] {
+                comp_slots[bi] = encode_brick_bytes(sv.bricks[bi])
+            }
+        }
+    }
+
+    let op_start = ops.len()
+    for bi in 0u64..nb {
+        let p = sv.bricks[bi].meta.place
+        let ch = sv.bricks[bi].meta.content_hash
+        let entry_idx = brick_places.len().to_u32()
+        brick_places.push(p)
+        brick_map.insert(p, entry_idx)
+
+        if reuse_flags[bi] {
+            brick_source_frame.push(reuse_src_frame[bi])
+            brick_payload_idx.push(reuse_src_pay[bi])
+            ops.push(SvtDeltaOp {
+                op: SVT_DELTA_REUSE, pad0: 0u8, pad1: 0u16, place: p,
+                payload_index: reuse_src_pay[bi], content_hash: ch
+            })
+            reused += 1u32
+            seq.total_reused_bricks += 1u64
+        } else {
+            let pay = std.mem.replace(mut comp_slots[bi], Vec.new<u8>())
+            let pay_len = pay.len()
+            let pay_idx = payloads.len().to_u32()
+            payloads.push(move pay)
+            seq.total_payload_bytes += pay_len
+            seq.total_stored_bricks += 1u64
+            brick_source_frame.push(fidx)
+            brick_payload_idx.push(pay_idx)
+            ops.push(SvtDeltaOp {
+                op: SVT_DELTA_FULL, pad0: 0u8, pad1: 0u16, place: p,
+                payload_index: pay_idx, content_hash: ch
+            })
+            updated += 1u32
+        }
+    }
+    // Keep brick_map pointing to the op index for hash checks in next frame
+    let fixed_map = SvtBrickHash.with_capacity(nb)
+    for bi in 0u64..nb {
+        fixed_map.insert(sv.bricks[bi].meta.place, (op_start + bi).to_u32())
+    }
+    // Align brick_source_frame & brick_payload_idx with ops indices when removals preceded
+    if op_start > 0u64 {
+        let aligned_src = Vec.filled<u32>(op_start + nb, 0u32)
+        let aligned_pay = Vec.filled<u32>(op_start + nb, 0u32)
+        for bi in 0u64..nb {
+            aligned_src[op_start + bi] = brick_source_frame[bi]
+            aligned_pay[op_start + bi] = brick_payload_idx[bi]
+        }
+        brick_source_frame = move aligned_src
+        brick_payload_idx = move aligned_pay
+    }
+
+    seq.frames.push(SvtDeltaFrame {
+        frame_index: fidx
+        time: sv.time
+        cell: sv.cell
+        origin: sv.origin
+        channel_mask: sv.channel_mask
+        quant_mode: sv.quant_mode
+        min_brick: sv.min_brick
+        brick_dims: sv.brick_dims
+        ops: move ops
+        payloads: move payloads
+        reused_bricks: reused
+        updated_bricks: updated
+        removed_bricks: removed
+        brick_map: move fixed_map
+        brick_source_frame: move brick_source_frame
+        brick_payload_idx: move brick_payload_idx
+        brick_places: move brick_places
+    })
+}
+
+/// Reconstructs a full `SparseVolume` for frame `frame_idx` directly from the delta sequence.
+@deterministic
+pub fn SparseVolumeSequence.materialize_frame(seq: SparseVolumeSequence, frame_idx: u32) -> Option<SparseVolume> {
+    if frame_idx.to_u64() >= seq.frames.len() { return .None }
+    let f = seq.frames[frame_idx.to_u64()]
+    let nb = f.brick_places.len()
+    let slabs = Vec.with_capacity<Option<SvtBrickSlab>>(nb)
+    for _ in 0u64..nb { slabs.push(.None) }
+
+    let decode_one = |bi: u64| -> Option<SvtBrickSlab> {
+        let p = f.brick_places[bi]
+        let .Some(op_i) = f.brick_map.get(p) else { return .None }
+        let sf = f.brick_source_frame[op_i.to_u64()].to_u64()
+        let pi = f.brick_payload_idx[op_i.to_u64()].to_u64()
+        decode_brick_bytes(seq.frames[sf].payloads[pi].view_of())
+    }
+
+    if nb >= SVT_PAR_THRESHOLD && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Option<SvtBrickSlab>>(
+            mut slabs.items.slice_mut(0u64, nb),
+            1u64,
+            |bi: u64, mut slot: [Option<SvtBrickSlab>]| {
+                slot[0u64] = decode_one(bi)
+            },
+        )
+    } else {
+        for bi in 0u64..nb { slabs[bi] = decode_one(bi) }
+    }
+
+    let out = Vec.with_capacity<SvtBrickSlab>(nb)
+    for bi in 0u64..nb {
+        let taken = std.mem.replace(mut slabs[bi], Option<SvtBrickSlab>.None)
+        match move taken {
+            .Some(sl) => out.push(move sl)
+            .None => return .None
+        }
+    }
+    let total_dom = f.brick_dims[0u64] * f.brick_dims[1u64] * f.brick_dims[2u64]
+    let culled = if total_dom > out.len().to_u32() { total_dom - out.len().to_u32() } else { 0u32 }
+    .Some(SparseVolume.from_slabs(
+        f.cell, f.origin, f.time, f.channel_mask, f.quant_mode, f.min_brick, f.brick_dims, culled, move out,
+    ))
+}
+
+// ============================================================================
+// O(1) Intrusive Doubly-Linked LRU Resident Brick Pool (`SvtResidentPool`)
+// Zero `Vec.remove(0)` — strictly O(1) lookup, touch, evict, and stream!
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct SvtPoolHashSlot {
+    pub key: SvtPoolKey
+    pub slot: u32
+    pub state: u32 // 0=empty, 1=occupied, 2=tombstone
+}
+
+pub struct SvtResidentPool {
+    capacity: u32
+    resident: u32
+    head: u32 // MRU
+    tail: u32 // LRU
+    free_head: u32
+    nodes: Vec<SvtPoolNode>
+    slabs: Vec<SvtBrickSlab>
+    hash_mask: u64
+    hash_slots: Vec<SvtPoolHashSlot>
+    hash_used: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub bytes_streamed: u64
+}
+
+pub fn SvtResidentPool.new(capacity: u32) -> SvtResidentPool {
+    let cap = if capacity < 4u32 { 4u32 } else { capacity }
+    let cap64 = cap.to_u64()
+    let nodes = Vec.with_capacity<SvtPoolNode>(cap64)
+    let slabs = Vec.with_capacity<SvtBrickSlab>(cap64)
+    let zero_k = SvtPoolKey { frame: 0u32, bx: 0i32, by: 0i32, bz: 0i32 }
+    for i in 0u64..cap64 {
+        let nxt = if i + 1u64 < cap64 { (i + 1u64).to_u32() } else { SVT_POOL_NONE }
+        nodes.push(SvtPoolNode { key: zero_k, prev: SVT_POOL_NONE, next: nxt, brick_idx: i.to_u32(), occupied: 0u32 })
+        slabs.push(SvtBrickSlab.empty([0i32; 3], SVT_QUANT_FP16))
+    }
+    let hcap = next_pow2_u64(cap64 * 4u64)
+    SvtResidentPool {
+        capacity: cap
+        resident: 0u32
+        head: SVT_POOL_NONE
+        tail: SVT_POOL_NONE
+        free_head: 0u32
+        nodes: move nodes
+        slabs: move slabs
+        hash_mask: hcap - 1u64
+        hash_slots: Vec.filled<SvtPoolHashSlot>(hcap, SvtPoolHashSlot { key: zero_k, slot: SVT_POOL_NONE, state: 0u32 })
+        hash_used: 0u64
+        hits: 0u64
+        misses: 0u64
+        evictions: 0u64
+        bytes_streamed: 0u64
+    }
+}
+
+@deterministic
+priv fn SvtResidentPool.hash_rehash(mut pool: SvtResidentPool) {
+    let hcap = pool.hash_slots.len()
+    let zero_k = SvtPoolKey { frame: 0u32, bx: 0i32, by: 0i32, bz: 0i32 }
+    let next = Vec.filled<SvtPoolHashSlot>(hcap, SvtPoolHashSlot { key: zero_k, slot: SVT_POOL_NONE, state: 0u32 })
+    let mask = pool.hash_mask
+    let used: u64 = 0u64
+    for i in 0u64..pool.nodes.len() {
+        if pool.nodes[i].occupied == 0u32 { continue }
+        let k = pool.nodes[i].key
+        let idx = hash_pool_key_u64(k) & mask
+        while next[idx].state == 1u32 { idx = (idx + 1u64) & mask }
+        next[idx] = SvtPoolHashSlot { key: k, slot: i.to_u32(), state: 1u32 }
+        used += 1u64
+    }
+    pool.hash_slots = move next
+    pool.hash_used = used
+}
+
+@deterministic @inline
+priv fn SvtResidentPool.hash_find(pool: SvtResidentPool, k: SvtPoolKey) -> Option<u32> {
+    let mask = pool.hash_mask
+    let idx = hash_pool_key_u64(k) & mask
+    let steps: u64 = 0u64
+    let cap = pool.hash_slots.len()
+    while steps < cap {
+        let s = pool.hash_slots[idx]
+        if s.state == 0u32 { return .None }
+        if s.state == 1u32 && s.key == k { return .Some(s.slot) }
+        idx = (idx + 1u64) & mask
+        steps += 1u64
+    }
+    .None
+}
+
+@deterministic
+priv fn SvtResidentPool.hash_put(mut pool: SvtResidentPool, k: SvtPoolKey, slot: u32) {
+    if (pool.hash_used + 1u64) * 10u64 >= pool.hash_slots.len() * 6u64 {
+        pool.hash_rehash()
+    }
+    let mask = pool.hash_mask
+    let idx = hash_pool_key_u64(k) & mask
+    let first_tomb = SVT_POOL_NONE
+    while true {
+        let s = pool.hash_slots[idx]
+        if s.state == 0u32 {
+            let dst = if first_tomb != SVT_POOL_NONE { first_tomb.to_u64() } else { idx }
+            pool.hash_slots[dst] = SvtPoolHashSlot { key: k, slot, state: 1u32 }
+            pool.hash_used += 1u64
+            return
+        }
+        if s.state == 1u32 && s.key == k {
+            pool.hash_slots[idx].slot = slot
+            return
+        }
+        if s.state == 2u32 && first_tomb == SVT_POOL_NONE {
+            first_tomb = idx.to_u32()
+        }
+        idx = (idx + 1u64) & mask
+    }
+}
+
+@deterministic
+priv fn SvtResidentPool.hash_remove(mut pool: SvtResidentPool, k: SvtPoolKey) {
+    let mask = pool.hash_mask
+    let idx = hash_pool_key_u64(k) & mask
+    let steps: u64 = 0u64
+    let cap = pool.hash_slots.len()
+    while steps < cap {
+        let s = pool.hash_slots[idx]
+        if s.state == 0u32 { return }
+        if s.state == 1u32 && s.key == k {
+            pool.hash_slots[idx].state = 2u32
+            return
+        }
+        idx = (idx + 1u64) & mask
+        steps += 1u64
+    }
+}
+
+@deterministic @inline
+priv fn SvtResidentPool.unlink(mut pool: SvtResidentPool, slot: u32) {
+    let n = pool.nodes[slot.to_u64()]
+    if n.prev != SVT_POOL_NONE {
+        pool.nodes[n.prev.to_u64()].next = n.next
+    } else {
+        pool.head = n.next
+    }
+    if n.next != SVT_POOL_NONE {
+        pool.nodes[n.next.to_u64()].prev = n.prev
+    } else {
+        pool.tail = n.prev
+    }
+    pool.nodes[slot.to_u64()].prev = SVT_POOL_NONE
+    pool.nodes[slot.to_u64()].next = SVT_POOL_NONE
+}
+
+@deterministic @inline
+priv fn SvtResidentPool.push_front(mut pool: SvtResidentPool, slot: u32) {
+    pool.nodes[slot.to_u64()].prev = SVT_POOL_NONE
+    pool.nodes[slot.to_u64()].next = pool.head
+    if pool.head != SVT_POOL_NONE {
+        pool.nodes[pool.head.to_u64()].prev = slot
+    } else {
+        pool.tail = slot
+    }
+    pool.head = slot
+}
+
+/// O(1) resident brick fetch from `SparseVolumeSequence` with LRU promotion & eviction.
+@deterministic
+pub fn SvtResidentPool.fetch_brick(
+    mut pool: SvtResidentPool,
+    seq: SparseVolumeSequence,
+    frame_idx: u32,
+    place: [i32; 3],
+) -> Option<u32> {
+    if frame_idx.to_u64() >= seq.frames.len() { return .None }
+    let f = seq.frames[frame_idx.to_u64()]
+    let .Some(op_i) = f.brick_map.get(place) else { return .None }
+    // Key by canonical deduplicated `(source_frame, place)` so unchanged bricks share 1 resident slot across frames!
+    let sf = f.brick_source_frame[op_i.to_u64()]
+    let pi = f.brick_payload_idx[op_i.to_u64()]
+    let key = SvtPoolKey { frame: sf, bx: place[0u64], by: place[1u64], bz: place[2u64] }
+
+    if pool.hash_find(key) is .Some(slot) {
+        pool.hits += 1u64
+        if pool.head != slot {
+            pool.unlink(slot)
+            pool.push_front(slot)
+        }
+        return .Some(slot)
+    }
+
+    pool.misses += 1u64
+    let payload = seq.frames[sf.to_u64()].payloads[pi.to_u64()].view_of()
+    let .Some(slab) = decode_brick_bytes(payload) else { return .None }
+    pool.bytes_streamed += payload.len()
+
+    let slot: u32 = if pool.free_head != SVT_POOL_NONE {
+        let s = pool.free_head
+        pool.free_head = pool.nodes[s.to_u64()].next
+        pool.resident += 1u32
+        s
+    } else {
+        // Evict LRU tail in O(1)
+        let victim = pool.tail
+        let old_key = pool.nodes[victim.to_u64()].key
+        pool.unlink(victim)
+        pool.hash_remove(old_key)
+        pool.evictions += 1u64
+        victim
+    }
+
+    pool.nodes[slot.to_u64()].key = key
+    pool.nodes[slot.to_u64()].occupied = 1u32
+    pool.slabs[slot.to_u64()] = move slab
+    pool.push_front(slot)
+    pool.hash_put(key, slot)
+    .Some(slot)
+}
+
+@deterministic @inline
+pub fn SvtResidentPool.read_voxel_at(
+    mut pool: SvtResidentPool,
+    seq: SparseVolumeSequence,
+    frame_idx: u32,
+    gx: i32,
+    gy: i32,
+    gz: i32,
+) -> SvtVoxel {
+    let bx = div_floor_i32(gx, SVT_BRICK_EDGE)
+    let by = div_floor_i32(gy, SVT_BRICK_EDGE)
+    let bz = div_floor_i32(gz, SVT_BRICK_EDGE)
+    let .Some(slot) = pool.fetch_brick(seq, frame_idx, [bx, by, bz]) else { return SvtVoxel.zero() }
+    let lx = mod_floor_i32(gx, SVT_BRICK_EDGE).to_u64()
+    let ly = mod_floor_i32(gy, SVT_BRICK_EDGE).to_u64()
+    let lz = mod_floor_i32(gz, SVT_BRICK_EDGE).to_u64()
+    pool.slabs[slot.to_u64()].read_voxel(svt_voxel_index(lx, ly, lz))
+}
+
+/// Streams and trilinearly samples `SparseVolumeSequence` at continuous `time_s`, blending
+/// consecutive frames with O(1) LRU resident brick caching.
+@deterministic
+pub fn SvtResidentPool.sample_sequence_trilinear(
+    mut pool: SvtResidentPool,
+    seq: SparseVolumeSequence,
+    time_s: f32,
+    world_pt: [f32; 3],
+) -> SvtVoxel {
+    let nf = seq.frames.len()
+    if nf == 0u64 { return SvtVoxel.zero() }
+    let sample_frame = |fi: u32| -> SvtVoxel {
+        let f = seq.frames[fi.to_u64()]
+        let inv = 1.0f32 / pe_math.f32_max(f.cell, 1.0e-6f32)
+        let px = (world_pt[0u64] - f.origin[0u64]) * inv - 0.5f32
+        let py = (world_pt[1u64] - f.origin[1u64]) * inv - 0.5f32
+        let pz = (world_pt[2u64] - f.origin[2u64]) * inv - 0.5f32
+        let x0 = std.f32.floor(px).to_i32()
+        let y0 = std.f32.floor(py).to_i32()
+        let z0 = std.f32.floor(pz).to_i32()
+        let fx = px - x0.to_f32()
+        let fy = py - y0.to_f32()
+        let fz = pz - z0.to_f32()
+        let wx: [f32; 2] = [1.0f32 - fx, fx]
+        let wy: [f32; 2] = [1.0f32 - fy, fy]
+        let wz: [f32; 2] = [1.0f32 - fz, fz]
+        let acc = SvtVoxel.zero()
+        for kz in 0u64..2u64 {
+            for ky in 0u64..2u64 {
+                let wyz = wy[ky] * wz[kz]
+                for kx in 0u64..2u64 {
+                    let v = pool.read_voxel_at(seq, fi, x0 + kx.to_i32(), y0 + ky.to_i32(), z0 + kz.to_i32())
+                    acc = svt_voxel_add_scaled(acc, v, wx[kx] * wyz)
+                }
+            }
+        }
+        acc
+    }
+
+    if nf == 1u64 { return sample_frame(0u32) }
+    let fpos = pe_math.f32_clamp(time_s * seq.fps, 0.0f32, (nf - 1u64).to_f32())
+    let f0 = std.f32.floor(fpos).to_u32()
+    let f1 = if f0 + 1u32 < nf.to_u32() { f0 + 1u32 } else { f0 }
+    let alpha = fpos - f0.to_f32()
+    let v0 = sample_frame(f0)
+    if f0 == f1 || alpha <= 1.0e-5f32 { return v0 }
+    let v1 = sample_frame(f1)
+    let oma = 1.0f32 - alpha
+    SvtVoxel {
+        density: v0.density * oma + v1.density * alpha
+        temperature: v0.temperature * oma + v1.temperature * alpha
+        fuel: v0.fuel * oma + v1.fuel * alpha
+        vx: v0.vx * oma + v1.vx * alpha
+        vy: v0.vy * oma + v1.vy * alpha
+        vz: v0.vz * oma + v1.vz * alpha
+    }
+}
+
+@deterministic
+pub fn SvtResidentPool.stats(pool: SvtResidentPool) -> SvtPoolStats {
+    SvtPoolStats {
+        capacity: pool.capacity
+        resident: pool.resident
+        hits: pool.hits
+        misses: pool.misses
+        evictions: pool.evictions
+        bytes_streamed: pool.bytes_streamed
+    }
+}

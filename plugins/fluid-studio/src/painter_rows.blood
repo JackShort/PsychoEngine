@@ -1,0 +1,550 @@
+/// The rows of a picture: the ray through the gas and what is behind it.
+namespace pe_fluid_studio
+
+@deterministic
+priv fn paint_sun_through(sc: PaintScene, px: f32, py: f32, pz: f32, jitter: f32) -> f32 {
+    let ox = (px - sc.low[0u64]) / sc.cell
+    let oy = (py - sc.low[1u64]) / sc.cell
+    let oz = (pz - sc.low[2u64]) / sc.cell
+    let dx = sc.sun[0u64]; let dy = sc.sun[1u64]; let dz = sc.sun[2u64]
+    let (from_t, to_t) = paint_through(sc.size, ox, oy, oz, dx, dy, dz)
+    let t = from_t + jitter * 2.0f32
+    let sum: f32 = 0.0f32
+    for _ in 0u32..300u32 {
+        if t >= to_t { break }
+        let qx = ox + dx * t; let qy = oy + dy * t; let qz = oz + dz * t
+        if paint_brick_at(sc.table.view_of(), sc.size, std.f32.floor(qx / 8.0f32).to_i32(), std.f32.floor(qy / 8.0f32).to_i32(), std.f32.floor(qz / 8.0f32).to_i32()) == 0u32 {
+            t += paint_brick_end(qx, qy, qz, dx, dy, dz)
+            continue
+        }
+        let g = paint_gas_near(sc.table.view_of(), sc.size, sc.gas.view_of(), qx, qy, qz)
+        sum += sc.smoke[3u64] * (g[0u64] + g[3u64]) * 2.0f32 * sc.cell
+        t += 2.0f32
+    }
+    std.f32.exp(-sum)
+}
+
+@deterministic
+priv fn paint_surface(sc: PaintScene, px: f32, py: f32, pz: f32, nx: f32, ny: f32, nz: f32, cr: f32, cg: f32, cb: f32, jitter: f32) -> [f32; 3] {
+    let lr: f32 = 0.0f32; let lg: f32 = 0.0f32; let lb: f32 = 0.0f32
+    let toward = nx * sc.sun[0u64] + ny * sc.sun[1u64] + nz * sc.sun[2u64]
+    if toward > 0.0f32 {
+        let s = paint_sun_through(sc, px, py, pz, jitter)
+        let off = sc.cell * 0.2f32
+        if paint_meet(sc.things.view_of(), sc.num_colliders, sc.model_fields.view_of(), sc.cell, px + nx * off, py + ny * off, pz + nz * off, sc.sun[0u64], sc.sun[1u64], sc.sun[2u64], 100.0f32) < 1.0e29f32 {
+            s = 0.0f32
+        }
+        lr += sc.sunlight[0u64] * toward * s
+        lg += sc.sunlight[1u64] * toward * s
+        lb += sc.sunlight[2u64] * toward * s
+    }
+    let sky_t = 0.5f32 + 0.5f32 * ny
+    let lo_r = 0.3f32 * sc.horizon[0u64]; let hi_r = 0.5f32 * (sc.zenith[0u64] + sc.horizon[0u64])
+    let lo_g = 0.3f32 * sc.horizon[1u64]; let hi_g = 0.5f32 * (sc.zenith[1u64] + sc.horizon[1u64])
+    let lo_b = 0.3f32 * sc.horizon[2u64]; let hi_b = 0.5f32 * (sc.zenith[2u64] + sc.horizon[2u64])
+    lr += 3.14159f32 * (lo_r + (hi_r - lo_r) * sky_t)
+    lg += 3.14159f32 * (lo_g + (hi_g - lo_g) * sky_t)
+    lb += 3.14159f32 * (lo_b + (hi_b - lo_b) * sky_t)
+    let pt = pe_math.Vec3.new(px, py, pz)
+    let nv = pe_math.Vec3.new(nx, ny, nz)
+    for k in 0u64..sc.lamps.len() {
+        let c = draw_wgsl_floor_lamp_contrib(sc.lamps[k], pt, nv)
+        lr += c.x; lg += c.y; lb += c.z
+    }
+    [cr * lr / 3.14159f32, cg * lg / 3.14159f32, cb * lb / 3.14159f32]
+}
+
+@deterministic
+@inline
+priv fn paint_line(x: f32, wide: f32) -> f32 {
+    let f = std.f32.abs(paint_fract(x + 0.5f32) - 0.5f32)
+    1.0f32 - paint_smoothstep(wide * 0.5f32, wide, f)
+}
+
+@deterministic
+priv fn paint_behind(sc: PaintScene, eye_w: f32, lines_y: f32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, jitter: f32) -> [f32; 4] {
+    let t: f32 = 1.0e30f32
+    let hit = paint_meet(sc.things.view_of(), sc.num_colliders, sc.model_fields.view_of(), sc.cell, ox, oy, oz, dx, dy, dz, 1000.0f32)
+    if sc.has_ground && dy < -1.0e-4f32 {
+        t = (sc.ground_y - oy) / dy
+    }
+    let sk = paint_sky(sc.zenith, sc.horizon, pe_math.f32_max(dy, 0.0f32))
+    let hz: [f32; 3] = if sc.has_ground {
+        [sc.back[0u64] * sk[0u64], sc.back[1u64] * sk[1u64], sc.back[2u64] * sk[2u64]]
+    } else {
+        let st = paint_smoothstep(-0.7f32, 0.7f32, dy)
+        [
+            sc.back[0u64] * (sc.horizon[0u64] + (sc.zenith[0u64] - sc.horizon[0u64]) * st) * 0.7f32,
+            sc.back[1u64] * (sc.horizon[1u64] + (sc.zenith[1u64] - sc.horizon[1u64]) * st) * 0.7f32,
+            sc.back[2u64] * (sc.horizon[2u64] + (sc.zenith[2u64] - sc.horizon[2u64]) * st) * 0.7f32,
+        ]
+    }
+    if hit < t {
+        let px = ox + dx * hit; let py = oy + dy * hit; let pz = oz + dz * hit
+        let e = sc.cell * 0.1f32
+        let gx = paint_nearest(sc.things.view_of(), sc.num_colliders, sc.model_fields.view_of(), px + e, py, pz)
+            - paint_nearest(sc.things.view_of(), sc.num_colliders, sc.model_fields.view_of(), px - e, py, pz)
+        let gy = paint_nearest(sc.things.view_of(), sc.num_colliders, sc.model_fields.view_of(), px, py + e, pz)
+            - paint_nearest(sc.things.view_of(), sc.num_colliders, sc.model_fields.view_of(), px, py - e, pz)
+        let gz = paint_nearest(sc.things.view_of(), sc.num_colliders, sc.model_fields.view_of(), px, py, pz + e)
+            - paint_nearest(sc.things.view_of(), sc.num_colliders, sc.model_fields.view_of(), px, py, pz - e)
+        let gn = vec3_norm_or(pe_math.Vec3.new(gx, gy, gz), pe_math.Vec3.unit_y())
+        let c = paint_surface(sc, px, py, pz, gn.x, gn.y, gn.z, 0.3f32, 0.22f32, 0.16f32, jitter)
+        return [c[0u64], c[1u64], c[2u64], hit]
+    }
+    if t < 1.0e29f32 {
+        let px = ox + dx * t; let py = oy + dy * t; let pz = oz + dz * t
+        let every = sc.lines[0u64]
+        let wide = pe_math.f32_max(0.012f32, t * eye_w / lines_y * 2.5f32 / every)
+        let strength = pe_math.f32_clamp(0.05f32 / wide, 0.0f32, 1.0f32) * 0.35f32
+        let fc = 0.32f32 * (1.0f32 - strength * pe_math.f32_max(paint_line(px / every, wide), paint_line(pz / every, wide)))
+        let c = paint_surface(sc, px, py, pz, 0.0f32, 1.0f32, 0.0f32, fc, fc, fc, jitter)
+        let mx = 0.5f32 * (sc.range_low[0u64] + sc.range_high[0u64])
+        let mz = 0.5f32 * (sc.range_low[2u64] + sc.range_high[2u64])
+        let far = std.f32.sqrt((px - mx) * (px - mx) + (pz - mz) * (pz - mz)) / sc.lines[2u64]
+        let ft = paint_smoothstep(1.5f32, 7.0f32, far)
+        let hr = sc.back[0u64] * sc.horizon[0u64]
+        let hg = sc.back[1u64] * sc.horizon[1u64]
+        let hb = sc.back[2u64] * sc.horizon[2u64]
+        return [c[0u64] + (hr - c[0u64]) * ft, c[1u64] + (hg - c[1u64]) * ft, c[2u64] + (hb - c[2u64]) * ft, t]
+    }
+    [hz[0u64], hz[1u64], hz[2u64], 1.0e30f32]
+}
+
+@deterministic
+@inline
+priv fn paint_hg(c: f32, g: f32) -> f32 {
+    let q = 1.0f32 + g * g - 2.0f32 * g * c
+    (1.0f32 - g * g) / (12.566f32 * q * std.f32.sqrt(q))
+}
+
+@deterministic
+priv fn paint_ramp(x: f32) -> [f32; 3] {
+    let t = pe_math.f32_clamp(x, 0.0f32, 1.0f32)
+    let c: [[f32; 3]; 6] = [
+        [0.02f32, 0.02f32, 0.06f32],
+        [0.16f32, 0.05f32, 0.35f32],
+        [0.5f32, 0.1f32, 0.42f32],
+        [0.85f32, 0.28f32, 0.2f32],
+        [0.98f32, 0.62f32, 0.12f32],
+        [1.0f32, 0.97f32, 0.75f32],
+    ]
+    let scaled = t * 5.0f32
+    let i_raw = std.f32.floor(scaled).to_u64()
+    let i = if i_raw > 4u64 { 4u64 } else { i_raw }
+    let f = scaled - i.to_f32()
+    [
+        c[i][0u64] + (c[i + 1u64][0u64] - c[i][0u64]) * f,
+        c[i][1u64] + (c[i + 1u64][1u64] - c[i][1u64]) * f,
+        c[i][2u64] + (c[i + 1u64][2u64] - c[i][2u64]) * f,
+    ]
+}
+
+@deterministic
+@inline
+priv fn paint_film_curve(v: f32) -> f32 {
+    let x = pe_math.f32_max(v, 0.0f32)
+    let c = pe_math.f32_clamp(x * (2.51f32 * x + 0.03f32) / (x * (2.43f32 * x + 0.59f32) + 0.14f32), 0.0f32, 1.0f32)
+    if c < 0.0031308f32 { c * 12.92f32 } else { 1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32 }
+}
+
+@deterministic
+priv fn paint_numbers_row(
+    sc: PaintScene,
+    bodies_v: [[f32; 4]],
+    bumps_v: [f32],
+    width: u32,
+    height: u32,
+    eye: pe_math.Vec3,
+    ahead: pe_math.Vec3,
+    right: pe_math.Vec3,
+    up: pe_math.Vec3,
+    tall: f32,
+    aspect: f32,
+    ch_ord: u32,
+    hide_col: bool,
+    most: f32,
+    samples: u32,
+    stride: f32,
+    min_x: u32,
+    max_x: u32,
+    y_u64: u64,
+    mut row: [[f32; 4]],
+) {
+    let h = sc.cell
+    let ocx = (eye.x - sc.low[0u64]) / h
+    let ocy = (eye.y - sc.low[1u64]) / h
+    let ocz = (eye.z - sc.low[2u64]) / h
+    let table_v = sc.table.view_of()
+    let gas_v = sc.gas.view_of()
+    let around_v = sc.around.view_of()
+    let things_v = sc.things.view_of()
+    let fields_v = sc.model_fields.view_of()
+    let lines_y = height.to_f32()
+    let inv_samples = 1.0f32 / samples.to_f32()
+    let y = y_u64.to_u32()
+    for x in min_x..max_x {
+        let acc_r: f32 = 0.0f32; let acc_g: f32 = 0.0f32; let acc_b: f32 = 0.0f32; let acc_a: f32 = 0.0f32
+        for s in 0u32..samples {
+            let r = pcg3d_hash(x, y, s)
+            let sub_x = paint_fract(0.5f32 + s.to_f32() * 0.754877669f32)
+            let sub_y = paint_fract(0.5f32 + s.to_f32() * 0.569840296f32)
+            let uvx = (x.to_f32() + sub_x) / width.to_f32() * 2.0f32 - 1.0f32
+            let uvy = (y.to_f32() + sub_y) / height.to_f32() * 2.0f32 - 1.0f32
+            let dv = vec3_norm_or(ahead.add(right.scale(uvx * tall * aspect)).sub(up.scale(uvy * tall)), ahead)
+            let dx = dv.x; let dy = dv.y; let dz = dv.z
+            let (span_from, span_to) = paint_through(sc.size, ocx, ocy, ocz, dx, dy, dz)
+            if span_from >= span_to && ch_ord >= 7u32 { continue }
+            let cr: f32 = 0.0f32; let cg: f32 = 0.0f32; let cb: f32 = 0.0f32; let ca: f32 = 1.0f32
+
+            if ch_ord == 0u32 {
+                let bk = paint_behind(sc, tall, lines_y, eye.x, eye.y, eye.z, dx, dy, dz, r[1u64])
+                let end = pe_math.f32_min(span_to, bk[3u64] / h)
+                let left: f32 = 1.0f32
+                let t = span_from
+                let cosine = dx * sc.sun[0u64] + dy * sc.sun[1u64] + dz * sc.sun[2u64]
+                let phase = 0.75f32 * paint_hg(cosine, sc.sun[3u64]) + 0.25f32 * paint_hg(cosine, -0.25f32)
+                for n in 0u32..3000u32 {
+                    if t >= end { break }
+                    let stx = ocx + dx * t; let sty = ocy + dy * t; let stz = ocz + dz * t
+                    if paint_brick_at(table_v, sc.size, std.f32.floor(stx / 8.0f32).to_i32(), std.f32.floor(sty / 8.0f32).to_i32(), std.f32.floor(stz / 8.0f32).to_i32()) == 0u32 {
+                        t += paint_brick_end(stx, sty, stz, dx, dy, dz)
+                        continue
+                    }
+                    let px = stx + dx * r[0u64] * stride
+                    let py = sty + dy * r[0u64] * stride
+                    let pz = stz + dz * r[0u64] * stride
+                    let (g, top_v) = paint_fine_at(sc, bumps_v, px, py, pz)
+                    let thick = sc.smoke[3u64] * (g[0u64] + g[3u64])
+                    if thick > 1.0e-4f32 {
+                        let sun_d = paint_sun_at(sc, bumps_v, px, py, pz, paint_fract(r[2u64] + n.to_f32() * 0.618034f32))
+                        let e_sun = std.f32.exp(-sun_d) * phase
+                        let ar = paint_around_at(table_v, sc.size, around_v, px, py, pz)
+                        let round_k = 0.35f32 + 0.65f32 * paint_smoothstep(0.0f32, 0.8f32, top_v)
+                        let lr = sc.sunlight[0u64] * e_sun + ar[0u64] * round_k
+                        let lg = sc.sunlight[1u64] * e_sun + ar[1u64] * round_k
+                        let lb = sc.sunlight[2u64] * e_sun + ar[2u64] * round_k
+                        let sc_k = sc.smoke[3u64] * g[0u64]
+                        let gl = paint_glow(bodies_v, sc.smoke, sc.fire, g)
+                        let clear = std.f32.exp(-thick * h * stride)
+                        let w = left * (1.0f32 - clear) / thick
+                        cr += w * (sc_k * sc.smoke[0u64] * lr + gl[0u64])
+                        cg += w * (sc_k * sc.smoke[1u64] * lg + gl[1u64])
+                        cb += w * (sc_k * sc.smoke[2u64] * lb + gl[2u64])
+                        left *= clear
+                        if left < 0.003f32 { break }
+                    }
+                    t += stride
+                }
+                cr = paint_film_curve((cr + left * bk[0u64]) * sc.fire[3u64])
+                cg = paint_film_curve((cg + left * bk[1u64]) * sc.fire[3u64])
+                cb = paint_film_curve((cb + left * bk[2u64]) * sc.fire[3u64])
+            } else if ch_ord == 9u32 {
+                let left: f32 = 1.0f32
+                let t = span_from
+                for _ in 0u32..3000u32 {
+                    if t >= span_to { break }
+                    let stx = ocx + dx * t; let sty = ocy + dy * t; let stz = ocz + dz * t
+                    if paint_brick_at(table_v, sc.size, std.f32.floor(stx / 8.0f32).to_i32(), std.f32.floor(sty / 8.0f32).to_i32(), std.f32.floor(stz / 8.0f32).to_i32()) == 0u32 {
+                        t += paint_brick_end(stx, sty, stz, dx, dy, dz)
+                        continue
+                    }
+                    let px = stx + dx * r[0u64] * stride
+                    let py = sty + dy * r[0u64] * stride
+                    let pz = stz + dz * r[0u64] * stride
+                    let (g, top_v) = paint_fine_at(sc, bumps_v, px, py, pz)
+                    let thick = sc.smoke[3u64] * (g[0u64] + g[3u64])
+                    if thick > 1.0e-4f32 {
+                        let clear = std.f32.exp(-thick * h * stride)
+                        let ar = paint_around_at(table_v, sc.size, around_v, px, py, pz)
+                        let round_k = 0.35f32 + 0.65f32 * paint_smoothstep(0.0f32, 0.8f32, top_v)
+                        let sc_k = sc.smoke[3u64] * g[0u64]
+                        let gl = paint_glow(bodies_v, sc.smoke, sc.fire, g)
+                        let w = left * (1.0f32 - clear) / thick
+                        cr += w * (sc_k * sc.smoke[0u64] * ar[0u64] * round_k + gl[0u64])
+                        cg += w * (sc_k * sc.smoke[1u64] * ar[1u64] * round_k + gl[1u64])
+                        cb += w * (sc_k * sc.smoke[2u64] * ar[2u64] * round_k + gl[2u64])
+                        left *= clear
+                        if left < 0.003f32 { break }
+                    }
+                    t += stride
+                }
+                ca = 1.0f32 - left
+            } else if ch_ord == 7u32 || ch_ord == 8u32 {
+                let left: f32 = 1.0f32
+                let t = span_from
+                let hot: f32 = 0.0f32
+                let end = span_to
+                if hide_col && t < end {
+                    let from_m = pe_math.f32_max(t * h, 0.0f32)
+                    let hit_m = paint_meet(things_v, sc.num_colliders, fields_v, h, eye.x + dx * from_m, eye.y + dy * from_m, eye.z + dz * from_m, dx, dy, dz, (end - t) * h + h)
+                    end = pe_math.f32_min(end, (from_m + hit_m) / h)
+                }
+                for n in 0u32..3000u32 {
+                    if t >= end { break }
+                    let stx = ocx + dx * t; let sty = ocy + dy * t; let stz = ocz + dz * t
+                    if paint_brick_at(table_v, sc.size, std.f32.floor(stx / 8.0f32).to_i32(), std.f32.floor(sty / 8.0f32).to_i32(), std.f32.floor(stz / 8.0f32).to_i32()) == 0u32 {
+                        t += paint_brick_end(stx, sty, stz, dx, dy, dz)
+                        continue
+                    }
+                    let px = stx + dx * r[0u64] * stride
+                    let py = sty + dy * r[0u64] * stride
+                    let pz = stz + dz * r[0u64] * stride
+                    let (g, top_v) = paint_fine_at(sc, bumps_v, px, py, pz)
+                    let thick = sc.smoke[3u64] * (g[0u64] + g[3u64])
+                    if thick > 1.0e-4f32 {
+                        let clear = std.f32.exp(-thick * h * stride)
+                        let part = left * (1.0f32 - clear)
+                        let ar = paint_around_at(table_v, sc.size, around_v, px, py, pz)
+                        let round_k = 0.35f32 + 0.65f32 * paint_smoothstep(0.0f32, 0.8f32, top_v)
+                        let sun_d = paint_sun_at(sc, bumps_v, px, py, pz, paint_fract(r[2u64] + n.to_f32() * 0.618034f32))
+                        cr += part * (std.f32.exp(-sun_d) / 12.566f32 + ar[0u64] * round_k) / 0.42f32
+                        cb += part * (ar[2u64] * round_k) / 0.67f32
+                        hot += part * pe_math.f32_clamp((g[1u64] - 300.0f32) / 1700.0f32, 0.0f32, 1.0f32)
+                        left *= clear
+                        if left < 0.003f32 { break }
+                    }
+                    t += stride
+                }
+                ca = 1.0f32 - left
+                cg = hot
+            } else if ch_ord == 6u32 {
+                let mx = (0.5f32 * (sc.range_low[0u64] + sc.range_high[0u64]) - sc.low[0u64]) / h
+                let my = (0.5f32 * (sc.range_low[1u64] + sc.range_high[1u64]) - sc.low[1u64]) / h
+                let mz = (0.5f32 * (sc.range_low[2u64] + sc.range_high[2u64]) - sc.low[2u64]) / h
+                let denom = dx * ahead.x + dy * ahead.y + dz * ahead.z
+                let tt = ((mx - ocx) * ahead.x + (my - ocy) * ahead.y + (mz - ocz) * ahead.z) / denom
+                let px = ocx + dx * tt; let py = ocy + dy * tt; let pz = ocz + dz * tt
+                cr = 0.05f32; cg = 0.055f32; cb = 0.065f32
+                if tt > 0.0f32 && paint_brick_at(table_v, sc.size, std.f32.floor(px / 8.0f32).to_i32(), std.f32.floor(py / 8.0f32).to_i32(), std.f32.floor(pz / 8.0f32).to_i32()) != 0u32 {
+                    let g = paint_gas_at(table_v, sc.size, gas_v, px, py, pz)
+                    let av = pe_math.f32_clamp(g[0u64] / most, 0.0f32, 1.0f32)
+                    let base_s = 0.6f32 * std.f32.sqrt(av)
+                    cr = 0.09f32 + base_s; cg = 0.1f32 + base_s; cb = 0.12f32 + base_s
+                    let hmax = pe_math.f32_max(sc.heat, 1.0f32)
+                    let rm = paint_ramp(0.25f32 + 0.75f32 * g[1u64] / hmax)
+                    let ht = pe_math.f32_clamp(g[1u64] / hmax * 4.0f32, 0.0f32, 0.85f32)
+                    cr = cr + (rm[0u64] - cr) * ht
+                    cg = cg + (rm[1u64] - cg) * ht
+                    cb = cb + (rm[2u64] - cb) * ht
+                    let fl = pe_math.f32_clamp(g[2u64], 0.0f32, 1.0f32)
+                    cr += 0.1f32 * fl; cg += 0.35f32 * fl; cb += 0.6f32 * fl
+                    let ex = std.f32.abs(paint_fract(px / 8.0f32 + 0.5f32) - 0.5f32) * 8.0f32
+                    let ey = std.f32.abs(paint_fract(py / 8.0f32 + 0.5f32) - 0.5f32) * 8.0f32
+                    let ez = std.f32.abs(paint_fract(pz / 8.0f32 + 0.5f32) - 0.5f32) * 8.0f32
+                    let sx_e = if std.f32.abs(ahead.x) > 0.7f32 { 9.0f32 } else { ex }
+                    let sy_e = if std.f32.abs(ahead.y) > 0.7f32 { 9.0f32 } else { ey }
+                    let sz_e = if std.f32.abs(ahead.z) > 0.7f32 { 9.0f32 } else { ez }
+                    let edge_d = pe_math.f32_min(sx_e, pe_math.f32_min(sy_e, sz_e))
+                    let et = 0.35f32 * (1.0f32 - paint_smoothstep(0.0f32, 0.25f32, edge_d))
+                    cr = cr + (0.2f32 - cr) * et
+                    cg = cg + (0.5f32 - cg) * et
+                    cb = cb + (0.75f32 - cb) * et
+                }
+            } else {
+                let top_r: f32 = 0.0f32
+                let t = span_from + r[0u64] * stride
+                for _ in 0u32..3000u32 {
+                    if t >= span_to { break }
+                    let px = ocx + dx * t; let py = ocy + dy * t; let pz = ocz + dz * t
+                    let b = paint_brick_at(sc.table.view_of(), sc.size, std.f32.floor(px / 8.0f32).to_i32(), std.f32.floor(py / 8.0f32).to_i32(), std.f32.floor(pz / 8.0f32).to_i32())
+                    if b == 0u32 { t += paint_brick_end(px, py, pz, dx, dy, dz); continue }
+                    let v_read: f32 = if ch_ord == 1u32 {
+                        paint_gas_at(sc.table.view_of(), sc.size, sc.gas.view_of(), px, py, pz)[0u64]
+                    } else if ch_ord == 2u32 {
+                        paint_gas_at(sc.table.view_of(), sc.size, sc.gas.view_of(), px, py, pz)[1u64]
+                    } else if ch_ord == 3u32 {
+                        paint_gas_at(sc.table.view_of(), sc.size, sc.gas.view_of(), px, py, pz)[2u64]
+                    } else if ch_ord == 4u32 || ch_ord == 5u32 {
+                        let cxi = std.f32.floor(px).to_i32()
+                        let cyi = std.f32.floor(py).to_i32()
+                        let czi = std.f32.floor(pz).to_i32()
+                        let mb = paint_brick_at(sc.table.view_of(), sc.size, cxi >> 3i32, cyi >> 3i32, czi >> 3i32)
+                        if mb == 0u32 {
+                            0.0f32
+                        } else {
+                            let mv = sc.motion[(mb - 1u32).to_u64() * 512u64 + paint_inside(cxi & 7i32, cyi & 7i32, czi & 7i32)]
+                            if ch_ord == 4u32 {
+                                std.f32.sqrt(mv[0u64] * mv[0u64] + mv[1u64] * mv[1u64] + mv[2u64] * mv[2u64])
+                            } else {
+                                mv[3u64]
+                            }
+                        }
+                    } else {
+                        paint_gas_at(sc.table.view_of(), sc.size, sc.gas.view_of(), px, py, pz)[3u64]
+                    }
+                    if ch_ord == 1u32 { top_r += v_read * h } else if v_read > top_r { top_r = v_read }
+                    t += 1.0f32
+                }
+                let rm = paint_ramp(top_r / most)
+                cr = rm[0u64]; cg = rm[1u64]; cb = rm[2u64]
+            }
+            acc_r += cr * inv_samples
+            acc_g += cg * inv_samples
+            acc_b += cb * inv_samples
+            acc_a += ca * inv_samples
+        }
+        row[x.to_u64()] = [acc_r, acc_g, acc_b, acc_a]
+    }
+}
+
+/// Renders linear RGBA `[f32; 4]` per pixel (`draw.rs::Painter::numbers` + `draw.wgsl`).
+@deterministic
+pub fn Painter.numbers(p: Painter, sc: PaintScene, camera: Camera, channel: Channel) -> Vec<[f32; 4]> {
+    let samples = if channel.is_film() { PAINT_FILM_SAMPLES } else { PAINT_SAMPLES }
+    p.numbers_with_samples(sc, camera, channel, samples)
+}
+
+/// Renders linear RGBA `[f32; 4]` per pixel with an explicit Monte Carlo sample count.
+@deterministic
+pub fn Painter.numbers_with_samples(p: Painter, sc: PaintScene, camera: Camera, channel: Channel, samples: u32) -> Vec<[f32; 4]> {
+    let width = camera.width
+    let height = camera.height
+    let lo = pe_math.Vec3.from_array(sc.range_low)
+    let hi = pe_math.Vec3.from_array(sc.range_high)
+    let middle = match camera.at {
+        .Some(a) => pe_math.Vec3.from_array(a)
+        .None => lo.add(hi).scale(0.5f32)
+    }
+    let a = camera.azimuth * pe_math.PI_F32 / 180.0f32
+    let e = pe_math.f32_clamp(camera.elevation, -89.9f32, 89.9f32) * pe_math.PI_F32 / 180.0f32
+    let (sa, ca) = std.f32.sin_cos(a)
+    let (se, ce) = std.f32.sin_cos(e)
+    let ahead = pe_math.Vec3.new(-sa * ce, -se, ca * ce)
+    let right = vec3_norm_or(ahead.cross(pe_math.Vec3.unit_y()), pe_math.Vec3.unit_x())
+    let up = right.cross(ahead)
+    let half_deg: f32 = if camera.span is .Some(_) { 0.5f32 } else { 15.0f32 }
+    let tall = std.f32.tan(half_deg * pe_math.PI_F32 / 180.0f32)
+    let aspect = match camera.span {
+        .Some(sp) => sp[0u64] / sp[1u64]
+        .None => width.to_f32() / height.to_f32()
+    }
+    let back_d: f32 = 0.0f32
+    for k in 0u32..8u32 {
+        let cx = if (k & 1u32) == 0u32 { lo.x } else { hi.x }
+        let cy = if (k & 2u32) == 0u32 { lo.y } else { hi.y }
+        let cz = if (k & 4u32) == 0u32 { lo.z } else { hi.z }
+        let c = pe_math.Vec3.new(cx, cy, cz).sub(middle)
+        let req = pe_math.f32_max(std.f32.abs(c.dot(up)) / tall, std.f32.abs(c.dot(right)) / (tall * aspect)) - c.dot(ahead)
+        if req > back_d { back_d = req }
+    }
+    let back = match camera.span {
+        .Some(sp) => sp[1u64] * 0.5f32 / tall
+        .None => back_d * 1.06f32 / camera.zoom
+    }
+    let eye = middle.sub(ahead.scale(back))
+    if sc.has_ground {
+        eye.y = pe_math.f32_max(eye.y, sc.ground_y + back * 0.01f32)
+    }
+    let ch_ord = channel.ordinal()
+    let hide_col = camera.hide
+    let most = sc.tops[ch_ord.to_u64()]
+    let stride = if sc.detail[0u64] > 0.0f32 { 0.5f32 } else { 1.0f32 }
+    let bodies_v = p.bodies.view_of()
+    let empty_bumps = Vec.new<f32>()
+    let bumps_v = match p.bumps { .Some(bv) => bv.view_of(), .None => empty_bumps.view_of() }
+    let total_px = width.to_u64() * height.to_u64()
+    let image = Vec.filled<[f32; 4]>(total_px, [0.0f32; 4])
+    let w_u64 = width.to_u64()
+    let min_x: u32 = 0u32
+    let max_x: u32 = width
+    let min_y: u64 = 0u64
+    let max_y: u64 = height.to_u64()
+    if ch_ord == 7u32 || ch_ord == 8u32 || ch_ord == 9u32 {
+        if sc.list.is_empty() {
+            return image
+        }
+        // Conservative screen-space AABB bounds for sparse volume: pixels outside are
+        // mathematically guaranteed to miss the box (`span_from >= span_to`) -> exact [0, 0, 0, 0].
+        let ocx = (eye.x - sc.low[0u64]) / sc.cell
+        let ocy = (eye.y - sc.low[1u64]) / sc.cell
+        let ocz = (eye.z - sc.low[2u64]) / sc.cell
+        let fx = (sc.size[0u64] * 8i32).to_f32()
+        let fy = (sc.size[1u64] * 8i32).to_f32()
+        let fz = (sc.size[2u64] * 8i32).to_f32()
+        let all_in_front = true
+        let lo_px: f32 = 1.0e30f32
+        let hi_px: f32 = -1.0e30f32
+        let lo_py: f32 = 1.0e30f32
+        let hi_py: f32 = -1.0e30f32
+        let wf = width.to_f32()
+        let hf = height.to_f32()
+        for k in 0u32..8u32 {
+            let vx = (if (k & 1u32) == 0u32 { 0.0f32 } else { fx }) - ocx
+            let vy = (if (k & 2u32) == 0u32 { 0.0f32 } else { fy }) - ocy
+            let vz = (if (k & 4u32) == 0u32 { 0.0f32 } else { fz }) - ocz
+            let z = vx * ahead.x + vy * ahead.y + vz * ahead.z
+            if z <= 1.0e-4f32 {
+                all_in_front = false
+                break
+            }
+            let rx = (vx * right.x + vy * right.y + vz * right.z) / (z * tall * aspect)
+            let ry = -(vx * up.x + vy * up.y + vz * up.z) / (z * tall)
+            let px = (rx + 1.0f32) * 0.5f32 * wf
+            let py = (ry + 1.0f32) * 0.5f32 * hf
+            if px < lo_px { lo_px = px }
+            if px > hi_px { hi_px = px }
+            if py < lo_py { lo_py = py }
+            if py > hi_py { hi_py = py }
+        }
+        if all_in_front {
+            let lx = std.f32.floor(lo_px) - 2.0f32
+            let hx = std.f32.ceil(hi_px) + 2.0f32
+            let ly = std.f32.floor(lo_py) - 2.0f32
+            let hy = std.f32.ceil(hi_py) + 2.0f32
+            min_x = if lx <= 0.0f32 { 0u32 } else if lx >= wf { width } else { lx.to_u32() }
+            max_x = if hx <= 0.0f32 { 0u32 } else if hx >= wf { width } else { hx.to_u32() }
+            min_y = if ly <= 0.0f32 { 0u64 } else if ly >= hf { height.to_u64() } else { ly.to_u64() }
+            max_y = if hy <= 0.0f32 { 0u64 } else if hy >= hf { height.to_u64() } else { hy.to_u64() }
+            if min_x >= max_x || min_y >= max_y {
+                return image
+            }
+        }
+    }
+
+    let active_rows = max_y - min_y
+    if active_rows >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut image.slice_mut(min_y * w_u64, max_y * w_u64), w_u64, |rel_y: u64, mut row: [[f32; 4]]| {
+            paint_numbers_row(sc, bodies_v, bumps_v, width, height, eye, ahead, right, up, tall, aspect, ch_ord, hide_col, most, samples, stride, min_x, max_x, min_y + rel_y, mut row)
+        })
+    } else {
+        for y in min_y..max_y {
+            paint_numbers_row(sc, bodies_v, bumps_v, width, height, eye, ahead, right, up, tall, aspect, ch_ord, hide_col, most, samples, stride, min_x, max_x, y, mut image.slice_mut(y * w_u64, (y + 1u64) * w_u64))
+        }
+    }
+    image
+}
+
+@overflow(wrap)
+@deterministic
+priv fn next_dither_grain(seed: u32) -> (u32, f32) {
+    let ns = seed * 747796405u32 + 2891336453u32
+    (ns, (ns >> 16u32).to_f32() / 65536.0f32)
+}
+
+/// Renders an 8-bit dithered RGBA picture (`draw.rs::Painter::draw`).
+@deterministic
+pub fn Painter.draw(p: Painter, sc: PaintScene, camera: Camera, channel: Channel) -> PaintPicture {
+    let pixels = p.numbers(sc, camera, channel)
+    let whole = channel == .Gas
+    let seed: u32 = 1u32
+    let rgba = Vec.with_capacity<u8>(pixels.len() * 4u64)
+    for i in 0u64..pixels.len() {
+        let px = if whole { gas_pixel_apart(pixels[i]) } else { pixels[i] }
+        let (s0, g0) = next_dither_grain(seed); seed = s0
+        let (s1, g1) = next_dither_grain(seed); seed = s1
+        let (s2, g2) = next_dither_grain(seed); seed = s2
+        let b0 = (pe_math.f32_clamp(px[0u64], 0.0f32, 1.0f32) * 255.0f32 + g0).to_u8()
+        let b1 = (pe_math.f32_clamp(px[1u64], 0.0f32, 1.0f32) * 255.0f32 + g1).to_u8()
+        let b2 = (pe_math.f32_clamp(px[2u64], 0.0f32, 1.0f32) * 255.0f32 + g2).to_u8()
+        let b3: u8 = if whole {
+            let (s3, g3) = next_dither_grain(seed); seed = s3
+            (pe_math.f32_clamp(px[3u64], 0.0f32, 1.0f32) * 255.0f32 + g3).to_u8()
+        } else {
+            255u8
+        }
+        rgba.push(b0); rgba.push(b1); rgba.push(b2); rgba.push(b3)
+    }
+    let most = if channel == .Beauty { 0.0f32 } else { sc.tops[channel.ordinal().to_u64()] }
+    PaintPicture { width: camera.width, height: camera.height, rgba: move rgba, most }
+}

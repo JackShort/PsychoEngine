@@ -1,0 +1,641 @@
+/// Steering one member and the whole step of a crowd.
+namespace pe_crowds
+
+/// Pure disjoint in-place steering step for a single member when no nav/water coupling,
+/// interaction points, flow fields, or gates are active. Mutates ONLY `m` and reads immutable
+/// `grid`/`groups`/`offsets` -> 100% 0-ULP bit-exact across `SimPool` 1T/2T/4T/8T!
+@deterministic
+priv fn steer_member_fast_inplace(
+    grid: SpatialGrid,
+    groups: [Group],
+    offsets: [Offset],
+    tick: u32,
+    id: u64,
+    mut m: Member,
+) {
+    m.step_updated = 0u8
+    m.step_overlap = 0.0f32
+    m.step_soft = 0.0f32
+    m.step_activity = 0u8
+    if m.actor_key == 0u32 || m.enabled == 0u32 || m.group == 0u32 || m.owner == 2u32 { return }
+
+    let gi_u32 = m.group
+    let gi = gi_u32.to_u64()
+    let g_order = groups[gi].order
+    if m.order != g_order {
+        m.order = g_order
+        m.cell = 0u32
+        m.next = 0u32
+        m.field = 0u32
+        m.crossed = 0u32
+        m.stall = 0u32
+        m.last_remaining = 0.0f32
+        m.sample = tick
+    }
+    m.hit = 0u32
+    m.columns = groups[gi].columns
+    m.conflicts = 0u32
+
+    let volume = groups[gi].volume != 0u32
+    let g_paused = groups[gi].paused
+    let target = m.pos
+    let activity = STATUS_IDLE
+    let d = ZERO
+    let distance: f32 = 0.0f32
+    if g_paused != 0u32 {
+        activity = STATUS_CLOSED
+    } else if groups[gi].active != 0u32 || m.personal != 0u32 {
+        target = formation_dest_fast(groups, gi, gi_u32, m.personal, m.goal, m.slot, offsets)
+        d = physical(v_sub(target, m.pos), volume)
+        distance = v_length(d)
+        m.error = distance
+        m.remaining = distance
+        activity = STATUS_MOVING
+    }
+
+    let limits = groups[gi].limits
+    let speed = limits[0u64]
+    let acceleration = limits[1u64]
+    let turn_rate = limits[2u64]
+    let stop = limits[3u64]
+    let walking = is_active_status(activity)
+        || activity == STATUS_OVERSIZE
+        || activity == STATUS_QUEUED
+        || activity == STATUS_CLOSED
+    let constrained = m.next != 0u32
+        || activity == STATUS_INVALIDATED
+        || activity == STATUS_PLANNING
+        || activity == STATUS_UNREACHABLE
+    let threshold = if m.tier == 1u32 { 2.5f32 } else { 2.0f32 }
+    let stride = if constrained || distance < threshold * speed { 1u32 } else { u32_max(groups[gi].stride, 1u32) }
+    m.tier = if constrained { 0u32 } else if stride > 1u32 { 2u32 } else { 1u32 }
+    if stride > 1u32
+        && m.tick != 0u32
+        && groups[gi].changed != tick
+        && (tick + id.to_u32()) % stride != 0u32
+        && activity == m.status
+    {
+        m.age = m.age + 1u32
+        return
+    }
+    m.step_updated = 1u8
+    let elapsed = DT * (m.age + 1u32).to_f32()
+    m.age = 0u32
+    m.target = target
+    m.tick = tick
+    if activity == STATUS_MOVING && m.next == 0u32 && distance <= stop {
+        activity = STATUS_ARRIVED
+    }
+    let should_stop = !walking || activity == STATUS_ARRIVED || distance <= stop
+    let medium_current = groups[gi].current
+    let has_current = medium_current[0u64] != 0.0f32 || medium_current[1u64] != 0.0f32 || medium_current[2u64] != 0.0f32
+
+    let requested = ZERO
+    if !should_stop && g_paused == 0u32 {
+        let target_speed = pe_math.f32_min(
+            pe_math.f32_min(speed, distance / DT),
+            sqrt_f32(2.0f32 * acceleration * pe_math.f32_max(distance - stop * 0.65f32, 0.0f32)),
+        )
+        let intended = v_mul(v_unit_with_len(d, distance), target_speed)
+        if activity == STATUS_MOVING {
+            let g_seek = groups[gi].seek
+            let g_inf = groups[gi].influences
+            if !(g_seek == 1.0f32 && g_inf[0u64] == 0.0f32 && g_inf[1u64] == 0.0f32 && g_inf[2u64] == 0.0f32 && g_inf[3u64] == 0.0f32) {
+                intended = steer_interests_fields(
+                    grid, m.pos, g_seek, groups[gi].follow, groups[gi].interest, g_inf, groups[gi].distances,
+                    speed, volume, groups[gi].seed, id, intended, tick,
+                )
+            } else {
+                intended = v_limit(intended, speed)
+            }
+        }
+        intended = if has_current {
+            v_add(v_limit(v_sub(intended, medium_current), speed), medium_current)
+        } else {
+            v_limit(intended, speed)
+        }
+        let controller_wish = physical(intended, volume)
+        if v_dot(controller_wish, m.wish) < -0.35f32 * speed * speed {
+            m.reversals = if u32_sat_sub(tick, m.reversed) > 120u32 { 1u32 } else { m.reversals + 1u32 }
+            m.reversed = tick
+        }
+        m.wish = controller_wish
+
+        let radii = groups[gi].radii
+        let weights = groups[gi].weights
+        let ov: f32 = 0.0f32
+        let sf: f32 = 0.0f32
+        let (social, c1) = steer_collective_fields(
+            grid, id, m.near, m.conflicts, radii, weights, speed, volume, mut ov, mut sf, controller_wish,
+        )
+        m.step_overlap = ov
+        m.step_soft = sf
+        let walls = ZERO
+        if !grid.walls.is_empty() {
+            let (w_adj, hit2, c2) = steer_boundaries_fields(
+                grid, m.pos, m.radius, m.facing, m.hit, c1, radii[0u64], radii[2u64],
+                speed, volume, 0u32, controller_wish,
+            )
+            walls = w_adj
+            m.hit = hit2
+            m.conflicts = c2
+        } else {
+            m.conflicts = c1
+        }
+        requested = v_add(controller_wish, v_add(social, walls))
+        requested = if has_current {
+            v_add(v_limit(v_sub(requested, medium_current), speed), medium_current)
+        } else {
+            v_limit(requested, speed)
+        }
+    } else {
+        m.wish = ZERO
+    }
+
+    let deliberate = activity == STATUS_YIELDING
+        || activity == STATUS_QUEUED
+        || activity == STATUS_CLOSED
+        || activity == STATUS_OCCUPIED
+        || activity == STATUS_ASSIGNED
+        || activity == STATUS_PLANNING
+        || activity == STATUS_INVALIDATED
+    if !deliberate && is_active_status(activity) && m.remaining > stop {
+        if u32_sat_sub(tick, m.sample) >= 60u32 {
+            m.progress = m.last_remaining - m.remaining
+            m.last_remaining = m.remaining
+            m.sample = tick
+            if m.progress < 0.035f32 { m.stall = m.stall + 60u32 } else { m.stall = 0u32 }
+        }
+        if m.stall >= 180u32 {
+            activity = STATUS_STUCK
+        } else if m.stall >= 60u32 {
+            let sign = if (id + groups[gi].seed.to_u64()) % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+            let strength = if m.stall >= 120u32 { 0.6f32 } else { 0.24f32 }
+            requested = v_add(v_mul(requested, 0.5f32), v_mul(side(m.facing), sign * strength * speed))
+            activity = STATUS_YIELDING
+        }
+        if m.reversals >= 3u32 && u32_sat_sub(tick, m.reversed) < 60u32 {
+            activity = STATUS_REVERSAL
+        }
+    } else {
+        m.last_remaining = m.remaining
+        m.sample = tick
+        m.stall = 0u32
+    }
+    if m.last_remaining == 0.0f32 { m.last_remaining = m.remaining }
+
+    let previous = physical(
+        if m.body_kind == 2u32 { m.request } else { grid.agents[id].vel },
+        volume,
+    )
+    if volume {
+        let g_bounds = groups[gi].bounds
+        let lo = pe_math.f32_min(g_bounds[0u64] - m.pos[1u64], 0.0f32)
+        let hi = pe_math.f32_max(g_bounds[1u64] - m.pos[1u64], 0.0f32)
+        requested[1u64] = pe_math.f32_clamp(
+            requested[1u64],
+            -sqrt_f32(-2.0f32 * acceleration * lo),
+            sqrt_f32(2.0f32 * acceleration * hi),
+        )
+    }
+    let next = v_add(previous, v_limit(v_sub(physical(requested, volume), previous), acceleration * elapsed))
+    if activity == STATUS_INVALIDATED || activity == STATUS_UNREACHABLE { next = ZERO }
+    if volume {
+        let g_bounds = groups[gi].bounds
+        let lo_v = pe_math.f32_min(g_bounds[0u64] - m.pos[1u64], 0.0f32) / DT
+        let hi_v = pe_math.f32_max(g_bounds[1u64] - m.pos[1u64], 0.0f32) / DT
+        next[1u64] = pe_math.f32_clamp(next[1u64], lo_v, hi_v)
+    }
+    let flen = v_length(next)
+    if flen > 0.025f32 {
+        m.facing = steer_turn(m.facing, v_unit_with_len(next, flen), turn_rate * elapsed)
+    }
+    m.request = canon_v3(next)
+    m.correction = canon_v3(v_sub(next, m.wish))
+    m.step_activity = (activity + 1u32).to_u8()
+}
+
+/// Parallel `SimPool` in-place batch steering over `state.members` (`1T == 2T == 4T == 8T` bit-exact!).
+@deterministic
+pub fn steer_seek_fast_batch(mut state: CrowdsState) {
+    let mlen = state.members.len()
+    let grid = state.grid
+    let groups = state.groups.view_of()
+    let offsets = state.offsets.view_of()
+    let tick = state.tick
+    let threads = std.sync.SimPool.configured_threads()
+    if state.ids.view().len() >= 96u64 && threads > 1u64 && mlen > 1u64 {
+        let target_chunks = u64_min(threads, 4u64)
+        let chunk = u64_max((mlen + target_chunks - 1u64) / target_chunks, 64u64)
+        std.sync.SimPool.par_chunks_mut<Member>(
+            mut state.members.items.slice_mut(0u64, mlen),
+            chunk,
+            |chunk_idx, mut mchunk| {
+                let base = chunk_idx * chunk
+                for li in 0u64..mchunk.len() {
+                    let id = base + li
+                    if id == 0u64 { continue }
+                    steer_member_fast_inplace(grid, groups, offsets, tick, id, mut mchunk[li])
+                }
+            },
+        )
+    } else {
+        for j in 0u64..state.ids.view().len() {
+            let id = state.ids.view()[j].to_u64()
+            steer_member_fast_inplace(grid, groups, offsets, tick, id, mut state.members[id])
+        }
+    }
+}
+
+/// Zero-copy `steer_seek` directly over `world.Terrain` and borrowed `O: world.PluginServices`!
+pub fn steer_seek_world_services<O: world.PluginServices>(
+    mut state: CrowdsState,
+    id: u64,
+    has_nav: bool,
+    has_water: bool,
+    others: O,
+    terrain: world.Terrain,
+    seconds: f32,
+) {
+    let (target, activity) = steer_dispatch(mut state, id)
+    let gi = state.members[id].group.to_u64()
+    let tick = state.tick
+    let nav_on = state.config.view().avoidance.nav_coupling
+    let water_on = state.config.view().avoidance.water_coupling
+    let wade_depth = state.config.view().avoidance.wade_depth
+    let water_current_w = state.config.view().avoidance.water_current_weight
+
+    let volume = state.groups[gi].volume != 0u32
+    let speed = state.groups[gi].limits[0u64]
+    let acceleration = state.groups[gi].limits[1u64]
+    let turn_rate = state.groups[gi].limits[2u64]
+    let stop = state.groups[gi].limits[3u64]
+    let gate_id = state.groups[gi].gate.id
+
+    let d = physical(v_sub(target, state.members[id].pos), volume)
+    let distance = v_length(d)
+    if state.members[id].booking.point != 0u32 && state.members[id].next == 0u32 {
+        state.members[id].remaining = distance
+        state.members[id].error = distance
+    }
+    let walking = is_active_status(activity)
+        || activity == STATUS_OVERSIZE
+        || activity == STATUS_QUEUED
+        || activity == STATUS_CLOSED
+    let constrained = state.members[id].booking.point != 0u32
+        || state.members[id].next != 0u32
+        || gate_id != 0u32
+        || activity == STATUS_INVALIDATED
+        || activity == STATUS_PLANNING
+        || activity == STATUS_UNREACHABLE
+    let threshold = if state.members[id].tier == 1u32 { 2.5f32 } else { 2.0f32 }
+    let stride = if constrained || distance < threshold * speed { 1u32 } else { u32_max(state.groups[gi].stride, 1u32) }
+    state.members[id].tier = if constrained { 0u32 } else if stride > 1u32 { 2u32 } else { 1u32 }
+    if stride > 1u32
+        && state.members[id].tick != 0u32
+        && state.groups[gi].changed != tick
+        && (tick + id.to_u32()) % stride != 0u32
+        && activity == state.members[id].status
+    {
+        state.members[id].age = state.members[id].age + 1u32
+        return
+    }
+    state.groups[gi].updates = state.groups[gi].updates + 1u32
+    let elapsed = DT * (state.members[id].age + 1u32).to_f32()
+    state.members[id].age = 0u32
+    state.members[id].target = target
+    state.members[id].tick = tick
+    let tol = if state.members[id].booking.seat != 0u32 { pe_math.f32_min(stop, 0.045f32) } else { stop }
+    if activity == STATUS_MOVING && state.members[id].next == 0u32 && distance <= tol {
+        activity = STATUS_ARRIVED
+    }
+    let should_stop = !walking || activity == STATUS_ARRIVED || distance <= tol
+
+    let medium_current = state.groups[gi].current
+    if volume && water_on && has_water && water_current_w > 0.0f32 {
+        let p_vec = pe_math.Vec3.from_array(state.members[id].pos)
+        if world.PluginServices.water(others, p_vec, seconds) is .Some(sample) {
+            if state.members[id].pos[1u64] <= sample.height {
+                medium_current = v_add(medium_current, v_mul(sample.velocity.to_array(), water_current_w))
+            }
+        }
+    }
+
+    let requested = ZERO
+    if !should_stop && state.groups[gi].paused == 0u32 {
+        let target_speed = pe_math.f32_min(
+            pe_math.f32_min(speed, distance / DT),
+            sqrt_f32(2.0f32 * acceleration * pe_math.f32_max(distance - tol * 0.65f32, 0.0f32)),
+        )
+        let intended = v_mul(v_unit_with_len(d, distance), target_speed)
+        if activity == STATUS_MOVING && state.members[id].booking.point == 0u32 {
+            intended = steer_interests_fields(
+                state.grid, state.members[id].pos,
+                state.groups[gi].seek, state.groups[gi].follow, state.groups[gi].interest,
+                state.groups[gi].influences, state.groups[gi].distances, speed, volume,
+                state.groups[gi].seed, id, intended, tick,
+            )
+        }
+        let has_current = medium_current[0u64] != 0.0f32 || medium_current[1u64] != 0.0f32 || medium_current[2u64] != 0.0f32
+        intended = if has_current {
+            v_add(v_limit(v_sub(intended, medium_current), speed), medium_current)
+        } else {
+            v_limit(intended, speed)
+        }
+        let controller_wish = physical(intended, volume)
+        if v_dot(controller_wish, state.members[id].wish) < -0.35f32 * speed * speed {
+            state.members[id].reversals = if u32_sat_sub(tick, state.members[id].reversed) > 120u32 {
+                1u32
+            } else {
+                state.members[id].reversals + 1u32
+            }
+            state.members[id].reversed = tick
+        }
+        state.members[id].wish = controller_wish
+
+        let radii = state.groups[gi].radii
+        let weights = state.groups[gi].weights
+        let overlap = state.groups[gi].overlap
+        let soft = state.groups[gi].soft
+        let (social, c1) = steer_collective_fields(
+            state.grid, id, state.members[id].near, state.members[id].conflicts,
+            radii, weights, speed, volume, mut overlap, mut soft, controller_wish,
+        )
+        state.groups[gi].overlap = overlap
+        state.groups[gi].soft = soft
+        let walls = ZERO
+        if !state.grid.walls.is_empty() {
+            let (w_adj, hit2, c2) = steer_boundaries_fields(
+                state.grid, state.members[id].pos, state.members[id].radius, state.members[id].facing,
+                state.members[id].hit, c1, radii[0u64], radii[2u64], speed, volume, gate_id, controller_wish,
+            )
+            walls = w_adj
+            state.members[id].hit = hit2
+            state.members[id].conflicts = c2
+        } else {
+            state.members[id].conflicts = c1
+        }
+        requested = v_add(controller_wish, v_add(social, walls))
+        requested = if has_current {
+            v_add(v_limit(v_sub(requested, medium_current), speed), medium_current)
+        } else {
+            v_limit(requested, speed)
+        }
+
+        if (nav_on && has_nav) || (water_on && has_water) {
+            let g_copy = state.groups[gi]
+            let (adj_req, c3) = world_service_avoidance<O>(
+                state.members[id].pos, state.members[id].radius, state.members[id].half,
+                state.members[id].conflicts, g_copy, requested, nav_on, water_on, has_nav, has_water,
+                others, terrain, seconds, wade_depth,
+            )
+            requested = adj_req
+            state.members[id].conflicts = c3
+        }
+    } else {
+        state.members[id].wish = ZERO
+    }
+
+    let deliberate = activity == STATUS_YIELDING
+        || activity == STATUS_QUEUED
+        || activity == STATUS_CLOSED
+        || activity == STATUS_OCCUPIED
+        || activity == STATUS_ASSIGNED
+        || activity == STATUS_PLANNING
+        || activity == STATUS_INVALIDATED
+    if !deliberate && is_active_status(activity) && state.members[id].remaining > tol {
+        if u32_sat_sub(tick, state.members[id].sample) >= 60u32 {
+            state.members[id].progress = state.members[id].last_remaining - state.members[id].remaining
+            state.members[id].last_remaining = state.members[id].remaining
+            state.members[id].sample = tick
+            if state.members[id].progress < 0.035f32 {
+                state.members[id].stall = state.members[id].stall + 60u32
+            } else {
+                state.members[id].stall = 0u32
+            }
+        }
+        if state.members[id].stall >= 180u32 {
+            activity = STATUS_STUCK
+        } else if state.members[id].stall >= 60u32 {
+            let sign = if (id + state.groups[gi].seed.to_u64()) % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+            let strength = if state.members[id].stall >= 120u32 { 0.6f32 } else { 0.24f32 }
+            requested = v_add(v_mul(requested, 0.5f32), v_mul(side(state.members[id].facing), sign * strength * speed))
+            activity = STATUS_YIELDING
+        }
+        if state.members[id].reversals >= 3u32 && u32_sat_sub(tick, state.members[id].reversed) < 60u32 {
+            activity = STATUS_REVERSAL
+        }
+    } else {
+        state.members[id].last_remaining = state.members[id].remaining
+        state.members[id].sample = tick
+        state.members[id].stall = 0u32
+    }
+    if state.members[id].last_remaining == 0.0f32 {
+        state.members[id].last_remaining = state.members[id].remaining
+    }
+
+    let previous = physical(
+        if state.members[id].body_kind == 2u32 { state.members[id].request } else { state.grid.agents[id].vel },
+        volume,
+    )
+    if volume {
+        let bounds = state.groups[gi].bounds
+        let lo = pe_math.f32_min(bounds[0u64] - state.members[id].pos[1u64], 0.0f32)
+        let hi = pe_math.f32_max(bounds[1u64] - state.members[id].pos[1u64], 0.0f32)
+        requested[1u64] = pe_math.f32_clamp(
+            requested[1u64],
+            -sqrt_f32(-2.0f32 * acceleration * lo),
+            sqrt_f32(2.0f32 * acceleration * hi),
+        )
+    }
+    let next = v_add(previous, v_limit(v_sub(physical(requested, volume), previous), acceleration * elapsed))
+    if activity == STATUS_INVALIDATED || activity == STATUS_UNREACHABLE {
+        next = ZERO
+    }
+    if volume {
+        let bounds = state.groups[gi].bounds
+        let lo_v = pe_math.f32_min(bounds[0u64] - state.members[id].pos[1u64], 0.0f32) / DT
+        let hi_v = pe_math.f32_max(bounds[1u64] - state.members[id].pos[1u64], 0.0f32) / DT
+        next[1u64] = pe_math.f32_clamp(next[1u64], lo_v, hi_v)
+    }
+    let facing_target = if state.members[id].booking.seat != 0u32 && state.members[id].next == 0u32 && distance < 0.24f32 {
+        service_face(state, id)
+    } else {
+        next
+    }
+    let flen = v_length(facing_target)
+    if flen > 0.025f32 {
+        state.members[id].facing = steer_turn(state.members[id].facing, v_unit_with_len(facing_target, flen), turn_rate * elapsed)
+    }
+    state.members[id].request = canon_v3(next)
+    state.members[id].correction = canon_v3(v_sub(next, state.members[id].wish))
+    state.set_member_status(id, activity)
+}
+
+/// Pre-physics tick with optional sibling `NavProvider` + `WaterField` coupling.
+pub fn steer_step_coupled<N: pe_plugin.NavProvider, W: pe_plugin.WaterField>(
+    mut state: CrowdsState,
+    mut physics: CrowdPhysicsWorld,
+    terrain: CrowdTerrainView,
+    tick: u32,
+    nav: Option<N>,
+    water: Option<W>,
+) {
+    state.tick = tick
+    let seconds = tick.to_f32() / HZ
+
+    state.grid.scale = 1.0f32
+    for gi in 0u64..state.groups.len() {
+        state.groups[gi].checks = 0u32
+        state.groups[gi].updates = 0u32
+        state.groups[gi].overlap = 0.0f32
+        state.groups[gi].soft = 0.0f32
+        if state.groups[gi].count != 0u32 {
+            state.grid.scale = pe_math.f32_max(
+                pe_math.f32_max(state.grid.scale, state.groups[gi].radii[1u64]),
+                2.0f32 * state.groups[gi].largest,
+            )
+        }
+    }
+
+    let obs_only: bool = true
+    for idx in 0u64..state.ids.view().len() {
+        if state.members[state.ids.view()[idx].to_u64()].owner != 2u32 { obs_only = false; break }
+    }
+    state.grid.observers_only = obs_only
+
+    let retired_any: bool = false
+    if !state.grid.observers_only {
+        let n_ids = state.ids.view().len()
+        let ri: u64 = n_ids
+        while ri > 0u64 {
+            ri -= 1u64
+            let i = state.ids.view()[ri].to_u64()
+            if state.members[i].enabled == 0u32 { continue }
+            if state.members[i].owner == 2u32 {
+                let m = state.members[i]
+                state.grid.agents[i] = AgentSnap {
+                    pos: m.pos, vel: m.velocity, radius: m.radius, half: m.half
+                    priority: m.priority, cell: [0i32, 0i32, 0i32], fixed: 1u32
+                }
+                continue
+            }
+            let eid = {
+                let names = state.names.view()
+                names[i].clone()
+            }
+            let .Some(pose) = physics.pose(eid) else { continue }
+            let .Some(body) = physics.body(eid) else { continue }
+            if !pose.enabled {
+                state.members[i].enabled = 0u32
+                state.members[i].request = ZERO
+                state.members[i].accepted = ZERO
+                state.members[i].personal = 0u32
+                service_release(mut state, i, 9u32)
+                state.set_member_status(i, STATUS_RETIRED)
+                retired_any = true
+                continue
+            }
+            let gi = state.members[i].group.to_u64()
+            let g = state.groups[gi]
+            state.members[i].pos = pose.translation
+            state.members[i].old = pose.translation
+            let fixed: u32 = if state.members[i].group == 0u32
+                || g.paused != 0u32
+                || (g.active == 0u32 && state.members[i].personal == 0u32 && state.members[i].booking.point == 0u32)
+                || state.members[i].booking.occupied != 0u32
+            {
+                1u32
+            } else {
+                0u32
+            }
+            state.grid.agents[i] = AgentSnap {
+                pos: state.members[i].pos
+                vel: if body.kind is .Dynamic { pose.velocity } else { state.members[i].velocity }
+                radius: state.members[i].radius
+                half: state.members[i].half
+                priority: state.members[i].priority
+                cell: [0i32, 0i32, 0i32]
+                fixed
+            }
+        }
+    }
+
+    if retired_any {
+        state.recensus()
+        formation_schedule(mut state)
+    }
+
+    // Snapshot active obstacle bodies.
+    state.grid.walls.clear()
+    let obstacles = state.obstacles.view()
+    for oi in 0u64..obstacles.len() {
+        let obs = obstacles[oi]
+        let .Some(body) = physics.body(obs.entity_id) else { continue }
+        let .Some(pose) = physics.pose(obs.entity_id) else { continue }
+        if !pose.enabled { continue }
+        let shape_kind: u8 = 0u8
+        let dims = ZERO
+        match body.shape {
+            .Sphere { radius } => { shape_kind = 1u8; dims = [radius, 0.0f32, 0.0f32] }
+            .Box { half_extents } => { shape_kind = 2u8; dims = half_extents }
+            .Capsule { radius, half_height } => { shape_kind = 3u8; dims = [radius, half_height, 0.0f32] }
+            .Other => { continue }
+        }
+        state.grid.walls.push(WallSnap {
+            actor_key: obs.actor_key
+            translation: pose.translation
+            rotation: pose.rotation
+            velocity: pose.velocity
+            shape_kind
+            dimensions: dims
+            margin: obs.margin
+            weight: obs.weight
+        })
+    }
+
+    state.district.advance(state.tick)
+    service_step(mut state, physics)
+    state.planner.advance(state.tick, state.members.view_of(), state.ids.view().view_of())
+
+    if state.grid.observers_only {
+        state.rebuild_gpu_district()
+        return
+    }
+
+    for j in 0u64..state.ids.view().len() {
+        let id = state.ids.view()[j].to_u64()
+        if state.members[id].enabled == 0u32
+            || state.members[id].group == 0u32
+            || state.members[id].owner == 2u32
+        {
+            continue
+        }
+        if state.tick == 1u32 {
+            state.set_member_status(id, STATUS_PLANNING)
+            continue
+        }
+        steer_seek<CrowdTerrainView, N, W>(mut state, id, nav, water, terrain, seconds)
+
+        let m = state.members[id]
+        if m.body_kind == 3u32 && m.owner == 0u32 {
+            if physics.body(state.names.view()[id]) is .Some(body) && physics.pose(state.names.view()[id]) is .Some(pose) {
+                if body.kind is .Dynamic && pose.enabled {
+                    let delta = physical(v_sub(m.request, pose.velocity), state.groups[m.group.to_u64()].volume != 0u32)
+                    if v_dot(delta, delta) > 1.0e-12f32 {
+                        physics.apply_impulse(state.names.view()[id], v_mul(delta, body.mass))
+                    }
+                }
+            }
+        }
+    }
+
+    for gi in 1u64..state.groups.len() {
+        if state.groups[gi].overlap > 0.001f32 {
+            state.groups[gi].overlap_ticks = state.groups[gi].overlap_ticks + 1u32
+        }
+    }
+
+    controller_submit(state, mut physics)
+    state.rebuild_gpu_district()
+}

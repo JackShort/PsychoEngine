@@ -1,0 +1,715 @@
+/// The saved form of a `VegetationState`, and `VegetationSimPlugin`.
+namespace pe_vegetation
+
+// ============================================================================
+// Canonical Little-Endian Binary Snapshot / Restore (`PEVG` v2 — 1:1 with `sim.rs`)
+// ============================================================================
+
+priv struct SnapWriter {
+    pub buf: Vec<u8>
+}
+
+priv fn SnapWriter.new() -> SnapWriter {
+    SnapWriter { buf: Vec.with_capacity<u8>(4096u64) }
+}
+
+priv fn SnapWriter.bytes(mut w: SnapWriter, b: [u8]) {
+    for i in 0u64..b.len() { w.buf.push(b[i]) }
+}
+
+priv fn SnapWriter.u8(mut w: SnapWriter, v: u8) {
+    w.buf.push(v)
+}
+
+priv fn SnapWriter.bool(mut w: SnapWriter, v: bool) {
+    w.buf.push(if v { 1u8 } else { 0u8 })
+}
+
+priv fn SnapWriter.u32(mut w: SnapWriter, v: u32) {
+    w.buf.push((v & 0xffu32).to_u8())
+    w.buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    w.buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    w.buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn SnapWriter.f32(mut w: SnapWriter, v: f32) {
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    w.u32(bits)
+}
+
+priv fn SnapWriter.f32s(mut w: SnapWriter, xs: [f32]) {
+    for i in 0u64..xs.len() { w.f32(xs[i]) }
+}
+
+priv fn SnapWriter.str(mut w: SnapWriter, s: str) {
+    let b: [u8] = s
+    w.u32(b.len().to_u32())
+    w.bytes(b)
+}
+
+priv fn SnapWriter.plant(mut w: SnapWriter, p: Plant) {
+    w.str(p.entity_id)
+    w.u32(p.stable)
+    w.u32(p.profile)
+    w.bool(p.patch)
+    w.u32(p.removed)
+    w.f32(p.flowering)
+    w.u32(p.species)
+    w.u32(p.biome)
+    w.u32(p.age)
+    w.f32(p.x)
+    w.f32(p.z)
+    w.f32(p.size)
+    w.f32(p.leaves)
+    w.f32(p.water)
+    w.f32(p.snow)
+    w.f32(p.humus)
+    w.f32(p.health)
+    w.f32(p.light)
+    w.f32(p.demand)
+    w.f32s(p.seed)
+    w.f32(p.delay)
+    w.f32(p.variation)
+}
+
+@derive(Copy)
+priv struct SnapReader {
+    pub pos: u64
+}
+
+priv fn SnapReader.new() -> SnapReader { SnapReader { pos: 0u64 } }
+
+priv fn SnapReader.take_n(mut r: SnapReader, data: [u8], n: u64) -> u64 fails { VegError } {
+    if n > data.len() || r.pos > data.len() - n {
+        fail veg_err("truncated vegetation snapshot")
+    }
+    let start = r.pos
+    r.pos = r.pos + n
+    start
+}
+
+priv fn SnapReader.u8(mut r: SnapReader, data: [u8]) -> u8 fails { VegError } {
+    let start = r.take_n(data, 1u64)?
+    data[start]
+}
+
+priv fn SnapReader.bool(mut r: SnapReader, data: [u8]) -> bool fails { VegError } {
+    let b = r.u8(data)?
+    if b == 0u8 { return false }
+    if b == 1u8 { return true }
+    fail veg_err("invalid bool byte in vegetation snapshot")
+}
+
+priv fn SnapReader.u32(mut r: SnapReader, data: [u8]) -> u32 fails { VegError } {
+    let start = r.take_n(data, 4u64)?
+    data[start].to_u32()
+        | (data[start + 1u64].to_u32() << 8u32)
+        | (data[start + 2u64].to_u32() << 16u32)
+        | (data[start + 3u64].to_u32() << 24u32)
+}
+
+priv fn SnapReader.f32(mut r: SnapReader, data: [u8]) -> f32 fails { VegError } {
+    let v = std.f32.from_bits(r.u32(data)?)
+    if !std.f32.is_finite(v) {
+        fail veg_err("non-finite float in vegetation snapshot")
+    }
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn SnapReader.f32_2(mut r: SnapReader, data: [u8]) -> [f32; 2] fails { VegError } {
+    [r.f32(data)?, r.f32(data)?]
+}
+
+priv fn SnapReader.f32_3(mut r: SnapReader, data: [u8]) -> [f32; 3] fails { VegError } {
+    [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+}
+
+priv fn SnapReader.f32_4(mut r: SnapReader, data: [u8]) -> [f32; 4] fails { VegError } {
+    [r.f32(data)?, r.f32(data)?, r.f32(data)?, r.f32(data)?]
+}
+
+priv fn SnapReader.string(mut r: SnapReader, data: [u8], max_len: u64) -> str fails { VegError } {
+    let len = r.u32(data)?.to_u64()
+    if len > max_len {
+        fail veg_err("string exceeds limit in vegetation snapshot")
+    }
+    let start = r.take_n(data, len)?
+    std.text.from_utf8_lossy(data[start..(start + len)])
+}
+
+priv fn SnapReader.plant(mut r: SnapReader, data: [u8]) -> Plant fails { VegError } {
+    Plant {
+        entity_id: r.string(data, 256u64)?
+        stable: r.u32(data)?
+        profile: r.u32(data)?
+        patch: r.bool(data)?
+        removed: r.u32(data)?
+        flowering: r.f32(data)?
+        species: r.u32(data)?
+        biome: r.u32(data)?
+        age: r.u32(data)?
+        x: r.f32(data)?
+        z: r.f32(data)?
+        size: r.f32(data)?
+        leaves: r.f32(data)?
+        water: r.f32(data)?
+        snow: r.f32(data)?
+        humus: r.f32(data)?
+        health: r.f32(data)?
+        light: r.f32(data)?
+        demand: r.f32(data)?
+        seed: r.f32_4(data)?
+        delay: r.f32(data)?
+        variation: r.f32(data)?
+    }
+}
+
+pub fn VegetationState.snapshot_bytes(s: VegetationState) -> Vec<u8> {
+    let w = SnapWriter.new()
+    w.bytes(SNAPSHOT_MAGIC)
+    w.u32(SNAPSHOT_VERSION)
+    w.u32(s.tick)
+    w.u32(s.world_seed)
+    w.f32(s.water_y)
+
+    // Config as exact serde_json-compatible JSON (struct field order, -0.0/0.0 -> 0, ryu f64).
+    let cfg_json = jencode_ordered(s.config.view().to_json_norm0())
+    let cfg_b: [u8] = cfg_json
+    w.u32(cfg_b.len().to_u32())
+    w.bytes(cfg_b)
+
+    // Climate + wind channel
+    w.bool(s.climate.wind.enabled)
+    w.u32(s.climate.wind.received)
+    w.u32(s.climate.wind.source)
+    w.u32(s.climate.wind.response)
+    w.f32s(s.climate.wind.mean)
+    w.f32s(s.climate.wind.gust)
+    w.f32s(s.climate.wind.actual)
+    w.f32(s.climate.mean)
+    w.f32(s.climate.amplitude)
+    w.f32(s.climate.rain)
+    w.f32(s.climate.water)
+    w.f32(s.climate.solar)
+    w.f32(s.climate.coupling)
+
+    // Calendar & counters
+    w.u32(s.day)
+    w.u32(s.year)
+    w.u32(s.interval)
+    w.u32(s.days)
+    w.u32(s.last)
+    w.u32(s.steps)
+    w.u32(s.dirty)
+    w.u32(s.losses)
+    w.u32(s.recruits)
+    w.u32(s.edits)
+    w.u32(s.elapsed)
+    w.u32(s.visits)
+    w.u32(s.deferred)
+    w.u32(s.epoch)
+
+    // Species book (sorted by 1-based slot)
+    w.u32(s.book.view().len().to_u32())
+    for i in 0u64..s.book.view().entries.len() {
+        let e = s.book.view().entries[i]
+        let t = e.traits
+        w.u32(e.slot)
+        w.u32(t.species)
+        w.u32(t.guild)
+        w.u32(t.days)
+        w.f32(t.height)
+        w.f32(t.radius)
+        w.f32(t.winter)
+        w.f32s(t.open)
+        w.f32s(t.shed)
+        w.f32s(t.flower)
+        w.f32s(t.stages)
+        w.f32s(t.summer)
+        w.f32s(t.autumn)
+    }
+
+    // Roster (SortedMap lexicographic order)
+    w.u32(s.roster.len().to_u32())
+    for i in 0u64..s.roster.len() {
+        if s.roster.key_at(i) is .Some(id) && s.roster.val_at_view(i) is .Some(reg) {
+            w.str(id)
+            w.u32(reg.input.guild)
+            w.u32(reg.input.stable)
+            w.u32(reg.input.profile)
+            w.bool(reg.input.patch)
+            w.f32(reg.input.initial)
+            w.f32(reg.input.exposure)
+            w.f32(reg.input.fertility)
+            w.f32(reg.input.irrigation)
+            w.f32s(reg.authored_pos)
+        }
+    }
+
+    // Active plants
+    w.u32(s.plants.len().to_u32())
+    for i in 0u64..s.plants.len() { w.plant(s.plants[i]) }
+
+    // Dormant plants
+    w.u32(s.dormant.len().to_u32())
+    for i in 0u64..s.dormant.len() { w.plant(s.dormant[i]) }
+
+    // Retired records
+    w.u32(s.retired.len().to_u32())
+    for i in 0u64..s.retired.len() {
+        let r = s.retired[i]
+        w.u32(r[0u64])
+        w.u32(r[1u64])
+        w.u32(r[2u64])
+    }
+
+    // Trampler prev_xz + body_prev_xz + active contacts
+    w.u32(s.tramplers.len().to_u32())
+    for i in 0u64..s.tramplers.len() {
+        if s.tramplers.key_at(i) is .Some(id) && s.tramplers.val_at_view(i) is .Some(t) {
+            w.str(id)
+            w.bool(t.prev_xz is .Some(_))
+            if t.prev_xz is .Some(xz) { w.f32s(xz) }
+        }
+    }
+    w.u32(s.body_prev_xz.len().to_u32())
+    for i in 0u64..s.body_prev_xz.len() {
+        if s.body_prev_xz.key_at(i) is .Some(id) && s.body_prev_xz.val_at_view(i) is .Some(xz) {
+            w.str(id)
+            let pair: [f32; 2] = [xz[0u64], xz[1u64]]
+            w.f32s(pair)
+        }
+    }
+    w.u32(s.contacts.len().to_u32())
+    for i in 0u64..s.contacts.len() {
+        let c = s.contacts[i]
+        w.f32s(c.from)
+        w.f32s(c.to)
+        w.f32(c.radius)
+        w.f32(c.strength)
+        w.f32s(c.heading)
+        w.u32(c.born_tick)
+    }
+
+    // Resolved environment state
+    w.f32s(s.resolved_wind)
+    w.f32(s.resolved_wetness)
+    w.f32(s.resolved_snow)
+
+    // Only a world whose origin has moved or carrying high-scale bend_volumes/trample_grid
+    // writes the suffix; default worlds keep 100% byte-identical 1292-byte PEVG v2 parity.
+    let volumes = s.bend_volumes.view()
+    let has_ext = !volumes.is_empty() || !s.trample_grid.view().is_empty() || s.persistent_trampling
+    if s.frame[0u64] != 0.0f32 || s.frame[1u64] != 0.0f32 || s.frame[2u64] != 0.0f32 || has_ext {
+        w.f32s(s.frame)
+        w.f32(s.front)
+    }
+    if has_ext {
+        let pet2: [u8; 4] = [80u8, 69u8, 84u8, 50u8] // "PET2"
+        w.bytes(pet2)
+        w.u32(1u32)
+        w.bool(s.persistent_trampling)
+        w.u32(volumes.len().to_u32())
+        for i in 0u64..volumes.len() {
+            push_bend_volume_le(mut w.buf, volumes[i])
+        }
+        let tg_bytes = s.trample_grid.view().snapshot_petg()
+        w.u32(tg_bytes.len().to_u32())
+        w.bytes(tg_bytes.view_of())
+    }
+    w.buf
+}
+
+pub fn VegetationState.restore_bytes(mut s: VegetationState, bytes: [u8]) fails { VegError } {
+    let r = SnapReader.new()
+    let m0 = r.take_n(bytes, 4u64)?
+    if bytes[m0] != SNAPSHOT_MAGIC[0u64]
+        || bytes[m0 + 1u64] != SNAPSHOT_MAGIC[1u64]
+        || bytes[m0 + 2u64] != SNAPSHOT_MAGIC[2u64]
+        || bytes[m0 + 3u64] != SNAPSHOT_MAGIC[3u64]
+    {
+        fail veg_err("invalid vegetation snapshot magic (expected PEVG)")
+    }
+    let version = r.u32(bytes)?
+    if version != SNAPSHOT_VERSION {
+        fail veg_err("unsupported vegetation snapshot version")
+    }
+    let tick = r.u32(bytes)?
+    let world_seed = r.u32(bytes)?
+    let water_y = r.f32(bytes)?
+
+    let cfg_len = r.u32(bytes)?.to_u64()
+    if cfg_len > 67_108_864u64 {
+        fail veg_err("vegetation snapshot config exceeds 64 MiB")
+    }
+    let cfg_start = r.take_n(bytes, cfg_len)?
+    let cfg_str = std.text.from_utf8_lossy(bytes[cfg_start..(cfg_start + cfg_len)])
+    let cfg_val = parse_json_str(cfg_str)?
+    let config = VegetationConfig.from_json(cfg_val)?
+    config.validate()?
+
+    let climate = Climate {
+        wind: Wind {
+            enabled: r.bool(bytes)?
+            received: r.u32(bytes)?
+            source: r.u32(bytes)?
+            response: r.u32(bytes)?
+            mean: r.f32_3(bytes)?
+            gust: r.f32_3(bytes)?
+            actual: r.f32_3(bytes)?
+        }
+        mean: r.f32(bytes)?
+        amplitude: r.f32(bytes)?
+        rain: r.f32(bytes)?
+        water: r.f32(bytes)?
+        solar: r.f32(bytes)?
+        coupling: r.f32(bytes)?
+    }
+
+    let day = r.u32(bytes)?
+    if day > 364u32 { fail veg_err("invalid day in vegetation snapshot") }
+    let year = r.u32(bytes)?
+    let interval = r.u32(bytes)?
+    if interval < 1u32 || interval > 3600u32 { fail veg_err("invalid interval in vegetation snapshot") }
+    let days = r.u32(bytes)?
+    if days > 7u32 { fail veg_err("invalid days step in vegetation snapshot") }
+    let last = r.u32(bytes)?
+    let steps = r.u32(bytes)?
+    let dirty = r.u32(bytes)?
+    let losses = r.u32(bytes)?
+    let recruits = r.u32(bytes)?
+    let edits = r.u32(bytes)?
+    let elapsed = r.u32(bytes)?
+    let visits = r.u32(bytes)?
+    let deferred = r.u32(bytes)?
+    let epoch = r.u32(bytes)?
+
+    let book_len = r.u32(bytes)?.to_u64()
+    if book_len > TRAITS_CAP { fail veg_err("vegetation snapshot species book exceeds limit") }
+    let book = SpeciesBook.new()
+    for _ in 0u64..book_len {
+        let slot = r.u32(bytes)?
+        if slot < 1u32 || slot.to_u64() > TRAITS_CAP { fail veg_err("invalid species slot in vegetation snapshot") }
+        let sp = r.u32(bytes)?
+        let gu = r.u32(bytes)?
+        let d_raw = r.u32(bytes)?
+        let traits = Traits {
+            species: sp
+            guild: gu
+            days: if d_raw > 1u32 { d_raw } else { 1u32 }
+            height: r.f32(bytes)?
+            radius: r.f32(bytes)?
+            winter: r.f32(bytes)?
+            open: r.f32_2(bytes)?
+            shed: r.f32_2(bytes)?
+            flower: r.f32_2(bytes)?
+            stages: r.f32_4(bytes)?
+            summer: r.f32_3(bytes)?
+            autumn: r.f32_3(bytes)?
+        }
+        book.insert(slot, move traits)
+    }
+
+    let roster_len = r.u32(bytes)?.to_u64()
+    if roster_len > MAX_PLOTS { fail veg_err("vegetation snapshot roster exceeds limit") }
+    let roster = pe_codec.SortedMap.new<PlotRegistration>()
+    for _ in 0u64..roster_len {
+        let entity_id = r.string(bytes, 256u64)?
+        let input = PlotInput {
+            guild: r.u32(bytes)?
+            stable: r.u32(bytes)?
+            profile: r.u32(bytes)?
+            patch: r.bool(bytes)?
+            initial: r.f32(bytes)?
+            exposure: r.f32(bytes)?
+            fertility: r.f32(bytes)?
+            irrigation: r.f32(bytes)?
+        }
+        let authored_pos = r.f32_3(bytes)?
+        let key = entity_id.clone()
+        let _ = roster.insert(move key, PlotRegistration { entity_id: move entity_id, input, authored_pos })
+    }
+
+    let plants_len = r.u32(bytes)?.to_u64()
+    if plants_len > MAX_PLOTS { fail veg_err("vegetation snapshot active plots exceed limit") }
+    let plants = Vec.with_capacity<Plant>(if plants_len < 4096u64 { plants_len } else { 4096u64 })
+    for _ in 0u64..plants_len { plants.push(r.plant(bytes)?) }
+
+    let dormant_len = r.u32(bytes)?.to_u64()
+    if dormant_len > MAX_DORMANT { fail veg_err("vegetation snapshot dormant plots exceed limit") }
+    let dormant = Vec.with_capacity<Plant>(if dormant_len < 4096u64 { dormant_len } else { 4096u64 })
+    for _ in 0u64..dormant_len { dormant.push(r.plant(bytes)?) }
+
+    let retired_len = r.u32(bytes)?.to_u64()
+    if retired_len > MAX_RETIRED { fail veg_err("vegetation snapshot retired plots exceed limit") }
+    let retired = Vec.with_capacity<[u32; 3]>(if retired_len < 4096u64 { retired_len } else { 4096u64 })
+    for _ in 0u64..retired_len { retired.push([r.u32(bytes)?, r.u32(bytes)?, r.u32(bytes)?]) }
+
+    let trampler_len = r.u32(bytes)?.to_u64()
+    if trampler_len > MAX_BEND_CONTACTS { fail veg_err("vegetation snapshot tramplers exceed limit") }
+    let trampler_prev = pe_codec.SortedMap.new<Option<[f32; 2]>>()
+    for _ in 0u64..trampler_len {
+        let id = r.string(bytes, 256u64)?
+        let has = r.bool(bytes)?
+        let prev: Option<[f32; 2]> = if has { Option<[f32; 2]>.Some(r.f32_2(bytes)?) } else { Option<[f32; 2]>.None }
+        let _ = trampler_prev.insert(move id, prev)
+    }
+
+    let body_prev_len = r.u32(bytes)?.to_u64()
+    if body_prev_len > MAX_PLOTS { fail veg_err("vegetation snapshot body prev map exceeds limit") }
+    let body_prev_xz = pe_codec.SortedMap.new<[f32; 2]>()
+    for _ in 0u64..body_prev_len {
+        let id = r.string(bytes, 256u64)?
+        let xz = r.f32_2(bytes)?
+        let _ = body_prev_xz.insert(move id, xz)
+    }
+
+    let contact_len = r.u32(bytes)?.to_u64()
+    if contact_len > MAX_BEND_CONTACTS { fail veg_err("vegetation snapshot contacts exceed limit") }
+    let contacts = Vec.with_capacity<BendContact>(if contact_len < 4096u64 { contact_len } else { 4096u64 })
+    for _ in 0u64..contact_len {
+        contacts.push(BendContact {
+            from: r.f32_2(bytes)?
+            to: r.f32_2(bytes)?
+            radius: r.f32(bytes)?
+            strength: r.f32(bytes)?
+            heading: r.f32_2(bytes)?
+            born_tick: r.u32(bytes)?
+        })
+    }
+
+    let resolved_wind = r.f32_3(bytes)?
+    let resolved_wetness = r.f32(bytes)?
+    let resolved_snow = r.f32(bytes)?
+    let frame: [f32; 3] = if r.pos < bytes.len() { r.f32_3(bytes)? } else { [0.0f32, 0.0f32, 0.0f32] }
+    let front: f32 = if r.pos < bytes.len() { r.f32(bytes)? } else { 0.0f32 }
+
+    let persistent_trampling = false
+    let bend_volumes = Vec.new<BendVolume>()
+    let trample_grid = TrampleGrid.empty()
+    if r.pos + 8u64 <= bytes.len()
+        && bytes[r.pos] == 80u8
+        && bytes[r.pos + 1u64] == 69u8
+        && bytes[r.pos + 2u64] == 84u8
+        && bytes[r.pos + 3u64] == 50u8
+    {
+        let _ = r.take_n(bytes, 4u64)?
+        let ext_ver = r.u32(bytes)?
+        if ext_ver != 1u32 { fail veg_err("unsupported PET2 vegetation extension version") }
+        persistent_trampling = r.bool(bytes)?
+        let bv_len = r.u32(bytes)?.to_u64()
+        if bv_len > MAX_BEND_CONTACTS { fail veg_err("PET2 bend volumes exceed limit") }
+        bend_volumes = Vec.with_capacity<BendVolume>(if bv_len < 4096u64 { bv_len } else { 4096u64 })
+        for _ in 0u64..bv_len {
+            let start = r.take_n(bytes, BEND_VOLUME_WIRE_BYTES)?
+            bend_volumes.push(read_bend_volume_le(bytes, start)?)
+        }
+        let tg_len = r.u32(bytes)?.to_u64()
+        let tg_start = r.take_n(bytes, tg_len)?
+        trample_grid.restore_petg(bytes[tg_start..(tg_start + tg_len)])?
+    }
+
+    if r.pos != bytes.len() {
+        fail veg_err("trailing bytes in vegetation snapshot")
+    }
+
+    // Commit atomically after full validation.
+    let frame_delta = pe_math.Vec3.new(
+        frame[0u64] - s.frame[0u64],
+        frame[1u64] - s.frame[1u64],
+        frame[2u64] - s.frame[2u64],
+    )
+    s.tick = tick
+    s.world_seed = world_seed
+    s.water_y = water_y
+    s.config = std.Cow.new(move config)
+    s.climate = move climate
+    s.day = day
+    s.year = year
+    s.interval = interval
+    s.days = days
+    s.last = last
+    s.steps = steps
+    s.dirty = dirty
+    s.losses = losses
+    s.recruits = recruits
+    s.edits = edits
+    s.elapsed = elapsed
+    s.visits = visits
+    s.deferred = deferred
+    s.epoch = epoch
+    s.book = std.Cow.new(move book)
+    s.roster = move roster
+    s.plants = move plants
+    s.dormant = move dormant
+    s.retired = move retired
+    let tkeys = s.tramplers.keys_cloned()
+    for i in 0u64..tkeys.len() {
+        let id = tkeys[i]
+        if s.tramplers.get_view(id) is .Some(t) {
+            let t2 = t.clone_val()
+            t2.prev_xz = match trampler_prev.get_view(id) {
+                .Some(opt) => match opt {
+                    .Some(xz) => Option<[f32; 2]>.Some([xz[0u64], xz[1u64]])
+                    .None => Option<[f32; 2]>.None
+                }
+                .None => Option<[f32; 2]>.None
+            }
+            let _ = s.tramplers.insert(id.clone(), move t2)
+        }
+    }
+    s.body_prev_xz = move body_prev_xz
+    s.contacts = move contacts
+    s.resolved_wind = resolved_wind
+    s.resolved_wetness = resolved_wetness
+    s.resolved_snow = resolved_snow
+    let stands = s.stand_entities.edit()
+    for i in 0u64..stands[0u64].len() { stands[0u64][i].origin = stands[0u64][i].origin.add(frame_delta) }
+    s.frame = frame
+    s.front = front
+    s.persistent_trampling = persistent_trampling
+    s.bend_volumes = std.Cow.new(move bend_volumes)
+    s.trample_grid = std.Cow.new(move trample_grid)
+    s.bend_grid = std.Cow.new(BendSpatialGrid.empty())
+    if !s.bend_volumes.view().is_empty() { s.rebuild_bend_spatial_grid() }
+    s.rebuild_derived_plain()
+    s.sync_world_anchor()
+    s.provisional = true
+}
+
+impl pe_plugin.PluginState for VegetationState {
+    fn snapshot(s: VegetationState) -> Vec<u8> {
+        s.snapshot_bytes()
+    }
+
+    fn restore(mut s: VegetationState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        s.restore_bytes(bytes) catch {
+            e => fail pe_plugin.PluginError.RestoreFailed { reason: e.message }
+        }
+    }
+}
+
+// ============================================================================
+// `VegetationSimPlugin` (`pe_plugin.SimPlugin<VegetationState>`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct VegetationSimPlugin {}
+
+pub fn VegetationSimPlugin.new() -> VegetationSimPlugin { VegetationSimPlugin {} }
+
+/// Carry vegetation ecology memory across a level/cell transition (`sim.rs::SimPlugin::carry`).
+pub fn carry_vegetation_state(src: VegetationState, mut dst: VegetationState) {
+    dst.tick = src.tick
+    dst.world_seed = src.world_seed
+    dst.climate = src.climate.clone_val()
+    dst.day = src.day
+    dst.year = src.year
+    dst.interval = src.interval
+    dst.days = src.days
+    dst.last = src.last
+    dst.steps = src.steps
+    dst.dirty = if src.dirty > 1u32 { src.dirty } else { 1u32 }
+    dst.losses = src.losses
+    dst.recruits = src.recruits
+    dst.edits = src.edits
+    dst.elapsed = src.elapsed
+    dst.visits = src.visits
+    dst.deferred = src.deferred
+    dst.epoch = src.epoch
+    dst.book = src.book.clone()
+    let pl = Vec.with_capacity<Plant>(src.plants.len())
+    for i in 0u64..src.plants.len() { pl.push(src.plants[i].clone_val()) }
+    dst.plants = move pl
+    let dm = Vec.with_capacity<Plant>(src.dormant.len())
+    for i in 0u64..src.dormant.len() { dm.push(src.dormant[i].clone_val()) }
+    dst.dormant = move dm
+    let rt = Vec.with_capacity<[u32; 3]>(src.retired.len())
+    for i in 0u64..src.retired.len() { rt.push(src.retired[i]) }
+    dst.retired = move rt
+    let ct = Vec.with_capacity<BendContact>(src.contacts.len())
+    for i in 0u64..src.contacts.len() { ct.push(src.contacts[i]) }
+    dst.contacts = move ct
+    dst.resolved_wind = src.resolved_wind
+    dst.resolved_wetness = src.resolved_wetness
+    dst.resolved_snow = src.resolved_snow
+    dst.rebuild_derived_plain()
+    dst.sync_world_anchor()
+}
+
+impl pe_plugin.SimPlugin<VegetationState> for VegetationSimPlugin {
+    fn id(_p: VegetationSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: "vegetation" }
+    }
+
+    fn dependencies(_p: VegetationSimPlugin) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: VegetationSimPlugin) -> Vec<str> {
+        let out = Vec.with_capacity<str>(2u64)
+        out.push("atmosphere")
+        out.push("ocean")
+        out
+    }
+
+    fn init(_p: VegetationSimPlugin, seed: u32, config_json: str) -> VegetationState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        let cfg = if trimmed.is_empty() || trimmed == "null" || trimmed == "true" {
+            VegetationConfig.default()
+        } else {
+            let val = parse_json_str(trimmed) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+            VegetationConfig.from_json(val) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+        }
+        let proj = VegProject.flat()
+        VegetationState.from_project(proj, move cfg, seed) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+    }
+
+    fn pre_physics(_p: VegetationSimPlugin, mut state: VegetationState, _ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        let phys = VegPhysics.new()
+        let poses = pe_codec.SortedMap.new<[f32; 3]>()
+        state.snapshot_pre_physics_tramplers(phys, poses)
+    }
+
+    fn post_physics(_p: VegetationSimPlugin, mut state: VegetationState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        let stage = VegStage {
+            terrain: state.terrain_snapshot.view().clone_val()
+            water_y: state.water_y
+            weather: VegStageWeather.default()
+        }
+        let phys = VegPhysics.new()
+        let poses = pe_codec.SortedMap.new<[f32; 3]>()
+        state.climate.wind.advance()
+        state.update_environment_coupling<NoAtmosphereField>(ctx.tick, stage, Option<NoAtmosphereField>.None)
+        state.update_trampling_contacts(ctx.tick, stage, phys, poses)
+        state.pulse_with_fields<NoAtmosphereField, NoWaterField>(
+            ctx.tick, ctx.seed, stage, phys, poses,
+            Option<NoAtmosphereField>.None, Option<NoWaterField>.None,
+        ) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+    }
+
+    fn carry(_p: VegetationSimPlugin, prev: VegetationState, mut next: VegetationState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        carry_vegetation_state(prev, mut next)
+    }
+
+    fn shift_frame(_p: VegetationSimPlugin, mut state: VegetationState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift([delta.x, delta.y, delta.z])
+    }
+}
+
+/// Canonical Psychoscript method names exposed by `pe-vegetation` (8 commands + 9 queries = 17).
+pub const SCRIPT_COMMANDS: [str; 8] = [
+    "species", "remove", "airflow", "climate", "calendar", "disturb", "sow", "trample",
+]
+
+pub const SCRIPT_QUERIES: [str; 9] = [
+    "page", "progress", "phenotype", "flow", "status", "plant", "site", "survey", "bend",
+]

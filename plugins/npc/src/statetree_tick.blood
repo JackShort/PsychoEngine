@@ -1,0 +1,437 @@
+/// The tick of one character, and of many at once.
+namespace pe_npc
+
+// ============================================================================
+// Single-Agent Deterministic Tick (`StateTree.tick_agent`)
+// ============================================================================
+
+/// Executes one deterministic fixed-tick evaluation of `tree` for `agent_id`:
+/// 1. Prunes expired state/transition cooldowns & ticks parallel `Evaluators` into `eval_bb`.
+/// 2. Initializes active path from `tree.root` on first tick (running `Enter` tasks top-down).
+/// 3. Ticks active path tasks top-down to gather `Tick` intents & per-level `TaskStatus`.
+/// 4. Evaluates priority-sorted transitions across active path (`OnEvent`, `OnStateCompleted`,
+///    `OnStateFailed`, `OnTick`) with `min_ticks` hysteresis, timeouts, cooldowns, and
+///    deterministic tie-breaking (`priority desc -> depth desc -> authored_index asc`).
+/// 5. Performs LCA-diffed transition (`Exit` bottom-up + `Enter` top-down) and emits `Decision`/`Trace`.
+@deterministic
+pub fn StateTree.tick_agent(
+    tree: StateTree,
+    agent_id: str,
+    obs: Observation,
+    actor_tags: [str],
+    mut inst: StateTreeInstance,
+    tick: u32,
+    emit_trace: bool = true,
+) -> StateTreeStepOutput {
+    inst.prune_cooldowns(tick)
+    let intents = Vec.new<TreeIntent>()
+    let prev_leaf_idx = inst.path.leaf()
+    let prev_leaf = if prev_leaf_idx != STATETREE_NONE && prev_leaf_idx.to_u64() < tree.nodes.len() {
+        tree.nodes[prev_leaf_idx.to_u64()].id.clone()
+    } else { "" }
+
+    // 1. Evaluators ALWAYS tick before state selection & transition evaluation
+    let eval_bb = eval_tree_evaluators(tree, inst, obs, actor_tags, tick)
+
+    // 2. Initial entry when path is empty
+    if inst.path.len == 0u8 {
+        let .Some(init_path) = select_state_path(tree, tree.root, inst, eval_bb, obs, actor_tags, tick) else {
+            inst.pending_events.clear()
+            inst.last_reason = "no_initial_state"
+            inst.last_intents.clear()
+            return StateTreeStepOutput {
+                agent_id: agent_id.clone(), changed: false, previous_leaf: prev_leaf, current_leaf: "",
+                path: inst.path, reason: "no_initial_state", intents: move intents, decision: .None, trace: .None,
+            }
+        }
+        let n = init_path.len.to_u64()
+        for d in 0u64..n { init_path.entered_at[d] = tick }
+        init_path.serial = 1u32
+        init_path.last_tick = tick
+        inst.path = init_path
+        inst.last_transition_tick = tick
+        for d in 0u64..n {
+            let _ = run_node_tasks(tree, inst.path.nodes[d], .Enter, agent_id, mut inst, eval_bb, obs, actor_tags, tick, 0u32, mut intents)
+        }
+        inst.pending_events.clear()
+        let cur_leaf = inst.active_leaf_name(tree)
+        inst.last_reason = "enter"
+        inst.last_intents.clear()
+        for ii in 0u64..intents.len() { inst.last_intents.push(intents[ii].clone_intent()) }
+        let (dec_opt, tr_opt) = build_statetree_trace(tree, agent_id, cur_leaf, prev_leaf, "enter", inst.path, obs, tick, emit_trace)
+        return StateTreeStepOutput {
+            agent_id: agent_id.clone(), changed: true, previous_leaf: prev_leaf, current_leaf: cur_leaf,
+            path: inst.path, reason: "enter", intents: move intents, decision: move dec_opt, trace: move tr_opt,
+        }
+    }
+
+    // 3. Tick active path tasks top-down (`0..path.len`) and track per-depth TaskStatus
+    let plen = inst.path.len.to_u64()
+    let level_status: [u8; 8] = [0u8; 8]
+    for d in 0u64..plen {
+        let nid = inst.path.nodes[d]
+        let tids = inst.path.ticks_at(d, tick)
+        let st = run_node_tasks(tree, nid, .Tick, agent_id, mut inst, eval_bb, obs, actor_tags, tick, tids, mut intents)
+        level_status[d] = st.code()
+    }
+    let leaf_status = if plen > 0u64 { level_status[plen - 1u64] } else { 0u8 }
+    inst.path.status = leaf_status
+
+    // 4. Evaluate priority-sorted transitions across active path (`priority desc -> depth desc -> authored_index asc`)
+    let found_tr = false
+    let best_tr_idx: u32 = 0u32
+    let best_tr_prio: i32 = -2147483647i32
+    let best_tr_depth: u64 = 0u64
+    let best_tr_auth: u32 = 0xffff_ffffu32
+    let best_new_path = ActiveStatePath.empty()
+
+    let events = inst.pending_events.view_of()
+    let di = plen
+    while di > 0u64 {
+        di -= 1u64
+        let nid = inst.path.nodes[di]
+        let nd = tree.nodes[nid.to_u64()]
+        let tids = inst.path.ticks_at(di, tick)
+        let timed_out = nd.timeout_ticks > 0u32 && tids >= nd.timeout_ticks
+        let locked = nd.min_ticks > 0u32 && tids < nd.min_ticks && !timed_out
+        let st_code = level_status[di]
+        let t_start = nd.trans_start.to_u64()
+        let t_len = nd.trans_len.to_u64()
+
+        for ti in 0u64..t_len {
+            let abs_ti = t_start + ti
+            let tr = tree.transitions[abs_ti]
+            // Prune if a strictly better transition was already found
+            if found_tr {
+                let can_beat = tr.priority > best_tr_prio
+                    || (tr.priority == best_tr_prio && di > best_tr_depth)
+                    || (tr.priority == best_tr_prio && di == best_tr_depth && tr.authored_index < best_tr_auth)
+                if !can_beat { continue }
+            }
+            if inst.is_trans_on_cooldown(abs_ti.to_u32(), tick) { continue }
+
+            // Trigger match
+            let trig_ok = match tr.trigger {
+                .OnTick => true
+                .OnStateCompleted => st_code == 1u8 || timed_out
+                .OnStateFailed => st_code == 2u8
+                .OnEvent => match tr.event {
+                    .Some(ev_name) => vec_contains_str(events, ev_name)
+                    .None => false
+                }
+            }
+            if !trig_ok { continue }
+
+            // Hysteresis (`min_ticks`) check (OnStateCompleted / OnStateFailed bypass min_ticks; OnTick/OnEvent require interrupt & interruptible)
+            let bypass_lock = (tr.trigger is .OnStateCompleted) || (tr.trigger is .OnStateFailed)
+                || (tr.interrupt && nd.interruptible)
+            if locked && !bypass_lock { continue }
+
+            // Check transition conditions
+            if !eval_cond_range(tree, tr.cond_start, tr.cond_len, inst.path, eval_bb, inst.blackboard, obs, actor_tags, tick, tids) {
+                continue
+            }
+
+            // Target selection (enter conditions & child selection must succeed!)
+            let .Some(candidate_path) = select_state_path(tree, tr.target, inst, eval_bb, obs, actor_tags, tick) else {
+                continue
+            }
+
+            found_tr = true
+            best_tr_idx = abs_ti.to_u32()
+            best_tr_prio = tr.priority
+            best_tr_depth = di
+            best_tr_auth = tr.authored_index
+            best_new_path = candidate_path
+            // Transitions within this node are sorted by (priority desc, authored_index asc), so first match at this node wins for this node!
+            break
+        }
+    }
+
+    // Consume events after transition evaluation
+    inst.pending_events.clear()
+
+    // 5. Also check utility re-evaluation on active ChildrenByUtility parent if no explicit transition fired
+    let chosen_reason: str = "stay"
+    let changed = false
+
+    if found_tr {
+        let tr = tree.transitions[best_tr_idx.to_u64()]
+        if tr.cooldown_ticks > 0u32 {
+            inst.set_trans_cooldown(best_tr_idx, tick + tr.cooldown_ticks)
+        }
+        chosen_reason = match tr.reason {
+            .Some(r) => r.clone()
+            .None => match tr.trigger {
+                .OnEvent => match tr.event { .Some(ev) => "event:${ev}", .None => "event" }
+                .OnStateCompleted => "completed"
+                .OnStateFailed => "failed"
+                .OnTick => if tr.interrupt { "interrupt" } else { "transition" }
+            }
+        }
+        // LCA diff: Exit exited nodes bottom-up, Enter entered nodes top-down!
+        let old_path = inst.path
+        let lca = old_path.lca_len(best_new_path)
+        let old_len = old_path.len.to_u64()
+        let ex = old_len
+        while ex > lca {
+            ex -= 1u64
+            let ex_id = old_path.nodes[ex]
+            let ex_ticks = old_path.ticks_at(ex, tick)
+            let _ = run_node_tasks(tree, ex_id, .Exit, agent_id, mut inst, eval_bb, obs, actor_tags, tick, ex_ticks, mut intents)
+            let cd = tree.nodes[ex_id.to_u64()].cooldown_ticks
+            if cd > 0u32 { inst.set_state_cooldown(ex_id, tick + cd) }
+        }
+        // Preserve entered_at for shared ancestor levels < lca; stamp tick for newly entered levels >= lca
+        let new_len = best_new_path.len.to_u64()
+        for k in 0u64..lca { best_new_path.entered_at[k] = old_path.entered_at[k] }
+        for k in lca..new_len { best_new_path.entered_at[k] = tick }
+        best_new_path.serial = if old_path.serial < 0xffff_ffffu32 { old_path.serial + 1u32 } else { 0xffff_ffffu32 }
+        best_new_path.last_tick = tick
+        best_new_path.status = 0u8
+        inst.path = best_new_path
+        inst.last_transition_tick = tick
+        for k in lca..new_len {
+            let _ = run_node_tasks(tree, inst.path.nodes[k], .Enter, agent_id, mut inst, eval_bb, obs, actor_tags, tick, 0u32, mut intents)
+        }
+        changed = true
+    } else {
+        // Check if any ancestor along the active path uses ChildrenByUtility and wants to re-select a better child
+        let reselected = false
+        for d in 0u64..plen {
+            let nid = inst.path.nodes[d]
+            let nd = tree.nodes[nid.to_u64()]
+            if !(nd.selection is .ChildrenByUtility) || d + 1u64 >= plen { continue }
+            let cur_child = inst.path.nodes[d + 1u64]
+            let cnd = tree.nodes[cur_child.to_u64()]
+            let ctids = inst.path.ticks_at(d + 1u64, tick)
+            let clocked = cnd.min_ticks > 0u32 && ctids < cnd.min_ticks
+            if clocked { continue }
+            if select_state_path(tree, nid, inst, eval_bb, obs, actor_tags, tick) is .Some(util_path_val) {
+                let util_path = util_path_val
+                if util_path.leaf() != inst.path.leaf() {
+                    let old_path = inst.path
+                    let lca = old_path.lca_len(util_path)
+                    let ex = old_path.len.to_u64()
+                    while ex > lca {
+                        ex -= 1u64
+                        let ex_id = old_path.nodes[ex]
+                        let ex_ticks = old_path.ticks_at(ex, tick)
+                        let _ = run_node_tasks(tree, ex_id, .Exit, agent_id, mut inst, eval_bb, obs, actor_tags, tick, ex_ticks, mut intents)
+                        let cd = tree.nodes[ex_id.to_u64()].cooldown_ticks
+                        if cd > 0u32 { inst.set_state_cooldown(ex_id, tick + cd) }
+                    }
+                    let new_len = util_path.len.to_u64()
+                    for k in 0u64..lca { util_path.entered_at[k] = old_path.entered_at[k] }
+                    for k in lca..new_len { util_path.entered_at[k] = tick }
+                    util_path.serial = if old_path.serial < 0xffff_ffffu32 { old_path.serial + 1u32 } else { 0xffff_ffffu32 }
+                    util_path.last_tick = tick
+                    util_path.status = 0u8
+                    inst.path = util_path
+                    inst.last_transition_tick = tick
+                    for k in lca..new_len {
+                        let _ = run_node_tasks(tree, inst.path.nodes[k], .Enter, agent_id, mut inst, eval_bb, obs, actor_tags, tick, 0u32, mut intents)
+                    }
+                    chosen_reason = "utility"
+                    changed = true
+                    reselected = true
+                    break
+                }
+            }
+        }
+        if !reselected {
+            inst.path.last_tick = tick
+        }
+    }
+
+    let cur_leaf = inst.active_leaf_name(tree)
+    inst.last_reason = chosen_reason.clone()
+    inst.last_intents.clear()
+    for ii in 0u64..intents.len() { inst.last_intents.push(intents[ii].clone_intent()) }
+
+    let (dec_opt, tr_opt) = if changed {
+        build_statetree_trace(tree, agent_id, cur_leaf, prev_leaf, chosen_reason, inst.path, obs, tick, emit_trace)
+    } else {
+        (Option<Decision>.None, Option<Trace>.None)
+    }
+
+    StateTreeStepOutput {
+        agent_id: agent_id.clone()
+        changed
+        previous_leaf: prev_leaf
+        current_leaf: cur_leaf
+        path: inst.path
+        reason: chosen_reason
+        intents: move intents
+        decision: move dec_opt
+        trace: move tr_opt
+    }
+}
+
+@deterministic
+priv fn build_statetree_trace(
+    tree: StateTree,
+    agent_id: str,
+    cur_leaf: str,
+    prev_leaf: str,
+    reason: str,
+    path: ActiveStatePath,
+    obs: Observation,
+    tick: u32,
+    emit_trace: bool,
+) -> (Option<Decision>, Option<Trace>) {
+    if !emit_trace { return (.None, .None) }
+    let inputs = pe_codec.SortedMap.new<str>()
+    let pb = std.bytes.Bytes.with_capacity(64u64)
+    pb.push_byte(91u8)
+    let plen = path.len.to_u64()
+    for i in 0u64..plen {
+        if i > 0u64 { pb.push_byte(44u8) }
+        let idx = path.nodes[i].to_u64()
+        if idx < tree.nodes.len() { push_json_str(mut pb, tree.nodes[idx].id) }
+    }
+    pb.push_byte(93u8)
+    let _ = inputs.insert("path", std.text.from_utf8_lossy(pb.view_of()))
+    let tb = std.bytes.Bytes.with_capacity(tree.id.len() + 2u64)
+    push_json_str(mut tb, tree.id)
+    let _ = inputs.insert("stateTree", std.text.from_utf8_lossy(tb.view_of()))
+    if !prev_leaf.is_empty() {
+        let fb = std.bytes.Bytes.with_capacity(prev_leaf.len() + 2u64)
+        push_json_str(mut fb, prev_leaf)
+        let _ = inputs.insert("from", std.text.from_utf8_lossy(fb.view_of()))
+    }
+    let tr_inputs = pe_codec.SortedMap.with_capacity<str>(inputs.len())
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(k) && inputs.val_at_view(i) is .Some(v) {
+            let _ = tr_inputs.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let dec = Decision {
+        agent: agent_id.clone()
+        selected: cur_leaf.clone()
+        reason: .Some(reason.clone())
+        conditions: Vec.new<Condition>()
+        rejected: Vec.new<Alternative>()
+        inputs: move inputs
+    }
+    let tr = Trace {
+        tick
+        agent: agent_id.clone()
+        selected: cur_leaf.clone()
+        reason: .Some(reason.clone())
+        conditions: Vec.new<Condition>()
+        rejected: Vec.new<Alternative>()
+        inputs: move tr_inputs
+        observed: obs.clone_obs()
+    }
+    (.Some(move dec), .Some(move tr))
+}
+
+// ============================================================================
+// SimPool Parallel Batch Evaluation (`1T == 2T == 4T` Bit-Exact!)
+// ============================================================================
+
+/// Evaluates `tree` in parallel across `N` agent slots using `SimPool.par_chunks_mut`.
+/// Zero instance copying, zero write conflicts, bit-exact across `1T == 2T == 4T == 8T` threads!
+@deterministic
+pub fn StateTree.evaluate_batch_slots(
+    tree: StateTree,
+    observations: [Observation],
+    actor_tags: [Vec<str>],
+    mut slots: [StateTreeAgentSlot],
+    tick: u32,
+    emit_trace: bool = true,
+) {
+    let n = slots.len()
+    if n == 0u64 { return }
+    if n >= 8u64 {
+        let chunk_size: u64 = if n >= 256u64 { n / 8u64 } else { 16u64 }
+        std.sync.SimPool.par_chunks_mut<StateTreeAgentSlot>(
+            mut slots,
+            chunk_size,
+            |chunk_idx, mut chunk| {
+                let base = chunk_idx * chunk_size
+                for li in 0u64..chunk.len() {
+                    let gi = base + li
+                    let inst = std.mem.replace(mut chunk[li].instance, StateTreeInstance.new(""))
+                    let tags_view: [str] = if gi < actor_tags.len() { actor_tags[gi].view_of() } else { [] }
+                    let out = tree.tick_agent(chunk[li].agent_id, observations[gi], tags_view, mut inst, tick, emit_trace)
+                    chunk[li].instance = move inst
+                    chunk[li].output = move out
+                }
+            },
+        )
+    } else {
+        for i in 0u64..n {
+            let inst = std.mem.replace(mut slots[i].instance, StateTreeInstance.new(""))
+            let tags_view: [str] = if i < actor_tags.len() { actor_tags[i].view_of() } else { [] }
+            let out = tree.tick_agent(slots[i].agent_id, observations[i], tags_view, mut inst, tick, emit_trace)
+            slots[i].instance = move inst
+            slots[i].output = move out
+        }
+    }
+}
+
+/// Convenience `SimPool` parallel batch evaluation over parallel slices (`agent_ids`, `observations`,
+/// `actor_tags`, `mut instances`), returning `Vec<StateTreeStepOutput>` in canonical index order.
+@deterministic
+pub fn StateTree.evaluate_batch(
+    tree: StateTree,
+    agent_ids: [str],
+    observations: [Observation],
+    actor_tags: [Vec<str>],
+    mut instances: [StateTreeInstance],
+    tick: u32,
+    emit_trace: bool = true,
+) -> Vec<StateTreeStepOutput> {
+    let n = agent_ids.len()
+    if n == 0u64 { return Vec.new<StateTreeStepOutput>() }
+    let slots = Vec.with_capacity<StateTreeAgentSlot>(n)
+    for i in 0u64..n {
+        let inst = std.mem.replace(mut instances[i], StateTreeInstance.new(""))
+        slots.push(StateTreeAgentSlot {
+            agent_id: agent_ids[i].clone()
+            instance: move inst
+            output: StateTreeStepOutput.empty()
+        })
+    }
+    tree.evaluate_batch_slots(observations, actor_tags, mut slots.items.slice_mut(0u64, n), tick, emit_trace)
+    let outputs = Vec.with_capacity<StateTreeStepOutput>(n)
+    let idx: u64 = 0u64
+    for sl in move slots {
+        instances[idx] = move sl.instance
+        outputs.push(move sl.output)
+        idx += 1u64
+    }
+    outputs
+}
+
+/// Canonical BLAKE3 digest across a slice of `StateTreeAgentSlot`s (for 1T == 2T == 4T verification).
+@deterministic
+pub fn state_tree_slots_digest(slots: [StateTreeAgentSlot], tree: StateTree) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u64_le(slots.len())
+    for i in 0u64..slots.len() {
+        let sl = slots[i]
+        h.update_str(sl.agent_id)
+        h.update_u32_le(sl.instance.path.len.to_u32())
+        h.update_u32_le(sl.instance.path.serial)
+        h.update_u32_le(sl.instance.path.status.to_u32())
+        for d in 0u64..sl.instance.path.len.to_u64() {
+            let ni = sl.instance.path.nodes[d]
+            h.update_u32_le(ni.to_u32())
+            h.update_u32_le(sl.instance.path.entered_at[d])
+            if ni.to_u64() < tree.nodes.len() { h.update_str(tree.nodes[ni.to_u64()].id) }
+        }
+        h.update_str(sl.instance.last_reason)
+        h.update_u64_le(sl.output.intents.len())
+        for ii in 0u64..sl.output.intents.len() {
+            let it = sl.output.intents[ii]
+            h.update_str(it.action)
+            h.update_str(it.state_id)
+            h.update_str(it.phase.name())
+            h.update_u32_le(it.priority.to_u32())
+        }
+    }
+    h.finish_hex()
+}

@@ -1,0 +1,629 @@
+/// `Solver` and `Take`: making them, and the things and forces of a step.
+namespace pe_fluid_studio
+
+// ============================================================================
+// Core Sparse-Brick 3D Fluid `Solver` & Loop/Warmup `Take`
+// ============================================================================
+
+pub struct Solver {
+    pub doc: Doc
+    pub grid: MultigridGrid
+    pub noise: Vec<[f32; 4]>
+    priv models: Vec<StandingModel>
+    priv model_fields: Vec<MeshField>
+    pub room: u64
+    pub limit: u64
+    pub origin: [f32; 3]
+    pub time: f32
+    pub live: Vec<[i32; 3]>
+    pub active: Vec<BrickSlot>
+    pub solved_list: Vec<BrickSlot>
+    pub solved: u32
+    pub max_slot: u64
+    priv active_mask: Vec<bool>
+    priv solved_mask: Vec<bool>
+    priv slot_to_active_idx: Vec<i32>
+    priv free_slots: Vec<u32>
+    // Sparse brick field buffers (`room * 512`)
+    pub links: Vec<u32>
+    pub places_buf: Vec<[i32; 4]>
+    pub gas0: Vec<[f32; 4]>
+    pub gas1: Vec<[f32; 4]>
+    pub flow0: Vec<[f32; 4]>
+    pub flow1: Vec<[f32; 4]>
+    pub spare: Vec<[f32; 4]>
+    pub marked: bool
+    pub marks0: Vec<[f32; 4]>
+    pub marks1: Vec<[f32; 4]>
+    pub marks_next0: Vec<[f32; 4]>
+    pub marks_next1: Vec<[f32; 4]>
+    pub kinds: Vec<u32>
+    pub swell: Vec<f32>
+    pub pressure: RbPressure
+    pub want: Vec<f32>
+    pub rest: Vec<f32>
+    pub measures: Vec<BrickMeasure>
+    // Dynamic solver state
+    pub speed: f32
+    pub keep: [f32; 2]
+    pub cycles: u32
+    pub turn: f32
+    pub stay: [f32; 2]
+    pub pull: f32
+    pub laps: Option<f32>
+    pub guests: Vec<[i32; 3]>
+    pub tally: Tally
+}
+
+priv fn init_slot_0_1(
+    mut kinds: Vec<u32>,
+    mut flow0: Vec<[f32; 4]>,
+    mut flow1: Vec<[f32; 4]>,
+    wind: [f32; 3],
+) {
+    let w4: [f32; 4] = [wind[0u64], wind[1u64], wind[2u64], 0.0f32]
+    for i in 0u64..512u64 {
+        kinds[i] = CELL_AIR
+        flow0[i] = w4
+        flow1[i] = w4
+    }
+    for i in 512u64..1024u64 {
+        kinds[i] = CELL_SOLID
+        flow0[i] = [0.0f32; 4]
+        flow1[i] = [0.0f32; 4]
+    }
+}
+
+priv fn model_ragged(m: ModelSpec, rough: f32, cell: f32) -> f32 {
+    rough * m.layer_m(cell)
+}
+
+pub fn Solver.new(doc_in: Doc) -> Result<Solver, str> {
+    let doc = doc_in.clone_doc()
+    let mem_mib = match doc.memory { .Some(m) => m, .None => SOLVER_MEMORY }
+    let memory = mem_mib.to_u64() << 20u64
+    let marked = doc.detail is .Some(_)
+    let lim_raw = memory / solver_per_brick(marked)
+    let limit = if lim_raw < 8u64 { 8u64 } else { lim_raw }
+    let room = if limit < 256u64 { limit } else { 256u64 }
+    let models = Vec.new<StandingModel>()
+    let bodies = doc.bodies()
+    for ti in 0u64..bodies.len() {
+        if bodies[ti].shape is .Model(m) {
+            let .Some(solid) = m.solid else {
+                return .Err("the model `${m.name}` was not loaded")
+            }
+            let band: f32 = if ti < doc.sources.len() {
+                let s = doc.sources[ti]
+                (m.layer_m(doc.cell) + 2.0f32 * model_ragged(m, s.rough, doc.cell)) / doc.cell + 2.0f32
+            } else {
+                2.0f32
+            }
+            models.push(StandingModel {
+                thing: ti
+                solid: solid.clone_sm()
+                band
+                has_known: false
+                known_at: [0.0f32; 4]
+                known_speed: [0.0f32; 3]
+                field: MeshField.default()
+                bricks: Vec.new<[i32; 3]>()
+                fastest: 0.0f32
+            })
+        }
+    }
+    let free = Vec.with_capacity<u32>(room)
+    for s in 2u64..room { free.push(s.to_u32()) }
+    let kinds = Vec.filled<u32>(room * 512u64, 0u32)
+    let flow0 = Vec.filled<[f32; 4]>(room * 512u64, [0.0f32; 4])
+    let flow1 = Vec.filled<[f32; 4]>(room * 512u64, [0.0f32; 4])
+    init_slot_0_1(mut kinds, mut flow0, mut flow1, doc.wind)
+    let m_len = if marked { room * 512u64 } else { 0u64 }
+    let origin: [f32; 3] = [0.0f32, match doc.ground { .Some(g) => g, .None => 0.0f32 }, 0.0f32]
+    let t0 = -(doc.warm_frames().to_f32()) / doc.fps
+    let noise = curl_noise_tile(doc.seed)
+    let model_fields = Vec.with_capacity<MeshField>(models.len())
+    for _ in 0u64..models.len() { model_fields.push(MeshField.default()) }
+
+    .Ok(Solver {
+        doc: move doc
+        grid: MultigridGrid.new()
+        noise: move noise
+        models: move models
+        model_fields: move model_fields
+        room
+        limit
+        origin
+        time: t0
+        live: Vec.new<[i32; 3]>()
+        active: Vec.new<BrickSlot>()
+        solved_list: Vec.new<BrickSlot>()
+        solved: 0u32
+        max_slot: 2u64
+        active_mask: Vec.filled<bool>(room, false)
+        solved_mask: Vec.filled<bool>(room, false)
+        slot_to_active_idx: Vec.filled<i32>(room, -1i32)
+        free_slots: move free
+        links: Vec.filled<u32>(room * 27u64, 0u32)
+        places_buf: Vec.filled<[i32; 4]>(room, [0i32; 4])
+        gas0: Vec.filled<[f32; 4]>(room * 512u64, [0.0f32; 4])
+        gas1: Vec.filled<[f32; 4]>(room * 512u64, [0.0f32; 4])
+        flow0: move flow0
+        flow1: move flow1
+        spare: Vec.filled<[f32; 4]>(room * 512u64, [0.0f32; 4])
+        marked
+        marks0: Vec.filled<[f32; 4]>(m_len, [0.0f32; 4])
+        marks1: Vec.filled<[f32; 4]>(m_len, [0.0f32; 4])
+        marks_next0: Vec.filled<[f32; 4]>(m_len, [0.0f32; 4])
+        marks_next1: Vec.filled<[f32; 4]>(m_len, [0.0f32; 4])
+        kinds: move kinds
+        swell: Vec.filled<f32>(room * 512u64, 0.0f32)
+        pressure: RbPressure.new(room)
+        want: Vec.filled<f32>(room * 512u64, 0.0f32)
+        rest: Vec.filled<f32>(room * 512u64, 0.0f32)
+        measures: Vec.new<BrickMeasure>()
+        speed: 0.0f32
+        keep: [1.0f32, 1.0f32]
+        cycles: 3u32
+        turn: 0.0f32
+        stay: [1.0f32, 1.0f32]
+        pull: 0.0f32
+        laps: .None
+        guests: Vec.new<[i32; 3]>()
+        tally: Tally.default()
+    })
+}
+
+pub fn Solver.bricks(s: Solver) -> u64 { s.active.len() }
+
+/// MiB needed by `bricks` active bricks (`solver.rs::Solver::memory`).
+@deterministic
+pub fn Solver.memory(s: Solver, bricks: u64) -> u64 {
+    let bytes = (bricks + 2u64) * solver_per_brick(s.marked)
+    (bytes + (1u64 << 20u64) - 1u64) >> 20u64
+}
+
+priv fn u8_trailing_zeros(v: u32) -> i32 {
+    let b = v & 255u32
+    if b == 0u32 { return 8i32 }
+    let c: i32 = 0i32
+    while ((b >> c.to_u32()) & 1u32) == 0u32 { c += 1i32 }
+    c
+}
+
+priv fn u8_highest_bit(v: u32) -> i32 {
+    let b = v & 255u32
+    let h: i32 = 7i32
+    while h > 0i32 && ((b >> h.to_u32()) & 1u32) == 0u32 { h -= 1i32 }
+    h
+}
+
+/// Summary statistics and tight visible/whole bounds of the current state (`solver.rs::Solver::moment`).
+@deterministic
+pub fn Solver.moment(s: Solver) -> Moment {
+    let c = s.doc.cell.to_f64()
+    let cube = c * c * c
+    let most_heat: f32 = 0.0f32
+    let sum_smoke: f64 = 0.0
+    let sum_fuel: f64 = 0.0
+    let vis_has = false
+    let vis_lo: [i32; 3] = [0i32; 3]
+    let vis_hi: [i32; 3] = [0i32; 3]
+    let whole_has = false
+    let whole_lo: [i32; 3] = [0i32; 3]
+    let whole_hi: [i32; 3] = [0i32; 3]
+    let thin = doc_shows_threshold(s.doc) * 0.1f32
+
+    let n = if s.active.len() < s.measures.len() { s.active.len() } else { s.measures.len() }
+    for i in 0u64..n {
+        let m = s.measures[i]
+        let p = s.active[i].place
+        if m.most[1u64] > most_heat { most_heat = m.most[1u64] }
+        sum_smoke += m.sums[0u64].to_f64()
+        sum_fuel += m.sums[2u64].to_f64()
+        if m.seen_mask != 0u32 {
+            let rx = m.seen_mask & 255u32
+            let ry = (m.seen_mask >> 8u32) & 255u32
+            let rz = (m.seen_mask >> 16u32) & 255u32
+            let lo: [i32; 3] = [p[0u64] * 8i32 + u8_trailing_zeros(rx), p[1u64] * 8i32 + u8_trailing_zeros(ry), p[2u64] * 8i32 + u8_trailing_zeros(rz)]
+            let hi: [i32; 3] = [p[0u64] * 8i32 + u8_highest_bit(rx), p[1u64] * 8i32 + u8_highest_bit(ry), p[2u64] * 8i32 + u8_highest_bit(rz)]
+            if !vis_has {
+                vis_lo = lo; vis_hi = hi; vis_has = true
+            } else {
+                for k in 0u64..3u64 {
+                    if lo[k] < vis_lo[k] { vis_lo[k] = lo[k] }
+                    if hi[k] > vis_hi[k] { vis_hi[k] = hi[k] }
+                }
+            }
+        }
+        if m.seen_mask != 0u32 || m.most[0u64] > thin {
+            let lo: [i32; 3] = [p[0u64] * 8i32, p[1u64] * 8i32, p[2u64] * 8i32]
+            let hi: [i32; 3] = [p[0u64] * 8i32 + 7i32, p[1u64] * 8i32 + 7i32, p[2u64] * 8i32 + 7i32]
+            if !whole_has {
+                whole_lo = lo; whole_hi = hi; whole_has = true
+            } else {
+                for k in 0u64..3u64 {
+                    if lo[k] < whole_lo[k] { whole_lo[k] = lo[k] }
+                    if hi[k] > whole_hi[k] { whole_hi[k] = hi[k] }
+                }
+            }
+        }
+    }
+    let to_bounds = |lo: [i32; 3], hi: [i32; 3]| -> BoundsRange {
+        BoundsRange {
+            lo: [
+                s.origin[0u64] + lo[0u64].to_f32() * s.doc.cell,
+                s.origin[1u64] + lo[1u64].to_f32() * s.doc.cell,
+                s.origin[2u64] + lo[2u64].to_f32() * s.doc.cell,
+            ]
+            hi: [
+                s.origin[0u64] + (hi[0u64] + 1i32).to_f32() * s.doc.cell,
+                s.origin[1u64] + (hi[1u64] + 1i32).to_f32() * s.doc.cell,
+                s.origin[2u64] + (hi[2u64] + 1i32).to_f32() * s.doc.cell,
+            ]
+        }
+    }
+    Moment {
+        frame: 0u32
+        bricks: s.active.len().to_u32()
+        smoke: sum_smoke * cube * s.keep[0u64].to_f64()
+        hottest: most_heat * s.keep[1u64]
+        fastest: s.speed
+        fuel: sum_fuel * cube
+        visible: if vis_has { .Some(to_bounds(vis_lo, vis_hi)) } else { .None }
+        whole: if whole_has { .Some(to_bounds(whole_lo, whole_hi)) } else { .None }
+    }
+}
+
+/// Highest speed the next substep may encounter (`solver.rs::Solver::expected`).
+@deterministic
+priv fn Solver.expected(s: Solver) -> f32 {
+    let best = pe_math.f32_max(s.speed, pe_math.Vec3.from_array(s.doc.wind).length())
+    let end = s.time + 1.0f32 / s.doc.fps
+    for i in 0u64..s.doc.sources.len() {
+        let src = s.doc.sources[i]
+        let on = end >= src.start && match src.stop { .Some(sp) => s.time < sp, .None => true }
+        if !on { continue }
+        let wide = match src.body.shape {
+            .Model(m) => m.layer_m(s.doc.cell) * 3.0f32
+            _ => src.body.shape.reach()
+        }
+        let out = std.f32.abs(src.pressure) * wide / 3.0f32
+        let burning: f32 = if src.fuel > 0.0f32 {
+            pe_math.f32_min(src.fuel, 2.0f32) * s.doc.burning.expand * s.doc.burning.rate * wide / 6.0f32
+        } else { 0.0f32 }
+        let (_p, bvel) = src.body.place(s.time)
+        let sp = pe_math.Vec3.from_array(src.velocity).length() + std.f32.abs(src.spread) + out + burning + bvel.length()
+        if sp > best { best = sp }
+    }
+    for i in 0u64..s.doc.forces.len() {
+        let f = s.doc.forces[i]
+        if f.kind == .Shock && end >= f.start && (s.time - f.start) * f.speed < f.radius {
+            if f.speed > best { best = f.speed }
+        }
+    }
+    for i in 0u64..s.models.len() {
+        let m = s.models[i]
+        let sp = if m.thing < s.doc.sources.len() { m.fastest } else { m.fastest * SOLVER_CROSS }
+        if sp > best { best = sp }
+    }
+    best
+}
+
+/// Advances the simulation by one full frame with adaptive CFL substeps (`solver.rs::Solver::frame`).
+@deterministic
+pub fn Solver.frame(mut s: Solver) -> Result<(), Stop> {
+    let start = std.f32.round(s.time * s.doc.fps)
+    let left = 1.0f32 / s.doc.fps
+    let taken: u32 = 0u32
+    while left > 1.0e-4f32 / s.doc.fps {
+        let exp_sp = pe_math.f32_max(s.expected(), 1.0e-3f32)
+        let most = SOLVER_CROSS * s.doc.cell / exp_sp
+        let needs = left / most
+        if !std.f32.is_finite(needs) || needs > 100.0f32 * SOLVER_STEPS.to_f32() {
+            return .Err(stop_wild())
+        }
+        let cnt_raw = std.f32.ceil(needs).to_u32()
+        let count = if cnt_raw < 1u32 { 1u32 } else { cnt_raw }
+        if taken + count > SOLVER_STEPS && taken < SOLVER_STEPS {
+            if taken + 1u32 == SOLVER_STEPS || count > SOLVER_STEPS {
+                s.tally.hurried += 1u32
+            }
+        }
+        let rem_steps = if SOLVER_STEPS > taken { SOLVER_STEPS - taken } else { 1u32 }
+        let denom = if count < rem_steps { count } else { rem_steps }
+        let dt = left / denom.to_f32()
+        match s.step(dt) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        left -= dt
+        taken += 1u32
+    }
+    s.time = (start + 1.0f32) / s.doc.fps
+    .Ok(())
+}
+
+/// Updates voxelized model fields whenever a model moves or animates (`solver.rs::Solver::stand`).
+@deterministic
+fn Solver.stand(mut s: Solver) -> Result<(), Stop> {
+    if s.models.is_empty() { return .Ok(()) }
+    let bodies = s.doc.bodies()
+    let orig = pe_math.Vec3.from_array(s.origin)
+    for mi in 0u64..s.models.len() {
+        let ti = s.models[mi].thing
+        if ti >= bodies.len() { continue }
+        let body = bodies[ti]
+        let .Model(shape) = body.shape else { continue }
+        let (at, speed) = body.place(s.time)
+        let t_anim = if s.models[mi].solid.mesh.moves() { s.time * shape.pace } else { 0.0f32 }
+        let now_at: [f32; 4] = [at.x, at.y, at.z, t_anim]
+        let now_sp: [f32; 3] = speed.to_array()
+        if s.models[mi].has_known
+            && s.models[mi].known_at[0u64] == now_at[0u64]
+            && s.models[mi].known_at[1u64] == now_at[1u64]
+            && s.models[mi].known_at[2u64] == now_at[2u64]
+            && s.models[mi].known_at[3u64] == now_at[3u64]
+            && s.models[mi].known_speed[0u64] == now_sp[0u64]
+            && s.models[mi].known_speed[1u64] == now_sp[1u64]
+            && s.models[mi].known_speed[2u64] == now_sp[2u64]
+        {
+            continue
+        }
+        let wall = ti >= s.doc.sources.len()
+        let stand = MeshStand {
+            solid: s.models[mi].solid.clone_sm()
+            time: t_anim
+            pace: shape.pace
+            scale: pe_math.Vec3.from_array(shape.scale)
+            turn: body.rotation()
+            at: at.sub(orig)
+            speed
+            cell: s.doc.cell
+        }
+        let field = match MeshField.new(stand, s.models[mi].band, wall) {
+            .Ok(f) => f
+            .Err(msg) => return .Err(.Failed { reason: msg })
+        }
+        let fastest = field.fastest()
+        let bricks = if wall { Vec.new<[i32; 3]>() } else { field.within(s.models[mi].band) }
+        s.model_fields[mi] = field.clone_field()
+        s.models[mi].field = move field
+        s.models[mi].bricks = move bricks
+        s.models[mi].fastest = fastest
+        s.models[mi].has_known = true
+        s.models[mi].known_at = now_at
+        s.models[mi].known_speed = now_sp
+    }
+    .Ok(())
+}
+
+/// BLAKE3 deterministic phase shifts for curl noise and source roughness (`solver.rs::Solver::change`).
+@deterministic
+priv fn Solver.change(s: Solver, speed: f32, salt: u32) -> ([[f32; 3]; 2], f32) {
+    let rate = speed
+    let cycle: i64 = std.i64.MAX
+    if s.doc.repeat is .Some(r) {
+        let c = std.f32.round(r.seconds * speed).to_i64()
+        cycle = if speed > 0.0f32 { if c < 1i64 { 1i64 } else { c } } else { std.i64.MAX }
+        if cycle < std.i64.MAX {
+            rate = cycle.to_f32() / (s.doc.frames().to_f32() / s.doc.fps)
+        }
+    }
+    let phase = s.time * rate
+    let first = std.f32.floor(phase).to_i64()
+    let place_of = |i: i64| -> [f32; 3] {
+        let r_mod = i % cycle
+        let n = (if r_mod < 0i64 { r_mod + cycle } else { r_mod }).to_u32()
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_u32_le(s.doc.seed)
+        h.update_u32_le(salt)
+        h.update_u32_le(n)
+        let b = h.finish_bytes()
+        let p0 = (b[0u64].to_u16() | (b[1u64].to_u16() << 8u16)).to_f32() / 65536.0f32
+        let p1 = (b[2u64].to_u16() | (b[3u64].to_u16() << 8u16)).to_f32() / 65536.0f32
+        let p2 = (b[4u64].to_u16() | (b[5u64].to_u16() << 8u16)).to_f32() / 65536.0f32
+        [p0, p1, p2]
+    }
+    ([place_of(first), place_of(first + 1i64)], phase - first.to_f32())
+}
+
+@deterministic
+priv fn Solver.pattern(s: Solver, n: Noise, salt: u32) -> ([f32; 3], [[f32; 3]; 2]) {
+    let (shifts, share) = s.change(n.speed, salt)
+    let tiles = 2.0f32 * NOISE_WHIRL.to_f32() / NOISE_EDGE.to_f32() / pe_math.f32_max(n.scale, 4.0f32 * s.doc.cell)
+    let px = s.doc.wind[0u64] * tiles
+    let py = s.doc.wind[1u64] * tiles
+    let pz = s.doc.wind[2u64] * tiles
+    if s.doc.repeat is .Some(r) {
+        px = std.f32.round(px * r.seconds) / r.seconds
+        py = std.f32.round(py * r.seconds) / r.seconds
+        pz = std.f32.round(pz * r.seconds) / r.seconds
+    }
+    let wx = px * s.time - std.f32.floor(px * s.time)
+    let wy = py * s.time - std.f32.floor(py * s.time)
+    let wz = pz * s.time - std.f32.floor(pz * s.time)
+    let s0: [f32; 3] = [shifts[0u64][0u64] - wx, shifts[0u64][1u64] - wy, shifts[0u64][2u64] - wz]
+    let s1: [f32; 3] = [shifts[1u64][0u64] - wx, shifts[1u64][1u64] - wy, shifts[1u64][2u64] - wz]
+    let left: f32 = if n.settle > 0.0f32 { std.f32.exp(-pe_math.f32_max(s.time, 0.0f32) / n.settle) } else { 1.0f32 }
+    ([n.strength * left, tiles, share], [s0, s1])
+}
+
+@deterministic
+priv fn Solver.body_thing(s: Solver, body: Body) -> SimThing {
+    let kind: f32 = 0.0f32
+    let size: [f32; 4] = [0.0f32; 4]
+    match body.shape {
+        .Sphere { radius } => { kind = 0.0f32; size = [radius, 0.0f32, 0.0f32, 0.0f32] }
+        .Box { size: bsz } => { kind = 1.0f32; size = [bsz[0u64], bsz[1u64], bsz[2u64], 0.0f32] }
+        .Capsule { radius, height } => { kind = 2.0f32; size = [radius, height, 0.0f32, 0.0f32] }
+        .Ring { radius, thick } => { kind = 3.0f32; size = [radius, thick, 0.0f32, 0.0f32] }
+        .Cone { radius, top, height } => { kind = 4.0f32; size = [radius, top, height, 0.0f32] }
+        .Model(_) => { kind = 5.0f32; size = [0.0f32; 4] }
+    }
+    let (at, speed) = body.place(s.time)
+    let t = SimThing.default()
+    t.at = [at.x, at.y, at.z, kind]
+    t.size = size
+    t.turn = body.rotation().conjugate().to_array()
+    t.speed = [speed.x, speed.y, speed.z, 0.0f32]
+    t
+}
+
+@deterministic
+fn Solver.build_things(s: Solver, dt: f32) -> Vec<SimThing> {
+    let out = Vec.with_capacity<SimThing>(s.doc.sources.len() + s.doc.colliders.len())
+    for n in 0u64..s.doc.sources.len() {
+        let src = s.doc.sources[n]
+        let t = s.body_thing(src.body)
+        let mid_t = s.time + dt * 0.5f32
+        let on = mid_t >= src.start && match src.stop { .Some(sp) => mid_t < sp, .None => true }
+        if on {
+            let is_model = src.body.shape is .Model(_)
+            let reach = src.body.shape.reach()
+            let rough: f32 = match src.body.shape {
+                .Model(m) => model_ragged(m, src.rough, s.doc.cell)
+                _ => src.rough * reach * 0.5f32
+            }
+            let layer: f32 = match src.body.shape {
+                .Model(m) => m.layer_m(s.doc.cell)
+                _ => 0.0f32
+            }
+            let grain = if src.grain > 0.0f32 { src.grain } else { pe_math.f32_max(reach * 0.3f32, 1.0e-4f32) }
+            let b_sp = if is_model { pe_math.Vec3.zero() } else { pe_math.Vec3.new(t.speed[0u64], t.speed[1u64], t.speed[2u64]) }
+            t.size[1u64] += layer
+            t.speed[3u64] = reach + layer + 2.0f32 * rough + 2.0f32 * s.doc.cell
+            t.gives = [src.smoke, src.heat, src.fuel, if src.add { 1.0f32 } else { 0.0f32 }]
+            t.push = [src.velocity[0u64] + b_sp.x, src.velocity[1u64] + b_sp.y, src.velocity[2u64] + b_sp.z, src.spread]
+            let (sh, share) = s.change(src.flicker, 16u32 + n.to_u32())
+            t.more = [src.pressure, rough, 2.0f32 * NOISE_WHIRL.to_f32() / NOISE_EDGE.to_f32() / grain, share]
+            let model_moves = false
+            for mi in 0u64..s.models.len() {
+                if s.models[mi].thing == n && s.models[mi].fastest > 0.0f32 { model_moves = true }
+            }
+            let moves = b_sp.length_squared() > 0.0f32 || model_moves
+                || src.velocity[0u64] != 0.0f32 || src.velocity[1u64] != 0.0f32 || src.velocity[2u64] != 0.0f32
+                || src.spread != 0.0f32
+            t.shift_a = [sh[0u64][0u64], sh[0u64][1u64], sh[0u64][2u64], if moves { 1.0f32 } else { 0.0f32 }]
+            t.shift_b = [sh[1u64][0u64], sh[1u64][1u64], sh[1u64][2u64], 0.0f32]
+        }
+        out.push(t)
+    }
+    for ci in 0u64..s.doc.colliders.len() {
+        out.push(s.body_thing(s.doc.colliders[ci].body))
+    }
+    for mi in 0u64..s.models.len() {
+        out[s.models[mi].thing].size[0u64] = 2.0f32 * mi.to_f32()
+    }
+    out
+}
+
+@deterministic
+fn Solver.build_forces(s: Solver) -> Vec<SimForce> {
+    let out = Vec.new<SimForce>()
+    for i in 0u64..s.doc.forces.len() {
+        let f = s.doc.forces[i]
+        let on = s.time >= f.start && match f.stop { .Some(sp) => s.time < sp, .None => true }
+        if !on { continue }
+        let kind: f32 = match f.kind {
+            .Push => 0.0f32
+            .Vortex => 1.0f32
+            .Attract => 2.0f32
+            .Drag => 3.0f32
+            .Shock => 4.0f32
+        }
+        let av = pe_math.Vec3.from_array(f.axis)
+        let axis = if av.length_squared() > 1.0e-12f32 { av.normalize() } else { pe_math.Vec3.unit_y() }
+        let thick = pe_math.f32_max(f.radius * 0.12f32, 2.0f32 * s.doc.cell)
+        out.push(SimForce {
+            at: [f.at[0u64], f.at[1u64], f.at[2u64], kind]
+            axis: [axis.x, axis.y, axis.z, f.strength]
+            more: [f.radius, pe_math.f32_max(s.time - f.start, 0.0f32) * f.speed, thick, pe_math.f32_max(f.speed, 1.0e-3f32)]
+        })
+    }
+    out
+}
+
+@deterministic
+fn Solver.build_step_params(s: Solver, dt: f32, forces_n: u64) -> StepParams {
+    let d = s.doc
+    let (stir, sa) = s.pattern(d.turbulence, 0u32)
+    let (shred, sb) = s.pattern(d.breakup, 1u32)
+    StepParams {
+        dt
+        h: d.cell
+        time: s.time
+        ground: match d.ground { .Some(g) => g, .None => -1.0e30f32 }
+        origin: s.origin
+        wind: d.wind
+        air: d.air
+        sources_n: d.sources.len()
+        colliders_n: d.colliders.len()
+        forces_n
+        shows: doc_shows_threshold(d)
+        lift: d.gas.lift
+        weight: d.gas.weight
+        fade: d.gas.fade
+        cool: d.gas.cool
+        swirl: d.gas.swirl
+        drag: d.gas.drag
+        keep: s.keep
+        burn_rate: d.burning.rate
+        burn_ignition: d.burning.ignition
+        burn_heat: d.burning.heat
+        burn_soot: d.burning.soot
+        burn_expand: d.burning.expand
+        burn_flame: d.burning.flame
+        burn_glow: d.burning.glow
+        burn_smother: d.burning.smother
+        stir
+        shred
+        shifts: [sa[0u64], sa[1u64], sb[0u64], sb[1u64]]
+        clear: d.gas.clear
+        stay: s.stay
+    }
+}
+
+fn Solver.grow_pool(mut s: Solver, need: u64) {
+    let cand1 = need * 3u64 / 2u64
+    let cand2 = s.room * 2u64
+    let raw = if cand1 > cand2 { cand1 } else { cand2 }
+    let new_room = if raw < s.limit { raw } else { s.limit }
+    let old_room = s.room
+    if new_room <= old_room { return }
+    let add_b = new_room - old_room
+    let add_c = add_b * 512u64
+    let add_rb = add_b * 256u64
+    for _ in 0u64..add_b {
+        s.active_mask.push(false)
+        s.solved_mask.push(false)
+        s.slot_to_active_idx.push(-1i32)
+        s.places_buf.push([0i32; 4])
+    }
+    for _ in 0u64..(add_b * 27u64) { s.links.push(0u32) }
+    for _ in 0u64..add_c {
+        s.gas0.push([0.0f32; 4])
+        s.gas1.push([0.0f32; 4])
+        s.flow0.push([0.0f32; 4])
+        s.flow1.push([0.0f32; 4])
+        s.spare.push([0.0f32; 4])
+        s.kinds.push(0u32)
+        s.swell.push(0.0f32)
+        s.want.push(0.0f32)
+        s.rest.push(0.0f32)
+    }
+    if s.marked {
+        for _ in 0u64..add_c {
+            s.marks0.push([0.0f32; 4])
+            s.marks1.push([0.0f32; 4])
+            s.marks_next0.push([0.0f32; 4])
+            s.marks_next1.push([0.0f32; 4])
+        }
+    }
+    for _ in 0u64..add_rb {
+        s.pressure.red.push(0.0f32)
+        s.pressure.black.push(0.0f32)
+    }
+    for sl in old_room..new_room { push_min_free(mut s.free_slots, sl.to_u32()) }
+    s.room = new_room
+}

@@ -1,0 +1,204 @@
+/// The command that exports a fluid.
+namespace pe_fluid_studio
+
+priv fn exec_fluid_export(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Execute, OP_FLUID_EXPORT)?
+    let asset_id: str = match args.get_view("asset") {
+        .Some(.Str { value }) => value.clone()
+        _ => fail pe_plugin.refused("invalid_request", "Missing `asset` id.", "{}")
+    }
+    if !pe_plugin.valid_id(asset_id) { fail pe_plugin.PluginError.InvalidId { id: asset_id.clone() } }
+    let path: str = match args.get_view("path") {
+        .Some(.Str { value }) => value.clone()
+        _ => fail pe_plugin.refused("invalid_request", "Missing export `path`.", "{}")
+    }
+    if !path.starts_with("dist/") || (!path.ends_with(".png") && !path.ends_with(".svt1")) {
+        fail pe_plugin.refused("bad_path", "`path` names a picture beneath dist.", "{\"fix\":\"path: \\\"dist/${asset_id}.png\\\"\"}")
+    }
+    let .Some(asset_txt) = ctx.record("assets/${asset_id}.asset.json")? else {
+        fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a film that fluid.bake made.", "{\"fix\":\"Bake one with fluid.bake\"}")
+    }
+    let av = std.json.Value.parse(asset_txt) catch {
+        _ => fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a valid asset.", "{}")
+    }
+    let fmt: str = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let .Some(settings) = av.get_view("settings") else {
+        fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a film that fluid.bake made.", "{\"fix\":\"Bake one with fluid.bake\"}")
+    }
+
+    // Export NanoVDB-class `SVT1` sparse volume asset (`dist/<name>.svt1` + `dist/<name>.json`)
+    if fmt == "svt1" {
+        if !path.ends_with(".svt1") {
+            fail pe_plugin.refused("bad_path", "`path` for an SVT1 asset must end with .svt1 beneath dist.", "{\"fix\":\"path: \\\"dist/${asset_id}.svt1\\\"\"}")
+        }
+        let .Some(svt_meta) = settings.get_view("svt1") else {
+            fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a valid SVT1 sparse volume.", "{}")
+        }
+        let digest: str = match av.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let .Some(svt_bytes) = ctx.stored(digest, "svt1")? else {
+            fail pe_plugin.refused("unknown_film", "Stored SVT1 bytes for `${asset_id}` are missing.", "{}")
+        }
+        if SparseVolume.decode_svt1(svt_bytes.view_of()) is .None {
+            fail pe_plugin.refused("bad_surface", "Stored SVT1 payload for `${asset_id}` failed header/brick verification.", "{}")
+        }
+        let about = svt_meta.to_owned()
+        for key in ["author", "license"] {
+            if av.get_view(key) is .Some(value) { about = json_set_key(about, key, value.to_owned()) }
+        }
+        let stem = path[0u64..(path.len() - 5u64)].clone()
+        let files_arr = std.buf.new<std.json.Value>()
+        let svt_len = svt_bytes.len()
+        let svt_dig = ctx.keep("svt1", move svt_bytes)
+        let f_svt = std.json.object()
+        f_svt.push("path", .Str { value: path.clone() })
+        f_svt.push("bytes", std.json.Value.from_u64(svt_len))
+        f_svt.push("digest", .Str { value: svt_dig })
+        files_arr.push(f_svt.finish())
+
+        let meta_str = pe_codec.canonicalize_json(about.encode()) catch { _ => about.encode() }
+        let meta_bytes = Vec.with_capacity<u8>(meta_str.len())
+        let mb: [u8] = meta_str
+        for i in 0u64..mb.len() { meta_bytes.push(mb[i]) }
+        let m_len = meta_bytes.len()
+        let m_dig = ctx.keep("json", move meta_bytes)
+        let f_meta = std.json.object()
+        f_meta.push("path", .Str { value: "${stem}.json" })
+        f_meta.push("bytes", std.json.Value.from_u64(m_len))
+        f_meta.push("digest", .Str { value: m_dig })
+        files_arr.push(f_meta.finish())
+
+        let out = std.json.object()
+        out.push("asset", .Str { value: asset_id })
+        out.push("revision", .Str { value: ctx.revision.clone() })
+        out.push("files", .List { items: move files_arr })
+        return out.finish().encode()
+    }
+
+    if !path.ends_with(".png") {
+        fail pe_plugin.refused("bad_path", "`path` names a picture beneath dist.", "{\"fix\":\"path: \\\"dist/${asset_id}.png\\\"\"}")
+    }
+    let .Some(film_meta) = settings.get_view("film") else {
+        fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a film that fluid.bake made.", "{\"fix\":\"Bake one with fluid.bake\"}")
+    }
+    if fmt != "surface" || !(film_meta is .Object { .. }) {
+        fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a film that fluid.bake made.", "{\"fix\":\"Bake one with fluid.bake\"}")
+    }
+    let digest: str = match av.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let .Some(surf_bytes) = ctx.stored(digest, "surface")? else {
+        fail pe_plugin.refused("unknown_film", "Stored surface bytes for `${asset_id}` are missing.", "{}")
+    }
+    let (sheet, motion_rgba) = match decode_largest_surface(surf_bytes.view_of()) {
+        .Ok(pair) => pair
+        .Err(reason) => fail pe_plugin.refused("bad_surface", reason, "{}")
+    }
+    let about = film_meta.to_owned()
+    for key in ["author", "license"] {
+        if av.get_view(key) is .Some(value) { about = json_set_key(about, key, value.to_owned()) }
+    }
+    let played: std.json.Value = match about.get_view("emitter") {
+        .Some(em) => match em.get_view("simulation") {
+            .Some(sim) => match sim.get_view("sheet") { .Some(sh) => sh.to_owned(), .None => std.json.object().finish() }
+            .None => std.json.object().finish()
+        }
+        .None => std.json.object().finish()
+    }
+    let fire_strength = match played.get_view("fire") { .Some(v) => (v.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+    let fire_color = match played.get_view("fireColor") {
+        .Some(.Str { value }) => parse_hex_bytes(value) ?? Fire.none().color
+        _ => Fire.none().color
+    }
+    let fire = Fire { strength: fire_strength, color: fire_color }
+    let split = (played.get_view("fireMap") is .Some(.Bool { value: true })) && fire.strength > 0.0f32
+    let sun_right = played.get_view("sunRight") is .Some(.Bool { value: true })
+
+    let edge = sheet.edge
+    let n = edge.to_u64() * edge.to_u64()
+    let rgba = sheet.rgba
+    let flames = Vec.new<[f32; 3]>()
+    if split {
+        for i in 0u64..n { flames.push(fire.shown(sheet.heat[i], sheet.bright[i])) }
+        let green = fire.heats(flames.view_of())
+        for i in 0u64..n { rgba[4u64 * i + 1u64] = green[i] }
+    } else {
+        for i in 0u64..n { rgba[4u64 * i + 1u64] = sheet.heat[i] }
+    }
+
+    let ch_o = std.json.object()
+    ch_o.push("red", .Str { value: "sunlight from the ${if sun_right { "right" } else { "left" }} that reaches the smoke, as its square root" })
+    ch_o.push("green", .Str { value: "heat, 0 to 1, which the emitter shows by fire and fireColor" })
+    ch_o.push("blue", .Str { value: "light of the sky, as its square root" })
+    ch_o.push("alpha", .Str { value: "how much it hides, not multiplied into the others" })
+    about = json_set_key(about, "channels", ch_o.finish())
+
+    let stem = path[0u64..(path.len() - 4u64)].clone()
+    let files_arr = std.buf.new<std.json.Value>()
+    let make_exported_entry = |mut c: pe_plugin.AuthorCtx, fpath: str, fmt_k: str, move bytes: Vec<u8>| -> std.json.Value {
+        let blen = bytes.len()
+        let dig = c.keep(fmt_k, move bytes)
+        let fo = std.json.object()
+        fo.push("path", .Str { value: fpath.clone() })
+        fo.push("bytes", std.json.Value.from_u64(blen))
+        fo.push("digest", .Str { value: dig })
+        fo.finish()
+    }
+
+    // 1. Main sheet PNG
+    let main_png = encode_png_rgba(StudioImage.from_rgba(edge, edge, move rgba))
+    files_arr.push(make_exported_entry(mut ctx, path.clone(), "png", move main_png))
+
+    // 2. Placeholder slot for JSON (written after optional motion/fire metadata added)
+    let has_motion = played.get_view("motion") is .Some(_)
+    if has_motion {
+        let reach = match played.get_view("motion") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let mo = std.json.object()
+        mo.push("red", .Str { value: "motion to the right on the way to the next frame, 128 for none" })
+        mo.push("green", .Str { value: "motion down, 128 for none" })
+        mo.push("reach", std.json.Value.from_f64(reach))
+        mo.push("unit", .Str { value: "share of a frame that 127 steps stand for" })
+        about = json_set_key(about, "motion", mo.finish())
+    }
+    let fire_png_opt: Option<Vec<u8>> = if split {
+        let most: f32 = 1.0e-6f32
+        for i in 0u64..flames.len() {
+            most = pe_math.f32_max(most, pe_math.f32_max(pe_math.f32_max(flames[i][0u64], flames[i][1u64]), flames[i][2u64]))
+        }
+        let f_rgba = Vec.with_capacity<u8>(n * 4u64)
+        for i in 0u64..flames.len() {
+            let c = film_color([flames[i][0u64] / most, flames[i][1u64] / most, flames[i][2u64] / most])
+            f_rgba.push(c[0u64]); f_rgba.push(c[1u64]); f_rgba.push(c[2u64]); f_rgba.push(255u8)
+        }
+        let fio = std.json.object()
+        fio.push("red, green, blue", .Str { value: "light of the fire in its own color, as its square root" })
+        fio.push("full", std.json.Value.from_f64(round_sig3(most.to_f64())))
+        fio.push("unit", .Str { value: "brightness that 255 stands for, in the light of the engine" })
+        about = json_set_key(about, "fire", fio.finish())
+        .Some(encode_png_rgba(StudioImage.from_rgba(edge, edge, move f_rgba)))
+    } else {
+        .None
+    }
+
+    // Exact file ordering matching `tests/e2e/fluid_studio.py`: [name.png, name.json, name-motion.png?, name-fire.png?]
+    let meta_str = pe_codec.canonicalize_json(about.encode()) catch { _ => about.encode() }
+    let meta_bytes = Vec.with_capacity<u8>(meta_str.len())
+    let mb: [u8] = meta_str
+    for i in 0u64..mb.len() { meta_bytes.push(mb[i]) }
+    files_arr.push(make_exported_entry(mut ctx, "${stem}.json", "json", move meta_bytes))
+
+    if has_motion {
+        let m_png = encode_png_rgba(StudioImage.from_rgba(edge, edge, move motion_rgba))
+        files_arr.push(make_exported_entry(mut ctx, "${stem}-motion.png", "png", move m_png))
+    }
+    if fire_png_opt is .Some(f_png) {
+        files_arr.push(make_exported_entry(mut ctx, "${stem}-fire.png", "png", move f_png))
+    }
+
+    let out = std.json.object()
+    out.push("asset", .Str { value: asset_id })
+    out.push("revision", .Str { value: ctx.revision.clone() })
+    out.push("files", .List { items: move files_arr })
+    out.finish().encode()
+}
+
+pub fn fluid_topics() -> Vec<str> {
+    [topic.clone() for topic in GUIDE_TOPICS]
+}

@@ -1,0 +1,527 @@
+/// Culling and sampling on the processor, and the resources on the graphics card.
+namespace pe_vsm
+
+// ---------------------------------------------------------------------------
+// 7-Level Hierarchical Page Bitmask (HPB) OR-Reduction Pyramid & O(1) Culling
+// ---------------------------------------------------------------------------
+
+/// Rebuilds the 7-level OR-reduction HPB pyramid (`128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`)
+/// in clipmap-local coordinates from the toroidal page table.
+pub fn VsmSystem.rebuild_hpb(mut sys: VsmSystem) {
+    for li in 0u64..sys.clipmaps.len() {
+        let pt_base = sys.clipmaps[li].page_table_base
+        let ox = sys.clipmaps[li].origin_x
+        let oy = sys.clipmaps[li].origin_y
+        let hpb_base = li * VSM_HPB_WORDS_PER_VIEW.to_u64()
+
+        // Mip 0 (128x128): clipmap-local virtual pages mapped through toroidal origin
+        for vy in 0u32..VSM_PAGE_TABLE_RES {
+            let ty = vsm_toroidal_coord(vy.to_i32() + oy)
+            for vx in 0u32..VSM_PAGE_TABLE_RES {
+                let tx = vsm_toroidal_coord(vx.to_i32() + ox)
+                let entry = sys.page_table[(pt_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()]
+                sys.hpb[hpb_base + ((vy << 7u32) + vx).to_u64()] = vsm_entry_to_hpb_flags(entry)
+            }
+        }
+
+        // Mips 1..7: 7 levels of 2x2 OR reduction down to 1x1
+        for mip in 1u32..VSM_HPB_MIPS {
+            let prev_off = hpb_base + vsm_hpb_mip_offset(mip - 1u32).to_u64()
+            let cur_off = hpb_base + vsm_hpb_mip_offset(mip).to_u64()
+            let prev_shift = 7u32 - (mip - 1u32)
+            let cur_shift = 7u32 - mip
+            let cur_side = 1u32 << cur_shift
+            for y in 0u32..cur_side {
+                let sy = y << 1u32
+                for x in 0u32..cur_side {
+                    let sx = x << 1u32
+                    let a = sys.hpb[prev_off + ((sy << prev_shift) + sx).to_u64()]
+                    let b = sys.hpb[prev_off + ((sy << prev_shift) + sx + 1u32).to_u64()]
+                    let c = sys.hpb[prev_off + (((sy + 1u32) << prev_shift) + sx).to_u64()]
+                    let d = sys.hpb[prev_off + (((sy + 1u32) << prev_shift) + sx + 1u32).to_u64()]
+                    sys.hpb[cur_off + ((y << cur_shift) + x).to_u64()] = a | b | c | d
+                }
+            }
+        }
+    }
+}
+
+/// Single O(1) 2x2 quad tap into `vsm_hpb` covering `[lo_x..=hi_x] x [lo_y..=hi_y]`.
+/// Guaranteed bitwise superset of all base pages in the rectangle -> ZERO false culls.
+@deterministic
+pub fn VsmSystem.hpb_query_rect(sys: view VsmSystem, level_idx: u32, lo_x: u32, lo_y: u32, hi_x: u32, hi_y: u32) -> u32 {
+    let lx = std.num.min(lo_x, VSM_PAGE_TABLE_MASK)
+    let ly = std.num.min(lo_y, VSM_PAGE_TABLE_MASK)
+    let hx = std.num.min(hi_x, VSM_PAGE_TABLE_MASK)
+    let hy = std.num.min(hi_y, VSM_PAGE_TABLE_MASK)
+    if lx > hx || ly > hy { return 0u32 }
+    let span = std.num.max(hx - lx, hy - ly)
+    let mip = 0u32
+    if span > 1u32 {
+        mip = 32u32 - std.u32.leading_zeros(span - 1u32)
+        let prev = mip - 1u32
+        if ((hx >> prev) - (lx >> prev) <= 1u32) && ((hy >> prev) - (ly >> prev) <= 1u32) {
+            mip = prev
+        }
+    }
+    if ((hx >> mip) - (lx >> mip) > 1u32) || ((hy >> mip) - (ly >> mip) > 1u32) {
+        mip += 1u32
+    }
+    mip = std.num.min(mip, 7u32)
+    let side_shift = 7u32 - mip
+    let hpb_base = level_idx.to_u64() * VSM_HPB_WORDS_PER_VIEW.to_u64() + vsm_hpb_mip_offset(mip).to_u64()
+    let q_lx = lx >> mip
+    let q_ly = ly >> mip
+    let q_hx = hx >> mip
+    let q_hy = hy >> mip
+    let a = sys.hpb[hpb_base + ((q_ly << side_shift) + q_lx).to_u64()]
+    let b = sys.hpb[hpb_base + ((q_ly << side_shift) + q_hx).to_u64()]
+    let c = sys.hpb[hpb_base + ((q_hy << side_shift) + q_lx).to_u64()]
+    let d = sys.hpb[hpb_base + ((q_hy << side_shift) + q_hx).to_u64()]
+    a | b | c | d
+}
+
+/// Tests whether a world-space caster AABB `(center, half_ext)` touches any dirty requested page
+/// in clipmap `level_idx` using a single O(1) HPB quad tap.
+@deterministic
+pub fn VsmSystem.cull_caster_aabb(
+    sys: view VsmSystem,
+    level_idx: u32,
+    center: pe_math.Vec3,
+    half_ext: pe_math.Vec3,
+    is_dynamic: bool,
+) -> bool {
+    let .Some(r) = vsm_project_aabb_to_pages(sys.clipmaps[level_idx.to_u64()].view_proj, center, half_ext) else {
+        return false
+    }
+    let want = if is_dynamic { VSM_HPB_RENDER_DYNAMIC } else { VSM_HPB_RENDER_STATIC }
+    (sys.hpb_query_rect(level_idx, r[0u64], r[1u64], r[2u64], r[3u64]) & want) != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// CPU Reference Seamless Cross-Page Physical Pool Sampling (Matches `vsm.wgsl`)
+// ---------------------------------------------------------------------------
+
+/// Looks up one integer virtual texel `(itx, ity)` in a flat CPU physical depth pool buffer
+/// (`pool_side * pool_side` f32s). Returns `(depth, mapped_weight)`.
+@deterministic
+pub fn VsmSystem.load_virtual_texel_cpu(
+    sys: view VsmSystem,
+    pool_depth: [f32],
+    pool_side: u32,
+    level_idx: u32,
+    itx: i32,
+    ity: i32,
+) -> (f32, f32) {
+    let cx = std.num.clamp(itx, 0i32, VSM_VIRTUAL_RES.to_i32() - 1i32).to_u32()
+    let cy = std.num.clamp(ity, 0i32, VSM_VIRTUAL_RES.to_i32() - 1i32).to_u32()
+    let vx = cx >> VSM_PAGE_SIZE_SHIFT
+    let vy = cy >> VSM_PAGE_SIZE_SHIFT
+    let lvl: view VsmClipmapLevel = sys.clipmaps[level_idx.to_u64()]
+    let tx = vsm_toroidal_coord(vx.to_i32() + lvl.origin_x)
+    let ty = vsm_toroidal_coord(vy.to_i32() + lvl.origin_y)
+    let entry = sys.page_table[(lvl.page_table_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()]
+    if (entry & VSM_FLAG_MAPPED) == 0u32 { return (1.0f32, 0.0f32) }
+    let phys_x = vsm_entry_phys_x(entry)
+    let phys_y = vsm_entry_phys_y(entry)
+    let pool_x = (phys_x << VSM_PAGE_SIZE_SHIFT) + (cx & (VSM_PAGE_SIZE - 1u32))
+    let pool_y = (phys_y << VSM_PAGE_SIZE_SHIFT) + (cy & (VSM_PAGE_SIZE - 1u32))
+    (pool_depth[(pool_y * pool_side + pool_x).to_u64()], 1.0f32)
+}
+
+/// Seamless cross-page bilinear shadow comparison matching `vsm.wgsl::vsm_compare_virtual_texel`
+/// bit-for-bit across `128x128` virtual page boundaries (`x = 127.5 -> 128.5`).
+@deterministic
+pub fn VsmSystem.compare_virtual_texel_cpu(
+    sys: view VsmSystem,
+    pool_depth: [f32],
+    pool_side: u32,
+    level_idx: u32,
+    vtx: f32,
+    vty: f32,
+    ref_z: f32,
+) -> (f32, f32) {
+    let cx = pe_math.f32_clamp(vtx, 0.5f32, VSM_VIRTUAL_RES.to_f32() - 0.5f32)
+    let cy = pe_math.f32_clamp(vty, 0.5f32, VSM_VIRTUAL_RES.to_f32() - 0.5f32)
+    let sx = cx - 0.5f32
+    let sy = cy - 0.5f32
+    let x0 = std.f32.floor(sx).to_i32()
+    let y0 = std.f32.floor(sy).to_i32()
+    let fx = sx - x0.to_f32()
+    let fy = sy - y0.to_f32()
+    let (d00, m00) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, x0, y0)
+    let (d10, m10) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, x0 + 1i32, y0)
+    let (d01, m01) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, x0, y0 + 1i32)
+    let (d11, m11) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, x0 + 1i32, y0 + 1i32)
+    let w00 = (1.0f32 - fx) * (1.0f32 - fy) * m00
+    let w10 = fx * (1.0f32 - fy) * m10
+    let w01 = (1.0f32 - fx) * fy * m01
+    let w11 = fx * fy * m11
+    let wsum = w00 + w10 + w01 + w11
+    if wsum <= 1.0e-6f32 { return (1.0f32, 0.0f32) }
+    let c00 = if ref_z <= d00 { 1.0f32 } else { 0.0f32 }
+    let c10 = if ref_z <= d10 { 1.0f32 } else { 0.0f32 }
+    let c01 = if ref_z <= d01 { 1.0f32 } else { 0.0f32 }
+    let c11 = if ref_z <= d11 { 1.0f32 } else { 0.0f32 }
+    ((c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / wsum, 1.0f32)
+}
+
+/// Seamless 4-tap rotated PCF filter across physical page boundaries matching `vsm.wgsl::vsm_sample_sun_pcf`.
+@deterministic
+pub fn VsmSystem.sample_sun_pcf_cpu(
+    sys: view VsmSystem,
+    pool_depth: [f32],
+    pool_side: u32,
+    level_idx: u32,
+    vtx: f32,
+    vty: f32,
+    ref_z: f32,
+    radius_texels: f32,
+    spin_rad: f32,
+) -> f32 {
+    let cs = std.f32.cos(spin_rad)
+    let sn = std.f32.sin(spin_rad)
+    let o0x = (0.3827f32 * cs - (-0.9239f32) * sn) * radius_texels
+    let o0y = (0.3827f32 * sn + (-0.9239f32) * cs) * radius_texels
+    let o1x = (0.9239f32 * cs - 0.3827f32 * sn) * radius_texels
+    let o1y = (0.9239f32 * sn + 0.3827f32 * cs) * radius_texels
+    let (v0, w0) = sys.compare_virtual_texel_cpu(pool_depth, pool_side, level_idx, vtx + o0x, vty + o0y, ref_z)
+    let (v1, w1) = sys.compare_virtual_texel_cpu(pool_depth, pool_side, level_idx, vtx - o0x, vty - o0y, ref_z)
+    let (v2, w2) = sys.compare_virtual_texel_cpu(pool_depth, pool_side, level_idx, vtx + o1x, vty + o1y, ref_z)
+    let (v3, w3) = sys.compare_virtual_texel_cpu(pool_depth, pool_side, level_idx, vtx - o1x, vty - o1y, ref_z)
+    let wsum = w0 + w1 + w2 + w3
+    if wsum <= 1.0e-6f32 { return 1.0f32 }
+    (v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3) / wsum
+}
+
+/// Seamless PCSS (8-tap blocker search + 12-tap variable penumbra disk) matching `vsm.wgsl::vsm_sample_sun_pcss`.
+@deterministic
+pub fn VsmSystem.sample_sun_pcss_cpu(
+    sys: view VsmSystem,
+    pool_depth: [f32],
+    pool_side: u32,
+    level_idx: u32,
+    vtx: f32,
+    vty: f32,
+    ref_z: f32,
+    spin_rad: f32,
+    penumbra_scale: f32,
+) -> f32 {
+    let lvl: view VsmClipmapLevel = sys.clipmaps[level_idx.to_u64()]
+    let texel_m = pe_math.f32_max(lvl.texel_world_m, 1.0e-5f32)
+    let span_m = pe_math.f32_max(lvl.depth_span_m, 1.0f32)
+    let search_texels = pe_math.f32_clamp(0.45f32 / texel_m, 1.5f32, 16.0f32)
+    let bias_z = (0.5f32 * texel_m + 0.02f32) / span_m
+    let blocker_sum = 0.0f32
+    let blocker_cnt = 0.0f32
+    let g_angle = 2.39996323f32
+    for k in 0u32..8u32 {
+        let r = std.f32.sqrt((k.to_f32() + 0.5f32) * 0.125f32) * search_texels
+        let ang = spin_rad + k.to_f32() * g_angle
+        let tx = std.f32.floor(vtx + std.f32.cos(ang) * r).to_i32()
+        let ty = std.f32.floor(vty + std.f32.sin(ang) * r).to_i32()
+        let (d, mapped) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, tx, ty)
+        if mapped > 0.5f32 && d < ref_z - bias_z {
+            blocker_sum += d
+            blocker_cnt += 1.0f32
+        }
+    }
+    if blocker_cnt == 0.0f32 {
+        return sys.sample_sun_pcf_cpu(pool_depth, pool_side, level_idx, vtx, vty, ref_z, 1.15f32, spin_rad)
+    }
+    if blocker_cnt >= 8.0f32 { return 0.0f32 }
+    let gap_m = pe_math.f32_max(0.0f32, ref_z - blocker_sum / blocker_cnt) * span_m
+    let penumbra_m = pe_math.f32_clamp(gap_m * pe_math.f32_max(penumbra_scale, 0.035f32), 1.15f32 * texel_m, 0.45f32)
+    let disk_texels = pe_math.f32_clamp(penumbra_m / texel_m, 1.15f32, search_texels)
+    let lit_sum = 0.0f32
+    let lit_w = 0.0f32
+    for k in 0u32..12u32 {
+        let r = std.f32.sqrt((k.to_f32() + 0.5f32) / 12.0f32) * disk_texels
+        let ang = spin_rad + k.to_f32() * g_angle
+        let (s, w) = sys.compare_virtual_texel_cpu(
+            pool_depth, pool_side, level_idx,
+            vtx + std.f32.cos(ang) * r, vty + std.f32.sin(ang) * r, ref_z,
+        )
+        lit_sum += s * w
+        lit_w += w
+    }
+    if lit_w <= 1.0e-6f32 { return 1.0f32 }
+    lit_sum / lit_w
+}
+
+/// Telemetry JSON summarizing VSM pool residency, savings, scroll reuse, and cache hit counts.
+pub fn VsmSystem.report_json(sys: view VsmSystem) -> str {
+    let w = std.json.Writer.new()
+    let s: view VsmFrameStats = sys.last_stats
+    w.begin_object()
+    w.field_u64("virtualRes", VSM_VIRTUAL_RES.to_u64())
+    w.field_u64("pageSize", VSM_PAGE_SIZE.to_u64())
+    w.field_u64("clipmapLevels", sys.clipmaps.len())
+    w.field_u64("poolSide", sys.config.pool_side.to_u64())
+    w.field_u64("physicalPagesCapacity", sys.pool.capacity.to_u64())
+    w.field_u64("physicalPagesAllocated", sys.pool.allocated_count.to_u64())
+    w.field_u64("poolBytes", sys.config.pool_bytes())
+    w.field_bool("dualStaticCache", sys.config.dual_static_cache)
+    w.field_u64("requestedPages", s.requested_pages)
+    w.field_u64("staticCacheHits", s.static_cache_hits)
+    w.field_u64("staticPagesRendered", s.static_pages_rendered)
+    w.field_u64("dynamicPagesRendered", s.dynamic_pages_rendered)
+    w.field_f64("visiblePageFraction", s.visible_page_fraction())
+    w.field_f64("shadowTexelSavingsRatio", s.shadow_texel_savings_ratio())
+    w.field_f64("scrollStaticReuseRatio", s.scroll.reuse_ratio())
+    w.field_f64("atomicCoalesceSavingsRatio", s.atomic_coalesce_savings_ratio())
+    w.field_u64("evictions", sys.pool.total_evictions)
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// GPU Resources, Compute Pipelines & `pe-gpu-abi` Command Pass Encoders
+// ---------------------------------------------------------------------------
+
+/// Compiled compute pipelines for the GPU VSM passes (`vsm.wgsl`).
+pub struct VsmPipelines {
+    pub subgroups: bool
+    pub module: pe_gpu_abi.ShaderModule
+    pub mark_pages: pe_gpu_abi.ComputePipeline
+    pub hpb_0_to_4: pe_gpu_abi.ComputePipeline
+    pub hpb_4_to_7: pe_gpu_abi.ComputePipeline
+    pub cull_casters: pe_gpu_abi.ComputePipeline
+    pub eval_samples: pe_gpu_abi.ComputePipeline
+}
+
+priv fn vsm_create_buffer(
+    mut d: pe_gpu_abi.GpuDevice,
+    label: str,
+    size: u64,
+    usage: u32,
+) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
+    let whole = (if size < 16u64 { 16u64 } else { size } + 3u64) / 4u64 * 4u64
+    d.create_buffer(label, gpu.BufferDesc {
+        size: whole
+        usage: gpu.BufferUsage.from_bits(usage | gpu.BUF_COPY_DST)
+    })?
+}
+
+priv fn vsm_view_id_entry(binding: u32, view_id: u32) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_TEXTURE_VIEW
+        res_id: view_id
+        offset: 0u32
+        size: 0u32
+    }
+}
+
+pub fn VsmPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> VsmPipelines fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    let sg = d.has_subgroups()
+    let src = vsm_shader_wgsl(sg)?
+    let module = d.create_shader_module(if sg { "vsm_subgroups" } else { "vsm_portable" }, src)?
+    VsmPipelines {
+        subgroups: sg
+        module
+        mark_pages: d.create_compute_pipeline(0u32, module, "vsm_mark_pages", false)?
+        hpb_0_to_4: d.create_compute_pipeline(0u32, module, "vsm_hpb_build_0_to_4", false)?
+        hpb_4_to_7: d.create_compute_pipeline(0u32, module, "vsm_hpb_build_4_to_7", false)?
+        cull_casters: d.create_compute_pipeline(0u32, module, "vsm_cull_casters", false)?
+        eval_samples: d.create_compute_pipeline(0u32, module, "vsm_eval_shadow_samples", false)?
+    }
+}
+
+pub fn VsmPipelines.retire(p: VsmPipelines, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(p.module.lease)
+    let _ = d.retire_resource(p.mark_pages.lease)
+    let _ = d.retire_resource(p.hpb_0_to_4.lease)
+    let _ = d.retire_resource(p.hpb_4_to_7.lease)
+    let _ = d.retire_resource(p.cull_casters.lease)
+    let _ = d.retire_resource(p.eval_samples.lease)
+}
+
+pub fn VsmPipelines.leave(p: VsmPipelines, mut k: pe_render.Keeper) {
+    p.retire(mut k.dev)
+}
+
+/// GPU physical `Depth32Float` page pool (1 or 2 layers for dual static/dynamic caching),
+/// page table & HPB storage buffers, uniform buffers, comparison sampler, and compute bind groups.
+pub struct VsmGpuResources {
+    pub config: VsmQualityConfig
+    pub pool_image: pe_gpu_abi.Image
+    pub pool_array_view: pe_gpu_abi.ImageView
+    pub pool_live_view: pe_gpu_abi.ImageView
+    pub pool_static_view: Option<pe_gpu_abi.ImageView>
+    pub shadow_cmp: pe_gpu_abi.Sampler
+    pub params_buf: pe_gpu_abi.Buffer
+    pub camera_buf: pe_gpu_abi.Buffer
+    pub clipmaps_buf: pe_gpu_abi.Buffer
+    pub locals_buf: pe_gpu_abi.Buffer
+    pub page_table_buf: pe_gpu_abi.Buffer
+    pub hpb_buf: pe_gpu_abi.Buffer
+    pub casters_buf: pe_gpu_abi.Buffer
+    pub cull_masks_buf: pe_gpu_abi.Buffer
+    pub eval_out_buf: pe_gpu_abi.Buffer
+    pub mark_bg: pe_gpu_abi.BindGroup
+    pub hpb0_bg: pe_gpu_abi.BindGroup
+    pub hpb4_bg: pe_gpu_abi.BindGroup
+    pub cull_bg: pe_gpu_abi.BindGroup
+    pub eval_bg: pe_gpu_abi.BindGroup
+    pub max_casters: u32
+}
+
+pub fn VsmGpuResources.new_on_device(
+    mut d: pe_gpu_abi.GpuDevice,
+    pipes: view VsmPipelines,
+    config: VsmQualityConfig,
+    screen_depth_view_id: u32,
+    max_casters: u32,
+) -> VsmGpuResources fails { pe_gpu_abi.AbiError } {
+    let levels = std.num.clamp(config.clipmap_levels, 1u32, VSM_MAX_CLIPMAP_LEVELS)
+    let layers = if config.dual_static_cache { 2u32 } else { 1u32 }
+    let pool_desc = pe_gpu_abi.ImageDesc {
+        width: config.pool_side
+        height: config.pool_side
+        layers
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    }
+    let pool_image = d.create_image("vsm physical page pool", pool_desc)?
+    let pool_array_view = d.create_image_view(pool_image, pe_gpu_abi.ViewDesc {
+        dimension: pe_gpu_abi.VIEW_2D_ARRAY, layer: 0u32, layers
+    })?
+    let pool_live_view = d.create_image_view(pool_image, pe_gpu_abi.ViewDesc {
+        dimension: pe_gpu_abi.VIEW_2D, layer: 0u32, layers: 1u32
+    })?
+    let pool_static_view: Option<pe_gpu_abi.ImageView> = if config.dual_static_cache {
+        .Some(d.create_image_view(pool_image, pe_gpu_abi.ViewDesc {
+            dimension: pe_gpu_abi.VIEW_2D, layer: 1u32, layers: 1u32
+        })?)
+    } else {
+        .None
+    }
+    let shadow_cmp = d.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL
+    })?
+
+    let total_views = levels + std.num.max(config.max_local_views, 1u32)
+    let caster_cap = std.num.max(max_casters, 64u32)
+    let params_buf = vsm_create_buffer(mut d, "vsm params", std.GpuLayout.gpu_size<VsmParamsGpu>(), gpu.BUF_UNIFORM)?
+    let camera_buf = vsm_create_buffer(mut d, "vsm camera", std.GpuLayout.gpu_size<VsmCameraGpu>(), gpu.BUF_UNIFORM)?
+    let clipmaps_buf = vsm_create_buffer(mut d, "vsm clipmaps", levels.to_u64() * std.GpuLayout.gpu_size<VsmClipmapLevelGpu>(), gpu.BUF_STORAGE)?
+    let locals_buf = vsm_create_buffer(mut d, "vsm locals", std.num.max(config.max_local_views, 1u32).to_u64() * std.GpuLayout.gpu_size<VsmLocalViewGpu>(), gpu.BUF_STORAGE)?
+    let page_table_buf = vsm_create_buffer(mut d, "vsm page table", total_views.to_u64() * VSM_PAGES_PER_VIEW.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let hpb_buf = vsm_create_buffer(mut d, "vsm hpb pyramid", levels.to_u64() * VSM_HPB_WORDS_PER_VIEW.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let casters_buf = vsm_create_buffer(mut d, "vsm casters", caster_cap.to_u64() * std.GpuLayout.gpu_size<VsmCasterGpu>(), gpu.BUF_STORAGE)?
+    let cull_masks_buf = vsm_create_buffer(mut d, "vsm cull masks", caster_cap.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let eval_out_buf = vsm_create_buffer(mut d, "vsm eval out", caster_cap.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    let mark_bg = d.create_bind_group(pipes.mark_pages.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf), pe_render.whole(1u32, camera_buf), pe_render.whole(2u32, clipmaps_buf),
+        pe_render.whole(3u32, locals_buf), pe_render.whole(4u32, page_table_buf), vsm_view_id_entry(6u32, screen_depth_view_id),
+    ])?
+    let hpb0_bg = d.create_bind_group(pipes.hpb_0_to_4.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf), pe_render.whole(2u32, clipmaps_buf), pe_render.whole(4u32, page_table_buf), pe_render.whole(5u32, hpb_buf),
+    ])?
+    let hpb4_bg = d.create_bind_group(pipes.hpb_4_to_7.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf), pe_render.whole(5u32, hpb_buf),
+    ])?
+    let cull_bg = d.create_bind_group(pipes.cull_casters.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf), pe_render.whole(2u32, clipmaps_buf), pe_render.whole(5u32, hpb_buf),
+        pe_render.whole(9u32, casters_buf), pe_render.whole(10u32, cull_masks_buf),
+    ])?
+    let eval_bg = d.create_bind_group(pipes.eval_samples.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf), pe_render.whole(2u32, clipmaps_buf), pe_render.whole(4u32, page_table_buf),
+        pe_render.view(7u32, pool_array_view), pe_render.sampler(8u32, shadow_cmp),
+        pe_render.whole(9u32, casters_buf), pe_render.whole(11u32, eval_out_buf),
+    ])?
+
+    VsmGpuResources {
+        config, pool_image, pool_array_view, pool_live_view, pool_static_view, shadow_cmp
+        params_buf, camera_buf, clipmaps_buf, locals_buf, page_table_buf, hpb_buf
+        casters_buf, cull_masks_buf, eval_out_buf
+        mark_bg, hpb0_bg, hpb4_bg, cull_bg, eval_bg
+        max_casters: caster_cap
+    }
+}
+
+pub fn VsmGpuResources.new(
+    mut k: pe_render.Keeper,
+    pipes: view VsmPipelines,
+    config: VsmQualityConfig,
+    screen_depth_view: pe_gpu_abi.ImageView,
+    max_casters: u32,
+) -> VsmGpuResources fails { pe_gpu_abi.AbiError } {
+    VsmGpuResources.new_on_device(mut k.dev, pipes, config, screen_depth_view.id, max_casters)?
+}
+
+/// Encodes `vsm_mark_pages` over a `screen_w x screen_h` Reverse-Z depth texture.
+pub fn VsmGpuResources.record_mark_pages(
+    res: view VsmGpuResources,
+    pipes: view VsmPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    screen_w: u32,
+    screen_h: u32,
+) {
+    e.begin_wide_compute("vsm_mark_pages", .None)
+    e.set_compute_pipeline(pipes.mark_pages)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, res.mark_bg, [])
+    e.dispatch_workgroups((screen_w + 7u32) / 8u32, (screen_h + 7u32) / 8u32, 1u32)
+    e.end_compute_pass()
+}
+
+/// Encodes the 2-dispatch SPD HPB build (`128 -> 8` then `8 -> 1`) for all clipmap levels.
+pub fn VsmGpuResources.record_build_hpb(
+    res: view VsmGpuResources,
+    pipes: view VsmPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    clipmap_count: u32,
+) {
+    e.begin_wide_compute("vsm_hpb_build", .None)
+    e.set_compute_pipeline(pipes.hpb_0_to_4)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, res.hpb0_bg, [])
+    e.dispatch_workgroups(8u32, 8u32, clipmap_count)
+    e.set_compute_pipeline(pipes.hpb_4_to_7)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, res.hpb4_bg, [])
+    e.dispatch_workgroups(1u32, 1u32, clipmap_count)
+    e.end_compute_pass()
+}
+
+/// Encodes O(1) HPB caster culling across `caster_count` shadow casters.
+pub fn VsmGpuResources.record_cull_casters(
+    res: view VsmGpuResources,
+    pipes: view VsmPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    caster_count: u32,
+) {
+    if caster_count == 0u32 { return }
+    e.begin_wide_compute("vsm_cull_casters", .None)
+    e.set_compute_pipeline(pipes.cull_casters)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, res.cull_bg, [])
+    e.dispatch_workgroups((caster_count + 63u32) / 64u32, 1u32, 1u32)
+    e.end_compute_pass()
+}
+
+/// Releases every GPU buffer, texture, view, sampler, and bind group cleanly with zero leaks.
+pub fn VsmGpuResources.retire(res: VsmGpuResources, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(res.pool_array_view.lease)
+    let _ = d.retire_resource(res.pool_live_view.lease)
+    if res.pool_static_view is .Some(sv) { let _ = d.retire_resource(sv.lease) }
+    let _ = d.retire_resource(res.shadow_cmp.lease)
+    let _ = d.retire_resource(res.mark_bg.lease)
+    let _ = d.retire_resource(res.hpb0_bg.lease)
+    let _ = d.retire_resource(res.hpb4_bg.lease)
+    let _ = d.retire_resource(res.cull_bg.lease)
+    let _ = d.retire_resource(res.eval_bg.lease)
+    let _ = d.retire_resource(res.pool_image.lease)
+    let _ = d.retire_resource(res.params_buf.lease)
+    let _ = d.retire_resource(res.camera_buf.lease)
+    let _ = d.retire_resource(res.clipmaps_buf.lease)
+    let _ = d.retire_resource(res.locals_buf.lease)
+    let _ = d.retire_resource(res.page_table_buf.lease)
+    let _ = d.retire_resource(res.hpb_buf.lease)
+    let _ = d.retire_resource(res.casters_buf.lease)
+    let _ = d.retire_resource(res.cull_masks_buf.lease)
+    let _ = d.retire_resource(res.eval_out_buf.lease)
+}
+
+pub fn VsmGpuResources.leave(res: VsmGpuResources, mut k: pe_render.Keeper) {
+    res.retire(mut k.dev)
+}

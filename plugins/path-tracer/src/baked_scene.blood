@@ -1,0 +1,755 @@
+/// `StageTraceScene`: the scene with its triangles, materials and tree.
+namespace pe_path_tracer
+
+// ============================================================================
+// Unified Physical Scene Representation, SAH BVH, Baked & Path-Traced Renderers
+// ============================================================================
+
+@derive(Copy)
+pub struct StageEnv {
+    pub sky_zenith: pe_math.Vec3
+    pub sky_horizon: pe_math.Vec3
+    pub ground_albedo: pe_math.Vec3
+    pub sun_dir: pe_math.Vec3
+    pub sun_strength: f32
+}
+
+@derive(Copy)
+pub struct StageMat {
+    pub albedo: pe_math.Vec3
+    pub emission: pe_math.Vec3
+    pub roughness: f32
+    pub metallic: f32
+    pub conductor: bool
+    pub is_skin: bool
+    pub is_glass: bool
+    pub is_solid: bool
+    pub glass_weight: f32
+    pub layer_rough: f32
+    pub ior: f32
+    pub opacity: f32
+    pub casts_shadow: bool
+    pub entity_casts_shadow: bool
+    pub shading_casts_shadow: bool
+}
+
+pub struct StageLamp {
+    pub pos: pe_math.Vec3
+    pub color: pe_math.Vec3
+    pub watts: f32
+    pub radius: f32
+    pub is_spot: bool
+    pub dir: pe_math.Vec3
+    pub cos_inner: f32
+    pub cos_outer: f32
+    pub source_radius: f32
+    /// `0` = point/spot/sphere, `1` = rectangular area light (`width x height`).
+    pub source_kind: u32
+    pub rect_half: [f32; 2]
+    pub rect_x: pe_math.Vec3
+    pub rect_y: pe_math.Vec3
+    pub rect_n: pe_math.Vec3
+}
+
+pub struct StageTri {
+    pub v0: pe_math.Vec3
+    pub e1: pe_math.Vec3
+    pub e2: pe_math.Vec3
+    pub n0: pe_math.Vec3
+    pub n1: pe_math.Vec3
+    pub n2: pe_math.Vec3
+    pub geo_n: pe_math.Vec3
+    pub t_ax: pe_math.Vec3
+    pub b_ax: pe_math.Vec3
+    pub tex_uv0: [f32; 2]
+    pub tex_uv1: [f32; 2]
+    pub tex_uv2: [f32; 2]
+    pub lm_uv0: [f32; 2]
+    pub lm_uv1: [f32; 2]
+    pub lm_uv2: [f32; 2]
+    pub mat_idx: u32
+    pub part_idx: u32
+    pub normal_map_idx: u32
+    pub color_map_idx: u32
+}
+
+@derive(Copy)
+pub struct StageBvhNode {
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+    pub first: u32
+    pub count: u32
+    pub right: u32
+}
+
+pub struct StageBvh {
+    pub nodes: Vec<StageBvhNode>
+    pub order: Vec<u32>
+}
+
+pub struct StageTraceScene {
+    pub tris: Vec<StageTri>
+    pub mats: Vec<StageMat>
+    pub normal_maps: Vec<StageNormalMap>
+    pub color_maps: Vec<StageColorMap>
+    pub bvh: StageBvh
+    pub lamps: Vec<StageLamp>
+    pub env: StageEnv
+    pub sky_sh: Option<[pe_math.Vec4; 9]>
+    pub reflection_probes: Vec<world.ReflectionProbe>
+}
+
+pub struct StageCam {
+    pub eye: pe_math.Vec3
+    pub target: pe_math.Vec3
+    pub fov: f32
+    pub width: u32
+    pub height: u32
+    pub exposure: f32
+    pub grade: world.Grade = world.Grade.default()
+}
+
+priv struct StPlacedPart {
+    visual: world.VisualSpec
+    local: pe_math.Mat4
+}
+
+priv fn st_visual_local_matrix(parent: pe_math.Mat4, v: world.VisualSpec) -> pe_math.Mat4 {
+    let t = pe_math.Vec3.from_array(v.translation)
+    let r = pe_math.Quat.from_xyzw(v.rotation[0u64], v.rotation[1u64], v.rotation[2u64], v.rotation[3u64]).normalize()
+    let s = pe_math.Vec3.from_array(v.scale)
+    parent.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(s, r, t))
+}
+
+priv fn st_walk_placed(mut out: Vec<StPlacedPart>, v: world.VisualSpec, parent: pe_math.Mat4) {
+    let local = st_visual_local_matrix(parent, v)
+    if v.kind != "group" {
+        out.push(StPlacedPart { visual: v.clone_visual(), local })
+    }
+    for i in 0u64..v.parts.len() {
+        st_walk_placed(mut out, v.parts[i], local)
+    }
+}
+
+priv struct StMatResolved {
+    opacity: Option<f32>
+    shading: Option<world.Shading>
+    color: Option<str>
+    roughness: Option<f32>
+    metallic: Option<f32>
+    emission: Option<f32>
+}
+
+priv fn st_resolve_mat(lib: world.MaterialLibrary, id: str) -> Option<StMatResolved> {
+    if lib.instances.get_view(id) is .Some(inst) {
+        if lib.masters.get_view(inst.parent) is .Some(m) {
+            let opacity: Option<f32> = match inst.opacity { .Some(x) => .Some(x), .None => m.opacity }
+            let shading: Option<world.Shading> = match inst.shading { .Some(x) => .Some(x), .None => m.shading }
+            let color: Option<str> = match inst.color { .Some(c) => .Some(c.clone()), .None => match m.color { .Some(mc) => .Some(mc.clone()), .None => .None } }
+            let rough: Option<f32> = match inst.roughness { .Some(x) => .Some(x), .None => m.roughness }
+            let metal: Option<f32> = match inst.metallic { .Some(x) => .Some(x), .None => m.metallic }
+            let emis: Option<f32> = match inst.emission { .Some(x) => .Some(x), .None => m.emission }
+            return .Some(StMatResolved { opacity, shading, color: move color, roughness: rough, metallic: metal, emission: emis })
+        }
+    }
+    if lib.masters.get_view(id) is .Some(m) {
+        let color: Option<str> = match m.color { .Some(mc) => .Some(mc.clone()), .None => .None }
+        return .Some(StMatResolved { opacity: m.opacity, shading: m.shading, color: move color, roughness: m.roughness, metallic: m.metallic, emission: m.emission })
+    }
+    .None
+}
+
+priv struct StPieceFin {
+    color: [f32; 4]
+    glow: [f32; 3]
+    roughness: f32
+    metallic: f32
+    shading: Option<world.Shading>
+}
+
+priv fn st_part_material(lib: world.MaterialLibrary, v: world.VisualSpec, fin: Option<StPieceFin>, is_solid: bool) -> StageMat {
+    let worn: Option<StMatResolved> = match v.material {
+        .Some(id) => st_resolve_mat(lib, id)
+        .None => .None
+    }
+    let base_rgb = match world.parse_hex_color_linear(v.color) {
+        .Ok(c) => pe_math.Vec3.from_array(c)
+        .Err(_) => pe_math.Vec3.splat(0.7f32)
+    }
+    let albedo = match worn {
+        .Some(w) => match w.color {
+            .Some(mc) => match world.parse_hex_color_linear(mc) { .Ok(c) => pe_math.Vec3.from_array(c), .Err(_) => base_rgb }
+            .None => match fin { .Some(f) => pe_math.Vec3.new(f.color[0u64] * base_rgb.x, f.color[1u64] * base_rgb.y, f.color[2u64] * base_rgb.z), .None => base_rgb }
+        }
+        .None => match fin { .Some(f) => pe_math.Vec3.new(f.color[0u64] * base_rgb.x, f.color[1u64] * base_rgb.y, f.color[2u64] * base_rgb.z), .None => base_rgb }
+    }
+    let rough = match worn {
+        .Some(w) => match w.roughness { .Some(r) => r, .None => match fin { .Some(f) => f.roughness, .None => v.roughness } }
+        .None => match fin { .Some(f) => f.roughness, .None => v.roughness }
+    }
+    let metal = match worn {
+        .Some(w) => match w.metallic { .Some(m) => m, .None => match fin { .Some(f) => f.metallic, .None => v.metallic } }
+        .None => match fin { .Some(f) => f.metallic, .None => v.metallic }
+    }
+    let emis_s = match worn { .Some(w) => w.emission ?? v.emission, .None => v.emission }
+    let emission = match fin { .Some(f) => pe_math.Vec3.from_array(f.glow).add(albedo.scale(emis_s)), .None => albedo.scale(emis_s) }
+    let shading: Option<world.Shading> = match v.shading {
+        .Some(s) => .Some(s)
+        .None => match worn {
+            .Some(w) => match w.shading { .Some(ms) => .Some(ms), .None => match fin { .Some(f) => f.shading, .None => .None } }
+            .None => match fin { .Some(f) => f.shading, .None => .None }
+        }
+    }
+    let is_glass = match shading { .Some(s) => s.family == .Glass && s.weight > 0.0f32, .None => false }
+    let is_skin = match shading { .Some(s) => s.family == .Skin && s.weight > 0.0f32, .None => false }
+    let conductor = match shading { .Some(s) => s.family == .Standard && (s.conductor ?? false), .None => false }
+    let raw_w = match shading { .Some(s) => pe_math.f32_clamp(s.weight, 0.0f32, 1.0f32), .None => 1.0f32 }
+    // Quantize glass weight in 127 steps matching `world.Shading.packed` & `path_tracer.py:210`
+    let glass_weight = std.f32.round(raw_w * 127.0f32) / 127.0f32
+    let layer_rough = match shading { .Some(s) => pe_math.f32_clamp(s.roughness, 0.0f32, 1.0f32), .None => 0.18f32 }
+    let ior = match shading { .Some(s) => pe_math.f32_max(s.ior, 1.0f32), .None => 1.5f32 }
+    let sh_casts = match shading { .Some(s) => s.casts_shadow ?? true, .None => true }
+    let opacity = match worn { .Some(w) => (w.opacity ?? 1.0f32) * v.opacity, .None => v.opacity }
+    StageMat {
+        albedo, emission
+        roughness: pe_math.f32_clamp(rough, 0.001f32, 1.0f32)
+        metallic: pe_math.f32_clamp(metal, 0.0f32, 1.0f32)
+        conductor, is_skin, is_glass, is_solid, glass_weight, layer_rough, ior, opacity
+        casts_shadow: v.casts_shadow && sh_casts
+        entity_casts_shadow: v.casts_shadow
+        shading_casts_shadow: sh_casts
+    }
+}
+
+priv fn st_skin_vertex(mv: art.ModelVertex, joints: [pe_math.Mat4], start: u64) -> (pe_math.Vec3, pe_math.Vec3) {
+    let p_in = pe_math.Vec3.from_array(mv.pos)
+    let n_in = st_decode_vnorm(mv.normal)
+    let wsum: f32 = 0.0f32
+    for k in 0u64..4u64 { wsum += mv.weights[k].to_f32() }
+    if wsum <= 1.0e-4f32 { return (p_in, n_in) }
+    let inv_w = 1.0f32 / wsum
+    let p_out = pe_math.Vec3.zero()
+    let n_out = pe_math.Vec3.zero()
+    for k in 0u64..4u64 {
+        let w = mv.weights[k].to_f32() * inv_w
+        if w <= 1.0e-5f32 { continue }
+        let ji = start + mv.joints[k].to_u64()
+        if ji < joints.len() {
+            let jm = joints[ji]
+            p_out = p_out.add(jm.transform_point3(p_in).scale(w))
+            n_out = n_out.add(jm.transform_vector3(n_in).scale(w))
+        } else {
+            p_out = p_out.add(p_in.scale(w))
+            n_out = n_out.add(n_in.scale(w))
+        }
+    }
+    let nn = n_out.normalize_or_zero()
+    (p_out, if nn.length_squared() > 0.01f32 { nn } else { n_in })
+}
+
+priv fn st_decode_vnorm(n: [i8; 4]) -> pe_math.Vec3 {
+    pe_math.Vec3.new(n[0u64].to_f32() / 127.0f32, n[1u64].to_f32() / 127.0f32, n[2u64].to_f32() / 127.0f32).normalize_or_zero()
+}
+
+priv fn st_normal_matrix(m: pe_math.Mat4) -> pe_math.Mat3 {
+    let m3 = pe_math.Mat3.from_cols(m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate())
+    let inv = m3.inverse()
+    pe_math.Mat3.from_cols(
+        pe_math.Vec3.new(inv.x_axis.x, inv.y_axis.x, inv.z_axis.x),
+        pe_math.Vec3.new(inv.x_axis.y, inv.y_axis.y, inv.z_axis.y),
+        pe_math.Vec3.new(inv.x_axis.z, inv.y_axis.z, inv.z_axis.z),
+    )
+}
+
+@deterministic
+priv fn st_tri_tb(e1: pe_math.Vec3, e2: pe_math.Vec3, uv0: [f32; 2], uv1: [f32; 2], uv2: [f32; 2], gn: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+    let du1 = uv1[0u64] - uv0[0u64]; let dv1 = uv1[1u64] - uv0[1u64]
+    let du2 = uv2[0u64] - uv0[0u64]; let dv2 = uv2[1u64] - uv0[1u64]
+    let det = du1 * dv2 - du2 * dv1
+    if std.f32.abs(det) > 1.0e-8f32 {
+        let inv = 1.0f32 / det
+        let raw_t = e1.scale(dv2 * inv).sub(e2.scale(dv1 * inv))
+        let raw_b = e2.scale(du1 * inv).sub(e1.scale(du2 * inv))
+        let t_o = raw_t.sub(gn.scale(raw_t.dot(gn))).normalize_or_zero()
+        let b_o = raw_b.sub(gn.scale(raw_b.dot(gn))).normalize_or_zero()
+        if t_o.length_squared() > 0.01f32 && b_o.length_squared() > 0.01f32 {
+            return (t_o, b_o)
+        }
+    }
+    let up = if std.f32.abs(gn.y) < 0.99f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+    let t = up.cross(gn).normalize()
+    let b = gn.cross(t).normalize()
+    (t, b)
+}
+
+@deterministic
+priv fn st_tri_bounds(t: StageTri) -> (pe_math.Vec3, pe_math.Vec3) {
+    let p0 = t.v0; let p1 = t.v0.add(t.e1); let p2 = t.v0.add(t.e2)
+    (p0.min(p1).min(p2), p0.max(p1).max(p2))
+}
+
+@deterministic
+priv fn st_tri_centroid(t: StageTri) -> pe_math.Vec3 {
+    t.v0.add(t.e1.scale(1.0f32 / 3.0f32)).add(t.e2.scale(1.0f32 / 3.0f32))
+}
+
+@deterministic
+priv fn st_box_half_area(lo: pe_math.Vec3, hi: pe_math.Vec3) -> f32 {
+    if lo.x > hi.x { return 0.0f32 }
+    let d = hi.sub(lo)
+    d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+@deterministic
+priv fn st_v3_axis(v: pe_math.Vec3, axis: u64) -> f32 {
+    if axis == 0u64 { v.x } else if axis == 1u64 { v.y } else { v.z }
+}
+
+priv fn st_build_bvh_rec(mut nodes: Vec<StageBvhNode>, mut order: Vec<u32>, tris: [StageTri], first: u64, count: u64, depth: u32) {
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    let clo = pe_math.Vec3.splat(std.f32.MAX)
+    let chi = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in first..(first + count) {
+        let t = tris[order[i].to_u64()]
+        let (tlo, thi) = st_tri_bounds(t)
+        lo = lo.min(tlo); hi = hi.max(thi)
+        let c = st_tri_centroid(t)
+        clo = clo.min(c); chi = chi.max(c)
+    }
+    let idx = nodes.len()
+    nodes.push(StageBvhNode { lo, hi, first: first.to_u32(), count: count.to_u32(), right: 0u32 })
+    if count <= 4u64 || depth >= 40u32 { return }
+
+    let best_cost = st_box_half_area(lo, hi) * count.to_f32()
+    let best_axis: u64 = 0u64; let best_split: f32 = 0.0f32; let found = false
+    for axis in 0u64..3u64 {
+        let a_lo = st_v3_axis(clo, axis); let a_hi = st_v3_axis(chi, axis)
+        let span = a_hi - a_lo
+        if span <= 1.0e-6f32 { continue }
+        let b_cnt: [u32; 12] = [0u32; 12]
+        let b_lo: [pe_math.Vec3; 12] = [pe_math.Vec3.splat(std.f32.MAX); 12]
+        let b_hi: [pe_math.Vec3; 12] = [pe_math.Vec3.splat(-std.f32.MAX); 12]
+        let sc = 12.0f32 / span
+        for i in first..(first + count) {
+            let t = tris[order[i].to_u64()]
+            let c = st_v3_axis(st_tri_centroid(t), axis)
+            let bi_r = std.f32.floor((c - a_lo) * sc).to_u64()
+            let bi = if bi_r > 11u64 { 11u64 } else { bi_r }
+            b_cnt[bi] += 1u32
+            let (tlo, thi) = st_tri_bounds(t)
+            b_lo[bi] = b_lo[bi].min(tlo); b_hi[bi] = b_hi[bi].max(thi)
+        }
+        let l_area: [f32; 11] = [0.0f32; 11]; let l_cnt: [u32; 11] = [0u32; 11]
+        let llo = pe_math.Vec3.splat(std.f32.MAX); let lhi = pe_math.Vec3.splat(-std.f32.MAX); let lc: u32 = 0u32
+        for k in 0u64..11u64 {
+            if b_cnt[k] > 0u32 { llo = llo.min(b_lo[k]); lhi = lhi.max(b_hi[k]) }
+            lc += b_cnt[k]; l_area[k] = st_box_half_area(llo, lhi); l_cnt[k] = lc
+        }
+        let rlo = pe_math.Vec3.splat(std.f32.MAX); let rhi = pe_math.Vec3.splat(-std.f32.MAX); let rc: u32 = 0u32
+        let k: u64 = 11u64
+        while k > 0u64 {
+            k -= 1u64
+            if b_cnt[k + 1u64] > 0u32 { rlo = rlo.min(b_lo[k + 1u64]); rhi = rhi.max(b_hi[k + 1u64]) }
+            rc += b_cnt[k + 1u64]
+            if l_cnt[k] > 0u32 && rc > 0u32 {
+                let cost = l_area[k] * l_cnt[k].to_f32() + st_box_half_area(rlo, rhi) * rc.to_f32()
+                if cost < best_cost {
+                    best_cost = cost; best_axis = axis
+                    best_split = a_lo + span * ((k + 1u64).to_f32() / 12.0f32); found = true
+                }
+            }
+        }
+    }
+    let mid = first
+    if found {
+        for i in first..(first + count) {
+            if st_v3_axis(st_tri_centroid(tris[order[i].to_u64()]), best_axis) < best_split {
+                order.swap(mid, i); mid += 1u64
+            }
+        }
+    }
+    if !found || mid == first || mid == first + count {
+        if count <= 8u64 { return }
+        mid = first + count / 2u64
+    }
+    let left_n = mid - first
+    nodes[idx].count = 0u32
+    st_build_bvh_rec(mut nodes, mut order, tris, first, left_n, depth + 1u32)
+    nodes[idx].right = nodes.len().to_u32()
+    st_build_bvh_rec(mut nodes, mut order, tris, mid, count - left_n, depth + 1u32)
+}
+
+/// Builds a complete raytraceable `StageTraceScene` at `tick = 0` matching `plugins/light-baker/src/room_scene.blood` 1:1.
+pub fn StageTraceScene.build(
+    p: world.Project,
+    lib: world.MaterialLibrary,
+    models: pe_codec.SortedMap<art.ModelFile>,
+    asset_normals: pe_codec.SortedMap<StageNormalMap>,
+    sky_sh: Option<[pe_math.Vec4; 9]>,
+    uv_sidecar: Option<BakedUvSidecar>,
+) -> StageTraceScene {
+    let no_colors = pe_codec.SortedMap.new<StageColorMap>()
+    StageTraceScene.build_full(p, lib, models, asset_normals, no_colors, sky_sh, uv_sidecar, 0u32)
+}
+
+/// Builds a complete raytraceable `StageTraceScene` with albedo color textures, posed skeleton clips at `tick`,
+/// solid/shell glass detection, and rect area lights.
+pub fn StageTraceScene.build_full(
+    p: world.Project,
+    lib: world.MaterialLibrary,
+    models: pe_codec.SortedMap<art.ModelFile>,
+    asset_normals: pe_codec.SortedMap<StageNormalMap>,
+    asset_colors: pe_codec.SortedMap<StageColorMap>,
+    sky_sh: Option<[pe_math.Vec4; 9]>,
+    uv_sidecar: Option<BakedUvSidecar>,
+    tick: u32,
+) -> StageTraceScene {
+    let placed = Vec.new<StPlacedPart>()
+    for ei in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[ei]
+        if e.visual is .Some(v) {
+            let anchor = world.entity_world_matrix(p, e)
+            st_walk_placed(mut placed, v, anchor)
+        }
+    }
+
+    // Index normal & color maps by asset id
+    let normal_maps = Vec.new<StageNormalMap>()
+    let nm_indices = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..asset_normals.len() {
+        if asset_normals.key_at(i) is .Some(k) && asset_normals.val_at_view(i) is .Some(nm) {
+            let idx = normal_maps.len().to_u32()
+            normal_maps.push(nm.clone_map())
+            let _ = nm_indices.insert(k.to_owned(), idx)
+        }
+    }
+    let color_maps = Vec.new<StageColorMap>()
+    let cm_indices = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..asset_colors.len() {
+        if asset_colors.key_at(i) is .Some(k) && asset_colors.val_at_view(i) is .Some(cm) {
+            let idx = color_maps.len().to_u32()
+            color_maps.push(cm.clone_map())
+            let _ = cm_indices.insert(k.to_owned(), idx)
+        }
+    }
+
+    let tris = Vec.new<StageTri>()
+    let mats = Vec.new<StageMat>()
+    let scene_lo = pe_math.Vec3.splat(std.f32.MAX)
+    let scene_hi = pe_math.Vec3.splat(-std.f32.MAX)
+
+    for pi in 0u64..placed.len() {
+        let pl = placed[pi]
+        let v = pl.visual
+        if !v.visible || v.viewmodel || v.shadow_only { continue }
+
+        let nm_idx: u32 = match v.asset {
+            .Some(aid) => nm_indices.get_cloned(aid) ?? STAGE_NONE_U32
+            .None => STAGE_NONE_U32
+        }
+        let cm_idx: u32 = match v.asset {
+            .Some(aid) => cm_indices.get_cloned(aid) ?? STAGE_NONE_U32
+            .None => STAGE_NONE_U32
+        }
+
+        if v.asset is .Some(aid) {
+            if models.get_view(aid) is .Some(mf) {
+                let fit_m = world.visual_placement_fit(pl.local, v.size, mf.model.correction)
+                // Evaluate skeleton/node clip pose at `tick` (e.g. `bar.glb` clip `"bend"` at tick 60)
+                let has_rig = !mf.model.rig.is_empty()
+                let rig_pose = if has_rig {
+                    let clip_idx: Option<u64> = match v.clip {
+                        .Some(cname) => mf.model.rig.clip(cname)
+                        .None => .None
+                    }
+                    let speed = if v.speed > 0.0f32 { v.speed } else { 1.0f32 }
+                    let secs = (tick.to_f32() / 60.0f32) * speed
+                    let tracks = world.RigTracks {
+                        exact: mf.stream.keys.clone()
+                        packed: mf.stream.packed.clone()
+                    }
+                    mf.model.rig.pose(tracks, clip_idx, secs, v.looping)
+                } else {
+                    world.RigPose.none()
+                }
+
+                let np = if mf.model.pieces.is_empty() { 1u64 } else { mf.model.pieces.len() }
+                for piece_i in 0u64..np {
+                    let (start, count, fin_opt, pc_skin, pc_node) = if !mf.model.pieces.is_empty() {
+                        let pc = mf.model.pieces[piece_i]
+                        let fm = pc.material
+                        let pf = StPieceFin { color: fm.color, glow: fm.glow, roughness: fm.roughness, metallic: fm.metallic, shading: fm.shading }
+                        (pc.first.to_u64(), pc.count.to_u64(), Option<StPieceFin>.Some(pf), pc.skin, pc.node)
+                    } else {
+                        (0u64, mf.stream.indices.len(), Option<StPieceFin>.None, Option<u64>.None, Option<u64>.None)
+                    }
+                    let piece_m = match pc_skin {
+                        .Some(_) => fit_m
+                        .None => match pc_node {
+                            .Some(ni) => if ni < rig_pose.nodes.len() { fit_m.mul_mat4(rig_pose.nodes[ni]) } else { fit_m }
+                            .None => fit_m
+                        }
+                    }
+                    let n_mat = st_normal_matrix(piece_m)
+                    let skin_start: Option<u64> = match pc_skin {
+                        .Some(si) => if si < rig_pose.starts.len() { .Some(rig_pose.starts[si]) } else { .None }
+                        .None => .None
+                    }
+                    let mat_idx = mats.len().to_u32()
+                    let first_tri_i = tris.len()
+                    mats.push(st_part_material(lib, v, fin_opt, true))
+                    let tcnt = count / 3u64
+                    let ref_gn = pe_math.Vec3.zero()
+                    let has_opposite_face = false
+                    for ti in 0u64..tcnt {
+                        let i0 = mf.stream.indices[start + ti * 3u64].to_u64()
+                        let i1 = mf.stream.indices[start + ti * 3u64 + 1u64].to_u64()
+                        let i2 = mf.stream.indices[start + ti * 3u64 + 2u64].to_u64()
+                        if i0 >= mf.stream.vertices.len() || i1 >= mf.stream.vertices.len() || i2 >= mf.stream.vertices.len() { continue }
+                        let mv0 = mf.stream.vertices[i0]; let mv1 = mf.stream.vertices[i1]; let mv2 = mf.stream.vertices[i2]
+                        let (lp0, ln0) = match skin_start {
+                            .Some(ss) => st_skin_vertex(mv0, rig_pose.joints.view_of(), ss)
+                            .None => (pe_math.Vec3.from_array(mv0.pos), st_decode_vnorm(mv0.normal))
+                        }
+                        let (lp1, ln1) = match skin_start {
+                            .Some(ss) => st_skin_vertex(mv1, rig_pose.joints.view_of(), ss)
+                            .None => (pe_math.Vec3.from_array(mv1.pos), st_decode_vnorm(mv1.normal))
+                        }
+                        let (lp2, ln2) = match skin_start {
+                            .Some(ss) => st_skin_vertex(mv2, rig_pose.joints.view_of(), ss)
+                            .None => (pe_math.Vec3.from_array(mv2.pos), st_decode_vnorm(mv2.normal))
+                        }
+                        let p0 = piece_m.transform_point3(lp0)
+                        let p1 = piece_m.transform_point3(lp1)
+                        let p2 = piece_m.transform_point3(lp2)
+                        let e1 = p1.sub(p0); let e2 = p2.sub(p0)
+                        let cr = e1.cross(e2)
+                        if cr.length_squared() <= 1.0e-14f32 { continue }
+                        let geo_n = cr.normalize()
+                        if ref_gn.length_squared() < 0.5f32 {
+                            ref_gn = geo_n
+                        } else if ref_gn.dot(geo_n) < -0.5f32 {
+                            has_opposite_face = true
+                        }
+                        let n0 = n_mat.mul_vec3(ln0).normalize_or_zero()
+                        let n1 = n_mat.mul_vec3(ln1).normalize_or_zero()
+                        let n2 = n_mat.mul_vec3(ln2).normalize_or_zero()
+                        let sn0 = if n0.length_squared() > 0.01f32 { n0 } else { geo_n }
+                        let sn1 = if n1.length_squared() > 0.01f32 { n1 } else { geo_n }
+                        let sn2 = if n2.length_squared() > 0.01f32 { n2 } else { geo_n }
+                        let (t_ax, b_ax) = st_tri_tb(e1, e2, mv0.uv, mv1.uv, mv2.uv, geo_n)
+                        let (part_idx, lm0, lm1, lm2) = match uv_sidecar {
+                            .Some(sc) => match sc.lookup(p0, p1, p2) {
+                                .Some(found) => found
+                                .None => (STAGE_NONE_U32, [0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32])
+                            }
+                            .None => (STAGE_NONE_U32, [0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32])
+                        }
+                        tris.push(StageTri {
+                            v0: p0, e1, e2, n0: sn0, n1: sn1, n2: sn2, geo_n, t_ax, b_ax
+                            tex_uv0: mv0.uv, tex_uv1: mv1.uv, tex_uv2: mv2.uv
+                            lm_uv0: lm0, lm_uv1: lm1, lm_uv2: lm2
+                            mat_idx, part_idx, normal_map_idx: nm_idx, color_map_idx: cm_idx
+                        })
+                        scene_lo = scene_lo.min(p0).min(p1).min(p2)
+                        scene_hi = scene_hi.max(p0).max(p1).max(p2)
+                    }
+                    // Single-sided model mesh without opposing faces is a thin sheet (`!is_solid`),
+                    // while 2-sided slabs/shells (`shell.glb`) & closed meshes remain `is_solid = true`.
+                    if tris.len() > first_tri_i && !has_opposite_face {
+                        mats[mat_idx.to_u64()].is_solid = false
+                    }
+                }
+            }
+            continue
+        }
+
+        // Procedural primitive
+        let spec = art.VisualSpec.new(v.kind, v.size)
+        spec.segments = v.segments
+        spec.tube = v.tube
+        spec.bevel = v.bevel
+        spec.uv_meters = v.uv_meters
+        if v.kind == "mesh" {
+            spec.positions = v.mesh.positions.clone()
+            spec.indices = v.mesh.indices.clone()
+            spec.normals = v.mesh.normals.clone()
+            spec.uv = v.mesh.uv.clone()
+        }
+        let prim = art.build_primitive(spec) catch { _ => continue }
+        if prim.indices.is_empty() || (prim.indices.len() % 3u64) != 0u64 { continue }
+        let fit_m = world.visual_placement_fit(pl.local, v.size, .None)
+        let n_mat = st_normal_matrix(fit_m)
+        let mat_idx = mats.len().to_u32()
+        mats.push(st_part_material(lib, v, .None, v.kind != "plane"))
+        let tcnt = prim.indices.len() / 3u64
+        for ti in 0u64..tcnt {
+            let i0 = prim.indices[ti * 3u64].to_u64()
+            let i1 = prim.indices[ti * 3u64 + 1u64].to_u64()
+            let i2 = prim.indices[ti * 3u64 + 2u64].to_u64()
+            let mv0 = prim.vertices[i0]; let mv1 = prim.vertices[i1]; let mv2 = prim.vertices[i2]
+            let p0 = fit_m.transform_point3(pe_math.Vec3.from_array(mv0.pos))
+            let p1 = fit_m.transform_point3(pe_math.Vec3.from_array(mv1.pos))
+            let p2 = fit_m.transform_point3(pe_math.Vec3.from_array(mv2.pos))
+            let e1 = p1.sub(p0); let e2 = p2.sub(p0)
+            let cr = e1.cross(e2)
+            if cr.length_squared() <= 1.0e-14f32 { continue }
+            let geo_n = cr.normalize()
+            let n0 = n_mat.mul_vec3(st_decode_vnorm(mv0.normal)).normalize_or_zero()
+            let n1 = n_mat.mul_vec3(st_decode_vnorm(mv1.normal)).normalize_or_zero()
+            let n2 = n_mat.mul_vec3(st_decode_vnorm(mv2.normal)).normalize_or_zero()
+            let sn0 = if n0.length_squared() > 0.01f32 { n0 } else { geo_n }
+            let sn1 = if n1.length_squared() > 0.01f32 { n1 } else { geo_n }
+            let sn2 = if n2.length_squared() > 0.01f32 { n2 } else { geo_n }
+            let (t_ax, b_ax) = st_tri_tb(e1, e2, mv0.uv, mv1.uv, mv2.uv, geo_n)
+            let (part_idx, lm0, lm1, lm2) = match uv_sidecar {
+                .Some(sc) => match sc.lookup(p0, p1, p2) {
+                    .Some(found) => found
+                    .None => (STAGE_NONE_U32, [0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32])
+                }
+                .None => (STAGE_NONE_U32, [0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32])
+            }
+            tris.push(StageTri {
+                v0: p0, e1, e2, n0: sn0, n1: sn1, n2: sn2, geo_n, t_ax, b_ax
+                tex_uv0: mv0.uv, tex_uv1: mv1.uv, tex_uv2: mv2.uv
+                lm_uv0: lm0, lm_uv1: lm1, lm_uv2: lm2
+                mat_idx, part_idx, normal_map_idx: STAGE_NONE_U32, color_map_idx: STAGE_NONE_U32
+            })
+            scene_lo = scene_lo.min(p0).min(p1).min(p2)
+            scene_hi = scene_hi.max(p0).max(p1).max(p2)
+        }
+    }
+
+    // Add terrain ground triangles if terrain is not `.Void`
+    let terrain = p.game.terrain_or_default()
+    if terrain.form != .Void {
+        let margin: f32 = 24.0f32
+        let tr_x = pe_math.f32_max(terrain.radius[0u64], 32.0f32)
+        let tr_z = pe_math.f32_max(terrain.radius[1u64], 32.0f32)
+        let base_x0 = terrain.center[0u64] - tr_x; let base_x1 = terrain.center[0u64] + tr_x
+        let base_z0 = terrain.center[1u64] - tr_z; let base_z1 = terrain.center[1u64] + tr_z
+        let tx0 = if scene_lo.x <= scene_hi.x { pe_math.f32_min(scene_lo.x - margin, base_x0) } else { base_x0 }
+        let tx1 = if scene_lo.x <= scene_hi.x { pe_math.f32_max(scene_hi.x + margin, base_x1) } else { base_x1 }
+        let tz0 = if scene_lo.z <= scene_hi.z { pe_math.f32_min(scene_lo.z - margin, base_z0) } else { base_z0 }
+        let tz1 = if scene_lo.z <= scene_hi.z { pe_math.f32_max(scene_hi.z + margin, base_z1) } else { base_z1 }
+        let cells: u64 = 16u64
+        let turf = terrain.turf
+        let tr = ((turf >> 16u32) & 255u32).to_f32() / 255.0f32
+        let tg = ((turf >> 8u32) & 255u32).to_f32() / 255.0f32
+        let tb = (turf & 255u32).to_f32() / 255.0f32
+        let t_mat = mats.len().to_u32()
+        mats.push(StageMat {
+            albedo: pe_math.Vec3.new(tr * tr, tg * tg, tb * tb)
+            emission: pe_math.Vec3.zero()
+            roughness: 0.92f32, metallic: 0.0f32
+            conductor: false, is_skin: false, is_glass: false, is_solid: true
+            glass_weight: 1.0f32, layer_rough: 0.18f32, ior: 1.5f32, opacity: 1.0f32
+            casts_shadow: true, entity_casts_shadow: true, shading_casts_shadow: true
+        })
+        let dx = (tx1 - tx0) / cells.to_f32()
+        let dz = (tz1 - tz0) / cells.to_f32()
+        for gz in 0u64..cells {
+            for gx in 0u64..cells {
+                let x0 = tx0 + gx.to_f32() * dx; let x1 = x0 + dx
+                let z0 = tz0 + gz.to_f32() * dz; let z1 = z0 + dz
+                let p00 = pe_math.Vec3.new(x0, terrain.height(x0, z0), z0)
+                let p10 = pe_math.Vec3.new(x1, terrain.height(x1, z0), z0)
+                let p01 = pe_math.Vec3.new(x0, terrain.height(x0, z1), z1)
+                let p11 = pe_math.Vec3.new(x1, terrain.height(x1, z1), z1)
+                let emit = |mut out_t: Vec<StageTri>, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3| {
+                    let e1 = b.sub(a); let e2 = c.sub(a)
+                    let gn = e1.cross(e2).normalize_or_zero()
+                    if gn.length_squared() > 0.01f32 {
+                        let (tx, bx) = st_tri_tb(e1, e2, [0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32], gn)
+                        out_t.push(StageTri {
+                            v0: a, e1, e2, n0: gn, n1: gn, n2: gn, geo_n: gn, t_ax: tx, b_ax: bx
+                            tex_uv0: [0.0f32, 0.0f32], tex_uv1: [0.0f32, 0.0f32], tex_uv2: [0.0f32, 0.0f32]
+                            lm_uv0: [0.0f32, 0.0f32], lm_uv1: [0.0f32, 0.0f32], lm_uv2: [0.0f32, 0.0f32]
+                            mat_idx: t_mat, part_idx: STAGE_NONE_U32, normal_map_idx: STAGE_NONE_U32, color_map_idx: STAGE_NONE_U32
+                        })
+                    }
+                }
+                emit(mut tris, p00, p01, p11)
+                emit(mut tris, p00, p11, p10)
+            }
+        }
+    }
+
+    // Scene lamps (point, spot, and rectangular area lights matching `art.RadianceLight.of_light`)
+    let lamps = Vec.new<StageLamp>()
+    for ei in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[ei]
+        let .Some(ls) = e.light else { continue }
+        let wm = world.entity_world_matrix(p, e)
+        let pos = wm.w_axis.truncate()
+        let col = match world.parse_hex_color_linear(ls.color) {
+            .Ok(c) => pe_math.Vec3.from_array(c)
+            .Err(_) => pe_math.Vec3.one()
+        }
+        let watts = ls.lumens * 0.0159f32
+        let is_spot = false
+        let sdir = pe_math.Vec3.unit_z().neg()
+        let c_in = 0.0f32; let c_out = 0.0f32
+        if ls.spot is .Some(sp) {
+            is_spot = true
+            c_in = std.f32.cos(sp.inner * (pe_math.PI_F32 / 180.0f32))
+            c_out = std.f32.cos(sp.outer * (pe_math.PI_F32 / 180.0f32))
+            let ld = pe_math.Vec3.from_array(sp.direction)
+            let wd = wm.transform_vector3(ld).normalize_or_zero()
+            sdir = if wd.length_squared() > 0.01f32 { wd } else { pe_math.Vec3.unit_z().neg() }
+            let boost = pe_math.f32_min(2.0f32 / pe_math.f32_max(1.0f32 - (c_out + c_in) * 0.5f32, 1.0e-4f32), 32.0f32)
+            watts = watts * boost
+        }
+        let src_r = match ls.source { .Some(s) => s.penumbra_radius(), .None => 0.05f32 }
+        let source_kind: u32 = 0u32
+        let rect_half: [f32; 2] = [0.0f32, 0.0f32]
+        let rect_x = pe_math.Vec3.unit_x()
+        let rect_y = pe_math.Vec3.unit_y()
+        let rect_n = pe_math.Vec3.unit_z().neg()
+        if ls.source is .Some(.Rect { width, height }) {
+            source_kind = 1u32
+            rect_half = [pe_math.f32_max(width * 0.5f32, 1.0e-3f32), pe_math.f32_max(height * 0.5f32, 1.0e-3f32)]
+            let rn = wm.transform_vector3(pe_math.Vec3.unit_z().neg()).normalize_or_zero()
+            rect_n = if rn.length_squared() > 0.01f32 { rn } else { pe_math.Vec3.unit_y().neg() }
+            let rx_raw = wm.transform_vector3(pe_math.Vec3.unit_x())
+            let rx = rx_raw.sub(rect_n.scale(rx_raw.dot(rect_n))).normalize_or_zero()
+            rect_x = if rx.length_squared() > 0.01f32 { rx } else { pe_math.Vec3.unit_x() }
+            rect_y = rect_n.cross(rect_x).normalize_or_zero()
+        }
+        lamps.push(StageLamp {
+            pos, color: col, watts, radius: ls.radius, is_spot, dir: sdir, cos_inner: c_in, cos_outer: c_out
+            source_radius: src_r, source_kind, rect_half, rect_x, rect_y, rect_n
+        })
+    }
+
+    let ge = p.game.environment
+    let sun_dir = pe_math.Vec3.from_array(ge.sun).normalize_or_zero()
+    let sun_d = if sun_dir.length_squared() > 0.01f32 { sun_dir } else { pe_math.Vec3.new(0.4f32, 0.85f32, 0.33f32).normalize() }
+    let sky_bright: f32 = match ge.sky { .Some(sk) => sk.brightness * sk.ambient, .None => 1.0f32 }
+    let sky_tint: pe_math.Vec3 = match ge.sky {
+        .Some(sk) => match world.parse_hex_color_linear(sk.tint) { .Ok(c) => pe_math.Vec3.from_array(c), .Err(_) => pe_math.Vec3.one() }
+        .None => pe_math.Vec3.one()
+    }
+    let env = StageEnv {
+        sky_zenith: pe_math.Vec3.new(0.24f32, 0.42f32, 0.78f32).mul(sky_tint).scale(sky_bright)
+        sky_horizon: pe_math.Vec3.new(0.58f32, 0.66f32, 0.76f32).mul(sky_tint).scale(sky_bright)
+        ground_albedo: pe_math.Vec3.new(0.18f32, 0.16f32, 0.14f32)
+        sun_dir: sun_d
+        sun_strength: ge.sun_strength
+    }
+
+    let order = Vec.with_capacity<u32>(tris.len())
+    for i in 0u64..tris.len() { order.push(i.to_u32()) }
+    let nodes = Vec.new<StageBvhNode>()
+    if !order.is_empty() {
+        st_build_bvh_rec(mut nodes, mut order, tris.view_of(), 0u64, order.len(), 0u32)
+    }
+
+    StageTraceScene {
+        tris: move tris, mats: move mats, normal_maps: move normal_maps, color_maps: move color_maps
+        bvh: StageBvh { nodes: move nodes, order: move order }
+        lamps: move lamps, env, sky_sh
+        reflection_probes: ge.reflection_probes.clone()
+    }
+}

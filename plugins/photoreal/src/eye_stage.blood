@@ -1,0 +1,418 @@
+/// `EyePhotorealStage`: eyes on the graphics card.
+namespace pe_photoreal
+
+// ---------------------------------------------------------------------------
+// 3. Live GPU Photorealistic Eye Render Stage (`EyePhotorealStage`)
+// ---------------------------------------------------------------------------
+
+/// Live GPU photorealistic eye render pipeline (`EyePhotorealStage`) backed by
+/// `WGSL_EYE_PHOTOREAL` with dynamic optics/view uniform updates, optional hardware
+/// timestamp queries, and clean zero-leak `give_back` teardown.
+pub struct EyePhotorealStage {
+    pub output_format: u32
+    pub optics_buf: pe_gpu_abi.Buffer
+    pub view_buf: pe_gpu_abi.Buffer
+    shader_mod: pe_gpu_abi.ShaderModule
+    pub render_pipe: pe_gpu_abi.RenderPipeline
+    pub bind_group: pe_gpu_abi.BindGroup
+    // Lazily allocated live world-projected overlay resources (`0` allocs if only standalone closeup used)
+    overlay_cam_buf: Option<pe_gpu_abi.Buffer> = .None
+    overlay_inst_buf: Option<pe_gpu_abi.Buffer> = .None
+    overlay_mod: Option<pe_gpu_abi.ShaderModule> = .None
+    overlay_pipe: Option<pe_gpu_abi.RenderPipeline> = .None
+    overlay_bg: Option<pe_gpu_abi.BindGroup> = .None
+    pub draws: u64 = 0u64
+    pub overlay_draws: u64 = 0u64
+    prepared_overlay_count: u32 = 0u32
+    released: bool = false
+}
+
+/// Allocates uniform buffers, compiles `WGSL_EYE_PHOTOREAL`, and builds the render pipeline.
+pub fn EyePhotorealStage.create(
+    mut k: pe_render.Keeper,
+    output_format: u32,
+    initial_optics: EyeOpticsParamsGpu,
+    initial_view: EyeViewParamsGpu,
+) -> EyePhotorealStage fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let fmt = if output_format == pe_gpu_abi.FMT_NONE { pe_gpu_abi.FMT_RGBA16FLOAT } else { output_format }
+    let opt_bytes = std.pod.to_bytes<EyeOpticsParamsGpu>(initial_optics)
+    let view_bytes = std.pod.to_bytes<EyeViewParamsGpu>(initial_view)
+    let optics_buf = k.filled(.Rest, "eye_photoreal_optics", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, opt_bytes.view_of())?
+    let view_buf = k.filled(.Rest, "eye_photoreal_view", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, view_bytes.view_of())?
+
+    let shader_mod = k.dev.create_shader_module("eye_photoreal", WGSL_EYE_PHOTOREAL)?
+    let render_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "eye_photoreal_pipe"
+        vertex: shader_mod
+        vertex_entry: "vs_eye_fullscreen"
+        fragment: .Some(shader_mod)
+        fragment_entry: "fs_eye_photoreal"
+        targets: [pe_gpu_abi.Target { format: fmt }]
+    })?
+    let bind_group = k.dev.create_bind_group(render_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        pe_render.whole(0u32, optics_buf),
+        pe_render.whole(1u32, view_buf),
+    ])?
+
+    EyePhotorealStage {
+        output_format: fmt
+        optics_buf
+        view_buf
+        shader_mod
+        render_pipe
+        bind_group
+    }
+}
+
+/// Allocates uniform buffers, compiles `WGSL_EYE_PHOTOREAL`, and builds the render pipeline
+/// directly on `pe_gpu_abi.GpuDevice`.
+pub fn EyePhotorealStage.create_on_device(
+    mut d: pe_gpu_abi.GpuDevice,
+    output_format: u32,
+    initial_optics: EyeOpticsParamsGpu,
+    initial_view: EyeViewParamsGpu,
+) -> EyePhotorealStage fails { pe_gpu_abi.AbiError } {
+    let fmt = if output_format == pe_gpu_abi.FMT_NONE { pe_gpu_abi.FMT_RGBA16FLOAT } else { output_format }
+    let opt_bytes = std.pod.to_bytes<EyeOpticsParamsGpu>(initial_optics)
+    let view_bytes = std.pod.to_bytes<EyeViewParamsGpu>(initial_view)
+    let optics_buf = d.create_buffer("eye_photoreal_optics", gpu.BufferDesc {
+        size: opt_bytes.len()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    d.queue_write_buffer(optics_buf, 0u32, opt_bytes.view_of())?
+    let view_buf = d.create_buffer("eye_photoreal_view", gpu.BufferDesc {
+        size: view_bytes.len()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    d.queue_write_buffer(view_buf, 0u32, view_bytes.view_of())?
+
+    let shader_mod = d.create_shader_module("eye_photoreal", WGSL_EYE_PHOTOREAL)?
+    let render_pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "eye_photoreal_pipe"
+        vertex: shader_mod
+        vertex_entry: "vs_eye_fullscreen"
+        fragment: .Some(shader_mod)
+        fragment_entry: "fs_eye_photoreal"
+        targets: [pe_gpu_abi.Target { format: fmt }]
+    })?
+    let bind_group = d.create_bind_group(render_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        pe_render.whole(0u32, optics_buf),
+        pe_render.whole(1u32, view_buf),
+    ])?
+
+    EyePhotorealStage {
+        output_format: fmt
+        optics_buf
+        view_buf
+        shader_mod
+        render_pipe
+        bind_group
+    }
+}
+
+pub fn EyePhotorealStage.update_optics_on_device(
+    s: view EyePhotorealStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    optics: EyeOpticsParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
+    let bytes = std.pod.to_bytes<EyeOpticsParamsGpu>(optics)
+    d.queue_write_buffer(s.optics_buf, 0u32, bytes.view_of())?
+}
+
+pub fn EyePhotorealStage.update_optics(
+    s: view EyePhotorealStage,
+    mut k: pe_render.Keeper,
+    optics: EyeOpticsParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    s.update_optics_on_device(mut k.dev, optics)?
+}
+
+pub fn EyePhotorealStage.update_view_on_device(
+    s: view EyePhotorealStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    view_u: EyeViewParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
+    let bytes = std.pod.to_bytes<EyeViewParamsGpu>(view_u)
+    d.queue_write_buffer(s.view_buf, 0u32, bytes.view_of())?
+}
+
+pub fn EyePhotorealStage.update_view(
+    s: view EyePhotorealStage,
+    mut k: pe_render.Keeper,
+    view_u: EyeViewParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    s.update_view_on_device(mut k.dev, view_u)?
+}
+
+/// Encodes the photorealistic eye render pass onto `target_view`, optionally attaching
+/// 2-slot hardware GPU timestamp queries (`begin_q`, `end_q`).
+pub fn EyePhotorealStage.encode_render_pass_timed(
+    mut s: EyePhotorealStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    target_view: pe_gpu_abi.ImageView,
+    clock: Option<pe_gpu_abi.PassClock>,
+) {
+    enc.begin_wide_pass(
+        "eye_photoreal_render",
+        [pe_gpu_abi.PassColor {
+            view: target_view.id
+            load: pe_gpu_abi.LOAD_CLEAR
+            clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        }],
+        .None,
+        pe_gpu_abi.PassExtra { clock },
+    )
+    enc.set_render_pipeline(s.render_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, s.bind_group, [])
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+    s.draws += 1u64
+}
+
+pub fn EyePhotorealStage.encode_render_pass(
+    mut s: EyePhotorealStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    target_view: pe_gpu_abi.ImageView,
+) {
+    s.encode_render_pass_timed(mut enc, target_view, .None)
+}
+
+/// Prepares overlay pipeline, camera uniform, and instance storage buffer on `GpuDevice` so
+/// `encode_prepared_overlay` records pure GPU commands inside `pe_plugin.RenderPlugin.encode`.
+pub fn EyePhotorealStage.prepare_live_overlay_on_device(
+    mut s: EyePhotorealStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    cam: EyeOverlayCameraGpu,
+    instances: [EyeOverlayInstanceGpu],
+) fails { pe_gpu_abi.AbiError } {
+    s.prepared_overlay_count = 0u32
+    if s.released || instances.is_empty() { return }
+    let count = std.num.min(instances.len(), EYE_MAX_OVERLAY_INSTANCES.to_u64())
+    if s.overlay_pipe is .None {
+        let cam_bytes = std.pod.to_bytes<EyeOverlayCameraGpu>(cam)
+        let cam_buf = d.create_buffer("eye_overlay_cam", gpu.BufferDesc {
+            size: cam_bytes.len()
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        })?
+        d.queue_write_buffer(cam_buf, 0u32, cam_bytes.view_of())?
+        let inst_bytes = EYE_MAX_OVERLAY_INSTANCES.to_u64() * 96u64
+        let inst_buf = d.create_buffer("eye_overlay_instances", gpu.BufferDesc {
+            size: inst_bytes
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        })?
+        let omod = d.create_shader_module("eye_photoreal_overlay", eye_overlay_wgsl())?
+        let opipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "eye_photoreal_world_overlay"
+            vertex: omod
+            vertex_entry: "vs_eye_world_overlay"
+            fragment: .Some(omod)
+            fragment_entry: "fs_eye_world_overlay"
+            targets: [pe_gpu_abi.Target { format: s.output_format, write: pe_gpu_abi.WRITE_COLOR }]
+            depth: .Some(pe_gpu_abi.DepthState {
+                format: pe_gpu_abi.FMT_DEPTH32FLOAT
+                write: true
+                compare: pe_gpu_abi.CMP_GREATER_EQUAL
+            })
+        })?
+        let obg = d.create_bind_group(opipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+            pe_render.whole(0u32, s.optics_buf),
+            pe_render.whole(1u32, s.view_buf),
+            pe_render.whole(2u32, cam_buf),
+            pe_render.whole(3u32, inst_buf),
+        ])?
+        s.overlay_cam_buf = .Some(cam_buf)
+        s.overlay_inst_buf = .Some(inst_buf)
+        s.overlay_mod = .Some(omod)
+        s.overlay_pipe = .Some(opipe)
+        s.overlay_bg = .Some(obg)
+    }
+    if s.overlay_cam_buf is .Some(cbuf) {
+        let cam_bytes = std.pod.to_bytes<EyeOverlayCameraGpu>(cam)
+        d.queue_write_buffer(cbuf, 0u32, cam_bytes.view_of())?
+    }
+    if s.overlay_inst_buf is .Some(ibuf) {
+        let ibytes = std.pod.slice_to_bytes<EyeOverlayInstanceGpu>(instances[0u64..count])
+        d.queue_write_buffer(ibuf, 0u32, ibytes.view_of())?
+    }
+    s.prepared_overlay_count = count.to_u32()
+}
+
+/// Encodes the Reverse-Z depth-tested eye overlay prepared by `prepare_live_overlay_on_device`.
+pub fn EyePhotorealStage.encode_prepared_overlay(
+    mut s: EyePhotorealStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+    depth_view_id: u32,
+) {
+    if s.released || s.prepared_overlay_count == 0u32 || color_view_id == 0u32 || depth_view_id == 0u32 { return }
+    if s.overlay_pipe is .Some(opipe) && s.overlay_bg is .Some(obg) {
+        enc.begin_wide_pass(
+            "eye_photoreal_live_overlay",
+            [pe_gpu_abi.PassColor { view: color_view_id, load: pe_gpu_abi.LOAD_KEEP }],
+            .Some(pe_gpu_abi.PassDepth { view: depth_view_id, load: pe_gpu_abi.LOAD_KEEP }),
+            pe_gpu_abi.PassExtra {},
+        )
+        enc.set_render_pipeline(opipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, obg, [])
+        enc.draw(6u32, s.prepared_overlay_count, 0u32, 0u32)
+        enc.end_render_pass()
+        s.draws += 1u64
+        s.overlay_draws += 1u64
+    }
+}
+
+/// Lazily allocates the Reverse-Z depth-tested world-projected overlay pipeline directly on
+/// `pe_gpu_abi.GpuDevice` and executes the 5-phenomenon eye shader onto `color_view_id` + `depth_view_id`.
+pub fn EyePhotorealStage.encode_live_overlay_on_device(
+    mut s: EyePhotorealStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cam: EyeOverlayCameraGpu,
+    instances: [EyeOverlayInstanceGpu],
+    color_view_id: u32,
+    depth_view_id: u32,
+) fails { pe_gpu_abi.AbiError } {
+    s.prepare_live_overlay_on_device(mut d, cam, instances)?
+    s.encode_prepared_overlay(mut enc, color_view_id, depth_view_id)
+}
+
+/// Lazily allocates the Reverse-Z depth-tested world-projected overlay pipeline and executes
+/// the full 5-phenomenon MetaHuman eye shader directly onto live `color_view` + `depth_view`!
+pub fn EyePhotorealStage.encode_live_overlay(
+    mut s: EyePhotorealStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cam: EyeOverlayCameraGpu,
+    instances: [EyeOverlayInstanceGpu],
+    color_view: pe_gpu_abi.ImageView,
+    depth_view: pe_gpu_abi.ImageView,
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    if instances.is_empty() { return }
+    let count = std.num.min(instances.len(), EYE_MAX_OVERLAY_INSTANCES.to_u64())
+    if s.overlay_pipe is .None {
+        let cam_bytes = std.pod.to_bytes<EyeOverlayCameraGpu>(cam)
+        let cam_buf = k.filled(.Rest, "eye_overlay_cam", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, cam_bytes.view_of())?
+        let inst_bytes = EYE_MAX_OVERLAY_INSTANCES.to_u64() * 96u64
+        let inst_buf = k.buffer(.Rest, "eye_overlay_instances", inst_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+        let omod = k.dev.create_shader_module("eye_photoreal_overlay", eye_overlay_wgsl())?
+        let opipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "eye_photoreal_world_overlay"
+            vertex: omod
+            vertex_entry: "vs_eye_world_overlay"
+            fragment: .Some(omod)
+            fragment_entry: "fs_eye_world_overlay"
+            targets: [pe_gpu_abi.Target { format: s.output_format, write: pe_gpu_abi.WRITE_COLOR }]
+            depth: .Some(pe_gpu_abi.DepthState {
+                format: pe_gpu_abi.FMT_DEPTH32FLOAT
+                write: true
+                compare: pe_gpu_abi.CMP_GREATER_EQUAL
+            })
+        })?
+        let obg = k.dev.create_bind_group(opipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+            pe_render.whole(0u32, s.optics_buf),
+            pe_render.whole(1u32, s.view_buf),
+            pe_render.whole(2u32, cam_buf),
+            pe_render.whole(3u32, inst_buf),
+        ])?
+        s.overlay_cam_buf = .Some(cam_buf)
+        s.overlay_inst_buf = .Some(inst_buf)
+        s.overlay_mod = .Some(omod)
+        s.overlay_pipe = .Some(opipe)
+        s.overlay_bg = .Some(obg)
+    }
+    if s.overlay_cam_buf is .Some(cbuf) {
+        let cam_bytes = std.pod.to_bytes<EyeOverlayCameraGpu>(cam)
+        k.dev.queue_write_buffer(cbuf, 0u32, cam_bytes.view_of())?
+    }
+    if s.overlay_inst_buf is .Some(ibuf) {
+        let ibytes = std.pod.slice_to_bytes<EyeOverlayInstanceGpu>(instances[0u64..count])
+        k.dev.queue_write_buffer(ibuf, 0u32, ibytes.view_of())?
+    }
+    if s.overlay_pipe is .Some(opipe) && s.overlay_bg is .Some(obg) {
+        enc.begin_wide_pass(
+            "eye_photoreal_live_overlay",
+            [pe_gpu_abi.PassColor { view: color_view.id, load: pe_gpu_abi.LOAD_KEEP }],
+            .Some(pe_gpu_abi.PassDepth { view: depth_view.id, load: pe_gpu_abi.LOAD_KEEP }),
+            pe_gpu_abi.PassExtra {},
+        )
+        enc.set_render_pipeline(opipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, obg, [])
+        enc.draw(6u32, count.to_u32(), 0u32, 0u32)
+        enc.end_render_pass()
+        s.draws += 1u64
+        s.overlay_draws += 1u64
+    }
+}
+
+/// Releases ALL GPU buffers, bind group, pipeline, and shader module (0 leaked leases, idempotent!).
+pub fn EyePhotorealStage.give_back(mut s: EyePhotorealStage, mut k: pe_render.Keeper) {
+    if s.released { return }
+    s.released = true
+    if std.mem.replace(mut s.overlay_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+    if std.mem.replace(mut s.overlay_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) { k.let_go([p.lease]) }
+    if std.mem.replace(mut s.overlay_mod, Option<pe_gpu_abi.ShaderModule>.None) is .Some(m) { k.let_go([m.lease]) }
+    if std.mem.replace(mut s.overlay_cam_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) { k.release_buffer(.Rest, b) }
+    if std.mem.replace(mut s.overlay_inst_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) { k.release_buffer(.Rest, b) }
+    k.release_buffer(.Rest, s.optics_buf)
+    k.release_buffer(.Rest, s.view_buf)
+    k.let_go([
+        s.bind_group.lease,
+        s.render_pipe.lease,
+        s.shader_mod.lease,
+    ])
+}
+
+/// Retires ALL GPU resources directly on `pe_gpu_abi.GpuDevice` (0 leaked leases, idempotent!).
+pub fn EyePhotorealStage.retire(mut s: EyePhotorealStage, mut d: pe_gpu_abi.GpuDevice) {
+    if s.released { return }
+    s.released = true
+    if std.mem.replace(mut s.overlay_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { let _ = d.retire_resource(g.lease) }
+    if std.mem.replace(mut s.overlay_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) { let _ = d.retire_resource(p.lease) }
+    if std.mem.replace(mut s.overlay_mod, Option<pe_gpu_abi.ShaderModule>.None) is .Some(m) { let _ = d.retire_resource(m.lease) }
+    if std.mem.replace(mut s.overlay_cam_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) { let _ = d.retire_resource(b.lease) }
+    if std.mem.replace(mut s.overlay_inst_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) { let _ = d.retire_resource(b.lease) }
+    let leases: [gpu.ResourceId; 5] = [
+        s.optics_buf.lease,
+        s.view_buf.lease,
+        s.bind_group.lease,
+        s.render_pipe.lease,
+        s.shader_mod.lease,
+    ]
+    for lease in leases { let _ = d.retire_resource(lease) }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pure Deterministic Unit Tests (Snell Refraction, Pupil Reflex, Dilation)
+// ---------------------------------------------------------------------------
+
+test "Photoreal Eye optics: Snell refraction, exposure pupil reflex & elastic UV dilation" {
+    // 1. Exposure-driven pupil dilation: dim light dilates, bright sunlight constricts monotonically
+    let r_dark = eye_pupil_radius_from_luminance(0.05f32)
+    let r_indoor = eye_pupil_radius_from_luminance(15.0f32)
+    let r_sun = eye_pupil_radius_from_luminance(4000.0f32)
+    assert r_dark > r_indoor && r_indoor > r_sun
+    assert r_dark > 0.36f32 && r_sun < 0.20f32
+
+    // 2. Elastic iris radial UV maps pupil rim -> 0 and limbus -> 1 smoothly across dilation states
+    let u_rim_small = eye_dilate_iris_uv(0.18f32, 0.47f32, 0.18f32)
+    let u_rim_big = eye_dilate_iris_uv(0.42f32, 0.47f32, 0.42f32)
+    let u_outer_small = eye_dilate_iris_uv(0.47f32, 0.47f32, 0.18f32)
+    let u_outer_big = eye_dilate_iris_uv(0.47f32, 0.47f32, 0.42f32)
+    assert u_rim_small < 0.01f32 && u_rim_big < 0.01f32
+    assert std.f32.abs(u_outer_small - 1.0f32) < 1.0e-4f32
+    assert std.f32.abs(u_outer_big - 1.0f32) < 1.0e-4f32
+
+    // 3. Snell's law: oblique ray bends TOWARD corneal normal (`sin(theta_t) == sin(theta_i) / 1.376`)
+    let inc = pe_math.Vec3.new(0.5f32, 0.0f32, -0.8660254f32).normalize()
+    let n = pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let refr = eye_snell_refract(inc, n, 1.0f32 / EYE_CORNEA_IOR)
+    let expected_sin_t = 0.5f32 / EYE_CORNEA_IOR
+    assert std.f32.abs(refr.x - expected_sin_t) < 1.0e-5f32
+    assert std.f32.abs(refr.length() - 1.0f32) < 1.0e-5f32
+
+    // 4. Compact GPU structs stay strictly <= 96 bytes
+    assert std.GpuLayout.gpu_size<EyeOpticsParamsGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<EyeViewParamsGpu>() == 64u64
+}

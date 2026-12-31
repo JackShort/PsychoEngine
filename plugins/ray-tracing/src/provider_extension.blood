@@ -1,0 +1,587 @@
+/// The passes of the extension in a frame, and how it is mounted.
+namespace pe_ray_tracing
+
+// --- `pe_plugin.LightingExtension` Implementation ---
+
+impl pe_plugin.LightingExtension for RayTracingLightingExt {
+    fn is_active(p: RayTracingLightingExt) -> bool {
+        p.is_any_enabled()
+    }
+
+    fn replaces_direct_lamps(p: RayTracingLightingExt) -> bool {
+        p.mega_lights_enabled && p.lamps_enabled
+    }
+
+    fn deformed_bank(mut p: RayTracingLightingExt, bank: pe_plugin.DeformedBlasView) {
+        if p.hwrt_tlas_enabled { p.staged_deformed_views.push(bank) }
+    }
+
+    fn encode_accel_update(
+        mut p: RayTracingLightingExt,
+        view: pe_plugin.SceneRenderView,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        p.hwrt_bound_stages = 0u32
+        p.last_hwrt_used = false
+        defer { p.staged_deformed_views.clear() }
+        if !p.hwrt_tlas_enabled {
+            if !(p.hwrt_tlas is .None) { p.release_hwrt_on_dev(mut dev) }
+            return false
+        }
+        let sk = p.take_or_make_keeper()
+        sk.swap_device(mut dev)
+        defer { sk.flush_and_restore_device(mut dev); p.scratch_keeper = .Some(move sk) }
+
+        if p.hwrt_tlas is .None {
+            let mgr = HwrtTlasManager.create(mut sk, 64u32) catch {
+                pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                err => fail err
+            }
+            let ground_verts: [[f32; 3]; 4] = [
+                [-40.0f32, 0.0f32, -40.0f32], [40.0f32, 0.0f32, -40.0f32],
+                [ 40.0f32, 0.0f32,  40.0f32], [-40.0f32, 0.0f32,  40.0f32],
+            ]
+            let ground_idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+            let mesh_idx = mgr.add_static_mesh(mut sk, "scene_hwrt_fallback", ground_verts, ground_idx, true) catch {
+                pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                err => fail err
+            }
+            let _ = mgr.add_static_instance(HwrtStaticInstance {
+                mesh_idx, custom_id: 0u32, mask: HWRT_MASK_STATIC, world: pe_math.Mat4.identity(),
+            })
+            p.hwrt_tlas = .Some(move mgr)
+        }
+
+        if std.mem.replace(mut p.hwrt_tlas, Option<HwrtTlasManager>.None) is .Some(mgr_in) {
+            let mgr = move mgr_in
+            let pose_err: Option<pe_gpu_abi.AbiError> = .None
+            if !mgr.skinned_characters.is_empty() {
+                let _ = mgr.bind_frame_banks(p.explicit_deformed_views.view_of(),
+                    p.staged_deformed_views.view_of(), p.staged_motion_buf_id)
+
+                if !p.staged_joint_mats.is_empty() {
+                    for ci in 0u64..mgr.skinned_characters.len() {
+                        if mgr.skinned_characters[ci].external_deformed_vb is .None {
+                            let ur = try mgr.skinned_characters[ci].upload_pose_mats(mut sk.dev, p.staged_joint_mats.view_of())
+                            if ur is .Err(err) { pose_err = .Some(err); break }
+                        }
+                    }
+                }
+            }
+            if pose_err is .None { mgr.encode_frame_update(mut enc) }
+            p.hwrt_tlas = .Some(move mgr)
+            if pose_err is .Some(err) { fail err }
+        }
+        let _ = view
+        p.last_hwrt_used = true
+        true
+    }
+
+    fn encode_lighting(
+        mut p: RayTracingLightingExt,
+        view: pe_plugin.SceneRenderView,
+        input: pe_plugin.LightingPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> pe_plugin.LightingOutcome fails { pe_gpu_abi.AbiError } {
+        p.last_mega_lights_used = false
+        p.last_restir_used = false
+        p.last_nrc_used = false
+
+        let run_ml = p.mega_lights_enabled && input.lamps_enabled
+        let run_restir = p.restir_gi_pt_enabled
+        if !run_ml && !run_restir {
+            return .FallbackCore
+        }
+        let w = std.num.max(input.drawn[0u64], 1u32)
+        let h = std.num.max(input.drawn[1u64], 1u32)
+        let cur_lens = p.resolved_lens(view, w, h)
+        let prev_cam = p.staged_prev_lens ?? cur_lens
+        let frame_idx = if p.staged_frame_count > 0u32 { p.staged_frame_count } else { view.frame_index.to_u32() }
+        let sun_raw = p.staged_sun_dir ?? pe_math.Vec3.from_array(view.sun_dir)
+        let sun_dir = if sun_raw.length_squared() > 1.0e-6f32 { sun_raw.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
+        let hwrt_tlas_opt: Option<pe_gpu_abi.Tlas> = if p.hwrt_tlas_enabled {
+            match p.hwrt_tlas { .Some(mgr) => .Some(mgr.tlas), .None => .None }
+        } else {
+            .None
+        }
+
+        let sk = p.take_or_make_keeper()
+        sk.swap_device(mut dev)
+        defer { sk.flush_and_restore_device(mut dev); p.scratch_keeper = .Some(move sk) }
+
+        let direct_view_id = 0u32
+        let indirect_view_id = 0u32
+        let froxel_buf_id = 0u32
+        let froxel_dims: [u32; 3] = [0u32, 0u32, 0u32]
+        let froxel_near_m = 0.25f32
+        let froxel_far_m = 96.0f32
+
+        // -----------------------------------------------------------------
+        // Part 1: MegaLights ReSTIR DI/GRIS + Light BVH + EmissiveMeshCdf
+        // -----------------------------------------------------------------
+        if run_ml {
+            p.ensure_mega_lights_with_keeper(mut sk, w, h)?
+            let has_em_cdf = match p.emissive_cdf {
+                .Some(cdf) => !cdf.triangles.is_empty()
+                .None => false
+            }
+            let extra_lights = p.collect_extra_lights(!has_em_cdf)
+            if std.mem.replace(mut p.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(stage_in) {
+                let stage = move stage_in
+                let pl = stage.resolved_radiance_view().lease
+                let blank_id = if p.staged_blank_view_id != 0u32 { p.staged_blank_view_id } else { stage.resolved_radiance_view().id }
+                let depth_v = borrowed_image_view(input.depth_view, pl)
+                let motion_v = borrowed_image_view(if input.motion_view != 0u32 { input.motion_view } else { blank_id }, pl)
+                let indirect_v = borrowed_image_view(if input.indirect_gbuf_view != 0u32 { input.indirect_gbuf_view } else { blank_id }, pl)
+                let norm_id = if input.gbuf_normal_view != 0u32 { input.gbuf_normal_view } else { blank_id }
+                let norm_v = borrowed_image_view(norm_id, pl)
+
+                stage.motion_view = if input.motion_view != 0u32 { .Some(motion_v) } else { .None }
+                if input.normal_encoding == 3u8 && input.gbuf_normal_view != 0u32 && input.gbuf_albedo_view != 0u32 {
+                    stage.deferred_normal_view = .Some(borrowed_image_view(input.gbuf_normal_view, pl))
+                    stage.deferred_albedo_view = .Some(borrowed_image_view(input.gbuf_albedo_view, pl))
+                } else {
+                    stage.deferred_normal_view = .None
+                    stage.deferred_albedo_view = .None
+                }
+                stage.normal_mode = if input.normal_encoding == 2u8 || input.normal_encoding == 3u8 { 2u32 } else { 0u32 }
+                stage.use_albedo = true
+                stage.svgf_realtime = input.svgf_realtime || p.svgf_realtime
+
+                let a_err: Option<pe_gpu_abi.AbiError> = .None
+                let br = try stage.bind_hwrt_tlas(mut sk, hwrt_tlas_opt)
+                if br is .Err(err) { a_err = .Some(err) }
+                else if hwrt_tlas_opt is .Some(_) { p.hwrt_bound_stages |= 1u32 }
+
+                if a_err is .None {
+                    if has_em_cdf {
+                        if p.emissive_cdf is .Some(em_cdf) {
+                            let em_dig = 0xcbf2_9ce4_8422_2325u64
+                            em_dig = (em_dig ^ p.staged_emissive_content_digest).wrapping_mul(0x100_0000_01b3u64)
+                            em_dig = (em_dig ^ em_cdf.triangles.len()).wrapping_mul(0x100_0000_01b3u64)
+                            em_dig = (em_dig ^ p.staged_lamps.len()).wrapping_mul(0x100_0000_01b3u64)
+                            em_dig = (em_dig ^ extra_lights.len()).wrapping_mul(0x100_0000_01b3u64)
+                            for li in 0u64..p.staged_lamps.len() {
+                                let rl = p.staged_lamps[li]
+                                for c in 0u64..4u64 {
+                                    em_dig = (em_dig ^ std.f32.to_bits(rl.pos_radius[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+                                    em_dig = (em_dig ^ std.f32.to_bits(rl.color_watts[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+                                }
+                            }
+                            for ei in 0u64..extra_lights.len() {
+                                let pr = extra_lights[ei].pos_range.to_array()
+                                let cf = extra_lights[ei].color_flux.to_array()
+                                for c in 0u64..4u64 {
+                                    em_dig = (em_dig ^ std.f32.to_bits(pr[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+                                    em_dig = (em_dig ^ std.f32.to_bits(cf[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+                                }
+                            }
+                            if !stage.emissive_cdf_active || p.mega_em_digest != em_dig {
+                                let reg_lights = Vec.with_capacity<RestirLight>(p.staged_lamps.len() + extra_lights.len())
+                                for li in 0u64..p.staged_lamps.len() {
+                                    let rl = p.staged_lamps[li]
+                                    if rl.color_watts[3u64] <= 0.0f32 || rl.pos_radius[3u64] <= 1.0e-4f32 { continue }
+                                    reg_lights.push(RestirLight.from_radiance_light(rl))
+                                }
+                                for ei in 0u64..extra_lights.len() { reg_lights.push(extra_lights[ei]) }
+                                let ur = try stage.update_lights_and_emissive_cdf(mut sk, reg_lights.view_of(), em_cdf, frame_idx)
+                                if ur is .Err(err) { a_err = .Some(err) } else { p.mega_em_digest = em_dig }
+                            } else {
+                                stage.frame_index = frame_idx
+                                stage.last_stats.frame_index = frame_idx
+                            }
+                        }
+                    } else {
+                        let ur = try stage.update_lamps_and_extras(mut sk, p.staged_lamps.view_of(), extra_lights.view_of(), frame_idx)
+                        if ur is .Err(err) { a_err = .Some(err) }
+                    }
+                }
+                if a_err is .None && !stage.gpu.use_scene_bvh && !p.staged_occluders.is_empty() {
+                    let or = try stage.update_occluders(mut sk, p.staged_occluders.view_of())
+                    if or is .Err(err) { a_err = .Some(err) }
+                }
+                if a_err is .None {
+                    let run_vol = input.fog_enabled || p.fog_enabled
+                    let er = try stage.encode_passes_indirect(
+                        mut sk, mut enc, depth_v, norm_v, indirect_v, cur_lens, prev_cam, input.cut, run_vol,
+                    )
+                    if er is .Err(err) {
+                        a_err = .Some(err)
+                    } else {
+                        direct_view_id = stage.resolved_radiance_view().id
+                        if run_vol && stage.last_stats.volumetric_ran {
+                            froxel_buf_id = stage.froxel_scatter_buf().id
+                            froxel_dims = [stage.gpu.froxel_x, stage.gpu.froxel_y, stage.gpu.froxel_z]
+                            froxel_near_m = stage.config.froxel_near_m
+                            froxel_far_m = stage.config.froxel_far_m
+                        }
+                        p.last_mega_lights_used = true
+                    }
+                }
+                p.mega_lights = .Some(move stage)
+                if a_err is .Some(err) { fail err }
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // Part 2: ReSTIR GI / ReSTIR PT + Neural Radiance Cache + SVGF
+        // -----------------------------------------------------------------
+        if run_restir {
+            let bridge_recreate = match p.restir_bridge {
+                .Some(b) => b.width != w || b.height != h
+                .None => true
+            }
+            if bridge_recreate {
+                if std.mem.replace(mut p.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(old_b) {
+                    old_b.leave(mut sk)
+                }
+                let made_b = RestirGiPtLiveBridge.create(mut sk, w, h) catch {
+                    pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                    pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                    err => fail err
+                }
+                p.restir_bridge = .Some(move made_b)
+            }
+
+            // Lazy NRC enable/disable on `RestirGiPtLiveBridge`
+            let want_nrc = p.nrc_enabled
+            let nrc_active = false
+            if std.mem.replace(mut p.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(br_in) {
+                let br = move br_in
+                let nrc_err: Option<pe_gpu_abi.AbiError> = .None
+                if want_nrc {
+                    if !br.nrc_enabled() {
+                        let ncfg = rt_clone_nrc_config(p.nrc_config)
+                        if !p.nrc_bounds_override {
+                            ncfg.world_min = p.staged_bvh_min
+                            ncfg.world_max = p.staged_bvh_max
+                        }
+                        br.enable_nrc(mut sk, ncfg) catch {
+                            pe_render.KeepError.Full { .. } => { nrc_err = .Some(pe_gpu_abi.AbiError.LeaseCapacity) }
+                            pe_render.KeepError.Format { .. } => { nrc_err = .Some(pe_gpu_abi.AbiError.InvalidLayout) }
+                            err => { nrc_err = .Some(err) }
+                        }
+                    }
+                    nrc_active = br.nrc_enabled()
+                } else if br.nrc_enabled() {
+                    br.disable_nrc(mut sk)
+                }
+                p.restir_bridge = .Some(move br)
+                if nrc_err is .Some(err) { fail err }
+            }
+
+            let n_tris = std.num.max(p.staged_bvh_counts[0u64], 1u32)
+            let n_nodes = std.num.max(p.staged_bvh_counts[1u64], 1u32)
+            let n_mats = std.num.max(p.staged_bvh_counts[2u64], 1u32)
+            let slot = p.restir_slot
+            let use_svgf = input.svgf_realtime || p.svgf_realtime
+
+            if p.restir_use_pt {
+                if p.restir_pt_pipes is .None {
+                    p.restir_pt_pipes = .Some(RestirPtPipelines.new(mut sk.dev)?)
+                }
+                let need_new_res = match p.restir_pt_res {
+                    .Some(r) => r.width != w || r.height != h || r.max_tris < n_tris || r.max_nodes < n_nodes || r.max_mats < n_mats
+                    .None => true
+                }
+                if need_new_res {
+                    if std.mem.replace(mut p.restir_pt_res, Option<RestirPtGpuResources>.None) is .Some(old_r) {
+                        old_r.leave(mut sk)
+                    }
+                    if p.restir_pt_pipes is .Some(pipes) {
+                        let made_r = RestirPtGpuResources.new(mut sk, pipes, w, h, n_tris, n_nodes, n_mats) catch {
+                            pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                            pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                            err => fail err
+                        }
+                        p.restir_pt_res = .Some(move made_r)
+                    }
+                }
+                if p.restir_pt_pipes is .Some(pipes) {
+                    if std.mem.replace(mut p.restir_pt_res, Option<RestirPtGpuResources>.None) is .Some(res_in) {
+                        let res = move res_in
+                        let pt_err: Option<pe_gpu_abi.AbiError> = .None
+                        let b_r = try res.bind_hwrt_tlas(mut sk, pipes, hwrt_tlas_opt)
+                        if b_r is .Err(err) { pt_err = .Some(err) }
+                        else if res.use_hwrt_tlas { p.hwrt_bound_stages |= 2u32 }
+                        if pt_err is .None {
+                            let params = gipt_make_params(
+                                w, h, p.staged_bvh_counts[0u64], p.staged_bvh_counts[1u64], p.staged_bvh_counts[2u64],
+                                cur_lens.eye, sun_dir, p.staged_sun_strength, p.restir_cfg, frame_idx, input.cut,
+                            )
+                            if res.use_hwrt_tlas {
+                                let fc = params.frame_cfg.to_array()
+                                params.frame_cfg = u32x4(fc[0u64], fc[1u64], fc[2u64], fc[3u64] | GIPT_FLAG_USE_HWRT_TLAS)
+                            }
+                            let uf_r = try res.upload_frame(mut sk.dev, params, [], slot)
+                            if uf_r is .Err(err) { pt_err = .Some(err) }
+                        }
+                        if pt_err is .None {
+                            if std.mem.replace(mut p.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(b_in) {
+                                let br = move b_in
+                                let pl = br.resolved_view.lease
+                                let blank_id = if p.staged_blank_view_id != 0u32 { p.staged_blank_view_id } else { br.resolved_view.id }
+                                let depth_v = borrowed_image_view(input.depth_view, pl)
+                                let norm_v = borrowed_image_view(if input.gbuf_normal_view != 0u32 { input.gbuf_normal_view } else { blank_id }, pl)
+                                let ind_v = borrowed_image_view(if input.indirect_gbuf_view != 0u32 { input.indirect_gbuf_view } else { blank_id }, pl)
+                                let alb_v = borrowed_image_view(if input.normal_encoding == 3u8 && input.gbuf_albedo_view != 0u32 { input.gbuf_albedo_view } else { blank_id }, pl)
+                                let mot_v = borrowed_image_view(if input.motion_view != 0u32 { input.motion_view } else { blank_id }, pl)
+                                let br_res: Result<(), pe_gpu_abi.AbiError> = try {
+                                    br.encode_pack_gbuf_full(mut sk, mut enc, depth_v, norm_v, ind_v, alb_v, mot_v, res.gbuf_a, res.gbuf_b, input.normal_encoding.to_u32(), cur_lens, prev_cam, slot)?
+                                    res.record_passes(pipes, mut enc, slot)
+                                    if want_nrc && br.nrc_enabled() {
+                                        br.encode_nrc_pt_step(mut sk, mut enc, res, slot)?
+                                        nrc_active = true
+                                    }
+                                    br.encode_resolve_tex_svgf(mut sk, mut enc, res.radiance_buf, depth_v, mot_v, res.gbuf_a, res.gbuf_b, slot, GiPtResolveOpts { use_svgf, reset: input.cut })?
+                                }
+                                indirect_view_id = br.resolved_view.id
+                                p.restir_bridge = .Some(move br)
+                                if br_res is .Err(err) { pt_err = .Some(err) }
+                            }
+                        }
+                        p.restir_pt_res = .Some(move res)
+                        if pt_err is .Some(err) { fail err }
+                    }
+                }
+            } else {
+                if p.restir_gi_pipes is .None {
+                    p.restir_gi_pipes = .Some(RestirGiPipelines.new(mut sk.dev)?)
+                }
+                let need_new_res = match p.restir_gi_res {
+                    .Some(r) => r.width != w || r.height != h || r.max_tris < n_tris || r.max_nodes < n_nodes || r.max_mats < n_mats
+                    .None => true
+                }
+                if need_new_res {
+                    if std.mem.replace(mut p.restir_gi_res, Option<RestirGiGpuResources>.None) is .Some(old_r) {
+                        old_r.leave(mut sk)
+                    }
+                    if p.restir_gi_pipes is .Some(pipes) {
+                        let made_r = RestirGiGpuResources.new(mut sk, pipes, w, h, n_tris, n_nodes, n_mats) catch {
+                            pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                            pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                            err => fail err
+                        }
+                        p.restir_gi_res = .Some(move made_r)
+                    }
+                }
+                if p.restir_gi_pipes is .Some(pipes) {
+                    if std.mem.replace(mut p.restir_gi_res, Option<RestirGiGpuResources>.None) is .Some(res_in) {
+                        let res = move res_in
+                        let gi_err: Option<pe_gpu_abi.AbiError> = .None
+                        let b_r = try res.bind_hwrt_tlas(mut sk, pipes, hwrt_tlas_opt)
+                        if b_r is .Err(err) { gi_err = .Some(err) }
+                        else if res.use_hwrt_tlas { p.hwrt_bound_stages |= 2u32 }
+                        if gi_err is .None {
+                            let params = gipt_make_params(
+                                w, h, p.staged_bvh_counts[0u64], p.staged_bvh_counts[1u64], p.staged_bvh_counts[2u64],
+                                cur_lens.eye, sun_dir, p.staged_sun_strength, p.restir_cfg, frame_idx, input.cut,
+                            )
+                            if res.use_hwrt_tlas {
+                                let fc = params.frame_cfg.to_array()
+                                params.frame_cfg = u32x4(fc[0u64], fc[1u64], fc[2u64], fc[3u64] | GIPT_FLAG_USE_HWRT_TLAS)
+                            }
+                            let uf_r = try res.upload_frame(mut sk.dev, params, [], slot)
+                            if uf_r is .Err(err) { gi_err = .Some(err) }
+                        }
+                        if gi_err is .None {
+                            if std.mem.replace(mut p.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(b_in) {
+                                let br = move b_in
+                                let pl = br.resolved_view.lease
+                                let blank_id = if p.staged_blank_view_id != 0u32 { p.staged_blank_view_id } else { br.resolved_view.id }
+                                let depth_v = borrowed_image_view(input.depth_view, pl)
+                                let norm_v = borrowed_image_view(if input.gbuf_normal_view != 0u32 { input.gbuf_normal_view } else { blank_id }, pl)
+                                let ind_v = borrowed_image_view(if input.indirect_gbuf_view != 0u32 { input.indirect_gbuf_view } else { blank_id }, pl)
+                                let alb_v = borrowed_image_view(if input.normal_encoding == 3u8 && input.gbuf_albedo_view != 0u32 { input.gbuf_albedo_view } else { blank_id }, pl)
+                                let mot_v = borrowed_image_view(if input.motion_view != 0u32 { input.motion_view } else { blank_id }, pl)
+                                let br_res: Result<(), pe_gpu_abi.AbiError> = try {
+                                    br.encode_pack_gbuf_full(mut sk, mut enc, depth_v, norm_v, ind_v, alb_v, mot_v, res.gbuf_a, res.gbuf_b, input.normal_encoding.to_u32(), cur_lens, prev_cam, slot)?
+                                    res.record_passes(pipes, mut enc, slot)
+                                    if want_nrc && br.nrc_enabled() {
+                                        br.encode_nrc_gi_step(mut sk, mut enc, res, slot)?
+                                        nrc_active = true
+                                    }
+                                    br.encode_resolve_tex_svgf(mut sk, mut enc, res.radiance_buf, depth_v, mot_v, res.gbuf_a, res.gbuf_b, slot, GiPtResolveOpts { use_svgf, reset: input.cut })?
+                                }
+                                indirect_view_id = br.resolved_view.id
+                                p.restir_bridge = .Some(move br)
+                                if br_res is .Err(err) { gi_err = .Some(err) }
+                            }
+                        }
+                        p.restir_gi_res = .Some(move res)
+                        if gi_err is .Some(err) { fail err }
+                    }
+                }
+            }
+            p.restir_slot = 1u32 - slot
+            p.last_restir_used = true
+            p.last_nrc_used = nrc_active
+        }
+
+        .HandledCompose {
+            textures: pe_plugin.ComposeLightingTextures {
+                direct_view: direct_view_id
+                indirect_view: indirect_view_id
+                spec_view: 0u32
+                area_shadow_view: 0u32
+                froxel_scatter_buf: froxel_buf_id
+                froxel_dims
+                froxel_near_m
+                froxel_far_m
+                replaces_direct_lamps: p.last_mega_lights_used
+            }
+        }
+    }
+
+    fn encode_reflections_translucency(
+        mut p: RayTracingLightingExt,
+        view: pe_plugin.SceneRenderView,
+        input: pe_plugin.LightingPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        p.last_rt_translucency_used = false
+        if !p.rt_translucency_enabled {
+            if !(p.rt_translucency is .None) { p.release_rt_translucency_on_dev(mut dev) }
+            return false
+        }
+        let rw = std.num.max(input.drawn[0u64], 1u32)
+        let rh = std.num.max(input.drawn[1u64], 1u32)
+        let cur_lens = p.resolved_lens(view, rw, rh)
+        let prev_l = p.staged_prev_lens ?? cur_lens
+        let sight = cur_lens.sight()
+        let sun_raw = p.staged_sun_dir ?? pe_math.Vec3.from_array(view.sun_dir)
+        let sun_dir = if sun_raw.length_squared() > 1.0e-6f32 { sun_raw.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
+        let cam = RtTranslucencyCameraGpu.new(sight.inverse, cur_lens.eye, view.seconds, sun_dir, 0.577f32)
+        let rt_tlas_opt: Option<pe_gpu_abi.Tlas> = if p.hwrt_tlas_enabled {
+            match p.hwrt_tlas { .Some(mgr) => .Some(mgr.tlas), .None => .None }
+        } else {
+            .None
+        }
+
+        let sk = p.take_or_make_keeper()
+        sk.swap_device(mut dev)
+        defer { sk.flush_and_restore_device(mut dev); p.scratch_keeper = .Some(move sk) }
+
+        p.ensure_rt_translucency_with_keeper(mut sk, rw, rh, 64u64)?
+        if std.mem.replace(mut p.rt_translucency, Option<RtTranslucencyStage>.None) is .Some(st_in) {
+            let st = move st_in
+            let pl = st.params_buf.lease
+            let reproj = RtTranslucencyReprojGpu.from_prev_lens(prev_l, st.config)
+            let a_err: Option<pe_gpu_abi.AbiError> = .None
+
+            let bt_r = try st.bind_hwrt_tlas(mut sk, rt_tlas_opt)
+            if bt_r is .Err(err) { a_err = .Some(err) }
+            else if st.use_hwrt_tlas { p.hwrt_bound_stages |= 4u32 }
+
+            if a_err is .None && p.rt_surfaces.is_empty() {
+                let default_extract = if p.staged_water_y > -5.0f32 {
+                    RtSurfaceExtractConfigGpu.water_plane(
+                        rw, rh, p.staged_water_y, 0.04f32, pe_math.vec3(0.18f32, 0.06f32, 0.03f32),
+                    )
+                } else {
+                    RtSurfaceExtractConfigGpu.dry_scene(rw, rh, true)
+                }
+                let extract_cfg = p.rt_extract_cfg ?? default_extract
+                let depth_v = borrowed_image_view(input.depth_view, pl)
+                let g0_opt: Option<pe_gpu_abi.ImageView> = if input.vis_gbuf0_view != 0u32 { .Some(borrowed_image_view(input.vis_gbuf0_view, pl)) } else { .None }
+                let g1_opt: Option<pe_gpu_abi.ImageView> = if input.vis_gbuf1_view != 0u32 { .Some(borrowed_image_view(input.vis_gbuf1_view, pl)) } else { .None }
+                let ex_r = try st.encode_extract_surfaces(mut sk, mut enc, depth_v, g0_opt, g1_opt, cam, extract_cfg)
+                if ex_r is .Err(err) { a_err = .Some(err) }
+            }
+            if a_err is .None {
+                let rf_r = try st.record_frame(mut sk.dev, mut enc, cam, reproj, input.cut, 1u32)
+                if rf_r is .Err(err) {
+                    a_err = .Some(err)
+                } else if input.color_view != 0u32 {
+                    st.encode_composite(mut enc, borrowed_image_view(input.color_view, pl))
+                }
+            }
+            p.rt_translucency = .Some(move st)
+            if a_err is .Some(err) { fail err }
+        }
+        p.last_rt_translucency_used = true
+        true
+    }
+
+    fn retire(mut p: RayTracingLightingExt, mut dev: pe_gpu_abi.GpuDevice) {
+        if p.has_any_gpu() {
+            let sk = p.take_or_make_keeper()
+            sk.swap_device(mut dev)
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            p.release_hwrt_with_keeper(mut sk, mut enc)
+            p.release_mega_lights_with_keeper(mut sk)
+            p.release_restir_with_keeper(mut sk)
+            p.release_rt_translucency_with_keeper(mut sk)
+            sk.flush_and_restore_device(mut dev)
+        }
+        p.scratch_keeper = .None
+        p.hwrt_tlas_enabled = false
+        p.mega_lights_enabled = false
+        p.restir_gi_pt_enabled = false
+        p.nrc_enabled = false
+        p.rt_translucency_enabled = false
+        p.hwrt_override_locked = false
+        p.hwrt_bound_stages = 0u32
+        p.last_hwrt_used = false
+        p.last_mega_lights_used = false
+        p.last_restir_used = false
+        p.last_nrc_used = false
+        p.last_rt_translucency_used = false
+        p.staged_deformed_views.clear()
+        p.staged_joint_mats.clear()
+        p.staged_lamps.clear()
+        p.staged_particle_lights.clear()
+        p.staged_occluders.clear()
+        p.staged_emissive_lights.clear()
+        p.emissive_cdf = .None
+        p.staged_emissive_digest = 0u64
+        p.staged_emissive_content_digest = 0u64
+        p.mega_em_digest = 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic Zero-Cost RenderExtensionBundle Builders
+// ---------------------------------------------------------------------------
+
+/// Wraps a `RayTracingLightingExt` in a 5-slot `pe_plugin.RenderExtensionBundle`.
+pub fn ray_tracing_extensions(
+    move lighting: RayTracingLightingExt,
+) -> pe_plugin.RenderExtensionBundle<
+    pe_plugin.NoUpscaler,
+    pe_plugin.NoShadowProvider,
+    pe_plugin.NoBloomExtension,
+    pe_plugin.NoSubsurfaceExtension,
+    RayTracingLightingExt,
+> {
+    pe_plugin.render_extensions_lighting(move lighting)
+}
+
+/// Composes `RayTracingLightingExt` with any other `UpscalerProvider`, `ShadowProvider`,
+/// `BloomExtension`, and `SubsurfaceExtension` (e.g. `VsmShadowProvider`, `PhotorealBloomExt`,
+/// `PhotorealSubsurfaceExt`, `VendorUpscalerProvider`) with 0 cross-plugin dependencies!
+pub fn ray_tracing_compose_extensions<
+    U: pe_plugin.UpscalerProvider,
+    S: pe_plugin.ShadowProvider,
+    B: pe_plugin.BloomExtension,
+    SS: pe_plugin.SubsurfaceExtension,
+>(
+    move upscaler: U,
+    move shadow: S,
+    move bloom: B,
+    move subsurface: SS,
+    move lighting: RayTracingLightingExt,
+) -> pe_plugin.RenderExtensionBundle<U, S, B, SS, RayTracingLightingExt> {
+    pe_plugin.RenderExtensionBundle {
+        upscaler: move upscaler
+        shadow: move shadow
+        bloom: move bloom
+        subsurface: move subsurface
+        lighting: move lighting
+    }
+}

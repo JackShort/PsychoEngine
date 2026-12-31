@@ -1,0 +1,403 @@
+/// Building a mesh from its description in JSON.
+namespace pe_modeler
+
+// ============================================================================
+// Declarative Authoring JSON Pipeline (`model.mesh` / `model.build` DynamicMesh Ops)
+// ============================================================================
+
+priv fn dm_err(msg: str) -> pe_plugin.PluginError {
+    pe_plugin.refused("dynamic_mesh_invalid", msg, "{}")
+}
+
+priv fn dm_f64_arg(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_f64() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn dm_u32_arg(v: std.json.Value, key: str, fallback: u32) -> u32 {
+    match v.get_view(key) {
+        .Some(fv) => match fv.as_i64() {
+            .Some(n) if n >= 0i64 => n.to_u32()
+            _ => match fv.as_f64() {
+                .Some(f) if f >= 0.0 => f.to_u32()
+                _ => fallback
+            }
+        }
+        .None => fallback
+    }
+}
+
+priv fn dm_bool_arg(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => value
+        _ => fallback
+    }
+}
+
+priv fn dm_str_arg(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn dm_vec3_arg(v: std.json.Value, key: str, fallback: pe_math.DVec3) -> pe_math.DVec3 fails { pe_plugin.PluginError } {
+    let .Some(fv) = v.get_view(key) else { return fallback }
+    if fv is .Null { return fallback }
+    let .List { items } = fv else { fail dm_err("dynamicMesh.${key} must be [x, y, z]") }
+    if items.len() != 3u64 { fail dm_err("dynamicMesh.${key} must have 3 numbers") }
+    let x = items[0u64].as_f64() ?? (fail dm_err("dynamicMesh.${key}[0] must be a number"))
+    let y = items[1u64].as_f64() ?? (fail dm_err("dynamicMesh.${key}[1] must be a number"))
+    let z = items[2u64].as_f64() ?? (fail dm_err("dynamicMesh.${key}[2] must be a number"))
+    pe_math.DVec3.new(x, y, z)
+}
+
+priv fn dm_parse_bool_op(name: str) -> BooleanOp fails { pe_plugin.PluginError } {
+    if name == "union" || name == "Union" { return .Union }
+    if name == "subtract" || name == "Subtract" || name == "difference" { return .Subtract }
+    if name == "intersect" || name == "Intersect" { return .Intersect }
+    fail dm_err("unknown DynamicMesh boolean op `${name}` (expected union, subtract, or intersect)")
+}
+
+priv fn dm_select_faces_for_extrude(m: DynamicMesh, step: std.json.Value) -> Vec<u32> fails { pe_plugin.PluginError } {
+    let out = Vec.new<u32>()
+    if step.get_view("faces") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let fi = items[i].as_i64() ?? (fail dm_err("extrude.faces[${i}] must be a face index"))
+            if fi >= 0i64 && fi.to_u64() < m.triangles.len() {
+                out.push(fi.to_u32())
+            }
+        }
+        return out
+    }
+    if step.get_view("polyGroup") is .Some(gv) && !(gv is .Null) {
+        let want = (gv.as_i64() ?? -1i64).to_u32()
+        for f in 0u64..m.poly_groups.len() {
+            if m.poly_groups[f] == want { out.push(f.to_u32()) }
+        }
+        return out
+    }
+    if step.get_view("normalDir") is .Some(_) {
+        let target = dm_vec3_arg(step, "normalDir", pe_math.DVec3.unit_y())?.normalize_or_zero()
+        let min_dot = dm_f64_arg(step, "minDot", 0.9)
+        for f in 0u64..m.triangles.len() {
+            let t = m.triangles[f]
+            let a = m.positions[t[0u64].to_u64()]
+            let b = m.positions[t[1u64].to_u64()]
+            let c = m.positions[t[2u64].to_u64()]
+            let fnrm = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+            if fnrm.dot(target) >= min_dot { out.push(f.to_u32()) }
+        }
+        return out
+    }
+    // Default: select all triangles
+    for f in 0u64..m.triangles.len() { out.push(f.to_u32()) }
+    out
+}
+
+priv fn dm_apply_op(
+    mut m: DynamicMesh,
+    step: std.json.Value,
+    depth: u32,
+    mut did_normals: bool,
+    mut did_uvs: bool,
+) fails { pe_plugin.PluginError } {
+    if !step.is_object() { fail dm_err("each DynamicMesh op must be a JSON object") }
+    let op = dm_str_arg(step, "op") ?? (dm_str_arg(step, "kind") ?? (dm_str_arg(step, "type") ?? ""))
+    if op.is_empty() { fail dm_err("DynamicMesh op requires `op` name") }
+
+    if op == "box" {
+        let c = dm_vec3_arg(step, "center", pe_math.DVec3.zero())?
+        let s = dm_vec3_arg(step, "size", pe_math.DVec3.one())?
+        m.append_box(c, s)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "sphere" {
+        let c = dm_vec3_arg(step, "center", pe_math.DVec3.zero())?
+        let r = dm_f64_arg(step, "radius", 0.5)
+        let rings = dm_u32_arg(step, "rings", 12u32)
+        let sectors = dm_u32_arg(step, "sectors", 16u32)
+        m.append_sphere(c, r, rings, sectors)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "cylinder" {
+        let c = dm_vec3_arg(step, "center", pe_math.DVec3.zero())?
+        let r = dm_f64_arg(step, "radius", 0.5)
+        let h = dm_f64_arg(step, "height", 1.0)
+        let segs = dm_u32_arg(step, "segments", 24u32)
+        m.append_cylinder(c, r, h, segs)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "cone" {
+        let c = dm_vec3_arg(step, "center", pe_math.DVec3.zero())?
+        let r = dm_f64_arg(step, "radius", 0.5)
+        let h = dm_f64_arg(step, "height", 1.0)
+        let segs = dm_u32_arg(step, "segments", 24u32)
+        m.append_cone(c, r, h, segs)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "torus" {
+        let c = dm_vec3_arg(step, "center", pe_math.DVec3.zero())?
+        let maj_r = dm_f64_arg(step, "majorRadius", 1.0)
+        let min_r = dm_f64_arg(step, "minorRadius", 0.25)
+        let maj_s = dm_u32_arg(step, "majorSegments", 24u32)
+        let min_s = dm_u32_arg(step, "minorSegments", 16u32)
+        m.append_torus(c, maj_r, min_r, maj_s, min_s)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "capsule" {
+        let c = dm_vec3_arg(step, "center", pe_math.DVec3.zero())?
+        let r = dm_f64_arg(step, "radius", 0.5)
+        let h = dm_f64_arg(step, "cylinderHeight", 1.0)
+        let hr = dm_u32_arg(step, "hemiRings", 8u32)
+        let sec = dm_u32_arg(step, "sectors", 20u32)
+        m.append_capsule(c, r, h, hr, sec)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "grid" {
+        let c = dm_vec3_arg(step, "center", pe_math.DVec3.zero())?
+        let w = dm_f64_arg(step, "width", 2.0)
+        let d = dm_f64_arg(step, "depth", 2.0)
+        let sx = dm_u32_arg(step, "segsX", 4u32)
+        let sz = dm_u32_arg(step, "segsZ", 4u32)
+        m.append_grid(c, w, d, sx, sz)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "translate" {
+        let off = dm_vec3_arg(step, "offset", pe_math.DVec3.zero())?
+        m.translate(off)
+        return
+    }
+    if op == "rotate" {
+        let axis = dm_vec3_arg(step, "axis", pe_math.DVec3.unit_y())?.normalize_or_zero()
+        let ax_safe = if axis.length_squared() < 1.0e-12 { pe_math.DVec3.unit_y() } else { axis }
+        let angle_rad = if step.get_view("angleRad") is .Some(_) {
+            dm_f64_arg(step, "angleRad", 0.0)
+        } else {
+            dm_f64_arg(step, "angleDeg", 0.0) * (pe_math.PI_F64 / 180.0)
+        }
+        m.rotate(pe_math.DQuat.from_axis_angle(ax_safe, angle_rad))
+        return
+    }
+    if op == "scale" {
+        let f = dm_vec3_arg(step, "factors", pe_math.DVec3.one())?
+        m.scale(f)
+        return
+    }
+    if op == "bend" {
+        let angle_rad = if step.get_view("angleRad") is .Some(_) {
+            dm_f64_arg(step, "angleRad", 0.0)
+        } else {
+            dm_f64_arg(step, "angleDeg", 0.0) * (pe_math.PI_F64 / 180.0)
+        }
+        let (lo, hi) = m.bounds()
+        m.bend(angle_rad, dm_f64_arg(step, "minY", lo.y), dm_f64_arg(step, "maxY", hi.y))
+        did_normals = false
+        return
+    }
+    if op == "twist" {
+        let angle_rad = if step.get_view("angleRad") is .Some(_) {
+            dm_f64_arg(step, "angleRad", 0.0)
+        } else {
+            dm_f64_arg(step, "angleDeg", 0.0) * (pe_math.PI_F64 / 180.0)
+        }
+        let (lo, hi) = m.bounds()
+        m.twist(angle_rad, dm_f64_arg(step, "minY", lo.y), dm_f64_arg(step, "maxY", hi.y))
+        did_normals = false
+        return
+    }
+    if op == "taper" {
+        let (lo, hi) = m.bounds()
+        m.taper(dm_f64_arg(step, "topScale", 0.5), dm_f64_arg(step, "minY", lo.y), dm_f64_arg(step, "maxY", hi.y))
+        did_normals = false
+        return
+    }
+    if op == "displace" {
+        m.displace_along_normals(dm_f64_arg(step, "amount", 0.1))
+        did_normals = false
+        return
+    }
+    if op == "extrude" {
+        let dist = dm_f64_arg(step, "distance", 0.5)
+        let inset = dm_f64_arg(step, "inset", 0.0)
+        let faces = dm_select_faces_for_extrude(m, step)?
+        m.extrude_faces(faces.view_of(), dist, inset)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "bevel" {
+        let width = dm_f64_arg(step, "width", 0.1)
+        let edges = Vec.new<[u32; 2]>()
+        if step.get_view("edges") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let .List { items: pair } = items[i] else { fail dm_err("bevel.edges[${i}] must be [u, v]") }
+                if pair.len() != 2u64 { fail dm_err("bevel.edges[${i}] must have 2 indices") }
+                let u = (pair[0u64].as_i64() ?? -1i64).to_u32()
+                let v = (pair[1u64].as_i64() ?? -1i64).to_u32()
+                edges.push([u, v])
+            }
+        } else {
+            let angle_deg = dm_f64_arg(step, "angleDeg", 30.0)
+            edges = m.select_sharp_edges(angle_deg)
+        }
+        m.bevel_edges(edges.view_of(), width)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "subdivideLoop" || op == "subdivide" {
+        let iters = dm_u32_arg(step, "iterations", 1u32)
+        let clamped = if iters > 4u32 { 4u32 } else { iters }
+        for _ in 0u32..clamped { m.subdivide_loop() }
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "planeCut" || op == "plane_cut" {
+        let origin = dm_vec3_arg(step, "origin", pe_math.DVec3.zero())?
+        let normal = dm_vec3_arg(step, "normal", pe_math.DVec3.unit_y())?
+        let fill_cap = dm_bool_arg(step, "fillCap", true)
+        m.plane_cut(origin, normal, fill_cap)
+        did_normals = false; did_uvs = false
+        return
+    }
+    if op == "boolean" || op == "union" || op == "subtract" || op == "intersect" {
+        if depth >= 8u32 { fail dm_err("DynamicMesh CSG nesting exceeds max depth 8") }
+        let b_op = if op == "boolean" {
+            let k = dm_str_arg(step, "kind") ?? (dm_str_arg(step, "mode") ?? "union")
+            dm_parse_bool_op(k)?
+        } else {
+            dm_parse_bool_op(op)?
+        }
+        let .Some(other_spec) = step.get_view("other") else {
+            fail dm_err("DynamicMesh boolean `${op}` requires `other` sub-spec")
+        }
+        let (other_m, _) = dm_eval_spec_depth(other_spec.to_owned(), depth + 1u32)?
+        m = mesh_boolean(m, other_m, b_op)
+        did_normals = true; did_uvs = true
+        return
+    }
+    if op == "weld" {
+        m.weld_vertices(dm_f64_arg(step, "eps", 1.0e-6))
+        return
+    }
+    if op == "computeNormals" {
+        m.compute_normals(dm_f64_arg(step, "smoothAngleDeg", 45.0))
+        did_normals = true
+        return
+    }
+    if op == "computeBoxUvs" {
+        m.compute_box_uvs(dm_f64_arg(step, "scale", 1.0))
+        did_uvs = true
+        return
+    }
+    fail dm_err("unknown DynamicMesh op `${op}`")
+}
+
+priv fn dm_eval_spec_depth(spec: std.json.Value, depth: u32) -> (DynamicMesh, ManifoldReport) fails { pe_plugin.PluginError } {
+    if depth > 8u32 { fail dm_err("DynamicMesh spec nesting exceeds max depth 8") }
+    if !spec.is_object() { fail dm_err("dynamicMesh spec must be a JSON object") }
+    let m = DynamicMesh.new()
+    let did_normals = false
+    let did_uvs = false
+
+    if spec.get_view("boolean") is .Some(bv) && bv.is_object() {
+        let b_op = dm_parse_bool_op(dm_str_arg(bv.to_owned(), "op") ?? (dm_str_arg(bv.to_owned(), "kind") ?? "union"))?
+        let .Some(av) = bv.get_view("a") else { fail dm_err("dynamicMesh.boolean requires `a`") }
+        let .Some(bv2) = bv.get_view("b") else { fail dm_err("dynamicMesh.boolean requires `b`") }
+        let (ma, _) = dm_eval_spec_depth(av.to_owned(), depth + 1u32)?
+        let (mb, _) = dm_eval_spec_depth(bv2.to_owned(), depth + 1u32)?
+        m = mesh_boolean(ma, mb, b_op)
+        did_normals = true; did_uvs = true
+    } else if spec.get_view("primitive") is .Some(pv) && pv.is_object() {
+        dm_apply_op(mut m, pv.to_owned(), depth, mut did_normals, mut did_uvs)?
+    }
+
+    if spec.get_view("ops") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            dm_apply_op(mut m, items[i], depth, mut did_normals, mut did_uvs)?
+        }
+    } else if spec.get_view("op") is .Some(_) {
+        dm_apply_op(mut m, spec, depth, mut did_normals, mut did_uvs)?
+    }
+
+    let smooth_deg = dm_f64_arg(spec, "smoothAngleDeg", 45.0)
+    let uv_scale = dm_f64_arg(spec, "uvScale", 1.0)
+    let report = m.validate_manifold()
+    if !did_normals && !m.is_empty() {
+        m.compute_normals(smooth_deg)
+    }
+    if !did_uvs && !m.is_empty() {
+        m.compute_box_uvs(uv_scale)
+    }
+    (move m, move report)
+}
+
+/// Executes a declarative JSON `dynamicMesh` authoring pipeline (primitives, transforms,
+/// deformations, extrude, bevel, Loop subdivision, planeCut, and BSP CSG booleans) and
+/// returns the resulting `DynamicMesh` plus topological `ManifoldReport`.
+pub fn execute_dynamic_mesh_spec(spec: std.json.Value) -> (DynamicMesh, ManifoldReport) fails { pe_plugin.PluginError } {
+    dm_eval_spec_depth(spec, 0u32)?
+}
+
+/// Converts a `DynamicMesh` into the exact raw mesh JSON object expected by `model.mesh`
+/// (`positions`, `triangles`, `normals`, `uvs`).
+pub fn dynamic_mesh_to_raw_mesh_json(m: DynamicMesh) -> std.json.Value {
+    let pos_arr = Vec.with_capacity<std.json.Value>(m.positions.len() * 3u64)
+    for i in 0u64..m.positions.len() {
+        let p = m.positions[i]
+        pos_arr.push(std.json.Value.from_f64(p.x))
+        pos_arr.push(std.json.Value.from_f64(p.y))
+        pos_arr.push(std.json.Value.from_f64(p.z))
+    }
+    let tri_arr = Vec.with_capacity<std.json.Value>(m.triangles.len() * 3u64)
+    for i in 0u64..m.triangles.len() {
+        let t = m.triangles[i]
+        tri_arr.push(std.json.Value.from_u64(t[0u64].to_u64()))
+        tri_arr.push(std.json.Value.from_u64(t[1u64].to_u64()))
+        tri_arr.push(std.json.Value.from_u64(t[2u64].to_u64()))
+    }
+    let nrm_arr = Vec.with_capacity<std.json.Value>(m.normals.len() * 3u64)
+    for i in 0u64..m.normals.len() {
+        let n = m.normals[i]
+        nrm_arr.push(std.json.Value.from_f64(n.x))
+        nrm_arr.push(std.json.Value.from_f64(n.y))
+        nrm_arr.push(std.json.Value.from_f64(n.z))
+    }
+    let uv_arr = Vec.with_capacity<std.json.Value>(m.uvs.len() * 2u64)
+    for i in 0u64..m.uvs.len() {
+        let u = m.uvs[i]
+        uv_arr.push(std.json.Value.from_f64(u.x.to_f64()))
+        uv_arr.push(std.json.Value.from_f64(u.y.to_f64()))
+    }
+    let o = std.json.object()
+    o.push("positions", std.json.Value.List { items: move pos_arr.items })
+    o.push("triangles", std.json.Value.List { items: move tri_arr.items })
+    if !nrm_arr.is_empty() { o.push("normals", std.json.Value.List { items: move nrm_arr.items }) }
+    if !uv_arr.is_empty() { o.push("uvs", std.json.Value.List { items: move uv_arr.items }) }
+    o.finish()
+}
+
+/// Serializes a `ManifoldReport` into canonical authoring telemetry JSON.
+pub fn manifold_report_to_json(r: ManifoldReport) -> std.json.Value {
+    let o = std.json.object()
+    o.push("vertexCount", std.json.Value.from_u64(r.vertex_count))
+    o.push("edgeCount", std.json.Value.from_u64(r.edge_count))
+    o.push("triangleCount", std.json.Value.from_u64(r.triangle_count))
+    o.push("eulerCharacteristic", std.json.Value.from_i64(r.euler_characteristic))
+    o.push("boundaryEdgeCount", std.json.Value.from_u64(r.boundary_edge_count))
+    o.push("nonManifoldEdgeCount", std.json.Value.from_u64(r.non_manifold_edge_count))
+    o.push("degenerateTriangleCount", std.json.Value.from_u64(r.degenerate_triangle_count))
+    o.push("signedVolume", std.json.Value.from_f64(r.signed_volume))
+    o.push("surfaceArea", std.json.Value.from_f64(r.surface_area))
+    o.push("isManifold", std.json.Value.Bool { value: r.is_manifold })
+    o.push("isWatertight", std.json.Value.Bool { value: r.is_watertight })
+    o.finish()
+}

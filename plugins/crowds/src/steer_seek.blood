@@ -1,0 +1,535 @@
+/// Seeking a goal through the services for ground, water and avoidance.
+namespace pe_crowds
+
+/// Dummy zero-sized providers used when no sibling `NavProvider` / `WaterField` is active.
+@derive(Copy, Eq, Show) pub struct NoopNav {}
+@derive(Copy, Eq, Show) pub struct NoopWater {}
+
+impl pe_plugin.NavProvider for NoopNav {
+    fn is_walkable(_n: Self, _point: pe_math.Vec3) -> bool { true }
+}
+
+impl pe_plugin.WaterField for NoopWater {
+    fn sample(_f: Self, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> { .None }
+}
+
+/// Ground height surface abstraction allowing `pe-crowds` steering to sample EITHER
+/// `CrowdTerrainView` (standalone tests) OR real `world.Terrain` (hills/island/valley/brushes/heightfield)!
+pub trait CrowdGround {
+    fn ground_y(g: Self, x: f32, z: f32) -> Option<f32>
+    fn is_under(g: Self, pos: [f32; 3], margin: f32) -> bool
+}
+
+impl CrowdGround for CrowdTerrainView {
+    fn ground_y(g: CrowdTerrainView, x: f32, z: f32) -> Option<f32> { g.ground(x, z) }
+    fn is_under(g: CrowdTerrainView, pos: [f32; 3], margin: f32) -> bool { g.under(pos, margin) }
+}
+
+impl CrowdGround for world.Terrain {
+    fn ground_y(g: world.Terrain, x: f32, z: f32) -> Option<f32> {
+        if g.form is .Void { .None } else { .Some(g.height(x, z)) }
+    }
+    fn is_under(g: world.Terrain, pos: [f32; 3], margin: f32) -> bool {
+        if g.form is .Void { false } else { pos[1u64] < g.height(pos[0u64], pos[2u64]) - margin }
+    }
+}
+
+priv fn probe_is_safe<G: CrowdGround, N: pe_plugin.NavProvider, W: pe_plugin.WaterField>(
+    m_pos: [f32; 3],
+    foot_y: f32,
+    probe_dir: [f32; 3],
+    probe_dist: f32,
+    below: bool,
+    nav_on: bool,
+    water_on: bool,
+    nav: Option<N>,
+    water: Option<W>,
+    terrain: G,
+    seconds: f32,
+    wade_depth: f32,
+) -> bool {
+    let p = v_add(m_pos, v_mul(probe_dir, probe_dist))
+    let ground_y = if below {
+        foot_y
+    } else {
+        match CrowdGround.ground_y(terrain, p[0u64], p[2u64]) {
+            .Some(gy) => gy
+            .None => foot_y
+        }
+    }
+    if nav_on {
+        if nav is .Some(n) {
+            let from = pe_math.Vec3.new(m_pos[0u64], foot_y, m_pos[2u64])
+            match pe_plugin.NavProvider.floor(n, from, pe_math.Vec3.new(p[0u64], ground_y, p[2u64])) {
+                .Some(y) => { ground_y = y }
+                .None => { return false }
+            }
+        }
+    }
+    if water_on {
+        if water is .Some(w) {
+            if pe_plugin.WaterField.sample(w, pe_math.Vec3.new(p[0u64], ground_y, p[2u64]), seconds) is .Some(sample) {
+                if !sample.is_waterfall && (sample.height - ground_y) > wade_depth {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Optional `NavProvider` + `WaterField` boundary steering for grounded agents.
+priv fn service_avoidance<G: CrowdGround, N: pe_plugin.NavProvider, W: pe_plugin.WaterField>(
+    m_pos: [f32; 3],
+    m_radius: f32,
+    m_half: f32,
+    m_conflicts_in: u32,
+    g: Group,
+    requested: [f32; 3],
+    nav_on: bool,
+    water_on: bool,
+    nav: Option<N>,
+    water: Option<W>,
+    terrain: G,
+    seconds: f32,
+    wade_depth: f32,
+) -> ([f32; 3], u32) {
+    let m_conflicts = m_conflicts_in
+    if g.volume != 0u32 || v_length(flat(requested)) < 0.02f32 {
+        return (requested, m_conflicts)
+    }
+    let speed = v_length(flat(requested))
+    let dir = v_unit(flat(requested))
+    let probe_dist = pe_math.f32_clamp(m_radius + speed * 0.25f32, 0.35f32, 1.5f32)
+    let foot_y = m_pos[1u64] - m_half
+    let below = CrowdGround.is_under(terrain, m_pos, m_half * 0.5f32)
+
+    if probe_is_safe<G, N, W>(m_pos, foot_y, dir, probe_dist, below, nav_on, water_on, nav, water, terrain, seconds, wade_depth) {
+        return (requested, m_conflicts)
+    }
+    m_conflicts = m_conflicts + 1u32
+    let right = side(dir)
+    let left = v_mul(right, -1.0f32)
+    let diag_r = v_unit(v_add(dir, right))
+    let diag_l = v_unit(v_add(dir, left))
+    let cands: [[f32; 3]; 4] = [diag_r, diag_l, right, left]
+    for ci in 0u64..4u64 {
+        if probe_is_safe<G, N, W>(m_pos, foot_y, cands[ci], probe_dist, below, nav_on, water_on, nav, water, terrain, seconds, wade_depth) {
+            return (v_mul(cands[ci], speed * 0.8f32), m_conflicts)
+        }
+    }
+    (ZERO, m_conflicts)
+}
+
+@deterministic
+priv fn steer_dispatch(mut state: CrowdsState, id: u64) -> ([f32; 3], u32) {
+    if state.members[id].enabled == 0u32 {
+        return (state.members[id].pos, STATUS_RETIRED)
+    }
+    let gi = state.members[id].group.to_u64()
+    let g_order = state.groups[gi].order
+    if state.members[id].order != g_order {
+        state.members[id].order = g_order
+        state.members[id].cell = 0u32
+        state.members[id].next = 0u32
+        state.members[id].field = 0u32
+        state.members[id].crossed = 0u32
+        state.members[id].stall = 0u32
+        state.members[id].last_remaining = 0.0f32
+        state.members[id].sample = state.tick
+    }
+    state.members[id].hit = 0u32
+    state.members[id].columns = state.groups[gi].columns
+    state.members[id].conflicts = 0u32
+
+    if state.groups[gi].paused != 0u32 {
+        return (state.members[id].pos, STATUS_CLOSED)
+    }
+    if state.members[id].booking.point != 0u32 {
+        let (goal, status) = service_aim(state, id)
+        if status == STATUS_ASSIGNED && state.groups[gi].field != 0u32 && state.groups[gi].active != 0u32 {
+            let g = state.groups[gi]
+            let (next_pt, phase) = state.planner.route_at(mut state.members.items.slice_mut(0u64, state.members.len()), id, g, goal)
+            if phase != STATUS_MOVING { return (next_pt, phase) }
+            if state.members[id].next != 0u32 { return (next_pt, STATUS_MOVING) }
+        }
+        return (goal, status)
+    }
+    if state.members[id].group == 0u32 || (state.groups[gi].active == 0u32 && state.members[id].personal == 0u32) {
+        return (state.members[id].pos, STATUS_IDLE)
+    }
+    let dest = formation_destination(state, id)
+    let delta = physical(v_sub(dest, state.members[id].pos), state.groups[gi].volume != 0u32)
+    let err = v_length(delta)
+    state.members[id].error = err
+    state.members[id].remaining = err
+    if state.groups[gi].field != 0u32 && state.members[id].personal == 0u32 {
+        let g = state.groups[gi]
+        return state.planner.route_at(mut state.members.items.slice_mut(0u64, state.members.len()), id, g, dest)
+    }
+    if state.groups[gi].gate.id != 0u32 {
+        return formation_aim(mut state, id, dest)
+    }
+    (dest, STATUS_MOVING)
+}
+
+pub fn steer_seek<G: CrowdGround, N: pe_plugin.NavProvider, W: pe_plugin.WaterField>(
+    mut state: CrowdsState,
+    id: u64,
+    nav: Option<N>,
+    water: Option<W>,
+    terrain: G,
+    seconds: f32,
+) {
+    let (target, activity) = steer_dispatch(mut state, id)
+    let gi = state.members[id].group.to_u64()
+    let tick = state.tick
+    let nav_on = state.config.view().avoidance.nav_coupling
+    let water_on = state.config.view().avoidance.water_coupling
+    let wade_depth = state.config.view().avoidance.wade_depth
+    let water_current_w = state.config.view().avoidance.water_current_weight
+
+    let volume = state.groups[gi].volume != 0u32
+    let speed = state.groups[gi].limits[0u64]
+    let acceleration = state.groups[gi].limits[1u64]
+    let turn_rate = state.groups[gi].limits[2u64]
+    let stop = state.groups[gi].limits[3u64]
+    let gate_id = state.groups[gi].gate.id
+
+    let d = physical(v_sub(target, state.members[id].pos), volume)
+    let distance = v_length(d)
+    if state.members[id].booking.point != 0u32 && state.members[id].next == 0u32 {
+        state.members[id].remaining = distance
+        state.members[id].error = distance
+    }
+    let walking = is_active_status(activity)
+        || activity == STATUS_OVERSIZE
+        || activity == STATUS_QUEUED
+        || activity == STATUS_CLOSED
+    let constrained = state.members[id].booking.point != 0u32
+        || state.members[id].next != 0u32
+        || gate_id != 0u32
+        || activity == STATUS_INVALIDATED
+        || activity == STATUS_PLANNING
+        || activity == STATUS_UNREACHABLE
+    let threshold = if state.members[id].tier == 1u32 { 2.5f32 } else { 2.0f32 }
+    let stride = if constrained || distance < threshold * speed { 1u32 } else { u32_max(state.groups[gi].stride, 1u32) }
+    state.members[id].tier = if constrained { 0u32 } else if stride > 1u32 { 2u32 } else { 1u32 }
+    if stride > 1u32
+        && state.members[id].tick != 0u32
+        && state.groups[gi].changed != tick
+        && (tick + id.to_u32()) % stride != 0u32
+        && activity == state.members[id].status
+    {
+        state.members[id].age = state.members[id].age + 1u32
+        return
+    }
+    state.groups[gi].updates = state.groups[gi].updates + 1u32
+    let elapsed = DT * (state.members[id].age + 1u32).to_f32()
+    state.members[id].age = 0u32
+    state.members[id].target = target
+    state.members[id].tick = tick
+    let tol = if state.members[id].booking.seat != 0u32 { pe_math.f32_min(stop, 0.045f32) } else { stop }
+    if activity == STATUS_MOVING && state.members[id].next == 0u32 && distance <= tol {
+        activity = STATUS_ARRIVED
+    }
+    let should_stop = !walking || activity == STATUS_ARRIVED || distance <= tol
+
+    let medium_current = state.groups[gi].current
+    if volume && water_on && water_current_w > 0.0f32 {
+        if water is .Some(wf) {
+            let p_vec = pe_math.Vec3.from_array(state.members[id].pos)
+            if pe_plugin.WaterField.sample(wf, p_vec, seconds) is .Some(sample) {
+                if state.members[id].pos[1u64] <= sample.height {
+                    medium_current = v_add(medium_current, v_mul(sample.velocity.to_array(), water_current_w))
+                }
+            }
+        }
+    }
+
+    let requested = ZERO
+    if !should_stop && state.groups[gi].paused == 0u32 {
+        let target_speed = pe_math.f32_min(
+            pe_math.f32_min(speed, distance / DT),
+            sqrt_f32(2.0f32 * acceleration * pe_math.f32_max(distance - tol * 0.65f32, 0.0f32)),
+        )
+        let intended = v_mul(v_unit_with_len(d, distance), target_speed)
+        if activity == STATUS_MOVING && state.members[id].booking.point == 0u32 {
+            intended = steer_interests_fields(
+                state.grid, state.members[id].pos,
+                state.groups[gi].seek, state.groups[gi].follow, state.groups[gi].interest,
+                state.groups[gi].influences, state.groups[gi].distances, speed, volume,
+                state.groups[gi].seed, id, intended, tick,
+            )
+        }
+        let has_current = medium_current[0u64] != 0.0f32 || medium_current[1u64] != 0.0f32 || medium_current[2u64] != 0.0f32
+        intended = if has_current {
+            v_add(v_limit(v_sub(intended, medium_current), speed), medium_current)
+        } else {
+            v_limit(intended, speed)
+        }
+        let controller_wish = physical(intended, volume)
+        if v_dot(controller_wish, state.members[id].wish) < -0.35f32 * speed * speed {
+            state.members[id].reversals = if u32_sat_sub(tick, state.members[id].reversed) > 120u32 {
+                1u32
+            } else {
+                state.members[id].reversals + 1u32
+            }
+            state.members[id].reversed = tick
+        }
+        state.members[id].wish = controller_wish
+
+        let radii = state.groups[gi].radii
+        let weights = state.groups[gi].weights
+        let overlap = state.groups[gi].overlap
+        let soft = state.groups[gi].soft
+        let (social, c1) = steer_collective_fields(
+            state.grid, id, state.members[id].near, state.members[id].conflicts,
+            radii, weights, speed, volume, mut overlap, mut soft, controller_wish,
+        )
+        state.groups[gi].overlap = overlap
+        state.groups[gi].soft = soft
+        let walls = ZERO
+        if !state.grid.walls.is_empty() {
+            let (w_adj, hit2, c2) = steer_boundaries_fields(
+                state.grid, state.members[id].pos, state.members[id].radius, state.members[id].facing,
+                state.members[id].hit, c1, radii[0u64], radii[2u64], speed, volume, gate_id, controller_wish,
+            )
+            walls = w_adj
+            state.members[id].hit = hit2
+            state.members[id].conflicts = c2
+        } else {
+            state.members[id].conflicts = c1
+        }
+        requested = v_add(controller_wish, v_add(social, walls))
+        requested = if has_current {
+            v_add(v_limit(v_sub(requested, medium_current), speed), medium_current)
+        } else {
+            v_limit(requested, speed)
+        }
+
+        if (nav_on && nav is .Some(_)) || (water_on && water is .Some(_)) {
+            let g_copy = state.groups[gi]
+            let (adj_req, c3) = service_avoidance<G, N, W>(
+                state.members[id].pos, state.members[id].radius, state.members[id].half,
+                state.members[id].conflicts, g_copy, requested, nav_on, water_on, nav, water, terrain, seconds, wade_depth,
+            )
+            requested = adj_req
+            state.members[id].conflicts = c3
+        }
+    } else {
+        state.members[id].wish = ZERO
+    }
+
+    let deliberate = activity == STATUS_YIELDING
+        || activity == STATUS_QUEUED
+        || activity == STATUS_CLOSED
+        || activity == STATUS_OCCUPIED
+        || activity == STATUS_ASSIGNED
+        || activity == STATUS_PLANNING
+        || activity == STATUS_INVALIDATED
+    if !deliberate && is_active_status(activity) && state.members[id].remaining > tol {
+        if u32_sat_sub(tick, state.members[id].sample) >= 60u32 {
+            state.members[id].progress = state.members[id].last_remaining - state.members[id].remaining
+            state.members[id].last_remaining = state.members[id].remaining
+            state.members[id].sample = tick
+            if state.members[id].progress < 0.035f32 {
+                state.members[id].stall = state.members[id].stall + 60u32
+            } else {
+                state.members[id].stall = 0u32
+            }
+        }
+        if state.members[id].stall >= 180u32 {
+            activity = STATUS_STUCK
+        } else if state.members[id].stall >= 60u32 {
+            let sign = if (id + state.groups[gi].seed.to_u64()) % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+            let strength = if state.members[id].stall >= 120u32 { 0.6f32 } else { 0.24f32 }
+            requested = v_add(v_mul(requested, 0.5f32), v_mul(side(state.members[id].facing), sign * strength * speed))
+            activity = STATUS_YIELDING
+        }
+        if state.members[id].reversals >= 3u32 && u32_sat_sub(tick, state.members[id].reversed) < 60u32 {
+            activity = STATUS_REVERSAL
+        }
+    } else {
+        state.members[id].last_remaining = state.members[id].remaining
+        state.members[id].sample = tick
+        state.members[id].stall = 0u32
+    }
+    if state.members[id].last_remaining == 0.0f32 {
+        state.members[id].last_remaining = state.members[id].remaining
+    }
+
+    let previous = physical(
+        if state.members[id].body_kind == 2u32 { state.members[id].request } else { state.grid.agents[id].vel },
+        volume,
+    )
+    if volume {
+        let bounds = state.groups[gi].bounds
+        let lo = pe_math.f32_min(bounds[0u64] - state.members[id].pos[1u64], 0.0f32)
+        let hi = pe_math.f32_max(bounds[1u64] - state.members[id].pos[1u64], 0.0f32)
+        requested[1u64] = pe_math.f32_clamp(
+            requested[1u64],
+            -sqrt_f32(-2.0f32 * acceleration * lo),
+            sqrt_f32(2.0f32 * acceleration * hi),
+        )
+    }
+    let next = v_add(previous, v_limit(v_sub(physical(requested, volume), previous), acceleration * elapsed))
+    if activity == STATUS_INVALIDATED || activity == STATUS_UNREACHABLE {
+        next = ZERO
+    }
+    if volume {
+        let bounds = state.groups[gi].bounds
+        let lo_v = pe_math.f32_min(bounds[0u64] - state.members[id].pos[1u64], 0.0f32) / DT
+        let hi_v = pe_math.f32_max(bounds[1u64] - state.members[id].pos[1u64], 0.0f32) / DT
+        next[1u64] = pe_math.f32_clamp(next[1u64], lo_v, hi_v)
+    }
+    let facing_target = if state.members[id].booking.seat != 0u32 && state.members[id].next == 0u32 && distance < 0.24f32 {
+        service_face(state, id)
+    } else {
+        next
+    }
+    let flen = v_length(facing_target)
+    if flen > 0.025f32 {
+        state.members[id].facing = steer_turn(state.members[id].facing, v_unit_with_len(facing_target, flen), turn_rate * elapsed)
+    }
+    state.members[id].request = canon_v3(next)
+    state.members[id].correction = canon_v3(v_sub(next, state.members[id].wish))
+    state.set_member_status(id, activity)
+}
+
+priv fn world_probe_is_safe<O: world.PluginServices>(
+    m_pos: [f32; 3],
+    foot_y: f32,
+    probe_dir: [f32; 3],
+    probe_dist: f32,
+    below: bool,
+    nav_on: bool,
+    water_on: bool,
+    has_nav: bool,
+    has_water: bool,
+    others: O,
+    terrain: world.Terrain,
+    seconds: f32,
+    wade_depth: f32,
+) -> bool {
+    let p = v_add(m_pos, v_mul(probe_dir, probe_dist))
+    let ground_y = if below {
+        foot_y
+    } else {
+        match CrowdGround.ground_y(terrain, p[0u64], p[2u64]) {
+            .Some(gy) => gy
+            .None => foot_y
+        }
+    }
+    if nav_on && has_nav {
+        let from = pe_math.Vec3.new(m_pos[0u64], foot_y, m_pos[2u64])
+        let to = pe_math.Vec3.new(p[0u64], ground_y, p[2u64])
+        match world.PluginServices.floor(others, from, to) {
+            .Some(y) => { ground_y = y }
+            .None => { return false }
+        }
+    }
+    if water_on && has_water {
+        if world.PluginServices.water(others, pe_math.Vec3.new(p[0u64], ground_y, p[2u64]), seconds) is .Some(sample) {
+            if !sample.is_waterfall && (sample.height - ground_y) > wade_depth {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn world_service_avoidance<O: world.PluginServices>(
+    m_pos: [f32; 3],
+    m_radius: f32,
+    m_half: f32,
+    m_conflicts_in: u32,
+    g: Group,
+    requested: [f32; 3],
+    nav_on: bool,
+    water_on: bool,
+    has_nav: bool,
+    has_water: bool,
+    others: O,
+    terrain: world.Terrain,
+    seconds: f32,
+    wade_depth: f32,
+) -> ([f32; 3], u32) {
+    let m_conflicts = m_conflicts_in
+    if g.volume != 0u32 || v_length(flat(requested)) < 0.02f32 {
+        return (requested, m_conflicts)
+    }
+    let speed = v_length(flat(requested))
+    let dir = v_unit(flat(requested))
+    let probe_dist = pe_math.f32_clamp(m_radius + speed * 0.25f32, 0.35f32, 1.5f32)
+    let foot_y = m_pos[1u64] - m_half
+    let below = CrowdGround.is_under(terrain, m_pos, m_half * 0.5f32)
+
+    if world_probe_is_safe<O>(m_pos, foot_y, dir, probe_dist, below, nav_on, water_on, has_nav, has_water, others, terrain, seconds, wade_depth) {
+        return (requested, m_conflicts)
+    }
+    m_conflicts = m_conflicts + 1u32
+    let right = side(dir)
+    let left = v_mul(right, -1.0f32)
+    let diag_r = v_unit(v_add(dir, right))
+    let diag_l = v_unit(v_add(dir, left))
+    let cands: [[f32; 3]; 4] = [diag_r, diag_l, right, left]
+    for ci in 0u64..4u64 {
+        if world_probe_is_safe<O>(m_pos, foot_y, cands[ci], probe_dist, below, nav_on, water_on, has_nav, has_water, others, terrain, seconds, wade_depth) {
+            return (v_mul(cands[ci], speed * 0.8f32), m_conflicts)
+        }
+    }
+    (ZERO, m_conflicts)
+}
+
+@deterministic
+priv fn formation_dest_fast(
+    groups: [Group],
+    gi: u64,
+    gi_u32: u32,
+    personal: u32,
+    m_goal: [f32; 3],
+    slot: u32,
+    offsets: [Offset],
+) -> [f32; 3] {
+    if personal != 0u32 { return m_goal }
+    let shape = groups[gi].shape
+    let goal = groups[gi].goal
+    if shape == 0u32 { return goal }
+    let k = u32_sat_sub(slot, 1u32)
+    let c = u32_max(groups[gi].columns, 1u32)
+    let dx = groups[gi].spacing[0u64]
+    let dz = groups[gi].spacing[1u64]
+    let local_offset = if shape >= 1u32 && shape <= 3u32 {
+        let span = (c - 1u32).to_f32() * 0.5f32
+        [((k % c).to_f32() - span) * dx, 0.0f32, -((k / c).to_f32()) * dz]
+    } else if shape == 4u32 || shape == 5u32 {
+        let n = u32_max(groups[gi].count, 1u32).to_f32()
+        let angle = if shape == 4u32 {
+            k.to_f32() * pe_math.TAU_F32 / n
+        } else {
+            let denom = pe_math.f32_max(n - 1.0f32, 1.0f32)
+            groups[gi].arc * (k.to_f32() / denom - 0.5f32)
+        }
+        let rad = groups[gi].radius
+        [sin_f32(angle) * rad, 0.0f32, cos_f32(angle) * rad]
+    } else if shape == 6u32 {
+        let d = ((k + 1u32) / 2u32).to_f32()
+        [if k % 2u32 == 0u32 { d * dx } else { -d * dx }, 0.0f32, -d * dz]
+    } else if shape == 7u32 {
+        let n = u32_max(groups[gi].count, 1u32).to_f32()
+        let angle = k.to_f32() * 2.399_963_1f32 + noise(groups[gi].seed) * pe_math.TAU_F32
+        let d = sqrt_f32(k.to_f32() / n) * groups[gi].radius
+        [sin_f32(angle) * d, 0.0f32, cos_f32(angle) * d]
+    } else {
+        let found = ZERO
+        for i in 0u64..offsets.len() {
+            if offsets[i].group == gi_u32 && offsets[i].slot == slot {
+                found = offsets[i].point
+                break
+            }
+        }
+        found
+    }
+    v_add(goal, local(local_offset, groups[gi].heading))
+}

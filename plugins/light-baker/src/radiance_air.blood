@@ -1,0 +1,547 @@
+/// The light of air probes and reflection cubes.
+namespace pe_light_baker
+
+// ============================================================================
+// 3D Air Probe Grid Planning & Baking (`air.rs` 1:1)
+// ============================================================================
+
+pub const AIR_MOST_PROBES: u64 = 32_768u64 // 1 << 15
+pub const AIR_HEADROOM: f32 = 2.2f32
+pub const AIR_ASIDE: f32 = 0.45f32
+pub const AIR_REACH: f32 = 1.5f32
+pub const AIR_LOOK_RAYS: u32 = 64u32
+
+/// Plans the 3D air probe grid filling `[lo, hi]` (`air.rs::fill` 1:1).
+@deterministic
+pub fn fill_air_grid(lo: pe_math.Vec3, hi: pe_math.Vec3, spacing_in: f32) -> Air {
+    let size = hi.sub(lo).max(pe_math.Vec3.splat(0.1f32))
+    let sp = pe_math.f32_max(spacing_in, 0.1f32)
+    loop {
+        let cx = pe_math.f32_max(std.f32.ceil(size.x / sp), 1.0f32)
+        let cy = pe_math.f32_max(std.f32.ceil(size.y / sp), 1.0f32)
+        let cz = pe_math.f32_max(std.f32.ceil(size.z / sp), 1.0f32)
+        let air = Air {
+            dims: [cx.to_u32() + 1u32, cy.to_u32() + 1u32, cz.to_u32() + 1u32]
+            origin: lo.to_array()
+            step: [size.x / cx, size.y / cy, size.z / cz]
+        }
+        if air.count() <= AIR_MOST_PROBES {
+            return air
+        }
+        sp = sp * 1.05f32
+    }
+}
+
+/// Plans air probes over all lit surfaces plus `AIR_HEADROOM` (`air.rs::plan` 1:1).
+@deterministic
+pub fn plan_air_grid(lit_bounds: [f32; 6], spacing: f32) -> Option<Air> {
+    if !(spacing > 0.0f32) || lit_bounds[0u64] > lit_bounds[3u64] {
+        return .None
+    }
+    let lo = pe_math.Vec3.new(lit_bounds[0u64], lit_bounds[1u64], lit_bounds[2u64])
+    let hi = pe_math.Vec3.new(lit_bounds[3u64], lit_bounds[4u64] + AIR_HEADROOM, lit_bounds[5u64])
+    .Some(fill_air_grid(lo, hi, spacing))
+}
+
+@derive(Copy)
+priv struct ProbeLook {
+    pub buried_share: f32
+    pub min_wall: f32
+}
+
+@deterministic
+priv fn probe_look_spot(bvh: BakeBvh, tris: [BakeTri], mats: [BakeMat], pos: pe_math.Vec3, reach: f32, seed: u32, idx: u32) -> ProbeLook {
+    let buried: f32 = 0.0f32
+    let p_sum = pe_math.Vec3.zero()
+    let m_sum = pe_math.Vec3.zero()
+    let p_wt = pe_math.Vec3.splat(1.0e-5f32)
+    let m_wt = pe_math.Vec3.splat(1.0e-5f32)
+    let pseed = pt_hash(idx ^ pt_hash(seed ^ 0x5bd1_e995u32))
+
+    for s in 0u32..AIR_LOOK_RAYS {
+        let r = pt_sobol_pair(s, pseed, 1u32)
+        let d = uniform_sphere(r[0u64], r[1u64])
+        let hit = trace_closest_bvh(bvh, tris, pos, d, 1.0e-4f32, reach)
+        let is_buried = false
+        let dist = reach
+        if hit.hit {
+            let tri = tris[hit.tri_idx.to_u64()]
+            let mat = mats[tri.mat_idx.to_u64()]
+            dist = hit.t
+            if !mat.is_glass && d.dot(tri.geo_n) > 0.0f32 {
+                is_buried = true
+                buried += 1.0f32
+            }
+        }
+        let far = (if is_buried { 0.2f32 } else { 1.0f32 }) * pe_math.f32_min(dist, reach)
+        let k2 = pe_math.Vec3.new(d.x * d.x, d.y * d.y, d.z * d.z)
+        let cube = pe_math.Vec3.new(k2.x * k2.x * k2.x, k2.y * k2.y * k2.y, k2.z * k2.z * k2.z)
+        let ah = pe_math.Vec3.new(
+            if d.x > 0.0f32 { cube.x } else { 0.0f32 },
+            if d.y > 0.0f32 { cube.y } else { 0.0f32 },
+            if d.z > 0.0f32 { cube.z } else { 0.0f32 },
+        )
+        let bk = cube.sub(ah)
+        p_sum = p_sum.add(ah.scale(far))
+        m_sum = m_sum.add(bk.scale(far))
+        p_wt = p_wt.add(ah)
+        m_wt = m_wt.add(bk)
+    }
+    let plus = pe_math.Vec3.new(p_sum.x / p_wt.x, p_sum.y / p_wt.y, p_sum.z / p_wt.z)
+    let minus = pe_math.Vec3.new(m_sum.x / m_wt.x, m_sum.y / m_wt.y, m_sum.z / m_wt.z)
+    let mn = plus.min(minus)
+    ProbeLook {
+        buried_share: buried / AIR_LOOK_RAYS.to_f32()
+        min_wall: pe_math.f32_min(pe_math.f32_min(mn.x, mn.y), mn.z)
+    }
+}
+
+@derive(Copy)
+priv struct BakedProbeOut {
+    pub words: [u32; 16]
+    pub valid: bool
+    pub moved: bool
+}
+
+/// Traces and packs one air probe (7-offset settlement + sphere path tracing + 6-axis distances,
+/// matching `air.rs::pack` and `path_bake.wgsl::path_air` 1:1).
+@deterministic
+priv fn bake_one_air_probe(
+    scene: BakeScene,
+    air: Air,
+    probe_idx: u64,
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    seed: u32,
+) -> BakedProbeOut {
+    let base_pos = pe_math.Vec3.from_array(air.place(probe_idx))
+    let step = pe_math.Vec3.from_array(air.step)
+    let max_step = pe_math.f32_max(pe_math.f32_max(step.x, step.y), step.z)
+    let min_step = pe_math.f32_min(pe_math.f32_min(step.x, step.y), step.z)
+    let reach = AIR_REACH * max_step
+    let least = 0.1f32 * min_step
+
+    let sides: [pe_math.Vec3; 7] = [
+        pe_math.Vec3.zero(),
+        pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y().neg(),
+        pe_math.Vec3.unit_x(), pe_math.Vec3.unit_x().neg(),
+        pe_math.Vec3.unit_z(), pe_math.Vec3.unit_z().neg(),
+    ]
+
+    let best_pick: u64 = 0u64
+    let best_buried: f32 = 2.0f32
+    let best_wall: f32 = -1.0f32
+    let chosen_pos = base_pos
+
+    for si in 0u64..7u64 {
+        let cand = base_pos.add(sides[si].mul(step).scale(AIR_ASIDE))
+        let lk = probe_look_spot(scene.bvh, scene.tris.view_of(), scene.mats.view_of(), cand, reach, seed, (probe_idx * 7u64 + si).to_u32())
+        if lk.buried_share < 0.02f32 && lk.min_wall > least {
+            best_pick = si
+            best_buried = lk.buried_share
+            chosen_pos = cand
+            break
+        }
+        if lk.buried_share < best_buried || (lk.buried_share == best_buried && lk.min_wall > best_wall) {
+            best_pick = si
+            best_buried = lk.buried_share
+            best_wall = lk.min_wall
+            chosen_pos = cand
+        }
+    }
+
+    let valid = best_buried < 0.25f32
+    let moved = valid && best_pick > 0u64
+
+    // Pass 2: integrate full sphere radiance + 6-axis mean & squared wall distances
+    let n_samp = if samples < 16u32 { 16u32 } else { samples }
+    let pseed = pt_hash(probe_idx.to_u32() ^ pt_hash(seed ^ 0x5bd1_e995u32 ^ 0x1234_5678u32))
+    let sum_l = pe_math.Vec3.zero()
+    let sum_r = pe_math.Vec3.zero()
+    let sum_g = pe_math.Vec3.zero()
+    let sum_b = pe_math.Vec3.zero()
+    let p_d = pe_math.Vec3.zero(); let m_d = pe_math.Vec3.zero()
+    let p_d2 = pe_math.Vec3.zero(); let m_d2 = pe_math.Vec3.zero()
+    let p_wt = pe_math.Vec3.splat(1.0e-5f32); let m_wt = pe_math.Vec3.splat(1.0e-5f32)
+    let high_sum: f32 = 0.0f32
+
+    for s in 0u32..n_samp {
+        let r = pt_sobol_pair(s, pseed, 1u32)
+        let d = uniform_sphere(r[0u64], r[1u64])
+        let res = trace_bake_path(
+            scene.bvh, scene.tris.view_of(), scene.mats.view_of(), scene.lamps.view_of(),
+            scene.env, scene.sky_sh, chosen_pos, d, bounces, s, pseed, 2u32,
+        )
+        let light = if res.buried { pe_math.Vec3.zero() } else { res.radiance }
+        if clamp_max is .Some(cap) {
+            let pk = max_comp3(light)
+            if pk > cap && pk > 1.0e-9f32 { light = light.scale(cap / pk) }
+        }
+        let far = (if res.buried { 0.2f32 } else { 1.0f32 }) * pe_math.f32_min(res.first_t, reach)
+        let k2 = pe_math.Vec3.new(d.x * d.x, d.y * d.y, d.z * d.z)
+        let cube = pe_math.Vec3.new(k2.x * k2.x * k2.x, k2.y * k2.y * k2.y, k2.z * k2.z * k2.z)
+        let ah = pe_math.Vec3.new(
+            if d.x > 0.0f32 { cube.x } else { 0.0f32 },
+            if d.y > 0.0f32 { cube.y } else { 0.0f32 },
+            if d.z > 0.0f32 { cube.z } else { 0.0f32 },
+        )
+        let bk = cube.sub(ah)
+
+        sum_l = sum_l.add(light)
+        sum_r = sum_r.add(d.scale(light.x))
+        sum_g = sum_g.add(d.scale(light.y))
+        sum_b = sum_b.add(d.scale(light.z))
+        p_d = p_d.add(ah.scale(far))
+        m_d = m_d.add(bk.scale(far))
+        p_d2 = p_d2.add(ah.scale(far * far))
+        m_d2 = m_d2.add(bk.scale(far * far))
+        p_wt = p_wt.add(ah)
+        m_wt = m_wt.add(bk)
+        high_sum += field_brightness([light.x, light.y, light.z]) * (1.5f32 * d.y * d.y - 0.5f32)
+    }
+
+    let nf = n_samp.to_f32()
+    let inv_n = 1.0f32 / nf
+    let mean_l = sum_l.scale(inv_n)
+    // PROBE_SLOPE = (1.83, 2.0, 1.83) matching `air.rs::LEAN`
+    let lean = pe_math.Vec3.new(1.83f32, 2.0f32, 1.83f32)
+    let lr = sum_r.mul(lean).scale(inv_n)
+    let lg = sum_g.mul(lean).scale(inv_n)
+    let lb = sum_b.mul(lean).scale(inv_n)
+    let high = (high_sum * inv_n) / pe_math.f32_max(field_brightness([mean_l.x, mean_l.y, mean_l.z]), 1.0e-6f32)
+    let bal_i = std.f32.round(pe_math.f32_clamp(high, -0.5f32, 1.0f32) * 2047.0f32).to_i32()
+    let bal_u = bal_i.to_u32() & 0xfffu32
+    let n_bits = if n_samp < 1023u32 { n_samp } else { 1023u32 }
+    let flags: u32 = (if valid { 1u32 } else { 0u32 }) | (n_bits << 1u32) | (bal_u << 20u32)
+
+    let p1 = pe_math.Vec3.new(p_d.x / p_wt.x, p_d.y / p_wt.y, p_d.z / p_wt.z)
+    let m1 = pe_math.Vec3.new(m_d.x / m_wt.x, m_d.y / m_wt.y, m_d.z / m_wt.z)
+    let p2 = pe_math.Vec3.new(p_d2.x / p_wt.x, p_d2.y / p_wt.y, p_d2.z / p_wt.z)
+    let m2 = pe_math.Vec3.new(m_d2.x / m_wt.x, m_d2.y / m_wt.y, m_d2.z / m_wt.z)
+
+    let clamp_h = |v: f32| -> f32 { pe_math.f32_clamp(v, -65000.0f32, 65000.0f32) }
+    let words: [u32; 16] = [
+        std.f32.to_bits(chosen_pos.x), std.f32.to_bits(chosen_pos.y), std.f32.to_bits(chosen_pos.z), flags,
+        pack_f16x2(clamp_h(mean_l.x), clamp_h(mean_l.y)),
+        pack_f16x2(clamp_h(mean_l.z), clamp_h(lr.z)),
+        pack_f16x2(clamp_h(lr.x), clamp_h(lg.x)),
+        pack_f16x2(clamp_h(lb.x), clamp_h(lg.z)),
+        pack_f16x2(clamp_h(lr.y), clamp_h(lg.y)),
+        pack_f16x2(clamp_h(lb.y), clamp_h(lb.z)),
+        pack_f16x2(clamp_h(p1.x), clamp_h(p1.y)),
+        pack_f16x2(clamp_h(p1.z), clamp_h(m1.x)),
+        pack_f16x2(clamp_h(m1.y), clamp_h(m1.z)),
+        pack_f16x2(clamp_h(p2.x), clamp_h(p2.y)),
+        pack_f16x2(clamp_h(p2.z), clamp_h(m2.x)),
+        pack_f16x2(clamp_h(m2.y), clamp_h(m2.z)),
+    ]
+    BakedProbeOut { words, valid, moved }
+}
+
+pub struct AirBakeResult {
+    pub air: Air
+    pub probes: Vec<u32>
+    pub inside: u64
+    pub moved: u64
+}
+
+/// Air probes integrate over the full sphere (`air.rs::MORE = 4`).
+pub const AIR_MORE_SAMPLES: u32 = 4u32
+
+/// Bakes all air probes in `air` using `SimPool` parallelism (`1T == NT` bit-exact).
+@deterministic
+pub fn bake_air_probes(scene: BakeScene, air: Air, trace: TraceOptions) -> AirBakeResult {
+    let pcount = air.count()
+    let probe_samples = trace.samples * AIR_MORE_SAMPLES
+    let zero = BakedProbeOut { words: [0u32; 16], valid: false, moved: false }
+    let results = Vec.filled<BakedProbeOut>(pcount, zero)
+    let chunk: u64 = 16u64
+    if pcount >= chunk && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<BakedProbeOut>(mut results.items.slice_mut(0u64, pcount), chunk, |ci: u64, mut slot: [BakedProbeOut]| {
+            let base_i = ci * chunk
+            for k in 0u64..slot.len() {
+                slot[k] = bake_one_air_probe(scene, air, base_i + k, probe_samples, trace.bounces, trace.clamp, trace.seed)
+            }
+        })
+    } else {
+        for i in 0u64..pcount {
+            results[i] = bake_one_air_probe(scene, air, i, probe_samples, trace.bounces, trace.clamp, trace.seed)
+        }
+    }
+    let probes = Vec.with_capacity<u32>(pcount * PROBE_WORDS)
+    let inside: u64 = 0u64
+    let moved: u64 = 0u64
+    for i in 0u64..pcount {
+        let r = results[i]
+        if !r.valid { inside += 1u64 }
+        if r.moved { moved += 1u64 }
+        for w in 0u64..PROBE_WORDS { probes.push(r.words[w]) }
+    }
+    AirBakeResult { air, probes: move probes, inside, moved }
+}
+
+/// Evaluates directional irradiance from a packed 16-word `Probe` (`air.rs::pack` layout) along `normal`.
+@deterministic
+pub fn eval_air_probe_packed(words: [u32; 16], normal: pe_math.Vec3) -> pe_math.Vec3 {
+    let w4 = unpack_f16x2(words[4u64])
+    let w5 = unpack_f16x2(words[5u64])
+    let w6 = unpack_f16x2(words[6u64])
+    let w7 = unpack_f16x2(words[7u64])
+    let w8 = unpack_f16x2(words[8u64])
+    let w9 = unpack_f16x2(words[9u64])
+    let mean = pe_math.Vec3.new(w4[0u64], w4[1u64], w5[0u64])
+    let lr = pe_math.Vec3.new(w6[0u64], w8[0u64], w5[1u64])
+    let lg = pe_math.Vec3.new(w6[1u64], w8[1u64], w7[1u64])
+    let lb = pe_math.Vec3.new(w7[0u64], w9[0u64], w9[1u64])
+    let n = normal.normalize_or_zero()
+    let r = pe_math.f32_max(mean.x + lr.dot(n) * 0.5f32, 0.0f32)
+    let g = pe_math.f32_max(mean.y + lg.dot(n) * 0.5f32, 0.0f32)
+    let b = pe_math.f32_max(mean.z + lb.dot(n) * 0.5f32, 0.0f32)
+    pe_math.Vec3.new(r, g, b)
+}
+
+// ============================================================================
+// Reflection Volume Cubemap Baker (`mirror.rs` 1:1)
+// ============================================================================
+
+pub struct MirrorBakeResult {
+    pub mirror: Mirror
+    pub cubes: Vec<u32>
+    pub inside_ids: Vec<str>
+    pub traced_count: u64
+}
+
+@derive(Copy)
+priv struct CubeTexelOut {
+    pub rgb: pe_math.Vec3
+    pub seen: u32
+}
+
+@deterministic
+priv fn trace_cube_texel(scene: BakeScene, origin: pe_math.Vec3, side: u64, texel_i: u64, samples: u32, bounces: u32, clamp_max: Option<f32>, seed: u32, vol_idx: u32) -> CubeTexelOut {
+    let dir = cube_center(side, texel_i)
+    let pseed = pt_hash(texel_i.to_u32() ^ pt_hash(seed ^ vol_idx.wrapping_mul(0x9e37_79b9u32)))
+    let n_samp = if samples < 4u32 { 4u32 } else { samples }
+    let sum = pe_math.Vec3.zero()
+    let seen: u32 = 0u32
+    for s in 0u32..n_samp {
+        let res = trace_bake_path(
+            scene.bvh, scene.tris.view_of(), scene.mats.view_of(), scene.lamps.view_of(),
+            scene.env, scene.sky_sh, origin, dir, bounces, s, pseed, 1u32,
+        )
+        if res.buried { continue }
+        let light = res.radiance
+        if clamp_max is .Some(cap) {
+            let pk = max_comp3(light)
+            if pk > cap && pk > 1.0e-9f32 { light = light.scale(cap / pk) }
+        }
+        sum = sum.add(light)
+        seen += 1u32
+    }
+    let mean = if seen > 0u32 { sum.scale(1.0f32 / seen.to_f32()) } else { pe_math.Vec3.zero() }
+    CubeTexelOut { rgb: mean, seen }
+}
+
+/// Traces and GGX-prefilters all reflection volumes (`mirror.rs` 1:1) with `SimPool` parallelism.
+@deterministic
+pub fn bake_mirror_volumes(
+    scene: BakeScene,
+    move mirror: Mirror,
+    trace: TraceOptions,
+    old_mirror: Option<Mirror>,
+    old_cubes: [u32],
+) -> MirrorBakeResult {
+    let each = mirror.each()
+    let cubes = Vec.with_capacity<u32>(mirror.texels())
+    let inside_ids = Vec.new<str>()
+    let traced_count: u64 = 0u64
+    let side = mirror.side.to_u64()
+    let n_mip0 = 6u64 * side * side
+    let cube_samples = if trace.samples < 16u32 { trace.samples } else { pe_math.f32_min(trace.samples.to_f32(), 64.0f32).to_u32() }
+
+    for vi in 0u64..mirror.captures.len() {
+        let cap_arr = mirror.captures[vi]
+        let origin = pe_math.Vec3.from_array(cap_arr)
+
+        // Check incremental reuse against previous `old_mirror` if capture origin matches
+        let reused = false
+        if old_mirror is .Some(om) {
+            if om.side == mirror.side && om.levels == mirror.levels {
+                let match_k: Option<u64> = .None
+                for k in 0u64..om.captures.len() {
+                    let oc = om.captures[k]
+                    if oc[0u64] == cap_arr[0u64] && oc[1u64] == cap_arr[1u64] && oc[2u64] == cap_arr[2u64] {
+                        match_k = .Some(k); break
+                    }
+                }
+                if match_k is .Some(ok) {
+                    let base = ok * each
+                    if base + each <= old_cubes.len() {
+                        let n_look = n_mip0 / MIRROR_LOOK.to_u64()
+                        let found = Vec.with_capacity<AgainFound>(n_look)
+                        for li in 0u64..n_look {
+                            let ti = li * MIRROR_LOOK.to_u64() + (MIRROR_LOOK / 2u32).to_u64()
+                            let was = unpack_rgb9e5(old_cubes[base + ti])
+                            let tr = trace_cube_texel(scene, origin, side, ti, 8u32, trace.bounces, trace.clamp, trace.seed, vi.to_u32())
+                            let wb = field_brightness(was)
+                            found.push(AgainFound {
+                                at: [(ti % side).to_u32(), (ti / side).to_u32()]
+                                more: [tr.rgb.x - was[0u64], tr.rgb.y - was[1u64], tr.rgb.z - was[2u64]]
+                                was: wb
+                                error: wb * 0.3f32
+                            })
+                        }
+                        let ch = tiles_changed(found.view_of(), [mirror.side, mirror.side * 6u32])
+                        let any_ch = false
+                        for ci in 0u64..ch.len() { if ch[ci] { any_ch = true; break } }
+                        if !any_ch {
+                            for j in 0u64..each { cubes.push(old_cubes[base + j]) }
+                            reused = true
+                        }
+                    }
+                }
+            }
+        }
+        if reused { continue }
+
+        traced_count += 1u64
+        let raw = Vec.filled<CubeTexelOut>(n_mip0, CubeTexelOut { rgb: pe_math.Vec3.zero(), seen: 0u32 })
+        let chunk: u64 = 32u64
+        if n_mip0 >= chunk && std.sync.SimPool.configured_threads() > 1u64 {
+            std.sync.SimPool.par_chunks_mut<CubeTexelOut>(mut raw.items.slice_mut(0u64, n_mip0), chunk, |ci: u64, mut slot: [CubeTexelOut]| {
+                let base_i = ci * chunk
+                for k in 0u64..slot.len() {
+                    slot[k] = trace_cube_texel(scene, origin, side, base_i + k, cube_samples, trace.bounces, trace.clamp, trace.seed, vi.to_u32())
+                }
+            })
+        } else {
+            for i in 0u64..n_mip0 {
+                raw[i] = trace_cube_texel(scene, origin, side, i, cube_samples, trace.bounces, trace.clamp, trace.seed, vi.to_u32())
+            }
+        }
+
+        let seen_total: u64 = 0u64
+        let mip0 = Vec.with_capacity<pe_math.Vec3>(n_mip0)
+        for i in 0u64..n_mip0 {
+            seen_total += raw[i].seen.to_u64()
+            mip0.push(raw[i].rgb)
+        }
+        if seen_total.to_f64() < 0.5 * cube_samples.to_f64() * n_mip0.to_f64() {
+            if vi < scene.reflection_probes.len() {
+                inside_ids.push(scene.reflection_probes[vi].id.clone())
+            }
+        }
+        let pyramid = cube_levels(move mip0, mirror.side, mirror.levels)
+        for i in 0u64..pyramid.len() {
+            let c = pyramid[i]
+            cubes.push(pack_rgb9e5([c.x, c.y, c.z]))
+        }
+    }
+
+    MirrorBakeResult { mirror: move mirror, cubes: move cubes, inside_ids: move inside_ids, traced_count }
+}
+
+// ============================================================================
+// Standalone Chart / Probe Utilities (Backwards-Compatible Public API)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ShL1 {
+    pub c0: pe_math.Vec3
+    pub cx: pe_math.Vec3
+    pub cy: pe_math.Vec3
+    pub cz: pe_math.Vec3
+}
+
+pub fn ShL1.zero() -> ShL1 {
+    ShL1 { c0: pe_math.Vec3.zero(), cx: pe_math.Vec3.zero(), cy: pe_math.Vec3.zero(), cz: pe_math.Vec3.zero() }
+}
+
+@deterministic
+pub fn eval_incoming_radiance(
+    pos: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    env: BakeEnvironment,
+    emitters: [BakeEmitter],
+    bounces: u32,
+) -> pe_math.Vec3 {
+    let rad = if dir.y >= 0.0f32 {
+        env.sky_horizon.lerp(env.sky_zenith, pe_math.f32_clamp(dir.y, 0.0f32, 1.0f32))
+    } else {
+        let bounce_gain = if bounces == 0u32 { 0.0f32 } else { 1.0f32 - 1.0f32 / (bounces.to_f32() + 1.0f32) }
+        env.ground_albedo.scale(bounce_gain * (0.35f32 + 0.65f32 * pe_math.f32_max(env.sun_dir.y, 0.0f32)))
+    }
+    for i in 0u64..emitters.len() {
+        let em = emitters[i]
+        let to_em = em.pos.sub(pos)
+        let d2 = to_em.length_squared()
+        if d2 > 1.0e-4f32 {
+            let ldir = to_em.scale(1.0f32 / std.f32.sqrt(d2))
+            let align = pe_math.f32_max(dir.dot(ldir), 0.0f32)
+            let cone = align * align * align * align
+            let atten = em.power / (4.0f32 * pe_math.PI_F32 * (d2 + 0.25f32))
+            rad = rad.add(em.color.scale(atten * cone))
+        }
+    }
+    rad
+}
+
+@deterministic
+pub fn integrate_air_probe(
+    pos: pe_math.Vec3,
+    valid: bool,
+    wall_dists: [f32; 6],
+    env: BakeEnvironment,
+    emitters: [BakeEmitter],
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    seed: u32,
+    probe_index: u32,
+) -> [u32; 16] {
+    let sh = ShL1.zero()
+    let n = if samples < 4u32 { 4u32 } else { samples }
+    if valid {
+        let inv_n = 1.0f32 / n.to_f32()
+        for s in 0u32..n {
+            let u1 = (s.to_f32() + hash_unit(seed, probe_index, s * 2u32)) * inv_n
+            let u2 = hash_unit(seed ^ 0x9e37_79b9u32, probe_index, s * 2u32 + 1u32)
+            let dir = uniform_sphere(u1, u2)
+            let rad = eval_incoming_radiance(pos, dir, env, emitters, bounces)
+            if clamp_max is .Some(cap) {
+                let pk = max_comp3(rad)
+                if pk > cap && pk > 1.0e-9f32 { rad = rad.scale(cap / pk) }
+            }
+            sh.c0 = sh.c0.add(rad)
+            sh.cx = sh.cx.add(rad.scale(dir.x))
+            sh.cy = sh.cy.add(rad.scale(dir.y))
+            sh.cz = sh.cz.add(rad.scale(dir.z))
+        }
+        sh.c0 = sh.c0.scale(inv_n)
+        sh.cx = sh.cx.scale(inv_n * 3.0f32)
+        sh.cy = sh.cy.scale(inv_n * 3.0f32)
+        sh.cz = sh.cz.scale(inv_n * 3.0f32)
+    }
+    let words: [u32; 16] = [0u32; 16]
+    words[0u64] = std.f32.to_bits(pos.x)
+    words[1u64] = std.f32.to_bits(pos.y)
+    words[2u64] = std.f32.to_bits(pos.z)
+    words[3u64] = if valid { 1u32 } else { 0u32 }
+    words[4u64] = pack_f16x2(sh.c0.x, sh.c0.y)
+    words[5u64] = pack_f16x2(sh.c0.z, sh.cz.x)
+    words[6u64] = pack_f16x2(sh.cx.x, sh.cx.y)
+    words[7u64] = pack_f16x2(sh.cx.z, sh.cz.y)
+    words[8u64] = pack_f16x2(sh.cy.x, sh.cy.y)
+    words[9u64] = pack_f16x2(sh.cy.z, sh.cz.z)
+    words[10u64] = pack_f16x2(wall_dists[0u64], wall_dists[1u64])
+    words[11u64] = pack_f16x2(wall_dists[2u64], wall_dists[3u64])
+    words[12u64] = pack_f16x2(wall_dists[4u64], wall_dists[5u64])
+    words[13u64] = pack_rgb9e5([sh.c0.x, sh.c0.y, sh.c0.z])
+    words
+}
+
+@deterministic
+pub fn eval_probe_sh(words: [u32; 16], normal: pe_math.Vec3) -> pe_math.Vec3 {
+    eval_air_probe_packed(words, normal)
+}

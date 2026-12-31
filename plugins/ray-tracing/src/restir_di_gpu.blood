@@ -1,0 +1,480 @@
+/// The pipelines and buffers of the direct light.
+namespace pe_ray_tracing
+
+// ---------------------------------------------------------------------------
+// `pe-gpu-abi` Compute Pipelines & GPU Resource Lifecycle (Portable + Subgroups)
+// ---------------------------------------------------------------------------
+
+/// Compiled compute pipelines for all 5 entry points in `restir_di.wgsl`.
+pub struct RestirDiPipelines {
+    pub subgroups: bool
+    pub module: pe_gpu_abi.ShaderModule
+    pub initial: pe_gpu_abi.ComputePipeline
+    pub temporal: pe_gpu_abi.ComputePipeline
+    pub spatial: pe_gpu_abi.ComputePipeline
+    pub shade: pe_gpu_abi.ComputePipeline
+    pub volumetric: pe_gpu_abi.ComputePipeline
+}
+
+pub fn RestirDiPipelines.new_with_subgroups(
+    mut d: pe_gpu_abi.GpuDevice,
+    subgroups: bool,
+) -> RestirDiPipelines fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    let src = restir_di_shader_wgsl(subgroups)?
+    let module = d.create_shader_module(if subgroups { "restir_di_subgroups" } else { "restir_di_portable" }, src)?
+    RestirDiPipelines {
+        subgroups
+        module
+        initial: d.create_compute_pipeline(0u32, module, "restir_di_initial", false)?
+        temporal: d.create_compute_pipeline(0u32, module, "restir_di_temporal", false)?
+        spatial: d.create_compute_pipeline(0u32, module, "restir_di_spatial", false)?
+        shade: d.create_compute_pipeline(0u32, module, "restir_di_shade", false)?
+        volumetric: d.create_compute_pipeline(0u32, module, "restir_di_volumetric", false)?
+    }
+}
+
+pub fn RestirDiPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> RestirDiPipelines fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    RestirDiPipelines.new_with_subgroups(mut d, d.has_subgroups())?
+}
+
+pub fn RestirDiPipelines.leave(p: RestirDiPipelines, mut k: pe_render.Keeper) {
+    k.let_go([
+        p.module.lease, p.initial.lease, p.temporal.lease,
+        p.spatial.lease, p.shade.lease, p.volumetric.lease,
+    ])
+}
+
+/// GPU storage & uniform buffers and auto-layout bind groups for all ReSTIR DI compute passes.
+/// Strictly <= 6 storage buffers bound in every compute pass (<= 8 WebGPU portable limit!).
+pub struct RestirDiGpuResources {
+    pub width: u32
+    pub height: u32
+    pub max_lights: u32
+    pub max_nodes: u32
+    pub max_occluders: u32
+    pub froxel_x: u32
+    pub froxel_y: u32
+    pub froxel_z: u32
+    pub params_buf: pe_gpu_abi.Buffer
+    pub camera_buf: pe_gpu_abi.Buffer
+    pub lights_buf: pe_gpu_abi.Buffer
+    pub bvh_buf: pe_gpu_abi.Buffer
+    pub gbuf_a: pe_gpu_abi.Buffer
+    pub gbuf_b: pe_gpu_abi.Buffer
+    pub occluders_buf: pe_gpu_abi.Buffer
+    pub res_a: pe_gpu_abi.Buffer
+    pub res_b: pe_gpu_abi.Buffer
+    pub res_spatial: pe_gpu_abi.Buffer
+    pub radiance_buf: pe_gpu_abi.Buffer
+    pub vol_res_a: pe_gpu_abi.Buffer
+    pub vol_res_b: pe_gpu_abi.Buffer
+    pub vol_out_buf: pe_gpu_abi.Buffer
+    pub use_scene_bvh: bool
+    pub hwrt_tlas_id: u32
+    pub use_hwrt_tlas: bool
+    // Ping-pong bind groups (slot 0: curr=A, prev=B; slot 1: curr=B, prev=A)
+    pub init_bg_0: pe_gpu_abi.BindGroup
+    pub init_bg_1: pe_gpu_abi.BindGroup
+    pub temp_bg_0: pe_gpu_abi.BindGroup
+    pub temp_bg_1: pe_gpu_abi.BindGroup
+    pub spat_bg_0: pe_gpu_abi.BindGroup
+    pub spat_bg_1: pe_gpu_abi.BindGroup
+    pub shade_bg_0: pe_gpu_abi.BindGroup
+    pub shade_bg_1: pe_gpu_abi.BindGroup
+    pub vol_bg_0: pe_gpu_abi.BindGroup
+    pub vol_bg_1: pe_gpu_abi.BindGroup
+}
+
+pub fn RestirDiGpuResources.new(
+    mut k: pe_render.Keeper,
+    pipes: view RestirDiPipelines,
+    width: u32,
+    height: u32,
+    max_lights: u32,
+    max_occluders: u32,
+    froxel_x: u32,
+    froxel_y: u32,
+    froxel_z: u32,
+) -> RestirDiGpuResources fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(width, 1u32)
+    let h = std.num.max<u32>(height, 1u32)
+    let px_count = (w * h).to_u64()
+    let l_cap = std.num.clamp<u32>(max_lights, 1u32, RESTIR_MAX_LIGHTS)
+    let n_cap = std.num.max<u32>(l_cap * 2u32, 16u32)
+    let o_cap = std.num.max<u32>(max_occluders, 1u32)
+    let fx = std.num.max<u32>(froxel_x, 1u32)
+    let fy = std.num.max<u32>(froxel_y, 1u32)
+    let fz = std.num.max<u32>(froxel_z, 1u32)
+    let vol_cells = (fx * fy * fz).to_u64()
+
+    let params_buf = k.buffer(.Rest, "restir params", std.GpuLayout.gpu_size<RestirParamsGpu>(), gpu.BUF_UNIFORM)?
+    let camera_buf = k.buffer(.Rest, "restir camera", std.GpuLayout.gpu_size<RestirCameraGpu>(), gpu.BUF_UNIFORM)?
+    let lights_buf = k.buffer(.Rest, "restir lights", l_cap.to_u64() * std.GpuLayout.gpu_size<RestirLight>(), gpu.BUF_STORAGE)?
+    let bvh_buf = k.buffer(.Rest, "restir bvh", n_cap.to_u64() * std.GpuLayout.gpu_size<RestirLightNode>(), gpu.BUF_STORAGE)?
+    let gbuf_a = k.buffer(.Rest, "restir gbuf a", px_count * std.GpuLayout.gpu_size<RestirSurface>(), gpu.BUF_STORAGE)?
+    let gbuf_b = k.buffer(.Rest, "restir gbuf b", px_count * std.GpuLayout.gpu_size<RestirSurface>(), gpu.BUF_STORAGE)?
+    let occluders_buf = k.buffer(.Rest, "restir occluders", o_cap.to_u64() * std.GpuLayout.gpu_size<RestirOccluder>(), gpu.BUF_STORAGE)?
+    let res_a = k.buffer(.Rest, "restir res a", px_count * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let res_b = k.buffer(.Rest, "restir res b", px_count * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let res_spatial = k.buffer(.Rest, "restir res spatial", px_count * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let radiance_buf = k.buffer(.Rest, "restir radiance out", px_count * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let vol_res_a = k.buffer(.Rest, "restir vol res a", vol_cells * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let vol_res_b = k.buffer(.Rest, "restir vol res b", vol_cells * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let vol_out_buf = k.buffer(.Rest, "restir vol out", vol_cells * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    // Pass 1 bind groups: write initial reservoirs into ping-pong `res_a`/`res_b` (5 storage buffers <= 8)
+    let init_bg_0 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(3u32, bvh_buf),
+        whole(4u32, gbuf_a), whole(6u32, occluders_buf), whole(8u32, res_a),
+    ])?
+    let init_bg_1 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(3u32, bvh_buf),
+        whole(4u32, gbuf_b), whole(6u32, occluders_buf), whole(8u32, res_b),
+    ])?
+
+    // Pass 2 bind groups: merge prev temporal (`res_b`/`res_a`) + init (`res_a`/`res_b`) in-place (5 storage buffers <= 8)
+    let temp_bg_0 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_a),
+        whole(5u32, gbuf_b), whole(7u32, res_b), whole(8u32, res_a),
+    ])?
+    let temp_bg_1 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_b),
+        whole(5u32, gbuf_a), whole(7u32, res_a), whole(8u32, res_b),
+    ])?
+
+    // Pass 3 bind groups: unbiased spatial reuse `res_a`/`res_b` -> `res_spatial` + `radiance_buf` (6 storage buffers <= 8)
+    let spat_bg_0 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_a),
+        whole(6u32, occluders_buf), whole(7u32, res_a), whole(8u32, res_spatial),
+        whole(9u32, radiance_buf),
+    ])?
+    let spat_bg_1 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_b),
+        whole(6u32, occluders_buf), whole(7u32, res_b), whole(8u32, res_spatial),
+        whole(9u32, radiance_buf),
+    ])?
+
+    // Shade pass bind groups (5 storage buffers <= 8)
+    let shade_bg_0 = k.dev.create_bind_group(pipes.shade.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_a),
+        whole(6u32, occluders_buf), whole(7u32, res_spatial), whole(9u32, radiance_buf),
+    ])?
+    let shade_bg_1 = k.dev.create_bind_group(pipes.shade.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_b),
+        whole(6u32, occluders_buf), whole(7u32, res_spatial), whole(9u32, radiance_buf),
+    ])?
+
+    // Pass 4 volumetric froxel bind groups (6 storage buffers <= 8)
+    let vol_bg_0 = k.dev.create_bind_group(pipes.volumetric.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, camera_buf), whole(2u32, lights_buf),
+        whole(3u32, bvh_buf), whole(6u32, occluders_buf), whole(7u32, vol_res_b),
+        whole(8u32, vol_res_a), whole(9u32, vol_out_buf),
+    ])?
+    let vol_bg_1 = k.dev.create_bind_group(pipes.volumetric.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, camera_buf), whole(2u32, lights_buf),
+        whole(3u32, bvh_buf), whole(6u32, occluders_buf), whole(7u32, vol_res_a),
+        whole(8u32, vol_res_b), whole(9u32, vol_out_buf),
+    ])?
+
+    RestirDiGpuResources {
+        width: w, height: h, max_lights: l_cap, max_nodes: n_cap, max_occluders: o_cap
+        froxel_x: fx, froxel_y: fy, froxel_z: fz
+        params_buf, camera_buf, lights_buf, bvh_buf, gbuf_a, gbuf_b, occluders_buf
+        res_a, res_b, res_spatial, radiance_buf, vol_res_a, vol_res_b, vol_out_buf
+        use_scene_bvh: false, hwrt_tlas_id: 0u32, use_hwrt_tlas: false
+        init_bg_0, init_bg_1, temp_bg_0, temp_bg_1, spat_bg_0, spat_bg_1
+        shade_bg_0, shade_bg_1, vol_bg_0, vol_bg_1
+    }
+}
+
+/// Uploads parameters, camera, Light BVH, lights, current G-buffer, and occluders for ping-pong `slot` (0 or 1).
+pub fn RestirDiGpuResources.upload_frame(
+    res: view RestirDiGpuResources,
+    mut d: pe_gpu_abi.GpuDevice,
+    params: RestirParamsGpu,
+    camera: RestirCameraGpu,
+    bvh: view RestirLightBvh,
+    gbuf: [RestirSurface],
+    occluders: [RestirOccluder],
+    slot: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let p_bytes = std.pod.to_bytes<RestirParamsGpu>(params)
+    let c_bytes = std.pod.to_bytes<RestirCameraGpu>(camera)
+    d.queue_write_buffer(res.params_buf, 0u32, p_bytes.view_of())?
+    d.queue_write_buffer(res.camera_buf, 0u32, c_bytes.view_of())?
+    if !bvh.lights.is_empty() {
+        let l_bytes = std.pod.slice_to_bytes<RestirLight>(bvh.lights.view_of())
+        d.queue_write_buffer(res.lights_buf, 0u32, l_bytes.view_of())?
+    }
+    if !bvh.nodes.is_empty() {
+        let n_bytes = std.pod.slice_to_bytes<RestirLightNode>(bvh.nodes.view_of())
+        d.queue_write_buffer(res.bvh_buf, 0u32, n_bytes.view_of())?
+    }
+    if !gbuf.is_empty() {
+        let g_bytes = std.pod.slice_to_bytes<RestirSurface>(gbuf)
+        let target_g = if (slot & 1u32) == 0u32 { res.gbuf_a } else { res.gbuf_b }
+        d.queue_write_buffer(target_g, 0u32, g_bytes.view_of())?
+    }
+    if !occluders.is_empty() {
+        let o_bytes = std.pod.slice_to_bytes<RestirOccluder>(occluders)
+        d.queue_write_buffer(res.occluders_buf, 0u32, o_bytes.view_of())?
+    }
+}
+
+/// Encodes Pass 1 (`restir_di_initial`) + Pass 2 (`restir_di_temporal`) + Pass 3 (`restir_di_spatial`).
+pub fn RestirDiGpuResources.record_surface_passes(
+    res: view RestirDiGpuResources,
+    pipes: view RestirDiPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    slot: u32,
+    include_shade: bool,
+) {
+    let gx = (res.width + 7u32) / 8u32
+    let gy = (res.height + 7u32) / 8u32
+    let s0 = (slot & 1u32) == 0u32
+
+    e.begin_wide_compute("restir_di_initial", .None)
+    e.set_compute_pipeline(pipes.initial)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.init_bg_0 } else { res.init_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    e.begin_wide_compute("restir_di_temporal", .None)
+    e.set_compute_pipeline(pipes.temporal)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.temp_bg_0 } else { res.temp_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    e.begin_wide_compute("restir_di_spatial", .None)
+    e.set_compute_pipeline(pipes.spatial)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.spat_bg_0 } else { res.spat_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    if include_shade {
+        e.begin_wide_compute("restir_di_shade", .None)
+        e.set_compute_pipeline(pipes.shade)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.shade_bg_0 } else { res.shade_bg_1 }, [])
+        e.dispatch_workgroups(gx, gy, 1u32)
+        e.end_compute_pass()
+    }
+}
+
+/// Encodes Pass 4 (`restir_di_volumetric`) over the 3D froxel grid.
+pub fn RestirDiGpuResources.record_volumetric_pass(
+    res: view RestirDiGpuResources,
+    pipes: view RestirDiPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    slot: u32,
+) {
+    let s0 = (slot & 1u32) == 0u32
+    e.begin_wide_compute("restir_di_volumetric", .None)
+    e.set_compute_pipeline(pipes.volumetric)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.vol_bg_0 } else { res.vol_bg_1 }, [])
+    e.dispatch_workgroups((res.froxel_x + 3u32) / 4u32, (res.froxel_y + 3u32) / 4u32, (res.froxel_z + 3u32) / 4u32)
+    e.end_compute_pass()
+}
+
+/// Builds a `RestirParamsGpu` uniform block matching `RestirDiConfig` and active scene counts.
+pub fn restir_make_params(
+    width: u32,
+    height: u32,
+    bvh: view RestirLightBvh,
+    occluder_count: u32,
+    froxel_dims: [u32; 3],
+    eye: pe_math.Vec3,
+    cfg: RestirDiConfig,
+    frame_idx: u32,
+    temporal_reset: bool,
+    write_radiance: bool,
+) -> RestirParamsGpu {
+    let pflags = (if cfg.unbiased_vis_mis { RESTIR_PFLAG_UNBIASED_VIS_MIS } else { 0u32 })
+        | (if write_radiance { RESTIR_PFLAG_WRITE_RADIANCE } else { 0u32 })
+        | (if temporal_reset { RESTIR_PFLAG_TEMPORAL_RESET } else { 0u32 })
+        | (if cfg.use_shadow_rays { RESTIR_PFLAG_USE_SHADOW_RAYS } else { 0u32 })
+    let packed_f = (pflags & 0xffffu32) | ((occluder_count & 0xffffu32) << 16u32)
+    RestirParamsGpu {
+        screen_dims: u32x4(width, height, bvh.lights.len().to_u32(), bvh.nodes.len().to_u32())
+        frame_cfg: u32x4(
+            frame_idx,
+            std.num.max<u32>(cfg.m_init, 1u32),
+            std.num.clamp<u32>(cfg.m_max_temporal, 1u32, RESTIR_MAX_TEMPORAL_M),
+            std.num.min<u32>(cfg.spatial_neighbors, 6u32),
+        )
+        froxel_dims: u32x4(froxel_dims[0u64], froxel_dims[1u64], froxel_dims[2u64], packed_f)
+        camera_pos_radius: f32x4(eye.x, eye.y, eye.z, cfg.spatial_radius_px)
+        froxel_range_g: f32x4(cfg.froxel_near_m, cfg.froxel_far_m, cfg.phase_g, cfg.sigma_t)
+        thresholds: f32x4(cfg.normal_dot_min, cfg.depth_rel_max, cfg.jacobian_max, 1.0f32)
+    }
+}
+
+/// Builds a `RestirCameraGpu` uniform block for volumetric froxel world reconstruction.
+pub fn restir_make_camera(
+    inv_clip: pe_math.Mat4,
+    fwd: pe_math.Vec3,
+    right: pe_math.Vec3,
+    tan_half_y: f32,
+    aspect: f32,
+) -> RestirCameraGpu {
+    let f = fwd.normalize()
+    let r = right.normalize()
+    RestirCameraGpu {
+        inv_clip: pe_render.Mat4Gpu.from_mat4(inv_clip)
+        cam_forward_tan: f32x4(f.x, f.y, f.z, tan_half_y)
+        cam_right_aspect: f32x4(r.x, r.y, r.z, aspect)
+    }
+}
+
+priv fn RestirDiGpuResources.rebuild_occ_bgs(
+    mut res: RestirDiGpuResources,
+    mut k: pe_render.Keeper,
+    pipes: view RestirDiPipelines,
+    tlas_id: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let occ_entry = if tlas_id != 0u32 {
+        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_TLAS, res_id: tlas_id, offset: 0u32, size: 0u32 }
+    } else {
+        whole(6u32, res.occluders_buf)
+    }
+    let old = [
+        res.init_bg_0.lease, res.init_bg_1.lease,
+        res.spat_bg_0.lease, res.spat_bg_1.lease,
+        res.shade_bg_0.lease, res.shade_bg_1.lease,
+        res.vol_bg_0.lease, res.vol_bg_1.lease,
+    ]
+    res.init_bg_0 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(2u32, res.lights_buf), whole(3u32, res.bvh_buf),
+        whole(4u32, res.gbuf_a), occ_entry, whole(8u32, res.res_a),
+    ])?
+    res.init_bg_1 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(2u32, res.lights_buf), whole(3u32, res.bvh_buf),
+        whole(4u32, res.gbuf_b), occ_entry, whole(8u32, res.res_b),
+    ])?
+    res.spat_bg_0 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(2u32, res.lights_buf), whole(4u32, res.gbuf_a),
+        occ_entry, whole(7u32, res.res_a), whole(8u32, res.res_spatial),
+        whole(9u32, res.radiance_buf),
+    ])?
+    res.spat_bg_1 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(2u32, res.lights_buf), whole(4u32, res.gbuf_b),
+        occ_entry, whole(7u32, res.res_b), whole(8u32, res.res_spatial),
+        whole(9u32, res.radiance_buf),
+    ])?
+    res.shade_bg_0 = k.dev.create_bind_group(pipes.shade.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(2u32, res.lights_buf), whole(4u32, res.gbuf_a),
+        occ_entry, whole(7u32, res.res_spatial), whole(9u32, res.radiance_buf),
+    ])?
+    res.shade_bg_1 = k.dev.create_bind_group(pipes.shade.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(2u32, res.lights_buf), whole(4u32, res.gbuf_b),
+        occ_entry, whole(7u32, res.res_spatial), whole(9u32, res.radiance_buf),
+    ])?
+    res.vol_bg_0 = k.dev.create_bind_group(pipes.volumetric.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.camera_buf), whole(2u32, res.lights_buf),
+        whole(3u32, res.bvh_buf), occ_entry, whole(7u32, res.vol_res_b),
+        whole(8u32, res.vol_res_a), whole(9u32, res.vol_out_buf),
+    ])?
+    res.vol_bg_1 = k.dev.create_bind_group(pipes.volumetric.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.camera_buf), whole(2u32, res.lights_buf),
+        whole(3u32, res.bvh_buf), occ_entry, whole(7u32, res.vol_res_a),
+        whole(8u32, res.vol_res_b), whole(9u32, res.vol_out_buf),
+    ])?
+    k.let_go(old)
+}
+
+/// Binds a live `HwrtTlasManager.tlas` (`RES_TLAS`) directly at `@binding(6)` as the live hardware
+/// shadow ray visibility backend (falling back to software BVH2 `occluders_buf` when `.None`).
+pub fn RestirDiGpuResources.bind_hwrt_tlas(
+    mut res: RestirDiGpuResources,
+    mut k: pe_render.Keeper,
+    pipes: view RestirDiPipelines,
+    tlas: Option<pe_gpu_abi.Tlas>,
+) fails { pe_gpu_abi.AbiError } {
+    let want_id = match tlas {
+        .Some(tl) => tl.id
+        .None => 0u32
+    }
+    if res.hwrt_tlas_id == want_id && res.use_hwrt_tlas == (want_id != 0u32) {
+        return
+    }
+    res.rebuild_occ_bgs(mut k, pipes, want_id)?
+    res.hwrt_tlas_id = want_id
+    res.use_hwrt_tlas = want_id != 0u32
+}
+
+/// Packs a real-scene triangle BVH2 (`GiPtBvh`) directly into `res.occluders_buf` (`@binding(6)`),
+/// keeping module-wide storage buffer count strictly at 8 (<= 6 per pass!).
+pub fn RestirDiGpuResources.update_scene_bvh(
+    mut res: RestirDiGpuResources,
+    mut k: pe_render.Keeper,
+    pipes: view RestirDiPipelines,
+    bvh: view pe_render.GiPtBvh,
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    if bvh.tris.is_empty() || bvh.nodes.is_empty() {
+        res.use_scene_bvh = false
+        return
+    }
+    let n_nodes = bvh.nodes.len().to_u32()
+    let n_tris = bvh.tris.len().to_u32()
+    let nodes_off = 1u32
+    let tris_off = 1u32 + n_nodes
+    let total_elems = tris_off + n_tris * 2u32
+    if total_elems > res.max_occluders {
+        let new_cap = std.num.max(total_elems, res.max_occluders * 2u32)
+        let nb = k.buffer(.Rest, "restir occluders", new_cap.to_u64() * std.GpuLayout.gpu_size<RestirOccluder>(), gpu.BUF_STORAGE)?
+        k.release_buffer(.Rest, res.occluders_buf)
+        res.occluders_buf = nb
+        res.max_occluders = new_cap
+        if !res.use_hwrt_tlas {
+            res.rebuild_occ_bgs(mut k, pipes, 0u32)?
+        }
+    }
+    let packed = Vec.with_capacity<RestirOccluder>(total_elems.to_u64())
+    packed.push(RestirOccluder {
+        bmin_pad: f32x4(
+            std.f32.from_bits(n_nodes),
+            std.f32.from_bits(n_tris),
+            std.f32.from_bits(nodes_off),
+            std.f32.from_bits(tris_off),
+        )
+        bmax_flags: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    })
+    let nodes: view Vec<pe_render.GiPtBvhNodeGpu> = bvh.nodes
+    for i in 0u64..nodes.len() {
+        let nd = nodes[i]
+        packed.push(RestirOccluder { bmin_pad: nd.bmin_left, bmax_flags: nd.bmax_right })
+    }
+    let tris: view Vec<pe_render.GiPtTriangleGpu> = bvh.tris
+    for i in 0u64..tris.len() {
+        let tr = tris[i]
+        packed.push(RestirOccluder { bmin_pad: tr.v0_mat, bmax_flags: tr.e1_area })
+        packed.push(RestirOccluder { bmin_pad: tr.e2_pad, bmax_flags: tr.n_flags })
+    }
+    let p_bytes = std.pod.slice_to_bytes<RestirOccluder>(packed.view_of())
+    k.dev.queue_write_buffer(res.occluders_buf, 0u32, p_bytes.view_of())?
+    res.use_scene_bvh = true
+}
+
+/// Releases every GPU buffer and bind group cleanly with zero lease leaks.
+pub fn RestirDiGpuResources.leave(res: RestirDiGpuResources, mut k: pe_render.Keeper) {
+    k.release_buffer(.Rest, res.params_buf)
+    k.release_buffer(.Rest, res.camera_buf)
+    k.release_buffer(.Rest, res.lights_buf)
+    k.release_buffer(.Rest, res.bvh_buf)
+    k.release_buffer(.Rest, res.gbuf_a)
+    k.release_buffer(.Rest, res.gbuf_b)
+    k.release_buffer(.Rest, res.occluders_buf)
+    k.release_buffer(.Rest, res.res_a)
+    k.release_buffer(.Rest, res.res_b)
+    k.release_buffer(.Rest, res.res_spatial)
+    k.release_buffer(.Rest, res.radiance_buf)
+    k.release_buffer(.Rest, res.vol_res_a)
+    k.release_buffer(.Rest, res.vol_res_b)
+    k.release_buffer(.Rest, res.vol_out_buf)
+    k.let_go([
+        res.init_bg_0.lease, res.init_bg_1.lease,
+        res.temp_bg_0.lease, res.temp_bg_1.lease,
+        res.spat_bg_0.lease, res.spat_bg_1.lease,
+        res.shade_bg_0.lease, res.shade_bg_1.lease,
+        res.vol_bg_0.lease, res.vol_bg_1.lease,
+    ])
+}

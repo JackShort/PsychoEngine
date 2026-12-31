@@ -1,0 +1,637 @@
+/// Basic shapes, bends and twists, normals and welding.
+namespace pe_modeler
+
+// ============================================================================
+// Primitive Generators (All Outward CCW Watertight Manifolds + Planar Grid)
+// ============================================================================
+
+/// Append an axis-aligned watertight box centered at `center` with full dimensions `size`.
+@deterministic
+pub fn DynamicMesh.append_box(mut m: DynamicMesh, center: pe_math.DVec3, size: pe_math.DVec3) {
+    let hx = std.f64.abs(size.x) * 0.5
+    let hy = std.f64.abs(size.y) * 0.5
+    let hz = std.f64.abs(size.z) * 0.5
+    if hx <= 1.0e-12 || hy <= 1.0e-12 || hz <= 1.0e-12 { return }
+    let b = m.positions.len().to_u32()
+    let corners: [pe_math.DVec3; 8] = [
+        pe_math.DVec3.new(center.x - hx, center.y - hy, center.z - hz), // 0
+        pe_math.DVec3.new(center.x + hx, center.y - hy, center.z - hz), // 1
+        pe_math.DVec3.new(center.x + hx, center.y + hy, center.z - hz), // 2
+        pe_math.DVec3.new(center.x - hx, center.y + hy, center.z - hz), // 3
+        pe_math.DVec3.new(center.x - hx, center.y - hy, center.z + hz), // 4
+        pe_math.DVec3.new(center.x + hx, center.y - hy, center.z + hz), // 5
+        pe_math.DVec3.new(center.x + hx, center.y + hy, center.z + hz), // 6
+        pe_math.DVec3.new(center.x - hx, center.y + hy, center.z + hz), // 7
+    ]
+    for i in 0u64..8u64 { let _ = m.add_vertex(corners[i]) }
+    // +Z (group 0), -Z (1), +X (2), -X (3), +Y (4), -Y (5)
+    let faces: [[u32; 4]; 6] = [
+        [4u32, 5u32, 6u32, 7u32],
+        [1u32, 0u32, 3u32, 2u32],
+        [5u32, 1u32, 2u32, 6u32],
+        [0u32, 4u32, 7u32, 3u32],
+        [7u32, 6u32, 2u32, 3u32],
+        [0u32, 1u32, 5u32, 4u32],
+    ]
+    for fi in 0u32..6u32 {
+        let q = faces[fi.to_u64()]
+        let _ = m.add_triangle(b + q[0u64], b + q[1u64], b + q[2u64], fi)
+        let _ = m.add_triangle(b + q[0u64], b + q[2u64], b + q[3u64], fi)
+    }
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+}
+
+/// Append a watertight UV sphere with shared north/south poles (`V - E + F = 2`).
+@deterministic
+pub fn DynamicMesh.append_sphere(mut m: DynamicMesh, center: pe_math.DVec3, radius: f64, rings_in: u32, sectors_in: u32) {
+    if radius <= 1.0e-12 { return }
+    let rings = if rings_in < 3u32 { 3u32 } else { rings_in }
+    let sectors = if sectors_in < 3u32 { 3u32 } else { sectors_in }
+    let north = m.add_vertex(pe_math.DVec3.new(center.x, center.y + radius, center.z))
+    let first_ring = m.positions.len().to_u32()
+    for r in 1u32..rings {
+        let phi = pe_math.PI_F64 * (r.to_f64() / rings.to_f64())
+        let (sp, cp) = pe_math.libm_sin_cos(phi)
+        let y = center.y + radius * cp
+        let rho = radius * sp
+        for s in 0u32..sectors {
+            let theta = pe_math.TAU_F64 * (s.to_f64() / sectors.to_f64())
+            let (st, ct) = pe_math.libm_sin_cos(theta)
+            let _ = m.add_vertex(pe_math.DVec3.new(center.x + rho * ct, y, center.z + rho * st))
+        }
+    }
+    let south = m.add_vertex(pe_math.DVec3.new(center.x, center.y - radius, center.z))
+
+    // North pole fan
+    for s in 0u32..sectors {
+        let s_next = (s + 1u32) % sectors
+        let _ = m.add_triangle(north, first_ring + s_next, first_ring + s, 0u32)
+    }
+    // Middle latitude bands
+    for r in 0u32..(rings - 2u32) {
+        let u_off = first_ring + r * sectors
+        let l_off = u_off + sectors
+        for s in 0u32..sectors {
+            let s_next = (s + 1u32) % sectors
+            let _ = m.add_triangle(u_off + s, u_off + s_next, l_off + s, 0u32)
+            let _ = m.add_triangle(u_off + s_next, l_off + s_next, l_off + s, 0u32)
+        }
+    }
+    // South pole fan
+    let last_ring = first_ring + (rings - 2u32) * sectors
+    for s in 0u32..sectors {
+        let s_next = (s + 1u32) % sectors
+        let _ = m.add_triangle(south, last_ring + s, last_ring + s_next, 0u32)
+    }
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+}
+
+/// Append a watertight closed cylinder aligned with the Y axis.
+@deterministic
+pub fn DynamicMesh.append_cylinder(mut m: DynamicMesh, center: pe_math.DVec3, radius: f64, height: f64, segments_in: u32) {
+    if radius <= 1.0e-12 || height <= 1.0e-12 { return }
+    let segs = if segments_in < 3u32 { 3u32 } else { segments_in }
+    let hy = height * 0.5
+    let top_c = m.add_vertex(pe_math.DVec3.new(center.x, center.y + hy, center.z))
+    let bot_c = m.add_vertex(pe_math.DVec3.new(center.x, center.y - hy, center.z))
+    let top_ring = m.positions.len().to_u32()
+    for s in 0u32..segs {
+        let theta = pe_math.TAU_F64 * (s.to_f64() / segs.to_f64())
+        let (st, ct) = pe_math.libm_sin_cos(theta)
+        let _ = m.add_vertex(pe_math.DVec3.new(center.x + radius * ct, center.y + hy, center.z + radius * st))
+    }
+    let bot_ring = m.positions.len().to_u32()
+    for s in 0u32..segs {
+        let theta = pe_math.TAU_F64 * (s.to_f64() / segs.to_f64())
+        let (st, ct) = pe_math.libm_sin_cos(theta)
+        let _ = m.add_vertex(pe_math.DVec3.new(center.x + radius * ct, center.y - hy, center.z + radius * st))
+    }
+    for s in 0u32..segs {
+        let sn = (s + 1u32) % segs
+        let _ = m.add_triangle(top_c, top_ring + sn, top_ring + s, 0u32)
+        let _ = m.add_triangle(top_ring + s, top_ring + sn, bot_ring + s, 1u32)
+        let _ = m.add_triangle(top_ring + sn, bot_ring + sn, bot_ring + s, 1u32)
+        let _ = m.add_triangle(bot_c, bot_ring + s, bot_ring + sn, 2u32)
+    }
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+}
+
+/// Append a watertight closed cone aligned with the Y axis (apex at `center.y + height/2`).
+@deterministic
+pub fn DynamicMesh.append_cone(mut m: DynamicMesh, center: pe_math.DVec3, radius: f64, height: f64, segments_in: u32) {
+    if radius <= 1.0e-12 || height <= 1.0e-12 { return }
+    let segs = if segments_in < 3u32 { 3u32 } else { segments_in }
+    let hy = height * 0.5
+    let apex = m.add_vertex(pe_math.DVec3.new(center.x, center.y + hy, center.z))
+    let bot_c = m.add_vertex(pe_math.DVec3.new(center.x, center.y - hy, center.z))
+    let bot_ring = m.positions.len().to_u32()
+    for s in 0u32..segs {
+        let theta = pe_math.TAU_F64 * (s.to_f64() / segs.to_f64())
+        let (st, ct) = pe_math.libm_sin_cos(theta)
+        let _ = m.add_vertex(pe_math.DVec3.new(center.x + radius * ct, center.y - hy, center.z + radius * st))
+    }
+    for s in 0u32..segs {
+        let sn = (s + 1u32) % segs
+        let _ = m.add_triangle(apex, bot_ring + sn, bot_ring + s, 0u32)
+        let _ = m.add_triangle(bot_c, bot_ring + s, bot_ring + sn, 1u32)
+    }
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+}
+
+/// Append a watertight genus-1 torus in the XZ plane (`V - E + F = 0`).
+@deterministic
+pub fn DynamicMesh.append_torus(
+    mut m: DynamicMesh,
+    center: pe_math.DVec3,
+    major_radius: f64,
+    minor_radius: f64,
+    major_seg_in: u32,
+    minor_seg_in: u32,
+) {
+    if major_radius <= minor_radius || minor_radius <= 1.0e-12 { return }
+    let maj = if major_seg_in < 3u32 { 3u32 } else { major_seg_in }
+    let min_s = if minor_seg_in < 3u32 { 3u32 } else { minor_seg_in }
+    let base = m.positions.len().to_u32()
+    for i in 0u32..maj {
+        let u = pe_math.TAU_F64 * (i.to_f64() / maj.to_f64())
+        let (su, cu) = pe_math.libm_sin_cos(u)
+        for j in 0u32..min_s {
+            let v = pe_math.TAU_F64 * (j.to_f64() / min_s.to_f64())
+            let (sv, cv) = pe_math.libm_sin_cos(v)
+            let radial = major_radius + minor_radius * cv
+            let _ = m.add_vertex(pe_math.DVec3.new(
+                center.x + radial * cu,
+                center.y + minor_radius * sv,
+                center.z + radial * su,
+            ))
+        }
+    }
+    for i in 0u32..maj {
+        let i_next = (i + 1u32) % maj
+        for j in 0u32..min_s {
+            let j_next = (j + 1u32) % min_s
+            let p00 = base + i * min_s + j
+            let p01 = base + i * min_s + j_next
+            let p10 = base + i_next * min_s + j
+            let p11 = base + i_next * min_s + j_next
+            let _ = m.add_triangle(p00, p01, p10, 0u32)
+            let _ = m.add_triangle(p01, p11, p10, 0u32)
+        }
+    }
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+}
+
+/// Append a watertight Y-aligned capsule (two hemispheres joined by a cylinder of `cylinder_height`).
+@deterministic
+pub fn DynamicMesh.append_capsule(
+    mut m: DynamicMesh,
+    center: pe_math.DVec3,
+    radius: f64,
+    cylinder_height: f64,
+    rings_per_cap_in: u32,
+    sectors_in: u32,
+) {
+    if radius <= 1.0e-12 { return }
+    let cap_rings = if rings_per_cap_in < 2u32 { 2u32 } else { rings_per_cap_in }
+    let sectors = if sectors_in < 3u32 { 3u32 } else { sectors_in }
+    let hy = pe_math.f64_max(cylinder_height, 0.0) * 0.5
+
+    let north = m.add_vertex(pe_math.DVec3.new(center.x, center.y + hy + radius, center.z))
+    let first_ring = m.positions.len().to_u32()
+    let total_rings: u32 = 0u32
+
+    // Top hemisphere rings (r = 1..=cap_rings)
+    for r in 1u32..(cap_rings + 1u32) {
+        let phi = pe_math.FRAC_PI_2_F64 * (r.to_f64() / cap_rings.to_f64())
+        let (sp, cp) = pe_math.libm_sin_cos(phi)
+        let y = center.y + hy + radius * cp
+        let rho = radius * sp
+        for s in 0u32..sectors {
+            let theta = pe_math.TAU_F64 * (s.to_f64() / sectors.to_f64())
+            let (st, ct) = pe_math.libm_sin_cos(theta)
+            let _ = m.add_vertex(pe_math.DVec3.new(center.x + rho * ct, y, center.z + rho * st))
+        }
+        total_rings += 1u32
+    }
+    // Bottom hemisphere rings (r = 0..cap_rings -> starting at equator shifted -hy)
+    let bot_start: u32 = if hy > 1.0e-9 { 0u32 } else { 1u32 }
+    for r in bot_start..cap_rings {
+        let phi = pe_math.FRAC_PI_2_F64 + pe_math.FRAC_PI_2_F64 * (r.to_f64() / cap_rings.to_f64())
+        let (sp, cp) = pe_math.libm_sin_cos(phi)
+        let y = center.y - hy + radius * cp
+        let rho = radius * sp
+        for s in 0u32..sectors {
+            let theta = pe_math.TAU_F64 * (s.to_f64() / sectors.to_f64())
+            let (st, ct) = pe_math.libm_sin_cos(theta)
+            let _ = m.add_vertex(pe_math.DVec3.new(center.x + rho * ct, y, center.z + rho * st))
+        }
+        total_rings += 1u32
+    }
+    let south = m.add_vertex(pe_math.DVec3.new(center.x, center.y - hy - radius, center.z))
+
+    for s in 0u32..sectors {
+        let sn = (s + 1u32) % sectors
+        let _ = m.add_triangle(north, first_ring + sn, first_ring + s, 0u32)
+    }
+    for r in 0u32..(total_rings - 1u32) {
+        let u_off = first_ring + r * sectors
+        let l_off = u_off + sectors
+        for s in 0u32..sectors {
+            let sn = (s + 1u32) % sectors
+            let _ = m.add_triangle(u_off + s, u_off + sn, l_off + s, 0u32)
+            let _ = m.add_triangle(u_off + sn, l_off + sn, l_off + s, 0u32)
+        }
+    }
+    let last_ring = first_ring + (total_rings - 1u32) * sectors
+    for s in 0u32..sectors {
+        let sn = (s + 1u32) % sectors
+        let _ = m.add_triangle(south, last_ring + s, last_ring + sn, 0u32)
+    }
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+}
+
+/// Append a subdivided XZ planar grid with upward `+Y` normals and planar `[0, 1]` UVs.
+@deterministic
+pub fn DynamicMesh.append_grid(mut m: DynamicMesh, center: pe_math.DVec3, width: f64, depth: f64, segs_x_in: u32, segs_z_in: u32) {
+    if width <= 1.0e-12 || depth <= 1.0e-12 { return }
+    let sx = if segs_x_in < 1u32 { 1u32 } else { segs_x_in }
+    let sz = if segs_z_in < 1u32 { 1u32 } else { segs_z_in }
+    let cols = sx + 1u32
+    let base = m.positions.len().to_u32()
+    let x0 = center.x - width * 0.5
+    let z0 = center.z - depth * 0.5
+    for iz in 0u32..(sz + 1u32) {
+        let vz = iz.to_f64() / sz.to_f64()
+        let z = z0 + vz * depth
+        for ix in 0u32..cols {
+            let vx = ix.to_f64() / sx.to_f64()
+            let x = x0 + vx * width
+            let vid = m.add_vertex(pe_math.DVec3.new(x, center.y, z))
+            m.normals[vid.to_u64()] = pe_math.DVec3.unit_y()
+            m.uvs[vid.to_u64()] = pe_math.Vec2.new(vx.to_f32(), vz.to_f32())
+        }
+    }
+    for iz in 0u32..sz {
+        for ix in 0u32..sx {
+            let p00 = base + iz * cols + ix
+            let p10 = p00 + 1u32
+            let p01 = p00 + cols
+            let p11 = p01 + 1u32
+            let _ = m.add_triangle(p00, p01, p10, 0u32)
+            let _ = m.add_triangle(p10, p01, p11, 0u32)
+        }
+    }
+}
+
+// ============================================================================
+// Mesh Transforms & Space Deformations
+// ============================================================================
+
+@deterministic
+pub fn DynamicMesh.translate(mut m: DynamicMesh, offset: pe_math.DVec3) {
+    for i in 0u64..m.positions.len() {
+        m.positions[i] = m.positions[i].add(offset)
+    }
+}
+
+@deterministic
+pub fn DynamicMesh.rotate(mut m: DynamicMesh, q_in: pe_math.DQuat) {
+    let q = q_in.normalize()
+    for i in 0u64..m.positions.len() {
+        m.positions[i] = q.mul_vec3(m.positions[i])
+    }
+    for i in 0u64..m.normals.len() {
+        m.normals[i] = q.mul_vec3(m.normals[i]).normalize_or_zero()
+    }
+}
+
+@deterministic
+pub fn DynamicMesh.scale(mut m: DynamicMesh, factors: pe_math.DVec3) {
+    for i in 0u64..m.positions.len() {
+        m.positions[i] = m.positions[i].mul(factors)
+    }
+    if factors.x * factors.y * factors.z < 0.0 {
+        for i in 0u64..m.triangles.len() {
+            let t = m.triangles[i]
+            m.triangles[i] = [t[0u64], t[2u64], t[1u64]]
+        }
+    }
+    m.compute_normals(180.0)
+}
+
+/// Barr bend deformation along Y (`[axis_min_y, axis_max_y]`), bending around Z toward `+X`.
+@deterministic
+pub fn DynamicMesh.bend(mut m: DynamicMesh, angle_rad: f64, axis_min_y: f64, axis_max_y: f64) {
+    let span = axis_max_y - axis_min_y
+    if std.f64.abs(angle_rad) < 1.0e-9 || span <= 1.0e-9 { return }
+    let k = angle_rad / span
+    let inv_k = 1.0 / k
+    for i in 0u64..m.positions.len() {
+        let p = m.positions[i]
+        let y_clamped = pe_math.f64_clamp(p.y, axis_min_y, axis_max_y)
+        let theta = k * (y_clamped - axis_min_y)
+        let (st, ct) = pe_math.libm_sin_cos(theta)
+        let r = inv_k - p.x
+        let y_extra = p.y - y_clamped
+        let nx = inv_k - r * ct + y_extra * st
+        let ny = axis_min_y + r * st + y_extra * ct
+        m.positions[i] = pe_math.DVec3.new(nx, ny, p.z)
+    }
+    m.compute_normals(180.0)
+}
+
+/// Twist deformation rotating vertices around the Y axis across `[axis_min_y, axis_max_y]`.
+@deterministic
+pub fn DynamicMesh.twist(mut m: DynamicMesh, angle_rad: f64, axis_min_y: f64, axis_max_y: f64) {
+    let span = axis_max_y - axis_min_y
+    if std.f64.abs(angle_rad) < 1.0e-9 || span <= 1.0e-9 { return }
+    for i in 0u64..m.positions.len() {
+        let p = m.positions[i]
+        let t = pe_math.f64_clamp((p.y - axis_min_y) / span, 0.0, 1.0)
+        let (sa, ca) = pe_math.libm_sin_cos(t * angle_rad)
+        m.positions[i] = pe_math.DVec3.new(p.x * ca - p.z * sa, p.y, p.x * sa + p.z * ca)
+    }
+    m.compute_normals(180.0)
+}
+
+/// Taper deformation scaling X and Z linearly from `1.0` at `axis_min_y` to `top_scale` at `axis_max_y`.
+@deterministic
+pub fn DynamicMesh.taper(mut m: DynamicMesh, top_scale: f64, axis_min_y: f64, axis_max_y: f64) {
+    let span = axis_max_y - axis_min_y
+    if span <= 1.0e-9 { return }
+    for i in 0u64..m.positions.len() {
+        let p = m.positions[i]
+        let t = pe_math.f64_clamp((p.y - axis_min_y) / span, 0.0, 1.0)
+        let s = 1.0 + (top_scale - 1.0) * t
+        m.positions[i] = pe_math.DVec3.new(p.x * s, p.y, p.z * s)
+    }
+    m.compute_normals(180.0)
+}
+
+/// Displace every vertex along its smooth area-weighted vertex normal by `amount`.
+@deterministic
+pub fn DynamicMesh.displace_along_normals(mut m: DynamicMesh, amount: f64) {
+    if std.f64.abs(amount) < 1.0e-15 || m.positions.is_empty() { return }
+    m.compute_normals(180.0)
+    for i in 0u64..m.positions.len() {
+        m.positions[i] = m.positions[i].add(m.normals[i].scale(amount))
+    }
+    m.compute_normals(180.0)
+}
+
+// ============================================================================
+// Normals, Triplanar Box UVs & Spatial Vertex Welding
+// ============================================================================
+
+/// Compute vertex normals with crease angle threshold `smooth_angle_deg`.
+/// - When `smooth_angle_deg >= 180.0`, computes smooth area-weighted normals in-place without
+///   splitting vertices (preserving watertight indexing).
+/// - When `< 180.0`, splits only corners across creases exceeding `smooth_angle_deg` so hard
+///   edges render crisp while smooth zones stay welded.
+@deterministic
+pub fn DynamicMesh.compute_normals(mut m: DynamicMesh, smooth_angle_deg: f64) {
+    let nv = m.positions.len()
+    let nt = m.triangles.len()
+    if nv == 0u64 { m.normals = Vec.new<pe_math.DVec3>(); return }
+
+    let face_n = Vec.with_capacity<pe_math.DVec3>(nt)
+    let face_unit = Vec.with_capacity<pe_math.DVec3>(nt)
+    for i in 0u64..nt {
+        let t = m.triangles[i]
+        let a = m.positions[t[0u64].to_u64()]
+        let b = m.positions[t[1u64].to_u64()]
+        let c = m.positions[t[2u64].to_u64()]
+        let cr = b.sub(a).cross(c.sub(a))
+        face_n.push(cr)
+        let u = cr.normalize_or_zero()
+        face_unit.push(if u.length_squared() < 1.0e-18 { pe_math.DVec3.unit_y() } else { u })
+    }
+
+    if smooth_angle_deg >= 179.999 {
+        let acc = Vec.filled<pe_math.DVec3>(nv, pe_math.DVec3.zero())
+        for i in 0u64..nt {
+            let t = m.triangles[i]
+            let n = face_n[i]
+            acc[t[0u64].to_u64()] = acc[t[0u64].to_u64()].add(n)
+            acc[t[1u64].to_u64()] = acc[t[1u64].to_u64()].add(n)
+            acc[t[2u64].to_u64()] = acc[t[2u64].to_u64()].add(n)
+        }
+        let out = Vec.with_capacity<pe_math.DVec3>(nv)
+        for i in 0u64..nv {
+            let u = acc[i].normalize_or_zero()
+            out.push(if u.length_squared() < 1.0e-18 { pe_math.DVec3.unit_y() } else { u })
+        }
+        m.normals = move out
+        return
+    }
+
+    // Crease-aware corner normal computation with selective splitting only at sharp corners
+    let rad = pe_math.f64_clamp(smooth_angle_deg, 0.0, 180.0) * (pe_math.PI_F64 / 180.0)
+    let (_, cos_thresh) = pe_math.libm_sin_cos(rad)
+    let inc = Vec.with_capacity<Vec<u32>>(nv)
+    for _ in 0u64..nv { inc.push(Vec.new<u32>()) }
+    for f in 0u64..nt {
+        let t = m.triangles[f]
+        inc[t[0u64].to_u64()].push(f.to_u32())
+        inc[t[1u64].to_u64()].push(f.to_u32())
+        inc[t[2u64].to_u64()].push(f.to_u32())
+    }
+
+    let corner_n = Vec.with_capacity<pe_math.DVec3>(nt * 3u64)
+    let needs_split = Vec.filled<bool>(nv, false)
+    let first_n = Vec.filled<pe_math.DVec3>(nv, pe_math.DVec3.zero())
+    let has_first = Vec.filled<bool>(nv, false)
+
+    for f in 0u64..nt {
+        let t = m.triangles[f]
+        let fn_u = face_unit[f]
+        for k in 0u64..3u64 {
+            let vid = t[k].to_u64()
+            let sum = pe_math.DVec3.zero()
+            let list = inc[vid]
+            for li in 0u64..list.len() {
+                let of = list[li].to_u64()
+                if fn_u.dot(face_unit[of]) >= cos_thresh - 1.0e-9 {
+                    sum = sum.add(face_n[of])
+                }
+            }
+            let un = sum.normalize_or_zero()
+            let cn = if un.length_squared() < 1.0e-18 { fn_u } else { un }
+            corner_n.push(cn)
+            if !has_first[vid] {
+                first_n[vid] = cn
+                has_first[vid] = true
+            } else if first_n[vid].dot(cn) < 0.999999 {
+                needs_split[vid] = true
+            }
+        }
+    }
+
+    // Check if any vertex actually requires splitting
+    let any_split = for v in 0u64..nv { if needs_split[v] { break true } } else { false }
+    if !any_split {
+        let out = Vec.with_capacity<pe_math.DVec3>(nv)
+        for v in 0u64..nv {
+            out.push(if has_first[v] { first_n[v] } else { pe_math.DVec3.unit_y() })
+        }
+        m.normals = move out
+        return
+    }
+
+    // Split only sharp vertices, deduplicating corners with identical quantized normals
+    let new_pos = Vec.with_capacity<pe_math.DVec3>(nv)
+    let new_nrm = Vec.with_capacity<pe_math.DVec3>(nv)
+    let new_uvs = Vec.with_capacity<pe_math.Vec2>(nv)
+    let v_slots = Vec.with_capacity<Vec<u32>>(nv)
+    for _ in 0u64..nv { v_slots.push(Vec.new<u32>()) }
+
+    for f in 0u64..nt {
+        let t = m.triangles[f]
+        let out_t = [0u32; 3]
+        for k in 0u64..3u64 {
+            let old_v = t[k].to_u64()
+            let cn = corner_n[f * 3u64 + k]
+            let found = DM_NONE
+            let slots = v_slots[old_v]
+            for si in 0u64..slots.len() {
+                let cand = slots[si]
+                if new_nrm[cand.to_u64()].dot(cn) >= 0.999999 {
+                    found = cand
+                    break
+                }
+            }
+            if found != DM_NONE {
+                out_t[k] = found
+            } else {
+                let nid = new_pos.len().to_u32()
+                new_pos.push(m.positions[old_v])
+                new_nrm.push(cn)
+                new_uvs.push(if old_v < m.uvs.len() { m.uvs[old_v] } else { pe_math.Vec2.zero() })
+                v_slots[old_v].push(nid)
+                out_t[k] = nid
+            }
+        }
+        m.triangles[f] = out_t
+    }
+    m.positions = move new_pos
+    m.normals = move new_nrm
+    m.uvs = move new_uvs
+}
+
+/// Triplanar box UV projection preserving indexed manifold topology.
+@deterministic
+pub fn DynamicMesh.compute_box_uvs(mut m: DynamicMesh, scale: f64) {
+    let nv = m.positions.len()
+    if m.normals.len() != nv { m.compute_normals(180.0) }
+    let out = Vec.with_capacity<pe_math.Vec2>(nv)
+    let sc = if std.f64.is_finite(scale) && scale > 1.0e-9 { scale } else { 1.0 }
+    for i in 0u64..nv {
+        let p = m.positions[i]
+        let n = m.normals[i]
+        let ax = std.f64.abs(n.x)
+        let ay = std.f64.abs(n.y)
+        let az = std.f64.abs(n.z)
+        if ay >= ax && ay >= az {
+            out.push(pe_math.Vec2.new((p.x * sc).to_f32(), (p.z * sc).to_f32()))
+        } else if ax >= az {
+            out.push(pe_math.Vec2.new((p.z * sc).to_f32(), (p.y * sc).to_f32()))
+        } else {
+            out.push(pe_math.Vec2.new((p.x * sc).to_f32(), (p.y * sc).to_f32()))
+        }
+    }
+    m.uvs = move out
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn dm_pack_cell(qx: i64, qy: i64, qz: i64) -> u64 {
+    let a = (qx.to_u64() & 0x1f_ffffu64) << 42u64
+    let b = (qy.to_u64() & 0x1f_ffffu64) << 21u64
+    let c = qz.to_u64() & 0x1f_ffffu64
+    let packed = a | b | c
+    if packed == DM_EMPTY_KEY { 0x1234_5678_9abc_def0u64 } else { packed }
+}
+
+/// Spatial-hash vertex welding within Euclidean distance `eps` using 27-neighbor lookup.
+/// Deterministically preserves the lowest-index representative, remaps triangles, drops
+/// collapsed triangles, and compacts unused vertices.
+@deterministic
+pub fn DynamicMesh.weld_vertices(mut m: DynamicMesh, eps: f64) {
+    let nv = m.positions.len()
+    if nv == 0u64 || eps <= 0.0 { return }
+    let eps2 = eps * eps
+    let inv_cell = 1.0 / eps
+
+    // Cell -> linked list head inside `next_in_cell`
+    let cell_head = DmU64Map.with_capacity(nv)
+    let next_in_cell = Vec.new<u32>()
+    let new_pos = Vec.with_capacity<pe_math.DVec3>(nv)
+    let new_nrm = Vec.with_capacity<pe_math.DVec3>(nv)
+    let new_uvs = Vec.with_capacity<pe_math.Vec2>(nv)
+    let remap = Vec.filled<u32>(nv, 0u32)
+
+    for i in 0u64..nv {
+        let p = m.positions[i]
+        let cx = std.f64.floor(p.x * inv_cell).to_i64()
+        let cy = std.f64.floor(p.y * inv_cell).to_i64()
+        let cz = std.f64.floor(p.z * inv_cell).to_i64()
+        let match_id = DM_NONE
+        let best_d2 = eps2 + 1.0e-30
+        for dz in -1i64..2i64 {
+            for dy in -1i64..2i64 {
+                for dx in -1i64..2i64 {
+                    let key = dm_pack_cell(cx + dx, cy + dy, cz + dz)
+                    if cell_head.get(key) is .Some(head) {
+                        let cur = head
+                        while cur != DM_NONE {
+                            let d2 = new_pos[cur.to_u64()].sub(p).length_squared()
+                            if d2 <= eps2 && (d2 < best_d2 || (d2 == best_d2 && cur < match_id)) {
+                                best_d2 = d2
+                                match_id = cur
+                            }
+                            cur = next_in_cell[cur.to_u64()]
+                        }
+                    }
+                }
+            }
+        }
+        if match_id != DM_NONE {
+            remap[i] = match_id
+        } else {
+            let nid = new_pos.len().to_u32()
+            new_pos.push(p)
+            new_nrm.push(if i < m.normals.len() { m.normals[i] } else { pe_math.DVec3.unit_y() })
+            new_uvs.push(if i < m.uvs.len() { m.uvs[i] } else { pe_math.Vec2.zero() })
+            let own_key = dm_pack_cell(cx, cy, cz)
+            let prev_head = cell_head.get(own_key) ?? DM_NONE
+            next_in_cell.push(prev_head)
+            cell_head.insert(own_key, nid)
+            remap[i] = nid
+        }
+    }
+
+    let new_tris = Vec.with_capacity<[u32; 3]>(m.triangles.len())
+    let new_grps = Vec.with_capacity<u32>(m.triangles.len())
+    for i in 0u64..m.triangles.len() {
+        let t = m.triangles[i]
+        let a = remap[t[0u64].to_u64()]
+        let b = remap[t[1u64].to_u64()]
+        let c = remap[t[2u64].to_u64()]
+        if a == b || b == c || c == a { continue }
+        new_tris.push([a, b, c])
+        new_grps.push(if i < m.poly_groups.len() { m.poly_groups[i] } else { 0u32 })
+    }
+    m.positions = move new_pos
+    m.normals = move new_nrm
+    m.uvs = move new_uvs
+    m.triangles = move new_tris
+    m.poly_groups = move new_grps
+    m.compact_unused_vertices()
+}

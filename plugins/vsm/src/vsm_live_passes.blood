@@ -1,0 +1,443 @@
+/// The passes of `VsmLiveStage`, and what else a player needs of it.
+namespace pe_vsm
+
+/// Convenience `Keeper` wrapper forwarding to `VsmLiveStage.prepare_frame_on_device`.
+pub fn VsmLiveStage.prepare_frame(
+    mut s: VsmLiveStage,
+    mut k: pe_render.Keeper,
+    camera: pe_render.Lens,
+    sun_dir: pe_math.Vec3,
+    casters: [VsmCasterBox],
+    lamps: [art.RadianceLight] = [],
+) -> VsmLiveStats fails { pe_gpu_abi.AbiError } {
+    s.prepare_frame_on_device(mut k.dev, camera, sun_dir, casters, lamps)?
+}
+
+/// Rebinds `vsm_mark_pages` if the Reverse-Z depth attachment view changed (e.g., viewport resize).
+priv fn VsmLiveStage.sync_depth_view_on_device(
+    mut s: VsmLiveStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    depth_view_id: u32,
+) fails { pe_gpu_abi.AbiError } {
+    if depth_view_id == s.bound_depth_view_id { return }
+    let _ = d.retire_resource(s.gpu.mark_bg.lease)
+    s.gpu.mark_bg = d.create_bind_group(s.pipes.mark_pages.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, s.gpu.params_buf), pe_render.whole(1u32, s.gpu.camera_buf), pe_render.whole(2u32, s.gpu.clipmaps_buf),
+        pe_render.whole(3u32, s.gpu.locals_buf), pe_render.whole(4u32, s.gpu.page_table_buf), vsm_view_id_entry(6u32, depth_view_id),
+    ])?
+    s.bound_depth_view_id = depth_view_id
+    s.depth_rebinds += 1u32
+    s.last_stats.depth_rebinds = s.depth_rebinds
+}
+
+/// Encodes pre-raster compute stages (`vsm_mark_pages` -> SPD HPB -> HPB caster culling) and
+/// opens the directional clipmap physical page raster pass (clearing dirty 128x128 pages).
+priv fn VsmLiveStage.encode_compute_and_begin_raster_on_device(
+    mut s: VsmLiveStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view_id: u32,
+    casters: [VsmCasterBox],
+) -> bool fails { pe_gpu_abi.AbiError } {
+    s.sync_depth_view_on_device(mut d, depth_view_id)?
+    enc.track_lease(s.gpu.pool_image.lease)
+    enc.track_lease(s.gpu.pool_live_view.lease)
+    enc.track_lease(s.gpu.pool_array_view.lease)
+    enc.track_lease(s.gpu.page_table_buf.lease)
+    enc.track_lease(s.gpu.hpb_buf.lease)
+    enc.track_lease(s.page_draws_buf.lease)
+
+    // 1. Depth page marking
+    s.gpu.record_mark_pages(s.pipes, mut enc, s.screen_w, s.screen_h)
+
+    // 2. 7-level SPD HPB build
+    let lvl_count = s.sys.clipmaps.len().to_u32()
+    s.gpu.record_build_hpb(s.pipes, mut enc, lvl_count)
+
+    // 3. O(1) HPB caster culling
+    let cull_n = std.num.min(std.num.max(s.active_casters, casters.len().to_u32()), s.gpu.max_casters)
+    if cull_n > 0u32 {
+        s.gpu.record_cull_casters(s.pipes, mut enc, cull_n)
+    }
+
+    let has_draws = !s.page_draws.is_empty()
+    if !s.first_frame && !has_draws { return false }
+
+    let depth_load = if s.first_frame { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
+    enc.begin_wide_pass(
+        "vsm_clipmap_raster",
+        [],
+        .Some(pe_gpu_abi.PassDepth { view: s.gpu.pool_live_view.id, load: depth_load, clear: 1.0f32 }),
+        pe_gpu_abi.PassExtra {},
+    )
+    if has_draws && !s.first_frame {
+        enc.set_render_pipeline(s.clear_page_pipe)
+        for di in 0u64..s.page_draws.len() {
+            let pd: view VsmPageDrawEntry = s.page_draws[di]
+            let px = pd.phys_x * VSM_PAGE_SIZE
+            let py = pd.phys_y * VSM_PAGE_SIZE
+            enc.set_viewport(px.to_f32(), py.to_f32(), VSM_PAGE_SIZE.to_f32(), VSM_PAGE_SIZE.to_f32(), 0.0f32, 1.0f32)
+            if gpu.DeviceBox.new(px, py, px + VSM_PAGE_SIZE, py + VSM_PAGE_SIZE) is .Some(area) {
+                enc.set_scissor_rect(area)
+            }
+            enc.draw(3u32, 1u32, 0u32, 0u32)
+        }
+    }
+    true
+}
+
+priv fn VsmLiveStage.finish_raster_and_cache(mut s: VsmLiveStage, mut enc: pe_gpu_abi.CommandEncoder) {
+    enc.end_render_pass()
+    if s.sys.config.dual_static_cache && s.gpu.pool_static_view is .Some(_) {
+        let any_static = for di in 0u64..s.page_draws.len() {
+            if s.page_draws[di].static_dirty { break true }
+        } else {
+            false
+        }
+        // WebGPU requires copying the entire subresource for `Depth32Float` textures.
+        if any_static {
+            let side = s.sys.config.pool_side
+            enc.copy_image(
+                pe_gpu_abi.CopySide.Image { image: s.gpu.pool_image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                pe_gpu_abi.CopySide.Image { image: s.gpu.pool_image.id, mip: 0u32, origin: [0u32, 0u32, 1u32] },
+                [side, side, 1u32],
+            )
+        }
+    }
+    s.first_frame = false
+}
+
+/// Encodes all live VSM GPU passes directly on `pe_gpu_abi.GpuDevice`.
+pub fn VsmLiveStage.encode_passes_on_device(
+    mut s: VsmLiveStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view_id: u32,
+    casters: [VsmCasterBox],
+) fails { pe_gpu_abi.AbiError } {
+    if !s.encode_compute_and_begin_raster_on_device(mut d, mut enc, depth_view_id, casters)? { return }
+    if !s.page_draws.is_empty() && s.active_casters > 0u32 {
+        enc.set_render_pipeline(s.raster_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, s.raster_bg, [])
+        for di in 0u64..s.page_draws.len() {
+            let pd: view VsmPageDrawEntry = s.page_draws[di]
+            let px = pd.phys_x * VSM_PAGE_SIZE
+            let py = pd.phys_y * VSM_PAGE_SIZE
+            enc.set_viewport(px.to_f32(), py.to_f32(), VSM_PAGE_SIZE.to_f32(), VSM_PAGE_SIZE.to_f32(), 0.0f32, 1.0f32)
+            if gpu.DeviceBox.new(px, py, px + VSM_PAGE_SIZE, py + VSM_PAGE_SIZE) is .Some(area) {
+                enc.set_scissor_rect(area)
+            }
+            enc.draw(36u32, s.active_casters, 0u32, di.to_u32() << 16u32)
+        }
+    }
+    s.finish_raster_and_cache(mut enc)
+}
+
+/// Encodes all live VSM GPU passes (`vsm_mark_pages` -> HPB -> caster cull -> directional clipmap
+/// `128x128` physical page rasterization using the built-in caster-box depth pipeline).
+pub fn VsmLiveStage.encode_passes(
+    mut s: VsmLiveStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    casters: [VsmCasterBox],
+) fails { pe_gpu_abi.AbiError } {
+    s.encode_passes_on_device(mut k.dev, mut enc, depth_view.id, casters)?
+}
+
+/// Encodes all live VSM GPU passes while delegating per-page mesh rasterization to `draw_cb`
+/// directly on `pe_gpu_abi.GpuDevice`.
+pub fn VsmLiveStage.encode_passes_with_draw_on_device(
+    mut s: VsmLiveStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view_id: u32,
+    casters: [VsmCasterBox],
+    draw_cb: |mut pe_gpu_abi.CommandEncoder, VsmPageDrawEntry| -> (),
+) fails { pe_gpu_abi.AbiError } {
+    if !s.encode_compute_and_begin_raster_on_device(mut d, mut enc, depth_view_id, casters)? { return }
+    for di in 0u64..s.page_draws.len() {
+        let pd = VsmPageDrawEntry {
+            level: s.page_draws[di].level
+            vx: s.page_draws[di].vx
+            vy: s.page_draws[di].vy
+            phys_x: s.page_draws[di].phys_x
+            phys_y: s.page_draws[di].phys_y
+            static_dirty: s.page_draws[di].static_dirty
+            dynamic_dirty: s.page_draws[di].dynamic_dirty
+            page_view_proj: s.page_draws[di].page_view_proj
+            draw_index: di.to_u32()
+        }
+        let px = pd.phys_x * VSM_PAGE_SIZE
+        let py = pd.phys_y * VSM_PAGE_SIZE
+        enc.set_viewport(px.to_f32(), py.to_f32(), VSM_PAGE_SIZE.to_f32(), VSM_PAGE_SIZE.to_f32(), 0.0f32, 1.0f32)
+        if gpu.DeviceBox.new(px, py, px + VSM_PAGE_SIZE, py + VSM_PAGE_SIZE) is .Some(area) {
+            enc.set_scissor_rect(area)
+        }
+        draw_cb(mut enc, pd)
+    }
+    s.finish_raster_and_cache(mut enc)
+}
+
+/// Encodes all live VSM GPU passes while delegating per-page mesh rasterization to `draw_cb`
+/// (exact `Painter` hook matching `SunShadows.record`'s caster callback pattern!).
+pub fn VsmLiveStage.encode_passes_with_draw(
+    mut s: VsmLiveStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    casters: [VsmCasterBox],
+    draw_cb: |mut pe_gpu_abi.CommandEncoder, VsmPageDrawEntry| -> (),
+) fails { pe_gpu_abi.AbiError } {
+    s.encode_passes_with_draw_on_device(mut k.dev, mut enc, depth_view.id, casters, draw_cb)?
+}
+
+/// Encodes GPU seamless cross-page VSM shadow evaluation (`vsm_eval_shadow_samples`) for `sample_count`
+/// queries previously written into `s.gpu.casters_buf` (writes results into `s.gpu.eval_out_buf`).
+pub fn VsmLiveStage.encode_eval_samples(
+    s: view VsmLiveStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    sample_count: u32,
+) {
+    if sample_count == 0u32 { return }
+    enc.begin_wide_compute("vsm_eval_shadow_samples", .None)
+    enc.set_compute_pipeline(s.pipes.eval_samples)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.gpu.eval_bg, [])
+    enc.dispatch_workgroups((sample_count + 63u32) / 64u32, 1u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Uploads world-space real scene triangle vertices (`3` vertices per triangle, `[x, y, z]`)
+/// directly on `pe_gpu_abi.GpuDevice`. Dirty-hashes positions so static scenes upload 0 bytes.
+pub fn VsmLiveStage.upload_scene_triangles_on_device(
+    mut s: VsmLiveStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    verts: [[f32; 3]],
+) fails { pe_gpu_abi.AbiError } {
+    let n = verts.len().to_u32()
+    let h = 0xcbf2_9ce4_8422_2325u64
+    h = (h ^ n.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+    let step = if verts.len() > 512u64 { verts.len() / 256u64 } else { 1u64 }
+    let i = 0u64
+    while i < verts.len() {
+        let v = verts[i]
+        h = (h ^ std.f32.to_bits(v[0u64]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ std.f32.to_bits(v[1u64]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ std.f32.to_bits(v[2u64]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        i += step
+    }
+    if n == s.scene_tri_verts && h == s.scene_tri_digest && s.scene_tri_verts > 0u32 {
+        return
+    }
+    if n > s.scene_tri_cap {
+        let new_cap = std.num.max(n, s.scene_tri_cap * 2u32)
+        let new_buf = vsm_create_buffer(mut d, "vsm scene tris", new_cap.to_u64() * 16u64, gpu.BUF_STORAGE)?
+        let new_bg = d.create_bind_group(s.tri_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+            pe_render.whole(0u32, s.page_draws_buf), pe_render.whole(3u32, new_buf),
+        ])?
+        let _ = d.retire_resource(s.tri_bg.lease)
+        let _ = d.retire_resource(s.scene_tris_buf.lease)
+        s.scene_tris_buf = new_buf
+        s.tri_bg = new_bg
+        s.scene_tri_cap = new_cap
+    }
+    if n > 0u32 {
+        let buf = std.bytes.Bytes.with_capacity(n.to_u64() * 16u64)
+        for vi in 0u64..verts.len() {
+            let v = verts[vi]
+            buf.push_u32_le(std.f32.to_bits(v[0u64]))
+            buf.push_u32_le(std.f32.to_bits(v[1u64]))
+            buf.push_u32_le(std.f32.to_bits(v[2u64]))
+            buf.push_u32_le(std.f32.to_bits(1.0f32))
+        }
+        let raw = std.bytes.Bytes.into_vec(move buf)
+        d.queue_write_buffer(s.scene_tris_buf, 0u32, raw.view_of())?
+    }
+    s.scene_tri_verts = n
+    s.scene_tri_digest = h
+}
+
+/// Convenience `Keeper` wrapper forwarding to `VsmLiveStage.upload_scene_triangles_on_device`.
+pub fn VsmLiveStage.upload_scene_triangles(
+    mut s: VsmLiveStage,
+    mut k: pe_render.Keeper,
+    verts: [[f32; 3]],
+) fails { pe_gpu_abi.AbiError } {
+    s.upload_scene_triangles_on_device(mut k.dev, verts)?
+}
+
+/// Returns a lightweight copyable handle for drawing uploaded scene triangles inside `encode_passes_with_draw`.
+pub fn VsmLiveStage.tri_draw_handle(s: view VsmLiveStage) -> VsmTriDrawHandle {
+    VsmTriDrawHandle { tri_pipe: s.tri_pipe, tri_bg: s.tri_bg, tri_vert_count: s.scene_tri_verts }
+}
+
+/// GPU uniform buffer holding `VsmParamsGpu` (`@group(0) @binding(64)` when VSM forward sampling is active).
+pub fn VsmLiveStage.params_buf(s: view VsmLiveStage) -> pe_gpu_abi.Buffer { s.gpu.params_buf }
+
+/// GPU storage buffer holding `array<VsmClipmapLevelGpu>` (`@group(0) @binding(65)` when VSM forward sampling is active).
+pub fn VsmLiveStage.clipmaps_buf(s: view VsmLiveStage) -> pe_gpu_abi.Buffer { s.gpu.clipmaps_buf }
+
+/// GPU storage buffer view of the virtual page table (`array<atomic<u32>>`).
+pub fn VsmLiveStage.page_table_view(s: view VsmLiveStage) -> pe_gpu_abi.Buffer { s.gpu.page_table_buf }
+
+/// GPU `Depth32Float` `2DArray` view of the physical page pool (layer 0 = live, layer 1 = static cache).
+pub fn VsmLiveStage.physical_pool_view(s: view VsmLiveStage) -> pe_gpu_abi.ImageView { s.gpu.pool_array_view }
+
+/// GPU `Depth32Float` `2D` live layer view of the physical page pool.
+pub fn VsmLiveStage.physical_live_view(s: view VsmLiveStage) -> pe_gpu_abi.ImageView { s.gpu.pool_live_view }
+
+/// Hardware comparison sampler (`CMP_LESS_EQUAL`, linear) for seamless VSM PCF/PCSS sampling.
+pub fn VsmLiveStage.shadow_sampler(s: view VsmLiveStage) -> pe_gpu_abi.Sampler { s.gpu.shadow_cmp }
+
+/// Latest per-frame VSM telemetry snapshot.
+pub fn VsmLiveStage.stats(s: view VsmLiveStage) -> VsmLiveStats { s.last_stats }
+
+/// Returns the 5-binding `@group(0) @binding(64..68)` forward/deferred shadow sampling bundle.
+pub fn VsmLiveStage.forward_bindings(s: view VsmLiveStage) -> pe_plugin.ShadowForwardBindings {
+    pe_plugin.ShadowForwardBindings {
+        params_buf: s.gpu.params_buf.id
+        views_buf: s.gpu.clipmaps_buf.id
+        page_table_buf: s.gpu.page_table_buf.id
+        depth_pool_view: s.gpu.pool_array_view.id
+        compare_sampler: s.gpu.shadow_cmp.id
+    }
+}
+
+/// Releases EVERY GPU buffer, texture, view, sampler, shader module, pipeline, and bind group with 0 leaks.
+pub fn VsmLiveStage.retire(s: VsmLiveStage, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(s.raster_bg.lease)
+    let _ = d.retire_resource(s.tri_bg.lease)
+    let _ = d.retire_resource(s.clear_page_pipe.lease)
+    let _ = d.retire_resource(s.raster_pipe.lease)
+    let _ = d.retire_resource(s.tri_pipe.lease)
+    let _ = d.retire_resource(s.raster_module.lease)
+    let _ = d.retire_resource(s.page_draws_buf.lease)
+    let _ = d.retire_resource(s.scene_tris_buf.lease)
+    s.gpu.retire(mut d)
+    s.pipes.retire(mut d)
+}
+
+/// Convenience `Keeper` wrapper forwarding to `VsmLiveStage.retire`.
+pub fn VsmLiveStage.give_back(s: VsmLiveStage, mut k: pe_render.Keeper) {
+    s.retire(mut k.dev)
+}
+
+// ---------------------------------------------------------------------------
+// VSM Bridge Helpers (Moved out of Core `shadows.blood`, `sun_tiles.blood`, `sun_shadow.blood`)
+// ---------------------------------------------------------------------------
+
+/// Selects the active shadow backend while preserving 100% CSM + `LocalShadowCache` compatibility.
+@derive(Copy, Eq, Show)
+pub enum ShadowBackendMode {
+    /// Default legacy 5-cascade sun maps + `LocalShadowCache` atlas (100% golden parity).
+    CsmAndAtlas
+    /// Unified 16k² Virtual Shadow Map clipmaps + local VSM views sharing one 128x128 page pool.
+    VirtualShadowMap
+    /// Parallel/hybrid validation mode running VSM page marking & HPB alongside legacy CSM.
+    Hybrid
+}
+
+/// Returns the VSM physical `Depth32Float` pool edge (2048, 4096, or 8192) matching a `QualityTier`.
+@deterministic
+pub fn vsm_pool_side(tier: pe_render.QualityTier) -> u32 {
+    VsmQualityConfig.for_tier(tier).pool_side
+}
+
+/// Creates a `VsmSystem` configured for `tier` ready to run in `VirtualShadowMap` or `Hybrid` mode.
+pub fn create_vsm_for_tier(tier: pe_render.QualityTier) -> VsmSystem {
+    VsmSystem.for_tier(tier)
+}
+
+/// Converts static & dynamic `art.BoxProxy` casters into `VsmCasterBox` records.
+pub fn vsm_casters_from_boxes(still: [art.BoxProxy], moving: [art.BoxProxy]) -> Vec<VsmCasterBox> {
+    let out = Vec.with_capacity<VsmCasterBox>(still.len() + moving.len())
+    for i in 0u64..still.len() {
+        out.push(VsmCasterBox.from_box_proxy(still[i], false, i.to_u32()))
+    }
+    let base_id = still.len().to_u32()
+    for i in 0u64..moving.len() {
+        out.push(VsmCasterBox.from_box_proxy(moving[i], true, base_id + i.to_u32()))
+    }
+    out
+}
+
+/// Converts `Painter`'s `LampCaster` static & moving lists into `VsmCasterBox` records.
+pub fn vsm_casters_from_lamps(still: [pe_render.LampCaster], moving: [pe_render.LampCaster]) -> Vec<VsmCasterBox> {
+    let out = Vec.with_capacity<VsmCasterBox>(still.len() + moving.len())
+    for i in 0u64..still.len() {
+        let c = still[i]
+        out.push(VsmCasterBox { center: c.center, half_ext: c.half, is_dynamic: false, caster_id: i.to_u32() })
+    }
+    let base_id = still.len().to_u32()
+    for i in 0u64..moving.len() {
+        let c = moving[i]
+        out.push(VsmCasterBox { center: c.center, half_ext: c.half, is_dynamic: true, caster_id: base_id + i.to_u32() })
+    }
+    out
+}
+
+/// Maps a clip-space rectangle `[min_x, min_y, max_x, max_y]` in `[-1, 1]^2` onto inclusive
+/// VSM virtual page bounds `[lo_x, lo_y, hi_x, hi_y]` in `[0, 127]^2`.
+@deterministic
+pub fn vsm_clip_rect_to_pages(r: [f32; 4]) -> Option<[u32; 4]> {
+    if r[0u64] > 1.0f32 || r[2u64] < -1.0f32 || r[1u64] > 1.0f32 || r[3u64] < -1.0f32 {
+        return .None
+    }
+    let u0 = pe_math.f32_clamp(r[0u64] * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let u1 = pe_math.f32_clamp(r[2u64] * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let v0 = pe_math.f32_clamp(-r[3u64] * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let v1 = pe_math.f32_clamp(-r[1u64] * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let side = VSM_PAGE_TABLE_RES.to_f32()
+    .Some([
+        std.num.min(std.f32.floor(u0 * side).to_u32(), VSM_PAGE_TABLE_MASK),
+        std.num.min(std.f32.floor(v0 * side).to_u32(), VSM_PAGE_TABLE_MASK),
+        std.num.min(std.f32.floor(u1 * side).to_u32(), VSM_PAGE_TABLE_MASK),
+        std.num.min(std.f32.floor(v1 * side).to_u32(), VSM_PAGE_TABLE_MASK),
+    ])
+}
+
+/// Converts a physical `128x128` page `(phys_x, phys_y)` inside a `pool_side`-texel physical pool
+/// into a clip-space quad `[x0, y0, x1, y1]` for `sun_tiles.wgsl::vsm_page_part`.
+@deterministic
+pub fn vsm_phys_page_clip_rect(phys_x: u32, phys_y: u32, pool_side: u32) -> [f32; 4] {
+    let inv = 2.0f32 / pe_math.f32_max(pool_side.to_f32(), 1.0f32)
+    let px0 = (phys_x << VSM_PAGE_SIZE_SHIFT).to_f32()
+    let py0 = (phys_y << VSM_PAGE_SIZE_SHIFT).to_f32()
+    let px1 = px0 + VSM_PAGE_SIZE.to_f32()
+    let py1 = py0 + VSM_PAGE_SIZE.to_f32()
+    [px0 * inv - 1.0f32, 1.0f32 - py1 * inv, px1 * inv - 1.0f32, 1.0f32 - py0 * inv]
+}
+
+/// Projects `pe_render.SunTiles` (64x64 legacy dirty mask) onto a VSM clipmap level's `128x128`
+/// toroidal page table by marking every 2x2 VSM virtual page block belonging to each dirty tile.
+pub fn vsm_invalidate_from_sun_tiles(t: pe_render.SunTiles, mut sys: VsmSystem, level_idx: u32, static_dirty: bool) -> u64 {
+    if level_idx.to_u64() >= sys.clipmaps.len() { return 0u64 }
+    let base = sys.clipmaps[level_idx.to_u64()].page_table_base
+    let ox = sys.clipmaps[level_idx.to_u64()].origin_x
+    let oy = sys.clipmaps[level_idx.to_u64()].origin_y
+    let clear_static = VSM_FLAG_STATIC_CACHED ^ 0xffff_ffffu32
+    let marked = 0u64
+    for row in 0u64..pe_render.SUN_TILE_SIDE {
+        let bits = t.rows[row]
+        while bits != 0u64 {
+            let col = std.u64.trailing_zeros(bits)
+            bits = bits & (bits - 1u64)
+            let vy_base = ((pe_render.SUN_TILE_SIDE - 1u64 - row) * 2u64).to_u32()
+            let vx_base = (col * 2u64).to_u32()
+            for dy in 0u32..2u32 {
+                let ty = vsm_toroidal_coord((vy_base + dy).to_i32() + oy)
+                for dx in 0u32..2u32 {
+                    let tx = vsm_toroidal_coord((vx_base + dx).to_i32() + ox)
+                    let idx = (base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()
+                    if static_dirty {
+                        sys.page_table[idx] = (sys.page_table[idx] & clear_static) | VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY
+                    } else {
+                        sys.page_table[idx] = sys.page_table[idx] | VSM_FLAG_DYNAMIC_DIRTY
+                    }
+                    marked += 1u64
+                }
+            }
+        }
+    }
+    marked
+}

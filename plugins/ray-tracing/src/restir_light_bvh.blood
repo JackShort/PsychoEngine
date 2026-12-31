@@ -1,0 +1,675 @@
+/// `RestirLightBvh`: the tree over the lights of a scene.
+namespace pe_ray_tracing
+
+// ---------------------------------------------------------------------------
+// 2-Level Spatial/Power Light BVH (`RestirLightBvh`) — SimPool 1T == 4T Exact
+// ---------------------------------------------------------------------------
+
+/// Per-light tight spatial AABB + emission cone + max range summary used during BVH build (52 B < 104 B).
+@derive(Copy)
+priv struct LightBoundInfo {
+    bmin_x: f32, bmin_y: f32, bmin_z: f32
+    bmax_x: f32, bmax_y: f32, bmax_z: f32
+    ax_x: f32, ax_y: f32, ax_z: f32
+    cos_o: f32
+    cos_e: f32
+    flux: f32
+    max_range: f32
+}
+
+@derive(Copy)
+priv struct MortonEntry {
+    morton: u32
+    orig_idx: u32
+}
+
+@inline @deterministic
+priv fn restir_expand_bits10(v_in: u32) -> u32 {
+    let v = v_in & 0x0000_03ffu32
+    v = (v | (v << 16u32)) & 0x0300_00ffu32
+    v = (v | (v << 8u32)) & 0x0300_f00fu32
+    v = (v | (v << 4u32)) & 0x030c_30c3u32
+    v = (v | (v << 2u32)) & 0x0924_9249u32
+    v
+}
+
+@inline @deterministic
+pub fn restir_morton3d(x: f32, y: f32, z: f32) -> u32 {
+    let qx = (pe_math.f32_clamp(x, 0.0f32, 1.0f32) * 1023.0f32).to_u32()
+    let qy = (pe_math.f32_clamp(y, 0.0f32, 1.0f32) * 1023.0f32).to_u32()
+    let qz = (pe_math.f32_clamp(z, 0.0f32, 1.0f32) * 1023.0f32).to_u32()
+    (restir_expand_bits10(qx) << 2u32) | (restir_expand_bits10(qy) << 1u32) | restir_expand_bits10(qz)
+}
+
+@deterministic
+priv fn restir_light_bounds(lt: RestirLight) -> LightBoundInfo {
+    let p = lt.pos()
+    let kind = lt.kind()
+    let two_sided = (lt.meta() & RESTIR_LMETA_TWO_SIDED) != 0u32
+    let bmin = p
+    let bmax = p
+    let axis = pe_math.vec3(0.0f32, 1.0f32, 0.0f32)
+    let cos_o = -1.0f32
+    let cos_e = -1.0f32
+
+    if kind == RESTIR_LIGHT_SPOT {
+        axis = lt.axis_u().normalize()
+        cos_o = 1.0f32
+        cos_e = restir_f4(lt.axis_u_param)[3u64]
+    } else if kind == RESTIR_LIGHT_RECT {
+        let hu = lt.axis_u()
+        let hv = lt.axis_v()
+        let ext = pe_math.vec3(
+            std.f32.abs(hu.x) + std.f32.abs(hv.x),
+            std.f32.abs(hu.y) + std.f32.abs(hv.y),
+            std.f32.abs(hu.z) + std.f32.abs(hv.z),
+        )
+        bmin = p.sub(ext)
+        bmax = p.add(ext)
+        if !two_sided {
+            let cr = hu.cross(hv)
+            let cl = cr.length()
+            if cl > 1.0e-8f32 {
+                axis = cr.scale(1.0f32 / cl)
+                cos_o = 1.0f32
+                cos_e = 0.0f32
+            }
+        }
+    } else if kind == RESTIR_LIGHT_TUBE {
+        let ha = lt.axis_u()
+        let rad = pe_math.f32_max(restir_f4(lt.axis_u_param)[3u64], 1.0e-3f32)
+        let ext = pe_math.vec3(
+            std.f32.abs(ha.x) + rad,
+            std.f32.abs(ha.y) + rad,
+            std.f32.abs(ha.z) + rad,
+        )
+        bmin = p.sub(ext)
+        bmax = p.add(ext)
+    } else if kind == RESTIR_LIGHT_SPHERE {
+        let rad = pe_math.f32_max(restir_f4(lt.axis_u_param)[3u64], 1.0e-3f32)
+        let ext = pe_math.vec3(rad, rad, rad)
+        bmin = p.sub(ext)
+        bmax = p.add(ext)
+    } else if kind == RESTIR_LIGHT_DISK {
+        let rad = pe_math.f32_max(restir_f4(lt.axis_u_param)[3u64], 1.0e-3f32)
+        let ext = pe_math.vec3(rad, rad, rad)
+        bmin = p.sub(ext)
+        bmax = p.add(ext)
+        if !two_sided {
+            let cr = lt.axis_u().cross(lt.axis_v())
+            let cl = cr.length()
+            if cl > 1.0e-8f32 {
+                axis = cr.scale(1.0f32 / cl)
+                cos_o = 1.0f32
+                cos_e = 0.0f32
+            }
+        }
+    } else if kind == RESTIR_LIGHT_TRIANGLE {
+        let v1 = p.add(lt.axis_u())
+        let v2 = p.add(lt.axis_v())
+        bmin = pe_math.vec3(
+            pe_math.f32_min(p.x, pe_math.f32_min(v1.x, v2.x)),
+            pe_math.f32_min(p.y, pe_math.f32_min(v1.y, v2.y)),
+            pe_math.f32_min(p.z, pe_math.f32_min(v1.z, v2.z)),
+        )
+        bmax = pe_math.vec3(
+            pe_math.f32_max(p.x, pe_math.f32_max(v1.x, v2.x)),
+            pe_math.f32_max(p.y, pe_math.f32_max(v1.y, v2.y)),
+            pe_math.f32_max(p.z, pe_math.f32_max(v1.z, v2.z)),
+        )
+        if !two_sided {
+            let cr = lt.axis_u().cross(lt.axis_v())
+            let cl = cr.length()
+            if cl > 1.0e-8f32 {
+                axis = cr.scale(1.0f32 / cl)
+                cos_o = 1.0f32
+                cos_e = 0.0f32
+            }
+        }
+    }
+
+    let max_range = pe_math.f32_max(restir_f4(lt.pos_range)[3u64], 1.0e-3f32)
+    LightBoundInfo {
+        bmin_x: bmin.x, bmin_y: bmin.y, bmin_z: bmin.z
+        bmax_x: bmax.x, bmax_y: bmax.y, bmax_z: bmax.z
+        ax_x: axis.x, ax_y: axis.y, ax_z: axis.z
+        cos_o, cos_e
+        flux: pe_math.f32_max(lt.flux(), 0.0f32)
+        max_range
+    }
+}
+
+/// Exact minimal bounding cone union (Conty Estevez & Kulla 2018).
+@deterministic
+priv fn restir_merge_bounds(a: LightBoundInfo, b: LightBoundInfo) -> LightBoundInfo {
+    let bmin_x = pe_math.f32_min(a.bmin_x, b.bmin_x)
+    let bmin_y = pe_math.f32_min(a.bmin_y, b.bmin_y)
+    let bmin_z = pe_math.f32_min(a.bmin_z, b.bmin_z)
+    let bmax_x = pe_math.f32_max(a.bmax_x, b.bmax_x)
+    let bmax_y = pe_math.f32_max(a.bmax_y, b.bmax_y)
+    let bmax_z = pe_math.f32_max(a.bmax_z, b.bmax_z)
+    let flux = a.flux + b.flux
+    let max_range = pe_math.f32_max(a.max_range, b.max_range)
+
+    if a.flux <= 0.0f32 {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: b.ax_x, ax_y: b.ax_y, ax_z: b.ax_z
+            cos_o: b.cos_o, cos_e: b.cos_e, flux, max_range
+        }
+    }
+    if b.flux <= 0.0f32 {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: a.ax_x, ax_y: a.ax_y, ax_z: a.ax_z
+            cos_o: a.cos_o, cos_e: a.cos_e, flux, max_range
+        }
+    }
+
+    let cos_e = pe_math.f32_min(a.cos_e, b.cos_e)
+    if a.cos_o <= -0.999f32 || b.cos_o <= -0.999f32 {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: 0.0f32, ax_y: 1.0f32, ax_z: 0.0f32
+            cos_o: -1.0f32, cos_e: -1.0f32, flux, max_range
+        }
+    }
+
+    let (p_ax, p_co, q_ax, q_co) = if a.cos_o <= b.cos_o {
+        (pe_math.vec3(a.ax_x, a.ax_y, a.ax_z), a.cos_o, pe_math.vec3(b.ax_x, b.ax_y, b.ax_z), b.cos_o)
+    } else {
+        (pe_math.vec3(b.ax_x, b.ax_y, b.ax_z), b.cos_o, pe_math.vec3(a.ax_x, a.ax_y, a.ax_z), a.cos_o)
+    }
+
+    let th_p = std.f32.acos(pe_math.f32_clamp(p_co, -1.0f32, 1.0f32))
+    let th_q = std.f32.acos(pe_math.f32_clamp(q_co, -1.0f32, 1.0f32))
+    let dpq = pe_math.f32_clamp(p_ax.dot(q_ax), -1.0f32, 1.0f32)
+    let th_d = std.f32.acos(dpq)
+
+    if pe_math.f32_min(th_d + th_q, RESTIR_PI) <= th_p {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: p_ax.x, ax_y: p_ax.y, ax_z: p_ax.z
+            cos_o: p_co, cos_e, flux, max_range
+        }
+    }
+    let th_o = 0.5f32 * (th_p + th_d + th_q)
+    if th_o >= RESTIR_PI - 1.0e-4f32 {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: 0.0f32, ax_y: 1.0f32, ax_z: 0.0f32
+            cos_o: -1.0f32, cos_e: -1.0f32, flux, max_range
+        }
+    }
+    let th_r = th_o - th_p
+    let merged_ax = if th_d > 1.0e-5f32 {
+        let sin_d = std.f32.sin(th_d)
+        let w0 = std.f32.sin(th_d - th_r) / sin_d
+        let w1 = std.f32.sin(th_r) / sin_d
+        p_ax.scale(w0).add(q_ax.scale(w1)).normalize()
+    } else {
+        p_ax
+    }
+    LightBoundInfo {
+        bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+        ax_x: merged_ax.x, ax_y: merged_ax.y, ax_z: merged_ax.z
+        cos_o: std.f32.cos(th_o), cos_e, flux, max_range
+    }
+}
+
+priv fn restir_node_from_bounds(b: LightBoundInfo, child_x: u32, child_y: u32, meta_z: u32) -> RestirLightNode {
+    RestirLightNode {
+        bmin_flux: f32x4(b.bmin_x, b.bmin_y, b.bmin_z, b.flux)
+        bmax_cos_o: f32x4(b.bmax_x, b.bmax_y, b.bmax_z, b.cos_o)
+        axis_cos_e: f32x4(b.ax_x, b.ax_y, b.ax_z, b.cos_e)
+        children_meta: u32x4(child_x, child_y, meta_z, std.f32.to_bits(b.max_range))
+    }
+}
+
+priv fn restir_bounds_from_node(nd: RestirLightNode) -> LightBoundInfo {
+    let f0 = restir_f4(nd.bmin_flux)
+    let f1 = restir_f4(nd.bmax_cos_o)
+    let f2 = restir_f4(nd.axis_cos_e)
+    let cm = restir_u4(nd.children_meta)
+    LightBoundInfo {
+        bmin_x: f0[0u64], bmin_y: f0[1u64], bmin_z: f0[2u64]
+        bmax_x: f1[0u64], bmax_y: f1[1u64], bmax_z: f1[2u64]
+        ax_x: f2[0u64], ax_y: f2[1u64], ax_z: f2[2u64]
+        cos_o: f1[3u64], cos_e: f2[3u64], flux: f0[3u64], max_range: std.f32.from_bits(cm[3u64])
+    }
+}
+
+/// Finds the optimal split index inside Morton-sorted range `[lo, hi)` using the highest differing
+/// Morton bit (Karras LBVH spatial partition), falling back to a power-balanced midpoint when
+/// Morton codes coincide.
+@deterministic
+priv fn restir_find_split(mortons: [u32], prefix_flux: [f32], lo: u64, hi: u64) -> u64 {
+    let first_m = mortons[lo]
+    let last_m = mortons[hi - 1u64]
+    if first_m != last_m {
+        let diff = first_m ^ last_m
+        // Highest differing bit mask via binary search on the sorted Morton codes
+        let bit = 31u32
+        while bit > 0u32 && ((diff >> bit) & 1u32) == 0u32 {
+            bit -= 1u32
+        }
+        let mask = 1u32 << bit
+        let l = lo
+        let r = hi - 1u64
+        while l + 1u64 < r {
+            let m = (l + r) >> 1u64
+            if (mortons[m] & mask) == (first_m & mask) { l = m } else { r = m }
+        }
+        let split = l + 1u64
+        if split > lo && split < hi {
+            return split
+        }
+    }
+    // Power-balanced midpoint split
+    let lo_f = if lo == 0u64 { 0.0f32 } else { prefix_flux[lo - 1u64] }
+    let hi_f = prefix_flux[hi - 1u64]
+    let half_f = lo_f + 0.5f32 * (hi_f - lo_f)
+    if hi_f > lo_f + 1.0e-8f32 {
+        let l = lo
+        let r = hi - 1u64
+        while l < r {
+            let m = (l + r) >> 1u64
+            if prefix_flux[m] < half_f { l = m + 1u64 } else { r = m }
+        }
+        let sp = if l <= lo { lo + 1u64 } else if l >= hi { hi - 1u64 } else { l }
+        return sp
+    }
+    lo + ((hi - lo) >> 1u64)
+}
+
+/// Recursively builds one BLAS subtree for sorted lights `[lo, hi)` into `out_nodes` (local indices).
+@deterministic
+priv fn restir_build_blas_rec(
+    bounds: [LightBoundInfo],
+    mortons: [u32],
+    prefix_flux: [f32],
+    lo: u64,
+    hi: u64,
+    mut out_nodes: Vec<RestirLightNode>,
+) -> (u32, LightBoundInfo) {
+    let count = hi - lo
+    let my_idx = out_nodes.len().to_u32()
+    if count <= RESTIR_LEAF_MAX_LIGHTS.to_u64() {
+        let acc = bounds[lo]
+        for i in (lo + 1u64)..hi {
+            acc = restir_merge_bounds(acc, bounds[i])
+        }
+        out_nodes.push(restir_node_from_bounds(acc, lo.to_u32(), count.to_u32(), 1u32 | (count.to_u32() << 8u32)))
+        return (my_idx, acc)
+    }
+
+    // Reserve placeholder for internal node so parent precedes children in preorder (L2 cache-friendly).
+    out_nodes.push(restir_node_from_bounds(bounds[lo], 0u32, 0u32, 0u32))
+    let mid = restir_find_split(mortons, prefix_flux, lo, hi)
+    let (left_i, lb) = restir_build_blas_rec(bounds, mortons, prefix_flux, lo, mid, mut out_nodes)
+    let (right_i, rb) = restir_build_blas_rec(bounds, mortons, prefix_flux, mid, hi, mut out_nodes)
+    let merged = restir_merge_bounds(lb, rb)
+    let sub_leaves = ((restir_u4(out_nodes[left_i.to_u64()].children_meta)[2u64] >> 8u32) + (restir_u4(out_nodes[right_i.to_u64()].children_meta)[2u64] >> 8u32))
+    out_nodes[my_idx.to_u64()] = restir_node_from_bounds(merged, left_i, right_i, sub_leaves << 8u32)
+    (my_idx, merged)
+}
+
+/// Recursively builds the TLAS binary hierarchy over `blas_roots[lo..hi]` into `nodes`.
+/// Top-down Morton-aligned partition of `[lo, hi)` into `<= 256` spatially coherent BLAS ranges
+/// so NO BLAS cluster or TLAS node ever straddles an octant boundary.
+@deterministic
+priv fn restir_partition_blas_ranges(
+    mortons: [u32],
+    prefix_flux: [f32],
+    lo: u64,
+    hi: u64,
+    depth: u32,
+    max_depth: u32,
+    min_blas: u64,
+    mut blas_lo: Vec<u64>,
+    mut blas_hi: Vec<u64>,
+) {
+    if depth >= max_depth || (hi - lo) <= min_blas {
+        blas_lo.push(lo)
+        blas_hi.push(hi)
+        return
+    }
+    let mid = restir_find_split(mortons, prefix_flux, lo, hi)
+    restir_partition_blas_ranges(mortons, prefix_flux, lo, mid, depth + 1u32, max_depth, min_blas, mut blas_lo, mut blas_hi)
+    restir_partition_blas_ranges(mortons, prefix_flux, mid, hi, depth + 1u32, max_depth, min_blas, mut blas_lo, mut blas_hi)
+}
+
+/// Recursively builds the TLAS binary hierarchy over Morton-aligned `blas_roots[lo..hi]` into `nodes`.
+@deterministic
+priv fn restir_build_tlas_rec(
+    blas_roots: [u32],
+    blas_bounds: [LightBoundInfo],
+    blas_mortons: [u32],
+    blas_pflux: [f32],
+    lo: u64,
+    hi: u64,
+    mut nodes: Vec<RestirLightNode>,
+) -> (u32, LightBoundInfo) {
+    if hi - lo == 1u64 {
+        return (blas_roots[lo], blas_bounds[lo])
+    }
+    let my_idx = nodes.len().to_u32()
+    nodes.push(restir_node_from_bounds(blas_bounds[lo], 0u32, 0u32, 0u32))
+    let mid = restir_find_split(blas_mortons, blas_pflux, lo, hi)
+    let (li, lb) = restir_build_tlas_rec(blas_roots, blas_bounds, blas_mortons, blas_pflux, lo, mid, mut nodes)
+    let (ri, rb) = restir_build_tlas_rec(blas_roots, blas_bounds, blas_mortons, blas_pflux, mid, hi, mut nodes)
+    let merged = restir_merge_bounds(lb, rb)
+    nodes[my_idx.to_u64()] = restir_node_from_bounds(merged, li, ri, 2u32)
+    (my_idx, merged)
+}
+
+/// 2-Level Spatial/Power Light BVH + Power-Importance Alias Table (supports up to 65,536 lights).
+pub struct RestirLightBvh {
+    /// Morton-reordered lights (contiguous per BLAS leaf for GPU L2 locality).
+    pub lights: Vec<RestirLight>
+    /// Mapping `sorted_index -> original_input_index`.
+    pub sorted_to_orig: Vec<u32>
+    /// Flat 2-level hierarchy: TLAS internal nodes at `[0 .. tlas_nodes)`, followed by BLAS subtrees.
+    pub nodes: Vec<RestirLightNode>
+    /// O(N) Vose power-importance alias table over `lights`.
+    pub alias_table: Vec<RestirAliasEntry>
+    /// Total luminance-weighted emitted flux across all lights.
+    pub total_flux: f32
+    /// Number of BLAS clusters constructed in level 1.
+    pub blas_count: u32
+    /// Number of TLAS internal nodes in level 2 (root = index 0).
+    pub tlas_internal_count: u32
+}
+
+pub fn RestirLightBvh.empty() -> RestirLightBvh {
+    RestirLightBvh {
+        lights: []
+        sorted_to_orig: []
+        nodes: []
+        alias_table: []
+        total_flux: 0.0f32
+        blas_count: 0u32
+        tlas_internal_count: 0u32
+    }
+}
+
+/// Deterministic 3-pass 10-bit LSD radix sort of 30-bit Morton keys (`O(N)`, 100% stable).
+@deterministic
+priv fn restir_radix_sort_morton(mut entries: Vec<MortonEntry>) {
+    let n = entries.len()
+    if n <= 1u64 { return }
+    let scratch = Vec.filled<MortonEntry>(n, MortonEntry { morton: 0u32, orig_idx: 0u32 })
+    let counts = Vec.filled<u32>(1024u64, 0u32)
+
+    for pass in 0u32..3u32 {
+        let shift = pass * 10u32
+        for c in 0u64..1024u64 { counts[c] = 0u32 }
+        for i in 0u64..n {
+            let bucket = ((entries[i].morton >> shift) & 1023u32).to_u64()
+            counts[bucket] += 1u32
+        }
+        let acc = 0u32
+        for c in 0u64..1024u64 {
+            let v = counts[c]
+            counts[c] = acc
+            acc += v
+        }
+        for i in 0u64..n {
+            let e = entries[i]
+            let bucket = ((e.morton >> shift) & 1023u32).to_u64()
+            let dst = counts[bucket].to_u64()
+            counts[bucket] += 1u32
+            scratch[dst] = e
+        }
+        for i in 0u64..n { entries[i] = scratch[i] }
+    }
+}
+
+/// Builds a deterministic O(N) Vose alias table over `lights` weighted by emitted flux.
+@deterministic
+pub fn restir_build_alias_table(lights: [RestirLight]) -> (Vec<RestirAliasEntry>, f32) {
+    let n = lights.len()
+    if n == 0u64 { return (Vec.new<RestirAliasEntry>(), 0.0f32) }
+    let total_f64 = 0.0f64
+    for i in 0u64..n {
+        total_f64 += pe_math.f32_max(lights[i].flux(), 0.0f32).to_f64()
+    }
+    let out = Vec.filled<RestirAliasEntry>(n, RestirAliasEntry { prob: 1.0f32, alt_id: 0u32 })
+    if total_f64 <= 1.0e-12 {
+        for i in 0u64..n { out[i] = RestirAliasEntry { prob: 1.0f32, alt_id: i.to_u32() } }
+        return (move out, 0.0f32)
+    }
+
+    let scaled = Vec.with_capacity<f64>(n)
+    let small = Vec.with_capacity<u32>(n)
+    let large = Vec.with_capacity<u32>(n)
+    let nf = n.to_f64()
+    for i in 0u64..n {
+        let p = pe_math.f32_max(lights[i].flux(), 0.0f32).to_f64() * nf / total_f64
+        scaled.push(p)
+        if p < 1.0 { small.push(i.to_u32()) } else { large.push(i.to_u32()) }
+    }
+
+    // Use stack pop from back (O(1) per op — zero Vec.remove(0)!)
+    while !small.is_empty() && !large.is_empty() {
+        let s = small.pop() catch { _ => 0u32 }
+        let l = large.pop() catch { _ => 0u32 }
+        out[s.to_u64()] = RestirAliasEntry { prob: pe_math.f32_clamp(scaled[s.to_u64()].to_f32(), 0.0f32, 1.0f32), alt_id: l }
+        let rem = (scaled[l.to_u64()] + scaled[s.to_u64()]) - 1.0
+        scaled[l.to_u64()] = rem
+        if rem < 1.0 { small.push(l) } else { large.push(l) }
+    }
+    while !large.is_empty() {
+        let l = large.pop() catch { _ => 0u32 }
+        out[l.to_u64()] = RestirAliasEntry { prob: 1.0f32, alt_id: l }
+    }
+    while !small.is_empty() {
+        let s = small.pop() catch { _ => 0u32 }
+        out[s.to_u64()] = RestirAliasEntry { prob: 1.0f32, alt_id: s }
+    }
+    (move out, total_f64.to_f32())
+}
+
+/// Builds the 2-level Spatial/Power Light BVH (`TLAS + SimPool-parallel BLAS clusters`) with
+/// guaranteed bit-exact `1T == 2T == 4T == 8T` output for up to 65,536 dynamic lights.
+pub fn RestirLightBvh.build(input_lights: [RestirLight]) -> RestirLightBvh {
+    let raw_n = input_lights.len()
+    if raw_n == 0u64 { return RestirLightBvh.empty() }
+    let n = std.num.min<u64>(raw_n, RESTIR_MAX_LIGHTS.to_u64())
+
+    // 1. Global scene centroid AABB for 30-bit Morton quantization
+    let p0 = input_lights[0u64].pos()
+    let gmin_x = p0.x; let gmin_y = p0.y; let gmin_z = p0.z
+    let gmax_x = p0.x; let gmax_y = p0.y; let gmax_z = p0.z
+    for i in 1u64..n {
+        let p = input_lights[i].pos()
+        if p.x < gmin_x { gmin_x = p.x } else if p.x > gmax_x { gmax_x = p.x }
+        if p.y < gmin_y { gmin_y = p.y } else if p.y > gmax_y { gmax_y = p.y }
+        if p.z < gmin_z { gmin_z = p.z } else if p.z > gmax_z { gmax_z = p.z }
+    }
+    // Isotropic cube scaling guarantees Morton splits always cut the longest world-space axis,
+    // producing compact cubic bounding boxes across non-cubic arenas!
+    let span_max = pe_math.f32_max(
+        pe_math.f32_max(gmax_x - gmin_x, gmax_y - gmin_y),
+        pe_math.f32_max(gmax_z - gmin_z, 1.0e-4f32),
+    )
+    let inv_span = 1.0f32 / span_max
+
+    let entries = Vec.with_capacity<MortonEntry>(n)
+    for i in 0u64..n {
+        let p = input_lights[i].pos()
+        let code = restir_morton3d((p.x - gmin_x) * inv_span, (p.y - gmin_y) * inv_span, (p.z - gmin_z) * inv_span)
+        entries.push(MortonEntry { morton: code, orig_idx: i.to_u32() })
+    }
+
+    // 2. O(N) 3-pass 10-bit LSD radix sort -> spatially coherent light order
+    restir_radix_sort_morton(mut entries)
+
+    let sorted_lights = Vec.with_capacity<RestirLight>(n)
+    let sorted_to_orig = Vec.with_capacity<u32>(n)
+    let mortons = Vec.with_capacity<u32>(n)
+    let bounds = Vec.with_capacity<LightBoundInfo>(n)
+    let prefix_flux = Vec.with_capacity<f32>(n)
+    let acc_flux = 0.0f32
+    for i in 0u64..n {
+        let e = entries[i]
+        let lt = input_lights[e.orig_idx.to_u64()]
+        let b = restir_light_bounds(lt)
+        acc_flux += b.flux
+        sorted_lights.push(lt)
+        sorted_to_orig.push(e.orig_idx)
+        mortons.push(e.morton)
+        bounds.push(b)
+        prefix_flux.push(acc_flux)
+    }
+
+    // 3. Partition into Morton-aligned BLAS clusters (`<= 256` clusters, zero octant straddling!)
+    let bounds_v = bounds.view_of()
+    let mortons_v = mortons.view_of()
+    let pflux_v = prefix_flux.view_of()
+
+    let blas_lo = Vec.with_capacity<u64>(256u64)
+    let blas_hi = Vec.with_capacity<u64>(256u64)
+    if n <= 64u64 {
+        blas_lo.push(0u64)
+        blas_hi.push(n)
+    } else {
+        let min_blas = std.num.max<u64>(64u64, (n + 255u64) / 256u64)
+        restir_partition_blas_ranges(mortons_v, pflux_v, 0u64, n, 0u32, 8u32, min_blas, mut blas_lo, mut blas_hi)
+    }
+    let blas_count_u64 = blas_lo.len()
+    let blas_lo_v = blas_lo.view_of()
+    let blas_hi_v = blas_hi.view_of()
+
+    let blas_nodes_slots = Vec.with_capacity<Vec<RestirLightNode>>(blas_count_u64)
+    for _ in 0u64..blas_count_u64 { blas_nodes_slots.push(Vec.new<RestirLightNode>()) }
+
+    if blas_count_u64 >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Vec<RestirLightNode>>(
+            mut blas_nodes_slots.items.slice_mut(0u64, blas_count_u64),
+            1u64,
+            |bi: u64, mut slot: [Vec<RestirLightNode>]| {
+                let lo = blas_lo_v[bi]
+                let hi = blas_hi_v[bi]
+                if hi > lo {
+                    let local = Vec.with_capacity<RestirLightNode>((hi - lo) * 2u64)
+                    let _ = restir_build_blas_rec(bounds_v, mortons_v, pflux_v, lo, hi, mut local)
+                    slot[0u64] = move local
+                }
+            },
+        )
+    } else {
+        for bi in 0u64..blas_count_u64 {
+            let lo = blas_lo_v[bi]
+            let hi = blas_hi_v[bi]
+            if hi > lo {
+                let local = Vec.with_capacity<RestirLightNode>((hi - lo) * 2u64)
+                let _ = restir_build_blas_rec(bounds_v, mortons_v, pflux_v, lo, hi, mut local)
+                blas_nodes_slots[bi] = move local
+            }
+        }
+    }
+
+    // 4. Assemble flat 2-level node array: TLAS internal nodes at [0..tlas_internal), then BLASes.
+    let active_blas = Vec.with_capacity<u64>(blas_count_u64)
+    let total_blas_nodes = 0u64
+    for bi in 0u64..blas_count_u64 {
+        if !blas_nodes_slots[bi].is_empty() {
+            active_blas.push(bi)
+            total_blas_nodes += blas_nodes_slots[bi].len()
+        }
+    }
+    let ab = active_blas.len()
+    let tlas_internal = if ab > 1u64 { ab - 1u64 } else { 0u64 }
+    let all_nodes = Vec.with_capacity<RestirLightNode>(tlas_internal + total_blas_nodes)
+
+    // Pre-compute deterministic BLAS root offsets after TLAS internal nodes.
+    let blas_roots = Vec.with_capacity<u32>(ab)
+    let blas_bounds = Vec.with_capacity<LightBoundInfo>(ab)
+    let blas_mortons = Vec.with_capacity<u32>(ab)
+    let blas_pflux = Vec.with_capacity<f32>(ab)
+    let blas_f_acc = 0.0f32
+    let cursor = tlas_internal.to_u32()
+    for ai in 0u64..ab {
+        let bi = active_blas[ai]
+        let bb = restir_bounds_from_node(blas_nodes_slots[bi][0u64])
+        blas_f_acc += bb.flux
+        blas_roots.push(cursor)
+        blas_bounds.push(bb)
+        blas_mortons.push(mortons_v[blas_lo_v[bi]])
+        blas_pflux.push(blas_f_acc)
+        cursor += blas_nodes_slots[bi].len().to_u32()
+    }
+
+    // Build TLAS internal nodes `[0 .. tlas_internal)` (root = 0) using exact Morton splits
+    if ab > 1u64 {
+        let _ = restir_build_tlas_rec(blas_roots.view_of(), blas_bounds.view_of(), blas_mortons.view_of(), blas_pflux.view_of(), 0u64, ab, mut all_nodes)
+    }
+
+    // Append all BLAS subtrees, relocating internal child indices by each BLAS's base offset.
+    for ai in 0u64..ab {
+        let bi = active_blas[ai]
+        let base_off = blas_roots[ai]
+        let local_nodes: view Vec<RestirLightNode> = blas_nodes_slots[bi]
+        for ni in 0u64..local_nodes.len() {
+            let nd = local_nodes[ni]
+            let cm = restir_u4(nd.children_meta)
+            let is_leaf = (cm[2u64] & 1u32) != 0u32
+            if is_leaf {
+                all_nodes.push(nd)
+            } else {
+                let lx = cm[0u64] + base_off
+                let ry = cm[1u64] + base_off
+                all_nodes.push(RestirLightNode {
+                    bmin_flux: nd.bmin_flux
+                    bmax_cos_o: nd.bmax_cos_o
+                    axis_cos_e: nd.axis_cos_e
+                    children_meta: u32x4(lx, ry, cm[2u64], cm[3u64])
+                })
+            }
+        }
+    }
+
+    let (alias_table, total_flux) = restir_build_alias_table(sorted_lights.view_of())
+
+    RestirLightBvh {
+        lights: move sorted_lights
+        sorted_to_orig: move sorted_to_orig
+        nodes: move all_nodes
+        alias_table: move alias_table
+        total_flux
+        blas_count: ab.to_u32()
+        tlas_internal_count: tlas_internal.to_u32()
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a digest over the BVH nodes and sorted light buffers
+/// (used to verify bit-exact `1T == 2T == 4T == 8T` construction).
+pub fn RestirLightBvh.digest_u64(bvh: view RestirLightBvh) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let node_bytes = std.pod.slice_to_bytes<RestirLightNode>(bvh.nodes.view_of())
+    for b in node_bytes.view_of() {
+        h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+    }
+    let light_bytes = std.pod.slice_to_bytes<RestirLight>(bvh.lights.view_of())
+    for b in light_bytes.view_of() {
+        h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+    }
+    h
+}
+
+/// O(1) power-importance sampling via Vose alias table. Returns `(light_id, pmf)`.
+@inline @deterministic
+pub fn RestirLightBvh.sample_alias(bvh: view RestirLightBvh, u1: f32, u2: f32) -> (u32, f32) {
+    let n = bvh.alias_table.len()
+    if n == 0u64 { return (RESTIR_INVALID_LIGHT, 0.0f32) }
+    let idx = std.num.min<u64>((pe_math.f32_clamp(u1, 0.0f32, 0.9999999f32) * n.to_f32()).to_u64(), n - 1u64)
+    let entry = bvh.alias_table[idx]
+    let picked = if u2 < entry.prob { idx.to_u32() } else { entry.alt_id }
+    let pmf = if bvh.total_flux > 0.0f32 {
+        pe_math.f32_max(bvh.lights[picked.to_u64()].flux(), 0.0f32) / bvh.total_flux
+    } else {
+        1.0f32 / n.to_f32()
+    }
+    (picked, pmf)
+}

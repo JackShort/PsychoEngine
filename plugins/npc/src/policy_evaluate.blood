@@ -1,0 +1,709 @@
+/// Reading sensors, scoring and choosing the next mode.
+namespace pe_npc
+
+// ============================================================================
+// Sensor Sampling, Condition & Utility Scoring (`policy.rs`)
+// ============================================================================
+
+@deterministic
+pub fn sample_bool_sensor(obs: Observation, sensor: Sensor, category: Option<str>, target: Option<str>, tag: Option<str>) -> bool {
+    match sensor {
+        .HasVisible => {
+            for i in 0u64..obs.visible.len() {
+                if match target { .Some(id) => obs.visible[i].id == id, .None => true } { return true }
+            }
+            false
+        }
+        .HasProximity => {
+            for i in 0u64..obs.proximity.len() {
+                if match target { .Some(id) => obs.proximity[i].id == id, .None => true } { return true }
+            }
+            false
+        }
+        .HasHeard => {
+            for i in 0u64..obs.heard.len() {
+                if match category { .Some(c) => obs.heard[i].category == c, .None => true } { return true }
+            }
+            false
+        }
+        .HasClaim => {
+            for i in 0u64..obs.claims.len() {
+                let cl = obs.claims[i]
+                if match tag { .Some(t) => vec_contains_str(cl.tags.view_of(), t), .None => true } { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+@deterministic
+pub fn sample_numeric_sensor(
+    obs: Observation,
+    sensor: Sensor,
+    category: Option<str>,
+    target: Option<str>,
+    tag: Option<str>,
+    ticks_in_mode: u32,
+) -> Option<f64> {
+    match sensor {
+        .VisibleCount => {
+            let n: u64 = 0u64
+            for i in 0u64..obs.visible.len() {
+                if match target { .Some(id) => obs.visible[i].id == id, .None => true } { n += 1u64 }
+            }
+            .Some(n.to_f64())
+        }
+        .NearestVisibleDistance => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.visible.len() {
+                if match target { .Some(id) => obs.visible[i].id == id, .None => true } {
+                    let v = obs.visible[i].distance.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Less { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .MaxVisibleExposure => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.visible.len() {
+                if match target { .Some(id) => obs.visible[i].id == id, .None => true } {
+                    let v = obs.visible[i].exposure.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Greater { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .ProximityCount => {
+            let n: u64 = 0u64
+            for i in 0u64..obs.proximity.len() {
+                if match target { .Some(id) => obs.proximity[i].id == id, .None => true } { n += 1u64 }
+            }
+            .Some(n.to_f64())
+        }
+        .NearestProximityDistance => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.proximity.len() {
+                if match target { .Some(id) => obs.proximity[i].id == id, .None => true } {
+                    let v = obs.proximity[i].distance.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Less { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .HeardCount => {
+            let n: u64 = 0u64
+            for i in 0u64..obs.heard.len() {
+                if match category { .Some(c) => obs.heard[i].category == c, .None => true } { n += 1u64 }
+            }
+            .Some(n.to_f64())
+        }
+        .MaxHeardIntensity => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.heard.len() {
+                if match category { .Some(c) => obs.heard[i].category == c, .None => true } {
+                    let v = obs.heard[i].intensity.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Greater { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .NearestHeardDistance => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.heard.len() {
+                if match category { .Some(c) => obs.heard[i].category == c, .None => true } {
+                    let v = obs.heard[i].distance.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Less { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .ClaimCount => {
+            let n: u64 = 0u64
+            for i in 0u64..obs.claims.len() {
+                let cl = obs.claims[i]
+                if match tag { .Some(t) => vec_contains_str(cl.tags.view_of(), t), .None => true } { n += 1u64 }
+            }
+            .Some(n.to_f64())
+        }
+        .TicksInMode => .Some(ticks_in_mode.to_f64())
+        _ => .None
+    }
+}
+
+priv fn PolicyCondition.default_name(c: PolicyCondition) -> str {
+    if c.name is .Some(n) { return n.clone() }
+    if c.sensor is .Some(s) {
+        let base = "sensor.${s.key()}"
+        if c.category is .Some(cat) { return "${base}:${cat}" }
+        if c.target is .Some(tgt) { return "${base}:${tgt}" }
+        if c.tag is .Some(tg) { return "${base}:${tg}" }
+        return base
+    }
+    let key = match c.fact { .Some(fk) => fk, .None => "fact" }
+    let ff = match c.field { .Some(f) => f, .None => FactField.Value }
+    match ff {
+        .Value => "fact.${key}"
+        .Exists => "fact.${key}.exists"
+        .Confidence => "fact.${key}.confidence"
+        .Age => "fact.${key}.age"
+    }
+}
+
+priv fn fmt_bool_json(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn fmt_expected_op(op: CompareOp, rhs: f64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    let text = "${op.symbol()} ${pe_codec.fmt_f64_shortest(rhs)}"
+    push_json_str(mut b, text)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@deterministic
+priv fn PolicyCondition.evaluate(c: PolicyCondition, obs: Observation, tick: u32, ticks_in_mode: u32) -> (bool, Option<str>, Option<str>) {
+    if c.sensor is .Some(sensor) {
+        if sensor.is_bool() {
+            let actual = sample_bool_sensor(obs, sensor, c.category, c.target, c.tag)
+            let wanted = match c.value { .Some(.Bool { value: w }) => w, _ => true }
+            let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+            let passed = (actual == wanted) != is_ne
+            return (passed, .Some(fmt_bool_json(actual)), .Some(fmt_bool_json(wanted)))
+        }
+        let actual = sample_numeric_sensor(obs, sensor, c.category, c.target, c.tag, ticks_in_mode)
+        let rhs = match c.value { .Some(.Num { value: n }) => n, _ => 0.0 }
+        let op = match c.op { .Some(o) => o, .None => CompareOp.Eq }
+        let passed = match actual { .Some(lhs) => op.eval_f64(lhs, rhs), .None => false }
+        let val_json: Option<str> = match actual { .Some(v) => .Some(pe_codec.fmt_f32_shortest(zero_f32(v.to_f32()))), .None => .None }
+        return (passed, move val_json, .Some(fmt_expected_op(op, rhs)))
+    }
+    let key = match c.fact { .Some(k) => k, .None => "" }
+    let fact_opt = obs.facts.get_view(key)
+    if c.exists is .Some(want_exists) {
+        let actual = fact_opt is .Some(_)
+        return (actual == want_exists, .Some(fmt_bool_json(actual)), .Some(fmt_bool_json(want_exists)))
+    }
+    let ff = match c.field { .Some(f) => f, .None => FactField.Value }
+    match ff {
+        .Exists => {
+            let actual = fact_opt is .Some(_)
+            let wanted = match c.value { .Some(.Bool { value: w }) => w, _ => true }
+            let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+            let passed = (actual == wanted) != is_ne
+            (passed, .Some(fmt_bool_json(actual)), .Some(fmt_bool_json(wanted)))
+        }
+        .Confidence => {
+            let actual: Option<f64> = match fact_opt { .Some(f) => .Some(f.confidence.to_f64()), .None => .None }
+            let rhs = match c.value { .Some(.Num { value: n }) => n, _ => 0.0 }
+            let op = match c.op { .Some(o) => o, .None => CompareOp.Ge }
+            let passed = match actual { .Some(lhs) => op.eval_f64(lhs, rhs), .None => false }
+            let vj: Option<str> = match actual { .Some(v) => .Some(pe_codec.fmt_f32_shortest(zero_f32(v.to_f32()))), .None => .None }
+            (passed, move vj, .Some(fmt_expected_op(op, rhs)))
+        }
+        .Age => {
+            let actual: Option<u32> = match fact_opt {
+                .Some(f) => .Some(if tick >= f.tick { tick - f.tick } else { 0u32 })
+                .None => .None
+            }
+            let rhs = match c.value { .Some(.Num { value: n }) => n, _ => 0.0 }
+            let op = match c.op { .Some(o) => o, .None => CompareOp.Le }
+            let passed = match actual { .Some(lhs) => op.eval_f64(lhs.to_f64(), rhs), .None => false }
+            let vj: Option<str> = match actual { .Some(v) => .Some("${v}"), .None => .None }
+            (passed, move vj, .Some(fmt_expected_op(op, rhs)))
+        }
+        .Value => {
+            let .Some(f) = fact_opt else {
+                let wanted_j = match c.value {
+                    .Some(cv) => {
+                        let b = std.bytes.Bytes.with_capacity(16u64)
+                        push_json_cond_val(mut b, cv)
+                        std.text.from_utf8_lossy(b.view_of())
+                    }
+                    .None => "true"
+                }
+                return (false, .Some("null"), .Some(wanted_j))
+            }
+            let fv_json = fact_value_to_json(f.value)
+            let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+            match c.value {
+                .None => {
+                    let passed = match f.value.as_bool() { .Some(b) => b, .None => true }
+                    (passed, .Some(fv_json), .Some("true"))
+                }
+                .Some(.Bool { value: w }) => {
+                    let passed = match f.value.as_bool() { .Some(a) => (a == w) != is_ne, .None => false }
+                    (passed, .Some(fv_json), .Some(fmt_bool_json(w)))
+                }
+                .Some(.Str { value: w }) => {
+                    let passed = match f.value.as_str() { .Some(a) => (a == w) != is_ne, .None => false }
+                    let wb = std.bytes.Bytes.with_capacity(w.len() + 2u64)
+                    push_json_str(mut wb, w)
+                    (passed, .Some(fv_json), .Some(std.text.from_utf8_lossy(wb.view_of())))
+                }
+                .Some(.Num { value: rhs }) => {
+                    let op = match c.op { .Some(o) => o, .None => CompareOp.Eq }
+                    let passed = match f.value.as_f64() { .Some(lhs) => op.eval_f64(lhs, rhs), .None => false }
+                    (passed, .Some(fv_json), .Some(fmt_expected_op(op, rhs)))
+                }
+                .Some(.Invalid) => (false, .Some(fv_json), .Some("null"))
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn ScoreTerm.evaluate(s: ScoreTerm, obs: Observation, tick: u32, ticks_in_mode: u32) -> f64 {
+    let raw: Option<f64> = if s.sensor is .Some(sensor) {
+        if sensor.is_bool() {
+            .Some(if sample_bool_sensor(obs, sensor, s.category, s.target, s.tag) { 1.0 } else { 0.0 })
+        } else {
+            sample_numeric_sensor(obs, sensor, s.category, s.target, s.tag, ticks_in_mode)
+        }
+    } else {
+        let key = match s.fact { .Some(k) => k, .None => "" }
+        let fact_opt = obs.facts.get_view(key)
+        let ff = match s.field { .Some(f) => f, .None => FactField.Value }
+        match ff {
+            .Exists => .Some(if fact_opt is .Some(_) { 1.0 } else { 0.0 })
+            .Confidence => match fact_opt { .Some(f) => .Some(f.confidence.to_f64()), .None => .None }
+            .Age => match fact_opt {
+                .Some(f) => .Some((if tick >= f.tick { tick - f.tick } else { 0u32 }).to_f64())
+                .None => .None
+            }
+            .Value => match fact_opt {
+                .Some(f) => match f.value.as_f64() {
+                    .Some(n) => .Some(n)
+                    .None => match f.value.as_bool() { .Some(b) => .Some(if b { 1.0 } else { 0.0 }), .None => .None }
+                }
+                .None => .None
+            }
+        }
+    }
+    let .Some(x) = raw else { return s.missing.to_f64() }
+    let lo = s.range[0u64].to_f64()
+    let hi = s.range[1u64].to_f64()
+    let t = pe_math.f64_clamp((x - lo) / (hi - lo), 0.0, 1.0)
+    s.curve.eval(t) * s.weight.to_f64()
+}
+
+priv fn truncate_str_bytes(s: str, max_bytes: u64) -> str {
+    let b: [u8] = s
+    if b.len() <= max_bytes { return s.clone() }
+    std.text.from_utf8_lossy(b[0u64..max_bytes])
+}
+
+priv fn push_cond_dedup(
+    mut out: Vec<Condition>,
+    mut names: pe_codec.SortedMap<bool>,
+    base_name: str,
+    passed: bool,
+    move vj: Option<str>,
+    move ej: Option<str>,
+) {
+    if out.len() >= 32u64 { return }
+    let unique = base_name.clone()
+    let idx: u32 = 2u32
+    while names.contains(unique) {
+        unique = "${base_name}#${idx}"
+        idx += 1u32
+    }
+    let ub: [u8] = unique
+    if ub.len() > 128u64 {
+        unique = truncate_str_bytes(unique, 128u64)
+        if names.contains(unique) { return }
+    }
+    let _ = names.insert(unique.clone(), true)
+    out.push(Condition { name: unique, passed, value_json: move vj, expected_json: move ej })
+}
+
+priv fn push_rejected_alt(mut out: Vec<Alternative>, name: str, reason: str) {
+    if out.len() >= 32u64 { return }
+    out.push(Alternative.Detail {
+        name: truncate_str_bytes(name, 128u64)
+        reason: truncate_str_bytes(reason, 512u64)
+    })
+}
+
+priv fn fit_decision(mut d: Decision) {
+    while decision_encoded_len(d) > 4096u64 {
+        if !d.inputs.is_empty() {
+            d.inputs.clear()
+        } else if d.rejected.len() > 4u64 {
+            d.rejected.truncate(d.rejected.len() - 1u64)
+        } else if d.conditions.len() > 4u64 {
+            d.conditions.truncate(d.conditions.len() - 1u64)
+        } else {
+            d.rejected.clear()
+            if d.conditions.len() > 2u64 { d.conditions.truncate(2u64) }
+            break
+        }
+    }
+}
+
+/// Output of evaluating one agent's policy (enables zero-conflict `SimPool` parallel policy scoring).
+pub struct PolicyStepResult {
+    pub agent_id: str
+    pub cursor: PolicyCursor
+    pub cooldown_until: pe_codec.SortedMap<u32>
+    pub decision: Option<Decision>
+}
+
+pub fn PolicyStepResult.empty() -> PolicyStepResult {
+    PolicyStepResult {
+        agent_id: ""
+        cursor: PolicyCursor {
+            policy: "", mode: "", since: 0u32, ticks_in_mode: 0u32, serial: 0u32,
+            previous_mode: .None, reason: .None, score: .None,
+            cooldowns: pe_codec.SortedMap.new<u32>(), scores: pe_codec.SortedMap.new<f32>(), data_json: .None,
+        }
+        cooldown_until: pe_codec.SortedMap.new<u32>()
+        decision: .None
+    }
+}
+
+/// Pure deterministic single-agent policy step (`policy.rs::step_policy`).
+@deterministic
+pub fn compute_policy_step(
+    agent_id: str,
+    bound: BoundPolicy,
+    obs: Observation,
+    prev_cooldowns: pe_codec.SortedMap<u32>,
+    tick: u32,
+) -> PolicyStepResult {
+    // Filter expired cooldowns
+    let cooldown_until = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..prev_cooldowns.len() {
+        if prev_cooldowns.key_at(i) is .Some(k) && prev_cooldowns.val_at_view(i) is .Some(until) {
+            let uv: u32 = until
+            if uv > tick { let _ = cooldown_until.insert(k.to_owned(), move uv) }
+        }
+    }
+    let cursor = match obs.policy {
+        .Some(c) => c.clone_cursor()
+        .None => bound.initial_cursor()
+    }
+    let ticks_in_mode = if tick >= cursor.since { tick - cursor.since } else { 0u32 }
+    cursor.ticks_in_mode = ticks_in_mode
+    cursor.cooldowns.clear()
+    for i in 0u64..cooldown_until.len() {
+        if cooldown_until.key_at(i) is .Some(k) && cooldown_until.val_at_view(i) is .Some(until) {
+            let rem: u32 = until - tick
+            let _ = cursor.cooldowns.insert(k.to_owned(), move rem)
+        }
+    }
+    if !obs.decide || !bound.enabled {
+        return PolicyStepResult { agent_id: agent_id.clone(), cursor: move cursor, cooldown_until: move cooldown_until, decision: .None }
+    }
+
+    let policy = bound.policy
+    let current = cursor.mode.clone()
+    let .Some(current_mode) = policy.modes.get_view(current) else {
+        return PolicyStepResult { agent_id: agent_id.clone(), cursor: move cursor, cooldown_until: move cooldown_until, decision: .None }
+    }
+    let timed_out = match current_mode.timeout { .Some(t) => ticks_in_mode >= t, .None => false }
+    let locked = match current_mode.min_ticks { .Some(m) => ticks_in_mode < m, .None => false }
+
+    let conditions = Vec.new<Condition>()
+    let cond_names = pe_codec.SortedMap.new<bool>()
+    let rejected = Vec.new<Alternative>()
+    let inputs = pe_codec.SortedMap.new<str>()
+    let fb = std.bytes.Bytes.with_capacity(current.len() + 2u64)
+    push_json_str(mut fb, current)
+    let _ = inputs.insert("from", std.text.from_utf8_lossy(fb.view_of()))
+    let _ = inputs.insert("ticksInMode", "${ticks_in_mode}")
+    if timed_out { let _ = inputs.insert("timedOut", "true") }
+
+    // 1. Collect & sort applicable transitions by (priority desc, index asc)
+    let app_idx = Vec.new<u64>()
+    for i in 0u64..policy.transitions.len() {
+        let t = policy.transitions[i]
+        if t.from == current || (t.from == POLICY_ANY && t.to != current) {
+            app_idx.push(i)
+        }
+    }
+    let ai: u64 = 1u64
+    while ai < app_idx.len() {
+        let aj = ai
+        while aj > 0u64 {
+            let p_prev = policy.transitions[app_idx[aj - 1u64]].priority
+            let p_cur = policy.transitions[app_idx[aj]].priority
+            let swap_needed = p_cur > p_prev || (p_cur == p_prev && app_idx[aj] < app_idx[aj - 1u64])
+            if !swap_needed { break }
+            app_idx.swap(aj - 1u64, aj)
+            aj -= 1u64
+        }
+        ai += 1u64
+    }
+
+    let chosen_mode: Option<str> = .None
+    let chosen_reason: str = "stay"
+    let chosen_score: Option<f32> = .None
+    let blocked_by_min_ticks = false
+
+    for idx_i in 0u64..app_idx.len() {
+        let t = policy.transitions[app_idx[idx_i]]
+        let .Some(target_mode) = policy.modes.get_view(t.to) else { continue }
+        let is_interrupt = t.interrupt || target_mode.interrupt
+        let on_cd = match cooldown_until.get_view(t.to) { .Some(u) => u > tick, .None => false }
+        if on_cd {
+            push_rejected_alt(mut rejected, t.to, "cooldown")
+            continue
+        }
+        if locked && !timed_out {
+            let can_interrupt = is_interrupt
+                && current_mode.interruptible
+                && (!current_mode.interrupt || target_mode.priority > current_mode.priority || t.interrupt)
+            if !can_interrupt {
+                blocked_by_min_ticks = true
+                let why = if is_interrupt && !current_mode.interruptible { "uninterruptible" } else { "minTicks" }
+                push_rejected_alt(mut rejected, t.to, why)
+                continue
+            }
+        }
+        if t.on_timeout && !timed_out {
+            push_rejected_alt(mut rejected, t.to, "notTimedOut")
+            continue
+        }
+        let all_passed = true
+        let first_fail: Option<str> = .None
+        for ci in 0u64..t.when.len() {
+            let c = t.when[ci]
+            let (passed, vj, ej) = c.evaluate(obs, tick, ticks_in_mode)
+            let cname = c.default_name()
+            if !passed && (first_fail is .None) { first_fail = .Some(cname.clone()) }
+            push_cond_dedup(mut conditions, mut cond_names, cname, passed, move vj, move ej)
+            if !passed { all_passed = false }
+        }
+        if !all_passed {
+            let fn_str = match first_fail { .Some(s) => s, .None => "failed" }
+            push_rejected_alt(mut rejected, t.to, "condition:${fn_str}")
+            continue
+        }
+        chosen_reason = match t.reason {
+            .Some(r) => r.clone()
+            .None => if t.on_timeout { "timeout" } else if is_interrupt && locked { "interrupt" } else { "transition" }
+        }
+        chosen_mode = .Some(t.to.clone())
+        break
+    }
+
+    // 2. Utility scoring
+    let scores = pe_codec.SortedMap.new<f32>()
+    let has_utility = for i in 0u64..policy.modes.len() {
+        if policy.modes.val_at_view(i) is .Some(m) {
+            if m.has_utility() { break true }
+        }
+    } else { false }
+    if has_utility {
+        let elig_names = Vec.new<str>()
+        let elig_scores = Vec.new<f64>()
+        let elig_prio = Vec.new<i32>()
+        let elig_cur = Vec.new<bool>()
+        for i in 0u64..policy.modes.len() {
+            let .Some(mname_v) = policy.modes.key_at(i) else { continue }
+            let .Some(m) = policy.modes.val_at_view(i) else { continue }
+            let mname = mname_v.to_owned()
+            let is_current = mname == current
+            if !m.has_utility() && !(is_current && m.stay_bonus != 0.0f32) { continue }
+            let total = m.base_score.to_f64()
+            for ti in 0u64..m.score.len() {
+                total += m.score[ti].evaluate(obs, tick, ticks_in_mode)
+            }
+            if is_current { total += m.stay_bonus.to_f64() }
+            let quantized = zero_f32(total.to_f32())
+            let _ = scores.insert(mname.clone(), quantized)
+            if chosen_mode is .Some(_) { continue }
+            if !is_current {
+                let on_cd = match cooldown_until.get_view(mname) { .Some(u) => u > tick, .None => false }
+                if on_cd {
+                    push_rejected_alt(mut rejected, mname, "cooldown")
+                    continue
+                }
+                if locked && !timed_out {
+                    let can_interrupt = m.interrupt && current_mode.interruptible && m.priority > current_mode.priority
+                    if !can_interrupt {
+                        blocked_by_min_ticks = true
+                        let why = if m.interrupt && !current_mode.interruptible { "uninterruptible" } else { "minTicks" }
+                        push_rejected_alt(mut rejected, mname, why)
+                        continue
+                    }
+                }
+            }
+            elig_names.push(mname)
+            elig_scores.push(quantized.to_f64())
+            elig_prio.push(m.priority)
+            elig_cur.push(is_current)
+        }
+        if (chosen_mode is .None) && !elig_names.is_empty() {
+            // Sort by (score desc, priority desc, is_current desc, name asc)
+            let order = Vec.with_capacity<u64>(elig_names.len())
+            for i in 0u64..elig_names.len() { order.push(i) }
+            let oi: u64 = 1u64
+            while oi < order.len() {
+                let oj = oi
+                while oj > 0u64 {
+                    let ia = order[oj - 1u64]
+                    let ib = order[oj]
+                    let sc = total_cmp_f64(elig_scores[ib], elig_scores[ia])
+                    let better = match sc {
+                        .Greater => true
+                        .Less => false
+                        .Equal => if elig_prio[ib] != elig_prio[ia] {
+                            elig_prio[ib] > elig_prio[ia]
+                        } else if elig_cur[ib] != elig_cur[ia] {
+                            elig_cur[ib]
+                        } else {
+                            pe_codec.cmp_str_bytes(elig_names[ib], elig_names[ia]) is .Less
+                        }
+                    }
+                    if !better { break }
+                    order.swap(oj - 1u64, oj)
+                    oj -= 1u64
+                }
+                oi += 1u64
+            }
+            let best_i = order[0u64]
+            let best_name = elig_names[best_i]
+            let best_score = elig_scores[best_i]
+            let best_is_cur = elig_cur[best_i]
+            for k in 1u64..order.len() {
+                let li = order[k]
+                push_rejected_alt(
+                    mut rejected,
+                    elig_names[li].clone(),
+                    "score ${fmt_f64_fixed3(elig_scores[li])} < ${fmt_f64_fixed3(best_score)}",
+                )
+            }
+            chosen_reason = if best_is_cur { "stay" } else if locked && !timed_out { "interrupt" } else { "utility" }
+            chosen_mode = .Some(best_name.clone())
+            chosen_score = .Some(zero_f32(best_score.to_f32()))
+        }
+        // Serialize scores map into decision inputs
+        let sb = std.bytes.Bytes.with_capacity(64u64)
+        sb.push_byte(123u8)
+        for i in 0u64..scores.len() {
+            if i > 0u64 { sb.push_byte(44u8) }
+            if scores.key_at(i) is .Some(sk) && scores.val_at_view(i) is .Some(sv) {
+                push_json_str(mut sb, sk.to_owned())
+                sb.push_byte(58u8)
+                push_json_f32(mut sb, sv)
+            }
+        }
+        sb.push_byte(125u8)
+        let _ = inputs.insert("scores", std.text.from_utf8_lossy(sb.view_of()))
+    }
+
+    let next_mode = match chosen_mode {
+        .Some(nm) => nm
+        .None => {
+            chosen_reason = if blocked_by_min_ticks { "minTicks" } else { "stay" }
+            chosen_score = match scores.get_view(current) { .Some(v) => .Some(v), .None => .None }
+            current.clone()
+        }
+    }
+    let changed = next_mode != current
+    if changed {
+        if current_mode.cooldown is .Some(cd) {
+            let _ = cooldown_until.insert(current.clone(), tick + cd)
+        }
+        cursor.previous_mode = .Some(current)
+        cursor.mode = next_mode.clone()
+        cursor.since = tick
+        cursor.ticks_in_mode = 0u32
+        cursor.serial = if cursor.serial < 0xffff_ffffu32 { cursor.serial + 1u32 } else { 0xffff_ffffu32 }
+        cursor.data_json = match policy.modes.get_view(next_mode) {
+            .Some(nm) => match nm.data_json { .Some(dj) => .Some(dj.clone()), .None => .None }
+            .None => .None
+        }
+    } else {
+        cursor.ticks_in_mode = ticks_in_mode
+    }
+    cursor.reason = .Some(chosen_reason.clone())
+    cursor.score = chosen_score
+    cursor.scores = move scores
+    cursor.cooldowns.clear()
+    for i in 0u64..cooldown_until.len() {
+        if cooldown_until.key_at(i) is .Some(k) && cooldown_until.val_at_view(i) is .Some(until) {
+            if until > tick {
+                let rem: u32 = until - tick
+                let _ = cursor.cooldowns.insert(k.to_owned(), move rem)
+            }
+        }
+    }
+
+    let decision = Decision {
+        agent: agent_id.clone()
+        selected: next_mode
+        reason: .Some(chosen_reason)
+        conditions: move conditions
+        rejected: move rejected
+        inputs: move inputs
+    }
+    fit_decision(mut decision)
+    PolicyStepResult { agent_id: agent_id.clone(), cursor: move cursor, cooldown_until: move cooldown_until, decision: .Some(move decision) }
+}
+
+/// Evaluates all bound policies across active agents, using `SimPool.par_chunks_mut`
+/// when multiple agents have bound policies for bit-exact 1T == 2T == 4T == 8T scaling!
+@deterministic
+pub fn NpcStorage.evaluate_policies(mut st: NpcStorage, s: Scope) {
+    let tick = st.tick
+    let plan = s.plan
+    let policy_keys = plan.policies.keys_cloned()
+    let active_ids = Vec.new<str>()
+    for i in 0u64..policy_keys.len() {
+        if st.agents.contains(policy_keys[i]) {
+            active_ids.push(policy_keys[i].clone())
+        }
+    }
+    let n = active_ids.len()
+    if n == 0u64 { return }
+
+    let results = Vec.with_capacity<PolicyStepResult>(n)
+    for _ in 0u64..n { results.push(PolicyStepResult.empty()) }
+
+    if n >= 8u64 {
+        let chunk_size: u64 = 4u64
+        std.sync.SimPool.par_chunks_mut<PolicyStepResult>(
+            mut results.items.slice_mut(0u64, n),
+            chunk_size,
+            |chunk_idx, mut chunk| {
+                let base = chunk_idx * chunk_size
+                for li in 0u64..chunk.len() {
+                    let id = active_ids[base + li]
+                    if plan.policies.get_view(id) is .Some(bound) {
+                        if st.agents.get_view(id) is .Some(agent) {
+                            chunk[li] = compute_policy_step(id, bound, agent.view, agent.cooldown_until, tick)
+                        }
+                    }
+                }
+            },
+        )
+    } else {
+        for i in 0u64..n {
+            let id = active_ids[i]
+            if plan.policies.get_view(id) is .Some(bound) {
+                if st.agents.get_view(id) is .Some(agent) {
+                    results[i] = compute_policy_step(id, bound, agent.view, agent.cooldown_until, tick)
+                }
+            }
+        }
+    }
+
+    // Commit in canonical sorted agent ID order (in-place O(N), zero remove+insert!)
+    let (akeys, avals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut st.agents, pe_codec.SortedMap.new<AgentState>()))
+    let ai: u64 = 0u64
+    let i: u64 = 0u64
+    for res in move results {
+        let id = active_ids[i]
+        i += 1u64
+        while ai < akeys.len() && (pe_codec.cmp_str_bytes(akeys[ai], id) is .Less) {
+            ai += 1u64
+        }
+        if ai < akeys.len() && akeys[ai] == id {
+            avals[ai].cooldown_until = move res.cooldown_until
+            avals[ai].view.policy = .Some(move res.cursor)
+            avals[ai].pending_decision = move res.decision
+        }
+    }
+    st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
+}

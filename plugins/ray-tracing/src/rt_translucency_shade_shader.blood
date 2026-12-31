@@ -1,0 +1,477 @@
+/// The second half of the tracing shader: sky, refraction and the pass itself.
+namespace pe_ray_tracing
+
+priv const RT_TRANSLUCENCY_TRACE_BODY_WGSL_PART_1: str = r#"// Smooth analytic Hillaire-calibrated sky dome fallback.
+fn rt_eval_sky(dir_in: vec3f) -> vec3f {
+    let dir = rt_safe_norm(dir_in, vec3f(0.0, 1.0, 0.0));
+    let zenith = rt_params.sky_zenith_sun.xyz;
+    let horizon = rt_params.sky_horizon_reach.xyz;
+    let sun_dir = rt_safe_norm(rt_camera.sun_dir_fov.xyz, vec3f(0.3, 0.88, 0.36));
+    let sun_int = rt_params.sky_zenith_sun.w;
+    if (dir.y >= 0.0) {
+        let elev = pow(clamp(dir.y, 0.0, 1.0), 0.55);
+        let dome = mix(horizon, zenith, elev);
+        let cos_sun = max(dot(dir, sun_dir), 0.0);
+        let mie_glow = pow(cos_sun, 16.0) * 0.25 + pow(cos_sun, 128.0) * 1.5;
+        let sun_rgb = vec3f(1.0, 0.94, 0.84) * (sun_int * mie_glow);
+        return max(dome + sun_rgb, vec3f(0.0));
+    }
+    let down_t = clamp(-dir.y, 0.0, 1.0);
+    return max(mix(horizon * 0.55, zenith * 0.12, sqrt(down_t)), vec3f(0.0));
+}
+
+// Shades a hit triangle with direct sun + ambient + emission + RichHitRow emissive + optional GI-1.0 cache.
+fn rt_shade_hit(hit_p: vec3f, hit: RtMeshHit, used_rc: ptr<function, bool>) -> vec3f {
+    let sun_dir = rt_safe_norm(rt_camera.sun_dir_fov.xyz, vec3f(0.3, 0.88, 0.36));
+    let sun_int = rt_params.sky_zenith_sun.w;
+    let ndl = max(dot(hit.n, sun_dir), 0.0);
+    let ambient = mix(rt_params.sky_horizon_reach.xyz, rt_params.sky_zenith_sun.xyz, 0.5) * 0.28;
+    let direct = vec3f(1.0, 0.96, 0.90) * (ndl * sun_int * 0.31831);
+    var rad = hit.albedo * (direct + ambient) + hit.albedo * hit.emission + hit.emissive_rgb;
+
+    let rc_q = rt_rc_query(hit_p, hit.n, rt_camera.cam_pos_time.xyz);
+    if (rc_q.valid) {
+        *used_rc = true;
+        rad = max(mix(rad, rc_q.rgb, 0.35), hit.albedo * hit.emission + hit.emissive_rgb);
+    } else {
+        rt_rc_accumulate(hit_p, hit.n, rt_camera.cam_pos_time.xyz, rad);
+    }
+    return clamp(rad, vec3f(0.0), vec3f(32.0));
+}
+
+// Exact unpolarized dielectric Fresnel supporting n1 -> n2 and n2 -> n1 with TIR detection.
+struct RtFresnelResult {
+    f_exact: f32,
+    f_schlick: f32,
+    cos_t: f32,
+    tir: bool,
+}
+
+fn rt_fresnel_dielectric(cos_i_in: f32, eta_i: f32, eta_t: f32) -> RtFresnelResult {
+    let cos_i = clamp(cos_i_in, 0.0, 1.0);
+    let eta = eta_i / max(eta_t, 1e-4);
+    let sin2_i = max(0.0, 1.0 - cos_i * cos_i);
+    let sin2_t = eta * eta * sin2_i;
+    if (sin2_t >= 1.0) {
+        return RtFresnelResult(1.0, 1.0, 0.0, true);
+    }
+    let cos_t = sqrt(max(0.0, 1.0 - sin2_t));
+    let r_s = (eta_i * cos_i - eta_t * cos_t) / max(eta_i * cos_i + eta_t * cos_t, 1e-6);
+    let r_p = (eta_t * cos_i - eta_i * cos_t) / max(eta_t * cos_i + eta_i * cos_t, 1e-6);
+    let f_ex = clamp(0.5 * (r_s * r_s + r_p * r_p), 0.0, 1.0);
+    let r0_root = (eta_i - eta_t) / max(eta_i + eta_t, 1e-6);
+    let f0 = r0_root * r0_root;
+    let cos_eff = select(cos_t, cos_i, eta_i <= eta_t);
+    let one_m = clamp(1.0 - cos_eff, 0.0, 1.0);
+    let p5 = one_m * one_m * one_m * one_m * one_m;
+    let f_sch = clamp(f0 + (1.0 - f0) * p5, 0.0, 1.0);
+    return RtFresnelResult(f_ex, f_sch, cos_t, false);
+}
+
+// Exact Snell refracted ray direction (`inc` points INTO surface, `n_orient` opposes `inc`).
+fn rt_snell_dir(inc: vec3f, n_orient: vec3f, eta: f32, cos_i: f32, cos_t: f32) -> vec3f {
+    return rt_safe_norm(inc * eta + n_orient * (eta * cos_i - cos_t), inc);
+}
+
+// Procedural multi-octave water ripple normal perturbation.
+fn rt_perturb_water_normal(world_p: vec3f, base_n: vec3f, geo_n: vec3f, scale: f32, t_sec: f32) -> vec3f {
+    if (scale <= 1e-5) {
+        return base_n;
+    }
+    let p1 = world_p.x * 2.1 + world_p.z * 1.4 + t_sec * 1.7;
+    let p2 = world_p.x * -3.3 + world_p.z * 2.9 - t_sec * 2.3;
+    let p3 = world_p.x * 5.7 + world_p.z * -4.8 + t_sec * 3.1;
+    let dhdx = (cos(p1) * 2.1 * 0.45 + cos(p2) * -3.3 * 0.30 + cos(p3) * 5.7 * 0.15) * scale;
+    let dhdz = (cos(p1) * 1.4 * 0.45 + cos(p2) * 2.9 * 0.30 + cos(p3) * -4.8 * 0.15) * scale;
+    let pert = rt_safe_norm(base_n + vec3f(-dhdx, 0.0, -dhdz), base_n);
+    if (dot(pert, geo_n) < 0.25) {
+        return rt_safe_norm(mix(geo_n, pert, 0.5), geo_n);
+    }
+    return pert;
+}
+
+// Dual-layer refractive underwater caustic modulation projected along sun vector.
+fn rt_underwater_caustic(sub_p: vec3f, path_len: f32, t_sec: f32) -> f32 {
+    if ((rt_params.dims_frame_bounces.w & RT_PARAM_CAUSTICS) == 0u) {
+        return 1.0;
+    }
+    let sun_dir = rt_safe_norm(rt_camera.sun_dir_fov.xyz, vec3f(0.3, 0.88, 0.36));
+    let sy = max(sun_dir.y, 0.2);
+    let proj_xz = sub_p.xz - sun_dir.xz * (sub_p.y / sy);
+    let w1 = sin(proj_xz.x * 3.1 + proj_xz.y * 2.2 + t_sec * 1.9) * cos(proj_xz.x * 2.4 - proj_xz.y * 3.7 - t_sec * 1.3);
+    let w2 = sin(proj_xz.x * 5.3 - proj_xz.y * 4.1 - t_sec * 2.4) * cos(proj_xz.x * 4.2 + proj_xz.y * 5.1 + t_sec * 1.6);
+    let ridge = pow(clamp(0.5 + 0.5 * (w1 * 0.6 + w2 * 0.4), 0.0, 1.0), 3.0);
+    let depth_fade = exp(-0.08 * max(path_len, 0.0));
+    return 0.78 + 0.68 * ridge * depth_fade;
+}
+
+// Spatiotemporal low-discrepancy R2 noise (distinct per pixel and frame).
+fn rt_sample_noise(px: vec2u, frame_idx: u32, salt: u32) -> vec2f {
+    let fpx = vec2f(f32(px.x), f32(px.y));
+    let a = fract(52.9829189 * fract(dot(fpx + vec2f(f32(salt) * 13.0, 0.0), vec2f(0.06711056, 0.00583715))));
+    let b = fract(52.9829189 * fract(dot(fpx + vec2f(47.0, 17.0 + f32(salt) * 7.0), vec2f(0.00583715, 0.06711056))));
+    let turn = f32(frame_idx & 1023u);
+    return fract(vec2f(a, b) + turn * vec2f(0.754877669, 0.569840296));
+}
+
+fn rt_lobe_frame(n: vec3f) -> mat3x3f {
+    let s = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    return mat3x3f(
+        vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x),
+        vec3f(b, s + n.y * n.y * a, -n.y),
+        n,
+    );
+}
+
+// Eto & Tokuyoshi (2023) bounded GGX VNDF half-vector sampling (same proven formula as glossy.wgsl).
+fn rt_sample_ggx_vndf(v_loc: vec3f, alpha: f32, u: vec2f) -> vec3f {
+    let stretched = vec3f(alpha * v_loc.x, alpha * v_loc.y, v_loc.z);
+    let sz = max(length(stretched), 1e-6);
+    let s = 1.0 + length(v_loc.xy);
+    let a2 = alpha * alpha;
+    let s2 = s * s;
+    let k = (1.0 - a2) * s2 / max(s2 + a2 * v_loc.z * v_loc.z, 1e-6);
+    let iv = stretched / sz;
+    let b = k * iv.z;
+    let phi = RT_TAU * u.x;
+    let z = 1.0 - u.y * (1.0 + b);
+    let r = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+    let h = vec3f(r * cos(phi), r * sin(phi), z) + iv;
+    return rt_safe_norm(vec3f(alpha * h.x, alpha * h.y, max(1e-6, h.z)), vec3f(0.0, 0.0, 1.0));
+}
+
+// Traces a single wavelength channel through a thick refractive solid (with up to max_bounces
+// internal reflections/refractions and real 3D BVH exit-interface TIR detection).
+struct RtChannelRefr {
+    rad: vec3f,
+    path_len: f32,
+    fresnel_entry: f32,
+    tir_hit: bool,
+    scene_hit: bool,
+    bounces_taken: u32,
+}
+
+fn rt_trace_thick_channel(
+    surf_p: vec3f,
+    inc_dir: vec3f,
+    n_shade: vec3f,
+    n_geo: vec3f,
+    ior_c: f32,
+    thickness: f32,
+    sigma_a: vec3f,
+    surf_tint: vec3f,
+    max_bounces: u32,
+    max_dist: f32,
+    used_rc: ptr<function, bool>,
+) -> RtChannelRefr {
+    let v_dir = -inc_dir;
+    let cos_raw = dot(v_dir, n_shade);
+    let entering = cos_raw >= 0.0;
+    let n_orient = select(-n_shade, n_shade, entering);
+    let n_geo_o = select(-n_geo, n_geo, dot(v_dir, n_geo) >= 0.0);
+    let eta_i = select(ior_c, 1.0, entering);
+    let eta_t = select(1.0, ior_c, entering);
+    let fr0 = rt_fresnel_dielectric(abs(cos_raw), eta_i, eta_t);
+
+    if (fr0.tir) {
+        return RtChannelRefr(vec3f(0.0), 0.0, 1.0, true, false, 0u);
+    }
+
+    let dir_t = rt_snell_dir(inc_dir, n_orient, eta_i / max(eta_t, 1e-4), abs(cos_raw), fr0.cos_t);
+    // If the camera was already inside the glass (`!entering`), this ray exits immediately into air!
+    if (!entering) {
+        let ext_o = surf_p - n_geo_o * 0.004;
+        let ext_h = rt_mesh_trace(ext_o, dir_t, 0.002, max_dist);
+        let hit_sc = ext_h.t < max_dist;
+        let rad_ext = select(rt_eval_sky(dir_t), rt_shade_hit(ext_o + dir_t * ext_h.t, ext_h, used_rc), hit_sc);
+        return RtChannelRefr(rad_ext * surf_tint, 0.0, fr0.f_exact, false, hit_sc, 1u);
+    }
+
+    var cur_p = surf_p - n_geo_o * 0.004;
+    var cur_d = dir_t;
+    var throughput = surf_tint;
+    var accum_rad = vec3f(0.0);
+    var total_path = 0.0;
+    var tir_any = false;
+    var escaped_any = false;
+    var hit_scene_any = false;
+    var bounces_done = 0u;
+
+    for (var b = 0u; b < max_bounces; b = b + 1u) {
+        bounces_done = b + 1u;
+        let in_h = rt_mesh_trace(cur_p, cur_d, 0.002, max_dist);
+        if (in_h.t < max_dist) {
+            if (in_h.front) {
+                // Hit an opaque object embedded inside the medium.
+                let seg = in_h.t;
+                if (!escaped_any) {
+                    total_path = total_path + seg;
+                }
+                let beer = exp(-sigma_a * seg);
+                let hit_rad = rt_shade_hit(cur_p + cur_d * seg, in_h, used_rc);
+                accum_rad = accum_rad + throughput * beer * hit_rad;
+                hit_scene_any = true;
+                escaped_any = true;
+                break;
+            }
+            // Hit back/exit face of the closed glass solid (`!in_h.front`):
+            // `in_h.n` points INWARD (opposing `cur_d`), so `-cur_d . in_h.n >= 0`.
+            let seg = in_h.t;
+            if (!escaped_any) {
+                total_path = total_path + seg;
+            }
+            let beer = exp(-sigma_a * seg);
+            throughput = throughput * beer;
+            let exit_p = cur_p + cur_d * seg;
+            let n_inward = in_h.n;
+            let cos_exit = clamp(dot(-cur_d, n_inward), 0.0, 1.0);
+            let fr_exit = rt_fresnel_dielectric(cos_exit, ior_c, 1.0);
+            if (fr_exit.tir) {
+                if (!escaped_any) {
+                    tir_any = true;
+                }
+                // Internal total reflection bounces back inside the glass solid!
+                cur_d = rt_safe_norm(reflect(cur_d, n_inward), -cur_d);
+                cur_p = exit_p + n_inward * 0.004;
+                if ((b + 1u) == max_bounces) {
+                    // Exhausted bounces while trapped: estimate residual internal escape cleanly.
+                    let esc_h = rt_mesh_trace(cur_p, cur_d, 0.002, max_dist);
+                    let esc_sc = esc_h.t < max_dist;
+                    let esc_r = select(rt_eval_sky(cur_d), rt_shade_hit(cur_p + cur_d * esc_h.t, esc_h, used_rc), esc_sc);
+                    accum_rad = accum_rad + throughput * esc_r;
+                    hit_scene_any = hit_scene_any || esc_sc;
+                }
+                continue;
+            }
+            // Refract out from glass -> air!
+            let dir_out = rt_snell_dir(cur_d, n_inward, ior_c, cos_exit, fr_exit.cos_t);
+            let ext_o = exit_p - n_inward * 0.004;
+            let ext_h = rt_mesh_trace(ext_o, dir_out, 0.002, max_dist);
+            let ext_sc = ext_h.t < max_dist;
+            let ext_rad = select(rt_eval_sky(dir_out), rt_shade_hit(ext_o + dir_out * ext_h.t, ext_h, used_rc), ext_sc);
+            accum_rad = accum_rad + throughput * (1.0 - fr_exit.f_exact) * ext_rad;
+            hit_scene_any = hit_scene_any || ext_sc;
+            escaped_any = true;
+            // Track secondary internal reflection bounce if Fresnel exit is non-trivial.
+            if (((b + 1u) < max_bounces) && (fr_exit.f_exact > 0.02)) {
+                throughput = throughput * fr_exit.f_exact;
+                cur_d = rt_safe_norm(reflect(cur_d, n_inward), -cur_d);
+                cur_p = exit_p + n_inward * 0.004;
+                continue;
+            }
+            break;
+        } else {
+            // Analytic slab fallback when no closed back-face mesh exists in the BVH.
+            let slab_path = thickness / max(abs(dot(cur_d, n_orient)), 0.15);
+            total_path = total_path + slab_path;
+            let beer = exp(-sigma_a * slab_path);
+            let exit_p = cur_p + cur_d * slab_path;
+            let ext_h = rt_mesh_trace(exit_p, inc_dir, 0.002, max_dist);
+            let ext_sc = ext_h.t < max_dist;
+            let ext_rad = select(rt_eval_sky(inc_dir), rt_shade_hit(exit_p + inc_dir * ext_h.t, ext_h, used_rc), ext_sc);
+            accum_rad = accum_rad + throughput * beer * ext_rad;
+            hit_scene_any = hit_scene_any || ext_sc;
+            break;
+        }
+    }
+    return RtChannelRefr(accum_rad, total_path, fr0.f_exact, tir_any, hit_scene_any, bounces_done);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn rt_water_translucency_trace(@builtin(global_invocation_id) gid: vec3u) {
+    let w = rt_params.dims_frame_bounces.x;
+    let h = rt_params.dims_frame_bounces.y;
+    if ((gid.x >= w) || (gid.y >= h)) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    if ((idx >= arrayLength(&rt_surfaces)) || (idx >= arrayLength(&rt_hits)) || (idx >= arrayLength(&rt_radiance))) {
+        return;
+    }
+    let surf = rt_surfaces[idx];
+    let sflags = surf.flags_meta.x;
+    if ((sflags & RT_SURF_ACTIVE) == 0u) {
+        rt_hits[idx] = RtTranslucencyHit(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4u(0u));
+        rt_radiance[idx] = vec4f(0.0);
+        return;
+    }
+
+    let world_p = surf.pos_depth.xyz;
+    let cam_p = rt_camera.cam_pos_time.xyz;
+    let wave_t = rt_camera.cam_pos_time.w;
+    let inc_dir = rt_safe_norm(world_p - cam_p, vec3f(0.0, -1.0, 0.0));
+    let v_dir = -inc_dir;
+    let n_geo = rt_safe_norm(surf.geo_normal_ior.xyz, vec3f(0.0, 1.0, 0.0));
+    var n_shade = rt_safe_norm(surf.shading_normal_rough.xyz, n_geo);
+
+    let is_water = (sflags & RT_SURF_WATER) != 0u;
+    let is_thin = (sflags & RT_SURF_THIN_GLASS) != 0u;
+    let is_thick = (sflags & RT_SURF_THICK_REFRACTIVE) != 0u;
+
+    if (is_water && ((sflags & RT_SURF_WAVE_PERTURB) != 0u)) {
+        n_shade = rt_perturb_water_normal(world_p, n_shade, n_geo, rt_params.optics_ior.w, wave_t);
+    }
+
+    let raw_rough = surf.shading_normal_rough.w;
+    let rough = clamp(select(raw_rough, rt_params.sigma_a_rough.w, raw_rough < 0.0), 0.0, 1.0);
+    let default_ior = select(rt_params.optics_ior.y, rt_params.optics_ior.x, is_water);
+    let ior = select(surf.geo_normal_ior.w, default_ior, surf.geo_normal_ior.w <= 0.01);
+    let sigma_a = select(
+        surf.sigma_a_thickness.xyz,
+        rt_params.sigma_a_rough.xyz,
+        (surf.sigma_a_thickness.x < 0.0) || (surf.sigma_a_thickness.y < 0.0) || (surf.sigma_a_thickness.z < 0.0),
+    );
+    let thickness = max(surf.sigma_a_thickness.w, 0.005);
+    let surf_tint = clamp(surf.tint_dispersion.xyz, vec3f(0.0), vec3f(1.0));
+    let max_dist = max(rt_params.sky_horizon_reach.w, 1.0);
+    let param_bounces = max(1u, min(rt_params.dims_frame_bounces.w & 15u, 4u));
+    let max_bounces = select(min(surf.flags_meta.z, 4u), param_bounces, surf.flags_meta.z == 0u);
+    let frame_idx = rt_params.dims_frame_bounces.z;
+
+    let cos_raw = dot(v_dir, n_shade);
+    let entering = cos_raw >= 0.0;
+    let n_orient = select(-n_shade, n_shade, entering);
+    let n_geo_o = select(-n_geo, n_geo, dot(v_dir, n_geo) >= 0.0);
+    let cos_i = clamp(abs(cos_raw), 0.0, 1.0);
+    let eta_i = select(ior, 1.0, entering);
+    let eta_t = select(1.0, ior, entering);
+
+    // 1. Specular Reflection Ray (Exact mirror when rough <= 0.015, GGX VNDF when rough > 0.015)
+    var refl_dir = rt_safe_norm(reflect(inc_dir, n_orient), n_orient);
+    if (rough > 0.015) {
+        let basis = rt_lobe_frame(n_orient);
+        let v_loc_raw = transpose(basis) * v_dir;
+        let v_loc = rt_safe_norm(vec3f(v_loc_raw.x, v_loc_raw.y, max(0.02, v_loc_raw.z)), vec3f(0.0, 0.0, 1.0));
+        let alpha = clamp(rough * rough, 0.0016, 1.0);
+        let u_noise = rt_sample_noise(gid.xy, frame_idx, 1u);
+        let h_loc = rt_sample_ggx_vndf(v_loc, alpha, u_noise);
+        let l_loc = reflect(-v_loc, h_loc);
+        refl_dir = rt_safe_norm(basis * l_loc, refl_dir);
+        let sink = dot(refl_dir, n_geo_o);
+        if (sink < 0.01) {
+            refl_dir = rt_safe_norm(refl_dir + n_geo_o * (0.015 - sink), n_geo_o);
+        }
+    }
+
+    var used_rc = false;
+    let refl_o = world_p + n_geo_o * 0.004;
+    let refl_h = rt_mesh_trace(refl_o, refl_dir, 0.002, max_dist);
+    let refl_scene = refl_h.t < max_dist;
+    let refl_dist = select(max_dist, refl_h.t, refl_scene);
+    let refl_rad = select(rt_eval_sky(refl_dir), rt_shade_hit(refl_o + refl_dir * refl_h.t, refl_h, &used_rc), refl_scene);
+
+    // 2. Exact Dielectric Fresnel + Snell Refraction (Water / Thin Glass / Thick Dispersive Glass)
+    var fresnel_val = 0.0;
+    var refr_rad = vec3f(0.0);
+    var opt_path = 0.0;
+    var beer_diag = vec3f(1.0);
+    var caustic_diag = 1.0;
+    var hit_flags = RT_HIT_VALID | select(0u, RT_HIT_REFL_SCENE, refl_scene);
+    var internal_bounces = 0u;
+
+    let do_disp = is_thick
+        && ((sflags & RT_SURF_DISPERSION) != 0u)
+        && ((rt_params.dims_frame_bounces.w & RT_PARAM_DISPERSION) != 0u);
+    let delta_ior = select(surf.tint_dispersion.w, rt_params.optics_ior.z, surf.tint_dispersion.w < 0.0);
+
+    if (is_water) {
+        let fr = rt_fresnel_dielectric(cos_i, eta_i, eta_t);
+        fresnel_val = fr.f_exact;
+        if (fr.tir) {
+            hit_flags = hit_flags | RT_HIT_TIR;
+            refr_rad = vec3f(0.0);
+            opt_path = 0.0;
+        } else {
+            let refr_dir = rt_snell_dir(inc_dir, n_orient, eta_i / max(eta_t, 1e-4), cos_i, fr.cos_t);
+            let refr_o = world_p - n_geo_o * 0.004;
+            let refr_h = rt_mesh_trace(refr_o, refr_dir, 0.002, max_dist);
+            let refr_scene = refr_h.t < max_dist;
+            if (refr_scene) {
+                hit_flags = hit_flags | RT_HIT_REFR_SCENE;
+                opt_path = refr_h.t;
+                let sub_p = refr_o + refr_dir * refr_h.t;
+                let sub_rad = rt_shade_hit(sub_p, refr_h, &used_rc);
+                caustic_diag = rt_underwater_caustic(sub_p, opt_path, wave_t);
+                beer_diag = exp(-sigma_a * opt_path);
+                refr_rad = beer_diag * surf_tint * sub_rad * caustic_diag;
+            } else {
+                opt_path = max_dist;
+                beer_diag = exp(-sigma_a * min(max_dist, 24.0));
+                refr_rad = beer_diag * surf_tint * rt_eval_sky(refr_dir);
+            }
+            internal_bounces = 1u;
+        }
+    } else if (is_thin) {
+        let fr = rt_fresnel_dielectric(cos_i, eta_i, eta_t);
+        fresnel_val = fr.f_exact;
+        if (fr.tir) {
+            hit_flags = hit_flags | RT_HIT_TIR;
+        } else {
+            let refr_dir = rt_snell_dir(inc_dir, n_orient, eta_i / max(eta_t, 1e-4), cos_i, fr.cos_t);
+            opt_path = thickness / max(fr.cos_t, 0.2);
+            let shift_o = world_p + (refr_dir - inc_dir) * thickness - n_geo_o * 0.004;
+            let bh = rt_mesh_trace(shift_o, inc_dir, 0.002, max_dist);
+            let b_sc = bh.t < max_dist;
+            if (b_sc) {
+                hit_flags = hit_flags | RT_HIT_REFR_SCENE;
+            }
+            let behind_r = select(rt_eval_sky(inc_dir), rt_shade_hit(shift_o + inc_dir * bh.t, bh, &used_rc), b_sc);
+            beer_diag = exp(-sigma_a * opt_path);
+            refr_rad = beer_diag * surf_tint * behind_r;
+            internal_bounces = 1u;
+        }
+    } else if (do_disp && (delta_ior > 1e-5)) {
+        // 3-wavelength Cauchy chromatic dispersion: n_R = ior - delta, n_G = ior, n_B = ior + delta.
+        let ior_r = max(1.01, ior - delta_ior);
+        let ior_g = max(1.01, ior);
+        let ior_b = max(1.01, ior + delta_ior);
+        let ch_r = rt_trace_thick_channel(world_p, inc_dir, n_shade, n_geo, ior_r, thickness, sigma_a, surf_tint, max_bounces, max_dist, &used_rc);
+        let ch_g = rt_trace_thick_channel(world_p, inc_dir, n_shade, n_geo, ior_g, thickness, sigma_a, surf_tint, max_bounces, max_dist, &used_rc);
+        let ch_b = rt_trace_thick_channel(world_p, inc_dir, n_shade, n_geo, ior_b, thickness, sigma_a, surf_tint, max_bounces, max_dist, &used_rc);
+        fresnel_val = ch_g.fresnel_entry;
+        refr_rad = vec3f(ch_r.rad.x, ch_g.rad.y, ch_b.rad.z);
+        opt_path = ch_g.path_len;
+        beer_diag = exp(-sigma_a * opt_path);
+        internal_bounces = max(ch_r.bounces_taken, max(ch_g.bounces_taken, ch_b.bounces_taken));
+        hit_flags = hit_flags | RT_HIT_DISPERSED;
+        if (ch_r.tir_hit || ch_g.tir_hit || ch_b.tir_hit) {
+            hit_flags = hit_flags | RT_HIT_TIR;
+        }
+        if (ch_r.scene_hit || ch_g.scene_hit || ch_b.scene_hit) {
+            hit_flags = hit_flags | RT_HIT_REFR_SCENE;
+        }
+    } else {
+        let ch = rt_trace_thick_channel(world_p, inc_dir, n_shade, n_geo, ior, thickness, sigma_a, surf_tint, max_bounces, max_dist, &used_rc);
+        fresnel_val = ch.fresnel_entry;
+        refr_rad = ch.rad;
+        opt_path = ch.path_len;
+        beer_diag = exp(-sigma_a * opt_path);
+        internal_bounces = ch.bounces_taken;
+        if (ch.tir_hit) {
+            hit_flags = hit_flags | RT_HIT_TIR;
+        }
+        if (ch.scene_hit) {
+            hit_flags = hit_flags | RT_HIT_REFR_SCENE;
+        }
+    }
+
+    if (used_rc) {
+        hit_flags = hit_flags | RT_HIT_RC_USED;
+    }
+
+    // Strict energy conservation: L_out = F * L_refl + (1 - F) * L_refr (where L_refr carries T_beer).
+    let l_out = refl_rad * fresnel_val + refr_rad * (1.0 - fresnel_val);
+    let diag_z = pack2x16float(vec2f(beer_diag.x, beer_diag.y));
+    let diag_w = pack2x16float(vec2f(beer_diag.z, caustic_diag));
+
+    rt_hits[idx] = RtTranslucencyHit(
+        vec4f(refl_rad, refl_dist),
+        vec4f(refr_rad, opt_path),
+        vec4f(l_out, fresnel_val),
+        vec4u(hit_flags, internal_bounces, diag_z, diag_w),
+    );
+    rt_radiance[idx] = vec4f(l_out, fresnel_val);
+}
+"#

@@ -1,0 +1,321 @@
+/// The shader that draws strands, and the pipelines of hair.
+namespace pe_hair
+
+// ---------------------------------------------------------------------------
+// 6B. Camera-Facing Hair Strand Ribbon/Quad Raster Shader (`WGSL_HAIR_STRAND_DRAW`)
+//     Reads `live_cvs`, `prev_cvs`, `shaded_out`, `strands`, `sim_params` + `Frame`
+//     Writes linear HDR color (`canvas.color`) + motion vectors (`canvas.motion`) + Reverse-Z depth!
+// ---------------------------------------------------------------------------
+
+pub const WGSL_HAIR_STRAND_DRAW: str = r#"
+// Exact 432-byte prefix of `global.wgsl::Frame` (`PluginFrame` @group(0) @binding(0)).
+struct HairFramePrefix {
+    clip: mat4x4f,
+    previous: mat4x4f,
+    inv_clip: mat4x4f,
+    sun_near: mat4x4f,
+    sun_far: mat4x4f,
+    eye: vec4f,
+    view_target: vec4f,
+    sun: vec4f,
+    weather: vec4f,
+    grade: vec4f,
+    screen: vec4f,
+    lens: vec4f,
+}
+
+struct HairControlPoint {
+    pos_width: vec4f,
+    tan_s: vec4f,
+}
+
+struct HairStrandDesc {
+    guides_start: vec4u,
+    weights_clump: vec4f,
+    meta_seed_uv: vec4u,
+}
+
+struct HairSimParams {
+    counts: vec4u,
+    sim_dt: vec4f,
+    gravity_time: vec4f,
+    wind_turb: vec4f,
+    interp_params: vec4f,
+    root_drag: vec4f,
+}
+
+struct HairShadedSample {
+    radiance_t_dsm: vec4f,
+    diag_terms: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> f_hair: HairFramePrefix;
+
+@group(1) @binding(0) var<uniform> sim_params: HairSimParams;
+@group(1) @binding(1) var<storage, read> strands: array<HairStrandDesc>;
+@group(1) @binding(2) var<storage, read> live_cvs: array<HairControlPoint>;
+@group(1) @binding(3) var<storage, read> prev_cvs: array<HairControlPoint>;
+@group(1) @binding(4) var<storage, read> shaded_out: array<HairShadedSample>;
+
+struct HairRibbonOut {
+    @builtin(position) pos: vec4f,
+    @location(0) radiance_cov: vec4f,
+    @location(1) edge_s: vec2f,
+    @location(2) prev_clip: vec4f,
+}
+
+struct HairRibbonFrag {
+    @location(0) color: vec4f,
+    @location(1) motion: vec4f,
+}
+
+@vertex
+fn hair_strand_vs(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) inst: u32,
+) -> HairRibbonOut {
+    let cvs_per = max(sim_params.counts.y, 2u);
+    let segs_per = cvs_per - 1u;
+    let strand_count = sim_params.counts.z;
+    let strand_id = inst / segs_per;
+    let local_seg = inst - (strand_id * segs_per);
+
+    var out: HairRibbonOut;
+    if (strand_id >= strand_count) {
+        out.pos = vec4f(0.0, 0.0, 0.0, 1.0);
+        out.radiance_cov = vec4f(0.0);
+        out.edge_s = vec2f(0.0);
+        out.prev_clip = vec4f(0.0, 0.0, 0.0, 1.0);
+        return out;
+    }
+
+    let desc = strands[strand_id];
+    let cv_start = desc.guides_start.w;
+    // Two triangles forming camera-facing quad: (0,1,2) and (2,1,3)
+    let corner_tbl = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
+    let cid = corner_tbl[min(vid, 5u)];
+    let end_idx = cid >> 1u;       // 0 = seg start CV, 1 = seg end CV
+    let side_sign = select(-1.0, 1.0, (cid & 1u) != 0u);
+
+    let cv_idx = cv_start + local_seg + end_idx;
+    let cv_now = live_cvs[cv_idx];
+    let cv_prev = prev_cvs[cv_idx];
+    let sh = shaded_out[cv_idx];
+
+    let p_now = cv_now.pos_width.xyz;
+    let p_prev = cv_prev.pos_width.xyz;
+    let tan_v = cv_now.tan_s.xyz;
+    let tan_n = select(vec3f(0.0, -1.0, 0.0), normalize(tan_v), dot(tan_v, tan_v) > 1e-10);
+    let to_eye = f_hair.eye.xyz - p_now;
+    let view_n = select(vec3f(0.0, 0.0, 1.0), normalize(to_eye), dot(to_eye, to_eye) > 1e-10);
+    let raw_right = cross(view_n, tan_n);
+    let right = select(vec3f(1.0, 0.0, 0.0), normalize(raw_right), dot(raw_right, raw_right) > 1e-10);
+
+    // Sub-pixel width clamp matching `main.wgsl::strand_face` so ultra-fine hair never falls between pixels.
+    let clip_c = f_hair.clip * vec4f(p_now, 1.0);
+    let focal = max(f_hair.lens.x, 120.0);
+    let min_half = (0.75 * max(clip_c.w, 0.002)) / focal;
+    let phys_half = max(cv_now.pos_width.w * 0.5, 0.00002);
+    let half_w = max(phys_half, min_half);
+    let cov = clamp(phys_half / max(half_w, 1e-6), 0.25, 1.0);
+
+    let offset = right * (side_sign * half_w);
+    let world_v = p_now + offset;
+    let world_prev = p_prev + offset;
+
+    out.pos = f_hair.clip * vec4f(world_v, 1.0);
+    out.radiance_cov = vec4f(max(sh.radiance_t_dsm.xyz, vec3f(0.0)), cov);
+    out.edge_s = vec2f(side_sign, cv_now.tan_s.w);
+    out.prev_clip = f_hair.previous * vec4f(world_prev, 1.0);
+    return out;
+}
+
+@fragment
+fn hair_strand_fs(in: HairRibbonOut) -> HairRibbonFrag {
+    let e2 = in.edge_s.x * in.edge_s.x;
+    if (e2 > 0.995) {
+        discard;
+    }
+    // Cylindrical cross-section profile + smooth tip taper
+    let cyl = sqrt(max(0.08, 1.0 - e2));
+    let tip_fade = 1.0 - smoothstep(0.88, 1.0, in.edge_s.y);
+    let alpha = clamp(in.radiance_cov.w * cyl * (0.35 + (0.65 * tip_fade)), 0.12, 1.0);
+    let rgb = in.radiance_cov.xyz * (0.72 + (0.28 * cyl));
+
+    let scr = max(f_hair.screen.xy, vec2f(1.0));
+    let cur_uv = in.pos.xy / scr;
+    let inv_pw = 1.0 / max(abs(in.prev_clip.w), 1e-5);
+    let prev_ndc = in.prev_clip.xy * inv_pw;
+    let prev_uv = vec2f((prev_ndc.x * 0.5) + 0.5, 0.5 - (prev_ndc.y * 0.5));
+    let vel = select(vec2f(0.0), cur_uv - prev_uv, in.prev_clip.w > 1e-4);
+
+    return HairRibbonFrag(
+        vec4f(rgb, alpha),
+        vec4f(vel.x, vel.y, 0.25, alpha),
+    );
+}
+"#
+
+// ---------------------------------------------------------------------------
+// 7. Live GPU Pipelines & `HairGroomGpuStage` (`Keeper` + `pe-gpu-abi`, 0 Leaks!)
+// ---------------------------------------------------------------------------
+
+/// Compiled compute + camera-facing strand ribbon raster pipelines for W10-G3 + W12 hair grooms.
+pub struct HairGroomPipelines {
+    pub module: pe_gpu_abi.ShaderModule
+    pub guide_xpbd: pe_gpu_abi.ComputePipeline
+    pub strand_interp: pe_gpu_abi.ComputePipeline
+    pub dsm_clear: pe_gpu_abi.ComputePipeline
+    pub dsm_front_depth: pe_gpu_abi.ComputePipeline
+    pub dsm_raster: pe_gpu_abi.ComputePipeline
+    pub dsm_resolve: pe_gpu_abi.ComputePipeline
+    pub strand_module: pe_gpu_abi.ShaderModule
+    pub strand_frame_bgl: pe_gpu_abi.BindGroupLayout
+    pub strand_frame_bgl_owned: bool
+    pub strand_data_bgl: pe_gpu_abi.BindGroupLayout
+    pub strand_pl: pe_gpu_abi.PipelineLayout
+    pub strand_draw: pe_gpu_abi.RenderPipeline
+}
+
+pub fn HairGroomPipelines.create(mut d: pe_gpu_abi.GpuDevice) -> HairGroomPipelines fails { pe_gpu_abi.AbiError } {
+    HairGroomPipelines.create_with_frame_layout(mut d, .None)?
+}
+
+pub fn HairGroomPipelines.create_with_frame_layout(
+    mut d: pe_gpu_abi.GpuDevice,
+    frame_layout: Option<pe_gpu_abi.BindGroupLayout>,
+) -> HairGroomPipelines fails { pe_gpu_abi.AbiError } {
+    let module = d.create_shader_module("pe_hair_groom", WGSL_HAIR_GROOM)?
+    let strand_module = d.create_shader_module("pe_hair_strand_draw", WGSL_HAIR_STRAND_DRAW)?
+    let (strand_frame_bgl, strand_frame_bgl_owned) = match frame_layout {
+        .Some(fl) => (fl, false)
+        .None => (pe_render.plugin_frame_layout(mut d)?, true)
+    }
+    let vf = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+    let strand_data_bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE),
+    ])?
+    let strand_pl = d.create_pipeline_layout([strand_frame_bgl, strand_data_bgl])?
+    let hair_blend = pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+    }
+    let strand_draw = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "hair_groom_strand_draw"
+        layout: strand_pl.id
+        vertex: strand_module
+        vertex_entry: "hair_strand_vs"
+        fragment: .Some(strand_module)
+        fragment_entry: "hair_strand_fs"
+        targets: [
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(hair_blend) },
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT },
+        ]
+        depth: .Some(pe_gpu_abi.DepthState {
+            format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            write: true
+            compare: pe_gpu_abi.CMP_GREATER_EQUAL
+        })
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    let _ = vf
+    HairGroomPipelines {
+        module
+        guide_xpbd: d.create_compute_pipeline(0u32, module, "hair_guide_xpbd", false)?
+        strand_interp: d.create_compute_pipeline(0u32, module, "hair_strand_interp", false)?
+        dsm_clear: d.create_compute_pipeline(0u32, module, "hair_dsm_clear", false)?
+        dsm_front_depth: d.create_compute_pipeline(0u32, module, "hair_dsm_front_depth", false)?
+        dsm_raster: d.create_compute_pipeline(0u32, module, "hair_dsm_raster", false)?
+        dsm_resolve: d.create_compute_pipeline(0u32, module, "hair_dsm_resolve_marschner", false)?
+        strand_module, strand_frame_bgl, strand_frame_bgl_owned, strand_data_bgl, strand_pl, strand_draw
+    }
+}
+
+pub fn HairGroomPipelines.retire(p: HairGroomPipelines, mut d: pe_gpu_abi.GpuDevice) {
+    let leases: [gpu.ResourceId; 11] = [
+        p.module.lease,
+        p.guide_xpbd.lease,
+        p.strand_interp.lease,
+        p.dsm_clear.lease,
+        p.dsm_front_depth.lease,
+        p.dsm_raster.lease,
+        p.dsm_resolve.lease,
+        p.strand_module.lease,
+        p.strand_data_bgl.lease,
+        p.strand_pl.lease,
+        p.strand_draw.lease,
+    ]
+    for lease in leases { let _ = d.retire_resource(lease) }
+    if p.strand_frame_bgl_owned { let _ = d.retire_resource(p.strand_frame_bgl.lease) }
+}
+
+pub fn HairGroomPipelines.leave(p: HairGroomPipelines, mut k: pe_render.Keeper) {
+    p.retire(mut k.dev)
+}
+
+/// Complete live GPU stage owning all 100k+ strand groom buffers, 4-layer DSM buffers,
+/// uniform buffers, pipelines, camera-facing strand ribbon rasterizer, and bind groups —
+/// with deterministic `give_back` leaving 0 leaks!
+pub struct HairGroomGpuStage {
+    pub pipes: HairGroomPipelines
+    pub guide_count: u32
+    pub strand_count: u32
+    pub cvs_per_strand: u32
+    pub total_cvs: u32
+    pub total_segments: u32
+    pub collider_count: u32
+    pub dsm_width: u32
+    pub dsm_height: u32
+    pub rest_head_center: pe_math.Vec3
+    pub rest_bounds_min: pe_math.Vec3
+    pub rest_bounds_max: pe_math.Vec3
+    pub bounds_min: pe_math.Vec3
+    pub bounds_max: pe_math.Vec3
+    pub sim_params_buf: pe_gpu_abi.Buffer
+    pub dsm_params_buf: pe_gpu_abi.Buffer
+    pub mat_params_buf: pe_gpu_abi.Buffer
+    pub guides_buf: pe_gpu_abi.Buffer
+    pub colliders_buf: pe_gpu_abi.Buffer
+    pub strands_buf: pe_gpu_abi.Buffer
+    pub rest_cvs_buf: pe_gpu_abi.Buffer
+    pub live_cvs_buf: pe_gpu_abi.Buffer
+    pub prev_cvs_buf: pe_gpu_abi.Buffer
+    pub dsm_front_buf: pe_gpu_abi.Buffer
+    pub dsm_layers_buf: pe_gpu_abi.Buffer
+    pub shaded_out_buf: pe_gpu_abi.Buffer
+    pub xpbd_bg: pe_gpu_abi.BindGroup
+    pub interp_bg: pe_gpu_abi.BindGroup
+    pub dsm_clear_bg: pe_gpu_abi.BindGroup
+    pub dsm_front_bg: pe_gpu_abi.BindGroup
+    pub dsm_raster_bg: pe_gpu_abi.BindGroup
+    pub dsm_resolve_bg: pe_gpu_abi.BindGroup
+    pub strand_draw_bg: pe_gpu_abi.BindGroup
+    pub total_gpu_bytes: u64
+    pub sim_dispatches: u64
+    pub dsm_dispatches: u64
+    pub resolve_dispatches: u64
+    pub strand_draws: u64
+    pub released: bool = false
+}
+
+priv fn hair_create_filled_buf(
+    mut d: pe_gpu_abi.GpuDevice,
+    label: str,
+    usage: u32,
+    bytes: [u8],
+) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
+    let sz = std.num.max(bytes.len(), 4u64)
+    let buf = d.create_buffer(label, gpu.BufferDesc {
+        size: sz
+        usage: gpu.BufferUsage.from_bits(usage | gpu.BUF_COPY_DST)
+    })?
+    if !bytes.is_empty() {
+        d.queue_write_buffer(buf, 0u32, bytes)?
+    }
+    buf
+}

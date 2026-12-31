@@ -1,0 +1,775 @@
+/// Following a path, drawing a picture, and cleaning it.
+namespace pe_path_tracer
+
+// ---------------------------------------------------------------------------
+// Path Integrator (`path_trace.wgsl::pt_path` 1:1 port)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct PtCpuPathSample {
+    pub glow: pe_math.Vec3
+    pub direct: pe_math.Vec3
+    pub found: pe_math.Vec3
+    pub indirect: pe_math.Vec3
+    pub seen_albedo: pe_math.Vec3
+    pub seen_n: pe_math.Vec3
+    pub seen_pos: pe_math.Vec3
+    pub seen_far: f32
+    pub seen_air: f32
+    pub seen_id: u32
+    pub seen_hit: bool
+    pub buried: bool
+    pub first_t: f32
+}
+
+@deterministic
+priv fn pt_cpu_eval_bsdf(
+    diffuse: pe_math.Vec3,
+    f0: pe_math.Vec3,
+    e_lobe: [f32; 2],
+    alpha: f32,
+    passing: f32,
+    n: pe_math.Vec3,
+    g: pe_math.Vec3,
+    v: pe_math.Vec3,
+    l: pe_math.Vec3,
+) -> (pe_math.Vec3, f32) {
+    let nl = n.dot(l)
+    if g.dot(l) <= 0.0f32 || nl <= 0.0f32 { return (pe_math.Vec3.zero(), 0.0f32) }
+    let refl = pt_cpu_reflectance(f0, e_lobe)
+    let w_diff = pt_cpu_luma(diffuse)
+    let w_lobe = pe_math.f32_max(0.05f32, pt_cpu_luma(refl))
+    let w_sum = w_diff + w_lobe
+    let sh_diff = (w_diff / w_sum) * (1.0f32 - passing)
+    let sh_lobe = (w_lobe / w_sum) * (1.0f32 - passing)
+    let taken = pe_math.Vec3.one().sub(refl)
+    let c = diffuse.mul(taken).scale(nl / pe_math.PI_F32)
+    let pdf = sh_diff * nl / pe_math.PI_F32
+    let b = pt_cpu_basis(n)
+    let vl = pt_cpu_to_basis(b, v)
+    let ll = pt_cpu_to_basis(b, l)
+    let up = pt_cpu_unit(pe_math.Vec3.new(vl.x, vl.y, pe_math.f32_max(vl.z, 1.0e-4f32)))
+    let gg = pt_cpu_ggx(up, ll, alpha)
+    let gain = pt_cpu_gain(f0, e_lobe)
+    let spec = pt_cpu_schlick(f0, gg[2u64]).mul(gain).scale(gg[0u64])
+    (c.add(spec), pdf + sh_lobe * gg[1u64])
+}
+
+@deterministic
+priv fn pt_cpu_trace_path(
+    scene: PtCpuScene,
+    origin: pe_math.Vec3,
+    direction: pe_math.Vec3,
+    max_bounces: u32,
+    leaves_density: f32,
+    mut rng: PtCpuRng,
+) -> PtCpuPathSample {
+    let out = PtCpuPathSample {
+        glow: pe_math.Vec3.zero()
+        direct: pe_math.Vec3.zero()
+        found: pe_math.Vec3.zero()
+        indirect: pe_math.Vec3.zero()
+        seen_albedo: pe_math.Vec3.one()
+        seen_n: pe_math.Vec3.zero()
+        seen_pos: pe_math.Vec3.zero()
+        seen_far: 60000.0f32
+        seen_air: 0.0f32
+        seen_id: 0u32
+        seen_hit: false
+        buried: false
+        first_t: PT_FAR
+    }
+    let o = origin
+    let d = direction
+    let weight = pe_math.Vec3.one()
+    let gone = 0.0f32
+    let direct_ray = leaves_density <= 0.0f32
+    let density = leaves_density
+    let bent = !direct_ray
+    let absorb = pe_math.Vec3.zero()
+    let inside = false
+    let depth = 0u32
+    let max_turns = max_bounces + 24u32
+
+    for turn in 0u32..max_turns {
+        let hit = pt_cpu_closest(scene, o, d, 0.0f32, PT_FAR, mut rng)
+        if turn == 0u32 { out.first_t = if hit.index == std.u32.MAX { PT_FAR } else { hit.t } }
+        if turn == 0u32 && leaves_density > 0.0f32 && hit.index != std.u32.MAX {
+            let met = scene.tris[hit.index.to_u64()]
+            let fl = pt_tri_flags(met)
+            let back = pt_tri_e1(met).cross(pt_tri_e2(met)).dot(d) > 0.0f32
+            let mirrored = (fl & PT_FLAG_MIRROR) != 0u32
+            if (fl & PT_FLAG_BODY) != 0u32 && (back != mirrored) {
+                out.buried = true
+                return out
+            }
+        }
+        // Participating media along `(o, d)` before the surface hit.
+        let plume = pt_cpu_plumes(scene.volumes.view_of(), o, d, 0.0f32, hit.t, if direct_ray { gone } else { -1.0f32 }, mut rng)
+        let pglow = weight.mul(plume.glow)
+        if depth == 0u32 {
+            out.glow = out.glow.add(pglow)
+            out.seen_air += pt_cpu_luma(pglow)
+        } else {
+            out.indirect = out.indirect.add(pglow)
+        }
+        weight = weight.mul(plume.kept)
+
+        if !plume.found && hit.index == std.u32.MAX {
+            let add = scene.sky_color
+            let lamps = pe_math.Vec3.zero()
+            let c = d.dot(scene.sun_dir)
+            if !direct_ray && !bent && c > 0.0f32 && (1.0f32 - c * c) <= scene.sun_size * scene.sun_size * c * c && pt_cpu_most(scene.sun_color) > 0.0f32 {
+                let chance = 1.0f32 / (pe_math.PI_F32 * scene.sun_size * scene.sun_size)
+                let mis = if density > 0.0f32 { density / (density + chance) } else { 1.0f32 }
+                lamps = scene.sun_color.scale(chance * mis)
+            }
+            if depth == 0u32 { out.glow = out.glow.add(weight.mul(add.add(lamps))) }
+            else if depth == 1u32 { out.found = out.found.add(weight.mul(lamps)); out.indirect = out.indirect.add(weight.mul(add)) }
+            else { out.indirect = out.indirect.add(weight.mul(add.add(lamps))) }
+            break
+        }
+
+        let seg_t = if plume.found { plume.t } else { hit.t }
+        weight = weight.mul(pe_math.Vec3.new(std.f32.exp(-absorb.x * seg_t), std.f32.exp(-absorb.y * seg_t), std.f32.exp(-absorb.z * seg_t)))
+        gone += seg_t
+
+        if plume.found {
+            let p = o.add(d.scale(plume.t))
+            weight = weight.mul(plume.albedo)
+            // Direct sun in volume (isotropic phase `1 / (4*PI)`).
+            if pt_cpu_most(scene.sun_color) > 0.0f32 {
+                let vis = pt_cpu_visible(scene, p, scene.sun_dir, PT_FAR).mul(pt_cpu_plumes_open(scene.volumes.view_of(), p, scene.sun_dir, PT_FAR, mut rng))
+                let lit = weight.mul(scene.sun_color).mul(vis).scale(1.0f32 / (4.0f32 * pe_math.PI_F32))
+                if depth == 0u32 { out.direct = out.direct.add(lit) } else { out.indirect = out.indirect.add(lit) }
+            }
+            if depth >= max_bounces { break }
+            depth += 1u32
+            let u = rng.random()
+            let z = 1.0f32 - 2.0f32 * u[0u64]
+            let rr = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - z * z))
+            let (sp, cp) = std.f32.sin_cos(pe_math.TAU_F32 * u[1u64])
+            o = p
+            d = pe_math.Vec3.new(rr * cp, z, rr * sp)
+            density = 1.0f32 / (4.0f32 * pe_math.PI_F32)
+            direct_ray = false
+            bent = false
+            continue
+        }
+
+        // Surface interaction
+        let meta = scene.leaf_meta[hit.index.to_u64()]
+        let mat = scene.materials[meta.material.to_u64()]
+        let tri = scene.tris[hit.index.to_u64()]
+        let fl = pt_tri_flags(tri)
+        let w0 = 1.0f32 - hit.u - hit.v
+        let p = meta.v0.pos.scale(w0).add(meta.v1.pos.scale(hit.u)).add(meta.v2.pos.scale(hit.v))
+        let rp = meta.v0.rest_pos.scale(w0).add(meta.v1.rest_pos.scale(hit.u)).add(meta.v2.rest_pos.scale(hit.v))
+        let g_face = pt_cpu_unit(pt_tri_e1(tri).cross(pt_tri_e2(tri)))
+        let back_hit = g_face.dot(d) > 0.0f32
+        let g = if back_hit { g_face.scale(-1.0f32) } else { g_face }
+        let vn_raw = pt_cpu_unit(meta.v0.normal.scale(w0).add(meta.v1.normal.scale(hit.u)).add(meta.v2.normal.scale(hit.v)))
+        let n = if vn_raw.dot(g) < 0.0f32 { vn_raw.scale(-1.0f32) } else { vn_raw }
+        let v = d.scale(-1.0f32)
+        let nv = pe_math.f32_max(n.dot(v), 1.0e-4f32)
+        let (base_c, rough_c) = pt_cpu_apply_decals(
+            scene.decals.view_of(), p, rp, meta.object_id,
+            pe_math.Vec3.new(mat.base[0u64], mat.base[1u64], mat.base[2u64]),
+            mat.roughness,
+        )
+        let em = pe_math.Vec3.new(mat.emission[0u64], mat.emission[1u64], mat.emission[2u64])
+        let rough = pe_math.f32_clamp(rough_c, 0.045f32, 1.0f32)
+        let alpha = rough * rough
+        let e_lobe = pt_cpu_lobe_lookup(scene.lobe_table.view_of(), nv, rough)
+        let f0_diel = ((mat.ior - 1.0f32) / (mat.ior + 1.0f32))
+        let glass_f0 = f0_diel * f0_diel
+        let f0 = if mat.glass > 0.0f32 {
+            pe_math.Vec3.splat(glass_f0)
+        } else {
+            let d0 = pe_math.Vec3.splat(0.04f32)
+            d0.scale(1.0f32 - mat.metallic).add(base_c.scale(mat.metallic))
+        }
+        let diffuse = base_c.scale((1.0f32 - mat.metallic) * (1.0f32 - mat.glass))
+        let refl = pt_cpu_reflectance(f0, e_lobe)
+        let passing = if mat.glass > 0.0f32 {
+            let er = pt_cpu_luma(refl)
+            pe_math.f32_clamp(mat.glass * (1.0f32 - er) / pe_math.f32_max(mat.glass * (1.0f32 - er) + er + pt_cpu_luma(diffuse), 1.0e-4f32), 0.1f32, 0.95f32)
+        } else {
+            0.0f32
+        }
+        if depth == 0u32 {
+            let below = diffuse.mul(pe_math.Vec3.one().sub(refl))
+            let alb = below.add(refl)
+            out.seen_albedo = pe_math.Vec3.new(pe_math.f32_clamp(alb.x, 0.0f32, 1.0f32), pe_math.f32_clamp(alb.y, 0.0f32, 1.0f32), pe_math.f32_clamp(alb.z, 0.0f32, 1.0f32))
+            out.seen_n = n
+            out.seen_pos = p
+            out.seen_far = gone
+            let raw_id = pt_cpu_hash(meta.object_id ^ pt_cpu_hash(meta.material.wrapping_mul(0x9e3779b9u32)))
+            out.seen_id = if raw_id == 0u32 || raw_id == 0xffff_fffeu32 { 1u32 } else { raw_id }
+            out.seen_hit = true
+        }
+        // Surface emission
+        if pt_cpu_most(em) > 0.0f32 {
+            let add_em = weight.mul(em)
+            if depth == 0u32 { out.glow = out.glow.add(add_em) } else { out.indirect = out.indirect.add(add_em) }
+        }
+
+        // Direct lighting (sun + point lamps) when outside solid and not passing pane
+        let is_past = (fl & PT_FLAG_FLIP) != 0u32 && back_hit
+        let is_solid = (fl & PT_FLAG_SOLID) != 0u32
+        if !inside && !is_past && mat.glass < 0.999f32 {
+            let nudge = pt_cpu_nudge(p)
+            // Sun
+            if pt_cpu_most(scene.sun_color) > 0.0f32 {
+                let q = rng.random()
+                let rad = std.f32.sqrt(q[0u64]) * scene.sun_size
+                let (sq, cq) = std.f32.sin_cos(pe_math.TAU_F32 * q[1u64])
+                let sb = pt_cpu_basis(scene.sun_dir)
+                let wi = pt_cpu_unit(pt_cpu_from_basis(sb, pe_math.Vec3.new(rad * cq, rad * sq, 1.0f32)))
+                let (brdf, bpdf) = pt_cpu_eval_bsdf(diffuse, f0, e_lobe, alpha, passing, n, g, v, wi)
+                if pt_cpu_most(brdf) > 0.0f32 {
+                    let s_pdf = 1.0f32 / (pe_math.PI_F32 * scene.sun_size * scene.sun_size)
+                    let mis = s_pdf / (s_pdf + bpdf)
+                    let start = p.add(g.scale(nudge))
+                    let vis = pt_cpu_visible(scene, start, wi, PT_FAR)
+                    let vis_vol = if pt_cpu_most(vis) > 0.0f32 { vis.mul(pt_cpu_plumes_open(scene.volumes.view_of(), start, wi, PT_FAR, mut rng)) } else { vis }
+                    let lit = weight.mul(scene.sun_color).mul(brdf).mul(vis_vol).scale(mis)
+                    if depth == 0u32 { out.direct = out.direct.add(lit) } else { out.indirect = out.indirect.add(lit) }
+                }
+            }
+            // Lamps
+            let nlamps = scene.lamps.len()
+            if nlamps > 0u64 {
+                let lpick = rng.random()
+                let li = std.num.min((lpick[0u64] * nlamps.to_f32()).to_u64(), nlamps - 1u64)
+                let lamp = scene.lamps[li]
+                let to_l = lamp.pos.sub(p)
+                let r2 = to_l.dot(to_l)
+                if r2 > 1.0e-8f32 && r2 < lamp.radius * lamp.radius && lamp.watts > 0.0f32 {
+                    let dist = std.f32.sqrt(r2)
+                    let wi = to_l.scale(1.0f32 / dist)
+                    let (brdf, _) = pt_cpu_eval_bsdf(diffuse, f0, e_lobe, alpha, passing, n, g, v, wi)
+                    if pt_cpu_most(brdf) > 0.0f32 {
+                        let fall = 1.0f32 - r2 / (lamp.radius * lamp.radius)
+                        let power = lamp.color.scale(lamp.watts * fall * fall / (4.0f32 * pe_math.PI_F32 * r2))
+                        let start = p.add(g.scale(nudge))
+                        let vis = if lamp.casts_shadow {
+                            let svis = pt_cpu_visible(scene, start, wi, pe_math.f32_max(dist - 0.02f32, 0.0f32))
+                            if pt_cpu_most(svis) > 0.0f32 { svis.mul(pt_cpu_plumes_open(scene.volumes.view_of(), start, wi, dist, mut rng)) } else { svis }
+                        } else {
+                            pe_math.Vec3.one()
+                        }
+                        let lit = weight.mul(power).mul(brdf).mul(vis).scale(nlamps.to_f32())
+                        if depth == 0u32 { out.direct = out.direct.add(lit) } else { out.indirect = out.indirect.add(lit) }
+                    }
+                }
+            }
+        }
+
+        // Next bounce / glass transmission (`path_trace.wgsl::pt_bounce`)
+        let pick = rng.random()
+        let u = rng.random()
+        let nudge = pt_cpu_nudge(p)
+        if is_past {
+            o = p.sub(g.scale(nudge))
+            continue
+        }
+        if inside && is_solid {
+            let c_in = pe_math.f32_max(n.dot(v), 1.0e-4f32)
+            let refr = pt_cpu_refract(d, n, mat.ior)
+            let refl_p = pt_cpu_boundary(c_in, 1.0f32 / mat.ior)
+            if refr.dot(refr) < 0.5f32 || pick[0u64] < refl_p {
+                let back = pt_cpu_reflect(d, n)
+                let bd = if back.dot(g) <= 0.0f32 { pt_cpu_reflect(d, g) } else { back }
+                o = p.add(g.scale(nudge))
+                d = pt_cpu_unit(bd)
+            } else {
+                let td = if refr.dot(g) >= 0.0f32 { pt_cpu_refract(d, g, mat.ior) } else { refr }
+                let out_d = if td.dot(td) > 0.5f32 { pt_cpu_unit(td) } else { d }
+                inside = false
+                absorb = pe_math.Vec3.zero()
+                o = p.sub(g.scale(nudge))
+                d = out_d
+                if density > 0.0f32 { bent = true }
+            }
+            continue
+        }
+        if pick[0u64] < passing {
+            let c_in = pe_math.f32_max(n.dot(v), 1.0e-4f32)
+            let one = 1.0f32 - pt_cpu_boundary(c_in, mat.ior)
+            if is_solid {
+                let refr = pt_cpu_refract(d, n, 1.0f32 / mat.ior)
+                let td = if refr.dot(refr) < 0.5f32 || refr.dot(g) >= 0.0f32 { pt_cpu_refract(d, g, 1.0f32 / mat.ior) } else { refr }
+                let in_d = if td.dot(td) > 0.5f32 { pt_cpu_unit(td) } else { d }
+                weight = weight.scale(mat.glass * one / passing)
+                inside = true
+                let t_c = pe_math.Vec3.new(
+                    pe_math.f32_max(mat.tint[0u64], 1.0e-6f32),
+                    pe_math.f32_max(mat.tint[1u64], 1.0e-6f32),
+                    pe_math.f32_max(mat.tint[2u64], 1.0e-6f32),
+                )
+                let scale = mat.depth / pe_math.f32_max(mat.extent, 1.0e-6f32)
+                absorb = pe_math.Vec3.new(-std.f32.ln(t_c.x) * scale, -std.f32.ln(t_c.y) * scale, -std.f32.ln(t_c.z) * scale)
+                o = p.sub(g.scale(nudge))
+                d = in_d
+                if density > 0.0f32 { bent = true }
+                continue
+            }
+            // Thin pane: exact multi-bounce Fresnel transmission `one / (2 - one)` (0.96/1.04 for IOR 1.5!)
+            let slant = 1.0f32 / std.f32.sqrt(pe_math.f32_max(1.0f32 - (1.0f32 - c_in * c_in) / (mat.ior * mat.ior), 1.0e-4f32))
+            let k_tint = pe_math.Vec3.new(
+                std.f32.pow(pe_math.f32_max(mat.tint[0u64], 1.0e-6f32), mat.depth * slant),
+                std.f32.pow(pe_math.f32_max(mat.tint[1u64], 1.0e-6f32), mat.depth * slant),
+                std.f32.pow(pe_math.f32_max(mat.tint[2u64], 1.0e-6f32), mat.depth * slant),
+            )
+            weight = weight.mul(k_tint).scale(mat.glass * one / ((2.0f32 - one) * passing))
+            o = p.sub(g.scale(nudge))
+            continue
+        }
+
+        if depth >= max_bounces { break }
+        let at = (pick[0u64] - passing) / pe_math.f32_max(1.0f32 - passing, 1.0e-6f32)
+        let w_diff = pt_cpu_luma(diffuse)
+        let w_lobe = pe_math.f32_max(0.05f32, pt_cpu_luma(refl))
+        let sh_diff = w_diff / (w_diff + w_lobe)
+        let b = pt_cpu_basis(n)
+        let next_d = if at < sh_diff {
+            pt_cpu_from_basis(b, pt_cpu_cosine(u))
+        } else {
+            let vl = pt_cpu_to_basis(b, v)
+            let up = pt_cpu_unit(pe_math.Vec3.new(vl.x, vl.y, pe_math.f32_max(vl.z, 1.0e-4f32)))
+            let h = pt_cpu_from_basis(b, pt_cpu_visible_normal(up, alpha, u))
+            pt_cpu_reflect(d, h)
+        }
+        let (brdf, bpdf) = pt_cpu_eval_bsdf(diffuse, f0, e_lobe, alpha, passing, n, g, v, next_d)
+        if bpdf <= 0.0f32 || pt_cpu_most(brdf) <= 0.0f32 { break }
+        weight = weight.mul(brdf.scale(1.0f32 / bpdf))
+        depth += 1u32
+        direct_ray = false
+        bent = false
+        density = bpdf
+        o = p.add(g.scale(nudge))
+        d = pt_cpu_unit(next_d)
+        if depth >= 3u32 {
+            let live = pe_math.f32_min(0.97f32, pt_cpu_most(weight) * 1.4f32)
+            if rng.random()[0u64] >= live { break }
+            weight = weight.scale(1.0f32 / live)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Frame Renderer, Surface Views, Light Passes & 2-Pass NLM Denoiser
+// ---------------------------------------------------------------------------
+
+pub struct PtCpuFrame {
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    /// Raw accumulated `[sum_r, sum_g, sum_b, sum_luma_sq]` per pixel (for `compute_path_noise` & `sample_path_points`).
+    pub sums: Vec<[f32; 4]>
+    /// Odd-sample half sums `[r, g, b, 0]` for 2-pass Rousselle-Knaus-Zwicker NLM denoiser.
+    pub half_sums: Vec<[f32; 4]>
+    /// Per-pixel guides: `[albedo.rgb, log2(1 + far)]` and `[normal.rgb, air]`.
+    pub guide_a: Vec<[f32; 4]>
+    pub guide_b: Vec<[f32; 4]>
+    /// Normalized linear RGBA (`color = direct + indirect + emission`).
+    pub color: Vec<[f32; 4]>
+    pub direct: Vec<[f32; 4]>
+    pub indirect: Vec<[f32; 4]>
+    pub emission: Vec<[f32; 4]>
+    /// Rich SVGF auxiliary G-Buffer AOVs matching `path_trace.wgsl` (`PT_TEMPORAL`):
+    /// `albedo_aov = [albedo.rgb, air_luma]`
+    /// `guide_aov  = [world_normal.xyz, linear_depth]`
+    /// `motion_aov = [motion_uv.xy, bitcast<f32>(mesh_mat_id), expected_prev_depth]`
+    pub albedo_aov: Vec<[f32; 4]>
+    pub guide_aov: Vec<[f32; 4]>
+    pub motion_aov: Vec<[f32; 4]>
+}
+
+@deterministic
+pub fn pt_cpu_camera_view_proj(cam: PtCpuCamera) -> pe_math.Mat4 {
+    let aspect = cam.width.to_f32() / pe_math.f32_max(cam.height.to_f32(), 1.0f32)
+    let proj = pe_render.perspective_reverse_rh(cam.fov_deg * pe_math.PI_F32 / 180.0f32, aspect, 0.07f32, 490.0f32)
+    let view = pe_math.Mat4.look_at_rh(cam.eye, cam.target, cam.up)
+    proj.mul_mat4(view)
+}
+
+@deterministic
+priv fn pt_cpu_uv_for(clip: pe_math.Vec4) -> [f32; 2] {
+    let inv_w = 1.0f32 / pe_math.f32_max(clip.w, 1.0e-6f32)
+    [clip.x * inv_w * 0.5f32 + 0.5f32, -clip.y * inv_w * 0.5f32 + 0.5f32]
+}
+
+@deterministic
+priv fn pt_cpu_camera_basis(cam: PtCpuCamera) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec3) {
+    let fwd = pt_cpu_unit(cam.target.sub(cam.eye))
+    let right = pt_cpu_unit(fwd.cross(cam.up))
+    let up = right.cross(fwd)
+    (fwd, right, up)
+}
+
+/// Traces a complete frame (`samples` spp) producing color, light parts, raw sums, and denoiser guides.
+@deterministic
+pub fn pt_cpu_trace_frame(
+    scene: PtCpuScene,
+    cam: PtCpuCamera,
+    samples: u32,
+    bounces: u32,
+    seed: u32,
+    clamp_val: Option<f32>,
+) -> PtCpuFrame {
+    let vp = pt_cpu_camera_view_proj(cam)
+    pt_cpu_trace_frame_temporal(scene, cam, vp, vp, cam.eye, samples, bounces, seed, 0u32, clamp_val)
+}
+
+/// Traces one temporal frame (`samples` spp starting at Owen-scrambled Sobol index `sample_offset`)
+/// and emits full-precision SVGF G-buffer & motion AOVs matching `path_trace.wgsl` (`PT_TEMPORAL`) 1:1.
+@deterministic
+pub fn pt_cpu_trace_frame_temporal(
+    scene: PtCpuScene,
+    cam: PtCpuCamera,
+    curr_vp: pe_math.Mat4,
+    prev_vp: pe_math.Mat4,
+    prev_eye: pe_math.Vec3,
+    samples: u32,
+    bounces: u32,
+    seed: u32,
+    sample_offset: u32,
+    clamp_val: Option<f32>,
+) -> PtCpuFrame {
+    let w = cam.width.to_u64()
+    let h = cam.height.to_u64()
+    let npix = w * h
+    let sums = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let half_sums = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let guide_a = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let guide_b = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let color = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let direct = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let indirect = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let emission = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let albedo_aov = Vec.filled<[f32; 4]>(npix, [1.0f32, 1.0f32, 1.0f32, 0.0f32])
+    let guide_aov = Vec.filled<[f32; 4]>(npix, [0.0f32, 0.0f32, 0.0f32, PT_FAR])
+    let motion_aov = Vec.filled<[f32; 4]>(npix, [0.0f32, 0.0f32, 0.0f32, -1.0f32])
+    let (fwd, right, up) = pt_cpu_camera_basis(cam)
+    let tan_half = std.f32.tan(cam.fov_deg * pe_math.PI_F32 / 360.0f32)
+    let aspect = cam.width.to_f32() / pe_math.f32_max(cam.height.to_f32(), 1.0f32)
+    let clamp_v = match clamp_val { .Some(c) => c, .None => 0.0f32 }
+    let inv_ln2 = 1.0f32 / std.f32.ln(2.0f32)
+
+    for py in 0u64..h {
+        for px in 0u64..w {
+            let idx = py * w + px
+            let p_seed = pt_cpu_hash(idx.to_u32() ^ pt_cpu_hash(seed))
+            let s_sum = pe_math.Vec3.zero()
+            let s_l2 = 0.0f32
+            let h_sum = pe_math.Vec3.zero()
+            let d_sum = pe_math.Vec3.zero()
+            let i_sum = pe_math.Vec3.zero()
+            let e_sum = pe_math.Vec3.zero()
+            let ga = [0.0f32; 4]
+            let gb = [0.0f32; 4]
+            let alb_mean = [0.0f32; 4]
+            for turn in 0u32..samples {
+                let sp = sample_offset + turn
+                let rng = PtCpuRng {
+                    seed: p_seed
+                    sample: sp
+                    pair: 0u32
+                    stream: pt_cpu_hash(p_seed ^ pt_cpu_hash(sp.wrapping_mul(0x9e3779b9u32).wrapping_add(1u32)))
+                    viewing: false
+                }
+                let u = rng.random()
+                let ndc_x = ((px.to_f32() + u[0u64]) / cam.width.to_f32()) * 2.0f32 - 1.0f32
+                let ndc_y = 1.0f32 - ((py.to_f32() + u[1u64]) / cam.height.to_f32()) * 2.0f32
+                let ray = fwd.add(right.scale(ndc_x * tan_half * aspect)).add(up.scale(ndc_y * tan_half))
+                let eye = cam.eye
+                if cam.aperture > 0.0f32 {
+                    let meet = ray.scale(cam.focus_dist / pe_math.f32_max(std.f32.abs(ray.dot(fwd)), 1.0e-6f32))
+                    let lv = rng.random()
+                    let rad = cam.aperture * std.f32.sqrt(lv[0u64])
+                    let (sp2, cp2) = std.f32.sin_cos(pe_math.TAU_F32 * lv[1u64])
+                    let shift = right.scale(rad * cp2).add(up.scale(rad * sp2))
+                    eye = eye.add(shift)
+                    ray = meet.sub(shift)
+                }
+                let ray_dir = pt_cpu_unit(ray)
+                let res = pt_cpu_trace_path(scene, eye, ray_dir, bounces, 0.0f32, mut rng)
+                let found_c = res.found.max(pe_math.Vec3.zero())
+                let ind_c = res.indirect.max(pe_math.Vec3.zero())
+                let peak = pt_cpu_most(found_c.add(ind_c))
+                let kept = if clamp_v > 0.0f32 && peak > clamp_v { clamp_v / peak } else { 1.0f32 }
+                let straight = res.direct.max(pe_math.Vec3.zero()).add(found_c.scale(kept))
+                let ind_kept = ind_c.scale(kept)
+                let glow_c = res.glow.max(pe_math.Vec3.zero())
+                let col = glow_c.add(straight).add(ind_kept)
+                let lum = pt_cpu_luma(col)
+                s_sum = s_sum.add(col)
+                s_l2 += lum * lum
+                if (turn & 1u32) != 0u32 { h_sum = h_sum.add(col) }
+                d_sum = d_sum.add(straight)
+                i_sum = i_sum.add(ind_kept)
+                e_sum = e_sum.add(glow_c)
+                let sh = 1.0f32 / (turn + 1u32).to_f32()
+                let far_log = std.f32.ln(1.0f32 + pe_math.f32_min(res.seen_far, 60000.0f32)) * inv_ln2
+                let air_v = pe_math.f32_min(if res.seen_air < 0.0f32 { lum } else { res.seen_air }, 60000.0f32)
+                ga[0u64] += (res.seen_albedo.x - ga[0u64]) * sh
+                ga[1u64] += (res.seen_albedo.y - ga[1u64]) * sh
+                ga[2u64] += (res.seen_albedo.z - ga[2u64]) * sh
+                ga[3u64] += (far_log - ga[3u64]) * sh
+                gb[0u64] += (res.seen_n.x - gb[0u64]) * sh
+                gb[1u64] += (res.seen_n.y - gb[1u64]) * sh
+                gb[2u64] += (res.seen_n.z - gb[2u64]) * sh
+                gb[3u64] += (air_v - gb[3u64]) * sh
+                alb_mean[0u64] += (res.seen_albedo.x - alb_mean[0u64]) * sh
+                alb_mean[1u64] += (res.seen_albedo.y - alb_mean[1u64]) * sh
+                alb_mean[2u64] += (res.seen_albedo.z - alb_mean[2u64]) * sh
+                alb_mean[3u64] += (air_v - alb_mean[3u64]) * sh
+                if turn == 0u32 {
+                    let p_curr = if res.seen_hit { res.seen_pos } else { cam.eye.add(ray_dir.scale(1000.0f32)) }
+                    let p_prev = if res.seen_hit { res.seen_pos } else { prev_eye.add(ray_dir.scale(1000.0f32)) }
+                    let c_curr = curr_vp.mul_vec4(pe_math.Vec4.new(p_curr.x, p_curr.y, p_curr.z, 1.0f32))
+                    let c_prev = prev_vp.mul_vec4(pe_math.Vec4.new(p_prev.x, p_prev.y, p_prev.z, 1.0f32))
+                    let valid_p = c_curr.w > 1.0e-5f32 && c_prev.w > 1.0e-5f32
+                    let uv_c = pt_cpu_uv_for(c_curr)
+                    let uv_p = pt_cpu_uv_for(c_prev)
+                    let mvx = if valid_p { uv_c[0u64] - uv_p[0u64] } else { 2.0f32 }
+                    let mvy = if valid_p { uv_c[1u64] - uv_p[1u64] } else { 2.0f32 }
+                    let lin_z = if res.seen_hit { pe_math.f32_max(c_curr.w, 1.0e-4f32) } else { PT_FAR }
+                    let prev_z = if res.seen_hit && valid_p { pe_math.f32_max(c_prev.w, 1.0e-4f32) } else { -1.0f32 }
+                    guide_aov[idx] = [res.seen_n.x, res.seen_n.y, res.seen_n.z, lin_z]
+                    motion_aov[idx] = [mvx, mvy, std.f32.from_bits(res.seen_id), prev_z]
+                }
+            }
+            let inv_n = 1.0f32 / pe_math.f32_max(samples.to_f32(), 1.0f32)
+            sums[idx] = [s_sum.x, s_sum.y, s_sum.z, s_l2]
+            half_sums[idx] = [h_sum.x, h_sum.y, h_sum.z, 0.0f32]
+            guide_a[idx] = ga
+            guide_b[idx] = gb
+            albedo_aov[idx] = alb_mean
+            color[idx] = [s_sum.x * inv_n, s_sum.y * inv_n, s_sum.z * inv_n, 1.0f32]
+            direct[idx] = [d_sum.x * inv_n, d_sum.y * inv_n, d_sum.z * inv_n, 1.0f32]
+            indirect[idx] = [i_sum.x * inv_n, i_sum.y * inv_n, i_sum.z * inv_n, 1.0f32]
+            emission[idx] = [e_sum.x * inv_n, e_sum.y * inv_n, e_sum.z * inv_n, 1.0f32]
+        }
+    }
+    PtCpuFrame {
+        width: cam.width
+        height: cam.height
+        samples
+        sums: move sums
+        half_sums: move half_sums
+        guide_a: move guide_a
+        guide_b: move guide_b
+        color: move color
+        direct: move direct
+        indirect: move indirect
+        emission: move emission
+        albedo_aov: move albedo_aov
+        guide_aov: move guide_aov
+        motion_aov: move motion_aov
+    }
+}
+
+/// Evaluates one of the 12 named surface diagnostic views (`path_view_code`) at pixel centers.
+@deterministic
+pub fn pt_cpu_surface_view(scene: PtCpuScene, cam: PtCpuCamera, view_name: str) -> Vec<[f32; 4]> {
+    let code = path_view_code(view_name) ?? 0u32
+    let w = cam.width.to_u64()
+    let h = cam.height.to_u64()
+    let out = Vec.filled<[f32; 4]>(w * h, [0.0f32; 4])
+    if code == 0u32 { return out }
+    let (fwd, right, up) = pt_cpu_camera_basis(cam)
+    let tan_half = std.f32.tan(cam.fov_deg * pe_math.PI_F32 / 360.0f32)
+    let aspect = cam.width.to_f32() / pe_math.f32_max(cam.height.to_f32(), 1.0f32)
+    for py in 0u64..h {
+        for px in 0u64..w {
+            let ndc_x = ((px.to_f32() + 0.5f32) / cam.width.to_f32()) * 2.0f32 - 1.0f32
+            let ndc_y = 1.0f32 - ((py.to_f32() + 0.5f32) / cam.height.to_f32()) * 2.0f32
+            let d = pt_cpu_unit(fwd.add(right.scale(ndc_x * tan_half * aspect)).add(up.scale(ndc_y * tan_half)))
+            let rng = PtCpuRng { seed: 0u32, sample: 0u32, pair: 0u32, stream: 0u32, viewing: true }
+            let hit = pt_cpu_closest(scene, cam.eye, d, 0.0f32, PT_FAR, mut rng)
+            if hit.index != std.u32.MAX {
+                out[py * w + px] = pt_cpu_eval_view(scene, cam, fwd, right, up, code, hit, d)
+            }
+        }
+    }
+    out
+}
+
+/// 2-pass Rousselle-Knaus-Zwicker NLM denoiser matching `path_clean.wgsl` 1:1.
+@deterministic
+pub fn pt_cpu_denoise(frame: PtCpuFrame) -> Vec<[f32; 4]> {
+    let w = frame.width.to_i64()
+    let h = frame.height.to_i64()
+    let npix = (w * h).to_u64()
+    if frame.samples < 2u32 || npix == 0u64 { return frame.color.clone() }
+    let c_half2 = (frame.samples / 2u32).to_f32()
+    let c_half1 = (frame.samples - frame.samples / 2u32).to_f32()
+    let c_all = frame.samples.to_f32()
+    let idx_of = |x: i64, y: i64| -> u64 {
+        let cx = if x < 0i64 { 0i64 } else if x >= w { w - 1i64 } else { x }
+        let cy = if y < 0i64 { 0i64 } else if y >= h { h - 1i64 } else { y }
+        (cy * w + cx).to_u64()
+    }
+    let alb_of = |i: u64| -> pe_math.Vec3 {
+        let g = frame.guide_a[i]
+        pe_math.Vec3.new(pe_math.f32_max(g[0u64], 0.02f32), pe_math.f32_max(g[1u64], 0.02f32), pe_math.f32_max(g[2u64], 0.02f32))
+    }
+    let air_at = |x: i64, y: i64| -> f32 {
+        let air = 0.0f32
+        let all = 0.0f32
+        let dy = -3i64
+        while dy <= 3i64 {
+            let dx = -3i64
+            while dx <= 3i64 {
+                let j = idx_of(x + dx, y + dy)
+                air += frame.guide_b[j][3u64]
+                let sr = frame.sums[j]
+                all += pt_cpu_luma(pe_math.Vec3.new(sr[0u64], sr[1u64], sr[2u64])) / c_all
+                dx += 1i64
+            }
+            dy += 1i64
+        }
+        pe_math.f32_clamp(air / pe_math.f32_max(all, 1.0e-12f32), 0.0f32, 1.0f32)
+    }
+
+    // Pass 1: `clean_ready`
+    let work = Vec.filled<[f32; 4]>(npix * 2u64, [0.0f32; 4])
+    for y in 0i64..h {
+        for x in 0i64..w {
+            let i = (y * w + x).to_u64()
+            let air = air_at(x, y)
+            let near = 0.0f32
+            let spread = 0.0f32
+            let apart = 0.0f32
+            let mean = pe_math.Vec3.zero()
+            let dy = -3i64
+            while dy <= 3i64 {
+                let dx = -3i64
+                while dx <= 3i64 {
+                    let j = idx_of(x + dx, y + dy)
+                    let row = frame.sums[j]
+                    let hf = frame.half_sums[j]
+                    let a_raw = alb_of(j)
+                    let alb = a_raw.scale(1.0f32 - air).add(pe_math.Vec3.splat(air))
+                    let rvec = pe_math.Vec3.new(row[0u64], row[1u64], row[2u64])
+                    let hvec = pe_math.Vec3.new(hf[0u64], hf[1u64], hf[2u64])
+                    let lum = pt_cpu_luma(rvec.scale(1.0f32 / c_all))
+                    let v = pe_math.f32_max(0.0f32, row[3u64] / c_all - lum * lum) / pe_math.f32_max(c_all - 1.0f32, 1.0f32)
+                    let k = 1.0f32 / pe_math.f32_max(pt_cpu_luma(alb), 1.0e-3f32)
+                    let diff_h = pt_cpu_luma(rvec.sub(hvec).scale(1.0f32 / c_half1).sub(hvec.scale(1.0f32 / c_half2)))
+                    spread += v * k * k
+                    apart += 0.25f32 * diff_h * diff_h * k * k
+                    mean = mean.add(pe_math.Vec3.new(rvec.x / (c_all * alb.x), rvec.y / (c_all * alb.y), rvec.z / (c_all * alb.z)))
+                    if (if dx < 0i64 { -dx } else { dx }) <= 1i64 && (if dy < 0i64 { -dy } else { dy }) <= 1i64 {
+                        near += v * k * k / 9.0f32
+                    }
+                    dx += 1i64
+                }
+                dy += 1i64
+            }
+            let ml = pe_math.f32_max(pt_cpu_luma(mean), 1.0e-12f32)
+            let tint = mean.dot(mean) / (3.0f32 * ml * ml)
+            let err = 2.0f32 * near * pe_math.f32_clamp(apart / pe_math.f32_max(spread, 1.0e-20f32), 0.02f32, 1.5f32) * tint
+            let a_raw = alb_of(i)
+            let alb = a_raw.scale(1.0f32 - air).add(pe_math.Vec3.splat(air))
+            let row = frame.sums[i]
+            let hf = frame.half_sums[i]
+            work[2u64 * i] = [
+                (row[0u64] - hf[0u64]) / (c_half1 * alb.x),
+                (row[1u64] - hf[1u64]) / (c_half1 * alb.y),
+                (row[2u64] - hf[2u64]) / (c_half1 * alb.z),
+                err,
+            ]
+            work[2u64 * i + 1u64] = [
+                hf[0u64] / (c_half2 * alb.x),
+                hf[1u64] / (c_half2 * alb.y),
+                hf[2u64] / (c_half2 * alb.z),
+                frame.guide_a[i][3u64],
+            ]
+        }
+    }
+
+    // Pass 2: `clean_picture`
+    let out = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let strict2 = 0.25f32
+    let reach = 7i64
+    let patch = 2i64
+    let share_patch = 1.0f32 / 25.0f32
+    for y in 0i64..h {
+        for x in 0i64..w {
+            let i = (y * w + x).to_u64()
+            let own_n = pe_math.Vec3.new(frame.guide_b[i][0u64], frame.guide_b[i][1u64], frame.guide_b[i][2u64])
+            let own_far = frame.guide_a[i][3u64]
+            let fx = work[2u64 * idx_of(x + 1i64, y) + 1u64][3u64] - own_far
+            let fy = work[2u64 * idx_of(x, y + 1i64) + 1u64][3u64] - own_far
+            let bx = own_far - work[2u64 * idx_of(x - 1i64, y) + 1u64][3u64]
+            let by = own_far - work[2u64 * idx_of(x, y - 1i64) + 1u64][3u64]
+            let sx = if std.f32.abs(fx) < std.f32.abs(bx) { fx } else { bx }
+            let sy = if std.f32.abs(fy) < std.f32.abs(by) { fy } else { by }
+            let a_acc = pe_math.Vec3.zero(); let a_w = 0.0f32
+            let b_acc = pe_math.Vec3.zero(); let b_w = 0.0f32
+            let dy = -reach
+            while dy <= reach {
+                let ny = y + dy
+                if ny >= 0i64 && ny < h {
+                    let dx = -reach
+                    while dx <= reach {
+                        let nx = x + dx
+                        if nx >= 0i64 && nx < w {
+                            let j = (ny * w + nx).to_u64()
+                            let other_n = pe_math.Vec3.new(frame.guide_b[j][0u64], frame.guide_b[j][1u64], frame.guide_b[j][2u64])
+                            let other_far = frame.guide_a[j][3u64]
+                            let turn = own_n.sub(other_n)
+                            let slope_dot = sx * dx.to_f32() + sy * dy.to_f32()
+                            let s_len = std.f32.sqrt(sx * sx * (dx * dx).to_f32() + sy * sy * (dy * dy).to_f32())
+                            let off = (other_far - own_far - slope_dot) / (0.02f32 + 0.5f32 * s_len)
+                            let fits = std.f32.exp(-turn.dot(turn) * 12.0f32 - off * off)
+                            if fits >= 0.002f32 {
+                                let da = 0.0f32
+                                let db = 0.0f32
+                                let pv = -patch
+                                while pv <= patch {
+                                    let pu = -patch
+                                    while pu <= patch {
+                                        let pi = 2u64 * idx_of(x + pu, y + pv)
+                                        let qi = 2u64 * idx_of(nx + pu, ny + pv)
+                                        let pa = work[pi]; let qa = work[qi]
+                                        let pb = work[pi + 1u64]; let qb = work[qi + 1u64]
+                                        let e0 = pa[0u64] - qa[0u64]; let e1 = pa[1u64] - qa[1u64]; let e2 = pa[2u64] - qa[2u64]
+                                        let f0 = pb[0u64] - qb[0u64]; let f1 = pb[1u64] - qb[1u64]; let f2 = pb[2u64] - qb[2u64]
+                                        let expected = pa[3u64] + pe_math.f32_min(pa[3u64], qa[3u64])
+                                        let scale = 1.0f32 / (1.0e-12f32 + strict2 * (pa[3u64] + qa[3u64]))
+                                        da += ((e0 * e0 + e1 * e1 + e2 * e2) / 3.0f32 - expected) * scale
+                                        db += ((f0 * f0 + f1 * f1 + f2 * f2) / 3.0f32 - expected) * scale
+                                        pu += 1i64
+                                    }
+                                    pv += 1i64
+                                }
+                                let wa = fits * std.f32.exp(-pe_math.f32_max(0.0f32, db * share_patch))
+                                let wb = fits * std.f32.exp(-pe_math.f32_max(0.0f32, da * share_patch))
+                                let wj0 = work[2u64 * j]; let wj1 = work[2u64 * j + 1u64]
+                                a_acc = a_acc.add(pe_math.Vec3.new(wj0[0u64], wj0[1u64], wj0[2u64]).scale(wa))
+                                a_w += wa
+                                b_acc = b_acc.add(pe_math.Vec3.new(wj1[0u64], wj1[1u64], wj1[2u64]).scale(wb))
+                                b_w += wb
+                            }
+                        }
+                        dx += 1i64
+                    }
+                }
+                dy += 1i64
+            }
+            let light = a_acc.scale(c_half1 / pe_math.f32_max(a_w, 1.0e-20f32)).add(b_acc.scale(c_half2 / pe_math.f32_max(b_w, 1.0e-20f32))).scale(1.0f32 / c_all)
+            let air = air_at(x, y)
+            let a_raw = alb_of(i)
+            let alb = a_raw.scale(1.0f32 - air).add(pe_math.Vec3.splat(air))
+            let fin = light.mul(alb)
+            out[i] = [fin.x, fin.y, fin.z, 1.0f32]
+        }
+    }
+    out
+}

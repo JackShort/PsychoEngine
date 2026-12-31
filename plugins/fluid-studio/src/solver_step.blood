@@ -1,0 +1,592 @@
+/// A whole step of the solver, its measures and the volume it gives.
+namespace pe_fluid_studio
+
+/// `advect.wgsl::flow_back` (MacCormack reverse step + min/max clamping + 4th-diff `calm`)
+@deterministic
+priv fn pass_flow_back(
+    sp: StepParams,
+    links: [u32],
+    active_mask: [bool],
+    max_slot: u64,
+    from_flow: [[f32; 4]],
+    there_flow: [[f32; 4]],
+    kinds: [u32],
+    mut to_flow: Vec<[f32; 4]>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [[f32; 4]]| {
+        if b_u64 < 2u64 || !active_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            let czf = cz.to_f32()
+            for cy in 0i32..8i32 {
+                let cyf = cy.to_f32()
+                for cx in 0i32..8i32 {
+                    let cxf = cx.to_f32()
+                    let local = grid_inside(cx, cy, cz)
+                    let i = base + local
+                    let ti = there_flow[i]
+                    let fi = from_flow[i]
+
+                    let s0 = side_speed_cell(links, from_flow, sp.wind, b, cx, cy, cz, 0u64)
+                    let qa0 = advect_trace(links, from_flow, kinds, sp, b, cxf, cyf + 0.5f32, czf + 0.5f32, s0[0u64], s0[1u64], s0[2u64], 1.0f32)
+                    let c0 = flow_at_pos(links, from_flow, sp.wind, b, qa0[0u64], qa0[1u64], qa0[2u64], 0u64)
+                    let qb0 = advect_trace(links, from_flow, kinds, sp, b, cxf, cyf + 0.5f32, czf + 0.5f32, s0[0u64], s0[1u64], s0[2u64], -1.0f32)
+                    let a0 = flow_at_pos(links, there_flow, sp.wind, b, qb0[0u64], qb0[1u64], qb0[2u64], 0u64)[0u64]
+                    let o0 = pe_math.f32_clamp(ti[0u64] + 0.5f32 * (fi[0u64] - a0), c0[1u64], c0[2u64])
+
+                    let s1 = side_speed_cell(links, from_flow, sp.wind, b, cx, cy, cz, 1u64)
+                    let qa1 = advect_trace(links, from_flow, kinds, sp, b, cxf + 0.5f32, cyf, czf + 0.5f32, s1[0u64], s1[1u64], s1[2u64], 1.0f32)
+                    let c1 = flow_at_pos(links, from_flow, sp.wind, b, qa1[0u64], qa1[1u64], qa1[2u64], 1u64)
+                    let qb1 = advect_trace(links, from_flow, kinds, sp, b, cxf + 0.5f32, cyf, czf + 0.5f32, s1[0u64], s1[1u64], s1[2u64], -1.0f32)
+                    let a1 = flow_at_pos(links, there_flow, sp.wind, b, qb1[0u64], qb1[1u64], qb1[2u64], 1u64)[0u64]
+                    let o1 = pe_math.f32_clamp(ti[1u64] + 0.5f32 * (fi[1u64] - a1), c1[1u64], c1[2u64])
+
+                    let s2 = side_speed_cell(links, from_flow, sp.wind, b, cx, cy, cz, 2u64)
+                    let qa2 = advect_trace(links, from_flow, kinds, sp, b, cxf + 0.5f32, cyf + 0.5f32, czf, s2[0u64], s2[1u64], s2[2u64], 1.0f32)
+                    let c2 = flow_at_pos(links, from_flow, sp.wind, b, qa2[0u64], qa2[1u64], qa2[2u64], 2u64)
+                    let qb2 = advect_trace(links, from_flow, kinds, sp, b, cxf + 0.5f32, cyf + 0.5f32, czf, s2[0u64], s2[1u64], s2[2u64], -1.0f32)
+                    let a2 = flow_at_pos(links, there_flow, sp.wind, b, qb2[0u64], qb2[1u64], qb2[2u64], 2u64)[0u64]
+                    let o2 = pe_math.f32_clamp(ti[2u64] + 0.5f32 * (fi[2u64] - a2), c2[1u64], c2[2u64])
+
+                    let cm = flow_calm(links, from_flow, sp.wind, b, cx, cy, cz)
+                    chunk[local] = [o0 - cm[0u64], o1 - cm[1u64], o2 - cm[2u64], 0.0f32]
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut to_flow.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [[f32; 4]]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut to_flow.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}
+
+/// `advect.wgsl::carry` — advects one set of surface detail marks weighted by gas density.
+@deterministic
+priv fn pass_carry_one(
+    sp: StepParams,
+    stay_w: f32,
+    links: [u32],
+    active_mask: [bool],
+    max_slot: u64,
+    flow: [[f32; 4]],
+    gas: [[f32; 4]],
+    kinds: [u32],
+    from_marks: [[f32; 4]],
+    mut to_marks: Vec<[f32; 4]>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [[f32; 4]]| {
+        if b_u64 < 2u64 || !active_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            let pz = cz.to_f32() + 0.5f32
+            for cy in 0i32..8i32 {
+                let py = cy.to_f32() + 0.5f32
+                for cx in 0i32..8i32 {
+                    let local = grid_inside(cx, cy, cz)
+                    if kinds[base + local] >= CELL_SOLID {
+                        chunk[local] = [0.0f32; 4]
+                        continue
+                    }
+                    let px = cx.to_f32() + 0.5f32
+                    let own = own_speed_cell(links, flow, sp.wind, b, cx, cy, cz)
+                    let q = advect_trace(links, flow, kinds, sp, b, px, py, pz, own[0u64], own[1u64], own[2u64], 1.0f32)
+                    let rx = q[0u64] - 0.5f32; let ry = q[1u64] - 0.5f32; let rz = q[2u64] - 0.5f32
+                    let bx_f = std.f32.floor(rx); let by_f = std.f32.floor(ry); let bz_f = std.f32.floor(rz)
+                    let fx = rx - bx_f; let fy = ry - by_f; let fz = rz - bz_f
+                    let bx = bx_f.to_i32(); let by = by_f.to_i32(); let bz = bz_f.to_i32()
+                    let sx: f32 = 0.0f32; let sy: f32 = 0.0f32; let sz: f32 = 0.0f32
+                    let all_of: f32 = 0.0f32
+                    for n in 0i32..8i32 {
+                        let ox = n & 1i32; let oy = (n >> 1i32) & 1i32; let oz = n >> 2i32
+                        let j = grid_cell(links, b, bx + ox, by + oy, bz + oz)
+                        if kinds[j] >= CELL_SOLID { continue }
+                        let g = gas[j]
+                        let wx = if ox == 1i32 { fx } else { 1.0f32 - fx }
+                        let wy = if oy == 1i32 { fy } else { 1.0f32 - fy }
+                        let wz = if oz == 1i32 { fz } else { 1.0f32 - fz }
+                        let w = wx * wy * wz * (1.0e-4f32 + g[0u64] + g[2u64] + g[3u64])
+                        let fm = from_marks[j]
+                        sx += w * fm[0u64]; sy += w * fm[1u64]; sz += w * fm[2u64]
+                        all_of += w
+                    }
+                    let inv = 1.0f32 / pe_math.f32_max(all_of, 1.0e-9f32)
+                    let way_x = (px - q[0u64]) * sp.h
+                    let way_y = (py - q[1u64]) * sp.h
+                    let way_z = (pz - q[2u64]) * sp.h
+                    chunk[local] = [stay_w * (sx * inv + way_x), stay_w * (sy * inv + way_y), stay_w * (sz * inv + way_z), 0.0f32]
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut to_marks.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [[f32; 4]]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut to_marks.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}
+
+/// `measure.wgsl::measure` — per-brick reduction of maxima, mass/heat conservation sums, divergence, strain rate, and visibility bitmask.
+@deterministic
+priv fn pass_measure(
+    sp: StepParams,
+    links: [u32],
+    active: [BrickSlot],
+    kinds: [u32],
+    gas_new: [[f32; 4]],
+    gas_earlier: [[f32; 4]],
+    flow_proj: [[f32; 4]],
+    swell: [f32],
+    want: [f32],
+) -> Vec<BrickMeasure> {
+    let n = active.len()
+    let out = Vec.filled<BrickMeasure>(n, BrickMeasure.zero())
+    let inv2h = 1.0f32 / (2.0f32 * sp.h)
+    let eval_one = |ai: u64| -> BrickMeasure {
+        let b = active[ai].slot
+        let base = b.to_u64() * 512u64
+        let m = BrickMeasure.zero()
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let i = base + grid_inside(cx, cy, cz)
+                    let g = gas_new[i]
+                    let v = flow_proj[i]
+                    let live = kinds[i] == CELL_GAS
+                    let left: f32 = 0.0f32
+                    if live {
+                        left = flow_proj[grid_cell(links, b, cx + 1i32, cy, cz)][0u64] - v[0u64]
+                            + flow_proj[grid_cell(links, b, cx, cy + 1i32, cz)][1u64] - v[1u64]
+                            + flow_proj[grid_cell(links, b, cx, cy, cz + 1i32)][2u64] - v[2u64]
+                            - sp.h * swell[i]
+                    }
+                    if g[0u64] > sp.shows || g[3u64] > 0.03f32 {
+                        m.seen_mask = m.seen_mask | (1u32 << cx.to_u32()) | (256u32 << cy.to_u32()) | (65536u32 << cz.to_u32())
+                    }
+                    let much = pe_math.f32_min(g[0u64] + g[3u64], 1.0f32)
+                    let pull: f32 = 0.0f32
+                    if live && much > 0.02f32 {
+                        let px = flow_proj[grid_cell(links, b, cx + 1i32, cy, cz)]
+                        let mx = flow_proj[grid_cell(links, b, cx - 1i32, cy, cz)]
+                        let ex0 = (px[0u64] - mx[0u64]) * inv2h; let ex1 = (px[1u64] - mx[1u64]) * inv2h; let ex2 = (px[2u64] - mx[2u64]) * inv2h
+                        pull += ex0 * ex0 + ex1 * ex1 + ex2 * ex2
+                        let py = flow_proj[grid_cell(links, b, cx, cy + 1i32, cz)]
+                        let my = flow_proj[grid_cell(links, b, cx, cy - 1i32, cz)]
+                        let ey0 = (py[0u64] - my[0u64]) * inv2h; let ey1 = (py[1u64] - my[1u64]) * inv2h; let ey2 = (py[2u64] - my[2u64]) * inv2h
+                        pull += ey0 * ey0 + ey1 * ey1 + ey2 * ey2
+                        let pz = flow_proj[grid_cell(links, b, cx, cy, cz + 1i32)]
+                        let mz = flow_proj[grid_cell(links, b, cx, cy, cz - 1i32)]
+                        let ez0 = (pz[0u64] - mz[0u64]) * inv2h; let ez1 = (pz[1u64] - mz[1u64]) * inv2h; let ez2 = (pz[2u64] - mz[2u64]) * inv2h
+                        pull += ez0 * ez0 + ez1 * ez1 + ez2 * ez2
+                    }
+                    let fast = pe_math.f32_max(std.f32.abs(v[0u64]), pe_math.f32_max(std.f32.abs(v[1u64]), std.f32.abs(v[2u64])))
+                    let abs_h = std.f32.abs(g[1u64])
+                    if g[0u64] > m.most[0u64] { m.most[0u64] = g[0u64] }
+                    if abs_h > m.most[1u64] { m.most[1u64] = abs_h }
+                    if g[2u64] > m.most[2u64] { m.most[2u64] = g[2u64] }
+                    if g[3u64] > m.most[3u64] { m.most[3u64] = g[3u64] }
+                    let sw_exp = std.f32.exp(swell[i] * sp.dt)
+                    m.sums[0u64] += g[0u64]
+                    m.sums[1u64] += gas_earlier[i][0u64] * sw_exp
+                    m.sums[2u64] += g[2u64]
+                    if live { m.sums[3u64] += 1.0f32 }
+                    if fast > m.flow[0u64] { m.flow[0u64] = fast }
+                    m.flow[1u64] += left * left
+                    m.flow[3u64] += want[i] * want[i]
+                    m.warm[0u64] += abs_h
+                    m.warm[1u64] += std.f32.abs(gas_earlier[i][1u64]) * sw_exp
+                    m.warm[2u64] += much * pull
+                    m.warm[3u64] += much
+                }
+            }
+        }
+        m
+    }
+    if n >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<BrickMeasure>(mut out.slice_mut(0u64, n), 1u64, |ai: u64, mut slot: [BrickMeasure]| {
+            slot[0u64] = eval_one(ai)
+        })
+    } else {
+        for ai in 0u64..n { out[ai] = eval_one(ai) }
+    }
+    out
+}
+
+/// Processes measured per-brick stats (`solver.rs::Solver::read_measures`).
+@deterministic
+priv fn Solver.consume_measures(mut s: Solver, move ms: Vec<BrickMeasure>) -> Result<(), Stop> {
+    s.measures = move ms
+    let after: f64 = 0.0
+    let before: f64 = 0.0
+    let cells: f64 = 0.0
+    let w_after: f64 = 0.0
+    let w_before: f64 = 0.0
+    let w_pull: f64 = 0.0
+    let w_much: f64 = 0.0
+    let f_left2: f64 = 0.0
+    let f_first2: f64 = 0.0
+    let max_speed: f32 = 0.0f32
+
+    for i in 0u64..s.measures.len() {
+        let m = s.measures[i]
+        for k in 0u64..4u64 {
+            if !std.f32.is_finite(m.sums[k]) || !std.f32.is_finite(m.flow[k]) {
+                return .Err(stop_wild())
+            }
+        }
+        after += m.sums[0u64].to_f64()
+        before += m.sums[1u64].to_f64()
+        cells += m.sums[3u64].to_f64()
+        if m.flow[0u64] > max_speed { max_speed = m.flow[0u64] }
+        f_left2 += m.flow[1u64].to_f64()
+        f_first2 += m.flow[3u64].to_f64()
+        w_after += m.warm[0u64].to_f64()
+        w_before += m.warm[1u64].to_f64()
+        w_pull += m.warm[2u64].to_f64()
+        w_much += m.warm[3u64].to_f64()
+    }
+    s.speed = max_speed
+    if !std.f32.is_finite(s.speed) || !std.f64.is_finite(after) {
+        return .Err(stop_wild())
+    }
+    let kept_ratio = |a: f64, b: f64| -> f32 {
+        if a > 1.0e-6 && b > 1.0e-6 { (b / a).to_f32() } else { 1.0f32 }
+    }
+    let k0 = kept_ratio(after, before)
+    let k1 = kept_ratio(w_after, w_before)
+    s.keep = [pe_math.f32_clamp(k0, 0.8f32, 1.25f32), pe_math.f32_clamp(k1, 0.8f32, 1.25f32)]
+    let denom_m = if w_much > 1.0e-6 { w_much } else { 1.0e-6 }
+    let pull = std.f64.sqrt(w_pull / denom_m).to_f32()
+    s.pull = if s.doc.repeat is .Some(_) { s.pull + (pull - s.pull) * 0.05f32 } else { pull }
+
+    let c0 = std.f32.abs(k0 - 1.0f32)
+    let c1 = std.f32.abs(k1 - 1.0f32)
+    if c0 > s.tally.corrected { s.tally.corrected = c0 }
+    if c1 > s.tally.warmed { s.tally.warmed = c1 }
+    let cells_safe = if cells > 1.0 { cells } else { 1.0 }
+    let left = std.f64.sqrt(f_left2 / cells_safe).to_f32() / s.doc.cell
+    let first = std.f64.sqrt(f_first2 / cells_safe).to_f32() / s.doc.cell
+    if left > s.tally.swelling { s.tally.swelling = left }
+    s.tally.swelling_mean += (left - s.tally.swelling_mean) / s.tally.steps.to_f32()
+    let share: f32 = if first > 1.0e-3f32 { left / first } else { 0.0f32 }
+    if share > s.tally.swelling_share { s.tally.swelling_share = share }
+    if share > 0.02f32 {
+        s.cycles = if s.cycles < 8u32 { s.cycles + 1u32 } else { 8u32 }
+    } else if share < 0.004f32 {
+        s.cycles = if s.cycles > 2u32 { s.cycles - 1u32 } else { 2u32 }
+    }
+    let ab = s.active.len().to_u32()
+    if ab > s.tally.bricks_most { s.tally.bricks_most = ab }
+    let cells_now = s.active.len() * BRICK_CELLS
+    if cells_now > s.tally.cells_most { s.tally.cells_most = cells_now }
+    s.tally.work += cells_now.to_f64()
+    let used_bytes = s.room * (SOLVER_BYTES + (if s.marked { SOLVER_MARKS } else { 0u64 })) + s.grid.bytes()
+    if used_bytes > s.tally.bytes { s.tally.bytes = used_bytes }
+    .Ok(())
+}
+
+/// One full simulation substep (`solver.rs::Solver::step`).
+@deterministic
+pub fn Solver.step(mut s: Solver, dt: f32) -> Result<(), Stop> {
+    match s.stand() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let things = s.build_things(dt)
+    match s.lay_out(things.view_of(), dt) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    s.age(dt)
+    s.tally.steps += 1u32
+    s.time += dt
+    if s.active.is_empty() { return .Ok(()) }
+
+    let forces = s.build_forces()
+    let sp = s.build_step_params(dt, forces.len())
+    let max_sl = s.max_slot
+
+    // 1. Classify cell kinds & propagate coarse multigrid face-openness kinds
+    pass_kinds(sp, s.places_buf.view_of(), s.active_mask.view_of(), max_sl, things.view_of(), s.model_fields.view_of(), mut s.kinds)
+    s.grid.gather_all_kinds(s.kinds.view_of())
+
+    // 2. Sources, combustion, cooling, shock divergence
+    pass_matter(sp, s.places_buf.view_of(), s.active_mask.view_of(), max_sl, s.kinds.view_of(), things.view_of(), s.noise.view_of(), forces.view_of(), s.model_fields.view_of(), mut s.gas0, mut s.flow0, mut s.swell)
+
+    // 3. Vorticity, forces (written into scratch `gas1`), and staggered MAC face push + solid BCs
+    pass_whirl(sp.h, s.links.view_of(), s.active_mask.view_of(), max_sl, s.flow0.view_of(), mut s.spare)
+    pass_forces(sp, s.links.view_of(), s.places_buf.view_of(), s.active_mask.view_of(), max_sl, s.gas0.view_of(), s.flow0.view_of(), s.spare.view_of(), forces.view_of(), s.noise.view_of(), mut s.gas1)
+    pass_push(sp, s.links.view_of(), s.places_buf.view_of(), s.active_mask.view_of(), max_sl, s.kinds.view_of(), s.gas1.view_of(), things.view_of(), s.model_fields.view_of(), mut s.flow0)
+
+    // 4. Multigrid V-cycle pressure projection (`before` on `solved` bricks matching `solver.rs:442` -> `cycles` V-cycles -> `after`)
+    pass_project_before(sp.h, s.links.view_of(), s.solved_mask.view_of(), max_sl, s.kinds.view_of(), s.flow0.view_of(), s.swell.view_of(), mut s.want, mut s.pressure)
+    for _ in 0u32..s.cycles {
+        s.grid.v_cycle(s.links.view_of(), s.solved_mask.view_of(), max_sl, s.kinds.view_of(), s.want.view_of(), mut s.pressure, mut s.rest)
+    }
+    pass_project_after(sp.wind, s.links.view_of(), s.active_mask.view_of(), max_sl, s.kinds.view_of(), s.pressure, mut s.flow0)
+
+    // 5. MacCormack advection of gas (+ Smagorinsky mixing), detail marks, and velocity (+ 4th-diff calm)
+    pass_gas_there(sp, s.links.view_of(), s.active_mask.view_of(), max_sl, s.flow0.view_of(), s.gas0.view_of(), s.kinds.view_of(), mut s.spare)
+    pass_gas_back(sp, s.links.view_of(), s.active_mask.view_of(), max_sl, s.flow0.view_of(), s.gas0.view_of(), s.spare.view_of(), s.kinds.view_of(), mut s.gas1)
+    if s.marked {
+        pass_carry_one(sp, sp.stay[0u64], s.links.view_of(), s.active_mask.view_of(), max_sl, s.flow0.view_of(), s.gas0.view_of(), s.kinds.view_of(), s.marks0.view_of(), mut s.marks_next0)
+        pass_carry_one(sp, sp.stay[1u64], s.links.view_of(), s.active_mask.view_of(), max_sl, s.flow0.view_of(), s.gas0.view_of(), s.kinds.view_of(), s.marks1.view_of(), mut s.marks_next1)
+    }
+    pass_flow_there(sp, s.links.view_of(), s.active_mask.view_of(), max_sl, s.flow0.view_of(), s.kinds.view_of(), mut s.spare)
+    pass_flow_back(sp, s.links.view_of(), s.active_mask.view_of(), max_sl, s.flow0.view_of(), s.spare.view_of(), s.kinds.view_of(), mut s.flow1)
+
+    // 6. Measure post-projection divergence & post-advection gas stats (reads pre-advection `flow0`!)
+    let ms = pass_measure(sp, s.links.view_of(), s.active.view_of(), s.kinds.view_of(), s.gas1.view_of(), s.gas0.view_of(), s.flow0.view_of(), s.swell.view_of(), s.want.view_of())
+
+    // 7. Swap ping-pong buffers
+    let tmp_g = move s.gas0; s.gas0 = move s.gas1; s.gas1 = move tmp_g
+    let tmp_f = move s.flow0; s.flow0 = move s.flow1; s.flow1 = move tmp_f
+    if s.marked {
+        let tm0 = move s.marks0; s.marks0 = move s.marks_next0; s.marks_next0 = move tm0
+        let tm1 = move s.marks1; s.marks1 = move s.marks_next1; s.marks_next1 = move tm1
+    }
+
+    s.consume_measures(move ms)
+}
+
+/// Packs non-empty active bricks into a half-precision sparse `Volume` (`solver.rs::Solver::volume`, `pack.wgsl`, `carried.wgsl`).
+@deterministic
+pub fn Solver.volume(mut s: Solver) -> Volume {
+    let list = Vec.new<BrickSlot>()
+    let nm = if s.active.len() < s.measures.len() { s.active.len() } else { s.measures.len() }
+    for i in 0u64..nm {
+        let m = s.measures[i].most
+        if m[0u64] > SOLVER_NOTHING[0u64] || m[1u64] > SOLVER_NOTHING[1u64]
+            || m[2u64] > SOLVER_NOTHING[2u64] || m[3u64] > SOLVER_NOTHING[3u64]
+        {
+            list.push(s.active[i])
+        }
+    }
+    let out = Volume.default()
+    out.cell = s.doc.cell
+    out.origin = s.origin
+    out.time = s.time
+    if list.is_empty() { return out }
+
+    // Update vorticity in `spare` (`pack.wgsl` writes `whirl[i].w` into `motion[3]`)
+    pass_whirl(s.doc.cell, s.links.view_of(), s.active_mask.view_of(), s.max_slot, s.flow0.view_of(), mut s.spare)
+
+    let n = list.len()
+    out.places = Vec.with_capacity<[i32; 3]>(n)
+    for i in 0u64..n { out.places.push(list[i].place) }
+    out.gas = Vec.with_capacity<[pe_math.Half; 4]>(n * BRICK_CELLS)
+    out.motion = Vec.with_capacity<[pe_math.Half; 4]>(n * BRICK_CELLS)
+    for li in 0u64..n {
+        let b = list[li].slot
+        let base = b.to_u64() * 512u64
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let i = base + grid_inside(cx, cy, cz)
+                    let g = s.gas0[i]
+                    out.gas.push([
+                        pe_math.Half.from_f32(g[0u64] * s.keep[0u64]),
+                        pe_math.Half.from_f32(g[1u64] * s.keep[1u64]),
+                        pe_math.Half.from_f32(g[2u64]),
+                        pe_math.Half.from_f32(g[3u64]),
+                    ])
+                    let v = s.flow0[i]
+                    let vx = 0.5f32 * (v[0u64] + s.flow0[grid_cell(s.links.view_of(), b, cx + 1i32, cy, cz)][0u64])
+                    let vy = 0.5f32 * (v[1u64] + s.flow0[grid_cell(s.links.view_of(), b, cx, cy + 1i32, cz)][1u64])
+                    let vz = 0.5f32 * (v[2u64] + s.flow0[grid_cell(s.links.view_of(), b, cx, cy, cz + 1i32)][2u64])
+                    out.motion.push([
+                        pe_math.Half.from_f32(vx),
+                        pe_math.Half.from_f32(vy),
+                        pe_math.Half.from_f32(vz),
+                        pe_math.Half.from_f32(s.spare[i][3u64]),
+                    ])
+                }
+            }
+        }
+    }
+    if s.marked {
+        out.drift = Vec.with_capacity<[[pe_math.Half; 4]; 2]>(n * 64u64)
+        for li in 0u64..n {
+            let base = list[li].slot.to_u64() * 512u64
+            for bz in 0i32..4i32 {
+                for by in 0i32..4i32 {
+                    for bx in 0i32..4i32 {
+                        let a0: f32 = 0.0f32; let a1: f32 = 0.0f32; let a2: f32 = 0.0f32
+                        let d0: f32 = 0.0f32; let d1: f32 = 0.0f32; let d2: f32 = 0.0f32
+                        let all_of: f32 = 0.0f32
+                        for k in 0i32..8i32 {
+                            let i = base + grid_inside(2i32 * bx + (k & 1i32), 2i32 * by + ((k >> 1i32) & 1i32), 2i32 * bz + (k >> 2i32))
+                            let g = s.gas0[i]
+                            let w = 1.0e-4f32 + g[0u64] + g[2u64] + g[3u64]
+                            let m0 = s.marks0[i]; let m1 = s.marks1[i]
+                            a0 += w * m0[0u64]; a1 += w * m0[1u64]; a2 += w * m0[2u64]
+                            d0 += w * m1[0u64]; d1 += w * m1[1u64]; d2 += w * m1[2u64]
+                            all_of += w
+                        }
+                        let inv = 1.0f32 / all_of
+                        out.drift.push([
+                            [pe_math.Half.from_f32(a0 * inv), pe_math.Half.from_f32(a1 * inv), pe_math.Half.from_f32(a2 * inv), pe_math.HALF_ZERO],
+                            [pe_math.Half.from_f32(d0 * inv), pe_math.Half.from_f32(d1 * inv), pe_math.Half.from_f32(d2 * inv), pe_math.HALF_ZERO],
+                        ])
+                    }
+                }
+            }
+        }
+        let (sn, cs) = std.f32.sin_cos(s.turn * pe_math.PI_F32)
+        out.turns = [sn * sn, cs * cs]
+    }
+    out.bound()
+    out
+}
+
+/// Captures full simulation state for loop blending (`solver.rs::Solver::state`).
+@deterministic
+pub fn Solver.state(s: Solver) -> SavedState {
+    let n = s.active.len()
+    let places = Vec.with_capacity<[i32; 3]>(n)
+    let gas = Vec.with_capacity<[pe_math.Half; 4]>(n * 512u64)
+    let flow = Vec.with_capacity<[pe_math.Half; 4]>(n * 512u64)
+    let marks0 = Vec.with_capacity<[pe_math.Half; 4]>(if s.marked { n * 512u64 } else { 0u64 })
+    let marks1 = Vec.with_capacity<[pe_math.Half; 4]>(if s.marked { n * 512u64 } else { 0u64 })
+    for i in 0u64..n {
+        places.push(s.active[i].place)
+        let base = s.active[i].slot.to_u64() * 512u64
+        for c in 0u64..512u64 {
+            let g = s.gas0[base + c]
+            let f = s.flow0[base + c]
+            gas.push([pe_math.Half.from_f32(g[0u64]), pe_math.Half.from_f32(g[1u64]), pe_math.Half.from_f32(g[2u64]), pe_math.Half.from_f32(g[3u64])])
+            flow.push([pe_math.Half.from_f32(f[0u64]), pe_math.Half.from_f32(f[1u64]), pe_math.Half.from_f32(f[2u64]), pe_math.Half.from_f32(f[3u64])])
+            if s.marked {
+                let m0 = s.marks0[base + c]
+                let m1 = s.marks1[base + c]
+                marks0.push([pe_math.Half.from_f32(m0[0u64]), pe_math.Half.from_f32(m0[1u64]), pe_math.Half.from_f32(m0[2u64]), pe_math.Half.from_f32(m0[3u64])])
+                marks1.push([pe_math.Half.from_f32(m1[0u64]), pe_math.Half.from_f32(m1[1u64]), pe_math.Half.from_f32(m1[2u64]), pe_math.Half.from_f32(m1[3u64])])
+            }
+        }
+    }
+    SavedState { places: move places, gas: move gas, flow: move flow, marks0: move marks0, marks1: move marks1 }
+}
+
+/// Blends current state toward `goal` by `share` (`solver.rs::Solver::lead`, `lead.wgsl`).
+@deterministic
+pub fn Solver.lead(mut s: Solver, goal: SavedState, share: f32) -> Result<(), Stop> {
+    let tbl = BrickTable.new(s.active.view_of())
+    let slots = s.max_slot
+    let goal_gas = Vec.filled<[f32; 4]>(slots * 512u64, [0.0f32; 4])
+    let w4: [f32; 4] = [s.doc.wind[0u64], s.doc.wind[1u64], s.doc.wind[2u64], 0.0f32]
+    let goal_flow = Vec.filled<[f32; 4]>(slots * 512u64, w4)
+    let goal_m0 = Vec.filled<[f32; 4]>(if s.marked { slots * 512u64 } else { 0u64 }, [0.0f32; 4])
+    let goal_m1 = Vec.filled<[f32; 4]>(if s.marked { slots * 512u64 } else { 0u64 }, [0.0f32; 4])
+
+    for n in 0u64..goal.places.len() {
+        if tbl.get(goal.places[n]) is .Some(sl) {
+            let to = sl.to_u64() * 512u64
+            let fr = n * 512u64
+            for i in 0u64..512u64 {
+                let g = goal.gas[fr + i]
+                let f = goal.flow[fr + i]
+                goal_gas[to + i] = [g[0u64].to_f32(), g[1u64].to_f32(), g[2u64].to_f32(), g[3u64].to_f32()]
+                goal_flow[to + i] = [f[0u64].to_f32(), f[1u64].to_f32(), f[2u64].to_f32(), f[3u64].to_f32()]
+                if s.marked {
+                    let m0 = goal.marks0[fr + i]
+                    let m1 = goal.marks1[fr + i]
+                    goal_m0[to + i] = [m0[0u64].to_f32(), m0[1u64].to_f32(), m0[2u64].to_f32(), m0[3u64].to_f32()]
+                    goal_m1[to + i] = [m1[0u64].to_f32(), m1[1u64].to_f32(), m1[2u64].to_f32(), m1[3u64].to_f32()]
+                }
+            }
+        }
+    }
+    let blend_one = |now: [f32; 4], tgt: [f32; 4]| -> [f32; 4] {
+        if share >= 1.0f32 { return tgt }
+        [
+            now[0u64] + (tgt[0u64] - now[0u64]) * share,
+            now[1u64] + (tgt[1u64] - now[1u64]) * share,
+            now[2u64] + (tgt[2u64] - now[2u64]) * share,
+            now[3u64] + (tgt[3u64] - now[3u64]) * share,
+        ]
+    }
+    for ai in 0u64..s.active.len() {
+        let base = s.active[ai].slot.to_u64() * 512u64
+        for i in 0u64..512u64 {
+            let idx = base + i
+            s.gas0[idx] = blend_one(s.gas0[idx], goal_gas[idx])
+            s.flow0[idx] = blend_one(s.flow0[idx], goal_flow[idx])
+            if s.marked {
+                s.marks0[idx] = blend_one(s.marks0[idx], goal_m0[idx])
+                s.marks1[idx] = blend_one(s.marks1[idx], goal_m1[idx])
+            }
+        }
+    }
+    let sp = s.build_step_params(0.0f32, 0u64)
+    let ms = pass_measure(sp, s.links.view_of(), s.active.view_of(), s.kinds.view_of(), s.gas0.view_of(), s.gas0.view_of(), s.flow0.view_of(), s.swell.view_of(), s.want.view_of())
+    let saved_keep = s.keep
+    let saved_tally = s.tally
+    match s.consume_measures(move ms) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    s.keep = saved_keep
+    s.tally = saved_tally
+    .Ok(())
+}
+
+/// Complete frame-by-frame simulation runner with warmup and smoothstep loop closing (`solver.rs::Take`).
+pub struct Take {
+    pub solver: Solver
+    pub frame: i64
+    priv earlier: Vec<SavedState>
+    priv blend: i64
+}
+
+pub fn Take.new(doc: Doc) -> Result<Take, str> {
+    let blend: i64 = match doc.repeat {
+        .Some(r) => {
+            let b = std.f32.round(r.blend * doc.fps).to_i64()
+            let hi = doc.frames().to_i64()
+            if b < 1i64 { 1i64 } else if b > hi { hi } else { b }
+        }
+        .None => 0i64
+    }
+    let start_frame = -(doc.warm_frames().to_i64())
+    let solver = Solver.new(doc)?
+    .Ok(Take { solver: move solver, frame: start_frame, earlier: Vec.new<SavedState>(), blend })
+}
+
+@deterministic
+pub fn Take.advance(mut t: Take) -> Result<(), Stop> {
+    let last = t.solver.doc.frames().to_i64()
+    let turn = t.frame + 1i64 - (last - t.blend)
+    if t.blend > 0i64 && turn > 0i64 && !t.earlier.is_empty() {
+        let known = t.earlier.len().to_i64()
+        let raw_idx = turn - 1i64 - (t.blend - known)
+        let idx = if raw_idx < 0i64 { 0i64 } else if raw_idx >= known { known - 1i64 } else { raw_idx }
+        let goal = t.earlier[idx.to_u64()].clone_state()
+        let guests = Vec.with_capacity<[i32; 3]>(goal.places.len())
+        for i in 0u64..goal.places.len() { guests.push(goal.places[i]) }
+        t.solver.guests = move guests
+        match t.solver.frame() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        let ease = |k: i64| -> f32 {
+            let x = k.to_f32() / t.blend.to_f32()
+            x * x * (3.0f32 - 2.0f32 * x)
+        }
+        let share: f32 = if turn >= t.blend {
+            1.0f32
+        } else {
+            1.0f32 - (1.0f32 - ease(turn)) / (1.0f32 - ease(turn - 1i64))
+        }
+        match t.solver.lead(goal, share) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    } else {
+        match t.solver.frame() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    }
+    t.frame += 1i64
+    if t.blend > 0i64 && t.frame > -t.blend && t.frame <= 0i64 {
+        t.earlier.push(t.solver.state())
+    }
+    .Ok(())
+}

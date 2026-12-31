@@ -1,0 +1,539 @@
+/// The parser of recipes.
+namespace pe_fluid_studio
+
+// Operator codes
+priv const OP_NEG: u8 = 1u8
+priv const OP_NOT: u8 = 2u8
+priv const OP_POS: u8 = 3u8
+priv const OP_ADD: u8 = 10u8
+priv const OP_SUB: u8 = 11u8
+priv const OP_MUL: u8 = 12u8
+priv const OP_DIV: u8 = 13u8
+priv const OP_MOD: u8 = 14u8
+priv const OP_EQ: u8 = 20u8
+priv const OP_NEQ: u8 = 21u8
+priv const OP_LT: u8 = 22u8
+priv const OP_LTE: u8 = 23u8
+priv const OP_GT: u8 = 24u8
+priv const OP_GTE: u8 = 25u8
+priv const OP_AND: u8 = 26u8
+priv const OP_OR: u8 = 27u8
+priv const OP_ASSIGN: u8 = 30u8
+priv const OP_ADD_ASSIGN: u8 = 31u8
+priv const OP_SUB_ASSIGN: u8 = 32u8
+priv const OP_MUL_ASSIGN: u8 = 33u8
+priv const OP_DIV_ASSIGN: u8 = 34u8
+priv const OP_INC: u8 = 40u8
+priv const OP_DEC: u8 = 41u8
+
+priv struct Parser {
+    toks: Vec<Token>
+    pos: u64
+    exprs: Vec<RExpr>
+    stmts: Vec<RStmt>
+}
+
+priv fn Parser.cur_line(p: Parser) -> u32 {
+    if p.pos < p.toks.len() { p.toks[p.pos].line } else { 1u32 }
+}
+
+priv fn Parser.at_eof(p: Parser) -> bool {
+    p.pos >= p.toks.len() || (p.toks[p.pos].kind is .Eof)
+}
+
+priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    if p.pos >= p.toks.len() { return false }
+    match p.toks[p.pos].kind {
+        .Ident { name } => name == kw
+        _ => false
+    }
+}
+
+priv fn Parser.add_expr(mut p: Parser, move kind: RExprKind, line: u32) -> u64 {
+    let id = p.exprs.len()
+    p.exprs.push(RExpr { kind: move kind, line })
+    id
+}
+
+priv fn Parser.add_stmt(mut p: Parser, move kind: RStmtKind, line: u32) -> u64 {
+    let id = p.stmts.len()
+    p.stmts.push(RStmt { kind: move kind, line })
+    id
+}
+
+priv fn Parser.eat_semi(mut p: Parser) {
+    if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Semi) { p.pos += 1u64 }
+}
+
+priv fn Parser.expect_ident(mut p: Parser) -> str fails { Fault } {
+    if p.pos < p.toks.len() {
+        if p.toks[p.pos].kind is .Ident { name } {
+            let out = name.clone()
+            p.pos += 1u64
+            return out
+        }
+    }
+    fail Fault.new("recipe_failed", "Expected identifier").at_line(p.cur_line())
+}
+
+fn Parser.parse_program(mut p: Parser) -> Vec<u64> fails { Fault } {
+    let top = Vec.new<u64>()
+    while !p.at_eof() {
+        if p.toks[p.pos].kind is .Semi { p.pos += 1u64; continue }
+        top.push(p.parse_stmt()?)
+    }
+    top
+}
+
+priv fn Parser.parse_stmt(mut p: Parser) -> u64 fails { Fault } {
+    let line = p.cur_line()
+    if p.is_kw("const") || p.is_kw("let") || p.is_kw("var") {
+        p.pos += 1u64
+        if p.pos < p.toks.len() && (p.toks[p.pos].kind is .LBrack) {
+            p.pos += 1u64
+            let names = Vec.new<str>()
+            while !p.at_eof() && !(p.toks[p.pos].kind is .RBrack) {
+                names.push(p.expect_ident()?)
+                if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+            }
+            if p.pos >= p.toks.len() || !(p.toks[p.pos].kind is .RBrack) {
+                fail Fault.new("recipe_failed", "Expected `]` in destructuring").at_line(p.cur_line())
+            }
+            p.pos += 1u64
+            if p.pos >= p.toks.len() || !(p.toks[p.pos].kind is .Eq) {
+                fail Fault.new("recipe_failed", "Expected `=` after destructuring").at_line(p.cur_line())
+            }
+            p.pos += 1u64
+            let init = p.parse_expr()?
+            p.eat_semi()
+            return p.add_stmt(.VarDestruct { names: move names, init }, line)
+        }
+        let name = p.expect_ident()?
+        let init: Option<u64> = if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Eq) {
+            p.pos += 1u64
+            .Some(p.parse_expr()?)
+        } else {
+            .None
+        }
+        // Support `let a = 1, b = 2`
+        if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) {
+            let stmts = Vec.new<u64>()
+            stmts.push(p.add_stmt(.Var { name: move name, init }, line))
+            while p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) {
+                p.pos += 1u64
+                let n2 = p.expect_ident()?
+                let i2: Option<u64> = if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Eq) {
+                    p.pos += 1u64
+                    .Some(p.parse_expr()?)
+                } else {
+                    .None
+                }
+                stmts.push(p.add_stmt(.Var { name: move n2, init: i2 }, line))
+            }
+            p.eat_semi()
+            return p.add_stmt(.Block { stmts: move stmts, scoped: false }, line)
+        }
+        p.eat_semi()
+        return p.add_stmt(.Var { name: move name, init }, line)
+    }
+    if p.toks[p.pos].kind is .LBrace {
+        return p.parse_block()?
+    }
+    if p.is_kw("if") {
+        p.pos += 1u64
+        if !(p.toks[p.pos].kind is .LParen) { fail Fault.new("recipe_failed", "Expected `(` after if").at_line(line) }
+        p.pos += 1u64
+        let cond = p.parse_expr()?
+        if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)` after if condition").at_line(p.cur_line()) }
+        p.pos += 1u64
+        let then_s = p.parse_stmt()?
+        let else_s: Option<u64> = if p.is_kw("else") { p.pos += 1u64; .Some(p.parse_stmt()?) } else { .None }
+        return p.add_stmt(.If { cond, then_s, else_s }, line)
+    }
+    if p.is_kw("while") {
+        p.pos += 1u64
+        if !(p.toks[p.pos].kind is .LParen) { fail Fault.new("recipe_failed", "Expected `(` after while").at_line(line) }
+        p.pos += 1u64
+        let cond = p.parse_expr()?
+        if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)` after while condition").at_line(p.cur_line()) }
+        p.pos += 1u64
+        let body = p.parse_stmt()?
+        return p.add_stmt(.While { cond, body }, line)
+    }
+    if p.is_kw("for") {
+        p.pos += 1u64
+        if !(p.toks[p.pos].kind is .LParen) { fail Fault.new("recipe_failed", "Expected `(` after for").at_line(line) }
+        p.pos += 1u64
+        // Check `for (const/let x of expr)`
+        let save = p.pos
+        if p.is_kw("const") || p.is_kw("let") || p.is_kw("var") {
+            p.pos += 1u64
+            if p.pos + 1u64 < p.toks.len() {
+                if p.toks[p.pos].kind is .Ident { name } {
+                    let vn = name.clone()
+                    p.pos += 1u64
+                    if p.is_kw("of") {
+                        p.pos += 1u64
+                        let iter = p.parse_expr()?
+                        if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)` in for..of").at_line(p.cur_line()) }
+                        p.pos += 1u64
+                        let body = p.parse_stmt()?
+                        return p.add_stmt(.ForOf { name: move vn, iter, body }, line)
+                    }
+                }
+            }
+            p.pos = save
+        }
+        let init: Option<u64> = if p.toks[p.pos].kind is .Semi {
+            p.pos += 1u64; .None
+        } else {
+            let st = p.parse_stmt()?
+            .Some(st)
+        }
+        let cond: Option<u64> = if p.toks[p.pos].kind is .Semi {
+            p.pos += 1u64; .None
+        } else {
+            let ce = p.parse_expr()?
+            p.eat_semi()
+            .Some(ce)
+        }
+        let step: Option<u64> = if p.toks[p.pos].kind is .RParen {
+            .None
+        } else {
+            .Some(p.parse_expr()?)
+        }
+        if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)` in for").at_line(p.cur_line()) }
+        p.pos += 1u64
+        let body = p.parse_stmt()?
+        return p.add_stmt(.For { init, cond, step, body }, line)
+    }
+    if p.is_kw("return") {
+        p.pos += 1u64
+        let val: Option<u64> = if p.at_eof() || (p.toks[p.pos].kind is .Semi) || (p.toks[p.pos].kind is .RBrace) {
+            .None
+        } else {
+            .Some(p.parse_expr()?)
+        }
+        p.eat_semi()
+        return p.add_stmt(.Return { val }, line)
+    }
+    if p.is_kw("break") { p.pos += 1u64; p.eat_semi(); return p.add_stmt(.Break, line) }
+    if p.is_kw("continue") { p.pos += 1u64; p.eat_semi(); return p.add_stmt(.Continue, line) }
+    let e = p.parse_expr()?
+    p.eat_semi()
+    p.add_stmt(.Expr { expr: e }, line)
+}
+
+priv fn Parser.parse_block(mut p: Parser) -> u64 fails { Fault } {
+    let line = p.cur_line()
+    if !(p.toks[p.pos].kind is .LBrace) { fail Fault.new("recipe_failed", "Expected `{`").at_line(line) }
+    p.pos += 1u64
+    let stmts = Vec.new<u64>()
+    while !p.at_eof() && !(p.toks[p.pos].kind is .RBrace) {
+        if p.toks[p.pos].kind is .Semi { p.pos += 1u64; continue }
+        stmts.push(p.parse_stmt()?)
+    }
+    if p.at_eof() { fail Fault.new("recipe_failed", "Expected `}`").at_line(p.cur_line()) }
+    p.pos += 1u64
+    p.add_stmt(.Block { stmts: move stmts, scoped: true }, line)
+}
+
+priv fn Parser.try_parse_arrow(mut p: Parser) -> Option<u64> fails { Fault } {
+    let save = p.pos
+    let line = p.cur_line()
+    let params = Vec.new<str>()
+    if p.toks[p.pos].kind is .Ident { name } {
+        let nm = name.clone()
+        if p.pos + 1u64 < p.toks.len() && (p.toks[p.pos + 1u64].kind is .Arrow) {
+            params.push(move nm)
+            p.pos += 2u64
+            return .Some(p.parse_arrow_body(move params, line)?)
+        }
+        return .None
+    }
+    if p.toks[p.pos].kind is .LParen {
+        p.pos += 1u64
+        let ok = true
+        while !p.at_eof() && !(p.toks[p.pos].kind is .RParen) {
+            if p.toks[p.pos].kind is .Ident { name } {
+                params.push(name.clone())
+                p.pos += 1u64
+                if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+            } else {
+                ok = false; break
+            }
+        }
+        if ok && p.pos + 1u64 < p.toks.len() && (p.toks[p.pos].kind is .RParen) && (p.toks[p.pos + 1u64].kind is .Arrow) {
+            p.pos += 2u64
+            return .Some(p.parse_arrow_body(move params, line)?)
+        }
+        p.pos = save
+    }
+    .None
+}
+
+priv fn Parser.parse_arrow_body(mut p: Parser, move params: Vec<str>, line: u32) -> u64 fails { Fault } {
+    if p.toks[p.pos].kind is .LBrace {
+        p.pos += 1u64
+        let stmts = Vec.new<u64>()
+        while !p.at_eof() && !(p.toks[p.pos].kind is .RBrace) {
+            if p.toks[p.pos].kind is .Semi { p.pos += 1u64; continue }
+            stmts.push(p.parse_stmt()?)
+        }
+        if p.at_eof() { fail Fault.new("recipe_failed", "Expected `}` in arrow function").at_line(p.cur_line()) }
+        p.pos += 1u64
+        return p.add_expr(.Arrow { params: move params, body_expr: .None, body_stmts: move stmts }, line)
+    }
+    let be = p.parse_expr()?
+    p.add_expr(.Arrow { params: move params, body_expr: .Some(be), body_stmts: Vec.new<u64>() }, line)
+}
+
+fn Parser.parse_expr(mut p: Parser) -> u64 fails { Fault } {
+    if p.try_parse_arrow()? is .Some(ae) { return ae }
+    p.parse_assign()?
+}
+
+priv fn Parser.parse_assign(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_ternary()?
+    if p.pos >= p.toks.len() { return left }
+    let op_opt: Option<u8> = match p.toks[p.pos].kind {
+        .Eq => .Some(OP_ASSIGN)
+        .PlusEq => .Some(OP_ADD_ASSIGN)
+        .MinusEq => .Some(OP_SUB_ASSIGN)
+        .StarEq => .Some(OP_MUL_ASSIGN)
+        .SlashEq => .Some(OP_DIV_ASSIGN)
+        _ => .None
+    }
+    if op_opt is .Some(op) {
+        let line = p.cur_line()
+        p.pos += 1u64
+        let val = p.parse_expr()?
+        return p.add_expr(.Assign { op, target: left, val }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_ternary(mut p: Parser) -> u64 fails { Fault } {
+    let cond = p.parse_or()?
+    if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Question) {
+        let line = p.cur_line()
+        p.pos += 1u64
+        let then_e = p.parse_expr()?
+        if !(p.toks[p.pos].kind is .Colon) { fail Fault.new("recipe_failed", "Expected `:` in ternary").at_line(p.cur_line()) }
+        p.pos += 1u64
+        let else_e = p.parse_expr()?
+        return p.add_expr(.Ternary { cond, then_e, else_e }, line)
+    }
+    cond
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_and()?
+    while p.pos < p.toks.len() && (p.toks[p.pos].kind is .OrOr) {
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_and()?
+        left = p.add_expr(.Binary { op: OP_OR, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_eq()?
+    while p.pos < p.toks.len() && (p.toks[p.pos].kind is .AndAnd) {
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_eq()?
+        left = p.add_expr(.Binary { op: OP_AND, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_eq(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_cmp()?
+    while p.pos < p.toks.len() {
+        let op: u8 = match p.toks[p.pos].kind {
+            .EqEq => OP_EQ
+            .NotEq => OP_NEQ
+            _ => break
+        }
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_cmp()?
+        left = p.add_expr(.Binary { op, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_cmp(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_add()?
+    while p.pos < p.toks.len() {
+        let op: u8 = match p.toks[p.pos].kind {
+            .Lt => OP_LT
+            .LtEq => OP_LTE
+            .Gt => OP_GT
+            .GtEq => OP_GTE
+            _ => break
+        }
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_add()?
+        left = p.add_expr(.Binary { op, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_mul()?
+    while p.pos < p.toks.len() {
+        let op: u8 = match p.toks[p.pos].kind {
+            .Plus => OP_ADD
+            .Minus => OP_SUB
+            _ => break
+        }
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_mul()?
+        left = p.add_expr(.Binary { op, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_mul(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_unary()?
+    while p.pos < p.toks.len() {
+        let op: u8 = match p.toks[p.pos].kind {
+            .Star => OP_MUL
+            .Slash => OP_DIV
+            .Percent => OP_MOD
+            _ => break
+        }
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_unary()?
+        left = p.add_expr(.Binary { op, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> u64 fails { Fault } {
+    let line = p.cur_line()
+    if p.pos < p.toks.len() {
+        match p.toks[p.pos].kind {
+            .Minus => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Unary { op: OP_NEG, arg: a }, line) }
+            .Plus => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Unary { op: OP_POS, arg: a }, line) }
+            .Bang => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Unary { op: OP_NOT, arg: a }, line) }
+            .PlusPlus => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Update { op: OP_INC, prefix: true, target: a }, line) }
+            .MinusMinus => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Update { op: OP_DEC, prefix: true, target: a }, line) }
+            _ => {}
+        }
+    }
+    p.parse_postfix()?
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> u64 fails { Fault } {
+    let cur = p.parse_primary()?
+    while p.pos < p.toks.len() {
+        let line = p.cur_line()
+        match p.toks[p.pos].kind {
+            .Dot => {
+                p.pos += 1u64
+                let prop = p.expect_ident()?
+                cur = p.add_expr(.Member { obj: cur, prop: move prop }, line)
+            }
+            .LBrack => {
+                p.pos += 1u64
+                let idx = p.parse_expr()?
+                if !(p.toks[p.pos].kind is .RBrack) { fail Fault.new("recipe_failed", "Expected `]`").at_line(p.cur_line()) }
+                p.pos += 1u64
+                cur = p.add_expr(.Index { obj: cur, idx }, line)
+            }
+            .LParen => {
+                p.pos += 1u64
+                let args = Vec.new<u64>()
+                while !p.at_eof() && !(p.toks[p.pos].kind is .RParen) {
+                    args.push(p.parse_expr()?)
+                    if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+                }
+                if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)`").at_line(p.cur_line()) }
+                p.pos += 1u64
+                cur = p.add_expr(.Call { callee: cur, args: move args }, line)
+            }
+            .PlusPlus => { p.pos += 1u64; cur = p.add_expr(.Update { op: OP_INC, prefix: false, target: cur }, line) }
+            .MinusMinus => { p.pos += 1u64; cur = p.add_expr(.Update { op: OP_DEC, prefix: false, target: cur }, line) }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> u64 fails { Fault } {
+    if p.at_eof() { fail Fault.new("recipe_failed", "Unexpected end of recipe").at_line(p.cur_line()) }
+    let line = p.cur_line()
+    match p.toks[p.pos].kind {
+        .Num { val } => { p.pos += 1u64; p.add_expr(.Num { val }, line) }
+        .Str { val } => { let s = val.clone(); p.pos += 1u64; p.add_expr(.Str { val: move s }, line) }
+        .Tpl { raw } => { let s = raw.clone(); p.pos += 1u64; p.add_expr(.Tpl { raw: move s }, line) }
+        .Ident { name } => {
+            let nm = name.clone()
+            p.pos += 1u64
+            if nm == "true" { return p.add_expr(.Bool { val: true }, line) }
+            if nm == "false" { return p.add_expr(.Bool { val: false }, line) }
+            if nm == "null" { return p.add_expr(.Null, line) }
+            if nm == "undefined" { return p.add_expr(.Undefined, line) }
+            p.add_expr(.Ident { name: move nm }, line)
+        }
+        .LParen => {
+            p.pos += 1u64
+            let e = p.parse_expr()?
+            if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)`").at_line(p.cur_line()) }
+            p.pos += 1u64
+            e
+        }
+        .LBrack => {
+            p.pos += 1u64
+            let items = Vec.new<RArrItem>()
+            while !p.at_eof() && !(p.toks[p.pos].kind is .RBrack) {
+                let sp = false
+                if p.toks[p.pos].kind is .Dots3 { sp = true; p.pos += 1u64 }
+                let e = p.parse_expr()?
+                items.push(RArrItem { spread: sp, expr: e })
+                if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+            }
+            if !(p.toks[p.pos].kind is .RBrack) { fail Fault.new("recipe_failed", "Expected `]`").at_line(p.cur_line()) }
+            p.pos += 1u64
+            p.add_expr(.Arr { items: move items }, line)
+        }
+        .LBrace => {
+            p.pos += 1u64
+            let props = Vec.new<RObjProp>()
+            while !p.at_eof() && !(p.toks[p.pos].kind is .RBrace) {
+                if p.toks[p.pos].kind is .Dots3 {
+                    p.pos += 1u64
+                    let ve = p.parse_expr()?
+                    props.push(RObjProp { spread: true, key: "", val: ve })
+                } else {
+                    let key_line = p.cur_line()
+                    let key: str = match p.toks[p.pos].kind {
+                        .Ident { name } => { let s = name.clone(); p.pos += 1u64; s }
+                        .Str { val } => { let s = val.clone(); p.pos += 1u64; s }
+                        _ => fail Fault.new("recipe_failed", "Expected property name in `{ ... }`").at_line(key_line)
+                    }
+                    if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Colon) {
+                        p.pos += 1u64
+                        let ve = p.parse_expr()?
+                        props.push(RObjProp { spread: false, key: move key, val: ve })
+                    } else {
+                        let ve = p.add_expr(.Ident { name: key.clone() }, key_line)
+                        props.push(RObjProp { spread: false, key: move key, val: ve })
+                    }
+                }
+                if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+            }
+            if !(p.toks[p.pos].kind is .RBrace) { fail Fault.new("recipe_failed", "Expected `}`").at_line(p.cur_line()) }
+            p.pos += 1u64
+            p.add_expr(.Obj { props: move props }, line)
+        }
+        _ => fail Fault.new("recipe_failed", "Unexpected token in expression").at_line(line)
+    }
+}

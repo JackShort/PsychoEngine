@@ -1,0 +1,772 @@
+/// The shaders that skin and trace, and the skinned characters of a scene.
+namespace pe_ray_tracing
+
+// ---------------------------------------------------------------------------
+// WGSL Shaders: GPU Skinned Vertex Deformation (`skin_to_blas_verts`) &
+// True Triangle HWRT Path Tracer (`hwrt_path_trace`)
+// ---------------------------------------------------------------------------
+
+pub const SKIN_TO_BLAS_VERTS_WGSL: str = """
+struct HwrtSkinParamsGpu {
+    counts: vec4<u32>,
+    scale_time: vec4<f32>,
+};
+
+struct HwrtRestVertexGpu {
+    pos_u: vec4<f32>,
+    nrm_v: vec4<f32>,
+    joints: vec4<u32>,
+    weights: vec4<f32>,
+};
+
+struct HwrtDeformedVertexGpu {
+    pos_u: vec4<f32>,
+    nrm_v: vec4<f32>,
+};
+
+struct HwrtDualQuatGpu {
+    real: vec4<f32>,
+    dual: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> params: HwrtSkinParamsGpu;
+@group(0) @binding(1) var<storage, read> rest_verts: array<HwrtRestVertexGpu>;
+@group(0) @binding(2) var<storage, read> joint_mats: array<mat4x4<f32>>;
+@group(0) @binding(3) var<storage, read> joint_dqs: array<HwrtDualQuatGpu>;
+@group(0) @binding(4) var<storage, read_write> deformed_verts: array<HwrtDeformedVertexGpu>;
+
+fn dq_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = cross(q.xyz, v) + q.w * v;
+    return v + 2.0 * cross(q.xyz, t);
+}
+
+fn safe_norm(v: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    if (l2 > 1e-12) {
+        return v * inverseSqrt(l2);
+    }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
+@compute @workgroup_size(64)
+fn skin_to_blas_verts(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let vcount = params.counts.x;
+    if (idx >= vcount) { return; }
+
+    let rv = rest_verts[idx];
+    let p_in = rv.pos_u.xyz * params.scale_time.xyz;
+    let n_in = rv.nrm_v.xyz;
+    let jbase = params.counts.y;
+    let jmax = max(params.counts.z, 1u) - 1u;
+    let mode = params.counts.w;
+
+    var p_out = p_in;
+    var n_out = safe_norm(n_in);
+
+    if (mode == 0u) {
+        // Linear-Blend Matrix Skinning (4 bone influences)
+        var m = mat4x4<f32>(
+            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0)
+        );
+        var wsum = 0.0;
+        for (var k = 0u; k < 4u; k = k + 1u) {
+            let w = rv.weights[k];
+            if (w > 0.0) {
+                let ji = jbase + min(rv.joints[k], jmax);
+                let jm = joint_mats[ji];
+                m[0] = m[0] + jm[0] * w;
+                m[1] = m[1] + jm[1] * w;
+                m[2] = m[2] + jm[2] * w;
+                m[3] = m[3] + jm[3] * w;
+                wsum = wsum + w;
+            }
+        }
+        if (wsum > 1e-6) {
+            let inv_w = 1.0 / wsum;
+            m[0] = m[0] * inv_w;
+            m[1] = m[1] * inv_w;
+            m[2] = m[2] * inv_w;
+            m[3] = m[3] * inv_w;
+            p_out = (m * vec4<f32>(p_in, 1.0)).xyz;
+            let n3 = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz) * n_in;
+            n_out = safe_norm(n3);
+        }
+    } else {
+        // Dual-Quaternion Skinning with shortest-path antipodal sign correction
+        let ref_j = jbase + min(rv.joints.x, jmax);
+        let ref_r = joint_dqs[ref_j].real;
+        var br = vec4<f32>(0.0);
+        var bd = vec4<f32>(0.0);
+        for (var k = 0u; k < 4u; k = k + 1u) {
+            let w = rv.weights[k];
+            if (w > 0.0) {
+                let ji = jbase + min(rv.joints[k], jmax);
+                let dq = joint_dqs[ji];
+                let sign_w = select(w, -w, dot(ref_r, dq.real) < 0.0);
+                br = br + dq.real * sign_w;
+                bd = bd + dq.dual * sign_w;
+            }
+        }
+        let rlen = length(br);
+        if (rlen > 1e-6) {
+            let inv_l = 1.0 / rlen;
+            br = br * inv_l;
+            bd = bd * inv_l;
+            let trans = 2.0 * (bd.xyz * br.w - br.xyz * bd.w + cross(br.xyz, bd.xyz));
+            p_out = dq_rotate(br, p_in) + trans;
+            n_out = safe_norm(dq_rotate(br, n_in));
+        }
+    }
+
+    deformed_verts[idx] = HwrtDeformedVertexGpu(
+        vec4<f32>(p_out, rv.pos_u.w),
+        vec4<f32>(n_out, rv.nrm_v.w),
+    );
+}
+"""
+
+pub const HWRT_PATH_TRACE_WGSL: str = """
+struct HwrtPathCameraGpu {
+    eye_fov: vec4<f32>,
+    forward_near: vec4<f32>,
+    right_aspect: vec4<f32>,
+    up_far: vec4<f32>,
+    sun_dir_intensity: vec4<f32>,
+    sun_color_sky: vec4<f32>,
+    dims_frame_bounces: vec4<u32>,
+    flags_inst_tri_reset: vec4<u32>,
+};
+
+struct HwrtMaterialGpu {
+    albedo_roughness: vec4<f32>,
+    emissive_metallic: vec4<f32>,
+    specular_ior_sss_flags: vec4<f32>,
+    coat_aniso_pad: vec4<f32>,
+};
+
+struct HwrtBvhNodeGpu {
+    min_left: vec4<f32>,
+    max_count: vec4<f32>,
+};
+
+struct HwrtTraceTriGpu {
+    v0_u0: vec4<f32>,
+    v1_v0: vec4<f32>,
+    v2_u1: vec4<f32>,
+    n0_v1: vec4<f32>,
+    n1_u2: vec4<f32>,
+    n2_v2: vec4<f32>,
+    tri_meta: vec4<u32>,
+};
+
+struct TraceHit {
+    t: f32,
+    u: f32,
+    v: f32,
+    tri_idx: u32,
+    front: bool,
+};
+
+@group(0) @binding(0) var<uniform> cam: HwrtPathCameraGpu;
+@group(0) @binding(1) var<storage, read> bvh_nodes: array<HwrtBvhNodeGpu>;
+@group(0) @binding(2) var<storage, read> tris: array<HwrtTraceTriGpu>;
+@group(0) @binding(3) var<storage, read> materials: array<HwrtMaterialGpu>;
+@group(0) @binding(4) var<storage, read_write> accum: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> aov_normal_depth: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> aov_albedo_rough: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> tlas_header: array<u32>;
+
+const PI: f32 = 3.14159265359;
+const MAT_FLAG_SKINNED: u32 = 1u;
+const PATH_FLAG_NEE: u32 = 1u;
+const PATH_FLAG_GI: u32 = 2u;
+const PATH_FLAG_SVGF_AOV: u32 = 4u;
+
+fn pcg_hash(v: u32) -> u32 {
+    let state = v * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn rand01(seed: ptr<function, u32>) -> f32 {
+    *seed = pcg_hash(*seed);
+    return f32(*seed >> 8u) * (1.0 / 16777216.0);
+}
+
+fn slab_hit(bmin: vec3<f32>, bmax: vec3<f32>, o: vec3<f32>, inv_d: vec3<f32>, tmin: f32, tmax: f32) -> f32 {
+    let t0 = (bmin - o) * inv_d;
+    let t1 = (bmax - o) * inv_d;
+    let lo = min(t0, t1);
+    let hi = max(t0, t1);
+    let near_t = max(max(lo.x, lo.y), max(lo.z, tmin));
+    let far_t = min(min(hi.x, hi.y), min(hi.z, tmax));
+    return select(1e30, near_t, near_t <= far_t * 1.0000004);
+}
+
+// Exact Moller-Trumbore ray-triangle intersection (returns vec4(t, u, v, det)).
+fn tri_intersect(tri: HwrtTraceTriGpu, o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) -> vec4<f32> {
+    let v0 = tri.v0_u0.xyz;
+    let e1 = tri.v1_v0.xyz - v0;
+    let e2 = tri.v2_u1.xyz - v0;
+    let pvec = cross(d, e2);
+    let det = dot(e1, pvec);
+    if (abs(det) < 1e-20) { return vec4<f32>(-1.0, 0.0, 0.0, 0.0); }
+    let inv_det = 1.0 / det;
+    let tvec = o - v0;
+    let u = dot(tvec, pvec) * inv_det;
+    if (u < 0.0 || u > 1.0) { return vec4<f32>(-1.0, 0.0, 0.0, 0.0); }
+    let qvec = cross(tvec, e1);
+    let v = dot(d, qvec) * inv_det;
+    if (v < 0.0 || (u + v) > 1.0) { return vec4<f32>(-1.0, 0.0, 0.0, 0.0); }
+    let t = dot(e2, qvec) * inv_det;
+    if (t < tmin || t >= tmax) { return vec4<f32>(-1.0, 0.0, 0.0, 0.0); }
+    return vec4<f32>(t, u, v, det);
+}
+
+fn trace_closest(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) -> TraceHit {
+    var best = TraceHit(tmax, 0.0, 0.0, 0xffffffffu, true);
+    let n_nodes = arrayLength(&bvh_nodes);
+    let n_tris = cam.flags_inst_tri_reset.z;
+    if (n_nodes == 0u || n_tris == 0u) { return best; }
+
+    let inv_d = 1.0 / select(vec3<f32>(1e-20), d, abs(d) > vec3<f32>(1e-20));
+    var stack: array<u32, 48>;
+    var top = 0u;
+    let root = bvh_nodes[0u];
+    if (slab_hit(root.min_left.xyz, root.max_count.xyz, o, inv_d, tmin, best.t) >= best.t) {
+        return best;
+    }
+    stack[top] = 0u;
+    top = 1u;
+
+    while (top > 0u) {
+        top = top - 1u;
+        let node = bvh_nodes[stack[top]];
+        let left_first = bitcast<u32>(node.min_left.w);
+        let tri_count = bitcast<u32>(node.max_count.w);
+        if (tri_count > 0u) {
+            for (var k = 0u; k < tri_count; k = k + 1u) {
+                let ti = left_first + k;
+                let h = tri_intersect(tris[ti], o, d, tmin, best.t);
+                if (h.x > 0.0 && h.x < best.t) {
+                    best = TraceHit(h.x, h.y, h.z, ti, h.w > 0.0);
+                }
+            }
+        } else {
+            let l_idx = left_first;
+            let r_idx = left_first + 1u;
+            let nl = bvh_nodes[l_idx];
+            let nr = bvh_nodes[r_idx];
+            let tl = slab_hit(nl.min_left.xyz, nl.max_count.xyz, o, inv_d, tmin, best.t);
+            let tr = slab_hit(nr.min_left.xyz, nr.max_count.xyz, o, inv_d, tmin, best.t);
+            let hit_l = tl < best.t;
+            let hit_r = tr < best.t;
+            if (hit_l && hit_r) {
+                if (tl < tr) {
+                    if (top + 2u <= 48u) { stack[top] = r_idx; stack[top + 1u] = l_idx; top = top + 2u; }
+                } else {
+                    if (top + 2u <= 48u) { stack[top] = l_idx; stack[top + 1u] = r_idx; top = top + 2u; }
+                }
+            } else if (hit_l && top < 48u) {
+                stack[top] = l_idx; top = top + 1u;
+            } else if (hit_r && top < 48u) {
+                stack[top] = r_idx; top = top + 1u;
+            }
+        }
+    }
+    return best;
+}
+
+fn trace_shadow(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) -> bool {
+    let n_nodes = arrayLength(&bvh_nodes);
+    let n_tris = cam.flags_inst_tri_reset.z;
+    if (n_nodes == 0u || n_tris == 0u) { return false; }
+
+    let inv_d = 1.0 / select(vec3<f32>(1e-20), d, abs(d) > vec3<f32>(1e-20));
+    var stack: array<u32, 48>;
+    var top = 0u;
+    let root = bvh_nodes[0u];
+    if (slab_hit(root.min_left.xyz, root.max_count.xyz, o, inv_d, tmin, tmax) >= tmax) {
+        return false;
+    }
+    stack[top] = 0u;
+    top = 1u;
+
+    while (top > 0u) {
+        top = top - 1u;
+        let node = bvh_nodes[stack[top]];
+        let left_first = bitcast<u32>(node.min_left.w);
+        let tri_count = bitcast<u32>(node.max_count.w);
+        if (tri_count > 0u) {
+            for (var k = 0u; k < tri_count; k = k + 1u) {
+                let h = tri_intersect(tris[left_first + k], o, d, tmin, tmax);
+                if (h.x > 0.0 && h.x < tmax) { return true; }
+            }
+        } else {
+            let l_idx = left_first;
+            let r_idx = left_first + 1u;
+            let nl = bvh_nodes[l_idx];
+            let nr = bvh_nodes[r_idx];
+            if (slab_hit(nl.min_left.xyz, nl.max_count.xyz, o, inv_d, tmin, tmax) < tmax && top < 48u) {
+                stack[top] = l_idx; top = top + 1u;
+            }
+            if (slab_hit(nr.min_left.xyz, nr.max_count.xyz, o, inv_d, tmin, tmax) < tmax && top < 48u) {
+                stack[top] = r_idx; top = top + 1u;
+            }
+        }
+    }
+    return false;
+}
+
+fn cosine_hemisphere(n: vec3<f32>, u1: f32, u2: f32) -> vec3<f32> {
+    let r = sqrt(max(u1, 0.0));
+    let phi = 2.0 * PI * u2;
+    let x = r * cos(phi);
+    let y = r * sin(phi);
+    let z = sqrt(max(1.0 - u1, 0.0));
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.99);
+    let t = normalize(cross(up, n));
+    let b = cross(n, t);
+    return normalize(t * x + b * y + n * z);
+}
+
+fn eval_sky(d: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, sky_gain: f32) -> vec3<f32> {
+    let h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+    let horizon = vec3<f32>(0.72, 0.80, 0.92);
+    let zenith = vec3<f32>(0.18, 0.38, 0.78);
+    var sky = mix(horizon, zenith, pow(h, 0.6)) * sky_gain;
+    let sun_dot = max(dot(d, sun_dir), 0.0);
+    sky = sky + sun_col * pow(sun_dot, 128.0) * 2.0;
+    return sky;
+}
+
+@compute @workgroup_size(8, 8)
+fn hwrt_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = cam.dims_frame_bounces.x;
+    let h = cam.dims_frame_bounces.y;
+    if (gid.x >= w || gid.y >= h) { return; }
+
+    let pix = gid.y * w + gid.x;
+    let frame = cam.dims_frame_bounces.z;
+    let max_bounces = max(cam.dims_frame_bounces.w, 1u);
+    let flags = cam.flags_inst_tri_reset.x;
+    let accum_reset = cam.flags_inst_tri_reset.w;
+
+    var seed = pcg_hash(pix ^ pcg_hash(frame * 1664525u + 1013904223u));
+    let jx = rand01(&seed) - 0.5;
+    let jy = rand01(&seed) - 0.5;
+
+    let uv = (vec2<f32>(f32(gid.x) + 0.5 + jx, f32(gid.y) + 0.5 + jy) / vec2<f32>(f32(w), f32(h))) * 2.0 - vec2<f32>(1.0);
+    let tan_half = tan(cam.eye_fov.w * 0.5);
+    let aspect = cam.right_aspect.w;
+    var ro = cam.eye_fov.xyz;
+    var rd = normalize(
+        cam.forward_near.xyz
+        + cam.right_aspect.xyz * (uv.x * tan_half * aspect)
+        - cam.up_far.xyz * (uv.y * tan_half)
+    );
+
+    let sun_dir = normalize(cam.sun_dir_intensity.xyz);
+    let sun_int = cam.sun_dir_intensity.w;
+    let sun_col = cam.sun_color_sky.xyz * sun_int;
+    let sky_gain = cam.sun_color_sky.w;
+
+    // Validate live Dawn TLAS header presence (non-zero when bound via RES_TLAS).
+    let tlas_live = select(0u, tlas_header[0u], arrayLength(&tlas_header) >= 16u);
+    let tlas_ok = tlas_live == 0x53414c54u;
+
+    var throughput = vec3<f32>(1.0);
+    var radiance = vec3<f32>(0.0);
+    var primary_nrm = vec3<f32>(0.0, 1.0, 0.0);
+    var primary_depth = cam.up_far.w;
+    var primary_albedo = vec3<f32>(0.0);
+    var primary_rough = 1.0;
+
+    let mat_count = max(arrayLength(&materials), 1u);
+
+    for (var bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
+        let hit = trace_closest(ro, rd, cam.forward_near.w, cam.up_far.w);
+        if (hit.tri_idx == 0xffffffffu) {
+            radiance = radiance + throughput * eval_sky(rd, sun_dir, sun_col, sky_gain);
+            break;
+        }
+
+        let tri = tris[hit.tri_idx];
+        let w0 = 1.0 - hit.u - hit.v;
+        // Smooth barycentric normal interpolation with geometric fallback.
+        let interp_n = tri.n0_v1.xyz * w0 + tri.n1_u2.xyz * hit.u + tri.n2_v2.xyz * hit.v;
+        let n_len2 = dot(interp_n, interp_n);
+        var n = select(
+            normalize(cross(tri.v1_v0.xyz - tri.v0_u0.xyz, tri.v2_u1.xyz - tri.v0_u0.xyz)),
+            interp_n * inverseSqrt(n_len2),
+            n_len2 > 1e-10
+        );
+        if (dot(n, rd) > 0.0) { n = -n; }
+
+        let mat = materials[min(tri.tri_meta.x, mat_count - 1u)];
+        let albedo = mat.albedo_roughness.xyz;
+        let rough = clamp(mat.albedo_roughness.w, 0.04, 1.0);
+        let emissive = mat.emissive_metallic.xyz;
+        let metallic = clamp(mat.emissive_metallic.w, 0.0, 1.0);
+        let sss = mat.specular_ior_sss_flags.z;
+        let mat_flags = bitcast<u32>(mat.specular_ior_sss_flags.w);
+
+        let hit_pos = ro + rd * hit.t;
+        if (bounce == 0u) {
+            primary_nrm = n;
+            primary_depth = hit.t;
+            primary_albedo = albedo;
+            primary_rough = rough;
+        }
+
+        // Emissive contribution
+        radiance = radiance + throughput * emissive;
+
+        // Next-Event Estimation (NEE) direct sun shadow ray
+        if ((flags & PATH_FLAG_NEE) != 0u && sun_int > 0.0) {
+            let ndotl = dot(n, sun_dir);
+            let wrap_l = select(max(ndotl, 0.0), max((ndotl + 0.35 * sss) / (1.0 + 0.35 * sss), 0.0), (mat_flags & MAT_FLAG_SKINNED) != 0u);
+            if (wrap_l > 0.0) {
+                let shadowed = trace_shadow(hit_pos + n * 1e-3, sun_dir, 1e-3, cam.up_far.w);
+                if (!shadowed) {
+                    let hvec = normalize(sun_dir - rd);
+                    let ndoth = max(dot(n, hvec), 0.0);
+                    let spec_pow = mix(96.0, 4.0, rough * rough);
+                    let f0 = mix(vec3<f32>(mat.specular_ior_sss_flags.x), albedo, metallic);
+                    let fres = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - max(dot(hvec, -rd), 0.0), 5.0);
+                    let diff = albedo * (1.0 - metallic) * (1.0 / PI);
+                    let spec = fres * ((spec_pow + 2.0) / (8.0 * PI)) * pow(ndoth, spec_pow);
+                    radiance = radiance + throughput * (diff + spec) * sun_col * wrap_l;
+                }
+            }
+        }
+
+        if ((flags & PATH_FLAG_GI) == 0u || bounce + 1u >= max_bounces) {
+            break;
+        }
+
+        // Cosine-weighted hemisphere bounce (diffuse) blended with specular reflection
+        let u1 = rand01(&seed);
+        let u2 = rand01(&seed);
+        let spec_prob = clamp(mix(0.08, 0.85, metallic) * (1.0 - rough * 0.6), 0.05, 0.9);
+        let choose_spec = rand01(&seed) < spec_prob;
+        var next_dir = cosine_hemisphere(n, u1, u2);
+        if (choose_spec) {
+            let refl = reflect(rd, n);
+            let jitter = cosine_hemisphere(n, u1, u2);
+            next_dir = normalize(mix(refl, jitter, rough * rough));
+            if (dot(next_dir, n) <= 0.0) { next_dir = cosine_hemisphere(n, u1, u2); }
+            let f0 = mix(vec3<f32>(mat.specular_ior_sss_flags.x), albedo, metallic);
+            throughput = throughput * f0 / max(spec_prob, 0.05);
+        } else {
+            throughput = throughput * albedo * (1.0 - metallic) / max(1.0 - spec_prob, 0.05);
+        }
+
+        // Russian roulette termination after bounce 1
+        if (bounce >= 1u) {
+            let p_rr = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.05, 0.95);
+            if (rand01(&seed) > p_rr) { break; }
+            throughput = throughput / p_rr;
+        }
+
+        ro = hit_pos + n * 1e-3;
+        rd = next_dir;
+    }
+
+    // Clamp fireflies & guard NaN/Inf
+    let clean_rad = select(vec3<f32>(0.0), clamp(radiance, vec3<f32>(0.0), vec3<f32>(64.0)), all(radiance >= vec3<f32>(-1e18)) && all(radiance <= vec3<f32>(1e18)));
+    let prev = select(accum[pix], vec4<f32>(0.0), accum_reset != 0u || frame == 0u);
+    let total_samples = prev.w + 1.0;
+    accum[pix] = vec4<f32>(prev.xyz + clean_rad, total_samples);
+
+    if ((flags & PATH_FLAG_SVGF_AOV) != 0u) {
+        aov_normal_depth[pix] = vec4<f32>(primary_nrm, select(primary_depth, primary_depth + 0.0, tlas_ok));
+        aov_albedo_rough[pix] = vec4<f32>(primary_albedo, primary_rough);
+    }
+}
+"""
+
+// ---------------------------------------------------------------------------
+// Helper: 3x4 Row-Major Transform Extraction for `pe_gpu_abi.TreeInstance`
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn hwrt_mat4_to_rows(m: pe_math.Mat4) -> [f32; 12] {
+    [
+        m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x,
+        m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y,
+        m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// `HwrtSkinnedCharacter`: GPU Skinned Vertex Buffer + Dynamic `OP_REFIT_BLAS`
+// ---------------------------------------------------------------------------
+
+pub struct HwrtSkinnedDesc {
+    pub label: str
+    pub custom_id: u32
+    pub mask: u32 = HWRT_MASK_SKINNED
+    pub joint_count: u32
+    pub skin_mode: HwrtSkinMode = .DualQuaternion
+    pub material_index: u32 = 0u32
+    pub world: pe_math.Mat4 = pe_math.Mat4.identity()
+    pub scale: pe_math.Vec3 = pe_math.Vec3.one()
+}
+
+pub struct HwrtSkinnedCharacter {
+    pub custom_id: u32
+    pub mask: u32
+    pub vertex_count: u32
+    pub index_count: u32
+    pub joint_count: u32
+    pub skin_mode: HwrtSkinMode
+    pub material_index: u32
+    pub world: pe_math.Mat4
+    pub scale: pe_math.Vec3
+    pub visible: bool = true
+    pub blas_built: bool = false
+    pub blas_builds: u64 = 0u64
+    pub blas_refits: u64 = 0u64
+    /// Count of internal `skin_to_blas_verts` compute dispatches (0 when sharing an external deformer buffer).
+    pub skin_dispatches: u64 = 0u64
+    /// Count of BLAS builds/refits fed directly from a shared external deformed vertex buffer.
+    pub external_blas_updates: u64 = 0u64
+    /// Optional shared deformed vertex view `(buffer, first_vertex, byte_stride)` written by a
+    /// `SKIN_REPLACED` compute deformer; skips `skin_to_blas_verts` completely when bound.
+    pub external_deformed_vb: Option<(pe_gpu_abi.Buffer, u32, u32)> = .None
+    /// An automatic bank follows its publication, even when the table buffer grows.
+    living_bank: bool = false
+    /// Only the picture builder owns an entry in Models.placed. A manager
+    /// built by the caller retains its own matrix or dual-quaternion palette.
+    placed_source: Option<u64> = .None
+    pub blas: pe_gpu_abi.Blas
+    pub rest_vb: pe_gpu_abi.Buffer
+    pub deformed_vb: pe_gpu_abi.Buffer
+    pub index_buf: Option<pe_gpu_abi.Buffer>
+    pub joints_mat_buf: pe_gpu_abi.Buffer
+    pub joints_dq_buf: pe_gpu_abi.Buffer
+    pub params_buf: pe_gpu_abi.Buffer
+    pub skin_bg: pe_gpu_abi.BindGroup
+}
+
+pub fn HwrtSkinnedCharacter.create(
+    mut k: pe_render.Keeper,
+    skin_bgl: pe_gpu_abi.BindGroupLayout,
+    desc: HwrtSkinnedDesc,
+    rest_verts: [HwrtRestVertexGpu],
+    indices: [u32],
+) -> HwrtSkinnedCharacter fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let vcount = rest_verts.len().to_u32()
+    let icount = indices.len().to_u32()
+    let jcount = std.num.max(desc.joint_count, 1u32)
+
+    let rest_bytes = Vec.with_capacity<u8>(rest_verts.len() * 64u64)
+    let def_init = Vec.with_capacity<u8>(rest_verts.len() * 32u64)
+    for i in 0u64..rest_verts.len() {
+        let rb = std.pod.to_bytes<HwrtRestVertexGpu>(rest_verts[i])
+        for b in 0u64..rb.len() { rest_bytes.push(rb[b]) }
+        let dv = HwrtDeformedVertexGpu { pos_u: rest_verts[i].pos_u, nrm_v: rest_verts[i].nrm_v }
+        let db = std.pod.to_bytes<HwrtDeformedVertexGpu>(dv)
+        for b in 0u64..db.len() { def_init.push(db[b]) }
+    }
+
+    let rest_vb = k.filled(.Geometry, "${desc.label}_rest_vb", gpu.BUF_STORAGE, rest_bytes.view_of())?
+    let deformed_vb = k.filled(
+        .Geometry,
+        "${desc.label}_deformed_vb",
+        gpu.BUF_VERTEX | gpu.BUF_STORAGE | gpu.BUF_BLAS_INPUT | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST,
+        def_init.view_of(),
+    )?
+
+    let index_buf: Option<pe_gpu_abi.Buffer> = if icount > 0u32 {
+        let ib_bytes = Vec.with_capacity<u8>(indices.len() * 4u64)
+        for i in 0u64..indices.len() { push_word(mut ib_bytes, indices[i]) }
+        let ib = k.filled(.Geometry, "${desc.label}_ib", gpu.BUF_INDEX | gpu.BUF_STORAGE | gpu.BUF_BLAS_INPUT | gpu.BUF_COPY_SRC, ib_bytes.view_of())?
+        .Some(ib)
+    } else {
+        .None
+    }
+
+    let init_mats = Vec.with_capacity<u8>(jcount.to_u64() * 64u64)
+    let init_dqs = Vec.with_capacity<u8>(jcount.to_u64() * 32u64)
+    let id_mat = std.pod.to_bytes<pe_render.Mat4Gpu>(pe_render.Mat4Gpu.identity())
+    let id_dq = std.pod.to_bytes<HwrtDualQuatGpu>(HwrtDualQuatGpu.identity())
+    for _ in 0u32..jcount {
+        for b in 0u64..id_mat.len() { init_mats.push(id_mat[b]) }
+        for b in 0u64..id_dq.len() { init_dqs.push(id_dq[b]) }
+    }
+    let joints_mat_buf = k.filled(.Rest, "${desc.label}_jmat", gpu.BUF_STORAGE, init_mats.view_of())?
+    let joints_dq_buf = k.filled(.Rest, "${desc.label}_jdq", gpu.BUF_STORAGE, init_dqs.view_of())?
+
+    let params = HwrtSkinParamsGpu {
+        counts: u32x4(vcount, 0u32, jcount, desc.skin_mode.to_u32())
+        scale_time: f32x4(desc.scale.x, desc.scale.y, desc.scale.z, 0.0f32)
+    }
+    let pbytes = std.pod.to_bytes<HwrtSkinParamsGpu>(params)
+    let params_buf = k.filled(.Rest, "${desc.label}_skin_params", gpu.BUF_UNIFORM, pbytes)?
+
+    let skin_bg = k.dev.create_bind_group(skin_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: params_buf.id, offset: 0u32, size: 32u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: rest_vb.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: joints_mat_buf.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: joints_dq_buf.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: deformed_vb.id, offset: 0u32, size: 0u32 },
+    ])?
+
+    let blas = k.dev.create_blas(
+        pe_gpu_abi.TREE_ALLOW_UPDATE | pe_gpu_abi.TREE_FAST_BUILD,
+        [pe_gpu_abi.TreePart {
+            vertex_format: pe_gpu_abi.ATTR_FLOAT32X3
+            vertices: vcount
+            indices: icount
+            opaque: true
+        }],
+    )?
+
+    HwrtSkinnedCharacter {
+        custom_id: desc.custom_id
+        mask: desc.mask
+        vertex_count: vcount
+        index_count: icount
+        joint_count: jcount
+        skin_mode: desc.skin_mode
+        material_index: desc.material_index
+        world: desc.world
+        scale: desc.scale
+        blas, rest_vb, deformed_vb, index_buf, joints_mat_buf, joints_dq_buf, params_buf, skin_bg
+    }
+}
+
+/// Mat4Gpu layout, written straight into the upload stream.
+@budget(max_heap_allocs: 0)
+priv fn hwrt_write_matrices(mut dst: [u8], mats: [pe_math.Mat4]) {
+    for i in 0u64..dst.len() / 64u64 {
+        let values = mats[i].to_cols_array()
+        for j in 0u64..16u64 {
+            art.write_u32_le(mut dst, i * 64u64 + j * 4u64, std.f32.to_bits(values[j]))
+        }
+    }
+}
+
+/// Uploads Linear-Blend bone matrices and switches the character to `.LinearBlend` skinning.
+pub fn HwrtSkinnedCharacter.upload_pose_mats(
+    mut ch: HwrtSkinnedCharacter,
+    mut dev: pe_gpu_abi.GpuDevice,
+    mats: [pe_math.Mat4],
+) fails { pe_gpu_abi.AbiError } {
+    let n = std.num.min(mats.len(), ch.joint_count.to_u64())
+    if n == 0u64 { return }
+    dev.queue_write_made(ch.joints_mat_buf, 0u32, n * 64u64, |mut to: [u8]| hwrt_write_matrices(mut to, mats))?
+    ch.skin_mode = .LinearBlend
+    let params = HwrtSkinParamsGpu {
+        counts: u32x4(ch.vertex_count, 0u32, ch.joint_count, 0u32)
+        scale_time: f32x4(ch.scale.x, ch.scale.y, ch.scale.z, 0.0f32)
+    }
+    dev.queue_write_buffer(ch.params_buf, 0u32, std.pod.to_bytes<HwrtSkinParamsGpu>(params))?
+}
+
+/// Uploads Dual-Quaternion bone poses and switches the character to `.DualQuaternion` skinning.
+pub fn HwrtSkinnedCharacter.upload_pose_dual_quats(
+    mut ch: HwrtSkinnedCharacter,
+    mut dev: pe_gpu_abi.GpuDevice,
+    dqs: [HwrtDualQuatGpu],
+) fails { pe_gpu_abi.AbiError } {
+    let n = std.num.min(dqs.len(), ch.joint_count.to_u64())
+    if n == 0u64 { return }
+    let bytes = Vec.with_capacity<u8>(n * 32u64)
+    for i in 0u64..n {
+        let db = std.pod.to_bytes<HwrtDualQuatGpu>(dqs[i])
+        for b in 0u64..db.len() { bytes.push(db[b]) }
+    }
+    dev.queue_write_buffer(ch.joints_dq_buf, 0u32, bytes.view_of())?
+    ch.skin_mode = .DualQuaternion
+    let params = HwrtSkinParamsGpu {
+        counts: u32x4(ch.vertex_count, 0u32, ch.joint_count, 1u32)
+        scale_time: f32x4(ch.scale.x, ch.scale.y, ch.scale.z, 0.0f32)
+    }
+    dev.queue_write_buffer(ch.params_buf, 0u32, std.pod.to_bytes<HwrtSkinParamsGpu>(params))?
+}
+
+/// Binds an external shared deformed vertex buffer `(buf, first_vertex, byte_stride)` so
+/// `encode_skin_and_update_blas` skips `skin_to_blas_verts` and builds/refits the BLAS directly
+/// from the same model-local deformed positions read by raster, shadows, and VisBuffer.
+pub fn HwrtSkinnedCharacter.bind_external_deformed_vb(
+    mut ch: HwrtSkinnedCharacter,
+    buf: pe_gpu_abi.Buffer,
+    first_vertex: u32,
+    byte_stride: u32,
+) {
+    ch.living_bank = false
+    ch.external_deformed_vb = .Some((buf, first_vertex, byte_stride))
+}
+
+/// Clears any external deformed vertex view, reverting to internal `skin_to_blas_verts`.
+pub fn HwrtSkinnedCharacter.clear_external_deformed_vb(mut ch: HwrtSkinnedCharacter) {
+    ch.living_bank = false
+    ch.external_deformed_vb = .None
+}
+
+/// Dispatches `skin_to_blas_verts` on GPU into `deformed_vb` (skipped completely when
+/// `external_deformed_vb` is bound) and immediately records `OP_BUILD_BLAS` (initial frame)
+/// or `OP_REFIT_BLAS` (subsequent animated frames)!
+pub fn HwrtSkinnedCharacter.encode_skin_and_update_blas(
+    mut ch: HwrtSkinnedCharacter,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    skin_pipe: pe_gpu_abi.ComputePipeline,
+) {
+    if !ch.visible || ch.vertex_count == 0u32 { return }
+    let (vb, first_v, stride) = match ch.external_deformed_vb {
+        .Some((ext_buf, ext_first, ext_stride)) => {
+            ch.external_blas_updates += 1u64
+            (ext_buf, ext_first, ext_stride)
+        }
+        .None => {
+            let no_dyn: [u32; 0] = []
+            enc.begin_compute_pass("hwrt_skin_to_blas")
+            enc.set_compute_pipeline(skin_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, ch.skin_bg, no_dyn)
+            enc.dispatch_workgroups((ch.vertex_count + 63u32) / 64u32, 1u32, 1u32)
+            enc.end_compute_pass()
+            ch.skin_dispatches += 1u64
+            (ch.deformed_vb, 0u32, HWRT_DEFORMED_VERTEX_STRIDE)
+        }
+    }
+
+    let tri = [pe_gpu_abi.TreeTriangles {
+        vertices: vb
+        first_vertex: first_v
+        stride
+        indices: ch.index_buf
+        first_index: 0u32
+    }]
+    if !ch.blas_built {
+        enc.build_blas(ch.blas, tri)
+        ch.blas_built = true
+        ch.blas_builds += 1u64
+    } else {
+        enc.refit_blas(ch.blas, tri)
+        ch.blas_refits += 1u64
+    }
+}
+
+pub fn HwrtSkinnedCharacter.release(move ch: HwrtSkinnedCharacter, mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder) {
+    enc.used_leases.push(ch.blas.lease)
+    enc.used_leases.push(ch.skin_bg.lease)
+    enc.used_leases.push(ch.rest_vb.lease)
+    enc.used_leases.push(ch.deformed_vb.lease)
+    enc.used_leases.push(ch.joints_mat_buf.lease)
+    enc.used_leases.push(ch.joints_dq_buf.lease)
+    enc.used_leases.push(ch.params_buf.lease)
+    k.let_go([ch.blas.lease, ch.skin_bg.lease])
+    k.release_buffer(.Geometry, ch.rest_vb)
+    k.release_buffer(.Geometry, ch.deformed_vb)
+    if ch.index_buf is .Some(ib) {
+        enc.used_leases.push(ib.lease)
+        k.release_buffer(.Geometry, ib)
+    }
+    k.release_buffer(.Rest, ch.joints_mat_buf)
+    k.release_buffer(.Rest, ch.joints_dq_buf)
+    k.release_buffer(.Rest, ch.params_buf)
+}

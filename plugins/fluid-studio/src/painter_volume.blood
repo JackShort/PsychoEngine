@@ -1,0 +1,566 @@
+/// Preparing a volume for the picture, and its values at a point.
+namespace pe_fluid_studio
+
+/// Prepares lamp-independent volume buffers, colliders, and detail skin once per frame.
+@deterministic
+pub fn Painter.prep_volume(mut p: Painter, doc: Doc, v: Volume, range: BoundsRange) -> Result<PaintVolumePrep, str> {
+    p.ensure_bumps(doc)
+    let (min_b, size) = match brick_bounds(v.places.view_of()) {
+        .Some(bb) => (bb.min, bb.size)
+        .None => ([0i32; 3], [1i32; 3])
+    }
+    let prod = size[0u64].to_i64() * size[1u64].to_i64() * size[2u64].to_i64()
+    if prod > PAINT_PLACES_LIMIT {
+        return .Err("the smoke is spread too far to draw in one picture")
+    }
+    let table = Vec.filled<u32>(prod.to_u64(), 0u32)
+    let list = Vec.with_capacity<[i32; 3]>(v.places.len())
+    for i in 0u64..v.places.len() {
+        let q0 = v.places[i][0u64] - min_b[0u64]
+        let q1 = v.places[i][1u64] - min_b[1u64]
+        let q2 = v.places[i][2u64] - min_b[2u64]
+        table[(q0 + size[0u64] * (q1 + size[1u64] * q2)).to_u64()] = i.to_u32() + 1u32
+        list.push([q0, q1, q2])
+    }
+    let (things, model_fields) = match build_paint_colliders(doc, v) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let num_colliders = doc.colliders.len()
+    let edge = v.cell * BRICK_EDGE.to_f32()
+    let low: [f32; 3] = [
+        v.origin[0u64] + min_b[0u64].to_f32() * edge,
+        v.origin[1u64] + min_b[1u64].to_f32() * edge,
+        v.origin[2u64] + min_b[2u64].to_f32() * edge,
+    ]
+    let lo = pe_math.Vec3.from_array(range.lo)
+    let hi = pe_math.Vec3.from_array(range.hi)
+    let round = pe_math.f32_max(hi.sub(lo).length() * 0.5f32, v.cell)
+    let base_every = std.f32.pow(10.0f32, std.f32.floor(std.f32.log10(pe_math.f32_max(round * 0.5f32, 1.0e-6f32))))
+    let mults: [f32; 4] = [1.0f32, 2.0f32, 5.0f32, 10.0f32]
+    let every = base_every
+    for mi in 0u64..4u64 {
+        let cand = mults[mi] * base_every
+        if cand >= round * 0.25f32 { every = cand; break }
+    }
+    let has_detail = match doc.detail {
+        .Some(d) => (d.depth > 0.0f32 || d.crisp > 0.0f32) && !v.drift.is_empty()
+        .None => false
+    }
+    let detail_v: [f32; 4] = if has_detail {
+        match doc.detail {
+            .Some(d) => [d.size, d.size * d.depth / v.cell, d.rough, d.crisp]
+            .None => [0.0f32; 4]
+        }
+    } else {
+        [0.0f32; 4]
+    }
+    let flames_v: [f32; 4] = if has_detail {
+        match doc.detail {
+            .Some(d) => [d.licks, d.cracks, 0.0f32, 0.0f32]
+            .None => [0.0f32; 4]
+        }
+    } else {
+        [0.0f32; 4]
+    }
+    let turns_v: [f32; 4] = [
+        v.turns[0u64],
+        v.turns[1u64],
+        0.25f32 * 0.56f32 / std.f32.sqrt(soft_rounds(detail_v[1u64]).to_f32()),
+        0.0f32,
+    ]
+    let top0: f32 = 0.0f32; let top1: f32 = 0.0f32; let top2: f32 = 0.0f32
+    for b in 0u64..v.most.len() {
+        if v.most[b][0u64] > top0 { top0 = v.most[b][0u64] }
+        if v.most[b][1u64] > top1 { top1 = v.most[b][1u64] }
+        if v.most[b][2u64] > top2 { top2 = v.most[b][2u64] }
+    }
+    let gas_f = Vec.with_capacity<[f32; 4]>(v.gas.len())
+    for i in 0u64..v.gas.len() {
+        let g = v.gas[i]
+        gas_f.push([g[0u64].to_f32(), g[1u64].to_f32(), g[2u64].to_f32(), g[3u64].to_f32()])
+    }
+    let motion_f = Vec.with_capacity<[f32; 4]>(v.motion.len())
+    let fast: f32 = 0.0f32
+    let turning: f32 = 0.0f32
+    for i in 0u64..v.motion.len() {
+        let m = v.motion[i]
+        let mx = m[0u64].to_f32(); let my = m[1u64].to_f32(); let mz = m[2u64].to_f32(); let mw = m[3u64].to_f32()
+        let sp = std.f32.sqrt(mx * mx + my * my + mz * mz)
+        if sp > fast { fast = sp }
+        if mw > turning { turning = mw }
+        motion_f.push([mx, my, mz, mw])
+    }
+    let tops: [f32; 10] = [
+        1.0e-6f32,
+        pe_math.f32_max(top0 * round * 0.5f32, 1.0e-6f32),
+        pe_math.f32_max(top1, 1.0e-6f32),
+        pe_math.f32_max(top2, 1.0e-6f32),
+        pe_math.f32_max(fast, 1.0e-6f32),
+        pe_math.f32_max(turning, 1.0e-6f32),
+        pe_math.f32_max(top0, 1.0e-6f32),
+        1.0e-6f32,
+        1.0e-6f32,
+        1.0e-6f32,
+    ]
+    let bent = Vec.new<[[f32; 4]; 3]>()
+    let lit_gas = Vec.new<[f32; 4]>()
+    let use_lit = false
+    if !v.places.is_empty() && has_detail {
+        gas_f = run_paint_even(table.view_of(), size, list.view_of(), gas_f.view_of())
+        bent = run_paint_bend(table.view_of(), size, list.view_of(), gas_f.view_of(), v.drift.view_of(), doc.look.density, v.cell, detail_v[1u64], turns_v[2u64])
+        lit_gas = run_paint_sharp(v.places.len(), gas_f.view_of(), bent.view_of(), detail_v[3u64])
+        use_lit = true
+    }
+    .Ok(PaintVolumePrep {
+        table: move table
+        list: move list
+        size
+        low
+        cell: v.cell
+        round
+        every
+        has_detail
+        detail_v
+        flames_v
+        turns_v
+        gas_f: move gas_f
+        motion_f: move motion_f
+        bent: move bent
+        lit_gas: move lit_gas
+        use_lit
+        things: move things
+        num_colliders
+        model_fields: move model_fields
+        tops
+        heat: top1
+    })
+}
+
+/// Prepares a volumetric scene with light scattering, detail skin, colliders, and calibrated fire lamps (`draw.rs::Painter::scene`).
+@deterministic
+pub fn Painter.scene(mut p: Painter, doc: Doc, v: Volume, range: BoundsRange, lamps: PaintLamps) -> Result<PaintScene, str> {
+    let prep = p.prep_volume(doc, v, range)?
+    p.scene_from_prep(doc, v, prep, range, lamps)
+}
+
+/// Builds a `PaintScene` for `lamps` reusing precomputed `PaintVolumePrep` (zero redundant detail/collider work).
+@deterministic
+pub fn Painter.scene_from_prep(p: Painter, doc: Doc, v: Volume, prep: PaintVolumePrep, range: BoundsRange, lamps: PaintLamps) -> Result<PaintScene, str> {
+    let at = stage_light(stage_for_doc(doc))
+    let color = doc.look.smoke
+    if lamps is .Beside { azimuth, right } {
+        let a = azimuth * pe_math.PI_F32 / 180.0f32
+        let (sa, ca) = std.f32.sin_cos(a)
+        let left = pe_math.Vec3.new(ca, 0.0f32, sa)
+        let near = pe_math.Vec3.new(sa, 0.0f32, -ca)
+        let side = if right { -0.8f32 } else { 0.8f32 }
+        at = StageLight {
+            sun: left.scale(side).add(near.scale(0.35f32)).add(pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32))
+            sunlight: pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+            zenith: pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+            horizon: pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+            fire: 0.0f32
+            back: 0.0f32
+        }
+        let mean_c = (color[0u64] + color[1u64] + color[2u64]) / 3.0f32
+        color = [mean_c, mean_c, mean_c]
+    } else if lamps is .Fire {
+        at.sunlight = pe_math.Vec3.zero()
+        at.zenith = pe_math.Vec3.zero()
+        at.horizon = pe_math.Vec3.zero()
+        at.fire = 1.0f32
+        at.back = 0.0f32
+    }
+    let fires = if at.fire > 0.0f32 && lamps is .Stage {
+        build_fire_lamps(doc, v, at.fire * doc.look.glow, p.bodies.view_of())
+    } else {
+        Vec.new<LampGpu>()
+    }
+    let sun_n = vec3_norm_or(at.sun, pe_math.Vec3.unit_y())
+    let sun_v: [f32; 4] = [sun_n.x, sun_n.y, sun_n.z, 0.55f32]
+    let smoke_v: [f32; 4] = [
+        smoke_whiteness(color[0u64]),
+        smoke_whiteness(color[1u64]),
+        smoke_whiteness(color[2u64]),
+        doc.look.density,
+    ]
+    let fire_v: [f32; 4] = [at.fire * doc.look.glow, doc.look.warmer, doc.air, doc.look.exposure]
+    let sky_v: [f32; 4] = if lamps is .Stage { [1.0f32, 1.0f32, 1.0f32, 0.3f32] } else { [0.0f32, 0.0f32, 1.0f32, 0.25f32] }
+    let back_v: [f32; 4] = [at.back, at.back, at.back, 0.4f32]
+    let has_ground = (doc.ground is .Some(_)) && (lamps is .Stage)
+    let ground_y = match doc.ground { .Some(g) => g, .None => 0.0f32 }
+
+    let shade = Vec.new<f32>()
+    let around = Vec.new<[f32; 3]>()
+    if !v.places.is_empty() {
+        let lit_slice = if prep.use_lit { prep.lit_gas.view_of() } else { prep.gas_f.view_of() }
+        // `PaintLamps.Fire` (`Channel.Glow`) has zero sunlight and never reads `shade`.
+        shade = if lamps is .Fire {
+            Vec.filled<f32>(v.places.len() * 512u64, 0.0f32)
+        } else {
+            run_paint_sun_depth(prep.table.view_of(), prep.size, prep.list.view_of(), lit_slice, sun_v, doc.look.density, prep.cell)
+        }
+        around = run_paint_gather(
+            prep.table.view_of(), prep.size, prep.list.view_of(), lit_slice, shade.view_of(), p.bodies.view_of(),
+            sun_v, [at.sunlight.x, at.sunlight.y, at.sunlight.z],
+            [at.zenith.x, at.zenith.y, at.zenith.z], [at.horizon.x, at.horizon.y, at.horizon.z],
+            smoke_v, fire_v, sky_v, back_v[3u64], prep.cell,
+        )
+        if !fires.is_empty() {
+            let drawn = match p.scene_from_prep(doc, v, prep, range, .Fire) {
+                .Ok(sc) => sc
+                .Err(e) => return .Err(e)
+            }
+            let hi_box = pe_math.Vec3.new(
+                prep.low[0u64] + (prep.size[0u64] * 8i32).to_f32() * prep.cell,
+                prep.low[1u64] + (prep.size[1u64] * 8i32).to_f32() * prep.cell,
+                prep.low[2u64] + (prep.size[2u64] * 8i32).to_f32() * prep.cell,
+            )
+            let lo_box = pe_math.Vec3.from_array(prep.low)
+            let wide = hi_box.sub(lo_box).length()
+            let mid_box = lo_box.add(hi_box).scale(0.5f32)
+            let drawn_sum = pe_math.Vec3.zero()
+            let az_list: [f32; 2] = [0.0f32, 90.0f32]
+            let edge_c: u32 = 96u32
+            let pix_area = (wide / edge_c.to_f32()) * (wide / edge_c.to_f32())
+            for ai in 0u64..2u64 {
+                let cam = Camera {
+                    azimuth: az_list[ai], elevation: 0.0f32, zoom: 1.0f32,
+                    at: .Some([mid_box.x, mid_box.y, mid_box.z]), span: .Some([wide, wide]),
+                    hide: false, right: false, width: edge_c, height: edge_c,
+                }
+                let nums = p.numbers(drawn, cam, .Glow)
+                let acc = pe_math.Vec3.zero()
+                for ni in 0u64..nums.len() {
+                    acc = acc.add(pe_math.Vec3.new(nums[ni][0u64], nums[ni][1u64], nums[ni][2u64]))
+                }
+                drawn_sum = drawn_sum.add(acc.scale(at.fire * pix_area * 0.5f32))
+            }
+            scale_lamps_as_bright_as_drawn(mut fires, drawn_sum)
+            if doc.ground is .Some(_) {
+                shade_fire_lamps(doc, v, mut fires, p.bodies.view_of())
+            }
+        }
+    }
+
+    let lines_v: [f32; 4] = [prep.every, 0.0f32, prep.round, fires.len().to_f32()]
+    let mf_copy = Vec.with_capacity<MeshField>(prep.model_fields.len())
+    for mi in 0u64..prep.model_fields.len() {
+        let mf = prep.model_fields[mi]
+        mf_copy.push(MeshField {
+            low: mf.low
+            size: mf.size
+            table: mf.table.clone()
+            cells: mf.cells.clone()
+            thin: mf.thin
+        })
+    }
+    .Ok(PaintScene {
+        table: prep.table.clone()
+        list: prep.list.clone()
+        size: prep.size
+        low: prep.low
+        cell: prep.cell
+        range_low: range.lo
+        ground_y
+        range_high: range.hi
+        has_ground
+        sun: sun_v
+        sunlight: [at.sunlight.x, at.sunlight.y, at.sunlight.z]
+        zenith: [at.zenith.x, at.zenith.y, at.zenith.z]
+        horizon: [at.horizon.x, at.horizon.y, at.horizon.z]
+        smoke: smoke_v
+        fire: fire_v
+        lines: lines_v
+        sky: sky_v
+        back: back_v
+        detail: prep.detail_v
+        turns: prep.turns_v
+        flames: prep.flames_v
+        gas: prep.gas_f.clone()
+        motion: prep.motion_f.clone()
+        shade: move shade
+        around: move around
+        bent: prep.bent.clone()
+        has_detail: prep.has_detail
+        lamps: move fires
+        things: prep.things.clone()
+        num_colliders: prep.num_colliders
+        model_fields: move mf_copy
+        tops: prep.tops
+        heat: prep.heat
+    })
+}
+
+/// Evaluates `Channel.Ground` irradiance rows (`draw.rs::Painter::ground`).
+@deterministic
+pub fn Painter.ground(p: Painter, doc: Doc, v: Volume, camera: Camera) -> Vec<[f32; 4]> {
+    let glow_s = doc.look.glow
+    let span0 = match camera.span { .Some(sp) => sp[0u64], .None => 1.0f32 }
+    let rings: [f32; 4] = [
+        GROUND_RINGS[0u64] * span0,
+        GROUND_RINGS[1u64] * span0,
+        GROUND_RINGS[2u64] * span0,
+        GROUND_RINGS[3u64] * span0,
+    ]
+    let at_v = match camera.at { .Some(a) => pe_math.Vec3.from_array(a), .None => pe_math.Vec3.zero() }
+    let bodies_v = p.bodies.view_of()
+    let found = ground_light(doc, v, at_v, rings, |g| flame_emission_cell(bodies_v, doc, g))
+    let out = Vec.with_capacity<[f32; 4]>(5u64)
+    for i in 0u64..found.rings.len() {
+        let (l, share) = found.rings[i]
+        out.push([l.x * glow_s, l.y * glow_s, l.z * glow_s, share])
+    }
+    out.push([found.sides.x * glow_s, found.sides.y * glow_s, found.sides.z * glow_s, 0.0f32])
+    out
+}
+
+// ============================================================================
+// Volumetric Raymarching Helpers (`fine.wgsl` + `draw.wgsl`)
+// ============================================================================
+
+@deterministic
+@inline
+priv fn paint_bump(bumps: [f32], ax: f32, ay: f32, az: f32) -> f32 {
+    let px = ax * 16.0f32 - 0.5f32
+    let py = ay * 16.0f32 - 0.5f32
+    let pz = az * 16.0f32 - 0.5f32
+    let bx = std.f32.floor(px); let by = std.f32.floor(py); let bz = std.f32.floor(pz)
+    let fx = px - bx; let fy = py - by; let fz = pz - bz
+    let nfx = 1.0f32 - fx; let nfy = 1.0f32 - fy; let nfz = 1.0f32 - fz
+    let cx = bx.to_i32(); let cy = by.to_i32(); let cz = bz.to_i32()
+    let x0 = (cx & 127i32).to_u64(); let x1 = ((cx + 1i32) & 127i32).to_u64()
+    let y0 = (cy & 127i32).to_u64(); let y1 = ((cy + 1i32) & 127i32).to_u64()
+    let z0 = ((cz & 127i32).to_u64()) * 128u64; let z1 = (((cz + 1i32) & 127i32).to_u64()) * 128u64
+    let r00 = (y0 + z0) * 128u64; let r10 = (y1 + z0) * 128u64
+    let r01 = (y0 + z1) * 128u64; let r11 = (y1 + z1) * 128u64
+    let sum: f32 = 0.0f32
+    sum += (nfx * nfy * nfz) * bumps[x0 + r00]
+    sum += (fx * nfy * nfz) * bumps[x1 + r00]
+    sum += (nfx * fy * nfz) * bumps[x0 + r10]
+    sum += (fx * fy * nfz) * bumps[x1 + r10]
+    sum += (nfx * nfy * fz) * bumps[x0 + r01]
+    sum += (fx * nfy * fz) * bumps[x1 + r01]
+    sum += (nfx * fy * fz) * bumps[x0 + r11]
+    sum += (fx * fy * fz) * bumps[x1 + r11]
+    sum
+}
+
+@deterministic
+priv fn paint_heads(bumps: [f32], rough: f32, xx: f32, xy: f32, xz: f32) -> f32 {
+    let bm = paint_bump(bumps, xx * 0.41f32 + 7.3f32, xy * 0.41f32 + 7.3f32, xz * 0.41f32 + 7.3f32)
+    let r = pe_math.f32_min(rough * (0.35f32 + 0.90f32 * paint_smoothstep(0.45f32, 0.95f32, bm)), 1.0f32)
+    let yx = 0.8f32 * xx - 0.6f32 * xz; let yy = xy; let yz = 0.6f32 * xx + 0.8f32 * xz
+    let zx = xx; let zy = 0.6f32 * xy + 0.8f32 * xz; let zz = 0.6f32 * xz - 0.8f32 * xy
+    let wx = 0.6f32 * yx - 0.8f32 * yy; let wy = 0.8f32 * yx + 0.6f32 * yy; let wz = yz
+    let r2 = r * r; let r3 = r2 * r
+    let v = paint_bump(bumps, xx, xy, xz)
+        + r * paint_bump(bumps, yx * 2.13f32 + 3.1f32, yy * 2.13f32 + 3.1f32, yz * 2.13f32 + 3.1f32)
+        + r2 * paint_bump(bumps, zx * 4.61f32 + 5.7f32, zy * 4.61f32 + 5.7f32, zz * 4.61f32 + 5.7f32)
+        + r3 * paint_bump(bumps, wx * 9.83f32 + 1.9f32, wy * 9.83f32 + 1.9f32, wz * 9.83f32 + 1.9f32)
+    v / (1.0f32 + r + r2 + r3) - FINE_MIDDLE
+}
+
+@deterministic
+priv fn paint_uneven(bumps: [f32], cracks: f32, xx: f32, xy: f32, xz: f32) -> [f32; 3] {
+    if cracks <= 0.0f32 { return [xx, xy, xz] }
+    let qx = xx * 0.83f32; let qy = xy * 0.83f32; let qz = xz * 0.83f32
+    let k = 0.45f32 * cracks
+    [
+        xx + k * (paint_bump(bumps, qx + 2.1f32, qy + 2.1f32, qz + 2.1f32) - FINE_MIDDLE),
+        xy + k * (paint_bump(bumps, qy + 5.3f32, qz + 0.7f32, qx + 6.1f32) - FINE_MIDDLE),
+        xz + k * (paint_bump(bumps, qz + 1.9f32, qx + 4.4f32, qy + 3.2f32) - FINE_MIDDLE),
+    ]
+}
+
+@deterministic
+priv fn paint_bent_at(table: [u32], size: [i32; 3], bent: [[[f32; 4]; 3]], px: f32, py: f32, pz: f32) -> [[f32; 4]; 3] {
+    let qx = px * 0.5f32 - 0.5f32; let qy = py * 0.5f32 - 0.5f32; let qz = pz * 0.5f32 - 0.5f32
+    let bx = std.f32.floor(qx); let by = std.f32.floor(qy); let bz = std.f32.floor(qz)
+    let fx = qx - bx; let fy = qy - by; let fz = qz - bz
+    let cx = bx.to_i32(); let cy = by.to_i32(); let cz = bz.to_i32()
+    let lx = cx & 3i32; let ly = cy & 3i32; let lz = cz & 3i32
+    let own = paint_brick_at(table, size, cx >> 2i32, cy >> 2i32, cz >> 2i32)
+    let whole = lx < 3i32 && ly < 3i32 && lz < 3i32
+    if whole && own == 0u32 { return [[0.0f32; 4]; 3] }
+    let s00: f32 = 0.0f32; let s01: f32 = 0.0f32; let s02: f32 = 0.0f32; let s03: f32 = 0.0f32
+    let s10: f32 = 0.0f32; let s11: f32 = 0.0f32; let s12: f32 = 0.0f32; let s13: f32 = 0.0f32
+    let s20: f32 = 0.0f32; let s21: f32 = 0.0f32; let s22: f32 = 0.0f32; let s23: f32 = 0.0f32
+    let all_of: f32 = 0.0f32
+    for k in 0i32..8i32 {
+        let ox = k & 1i32; let oy = (k >> 1i32) & 1i32; let oz = k >> 2i32
+        let sx = cx + ox; let sy = cy + oy; let sz = cz + oz
+        let nb = if whole { own } else { paint_brick_at(table, size, sx >> 2i32, sy >> 2i32, sz >> 2i32) }
+        if nb == 0u32 { continue }
+        let v = (if ox == 1i32 { fx } else { 1.0f32 - fx })
+            * (if oy == 1i32 { fy } else { 1.0f32 - fy })
+            * (if oz == 1i32 { fz } else { 1.0f32 - fz })
+        let bval = bent[(nb - 1u32).to_u64() * 64u64 + paint_block(sx & 3i32, sy & 3i32, sz & 3i32)]
+        let b0 = bval[0u64]; let b1 = bval[1u64]; let b2 = bval[2u64]
+        s00 += v * b0[0u64]; s01 += v * b0[1u64]; s02 += v * b0[2u64]; s03 += v * b0[3u64]
+        s10 += v * b1[0u64]; s11 += v * b1[1u64]; s12 += v * b1[2u64]; s13 += v * b1[3u64]
+        s20 += v * b2[0u64]; s21 += v * b2[1u64]; s22 += v * b2[2u64]; s23 += v * b2[3u64]
+        all_of += v
+    }
+    let inv = 1.0f32 / pe_math.f32_max(all_of, 1.0e-4f32)
+    [
+        [s00 * inv, s01 * inv, s02 * inv, s03 * inv],
+        [s10 * inv, s11 * inv, s12 * inv, s13 * inv],
+        [s20 * inv, s21 * inv, s22 * inv, s23 * inv],
+    ]
+}
+
+@deterministic
+priv fn paint_strands(bumps: [f32], xx: f32, xy: f32, xz: f32) -> f32 {
+    let yx = 0.8f32 * xx - 0.6f32 * xz; let yy = xy * 0.24f32; let yz = 0.6f32 * xx + 0.8f32 * xz
+    let zx = 0.6f32 * xx + 0.8f32 * xz; let zy = xy * 0.3f32; let zz = 0.6f32 * xz - 0.8f32 * xx
+    (paint_bump(bumps, yx * 1.3f32, yy * 1.3f32, yz * 1.3f32)
+        + 0.7f32 * paint_bump(bumps, zx * 2.9f32 + 3.1f32, zy * 2.9f32 + 3.1f32, zz * 2.9f32 + 3.1f32)
+        + 0.45f32 * paint_bump(bumps, yx * 6.1f32 + 5.7f32, yy * 6.1f32 + 5.7f32, yz * 6.1f32 + 5.7f32)) / 2.15f32
+}
+
+@deterministic
+priv fn paint_fine_at(sc: PaintScene, bumps: [f32], px: f32, py: f32, pz: f32) -> ([f32; 4], f32) {
+    let g = paint_gas_at(sc.table.view_of(), sc.size, sc.gas.view_of(), px, py, pz)
+    let top: f32 = 1.0f32
+    if sc.detail[0u64] <= 0.0f32 || sc.smoke[3u64] * (g[0u64] + g[3u64]) < 1.0e-4f32 {
+        return (g, top)
+    }
+    let m = paint_bent_at(sc.table.view_of(), sc.size, sc.bent.view_of(), px, py, pz)
+    let inv_sz = 1.0f32 / sc.detail[0u64]
+    let wx = sc.low[0u64] + px * sc.cell
+    let wy = sc.low[1u64] + py * sc.cell
+    let wz = sc.low[2u64] + pz * sc.cell
+    let flame = sc.flames[0u64] * paint_smoothstep(0.45f32, 0.8f32, g[3u64] / (g[0u64] + g[3u64] + 1.0e-5f32))
+    if flame > 0.01f32 {
+        let a = sc.turns[0u64] + 1.0e-5f32
+        let b = sc.turns[1u64] + 1.0e-5f32
+        let ssum: f32 = 0.0f32
+        if a > 0.02f32 * b {
+            ssum += a * (paint_strands(bumps, (wx - m[0u64][0u64]) * inv_sz, (wy - m[0u64][1u64]) * inv_sz, (wz - m[0u64][2u64]) * inv_sz) - FINE_MIDDLE)
+        }
+        if b > 0.02f32 * a {
+            ssum += b * (paint_strands(bumps, (wx - m[1u64][0u64]) * inv_sz + 3.7f32, (wy - m[1u64][1u64]) * inv_sz + 1.3f32, (wz - m[1u64][2u64]) * inv_sz + 5.9f32) - FINE_MIDDLE)
+        }
+        let st = pe_math.f32_clamp(0.5f32 + 1.6f32 * ssum / std.f32.sqrt(a * a + b * b), 0.0f32, 1.0f32)
+        let s = 1.0f32 - st
+        let q = paint_gas_at(sc.table.view_of(), sc.size, sc.gas.view_of(), px, py + flame * (s - 0.3f32) * 2.4f32 * sc.detail[0u64] / sc.cell, pz)
+        g = [g[0u64], q[1u64] * (1.0f32 - 0.45f32 * flame * s * s), g[2u64], q[3u64]]
+    }
+    let out_sq = m[2u64][0u64] * m[2u64][0u64] + m[2u64][1u64] * m[2u64][1u64] + m[2u64][2u64] * m[2u64][2u64]
+    if out_sq < 1.0e-3f32 && sc.flames[1u64] <= 0.0f32 {
+        return (paint_crisp(g, m[2u64][3u64], sc.detail[3u64]), top)
+    }
+    let a = sc.turns[0u64] / (1.0f32 + m[0u64][3u64] * m[0u64][3u64]) + 1.0e-5f32
+    let b = sc.turns[1u64] / (1.0f32 + m[1u64][3u64] * m[1u64][3u64]) + 1.0e-5f32
+    let ksum: f32 = 0.0f32
+    if a > 0.02f32 * b {
+        let u = paint_uneven(bumps, sc.flames[1u64], (wx - m[0u64][0u64]) * inv_sz, (wy - m[0u64][1u64]) * inv_sz, (wz - m[0u64][2u64]) * inv_sz)
+        ksum += a * paint_heads(bumps, sc.detail[2u64], u[0u64], u[1u64], u[2u64])
+    }
+    if b > 0.02f32 * a {
+        let u = paint_uneven(bumps, sc.flames[1u64], (wx - m[1u64][0u64]) * inv_sz + 3.7f32, (wy - m[1u64][1u64]) * inv_sz + 1.3f32, (wz - m[1u64][2u64]) * inv_sz + 5.9f32)
+        ksum += b * paint_heads(bumps, sc.detail[2u64], u[0u64], u[1u64], u[2u64])
+    }
+    let sk = pe_math.f32_clamp(FINE_MIDDLE + ksum / std.f32.sqrt(a * a + b * b), 0.0f32, 1.0f32)
+    top = sk + (1.0f32 - sk) * flame
+    let shift = (1.0f32 - top) * sc.detail[1u64]
+    let g2 = paint_gas_at(sc.table.view_of(), sc.size, sc.gas.view_of(), px + m[2u64][0u64] * shift, py + m[2u64][1u64] * shift, pz + m[2u64][2u64] * shift)
+    g = [
+        pe_math.f32_min(g[0u64], g2[0u64]),
+        pe_math.f32_min(g[1u64], g2[1u64]),
+        pe_math.f32_min(g[2u64], g2[2u64]),
+        pe_math.f32_min(g[3u64], g2[3u64]),
+    ]
+    g[1u64] *= 1.0f32 + sc.flames[1u64] * (paint_smoothstep(0.2f32, 1.0f32, top) - 0.85f32)
+    (paint_crisp(g, m[2u64][3u64], sc.detail[3u64]), top)
+}
+
+@deterministic
+priv fn paint_shade_at(table: [u32], size: [i32; 3], shade: [f32], px: f32, py: f32, pz: f32) -> f32 {
+    let qx = px - 0.5f32; let qy = py - 0.5f32; let qz = pz - 0.5f32
+    let bx = std.f32.floor(qx); let by = std.f32.floor(qy); let bz = std.f32.floor(qz)
+    let fx = qx - bx; let fy = qy - by; let fz = qz - bz
+    let cx = bx.to_i32(); let cy = by.to_i32(); let cz = bz.to_i32()
+    let lx = cx & 7i32; let ly = cy & 7i32; let lz = cz & 7i32
+    let own = paint_brick_at(table, size, cx >> 3i32, cy >> 3i32, cz >> 3i32)
+    let whole = lx < 7i32 && ly < 7i32 && lz < 7i32
+    if whole && own == 0u32 { return 0.0f32 }
+    let sum: f32 = 0.0f32; let all_of: f32 = 0.0f32
+    for k in 0i32..8i32 {
+        let ox = k & 1i32; let oy = (k >> 1i32) & 1i32; let oz = k >> 2i32
+        let sx = cx + ox; let sy = cy + oy; let sz = cz + oz
+        let nb = if whole { own } else { paint_brick_at(table, size, sx >> 3i32, sy >> 3i32, sz >> 3i32) }
+        if nb != 0u32 {
+            let v = (if ox == 1i32 { fx } else { 1.0f32 - fx })
+                * (if oy == 1i32 { fy } else { 1.0f32 - fy })
+                * (if oz == 1i32 { fz } else { 1.0f32 - fz })
+            sum += v * shade[(nb - 1u32).to_u64() * 512u64 + paint_inside(sx & 7i32, sy & 7i32, sz & 7i32)]
+            all_of += v
+        }
+    }
+    sum / pe_math.f32_max(all_of, 1.0e-4f32)
+}
+
+@deterministic
+priv fn paint_around_at(table: [u32], size: [i32; 3], around: [[f32; 3]], px: f32, py: f32, pz: f32) -> [f32; 3] {
+    let qx = px * 0.5f32 - 0.5f32; let qy = py * 0.5f32 - 0.5f32; let qz = pz * 0.5f32 - 0.5f32
+    let bx = std.f32.floor(qx); let by = std.f32.floor(qy); let bz = std.f32.floor(qz)
+    let fx = qx - bx; let fy = qy - by; let fz = qz - bz
+    let cx = bx.to_i32(); let cy = by.to_i32(); let cz = bz.to_i32()
+    let lx = cx & 3i32; let ly = cy & 3i32; let lz = cz & 3i32
+    let own = paint_brick_at(table, size, cx >> 2i32, cy >> 2i32, cz >> 2i32)
+    let whole = lx < 3i32 && ly < 3i32 && lz < 3i32
+    if whole && own == 0u32 { return [0.0f32; 3] }
+    let sr: f32 = 0.0f32; let sg: f32 = 0.0f32; let sb: f32 = 0.0f32; let all_of: f32 = 0.0f32
+    for k in 0i32..8i32 {
+        let ox = k & 1i32; let oy = (k >> 1i32) & 1i32; let oz = k >> 2i32
+        let sx = cx + ox; let sy = cy + oy; let sz = cz + oz
+        let nb = if whole { own } else { paint_brick_at(table, size, sx >> 2i32, sy >> 2i32, sz >> 2i32) }
+        if nb != 0u32 {
+            let v = (if ox == 1i32 { fx } else { 1.0f32 - fx })
+                * (if oy == 1i32 { fy } else { 1.0f32 - fy })
+                * (if oz == 1i32 { fz } else { 1.0f32 - fz })
+            let a = around[(nb - 1u32).to_u64() * 64u64 + paint_block(sx & 3i32, sy & 3i32, sz & 3i32)]
+            sr += v * a[0u64]; sg += v * a[1u64]; sb += v * a[2u64]
+            all_of += v
+        }
+    }
+    let inv = 1.0f32 / pe_math.f32_max(all_of, 1.0e-4f32)
+    [sr * inv, sg * inv, sb * inv]
+}
+
+@deterministic
+priv fn paint_sun_at(sc: PaintScene, bumps: [f32], px: f32, py: f32, pz: f32, jitter: f32) -> f32 {
+    if sc.detail[0u64] <= 0.0f32 {
+        return paint_shade_at(sc.table.view_of(), sc.size, sc.shade.view_of(), px, py, pz)
+    }
+    let far = sc.detail[1u64] + 1.5f32 + 3.0f32 * sc.detail[3u64]
+    let sum: f32 = 0.0f32
+    let from_t: f32 = 0.0f32
+    let sx = sc.sun[0u64]; let sy = sc.sun[1u64]; let sz = sc.sun[2u64]
+    for k in 1u32..=6u32 {
+        let share = k.to_f32() / 6.0f32
+        let to_t = far * share * share
+        let tt = from_t + (to_t - from_t) * jitter
+        let (fg, _) = paint_fine_at(sc, bumps, px + sx * tt, py + sy * tt, pz + sz * tt)
+        sum += sc.smoke[3u64] * (fg[0u64] + fg[3u64]) * (to_t - from_t) * sc.cell
+        from_t = to_t
+    }
+    let onx = px + sx * far; let ony = py + sy * far; let onz = pz + sz * far
+    let limx = (sc.size[0u64] * 8i32).to_f32()
+    let limy = (sc.size[1u64] * 8i32).to_f32()
+    let limz = (sc.size[2u64] * 8i32).to_f32()
+    for _ in 0u32..64u32 {
+        if paint_brick_at(sc.table.view_of(), sc.size, std.f32.floor(onx / 8.0f32).to_i32(), std.f32.floor(ony / 8.0f32).to_i32(), std.f32.floor(onz / 8.0f32).to_i32()) != 0u32 {
+            break
+        }
+        if onx < 0.0f32 || ony < 0.0f32 || onz < 0.0f32 || onx >= limx || ony >= limy || onz >= limz {
+            return sum
+        }
+        let step = paint_brick_end(onx, ony, onz, sx, sy, sz)
+        onx += sx * step; ony += sy * step; onz += sz * step
+    }
+    sum + paint_shade_at(sc.table.view_of(), sc.size, sc.shade.view_of(), onx, ony, onz)
+}

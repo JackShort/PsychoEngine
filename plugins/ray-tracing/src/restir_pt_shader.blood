@@ -1,0 +1,562 @@
+/// The first half of the shader for whole paths: data, random numbers and rays.
+namespace pe_ray_tracing
+
+priv const WGSL_RESTIR_PT_PART_0: str = r#"
+const GIPT_PI: f32 = 3.14159265;
+const GIPT_INV_PI: f32 = 0.31830989;
+const GIPT_TAU: f32 = 6.28318531;
+const GIPT_TRI_TWO_SIDED: u32 = 1u;
+const GIPT_BVH_LEAF_BIT: u32 = 0x80000000u;
+const PT_ROUGH_THRESH: f32 = 0.2;
+
+const GIPT_FLAG_TEMPORAL_RESET: u32 = 1u;
+const GIPT_FLAG_VIS_CHECK_SPATIAL: u32 = 2u;
+const GIPT_FLAG_RAW_MC_ONLY: u32 = 4u;
+const GIPT_FLAG_HYBRID_REPLAY: u32 = 8u;
+const GIPT_FLAG_TALBOT_MIS: u32 = 16u;
+
+const PT_FLAG_VALID: u32 = 1u;
+const PT_FLAG_RECONNECTABLE: u32 = 2u;
+const PT_FLAG_SPECULAR_BASE: u32 = 4u;
+const PT_FLAG_EMISSIVE_HIT: u32 = 8u;
+const PT_FLAG_MULTI_BOUNCE: u32 = 16u;
+
+const PT_RFLAG_VALID: u32 = 1u;
+const PT_RFLAG_USED_RECONNECTION: u32 = 2u;
+const PT_RFLAG_USED_RANDOM_REPLAY: u32 = 4u;
+const PT_RFLAG_JACOBIAN_CLAMPED: u32 = 8u;
+
+struct GiPtParams {
+    screen_dims: vec4u,
+    frame_cfg: vec4u,
+    extra_cfg: vec4u,
+    camera_pos_radius: vec4f,
+    sun_dir_intensity: vec4f,
+    thresholds: vec4f,
+}
+
+struct GiPtTriangle {
+    v0_mat: vec4f,
+    e1_area: vec4f,
+    e2_pad: vec4f,
+    n_flags: vec4f,
+}
+
+struct GiPtMaterial {
+    albedo_rough: vec4f,
+    emissive_metal: vec4f,
+}
+
+struct GiPtBvhNode {
+    bmin_left: vec4f,
+    bmax_right: vec4f,
+}
+
+struct GiPtSurface {
+    pos_depth: vec4f,
+    norm_rough: vec4f,
+    albedo_metal: vec4f,
+    motion_id: vec4f,
+}
+
+struct PtPathVertex {
+    x_rc_rough: vec4f,
+    lo_rc_nrc: vec4f,
+    prefix_geom: vec4f,
+    flags_meta: vec4u,
+}
+
+struct PtReservoir {
+    vertex: PtPathVertex,
+    f_hat: f32,
+    w_sum: f32,
+    W: f32,
+    M: u32,
+    age: u32,
+    flags: u32,
+    last_jacobian: f32,
+    pad: u32,
+}
+
+struct PtRayHit {
+    hit: bool,
+    t: f32,
+    pos: vec3f,
+    norm: vec3f,
+    mat_id: u32,
+}
+
+struct PtTraceResult {
+    f_mc: vec3f,
+    vertex: PtPathVertex,
+}
+
+struct PtShiftResult {
+    valid: bool,
+    used_reconnection: bool,
+    jacobian_clamped: bool,
+    f_mc_dst: vec3f,
+    f_hat_dst: f32,
+    jacobian_pss: f32,
+    jacobian_sa: f32,
+    vertex: PtPathVertex,
+}
+
+@group(0) @binding(0) var<uniform> pt_params: GiPtParams;
+@group(0) @binding(1) var<storage, read> pt_tris: array<GiPtTriangle>;
+@group(0) @binding(2) var<storage, read> pt_bvh: array<GiPtBvhNode>;
+@group(0) @binding(3) var<storage, read> pt_mats: array<GiPtMaterial>;
+@group(0) @binding(4) var<storage, read> pt_gbuf: array<GiPtSurface>;
+@group(0) @binding(5) var<storage, read> pt_prev_gbuf: array<GiPtSurface>;
+@group(0) @binding(6) var<storage, read> pt_res_in: array<PtReservoir>;
+@group(0) @binding(7) var<storage, read_write> pt_res_out: array<PtReservoir>;
+@group(0) @binding(8) var<storage, read_write> pt_radiance_out: array<vec4f>;
+
+fn pt_wang(v_in: u32) -> u32 {
+    var x = (v_in ^ 61u) ^ (v_in >> 16u);
+    x = x * 9u;
+    x = x ^ (x >> 4u);
+    x = x * 0x27d4eb2du;
+    return x ^ (x >> 15u);
+}
+
+fn pt_pcg_out(st: u32) -> u32 {
+    let sh = (st >> 28u) + 4u;
+    let wd = ((st >> sh) ^ st) * 277803737u;
+    return (wd >> 22u) ^ wd;
+}
+
+fn pt_seed(px: u32, py: u32, frame_idx: u32, salt: u32) -> u32 {
+    let h0 = pt_wang(px + 0x9e3779b9u);
+    let h1 = pt_wang(h0 ^ (py + 0x85ebca6bu));
+    let h2 = pt_wang(h1 ^ (frame_idx + 0xc2b2ae35u));
+    return pt_wang(h2 ^ salt);
+}
+
+fn pt_next_f32(rng: ptr<function, u32>) -> f32 {
+    let st = ((*rng) * 747796405u) + 2891336453u;
+    *rng = st;
+    return f32(pt_pcg_out(st) >> 8u) * (1.0 / 16777216.0);
+}
+
+fn pt_luma(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+fn pt_oct_sign(v: vec2f) -> vec2f {
+    return vec2f(select(-1.0, 1.0, v.x >= 0.0), select(-1.0, 1.0, v.y >= 0.0));
+}
+
+fn pt_pack_oct(n_in: vec3f) -> u32 {
+    let n_sum = abs(n_in.x) + abs(n_in.y) + abs(n_in.z);
+    var p = select(vec2f(0.0, 0.0), n_in.xy / n_sum, n_sum > 1e-8);
+    if n_in.z < 0.0 {
+        p = (vec2f(1.0) - abs(p.yx)) * pt_oct_sign(p);
+    }
+    let qx = u32(clamp((p.x * 0.5 + 0.5) * 65535.0 + 0.5, 0.0, 65535.0)) & 0xffffu;
+    let qy = u32(clamp((p.y * 0.5 + 0.5) * 65535.0 + 0.5, 0.0, 65535.0)) & 0xffffu;
+    return qx | (qy << 16u);
+}
+
+fn pt_unpack_oct(packed: u32) -> vec3f {
+    let px = (f32(packed & 0xffffu) * (1.0 / 65535.0)) * 2.0 - 1.0;
+    let py = (f32((packed >> 16u) & 0xffffu) * (1.0 / 65535.0)) * 2.0 - 1.0;
+    var v = vec3f(px, py, 1.0 - abs(px) - abs(py));
+    if v.z < 0.0 {
+        let folded = (vec2f(1.0) - abs(v.yx)) * pt_oct_sign(v.xy);
+        v.x = folded.x;
+        v.y = folded.y;
+    }
+    let vl = length(v);
+    return select(vec3f(0.0, 1.0, 0.0), v / vl, vl > 1e-8);
+}
+
+fn pt_pack_rgb9e5(rgb_in: vec3f) -> u32 {
+    let c = clamp(max(rgb_in, vec3f(0.0)), vec3f(0.0), vec3f(65408.0));
+    let mc = max(c.x, max(c.y, c.z));
+    if mc <= 1e-7 {
+        return 0u;
+    }
+    let exp_s = clamp(i32(floor(log2(mc))) + 16, 0, 31);
+    let denom = exp2(f32(exp_s - 24));
+    let rm = min(u32(floor((c.x / denom) + 0.5)), 511u);
+    let gm = min(u32(floor((c.y / denom) + 0.5)), 511u);
+    let bm = min(u32(floor((c.z / denom) + 0.5)), 511u);
+    return (rm | (gm << 9u)) | ((bm << 18u) | (u32(exp_s) << 27u));
+}
+
+fn pt_empty_vertex() -> PtPathVertex {
+    return PtPathVertex(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4u(0u));
+}
+
+fn pt_empty_reservoir() -> PtReservoir {
+    return PtReservoir(pt_empty_vertex(), 0.0, 0.0, 0.0, 0u, 0u, 0u, 1.0, 0u);
+}
+
+fn pt_vertex_k_rc(v: PtPathVertex) -> u32 {
+    return v.flags_meta.y & 0xffu;
+}
+
+fn pt_vertex_flags(v: PtPathVertex) -> u32 {
+    return v.flags_meta.y >> 8u;
+}
+
+fn pt_basis_from_n(n_dir: vec3f) -> mat3x3f {
+    let up_ref = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(n_dir.y) < 0.9);
+    let t_dir = normalize(cross(up_ref, n_dir));
+    let b_dir = cross(n_dir, t_dir);
+    return mat3x3f(t_dir, b_dir, n_dir);
+}
+
+fn pt_spec_prob(rough: f32, metallic: f32) -> f32 {
+    if (rough >= PT_ROUGH_THRESH) && (metallic <= 0.1) {
+        return 0.0;
+    }
+    return clamp(0.15 + (0.70 * metallic) + ((1.0 - rough) * 0.15), 0.15, 0.90);
+}
+
+fn pt_eval_brdf_and_pdf(
+    n_dir: vec3f,
+    v_dir: vec3f,
+    l_dir: vec3f,
+    albedo: vec3f,
+    rough_in: f32,
+    metallic: f32,
+) -> vec4f {
+    let ndl = max(dot(n_dir, l_dir), 0.0);
+    if ndl <= 1e-6 {
+        return vec4f(0.0);
+    }
+    let sp = pt_spec_prob(rough_in, metallic);
+    let p_diff = ndl * GIPT_INV_PI;
+    if sp <= 0.0 {
+        return vec4f(albedo * GIPT_INV_PI, p_diff);
+    }
+    let ndv = max(dot(n_dir, v_dir), 1e-4);
+    let h_raw = v_dir + l_dir;
+    let h_len = length(h_raw);
+    let h_dir = select(n_dir, h_raw / h_len, h_len > 1e-6);
+    let ndh = max(dot(n_dir, h_dir), 1e-6);
+    let vdh = max(dot(v_dir, h_dir), 1e-6);
+    let rough = clamp(rough_in, 0.04, 1.0);
+    let alpha = rough * rough;
+    let a2 = alpha * alpha;
+    let d_term = ((ndh * ndh) * (a2 - 1.0)) + 1.0;
+    let ndf = a2 / max((GIPT_PI * d_term) * d_term, 1e-7);
+    let gv = ndl * sqrt(((ndv * ndv) * (1.0 - a2)) + a2);
+    let gl = ndv * sqrt(((ndl * ndl) * (1.0 - a2)) + a2);
+    let vis = 0.5 / max(gv + gl, 1e-6);
+    let f0 = mix(vec3f(0.04), albedo, metallic);
+    let om = clamp(1.0 - vdh, 0.0, 1.0);
+    let om2 = om * om;
+    let fres = f0 + ((vec3f(1.0) - f0) * ((om2 * om2) * om));
+    let diff = (albedo * ((1.0 - metallic) * GIPT_INV_PI)) * (vec3f(1.0) - fres);
+    let spec = fres * (ndf * vis);
+    let p_spec = (ndf * ndh) / max(4.0 * vdh, 1e-6);
+    let pdf = ((1.0 - sp) * p_diff) + (sp * p_spec);
+    return vec4f(diff + spec, max(pdf, 1e-6));
+}
+
+fn pt_sample_bsdf(
+    n_dir: vec3f,
+    v_dir: vec3f,
+    albedo: vec3f,
+    rough_in: f32,
+    metallic: f32,
+    rng: ptr<function, u32>,
+) -> vec4f {
+    let sp = pt_spec_prob(rough_in, metallic);
+    let u_sel = pt_next_f32(rng);
+    let u1 = pt_next_f32(rng);
+    let u2 = pt_next_f32(rng);
+    let basis = pt_basis_from_n(n_dir);
+
+    if (sp > 0.0) && (u_sel < sp) {
+        let rough = clamp(rough_in, 0.04, 1.0);
+        let alpha = rough * rough;
+        let a2 = alpha * alpha;
+        let cos2_t = (1.0 - u1) / max(1.0 + ((a2 - 1.0) * u1), 1e-6);
+        let cos_t = sqrt(clamp(cos2_t, 0.0, 1.0));
+        let sin_t = sqrt(max(1.0 - cos2_t, 0.0));
+        let phi = GIPT_TAU * u2;
+        let h_dir = normalize((basis[0] * (sin_t * cos(phi))) + (basis[1] * (sin_t * sin(phi))) + (basis[2] * cos_t));
+        let l_dir = normalize(reflect(-v_dir, h_dir));
+        let bp = pt_eval_brdf_and_pdf(n_dir, v_dir, l_dir, albedo, rough_in, metallic);
+        return vec4f(l_dir, bp.w);
+    }
+
+    let r = sqrt(max(u1, 0.0));
+    let phi = GIPT_TAU * u2;
+    let lx = r * cos(phi);
+    let ly = r * sin(phi);
+    let lz = sqrt(max(1.0 - u1, 0.0));
+    let l_dir = normalize((basis[0] * lx) + (basis[1] * ly) + (basis[2] * lz));
+    let bp = pt_eval_brdf_and_pdf(n_dir, v_dir, l_dir, albedo, rough_in, metallic);
+    return vec4f(l_dir, bp.w);
+}
+
+fn pt_ray_aabb(ro: vec3f, inv_rd: vec3f, bmin: vec3f, bmax: vec3f, t_hi: f32) -> f32 {
+    let t0 = (bmin - ro) * inv_rd;
+    let t1 = (bmax - ro) * inv_rd;
+    let t_sm = min(t0, t1);
+    let t_bg = max(t0, t1);
+    let t_enter = max(max(t_sm.x, t_sm.y), max(t_sm.z, 0.0));
+    let t_exit = min(min(t_bg.x, t_bg.y), min(t_bg.z, t_hi));
+    return select(-1.0, t_enter, t_exit >= t_enter);
+}
+
+fn pt_safe_inv_dir(rd: vec3f) -> vec3f {
+    let sx = select(rd.x, select(-1e-8, 1e-8, rd.x >= 0.0), abs(rd.x) < 1e-8);
+    let sy = select(rd.y, select(-1e-8, 1e-8, rd.y >= 0.0), abs(rd.y) < 1e-8);
+    let sz = select(rd.z, select(-1e-8, 1e-8, rd.z >= 0.0), abs(rd.z) < 1e-8);
+    return vec3f(1.0 / sx, 1.0 / sy, 1.0 / sz);
+}
+
+fn pt_tlas_f32(w: u32) -> f32 {
+    let nd = pt_bvh[w >> 3u];
+    let lane = w & 7u;
+    if lane < 4u {
+        if lane == 0u { return nd.bmin_left.x; }
+        if lane == 1u { return nd.bmin_left.y; }
+        if lane == 2u { return nd.bmin_left.z; }
+        return nd.bmin_left.w;
+    }
+    if lane == 4u { return nd.bmax_right.x; }
+    if lane == 5u { return nd.bmax_right.y; }
+    if lane == 6u { return nd.bmax_right.z; }
+    return nd.bmax_right.w;
+}
+
+fn pt_tlas_u32(w: u32) -> u32 {
+    return bitcast<u32>(pt_tlas_f32(w));
+}
+
+fn pt_trace_hwrt_tlas_closest(ro: vec3f, rd: vec3f, t_min: f32, t_max_in: f32) -> PtRayHit {
+    var out = PtRayHit(false, t_max_in, vec3f(0.0), vec3f(0.0, 1.0, 0.0), 0u);
+    let n_words = arrayLength(&pt_bvh) * 8u;
+    if (n_words < 32u) || (pt_tlas_u32(0u) != 0x53414c54u) {
+        return out;
+    }
+    let used = pt_tlas_u32(3u);
+    if used == 0u {
+        return out;
+    }
+    let payload_off = 16u + (used * 16u);
+    if ((payload_off + 16u) > n_words) || (pt_tlas_u32(payload_off) != 0x54425648u) {
+        return out;
+    }
+    let wmin = vec3f(pt_tlas_f32(8u), pt_tlas_f32(9u), pt_tlas_f32(10u));
+    let wmax = vec3f(pt_tlas_f32(12u), pt_tlas_f32(13u), pt_tlas_f32(14u));
+    let inv_wd = pt_safe_inv_dir(rd);
+    if pt_ray_aabb(ro, inv_wd, wmin, wmax, out.t) < 0.0 {
+        return out;
+    }
+    let inst_accel_off = pt_tlas_u32(payload_off + 2u);
+    let mat_cnt = max(pt_params.extra_cfg.z, 1u);
+    let max_inst = min(used, 256u);
+    for (var ii = 0u; ii < max_inst; ii = ii + 1u) {
+        let ib = inst_accel_off + (ii * 16u);
+        if (ib + 16u) > n_words { break; }
+        let n_off = pt_tlas_u32(ib + 12u);
+        let n_cnt = pt_tlas_u32(ib + 13u);
+        let t_off = pt_tlas_u32(ib + 14u);
+        let t_cnt = pt_tlas_u32(ib + 15u);
+        if (n_cnt == 0u) || (t_cnt == 0u) || ((n_off + (n_cnt * 8u)) > n_words) || ((t_off + (t_cnt * 12u)) > n_words) {
+            continue;
+        }
+        let r0 = vec4f(pt_tlas_f32(ib + 0u), pt_tlas_f32(ib + 1u), pt_tlas_f32(ib + 2u), pt_tlas_f32(ib + 3u));
+        let r1 = vec4f(pt_tlas_f32(ib + 4u), pt_tlas_f32(ib + 5u), pt_tlas_f32(ib + 6u), pt_tlas_f32(ib + 7u));
+        let r2 = vec4f(pt_tlas_f32(ib + 8u), pt_tlas_f32(ib + 9u), pt_tlas_f32(ib + 10u), pt_tlas_f32(ib + 11u));
+        let lo = vec3f(dot(r0, vec4f(ro, 1.0)), dot(r1, vec4f(ro, 1.0)), dot(r2, vec4f(ro, 1.0)));
+        let ld = vec3f(dot(r0.xyz, rd), dot(r1.xyz, rd), dot(r2.xyz, rd));
+        let linv = pt_safe_inv_dir(ld);
+        let custom_id = pt_tlas_u32(16u + (ii * 16u) + 13u);
+        var stk: array<u32, 32>;
+        var sp = 0u;
+        stk[0u] = 0u;
+        sp = 1u;
+        for (var step = 0u; step < 256u; step = step + 1u) {
+            if sp == 0u { break; }
+            sp = sp - 1u;
+            let ni = stk[sp];
+            if ni >= n_cnt { continue; }
+            let nb = n_off + (ni * 8u);
+            let bmin = vec3f(pt_tlas_f32(nb + 0u), pt_tlas_f32(nb + 1u), pt_tlas_f32(nb + 2u));
+            let bmax = vec3f(pt_tlas_f32(nb + 4u), pt_tlas_f32(nb + 5u), pt_tlas_f32(nb + 6u));
+            if pt_ray_aabb(lo, linv, bmin, bmax, out.t) < 0.0 { continue; }
+            let left_first = pt_tlas_u32(nb + 3u);
+            let tri_cnt = pt_tlas_u32(nb + 7u);
+            if tri_cnt > 0u {
+                let end_t = min(left_first + tri_cnt, t_cnt);
+                for (var ti = left_first; ti < end_t; ti = ti + 1u) {
+                    let tb = t_off + (ti * 12u);
+                    let v0 = vec3f(pt_tlas_f32(tb + 0u), pt_tlas_f32(tb + 1u), pt_tlas_f32(tb + 2u));
+                    let e1 = vec3f(pt_tlas_f32(tb + 4u), pt_tlas_f32(tb + 5u), pt_tlas_f32(tb + 6u));
+                    let e2 = vec3f(pt_tlas_f32(tb + 8u), pt_tlas_f32(tb + 9u), pt_tlas_f32(tb + 10u));
+                    let pvec = cross(ld, e2);
+                    let det = dot(e1, pvec);
+                    if abs(det) < 1e-8 { continue; }
+                    let inv_det = 1.0 / det;
+                    let tvec = lo - v0;
+                    let u = dot(tvec, pvec) * inv_det;
+                    if (u < 0.0) || (u > 1.0) { continue; }
+                    let qvec = cross(tvec, e1);
+                    let v = dot(ld, qvec) * inv_det;
+                    if (v < 0.0) || ((u + v) > 1.0) { continue; }
+                    let t_hit = dot(e2, qvec) * inv_det;
+                    if (t_hit > t_min) && (t_hit < out.t) {
+                        let ln = cross(e1, e2);
+                        let wn = (r0.xyz * ln.x) + (r1.xyz * ln.y) + (r2.xyz * ln.z);
+                        let wl = length(wn);
+                        var n_hit = select(vec3f(0.0, 1.0, 0.0), wn / wl, wl > 1e-8);
+                        if dot(n_hit, rd) > 0.0 { n_hit = -n_hit; }
+                        out.hit = true;
+                        out.t = t_hit;
+                        out.pos = ro + (rd * t_hit);
+                        out.norm = n_hit;
+                        out.mat_id = custom_id % mat_cnt;
+                    }
+                }
+            } else {
+                let lc = left_first;
+                let rc = left_first + 1u;
+                if (rc < n_cnt) && (sp < 31u) { stk[sp] = rc; sp = sp + 1u; }
+                if (lc < n_cnt) && (sp < 31u) { stk[sp] = lc; sp = sp + 1u; }
+            }
+        }
+    }
+    return out;
+}
+
+fn pt_trace_closest(ro: vec3f, rd: vec3f, t_min: f32, t_max_in: f32) -> PtRayHit {
+    if (pt_params.frame_cfg.w & 64u) != 0u {
+        return pt_trace_hwrt_tlas_closest(ro, rd, t_min, t_max_in);
+    }
+    var out = PtRayHit(false, t_max_in, vec3f(0.0), vec3f(0.0, 1.0, 0.0), 0u);
+    let node_cnt = pt_params.screen_dims.w;
+    if node_cnt == 0u {
+        return out;
+    }
+    let inv_rd = pt_safe_inv_dir(rd);
+    var stk: array<u32, 32>;
+    var sp = 0u;
+    stk[0u] = 0u;
+    sp = 1u;
+    loop {
+        if sp == 0u { break; }
+        sp = sp - 1u;
+        let ni = stk[sp];
+        if ni >= node_cnt { continue; }
+        let nd = pt_bvh[ni];
+        if pt_ray_aabb(ro, inv_rd, nd.bmin_left.xyz, nd.bmax_right.xyz, out.t) < 0.0 { continue; }
+        let left_w = bitcast<u32>(nd.bmin_left.w);
+        let right_w = bitcast<u32>(nd.bmax_right.w);
+        if (right_w & GIPT_BVH_LEAF_BIT) != 0u {
+            let cnt = right_w & 0x7fffffffu;
+            for (var ti = 0u; ti < cnt; ti = ti + 1u) {
+                let tri = pt_tris[left_w + ti];
+                let e1 = tri.e1_area.xyz;
+                let e2 = tri.e2_pad.xyz;
+                let pvec = cross(rd, e2);
+                let det = dot(e1, pvec);
+                if abs(det) < 1e-8 { continue; }
+                let inv_det = 1.0 / det;
+                let tvec = ro - tri.v0_mat.xyz;
+                let u = dot(tvec, pvec) * inv_det;
+                if (u < 0.0) || (u > 1.0) { continue; }
+                let qvec = cross(tvec, e1);
+                let v = dot(rd, qvec) * inv_det;
+                if (v < 0.0) || ((u + v) > 1.0) { continue; }
+                let t_hit = dot(e2, qvec) * inv_det;
+                if (t_hit > t_min) && (t_hit < out.t) {
+                    let t_flags = bitcast<u32>(tri.n_flags.w);
+                    var n_hit = tri.n_flags.xyz;
+                    if (dot(n_hit, rd) > 0.0) && ((t_flags & GIPT_TRI_TWO_SIDED) != 0u) {
+                        n_hit = -n_hit;
+                    }
+                    out.hit = true;
+                    out.t = t_hit;
+                    out.pos = ro + (rd * t_hit);
+                    out.norm = n_hit;
+                    out.mat_id = bitcast<u32>(tri.v0_mat.w);
+                }
+            }
+        } else {
+            let lc = left_w;
+            let rc = right_w;
+            let lt = select(-1.0, pt_ray_aabb(ro, inv_rd, pt_bvh[lc].bmin_left.xyz, pt_bvh[lc].bmax_right.xyz, out.t), lc < node_cnt);
+            let rt = select(-1.0, pt_ray_aabb(ro, inv_rd, pt_bvh[rc].bmin_left.xyz, pt_bvh[rc].bmax_right.xyz, out.t), rc < node_cnt);
+            if (lt >= 0.0) && (rt >= 0.0) {
+                if lt <= rt {
+                    if sp < 31u { stk[sp] = rc; sp = sp + 1u; }
+                    if sp < 31u { stk[sp] = lc; sp = sp + 1u; }
+                } else {
+                    if sp < 31u { stk[sp] = lc; sp = sp + 1u; }
+                    if sp < 31u { stk[sp] = rc; sp = sp + 1u; }
+                }
+            } else if lt >= 0.0 {
+                if sp < 31u { stk[sp] = lc; sp = sp + 1u; }
+            } else if rt >= 0.0 {
+                if sp < 31u { stk[sp] = rc; sp = sp + 1u; }
+            }
+        }
+    }
+    return out;
+}
+
+fn pt_trace_occluded(p_from: vec3f, n_from: vec3f, p_to: vec3f) -> bool {
+    let seg = p_to - p_from;
+    let dist = length(seg);
+    if dist <= 3e-3 {
+        return false;
+    }
+    let rd = seg / dist;
+    let ro = p_from + (n_from * 1.5e-3);
+    let t_limit = max(dist - 3e-3, 1e-4);
+    if (pt_params.frame_cfg.w & 64u) != 0u {
+        return pt_trace_hwrt_tlas_closest(ro, rd, 1e-4, t_limit).hit;
+    }
+    let node_cnt = pt_params.screen_dims.w;
+    if node_cnt == 0u { return false; }
+    let inv_rd = pt_safe_inv_dir(rd);
+    var stk: array<u32, 32>;
+    var sp = 0u;
+    stk[0u] = 0u;
+    sp = 1u;
+    loop {
+        if sp == 0u { break; }
+        sp = sp - 1u;
+        let ni = stk[sp];
+        if ni >= node_cnt { continue; }
+        let nd = pt_bvh[ni];
+        if pt_ray_aabb(ro, inv_rd, nd.bmin_left.xyz, nd.bmax_right.xyz, t_limit) < 0.0 { continue; }
+        let left_w = bitcast<u32>(nd.bmin_left.w);
+        let right_w = bitcast<u32>(nd.bmax_right.w);
+        if (right_w & GIPT_BVH_LEAF_BIT) != 0u {
+            let cnt = right_w & 0x7fffffffu;
+            for (var ti = 0u; ti < cnt; ti = ti + 1u) {
+                let tri = pt_tris[left_w + ti];
+                let e1 = tri.e1_area.xyz;
+                let e2 = tri.e2_pad.xyz;
+                let pvec = cross(rd, e2);
+                let det = dot(e1, pvec);
+                if abs(det) < 1e-8 { continue; }
+                let inv_det = 1.0 / det;
+                let tvec = ro - tri.v0_mat.xyz;
+                let u = dot(tvec, pvec) * inv_det;
+                if (u < 0.0) || (u > 1.0) { continue; }
+                let qvec = cross(tvec, e1);
+                let v = dot(rd, qvec) * inv_det;
+                if (v < 0.0) || ((u + v) > 1.0) { continue; }
+                let t_hit = dot(e2, qvec) * inv_det;
+                if (t_hit > 1e-4) && (t_hit < t_limit) { return true; }
+            }
+        } else {
+            if (left_w < node_cnt) && (sp < 31u) { stk[sp] = left_w; sp = sp + 1u; }
+            if (right_w < node_cnt) && (sp < 31u) { stk[sp] = right_w; sp = sp + 1u; }
+        }
+    }
+    return false;
+}
+
+"#

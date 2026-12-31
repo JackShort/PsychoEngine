@@ -1,0 +1,361 @@
+/// `NeuralRadianceCacheStage`: the cache on the graphics card.
+namespace pe_ray_tracing
+
+// ---------------------------------------------------------------------------
+// `pe-gpu-abi` Neural Radiance Cache Stage (0-Leak Resource Lifecycle)
+// ---------------------------------------------------------------------------
+
+/// GPU-accelerated **Neural Radiance Cache (`NeuralRadianceCacheStage`)**:
+/// owns the 8-level multi-resolution spatial hash grid + `32->32->32->3` fused MLP live weights,
+/// EMA inference weights, Adam optimizer moments (`m`, `v`), fixed-point gradient accumulator,
+/// sparse online training record buffer, and cached compute pipelines & bind groups.
+pub struct NeuralRadianceCacheStage {
+    pub cfg: NrcConfig
+    pub infer_module: pe_gpu_abi.ShaderModule
+    pub train_module: pe_gpu_abi.ShaderModule
+    pub infer_pipe: pe_gpu_abi.ComputePipeline
+    pub reset_meta_pipe: pe_gpu_abi.ComputePipeline
+    pub backprop_pipe: pe_gpu_abi.ComputePipeline
+    pub adam_pipe: pe_gpu_abi.ComputePipeline
+
+    pub weights_buf: pe_gpu_abi.Buffer
+    pub ema_weights_buf: pe_gpu_abi.Buffer
+    pub adam_m_buf: pe_gpu_abi.Buffer
+    pub adam_v_buf: pe_gpu_abi.Buffer
+    pub grad_q_buf: pe_gpu_abi.Buffer
+    pub train_meta_buf: pe_gpu_abi.Buffer
+    pub train_records_buf: pe_gpu_abi.Buffer
+    pub infer_params_buf: pe_gpu_abi.Buffer
+    pub train_params_bufs: Vec<pe_gpu_abi.Buffer>
+
+    pub reset_meta_bg: pe_gpu_abi.BindGroup
+    pub backprop_bgs: Vec<pe_gpu_abi.BindGroup>
+    pub adam_bgs: Vec<pe_gpu_abi.BindGroup>
+    pub infer_bg: Option<pe_gpu_abi.BindGroup>
+    pub bound_queries_id: u32
+    pub bound_out_rad_id: u32
+
+    pub frame_index: u32
+    pub adam_steps: u32
+    pub quick_adapt_remaining: u32
+    pub last_train_records: u32
+    pub last_infer_queries: u32
+}
+
+/// Creates a live GPU `NeuralRadianceCacheStage` and uploads deterministic initial weights.
+pub fn NeuralRadianceCacheStage.create(
+    mut k: pe_render.Keeper,
+    cfg_in: NrcConfig,
+) -> NeuralRadianceCacheStage fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let cfg = cfg_in.clone()
+    cfg.max_train_records = std.num.max<u32>(cfg.max_train_records, 64u32)
+    cfg.train_steps_per_frame = std.num.clamp<u32>(cfg.train_steps_per_frame, 1u32, NRC_MAX_STEPS_PER_FRAME)
+
+    let infer_module = k.dev.create_shader_module("nrc_infer", nrc_infer_shader_wgsl())?
+    let train_module = k.dev.create_shader_module("nrc_train", nrc_train_shader_wgsl())?
+    let infer_pipe = k.dev.create_compute_pipeline(0u32, infer_module, "nrc_infer", false)?
+    let reset_meta_pipe = k.dev.create_compute_pipeline(0u32, train_module, "nrc_reset_meta", false)?
+    let backprop_pipe = k.dev.create_compute_pipeline(0u32, train_module, "nrc_train_backprop", false)?
+    let adam_pipe = k.dev.create_compute_pipeline(0u32, train_module, "nrc_adam_step", false)?
+
+    let param_bytes = NRC_TOTAL_PARAMS.to_u64() * 4u64
+    let rec_bytes = cfg.max_train_records.to_u64() * std.GpuLayout.gpu_size<NrcTrainRecordGpu>()
+    let u_bytes = std.GpuLayout.gpu_size<NrcParamsGpu>()
+
+    let weights_buf = k.buffer(.Rest, "nrc weights", param_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let ema_weights_buf = k.buffer(.Rest, "nrc ema weights", param_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let adam_m_buf = k.buffer(.Rest, "nrc adam m", param_bytes, gpu.BUF_STORAGE)?
+    let adam_v_buf = k.buffer(.Rest, "nrc adam v", param_bytes, gpu.BUF_STORAGE)?
+    let grad_q_buf = k.buffer(.Rest, "nrc grad q", param_bytes, gpu.BUF_STORAGE)?
+    let train_meta_buf = k.buffer(.Rest, "nrc train meta", 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let train_records_buf = k.buffer(.Rest, "nrc train records", rec_bytes, gpu.BUF_STORAGE)?
+    let infer_params_buf = k.buffer(.Rest, "nrc infer params", u_bytes, gpu.BUF_UNIFORM)?
+
+    let steps = cfg.train_steps_per_frame
+    let train_params_bufs = Vec.with_capacity<pe_gpu_abi.Buffer>(steps.to_u64())
+    let backprop_bgs = Vec.with_capacity<pe_gpu_abi.BindGroup>(steps.to_u64())
+    let adam_bgs = Vec.with_capacity<pe_gpu_abi.BindGroup>(steps.to_u64())
+
+    for s in 0u32..steps {
+        let ubuf = k.buffer(.Rest, "nrc train params", u_bytes, gpu.BUF_UNIFORM)?
+        let bbg = k.dev.create_bind_group(backprop_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, ubuf),
+            whole(1u32, weights_buf),
+            whole(5u32, grad_q_buf),
+            whole(6u32, train_meta_buf),
+            whole(7u32, train_records_buf),
+        ])?
+        let abg = k.dev.create_bind_group(adam_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, ubuf),
+            whole(1u32, weights_buf),
+            whole(2u32, ema_weights_buf),
+            whole(3u32, adam_m_buf),
+            whole(4u32, adam_v_buf),
+            whole(5u32, grad_q_buf),
+            whole(6u32, train_meta_buf),
+        ])?
+        train_params_bufs.push(ubuf)
+        backprop_bgs.push(bbg)
+        adam_bgs.push(abg)
+    }
+
+    let reset_meta_bg = k.dev.create_bind_group(reset_meta_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(6u32, train_meta_buf),
+    ])?
+
+    let qa_frames = cfg.quick_adapt_frames
+    let stage = NeuralRadianceCacheStage {
+        cfg: move cfg
+        infer_module, train_module
+        infer_pipe, reset_meta_pipe, backprop_pipe, adam_pipe
+        weights_buf, ema_weights_buf, adam_m_buf, adam_v_buf, grad_q_buf
+        train_meta_buf, train_records_buf, infer_params_buf
+        train_params_bufs: move train_params_bufs
+        reset_meta_bg
+        backprop_bgs: move backprop_bgs
+        adam_bgs: move adam_bgs
+        infer_bg: .None
+        bound_queries_id: 0u32
+        bound_out_rad_id: 0u32
+        frame_index: 0u32
+        adam_steps: 0u32
+        quick_adapt_remaining: qa_frames
+        last_train_records: 0u32
+        last_infer_queries: 0u32
+    }
+    stage.reset_weights(mut k.dev)?
+    move stage
+}
+
+priv fn nrc_f32s_to_bytes(src: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len() * 4u64)
+    for i in 0u64..src.len() {
+        let bits = std.f32.to_bits(src[i])
+        out.push((bits & 0xffu32).to_u8())
+        out.push(((bits >> 8u32) & 0xffu32).to_u8())
+        out.push(((bits >> 16u32) & 0xffu32).to_u8())
+        out.push(((bits >> 24u32) & 0xffu32).to_u8())
+    }
+    move out
+}
+
+priv fn nrc_u32s_to_bytes(src: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len() * 4u64)
+    for i in 0u64..src.len() {
+        let bits = src[i]
+        out.push((bits & 0xffu32).to_u8())
+        out.push(((bits >> 8u32) & 0xffu32).to_u8())
+        out.push(((bits >> 16u32) & 0xffu32).to_u8())
+        out.push(((bits >> 24u32) & 0xffu32).to_u8())
+    }
+    move out
+}
+
+/// Resets live + EMA weights, zeros Adam moments and gradient accumulators, and activates
+/// higher-LR quick-adapt warmup (use on camera teleport or sudden lighting/scene cut).
+pub fn NeuralRadianceCacheStage.reset_weights(
+    mut s: NeuralRadianceCacheStage,
+    mut d: pe_gpu_abi.GpuDevice,
+) fails { pe_gpu_abi.AbiError } {
+    let init_w = nrc_build_initial_weights(s.cfg.seed)
+    let wb = nrc_f32s_to_bytes(init_w.view_of())
+    let zb = Vec.filled<u8>(NRC_TOTAL_PARAMS.to_u64() * 4u64, 0u8)
+    let mb = Vec.filled<u8>(16u64, 0u8)
+
+    d.queue_write_buffer(s.weights_buf, 0u32, wb.view_of())?
+    d.queue_write_buffer(s.ema_weights_buf, 0u32, wb.view_of())?
+    d.queue_write_buffer(s.adam_m_buf, 0u32, zb.view_of())?
+    d.queue_write_buffer(s.adam_v_buf, 0u32, zb.view_of())?
+    d.queue_write_buffer(s.grad_q_buf, 0u32, zb.view_of())?
+    d.queue_write_buffer(s.train_meta_buf, 0u32, mb.view_of())?
+    s.adam_steps = 0u32
+    s.quick_adapt_remaining = s.cfg.quick_adapt_frames
+}
+
+/// Boosts learning rate & lowers EMA decay for `frames` frames without wiping learned weights
+/// (fast response to dynamic sun/light changes).
+pub fn NeuralRadianceCacheStage.trigger_quick_adapt(mut s: NeuralRadianceCacheStage, frames: u32) {
+    s.quick_adapt_remaining = std.num.max<u32>(s.quick_adapt_remaining, frames)
+}
+
+/// Uploads CPU-built training records into `s.train_records_buf` and returns uploaded count.
+pub fn NeuralRadianceCacheStage.upload_train_records(
+    mut s: NeuralRadianceCacheStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    records: [NrcTrainRecordGpu],
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    let n = std.num.min<u64>(records.len(), s.cfg.max_train_records.to_u64())
+    if n > 0u64 {
+        let rb = std.pod.slice_to_bytes<NrcTrainRecordGpu>(records[0u64..n])
+        d.queue_write_buffer(s.train_records_buf, 0u32, rb.view_of())?
+    }
+    let meta: [u32; 4] = [n.to_u32(), 0u32, 0u32, 0u32]
+    let mb = nrc_u32s_to_bytes(meta)
+    d.queue_write_buffer(s.train_meta_buf, 0u32, mb.view_of())?
+    s.last_train_records = n.to_u32()
+    n.to_u32()
+}
+
+/// Encodes the 1-thread `nrc_reset_meta` pass before GPU suffix collection writes records.
+pub fn NeuralRadianceCacheStage.record_reset_meta(
+    s: view NeuralRadianceCacheStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    enc.begin_wide_compute("nrc_reset_meta", .None)
+    enc.set_compute_pipeline(s.reset_meta_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.reset_meta_bg, [])
+    enc.dispatch_workgroups(1u32, 1u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Encodes `cfg.train_steps_per_frame` strided mini-batch backprop + bias-corrected Adam + EMA
+/// compute passes for the current frame.
+pub fn NeuralRadianceCacheStage.record_train_step(
+    mut s: NeuralRadianceCacheStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    opts: NrcTrainStepOpts,
+) fails { pe_gpu_abi.AbiError } {
+    let steps = s.train_params_bufs.len().to_u32()
+    if steps == 0u32 { return }
+    let max_recs = if opts.use_gpu_counter {
+        if opts.record_count > 0u32 { std.num.min<u32>(opts.record_count, s.cfg.max_train_records) } else { s.cfg.max_train_records }
+    } else {
+        std.num.min<u32>(opts.record_count, s.cfg.max_train_records)
+    }
+    if max_recs == 0u32 { return }
+
+    let base_flags = (if s.cfg.use_relative_l2 { NRC_FLAG_RELATIVE_L2 } else { 0u32 })
+        | (if opts.use_gpu_counter { NRC_FLAG_USE_GPU_COUNTER } else { 0u32 })
+        | (if s.quick_adapt_remaining > 0u32 { NRC_FLAG_QUICK_ADAPT } else { 0u32 })
+
+    let per_step_cap = (max_recs + steps - 1u32) / steps
+    let bp_wg = (per_step_cap + 31u32) / 32u32
+    let adam_wg = (NRC_TOTAL_PARAMS + 255u32) / 256u32
+
+    for st in 0u32..steps {
+        s.adam_steps += 1u32
+        let p = nrc_make_params(
+            s.cfg,
+            max_recs,
+            st,
+            steps,
+            s.adam_steps,
+            s.frame_index,
+            base_flags,
+        )
+        let pb = std.pod.to_bytes<NrcParamsGpu>(p)
+        d.queue_write_buffer(s.train_params_bufs[st.to_u64()], 0u32, pb.view_of())?
+
+        enc.begin_wide_compute("nrc_train_backprop", .None)
+        enc.set_compute_pipeline(s.backprop_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.backprop_bgs[st.to_u64()], [])
+        enc.dispatch_workgroups(bp_wg, 1u32, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_wide_compute("nrc_adam_step", .None)
+        enc.set_compute_pipeline(s.adam_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.adam_bgs[st.to_u64()], [])
+        enc.dispatch_workgroups(adam_wg, 1u32, 1u32)
+        enc.end_compute_pass()
+    }
+
+    s.last_train_records = max_recs
+    s.frame_index += 1u32
+    if s.quick_adapt_remaining > 0u32 {
+        s.quick_adapt_remaining -= 1u32
+    }
+}
+
+/// Encodes batched GPU NRC inference (`nrc_infer`) reading EMA weights and writing HDR linear
+/// RGB (`vec4f(rgb, valid)`) into `out_radiance_buf`.
+pub fn NeuralRadianceCacheStage.record_infer_batch(
+    mut s: NeuralRadianceCacheStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    queries_buf: pe_gpu_abi.Buffer,
+    out_radiance_buf: pe_gpu_abi.Buffer,
+    query_count: u32,
+) fails { pe_gpu_abi.AbiError } {
+    if query_count == 0u32 { return }
+    if s.infer_bg is .None
+        || s.bound_queries_id != queries_buf.id
+        || s.bound_out_rad_id != out_radiance_buf.id
+    {
+        if s.infer_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
+        s.infer_bg = .Some(k.dev.create_bind_group(s.infer_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, s.infer_params_buf),
+            whole(1u32, s.ema_weights_buf),
+            whole(2u32, queries_buf),
+            whole(3u32, out_radiance_buf),
+        ])?)
+        s.bound_queries_id = queries_buf.id
+        s.bound_out_rad_id = out_radiance_buf.id
+    }
+    let p = nrc_make_params(s.cfg, query_count, 0u32, 1u32, std.num.max<u32>(s.adam_steps, 1u32), s.frame_index, 0u32)
+    let pb = std.pod.to_bytes<NrcParamsGpu>(p)
+    k.dev.queue_write_buffer(s.infer_params_buf, 0u32, pb.view_of())?
+    if s.infer_bg is .Some(bg) {
+        enc.begin_wide_compute("nrc_infer", .None)
+        enc.set_compute_pipeline(s.infer_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+        enc.dispatch_workgroups((query_count + 63u32) / 64u32, 1u32, 1u32)
+        enc.end_compute_pass()
+    }
+    s.last_infer_queries = query_count
+}
+
+/// Returns `true` once at least one online Adam training step has updated live weights since init/reset.
+pub fn NeuralRadianceCacheStage.is_warmed(s: view NeuralRadianceCacheStage) -> bool {
+    s.adam_steps > 0u32
+}
+
+/// Returns current NRC telemetry snapshot.
+pub fn NeuralRadianceCacheStage.stats(s: view NeuralRadianceCacheStage) -> NrcStats {
+    NrcStats {
+        enabled: true
+        frame_index: s.frame_index
+        adam_steps: s.adam_steps
+        quick_adapt_remaining: s.quick_adapt_remaining
+        last_train_records: s.last_train_records
+        last_infer_queries: s.last_infer_queries
+        total_params: NRC_TOTAL_PARAMS
+        mlp_params: NRC_MLP_ACTIVE
+        hash_params: NRC_HASH_TOTAL_FLOATS
+        hash_levels: NRC_HASH_LEVELS
+        hash_table_size: NRC_HASH_TABLE_SIZE
+        train_steps_per_frame: s.train_params_bufs.len().to_u32()
+    }
+}
+
+/// Releases EVERY GPU buffer, shader module, compute pipeline, and bind group with 0 leaked leases.
+pub fn NeuralRadianceCacheStage.leave(s: NeuralRadianceCacheStage, mut k: pe_render.Keeper) {
+    k.release_buffer(.Rest, s.weights_buf)
+    k.release_buffer(.Rest, s.ema_weights_buf)
+    k.release_buffer(.Rest, s.adam_m_buf)
+    k.release_buffer(.Rest, s.adam_v_buf)
+    k.release_buffer(.Rest, s.grad_q_buf)
+    k.release_buffer(.Rest, s.train_meta_buf)
+    k.release_buffer(.Rest, s.train_records_buf)
+    k.release_buffer(.Rest, s.infer_params_buf)
+    for i in 0u64..s.train_params_bufs.len() {
+        k.release_buffer(.Rest, s.train_params_bufs[i])
+    }
+    let leases = Vec.with_capacity<gpu.ResourceId>(12u64 + s.backprop_bgs.len() + s.adam_bgs.len())
+    leases.push(s.infer_module.lease)
+    leases.push(s.train_module.lease)
+    leases.push(s.infer_pipe.lease)
+    leases.push(s.reset_meta_pipe.lease)
+    leases.push(s.backprop_pipe.lease)
+    leases.push(s.adam_pipe.lease)
+    leases.push(s.reset_meta_bg.lease)
+    for i in 0u64..s.backprop_bgs.len() { leases.push(s.backprop_bgs[i].lease) }
+    for i in 0u64..s.adam_bgs.len() { leases.push(s.adam_bgs[i].lease) }
+    if s.infer_bg is .Some(bg) { leases.push(bg.lease) }
+    k.let_go(leases.view_of())
+}
+
+/// Alias matching `pe_render` teardown convention (`give_back` == `leave`).
+pub fn NeuralRadianceCacheStage.give_back(s: NeuralRadianceCacheStage, mut k: pe_render.Keeper) {
+    s.leave(mut k)
+}

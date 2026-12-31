@@ -1,0 +1,579 @@
+/// Growing a population, and the requests to the cooker.
+namespace pe_vegetation
+
+priv fn population_process(
+    doc: std.json.Value,
+    catalog: std.json.Value,
+    method: str,
+    args: std.json.Value,
+) -> CookProcessResult fails { VegError } {
+    cook_ensure(method != "sample", "sample", "requires a species recipe")?
+    if method == "compile" {
+        cook_fields(args, "args", ["source"])?
+    }
+    let pop_fields: [str; 21] = [
+        "id", "biome", "seed", "bounds", "cellM", "density", "book", "rules",
+        "blend", "roads", "streams", "landmarks", "reverseCells", "soil", "sunlight",
+        "region", "exclusions", "masks", "overrides", "propagation", "candidateLimit",
+    ]
+    cook_fields(doc, "source", pop_fields)?
+
+    let id = cook_key(jget(doc, "id").unwrap_or(jnull()), "id")?
+    let seed = cook_integer(jget(doc, "seed").unwrap_or(jnull()), "seed", 0u64, 4_294_967_295u64)?
+    let bounds = cook_vector(jget(doc, "bounds").unwrap_or(jnull()), "bounds", 4u64, -1.0e5, 1.0e5)?
+    let cell = cook_number(jget(doc, "cellM").unwrap_or(jf64(40.0)), "cellM", 0.01, 1.0e5)?
+    let density = cook_number(jget(doc, "density").unwrap_or(jf64(1.0)), "density", 0.0, 1.0e3)?
+    if jget(doc, "soil") is .Some(v) { let _ = cook_number(v, "soil", 0.0, 1.0)? }
+    if jget(doc, "sunlight") is .Some(v) { let _ = cook_number(v, "sunlight", 0.0, 1.0)? }
+    if jget(doc, "rules") is .Some(r) { pop_rules(r)? }
+    pop_paths(doc, "roads")?
+    pop_paths(doc, "streams")?
+
+    let dx_b = bounds[2u64] - bounds[0u64]
+    let dz_b = bounds[3u64] - bounds[1u64]
+    cook_ensure(dx_b > 0.0 && dz_b > 0.0, "bounds", "expected ordered [x0,z0,x1,z1] spanning 1..16384 cells")?
+    let nx = std.f64.ceil(dx_b / cell).to_u64()
+    let nz = std.f64.ceil(dz_b / cell).to_u64()
+    let cell_total = nx.saturating_mul(nz)
+    cook_ensure(cell_total >= 1u64 && cell_total <= 16_384u64, "bounds", "expected ordered [x0,z0,x1,z1] spanning 1..16384 cells")?
+
+    let communities = Vec.new<str>()
+    communities.push(cook_key(jget(doc, "biome").unwrap_or(jnull()), "biome")?)
+    if jget(doc, "blend") is .Some(blend) {
+        cook_fields(blend, "blend", ["axis", "atM", "widthM", "neighbour"])?
+        communities.push(cook_key(jget(blend, "neighbour").unwrap_or(jnull()), "blend.neighbour")?)
+        let axis_ok = match jget(blend, "axis") { .Some(.Str { value }) => value == "x" || value == "z", _ => false }
+        cook_ensure(axis_ok, "blend.axis", "expected x or z")?
+        let _ = cook_number(jget(blend, "atM").unwrap_or(jnull()), "blend.atM", -1.0e5, 1.0e5)?
+        let _ = cook_number(jget(blend, "widthM").unwrap_or(jnull()), "blend.widthM", 0.01, 1.0e5)?
+    }
+
+    let bk = match jget(doc, "book") { .Some(b) => move b, .None => jclone(catalog) }
+    cook_fields(bk, "book", ["version", "layers", "biomes"])?
+    let bver = jget(bk, "version").unwrap_or(jnull())
+    cook_ensure(bver.as_u64() == .Some(1u64), "book.version", "expected biome book 1")?
+
+    let book_layers = jget(bk, "layers").unwrap_or(jobj_empty())
+    let book_biomes = jget(bk, "biomes").unwrap_or(jobj_empty())
+
+    let names = pe_codec.SortedMap.new<bool>()
+    let layers = Vec.new<PopLayerEntry>()
+    let labels = pe_codec.SortedMap.new<bool>()
+
+    for cj in 0u64..communities.len() {
+        let cname = communities[cj]
+        let rows_v = jget(book_biomes, cname).unwrap_or(jnull())
+        let _ = cook_array_len(rows_v, "book.biomes", 1u64, 12u64)?
+        if rows_v is .List { items } {
+            for si in 0u64..items.len() {
+                let spec = items[si]
+                let label = cook_key(jget(spec, "layer").unwrap_or(jnull()), "layer")?
+                let lkey = "${cj}:${label}"
+                cook_ensure(!labels.contains(lkey), "layer", "duplicate layer would reuse placement IDs")?
+                let _ = labels.insert(move lkey, true)
+                let base_layer = jget(book_layers, label).unwrap_or(jnull())
+                cook_check_object(base_layer, "book.layers")?
+                let merged = jclone(base_layer)
+                cook_check_object(spec, "layer")?
+                if spec is .Object { keys: sk, values: sv } {
+                    let sn = if sk.len() < sv.len() { sk.len() } else { sv.len() }
+                    for k in 0u64..sn {
+                        jset(mut merged, sk[k], jclone(sv[k]))
+                    }
+                }
+                pop_check_layer(merged)?
+                if jget(merged, "species") is .Some(.Object { keys: spk, .. }) {
+                    for k in 0u64..spk.len() {
+                        let _ = names.insert(spk[k].clone(), true)
+                    }
+                }
+                let dha = jget(merged, "densityHa").unwrap_or(jnull()).as_f64().unwrap_or(0.0)
+                let clu = jget(merged, "cluster").unwrap_or(ju64(1u64)).as_u64().unwrap_or(1u64)
+                layers.push(PopLayerEntry { community: cj, label: label.clone(), density_ha: dha, cluster: clu })
+            }
+        }
+    }
+
+    let site = pop_sites(doc)?
+    let unmatched = pop_overrides(doc)?
+    let edits = unmatched.len()
+    let limit = cook_integer(
+        jget(doc, "candidateLimit").unwrap_or(ju64(4200u64)),
+        "candidateLimit",
+        1u64,
+        SAFE_MAX_U32.to_u64(),
+    )?
+    let (spread_steps, spread_chance) = pop_propagation(doc)?
+    let propagated: u64 = 0u64
+    let landmarks = pe_codec.SortedMap.new<bool>()
+
+    if jget(doc, "landmarks") is .Some(lrows) {
+        let _ = cook_array_len(lrows, "landmarks", 0u64, SAFE_MAX_COUNT)?
+        if lrows is .List { items } {
+            for i in 0u64..items.len() {
+                let row = items[i]
+                cook_fields(row, "landmark", ["at", "key", "species", "layer", "scale", "age", "yaw"])?
+                let lkey = cook_key(jget(row, "key").unwrap_or(jnull()), "landmark.key")?
+                cook_ensure(!landmarks.contains(lkey), "landmark.key", "duplicate stable key")?
+                let _ = landmarks.insert(lkey.clone(), true)
+                let label = cook_key(jget(row, "layer").unwrap_or(jnull()), "landmark.layer")?
+                let match_comm: i64 = -1i64
+                for li in 0u64..layers.len() {
+                    if layers[li].label == label {
+                        match_comm = layers[li].community.to_i64()
+                        break
+                    }
+                }
+                cook_ensure(match_comm >= 0i64, "landmark.layer", "missing layer")?
+                let mc = match_comm.to_u64()
+                if label == "canopy" && spread_steps > 0u64 && labels.contains("${mc}:understory") {
+                    propagated += pop_descendants("${id}/landmark/${lkey}", seed, spread_steps, spread_chance)
+                }
+                let _ = cook_vector(jget(row, "at").unwrap_or(jnull()), "landmark.at", 2u64, -1.0e5, 1.0e5)?
+                if jget(row, "age") is .Some(v) { let _ = cook_number(v, "landmark.age", 0.0, 1.0)? }
+                if jget(row, "scale") is .Some(v) { let _ = cook_number(v, "landmark.scale", 0.001, 1000.0)? }
+                if jget(row, "yaw") is .Some(v) { let _ = cook_number(v, "landmark.yaw", -360.0, 360.0)? }
+                let sp_id = cook_key(jget(row, "species").unwrap_or(jnull()), "landmark.species")?
+                let _ = names.insert(move sp_id, true)
+            }
+        }
+    }
+
+    let cells = Vec.with_capacity<[u64; 2]>(nx * nz)
+    for x in 0u64..nx {
+        for z in 0u64..nz {
+            cells.push([x, z])
+        }
+    }
+    if jget(doc, "reverseCells") is .Some(rv) {
+        match rv {
+            .Bool { value } => {
+                if value {
+                    let lo: u64 = 0u64
+                    let hi = cells.len()
+                    while lo + 1u64 < hi {
+                        cells.swap(lo, hi - 1u64)
+                        lo += 1u64
+                        hi -= 1u64
+                    }
+                }
+            }
+            _ => fail cook_fail("reverseCells", "expected a boolean")
+        }
+    }
+
+    let doc_overrides = jget(doc, "overrides").unwrap_or(jobj_empty())
+    let centres: u64 = 0u64
+    let candidates: u64 = landmarks.len()
+    let work = Vec.new<PopWorkItem>()
+    let totals = Vec.filled<u64>(layers.len(), 0u64)
+
+    for ci in 0u64..cells.len() {
+        let ix = cells[ci][0u64]
+        let iz = cells[ci][1u64]
+        let x = bounds[0u64] + ix.to_f64() * cell
+        let z = bounds[1u64] + iz.to_f64() * cell
+        let mx = if x + cell < bounds[2u64] { x + cell } else { bounds[2u64] }
+        let mz = if z + cell < bounds[3u64] { z + cell } else { bounds[3u64] }
+        let area = (mx - x) * (mz - z)
+
+        for li in 0u64..layers.len() {
+            let le = layers[li]
+            let comm = le.community
+            let lbl = le.label
+            let cell_key = "${id}/${ix}.${iz}/${comm}/${lbl}"
+            let wanted = pop_count(area * le.density_ha * density / 1.0e4, cell_key)
+            if wanted == 0u64 { continue }
+            cook_ensure(wanted <= limit, cell_key, "placement count exceeds limit in this cell and layer")?
+            let n = (wanted + le.cluster - 1u64) / le.cluster
+            candidates += wanted
+            cook_ensure(candidates <= limit, "candidates", "exceeds candidateLimit including landmarks, reduce density or bounds")?
+
+            let seeds = lbl == "canopy" && spread_steps > 0u64 && labels.contains("${comm}:understory")
+            if seeds || !unmatched.is_empty() {
+                for slot in 0u64..wanted {
+                    let uid = "${cell_key}/${slot}"
+                    let had = unmatched.remove(uid) is .Some(_)
+                    let is_rem = if had {
+                        match jget(jget(doc_overrides, uid).unwrap_or(jobj_empty()), "remove") {
+                            .Some(.Bool { value }) => value
+                            _ => false
+                        }
+                    } else { false }
+                    if seeds && !is_rem {
+                        propagated += pop_descendants(uid, seed, spread_steps, spread_chance)
+                    }
+                }
+            }
+            centres += n
+            totals[li] = totals[li] + wanted
+
+            let st_o = JObj.new()
+            st_o.put("seed", ju64(seed))
+            let hex_s = u32_to_lower_hex(cook_hash_utf16(cell_key))
+            st_o.put("stream", jstr("v${hex_s}"))
+            let item_o = JObj.new()
+            item_o.put("state", st_o.build())
+            item_o.put("bounds", jvec4_f64([x, z, mx, mz]))
+            item_o.put("count", ju64(n))
+            item_o.put("attempts", ju32(1u32))
+
+            let info_o = JObj.new()
+            info_o.put("key", jstr(cell_key))
+            info_o.put("layerIndex", ju64(li))
+            info_o.put("cluster", ju64(le.cluster))
+            info_o.put("wanted", ju64(wanted))
+
+            work.push(PopWorkItem { item: item_o.build(), info: info_o.build(), centres: n })
+        }
+    }
+
+    candidates += propagated
+    cook_ensure(candidates <= limit, "candidates", "exceeds candidateLimit including landmarks and descendants")?
+
+    let batches = Vec.new<std.json.Value>()
+    let start: u64 = 0u64
+    while start < work.len() {
+        let n: u64 = 0u64
+        let items = Vec.new<std.json.Value>()
+        let records = Vec.new<std.json.Value>()
+        while start < work.len() && items.len() < 64u64 && (items.is_empty() || n + work[start].centres <= 2048u64) {
+            items.push(jclone(work[start].item))
+            records.push(jclone(work[start].info))
+            n += work[start].centres
+            start += 1u64
+        }
+        let slice_o = JObj.new()
+        slice_o.put("offset", ju32(0u32))
+        slice_o.put("limit", ju64(n))
+        let args_o = JObj.new()
+        args_o.put("items", jlist(move items))
+        args_o.put("slice", slice_o.build())
+        let batch_o = JObj.new()
+        batch_o.put("args", args_o.build())
+        batch_o.put("records", jlist(move records))
+        batches.push(batch_o.build())
+    }
+
+    let req_names = names.keys_cloned()
+    let totals_json = Vec.with_capacity<std.json.Value>(totals.len())
+    for i in 0u64..totals.len() { totals_json.push(ju64(totals[i])) }
+    let unmatched_keys = unmatched.keys_cloned()
+    let unm_preview = Vec.new<std.json.Value>()
+    let unm_lim = if unmatched_keys.len() < 32u64 { unmatched_keys.len() } else { 32u64 }
+    for i in 0u64..unm_lim { unm_preview.push(jstr(unmatched_keys[i])) }
+
+    let rep = JObj.new()
+    rep.put("kind", jstr("population"))
+    rep.put("id", jstr(id))
+    rep.put("communities", jstr_list(communities.view_of()))
+    rep.put("requiredSpecies", jstr_list(req_names.view_of()))
+    rep.put("cells", ju64(cells.len()))
+    rep.put("layers", ju64(layers.len()))
+    rep.put("candidates", ju64(candidates))
+    rep.put("byLayer", jlist(move totals_json))
+    rep.put("landmarks", ju64(landmarks.len()))
+    rep.put("propagated", ju64(propagated))
+    rep.put("candidateLimit", ju64(limit))
+    rep.put("siteInputs", move site)
+    rep.put("overrideEdits", ju64(edits))
+    rep.put("unmatchedCount", ju64(unmatched.len()))
+    rep.put("unmatched", jlist(move unm_preview))
+    rep.put("scatterCentres", ju64(centres))
+    rep.put("batches", ju64(batches.len()))
+    rep.put("readyFor", jstr(if unmatched.is_empty() { "vegetation.compile" } else { "review unmatched overrides" }))
+    rep.put("scope", jstr("Counts include landmarks and propagated children. byLayer counts base scatter only. Terrain, competition and exclusions run in the planner."))
+    let report = rep.build()
+
+    if method == "compile" {
+        let lorder = Vec.with_capacity<std.json.Value>(layers.len())
+        for i in 0u64..layers.len() {
+            let pair_v = Vec.with_capacity<std.json.Value>(2u64)
+            pair_v.push(ju64(layers[i].community))
+            pair_v.push(jstr(layers[i].label))
+            lorder.push(jlist(move pair_v))
+        }
+        let sc_o = JObj.new()
+        sc_o.put("operation", jstr("geometry.scatter"))
+        sc_o.put("batches", jlist(move batches))
+        sc_o.put("layerOrder", jlist(move lorder))
+
+        let raw_slope = jget(jget(doc, "rules").unwrap_or(jobj_empty()), "maxSlopeDeg").unwrap_or(jf64(36.0)).as_f64().unwrap_or(36.0)
+        let max_slope = if raw_slope < 0.0 { 0.0 } else if raw_slope > 89.0 { 89.0 } else { raw_slope }
+        let dens_clamped = if density < 4.0 { density } else { 4.0 }
+        let stand_o = JObj.new()
+        stand_o.put("id", jstr(id))
+        stand_o.put("biome", jstr(communities[0u64]))
+        stand_o.put("bounds", jvec4_f64([bounds[0u64], bounds[1u64], bounds[2u64], bounds[3u64]]))
+        stand_o.put("seed", ju64(seed))
+        stand_o.put("density", jf64(dens_clamped))
+        stand_o.put("maxSlopeDeg", jf64(max_slope))
+        let st_list = Vec.with_capacity<std.json.Value>(1u64)
+        st_list.push(stand_o.build())
+        let cfg_o = JObj.new()
+        cfg_o.put("seed", ju64(seed))
+        cfg_o.put("stands", jlist(move st_list))
+
+        return CookProcessResult {
+            report: move report
+            product_key: .Some("scatter")
+            product_val: .Some(sc_o.build())
+            plugin_cfg: .Some(cfg_o.build())
+        }
+    }
+
+    CookProcessResult {
+        report: move report
+        product_key: .None
+        product_val: .None
+        plugin_cfg: .None
+    }
+}
+
+priv fn cook_tools_metadata() -> std.json.Value {
+    let tools = JObj.new()
+
+    let t_desc = JObj.new()
+    t_desc.put("description", jstr("List built-in species and biomes, units, limits, source shapes and tool examples. Filter species by habitat, form or mature height range in metres."))
+    let d_ex = JObj.new()
+    d_ex.put("habitat", jstr("woodland"))
+    let d_hm = Vec.with_capacity<std.json.Value>(2u64)
+    d_hm.push(ju32(5u32))
+    d_hm.push(ju32(22u32))
+    d_ex.put("heightM", jlist(move d_hm))
+    t_desc.put("example", d_ex.build())
+    tools.put("describe", t_desc.build())
+
+    let t_create = JObj.new()
+    t_create.put("description", jstr("Create a directly usable species recipe or population configuration from a preset. Optionally merge patch fields."))
+    let c_ex = JObj.new()
+    c_ex.put("preset", jstr("valley-oak"))
+    t_create.put("example", c_ex.build())
+    tools.put("create", t_create.build())
+
+    let t_edit = JObj.new()
+    t_edit.put("description", jstr("Supply one source document. Merge patch objects and replace arrays. A layer patch changes only the named layer in the active biome. Set a candidate ID under patch.overrides to a move, removal or null."))
+    let e_ex = JObj.new()
+    let e_patch = JObj.new()
+    e_patch.put("seed", ju32(1710u32))
+    e_ex.put("patch", e_patch.build())
+    t_edit.put("example", e_ex.build())
+    tools.put("edit", t_edit.build())
+
+    let t_val = JObj.new()
+    t_val.put("description", jstr("Check one source against the recipe, guest profile or population limits. Return the normalized document digest and dependency summary with exact propagated counts, site inputs and up to 32 unmatched IDs."))
+    t_val.put("example", jobj_empty())
+    tools.put("validate", t_val.build())
+
+    let t_cmp = JObj.new()
+    t_cmp.put("description", jstr("Compile one species to a methods.species argument object, or one population to geometry.scatter batches and ordered metadata plus a pluginConfig. Slot is >= 1, species ID 5\u{2013}4294967295, guild 1\u{2013}4."))
+    t_cmp.put("example", jobj_empty())
+    tools.put("compile", t_cmp.build())
+
+    let t_smp = JObj.new()
+    t_smp.put("description", jstr("Supply a species source. Sample the same seeded form inputs as vegetation.generate and the seasonal response at normalized ages, days of year and a fixed health."))
+    let s_ex = JObj.new()
+    s_ex.put("variant", ju32(0u32))
+    let s_ages = Vec.with_capacity<std.json.Value>(3u64)
+    s_ages.push(jf64(0.2))
+    s_ages.push(jf64(0.5))
+    s_ages.push(ju32(1u32))
+    s_ex.put("ages", jlist(move s_ages))
+    let s_days = Vec.with_capacity<std.json.Value>(4u64)
+    s_days.push(ju32(15u32))
+    s_days.push(ju32(95u32))
+    s_days.push(ju32(180u32))
+    s_days.push(ju32(285u32))
+    s_ex.put("days", jlist(move s_days))
+    t_smp.put("example", s_ex.build())
+    tools.put("sample", t_smp.build())
+
+    tools.build()
+}
+
+/// Public entry point for all 6 vegetation cooker operations (`describe`, `create`,
+/// `edit`, `validate`, `compile`, `sample`), matching `author.rs::cook_handle` 1:1.
+pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { VegError } {
+    let catalog = parse_json_str(PRESET_SPECIES_JSON)?
+    let landscape = parse_json_str(PRESET_BIOMES_JSON)?
+
+    if method == "describe" {
+        cook_fields(args, "args", ["form", "habitat", "heightM"])?
+        // Preserve exact catalog biome order (`woodland, pine, jungle, meadow, wetland, steppe, verge, alien`)!
+        let biome_names = Vec.new<str>()
+        if jget(landscape, "biomes") is .Some(.Object { keys, .. }) {
+            for i in 0u64..keys.len() { biome_names.push(keys[i].clone()) }
+        }
+        let units = JObj.new()
+        units.put("heightM", jstr("metres"))
+        units.put("densityHa", jstr("candidates per hectare"))
+        units.put("angles", jstr("degrees"))
+        units.put("days", jstr("0..364"))
+        units.put("ages", jstr("0..1"))
+
+        let src_o = JObj.new()
+        src_o.put("species", jstr("Resolved recipe for vegetation.compile, and for the function vegetation.generate of the library examples/lib/plants.psy"))
+        src_o.put("population", jstr("Configuration for vegetation.compile, with named biomes from presets/biomes.json"))
+
+        let examples = JObj.new()
+        let ex_biome = JObj.new()
+        ex_biome.put("preset", jstr("woodland"))
+        let ex_b_patch = JObj.new()
+        let ex_bounds = Vec.with_capacity<std.json.Value>(4u64)
+        ex_bounds.push(ji32(-28i32)); ex_bounds.push(ji32(-34i32)); ex_bounds.push(ji32(28i32)); ex_bounds.push(ji32(20i32))
+        ex_b_patch.put("bounds", jlist(move ex_bounds))
+        ex_b_patch.put("cellM", ju32(28u32))
+        ex_biome.put("patch", ex_b_patch.build())
+        let ex_b_layer = JObj.new()
+        ex_b_layer.put("name", jstr("cover"))
+        let ex_b_fields = JObj.new()
+        ex_b_fields.put("densityHa", ju32(2250u32))
+        ex_b_layer.put("fields", ex_b_fields.build())
+        ex_biome.put("layer", ex_b_layer.build())
+        examples.put("biome", ex_biome.build())
+
+        let ex_sites = JObj.new()
+        let ex_s_patch = JObj.new()
+        let ex_mask = JObj.new()
+        ex_mask.put("kind", jstr("sunlight"))
+        let ex_mbounds = Vec.with_capacity<std.json.Value>(4u64)
+        ex_mbounds.push(ju32(0u32)); ex_mbounds.push(ju32(1u32)); ex_mbounds.push(ju32(8u32)); ex_mbounds.push(ju32(9u32))
+        ex_mask.put("bounds", jlist(move ex_mbounds))
+        ex_mask.put("value", jf64(0.25))
+        let ex_masks = Vec.with_capacity<std.json.Value>(1u64)
+        ex_masks.push(ex_mask.build())
+        ex_s_patch.put("masks", jlist(move ex_masks))
+        let ex_prop = JObj.new()
+        ex_prop.put("steps", ju32(2u32))
+        ex_prop.put("radiusM", ju32(6u32))
+        ex_s_patch.put("propagation", ex_prop.build())
+        ex_sites.put("patch", ex_s_patch.build())
+        examples.put("sites", ex_sites.build())
+
+        let ex_traits = JObj.new()
+        ex_traits.put("slot", ju32(1u32))
+        ex_traits.put("species", ju32(101u32))
+        ex_traits.put("guild", ju32(1u32))
+        examples.put("traits", ex_traits.build())
+
+        let lim = JObj.new()
+        lim.put("documentBytes", ju64(COOK_DOC_MAX))
+        lim.put("cells", ju32(16_384u32))
+        lim.put("candidates", ju32(SAFE_MAX_U32))
+        lim.put("defaultCandidateLimit", ju32(4200u32))
+        lim.put("scatterCentresPerBatch", ju32(2048u32))
+        lim.put("samples", ju32(32u32))
+        lim.put("masks", ju64(SAFE_MAX_COUNT))
+        lim.put("maskGridSide", ju32(128u32))
+        lim.put("holes", ju64(SAFE_MAX_COUNT))
+        lim.put("exclusions", ju64(SAFE_MAX_COUNT))
+        lim.put("propagationSteps", ju32(3u32))
+        lim.put("unmatchedPreview", ju32(32u32))
+
+        let o = JObj.new()
+        o.put("version", ju32(1u32))
+        o.put("tools", cook_tools_metadata())
+        o.put("species", species_search(catalog, args)?)
+        o.put("biomes", jstr_list(biome_names.view_of()))
+        o.put("units", units.build())
+        o.put("source", src_o.build())
+        o.put("examples", examples.build())
+        o.put("limits", lim.build())
+        let guilds: [str; 4] = ["1 deciduous", "2 conifer", "3 meadow", "4 marsh"]
+        o.put("guilds", jstr_list(guilds))
+        o.put("runtimeBinding", jbool(false))
+        return o.build()
+    } else if method == "create" {
+        cook_fields(args, "args", ["preset", "patch", "layer"])?
+    } else if method == "edit" {
+        cook_fields(args, "args", ["source", "patch", "layer"])?
+    } else if method == "validate" {
+        cook_fields(args, "args", ["source"])?
+    } else if method == "compile" {
+        cook_fields(args, "args", ["source", "slot", "species", "guild"])?
+    } else if method == "sample" {
+        cook_fields(args, "args", ["source", "variant", "ages", "days", "health"])?
+    } else {
+        fail cook_fail("method", "unknown operation")
+    }
+
+    let doc = if method == "create" {
+        let preset = cook_key(jget(args, "preset").unwrap_or(jnull()), "preset")?
+        let biomes_obj = jget(landscape, "biomes").unwrap_or(jobj_empty())
+        if jhas(biomes_obj, preset) {
+            population_create(preset)
+        } else {
+            species_resolve(catalog, preset)?
+        }
+    } else {
+        let .Some(src) = jget(args, "source") else {
+            fail cook_fail("source", "supply a source JSON object")
+        }
+        let raw_s = jencode_canonical(src)
+        let raw_b: [u8] = raw_s
+        cook_ensure(raw_b.len() <= COOK_DOC_MAX, "source", "maximum 16 MiB")?
+        cook_check_object(src, "source")?
+        move src
+    }
+
+    let scene = jhas(doc, "biome")
+    if method == "edit" {
+        cook_ensure(jhas(args, "patch") || jhas(args, "layer"), "edit", "supply patch or layer")?
+    }
+    if jget(args, "patch") is .Some(patch) {
+        cook_check_object(patch, "patch")?
+        let p_nonempty = match patch { .Object { keys, .. } => keys.len() > 0u64, _ => false }
+        cook_ensure(p_nonempty, "patch", "empty edit")?
+        cook_ensure(!jhas(patch, "grant"), "grant", "source grants are not editable")?
+        if scene {
+            doc = population_patch(doc, patch)?
+        } else {
+            doc = cook_merge(doc, patch, 0u64)?
+        }
+    }
+    if jget(args, "layer") is .Some(layer) {
+        cook_ensure(scene, "layer", "requires a population source")?
+        doc = population_edit_layer(doc, layer, landscape)?
+    }
+
+    let proc_res = if scene {
+        population_process(doc, landscape, method, args)?
+    } else {
+        species_process(doc, catalog, method, args)?
+    }
+
+    let canonical_str = jencode_ordered(doc)
+    let canonical_bytes: [u8] = canonical_str
+    cook_ensure(canonical_bytes.len() <= COOK_DOC_MAX, "source", "output budget exceeded")?
+    let sha = pe_codec.sha256(canonical_bytes)
+
+    let report = move proc_res.report
+    jset(mut report, "canonicalSha256", jstr(sha))
+    jset(mut report, "sourceBytes", ju64(canonical_bytes.len()))
+
+    if method == "validate" { return report }
+    if method == "create" || method == "edit" {
+        let o = JObj.new()
+        o.put("report", move report)
+        o.put("source", move doc)
+        return o.build()
+    }
+    if method == "compile" {
+        let o = JObj.new()
+        o.put("report", move report)
+        o.put("pluginConfig", match move proc_res.plugin_cfg { .Some(v) => move v, .None => jnull() })
+        if proc_res.product_key is .Some(k) && proc_res.product_val is .Some(v) {
+            o.put(k, move v)
+        }
+        return o.build()
+    }
+    if method == "sample" {
+        let o = JObj.new()
+        o.put("report", move report)
+        if proc_res.product_key is .Some(k) && proc_res.product_val is .Some(v) {
+            o.put(k, move v)
+        }
+        return o.build()
+    }
+    fail cook_fail("method", "unknown operation")
+}

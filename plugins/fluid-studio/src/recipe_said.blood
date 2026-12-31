@@ -1,0 +1,618 @@
+/// Checking what a recipe said, and running a whole recipe.
+namespace pe_fluid_studio
+
+// ============================================================================
+// 4. `read_said`: Exact 1:1 Validation of Recorded Calls (`origin/main:src/recipe.rs::read`)
+// ============================================================================
+
+priv struct CallReader {
+    name: str
+    line: Option<u32>
+    all: std.json.Value
+    asked: Vec<str>
+}
+
+priv fn CallReader.bad(c: CallReader, key: str, want: str, got: std.json.Value) -> Fault {
+    let gs = got.encode()
+    let cut = if gs.len() > 60u64 { gs[0u64..60u64].clone() } else { gs }
+    let f = Fault.new("bad_value", "${c.name}() ${key} needs ${want}, not ${cut}.")
+    match c.line { .Some(l) => f.at_line(l), .None => f }
+}
+
+priv fn CallReader.with_line(c: CallReader, move f: Fault) -> Fault {
+    match c.line { .Some(l) => f.at_line(l), .None => f }
+}
+
+priv fn CallReader.get_opt(mut c: CallReader, key: str) -> Option<std.json.Value> {
+    c.asked.push(key.clone())
+    match c.all.get_view(key) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn CallReader.some_num(mut c: CallReader, key: str, least: f32, most: f32) -> Option<f32> fails { Fault } {
+    let .Some(v) = c.get_opt(key) else { return .None }
+    let want = "a number from ${least} to ${most}"
+    match v.as_f64() {
+        .Some(fv) => {
+            let x = fv.to_f32()
+            if std.f32.is_finite(x) && x >= least && x <= most {
+                .Some(x)
+            } else {
+                let clamped = pe_math.f32_clamp(if std.f32.is_finite(x) { x } else { least }, least, most)
+                fail c.bad(key, want, v).with_fix("${key}: ${short_num(clamped)}")
+            }
+        }
+        .None => fail c.bad(key, want, v)
+    }
+}
+
+priv fn CallReader.triple(c: CallReader, key: str, v: std.json.Value) -> [f32; 3] fails { Fault } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail c.bad(key, "three numbers [x, y, z]", v) }
+            let out: [f32; 3] = [0.0f32; 3]
+            for i in 0u64..3u64 {
+                let .Some(fv) = items[i].as_f64() else { fail c.bad(key, "three numbers [x, y, z]", v) }
+                let x = fv.to_f32()
+                if !std.f32.is_finite(x) || std.f32.abs(x) > 100_000.0f32 {
+                    fail c.bad(key, "three numbers [x, y, z]", v)
+                }
+                out[i] = x
+            }
+            out
+        }
+        _ => fail c.bad(key, "three numbers [x, y, z]", v)
+    }
+}
+
+priv fn CallReader.yes(mut c: CallReader, key: str) -> bool fails { Fault } {
+    match c.get_opt(key) {
+        .None => false
+        .Some(.Bool { value }) => value
+        .Some(v) => fail c.bad(key, "true or false", v)
+    }
+}
+
+priv fn CallReader.end(c: CallReader) fails { Fault } {
+    if c.all is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let found = false
+            for j in 0u64..c.asked.len() { if c.asked[j] == k { found = true; break } }
+            if !found {
+                let joined = ""
+                for j in 0u64..c.asked.len() {
+                    if j > 0u64 { joined.push(", ") }
+                    joined.push(c.asked[j])
+                }
+                let f = c.with_line(Fault.new("unknown_option", "${c.name}() has no option `${k}`. It takes ${joined}."))
+                match nearest(k, c.asked.view_of()) {
+                    .Some(best) => fail f.with_fix(best)
+                    .None => fail f
+                }
+            }
+        }
+    }
+}
+
+priv fn call_reader_need_size(mut r: CallReader, key: str, other: Option<f32>, lo: f32) -> f32 fails { Fault } {
+    match r.some_num(key, lo, 1000.0f32)? {
+        .Some(x) => x
+        .None => match other {
+            .Some(y) => y
+            .None => fail r.with_line(Fault.new("missing_size", "${r.name}() needs ${key} in metres."))
+        }
+    }
+}
+
+priv fn CallReader.read_body(mut c: CallReader) -> Body fails { Fault } {
+    let .Some(v) = c.get_opt("shape") else {
+        fail c.with_line(Fault.new("no_shape", "${c.name}() needs a shape.").with_fix("sphere(0.2).at(0, 0.1, 0)"))
+    }
+    let kind: str = match v.get_view("kind") {
+        .Some(.Str { value }) => value.clone()
+        _ => fail c.bad("shape", "a shape such as sphere(0.2)", v)
+    }
+    if kind != "sphere" && kind != "box" && kind != "capsule" && kind != "ring" && kind != "cone" && kind != "model" {
+        fail c.bad("shape", "a shape such as sphere(0.2)", v)
+    }
+    let sline: Option<u32> = match v.get_view("line") {
+        .Some(lv) => match lv.as_u64() { .Some(n) => .Some(n.to_u32()), .None => c.line }
+        .None => c.line
+    }
+    let asked0 = Vec.new<str>()
+    asked0.push("kind"); asked0.push("line")
+    let sc = CallReader { name: kind.clone(), line: sline, all: move v, asked: move asked0 }
+    let least = 0.001f32
+    let shape: Shape = if kind == "sphere" {
+        .Sphere { radius: call_reader_need_size(mut sc, "radius", .None, least)? }
+    } else if kind == "box" {
+        let x = call_reader_need_size(mut sc, "x", .None, least)?
+        let y = call_reader_need_size(mut sc, "y", .Some(x), least)?
+        let z = call_reader_need_size(mut sc, "z", .Some(x), least)?
+        .Box { size: [x, y, z] }
+    } else if kind == "capsule" {
+        let r = call_reader_need_size(mut sc, "radius", .None, least)?
+        let h = call_reader_need_size(mut sc, "height", .None, 0.0f32)?
+        .Capsule { radius: r, height: h }
+    } else if kind == "ring" {
+        let r = call_reader_need_size(mut sc, "radius", .None, least)?
+        let th = call_reader_need_size(mut sc, "thick", .None, least)?
+        .Ring { radius: r, thick: th }
+    } else if kind == "model" {
+        let id_s: str = match sc.get_opt("id") {
+            .Some(.Str { value }) => if value.len() > 0u64 { value } else {
+                fail sc.with_line(Fault.new("no_model", "model() needs the id of a model of the project.").with_fix("model(\"log\")"))
+            }
+            _ => fail sc.with_line(Fault.new("no_model", "model() needs the id of a model of the project.").with_fix("model(\"log\")"))
+        }
+        let m = ModelSpec.default(id_s)
+        match sc.get_opt("scale") {
+            .None => {}
+            .Some(.List { items }) => {
+                let sv = sc.triple("scale", .List { items: move items })?
+                if sv[0u64] <= 0.0f32 || sv[1u64] <= 0.0f32 || sv[2u64] <= 0.0f32 {
+                    fail sc.bad("scale", "numbers above 0", std.json.Value.Null)
+                }
+                m.scale = sv
+            }
+            .Some(v) => {
+                match v.as_f64() {
+                    .Some(fv) => {
+                        let x = fv.to_f32()
+                        if x < 0.001f32 || x > 1000.0f32 { fail sc.bad("scale", "a number from 0.001 to 1000", v) }
+                        m.scale = [x, x, x]
+                    }
+                    .None => fail sc.bad("scale", "a number from 0.001 to 1000", v)
+                }
+            }
+        }
+        if sc.get_opt("parts") is .Some(pv) {
+            match pv {
+                .List { items } => {
+                    if items.len() == 0u64 { fail sc.bad("parts", "a list of names", pv) }
+                    for i in 0u64..items.len() {
+                        match items[i] {
+                            .Str { value } => m.parts.push(value.clone())
+                            _ => fail sc.bad("parts", "a list of names", pv)
+                        }
+                    }
+                }
+                _ => fail sc.bad("parts", "a list of names", pv)
+            }
+        }
+        if sc.get_opt("clip") is .Some(cv) {
+            match cv {
+                .Str { value } => m.clip = .Some(value.clone())
+                _ => fail sc.bad("clip", "the name of a clip", cv)
+            }
+        }
+        if sc.some_num("pace", 0.01f32, 100.0f32)? is .Some(x) { m.pace = x }
+        m.once = sc.yes("once")?
+        m.hollow = sc.yes("hollow")?
+        m.layer = sc.some_num("layer", 0.0001f32, 100.0f32)?
+        .Model(move m)
+    } else {
+        let r = call_reader_need_size(mut sc, "radius", .None, 0.0f32)?
+        let t = call_reader_need_size(mut sc, "top", .None, 0.0f32)?
+        let h = call_reader_need_size(mut sc, "height", .None, least)?
+        .Cone { radius: r, top: t, height: h }
+    }
+    let body = Body.new(move shape)
+    if sc.get_opt("at") is .Some(av) { body.at = sc.triple("at", av)? }
+    if sc.get_opt("turn") is .Some(tv) { body.turn = sc.triple("turn", tv)? }
+    if sc.get_opt("path") is .Some(pv) {
+        let want = "a list of [seconds, [x, y, z]] in order of time"
+        match pv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    match items[i] {
+                        .List { items: row } => {
+                            if row.len() < 2u64 { fail sc.bad("path", want, items[i]) }
+                            let .Some(tf) = row[0u64].as_f64() else { fail sc.bad("path", want, items[i]) }
+                            let t = tf.to_f32()
+                            if body.path.len() > 0u64 && body.path[body.path.len() - 1u64].time >= t {
+                                fail sc.bad("path", want, pv)
+                            }
+                            let at = sc.triple("path", row[1u64])?
+                            body.path.push(Key { time: t, at })
+                        }
+                        _ => fail sc.bad("path", want, items[i])
+                    }
+                }
+            }
+            _ => fail sc.bad("path", want, pv)
+        }
+    }
+    sc.end()?
+    body
+}
+
+priv fn CallReader.read_name(mut c: CallReader, used: [str]) -> str fails { Fault } {
+    let v = c.get_opt("name") ?? .Null
+    let name: str = match v {
+        .Str { value } => if value.len() > 0u64 && value.len() <= 64u64 { value } else {
+            fail c.with_line(Fault.new("no_name", "${c.name}() needs a name first.").with_fix("${c.name}(\"fire\", sphere(0.2), { ... })"))
+        }
+        _ => fail c.with_line(Fault.new("no_name", "${c.name}() needs a name first.").with_fix("${c.name}(\"fire\", sphere(0.2), { ... })"))
+    }
+    for i in 0u64..used.len() {
+        if used[i] == name {
+            fail c.with_line(Fault.new("name_twice", "There are two of `${name}`.").with_fix("Give each source and collider a name of its own."))
+        }
+    }
+    name
+}
+
+priv fn CallReader.read_span(mut c: CallReader, from: f32) -> (f32, Option<f32>) fails { Fault } {
+    let start = match c.some_num("start", -1000.0f32, 1000.0f32)? { .Some(x) => x, .None => from }
+    let stop = c.some_num("stop", -1000.0f32, 1000.0f32)?
+    let secs = c.some_num("seconds", 0.001f32, 1000.0f32)?
+    let final_stop: Option<f32> = match stop {
+        .Some(s) => .Some(s)
+        .None => match secs { .Some(d) => .Some(pe_math.f32_max(start, 0.0f32) + d), .None => .None }
+    }
+    (start, final_stop)
+}
+
+priv fn read_said_calls(said: [SaidCall]) -> Doc fails { Fault } {
+    let doc = Doc.default()
+    let once = Vec.new<str>()
+    let src_lines = Vec.new<Option<u32>>()
+    let warmed = false
+    let many_fns: [str; 8] = ["source", "burst", "collider", "push", "vortex", "attract", "drag", "shock"]
+
+    for si in 0u64..said.len() {
+        let name = said[si].fn_name
+        let is_many = false
+        for mi in 0u64..8u64 { if many_fns[mi] == name { is_many = true; break } }
+        if !is_many {
+            for oi in 0u64..once.len() {
+                if once[oi] == name {
+                    fail Fault.new("said_twice", "${name}() may be called once.").with_fix("Put every option into one call.").at_line(said[si].line)
+                }
+            }
+            once.push(name.clone())
+        }
+        let c = CallReader { name: name.clone(), line: .Some(said[si].line), all: said[si].all.clone(), asked: Vec.new<str>() }
+        let used = Vec.with_capacity<str>(doc.sources.len() + doc.colliders.len())
+        for k in 0u64..doc.sources.len() { used.push(doc.sources[k].name.clone()) }
+        for k in 0u64..doc.colliders.len() { used.push(doc.colliders[k].name.clone()) }
+
+        if name == "fluid" {
+            if c.some_num("cell", 0.001f32, 10.0f32)? is .Some(x) { doc.cell = x }
+            if c.some_num("seconds", 0.04f32, 120.0f32)? is .Some(x) { doc.seconds = x }
+            if c.some_num("fps", 1.0f32, 120.0f32)? is .Some(x) { doc.fps = x }
+            if c.some_num("warm", 0.0f32, 120.0f32)? is .Some(x) { doc.warm = x; warmed = true }
+            if c.some_num("air", 150.0f32, 400.0f32)? is .Some(x) { doc.air = x }
+            if c.some_num("seed", 0.0f32, 1_000_000.0f32)? is .Some(x) { doc.seed = x.to_u32() }
+            if c.some_num("memory", 64.0f32, 1_048_576.0f32)? is .Some(x) { doc.memory = .Some(x.to_u32()) }
+        } else if name == "gas" {
+            if c.some_num("lift", -10.0f32, 10.0f32)? is .Some(x) { doc.gas.lift = x }
+            if c.some_num("weight", -10.0f32, 10.0f32)? is .Some(x) { doc.gas.weight = x }
+            if c.some_num("fade", 0.0f32, 100.0f32)? is .Some(x) { doc.gas.fade = x }
+            if c.some_num("cool", 0.0f32, 100.0f32)? is .Some(x) { doc.gas.cool = x }
+            if c.some_num("swirl", 0.0f32, 50.0f32)? is .Some(x) { doc.gas.swirl = x }
+            if c.some_num("drag", 0.0f32, 100.0f32)? is .Some(x) { doc.gas.drag = x }
+            if c.some_num("clear", 0.0f32, 100.0f32)? is .Some(x) { doc.gas.clear = x }
+        } else if name == "burning" {
+            if c.some_num("rate", 0.0f32, 1000.0f32)? is .Some(x) { doc.burning.rate = x }
+            if c.some_num("ignition", 0.0f32, 3000.0f32)? is .Some(x) { doc.burning.ignition = x }
+            if c.some_num("heat", 0.0f32, 6000.0f32)? is .Some(x) { doc.burning.heat = x }
+            if c.some_num("soot", 0.0f32, 50.0f32)? is .Some(x) { doc.burning.soot = x }
+            if c.some_num("expand", 0.0f32, 50.0f32)? is .Some(x) { doc.burning.expand = x }
+            if c.some_num("flame", 0.01f32, 10.0f32)? is .Some(x) { doc.burning.flame = x }
+            if c.some_num("glow", 0.0f32, 100_000.0f32)? is .Some(x) { doc.burning.glow = x }
+            if c.some_num("smother", 0.0f32, 1.0f32)? is .Some(x) { doc.burning.smother = x }
+        } else if name == "look" {
+            if c.get_opt("smoke") is .Some(sv) {
+                match sv {
+                    .Str { value } => match parse_hex_linear(value) {
+                        .Some(rgb) => doc.look.smoke = rgb
+                        .None => fail c.bad("smoke", "a color such as \"#8a8a90\"", sv)
+                    }
+                    _ => fail c.bad("smoke", "a color such as \"#8a8a90\"", sv)
+                }
+            }
+            if c.some_num("density", 0.0f32, 10_000.0f32)? is .Some(x) { doc.look.density = x }
+            if c.some_num("glow", 0.0f32, 1000.0f32)? is .Some(x) { doc.look.glow = x }
+            if c.some_num("warmer", -2000.0f32, 6000.0f32)? is .Some(x) { doc.look.warmer = x }
+            if c.some_num("exposure", 0.01f32, 100.0f32)? is .Some(x) { doc.look.exposure = x }
+            if c.get_opt("stage") is .Some(sv) {
+                match sv {
+                    .Str { value } => {
+                        if value == "day" { doc.look.stage = .Some(.Day) }
+                        else if value == "dusk" { doc.look.stage = .Some(.Dusk) }
+                        else if value == "night" { doc.look.stage = .Some(.Night) }
+                        else { fail c.bad("stage", "\"day\", \"dusk\" or \"night\"", sv) }
+                    }
+                    _ => fail c.bad("stage", "\"day\", \"dusk\" or \"night\"", sv)
+                }
+            }
+        } else if name == "source" || name == "burst" {
+            let burst = name == "burst"
+            let sname = c.read_name(used.view_of())?
+            let body = c.read_body()?
+            let add_b = c.yes("add")?
+            let smoke = c.some_num("smoke", 0.0f32, 1000.0f32)? ?? 0.0f32
+            let fuel = c.some_num("fuel", 0.0f32, 1000.0f32)? ?? 0.0f32
+            let heat = match c.some_num("heat", -300.0f32, 6000.0f32)? {
+                .Some(hv) => hv
+                .None => if fuel > 0.0f32 { 1200.0f32 } else { 0.0f32 }
+            }
+            let vel = match c.get_opt("velocity") { .Some(vv) => c.triple("velocity", vv)?, .None => [0.0f32; 3] }
+            let spread = c.some_num("spread", -1000.0f32, 1000.0f32)? ?? 0.0f32
+            let pressure = c.some_num("pressure", -1000.0f32, 1000.0f32)? ?? 0.0f32
+            let rough = c.some_num("rough", 0.0f32, 1.0f32)? ?? 0.3f32
+            let flicker = c.some_num("flicker", 0.0f32, 100.0f32)? ?? 3.0f32
+            let grain = match c.some_num("grain", 0.001f32, 1000.0f32)? {
+                .Some(g) => g
+                .None => match body.shape { .Model(_) => 0.0f32, _ => body.shape.reach() * 0.6f32 }
+            }
+            let (start, stop_raw) = c.read_span(if burst { 0.0f32 } else { ALWAYS_START })?
+            let stop: Option<f32> = if burst && stop_raw is .None { .Some(start + 0.12f32) } else { stop_raw }
+            c.end()?
+            if stop is .Some(sp) {
+                if sp <= start {
+                    fail c.with_line(Fault.new("stops_first", "`${sname}` stops before it starts.").with_fix("stop: later than start"))
+                }
+            }
+            if smoke == 0.0f32 && fuel == 0.0f32 && heat == 0.0f32 {
+                fail c.with_line(Fault.new("empty_source", "`${sname}` gives off nothing.").with_fix("smoke: 1, or fuel: 1 for fire"))
+            }
+            src_lines.push(c.line)
+            doc.sources.push(Source {
+                name: move sname, body: move body, smoke, heat, fuel, add: add_b,
+                velocity: vel, spread, pressure, start, stop, rough, grain, flicker,
+            })
+            continue
+        } else if name == "collider" {
+            let cname = c.read_name(used.view_of())?
+            let body = c.read_body()?
+            doc.colliders.push(Collider { name: move cname, body: move body })
+        } else if name == "ground" {
+            let y = c.some_num("y", -10_000.0f32, 10_000.0f32)? ?? 0.0f32
+            doc.ground = .Some(y)
+        } else if name == "wind" {
+            if c.get_opt("velocity") is .Some(vv) { doc.wind = c.triple("velocity", vv)? }
+        } else if name == "turbulence" || name == "breakup" {
+            let def_s = if name == "breakup" { 6.0f32 } else { 2.0f32 }
+            let n = if name == "breakup" { doc.breakup } else { doc.turbulence }
+            n.strength = def_s
+            if c.some_num("strength", 0.0f32, 1000.0f32)? is .Some(x) { n.strength = x }
+            if c.some_num("scale", 0.002f32, 1000.0f32)? is .Some(x) { n.scale = x }
+            if c.some_num("speed", 0.0f32, 100.0f32)? is .Some(x) { n.speed = x }
+            if c.some_num("settle", 0.0f32, 1000.0f32)? is .Some(x) { n.settle = x }
+            if name == "breakup" { doc.breakup = n } else { doc.turbulence = n }
+        } else if name == "detail" {
+            let d = Detail { size: 0.0f32, depth: 0.5f32, rough: 0.5f32, crisp: 0.5f32, licks: 0.5f32, cracks: 0.0f32 }
+            if c.some_num("size", 0.001f32, 1000.0f32)? is .Some(x) { d.size = x }
+            if c.some_num("depth", 0.0f32, 2.0f32)? is .Some(x) { d.depth = x }
+            if c.some_num("rough", 0.0f32, 1.0f32)? is .Some(x) { d.rough = x }
+            if c.some_num("crisp", 0.0f32, 1.0f32)? is .Some(x) { d.crisp = x }
+            if c.some_num("licks", 0.0f32, 1.0f32)? is .Some(x) { d.licks = x }
+            if c.some_num("cracks", 0.0f32, 1.0f32)? is .Some(x) { d.cracks = x }
+            doc.detail = .Some(d)
+        } else if name == "repeat" {
+            let secs = c.some_num("seconds", 0.1f32, 60.0f32)? ?? 2.0f32
+            let bl = c.some_num("blend", 0.04f32, 60.0f32)? ?? (secs * 0.4f32)
+            if bl > secs {
+                fail c.with_line(Fault.new("bad_value", "repeat() blend is longer than the loop.").with_fix("blend: ${secs * 0.4f32}"))
+            }
+            doc.repeat = .Some(Repeat { seconds: secs, blend: bl })
+        } else if name == "push" || name == "vortex" || name == "attract" || name == "drag" || name == "shock" {
+            let kind: ForceKind = if name == "vortex" { .Vortex }
+                else if name == "attract" { .Attract }
+                else if name == "drag" { .Drag }
+                else if name == "shock" { .Shock }
+                else { .Push }
+            let at = match c.get_opt("at") { .Some(v) => c.triple("at", v)?, .None => [0.0f32; 3] }
+            let axis = match c.get_opt("axis") { .Some(v) => c.triple("axis", v)?, .None => [0.0f32, 1.0f32, 0.0f32] }
+            let strength = c.some_num("strength", -10_000.0f32, 10_000.0f32)? ?? 5.0f32
+            let radius = c.some_num("radius", 0.001f32, 10_000.0f32)? ?? 1.0f32
+            let speed = c.some_num("speed", 0.01f32, 10_000.0f32)? ?? 20.0f32
+            let (start, stop) = c.read_span(if kind == .Shock { 0.0f32 } else { ALWAYS_START })?
+            if axis[0u64] == 0.0f32 && axis[1u64] == 0.0f32 && axis[2u64] == 0.0f32 {
+                fail c.bad("axis", "a direction", std.json.Value.Null).with_fix("axis: [0, 1, 0]")
+            }
+            doc.forces.push(Force { kind, at, axis, strength, radius, start, stop, speed })
+        } else {
+            fail c.with_line(Fault.new("recipe_failed", "Unknown function ${name}()."))
+        }
+        c.end()?
+    }
+
+    if doc.detail is .Some(d) {
+        if d.size == 0.0f32 {
+            doc.detail = .Some(Detail { size: 10.0f32 * doc.cell, depth: d.depth, rough: d.rough, crisp: d.crisp, licks: d.licks, cracks: d.cracks })
+        }
+    }
+    if doc.repeat is .Some(r) {
+        if doc.turbulence.settle > 0.0f32 || doc.breakup.settle > 0.0f32 {
+            fail Fault.new("bad_value", "A loop has no end, so its turbulence cannot settle.").with_fix("Leave out settle, or repeat()")
+        }
+        if !warmed {
+            doc.warm = pe_math.f32_max(r.seconds + r.blend, 2.0f32)
+        }
+        doc.warm = pe_math.f32_max(doc.warm, r.blend)
+        doc.seconds = r.seconds
+    }
+    if doc.sources.is_empty() {
+        fail Fault.new("no_source", "The recipe has no source, so nothing would happen.")
+            .with_fix("source(\"smoke\", sphere(0.1).at(0, 0.1, 0), { smoke: 1, heat: 200 })")
+    }
+    for i in 0u64..doc.sources.len() {
+        let s = doc.sources[i]
+        let th = s.body.shape.thin()
+        if th < doc.cell * THIN_CELL_RATIO {
+            let suggested = std.f32.floor(th * 0.25f32 * 10000.0f32 + 0.5f32) / 10000.0f32
+            let f = Fault.new("source_too_small", "`${s.name}` is ${th} m thin and a cell is ${doc.cell} m, so it would fall between the cells.")
+                .with_fix("fluid({ cell: ${suggested} }), or a larger shape")
+            match src_lines[i] { .Some(l) => fail f.at_line(l), .None => fail f }
+        }
+    }
+    doc
+}
+
+/// Evaluates a fluid recipe source string (either declarative Fluid Studio DSL or JSON recipe output)
+/// under deterministic `std.fuel` metering, returning `RecipeRun` (`origin/main:src/recipe.rs::run`).
+@deterministic
+pub fn run_recipe_source(
+    source: str,
+    move given: pe_codec.SortedMap<std.json.Value>,
+    limits: RecipeLimits,
+) -> RecipeRun fails { Fault } {
+    if source.len() > MAX_RECIPE_SOURCE {
+        fail Fault.new("recipe_too_long", "The recipe has ${source.len()} bytes. It may have ${MAX_RECIPE_SOURCE}.")
+    }
+    let outcome = std.fuel.run_metered<Result<RecipeRun, Fault>>(limits.fuel_budget) {
+        try {
+            let toks = lex_source(source)?
+            let p = Parser { toks: move toks, pos: 0u64, exprs: Vec.new<RExpr>(), stmts: Vec.new<RStmt>() }
+            let prog = p.parse_program()?
+            let builtins: [str; 26] = [
+                "params", "random", "sphere", "box", "capsule", "ring", "cone", "model",
+                "fluid", "gas", "burning", "look", "source", "burst", "collider", "ground", "wind",
+                "push", "vortex", "attract", "drag", "shock", "turbulence", "breakup", "detail", "repeat",
+            ]
+            let root_scope = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..26u64 {
+                let _ = root_scope.insert(builtins[i].clone(), .Builtin { name: builtins[i].clone() })
+            }
+            let _ = root_scope.insert("Math", .MathNs)
+            let _ = root_scope.insert("console", .ConsoleNs)
+            let scopes = Vec.new<pe_codec.SortedMap<RVal>>()
+            scopes.push(move root_scope)
+            let ev = Evaluator {
+                exprs: move p.exprs
+                stmts: move p.stmts
+                scopes: move scopes
+                rngs: Vec.new<u32>()
+                given: given.clone_map()
+                declared: pe_codec.SortedMap.new<std.json.Value>()
+                asked_params: false
+                said: Vec.new<SaidCall>()
+                logs: Vec.new<str>()
+                steps: 0u64
+                max_steps: MAX_EVAL_STEPS
+                mem: std.fuel.MemoryBudget.new(limits.memory_budget)
+                max_calls: limits.max_calls
+            }
+            for i in 0u64..prog.len() {
+                match ev.eval_stmt(prog[i])? {
+                    .Return { .. } => break
+                    _ => {}
+                }
+            }
+            check_recipe_params(ev.given, ev.declared)?
+            let doc = read_said_calls(ev.said.view_of())?
+            RecipeRun {
+                doc: move doc
+                params: move ev.declared
+                logs: move ev.logs
+                fuel_consumed: std.fuel.consumed()
+                bytes_reserved: ev.mem.used()
+            }
+        }
+    }
+    match outcome {
+        .Ok(.Ok(run)) => run
+        .Ok(.Err(f)) => fail f
+        .Err(_) => fail Fault.new("too_slow", "The recipe ran on without an end.").with_fix("Look for a loop that never stops.")
+    }
+}
+
+/// Evaluates `source` with cell scaled by `scale` while clamping against the thinnest source (`recipe.rs::scaled`).
+@deterministic
+pub fn run_recipe_scaled(
+    source: str,
+    move given: pe_codec.SortedMap<std.json.Value>,
+    scale: f32,
+    limits: RecipeLimits,
+) -> RecipeRun fails { Fault } {
+    let made = run_recipe_source(source, move given, limits)?
+    scale_doc_cell(mut made.doc, scale)
+    made
+}
+
+/// The compiled prelude and the expression reader share a single call vocabulary.
+/// Validate untrusted answers exactly as recorded expressions, including names,
+/// dimensions, parameter types and source locations.
+pub fn read_compiled_recipe(
+    text: str, given: pe_codec.SortedMap<std.json.Value>, scale: f32, limits: RecipeLimits,
+) -> RecipeRun fails { Fault } {
+    if text.len() > limits.memory_budget {
+        fail Fault.new("memory_limit", "The recipe exceeded its deterministic memory budget.")
+    }
+    let malformed = Fault.new("recipe_failed", "A fluid recipe must return Studio.finish().")
+    let report = std.json.Value.parse(text) catch { _ => fail malformed }
+    let .Some(.Object { keys, values }) = report.get_view("params") else { fail malformed }
+    let declared = pe_codec.SortedMap.new<std.json.Value>()
+    for i in 0u64..keys.len() {
+        if declared.contains(keys[i]) {
+            fail Fault.new("params_twice", "The recipe declared ${keys[i]} twice.")
+        }
+        let _ = declared.insert(keys[i].clone(), values[i].clone())
+    }
+    check_recipe_params(given, declared)?
+
+    let .Some(.List { items }) = report.get_view("calls") else { fail malformed }
+    if items.len() > limits.max_calls {
+        fail Fault.new("too_slow", "The recipe exceeded its call limit.").with_fix("Reduce procedural source count.")
+    }
+    let said = Vec.with_capacity<SaidCall>(items.len())
+    for i in 0u64..items.len() {
+        let call = items[i]
+        let .Some(.Str { value }) = call.get_view("fn") else { fail malformed }
+        let .Some(all) = call.get_view("all") else { fail malformed }
+        if !(all is .Object { .. }) { fail malformed }
+        let line = match call.get_view("line") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+        if line > 4294967295u64 { fail malformed }
+        said.push(SaidCall { fn_name: value.clone(), line: line.to_u32(), all: all.to_owned() })
+    }
+    let .Some(.List { items: lines }) = report.get_view("logs") else { fail malformed }
+    let logs = Vec.with_capacity<str>(lines.len())
+    for i in 0u64..lines.len() {
+        let .Str { value } = lines[i] else { fail malformed }
+        logs.push(value.clone())
+    }
+    let fuel = match report.get_view("fuel") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let doc = read_said_calls(said.view_of())?
+    scale_doc_cell(mut doc, scale)
+    RecipeRun {
+        doc: move doc
+        params: move declared
+        logs: move logs
+        fuel_consumed: fuel
+        bytes_reserved: text.len()
+    }
+}
+
+priv fn check_recipe_params(
+    given: pe_codec.SortedMap<std.json.Value>, declared: pe_codec.SortedMap<std.json.Value>,
+) fails { Fault } {
+    let names = declared.keys_cloned()
+    for i in 0u64..given.len() {
+        let name = given.key_at(i) ?? ""
+        let .Some(input) = given.val_at_view(i) else { continue }
+        let .Some(default_value) = declared.get_view(name) else {
+            let known = if names.is_empty() { "none" } else {
+                let list = ""
+                for j in 0u64..names.len() { if j > 0u64 { list.push(", ") }; list.push(names[j]) }
+                list
+            }
+            let f = Fault.new("unknown_param", "The recipe has no parameter `${name}`. It has ${known}.")
+            match nearest(name, names.view_of()) {
+                .Some(best) => fail f.with_fix("params: { \"${best}\": ... }")
+                .None => fail f.with_fix("Declare it at the top of the recipe.")
+            }
+        }
+        let expected = rval_type_name(json_to_rval(default_value))
+        if rval_type_name(json_to_rval(input)) != expected {
+            fail Fault.new("bad_param", "The parameter ${name} is ${input.encode()}, and the recipe has ${default_value.encode()}.")
+                .with_fix("Pass a ${expected}.")
+        }
+    }
+}

@@ -1,0 +1,613 @@
+/// `HwrtTlasManager` with the whole scene, and `HwrtPathTracer`.
+namespace pe_ray_tracing
+
+// ---------------------------------------------------------------------------
+// `HwrtTlasManager`: Static Scene BLASes + Skinned Characters in One Unified TLAS
+// ---------------------------------------------------------------------------
+
+pub struct HwrtStaticMesh {
+    pub blas: pe_gpu_abi.Blas
+    pub vertex_buf: pe_gpu_abi.Buffer
+    pub index_buf: Option<pe_gpu_abi.Buffer>
+    pub vertex_count: u32
+    pub index_count: u32
+    pub stride: u32
+    pub built: bool = false
+}
+
+@derive(Copy)
+pub struct HwrtStaticInstance {
+    pub mesh_idx: u32
+    pub custom_id: u32
+    pub mask: u32 = HWRT_MASK_STATIC
+    pub material_index: u32 = 0u32
+    pub world: pe_math.Mat4 = pe_math.Mat4.identity()
+    pub visible: bool = true
+}
+
+pub struct HwrtTlasManager {
+    pub tlas: pe_gpu_abi.Tlas
+    pub max_instances: u32
+    pub active_instances: u32 = 0u32
+    pub tlas_built: bool = false
+    pub last_built_instances: u32 = 0u32
+    pub tlas_builds: u64 = 0u64
+    pub tlas_refits: u64 = 0u64
+    pub skin_mod: pe_gpu_abi.ShaderModule
+    pub skin_bgl: pe_gpu_abi.BindGroupLayout
+    pub skin_pl: pe_gpu_abi.PipelineLayout
+    pub skin_pipe: pe_gpu_abi.ComputePipeline
+    pub static_meshes: Vec<HwrtStaticMesh>
+    pub static_instances: Vec<HwrtStaticInstance>
+    pub skinned_characters: Vec<HwrtSkinnedCharacter>
+    living_banks: bool = false
+}
+
+pub fn HwrtTlasManager.create(mut k: pe_render.Keeper, max_instances: u32) -> HwrtTlasManager fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let cap = std.num.max(max_instances, 1u32)
+    let tlas = k.dev.create_tlas(pe_gpu_abi.TREE_ALLOW_UPDATE | pe_gpu_abi.TREE_FAST_TRACE, cap)?
+
+    let skin_mod = k.dev.create_shader_module("hwrt_skin_to_blas_verts", SKIN_TO_BLAS_VERTS_WGSL)?
+    let skin_bgl = k.dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+    ])?
+    let skin_pl = k.dev.create_pipeline_layout([skin_bgl])?
+    let skin_pipe = k.dev.create_compute_pipeline(skin_pl.id, skin_mod, "skin_to_blas_verts", false)?
+
+    HwrtTlasManager {
+        tlas, max_instances: cap, skin_mod, skin_bgl, skin_pl, skin_pipe
+        static_meshes: [], static_instances: [], skinned_characters: []
+    }
+}
+
+/// Registers a static triangle mesh (`[f32; 3]` packed positions, optional `u32` indices)
+/// and creates its `TREE_FAST_TRACE` BLAS. Returns the static mesh index.
+pub fn HwrtTlasManager.add_static_mesh(
+    mut mgr: HwrtTlasManager,
+    mut k: pe_render.Keeper,
+    label: str,
+    positions: [[f32; 3]],
+    indices: [u32],
+    opaque: bool = true,
+) -> u32 fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let vcount = positions.len().to_u32()
+    let icount = indices.len().to_u32()
+    let vbytes = Vec.with_capacity<u8>(positions.len() * 12u64)
+    for i in 0u64..positions.len() {
+        push_word(mut vbytes, std.f32.to_bits(positions[i][0u64]))
+        push_word(mut vbytes, std.f32.to_bits(positions[i][1u64]))
+        push_word(mut vbytes, std.f32.to_bits(positions[i][2u64]))
+    }
+    let vertex_buf = k.filled(.Geometry, "${label}_vb", gpu.BUF_VERTEX | gpu.BUF_STORAGE | gpu.BUF_BLAS_INPUT | gpu.BUF_COPY_SRC, vbytes.view_of())?
+    let index_buf: Option<pe_gpu_abi.Buffer> = if icount > 0u32 {
+        let ib_bytes = Vec.with_capacity<u8>(indices.len() * 4u64)
+        for i in 0u64..indices.len() { push_word(mut ib_bytes, indices[i]) }
+        let ib = k.filled(.Geometry, "${label}_ib", gpu.BUF_INDEX | gpu.BUF_STORAGE | gpu.BUF_BLAS_INPUT | gpu.BUF_COPY_SRC, ib_bytes.view_of())?
+        .Some(ib)
+    } else {
+        .None
+    }
+    let blas = k.dev.create_blas(
+        pe_gpu_abi.TREE_FAST_TRACE,
+        [pe_gpu_abi.TreePart {
+            vertex_format: pe_gpu_abi.ATTR_FLOAT32X3
+            vertices: vcount
+            indices: icount
+            opaque
+        }],
+    )?
+    let idx = mgr.static_meshes.len().to_u32()
+    mgr.static_meshes.push(HwrtStaticMesh {
+        blas, vertex_buf, index_buf, vertex_count: vcount, index_count: icount, stride: 12u32, built: false
+    })
+    idx
+}
+
+pub fn HwrtTlasManager.add_static_instance(mut mgr: HwrtTlasManager, inst: HwrtStaticInstance) -> u32 {
+    let idx = mgr.static_instances.len().to_u32()
+    mgr.static_instances.push(inst)
+    idx
+}
+
+pub fn HwrtTlasManager.add_skinned_character(
+    mut mgr: HwrtTlasManager,
+    mut k: pe_render.Keeper,
+    desc: HwrtSkinnedDesc,
+    rest_verts: [HwrtRestVertexGpu],
+    indices: [u32],
+) -> u32 fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let ch = HwrtSkinnedCharacter.create(mut k, mgr.skin_bgl, desc, rest_verts, indices)?
+    let idx = mgr.skinned_characters.len().to_u32()
+    mgr.skinned_characters.push(move ch)
+    idx
+}
+
+pub fn HwrtTlasManager.set_character_transform(mut mgr: HwrtTlasManager, idx: u32, world: pe_math.Mat4) {
+    let i = idx.to_u64()
+    if i < mgr.skinned_characters.len() {
+        mgr.skinned_characters[i].world = world
+    }
+}
+
+/// Binds an external shared deformed vertex buffer view on skinned character `idx`.
+pub fn HwrtTlasManager.bind_character_external_deformed_vb(
+    mut mgr: HwrtTlasManager,
+    idx: u32,
+    buf: pe_gpu_abi.Buffer,
+    first_vertex: u32,
+    byte_stride: u32,
+) {
+    let i = idx.to_u64()
+    if i < mgr.skinned_characters.len() {
+        mgr.skinned_characters[i].bind_external_deformed_vb(buf, first_vertex, byte_stride)
+    }
+}
+
+/// Binds an external shared deformed vertex buffer view on any skinned character matching `custom_id`.
+pub fn HwrtTlasManager.bind_external_deformed_vb_by_custom_id(
+    mut mgr: HwrtTlasManager,
+    custom_id: u32,
+    buf: pe_gpu_abi.Buffer,
+    first_vertex: u32,
+    byte_stride: u32,
+) -> bool {
+    let matched = false
+    for i in 0u64..mgr.skinned_characters.len() {
+        if mgr.skinned_characters[i].custom_id == custom_id {
+            mgr.skinned_characters[i].bind_external_deformed_vb(buf, first_vertex, byte_stride)
+            matched = true
+        }
+    }
+    matched
+}
+
+/// Clears any external deformed vertex buffer view on skinned character `idx`.
+pub fn HwrtTlasManager.clear_character_external_deformed_vb(mut mgr: HwrtTlasManager, idx: u32) {
+    let i = idx.to_u64()
+    if i < mgr.skinned_characters.len() {
+        mgr.skinned_characters[i].clear_external_deformed_vb()
+    }
+}
+
+/// Binds generic `pe_plugin.DeformedBlasView` descriptors (exported by `plugins/deformer` or
+/// `pe_render.Painter.collect_living_deformed_blas_views`) to matching `HwrtSkinnedCharacter`s
+/// so `OP_BUILD_BLAS` / `OP_REFIT_BLAS` reads the shared deformed vertex buffer directly with
+/// ZERO redundant skinning dispatches (`skin_dispatches == 0`).
+pub fn HwrtTlasManager.bind_deformed_blas_views(
+    mut mgr: HwrtTlasManager,
+    views: [pe_plugin.DeformedBlasView],
+    motion_buf_id: u32 = 0u32,
+) -> u32 {
+    mgr.bind_frame_banks(views, views, motion_buf_id)
+}
+
+/// With no piece number on a BLAS, only a unique tag and size can
+/// identify a bank. An explicit view has priority over an automatic one.
+@budget(max_heap_allocs: 0)
+priv fn hwrt_skin_view(views: [pe_plugin.DeformedBlasView], tag: u32, count: u32, motion_buf_id: u32) -> Option<pe_plugin.DeformedBlasView> {
+    let at = views.len()
+    for i in 0u64..views.len() {
+        if views[i].actor_tag != tag || views[i].vertex_count != count { continue }
+        if at != views.len() { return .None }
+        at = i
+    }
+    if at == views.len() { return .None }
+    let v = views[at]
+    if v.byte_stride < 12u32 || v.byte_stride % 4u32 != 0u32 { return .None }
+    // Dawn's native acceleration builder consumes Storage | CopySrc
+    // (objects.cpp). It can share the current deformation bank even
+    // when the adapter lacks the separate shader ray-query feature.
+    // Unrelated buffers still need their explicit BLAS input usage.
+    if !v.buffer.usage.has(gpu.BUF_BLAS_INPUT) &&
+        (motion_buf_id == 0u32 || v.buffer.id != motion_buf_id ||
+         !v.buffer.usage.has(gpu.BUF_STORAGE) || !v.buffer.usage.has(gpu.BUF_COPY_SRC)) { return .None }
+    if v.first_vertex.to_u64() + count.to_u64() > v.buffer.size / v.byte_stride.to_u64() { return .None }
+    .Some(v)
+}
+
+@budget(max_heap_allocs: 0)
+fn HwrtTlasManager.bind_frame_banks(
+    mut mgr: HwrtTlasManager,
+    explicit: [pe_plugin.DeformedBlasView],
+    current: [pe_plugin.DeformedBlasView],
+    motion_buf_id: u32,
+) -> u32 {
+    if !mgr.living_banks && explicit.is_empty() && current.is_empty() { return 0u32 }
+    let matched = 0u32
+    for ci in 0u64..mgr.skinned_characters.len() {
+        if mgr.skinned_characters[ci].living_bank {
+            mgr.skinned_characters[ci].clear_external_deformed_vb()
+        }
+        let cid = mgr.skinned_characters[ci].custom_id
+        let n = mgr.skinned_characters[ci].vertex_count
+        if cid == 0u32 || n == 0u32 || !mgr.skinned_characters[ci].visible { continue }
+        let active = hwrt_skin_view(explicit, cid, n, motion_buf_id)
+        if active is .Some(given) && motion_buf_id != 0u32 && given.buffer.id == motion_buf_id {
+            // An address in the rotating buffer is valid only for its frame.
+            active = hwrt_skin_view(current, cid, n, motion_buf_id)
+        } else if active is .None {
+            if mgr.skinned_characters[ci].external_deformed_vb is .Some(_) { continue }
+            active = hwrt_skin_view(current, cid, n, motion_buf_id)
+        }
+        let .Some(v) = active else { continue }
+        let unique = true
+        for j in 0u64..mgr.skinned_characters.len() {
+            if j != ci && mgr.skinned_characters[j].custom_id == cid && mgr.skinned_characters[j].vertex_count == n {
+                unique = false
+                break
+            }
+        }
+        if !unique { continue }
+        mgr.skinned_characters[ci].bind_external_deformed_vb(v.buffer, v.first_vertex, v.byte_stride)
+        mgr.skinned_characters[ci].living_bank = true
+        matched += 1u32
+    }
+    mgr.living_banks = matched != 0u32
+    matched
+}
+
+pub fn HwrtTlasManager.set_static_transform(mut mgr: HwrtTlasManager, idx: u32, world: pe_math.Mat4) {
+    let i = idx.to_u64()
+    if i < mgr.static_instances.len() {
+        mgr.static_instances[i].world = world
+    }
+}
+
+/// Encodes one full HWRT frame update:
+///   1. Builds any unbuilt static scene BLASes (`OP_BUILD_BLAS`).
+///   2. Skins every visible `HwrtSkinnedCharacter` on GPU (`skin_to_blas_verts`) and issues
+///      `OP_BUILD_BLAS` (frame 0) or in-place `OP_REFIT_BLAS` (every subsequent animation frame).
+///   3. Packs all visible static + skinned instances with `custom_id`, visibility `mask`, and
+///      3x4 transforms into `OP_PLACE_IN_TREE`.
+///   4. Issues `OP_BUILD_TLAS` (initial or topology change) or `OP_REFIT_TLAS` (steady frame).
+pub fn HwrtTlasManager.encode_frame_update(mut mgr: HwrtTlasManager, mut enc: pe_gpu_abi.CommandEncoder) {
+    // 1. Build any unbuilt static meshes
+    for i in 0u64..mgr.static_meshes.len() {
+        if mgr.static_meshes[i].built { continue }
+        let sm = mgr.static_meshes[i]
+        enc.build_blas(sm.blas, [pe_gpu_abi.TreeTriangles {
+            vertices: sm.vertex_buf
+            first_vertex: 0u32
+            stride: sm.stride
+            indices: sm.index_buf
+            first_index: 0u32
+        }])
+        mgr.static_meshes[i].built = true
+    }
+
+    // 2. Skin every visible character + build/refit its BLAS in place
+    for i in 0u64..mgr.skinned_characters.len() {
+        mgr.skinned_characters[i].encode_skin_and_update_blas(mut enc, mgr.skin_pipe)
+    }
+
+    // 3. Gather all active static + skinned TLAS instances
+    let placed = Vec.with_capacity<pe_gpu_abi.TreeInstance>(
+        mgr.static_instances.len() + mgr.skinned_characters.len()
+    )
+    for i in 0u64..mgr.static_instances.len() {
+        let si = mgr.static_instances[i]
+        if !si.visible || si.mesh_idx.to_u64() >= mgr.static_meshes.len() { continue }
+        if placed.len() >= mgr.max_instances.to_u64() { break }
+        placed.push(pe_gpu_abi.TreeInstance {
+            blas: mgr.static_meshes[si.mesh_idx.to_u64()].blas
+            custom: si.custom_id
+            mask: si.mask
+            rows: hwrt_mat4_to_rows(si.world)
+        })
+    }
+    for i in 0u64..mgr.skinned_characters.len() {
+        let ch = mgr.skinned_characters[i]
+        if !ch.visible || !ch.blas_built { continue }
+        if placed.len() >= mgr.max_instances.to_u64() { break }
+        placed.push(pe_gpu_abi.TreeInstance {
+            blas: ch.blas
+            custom: ch.custom_id
+            mask: ch.mask
+            rows: hwrt_mat4_to_rows(ch.world)
+        })
+    }
+
+    let used = placed.len().to_u32()
+    if used > 0u32 {
+        enc.place_in_tree(mgr.tlas, 0u32, placed.view_of())
+    }
+    if mgr.tlas_built && used == mgr.last_built_instances {
+        enc.refit_tlas(mgr.tlas, used)
+        mgr.tlas_refits += 1u64
+    } else {
+        enc.build_tlas(mgr.tlas, used)
+        mgr.tlas_built = true
+        mgr.last_built_instances = used
+        mgr.tlas_builds += 1u64
+    }
+    mgr.active_instances = used
+}
+
+/// Releases every GPU buffer, BLAS, TLAS, shader, layout, and pipeline owned by `HwrtTlasManager`
+/// with zero leaked leases.
+pub fn HwrtTlasManager.release(move mgr: HwrtTlasManager, mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder) {
+    while !mgr.skinned_characters.is_empty() {
+        if (try mgr.skinned_characters.pop()) is .Ok(ch) {
+            ch.release(mut k, mut enc)
+        }
+    }
+    for i in 0u64..mgr.static_meshes.len() {
+        let sm = mgr.static_meshes[i]
+        enc.used_leases.push(sm.blas.lease)
+        enc.used_leases.push(sm.vertex_buf.lease)
+        k.let_go([sm.blas.lease])
+        k.release_buffer(.Geometry, sm.vertex_buf)
+        if sm.index_buf is .Some(ib) {
+            enc.used_leases.push(ib.lease)
+            k.release_buffer(.Geometry, ib)
+        }
+    }
+    enc.used_leases.push(mgr.tlas.lease)
+    enc.used_leases.push(mgr.skin_pipe.lease)
+    enc.used_leases.push(mgr.skin_pl.lease)
+    enc.used_leases.push(mgr.skin_bgl.lease)
+    enc.used_leases.push(mgr.skin_mod.lease)
+    k.let_go([mgr.tlas.lease, mgr.skin_pipe.lease, mgr.skin_pl.lease, mgr.skin_bgl.lease, mgr.skin_mod.lease])
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Venom Triangle BVH2 Builder + `HwrtPathTracer` Stage
+// ---------------------------------------------------------------------------
+
+priv fn hwrt_tri_aabb(t: HwrtTraceTriGpu) -> (pe_math.Vec3, pe_math.Vec3) {
+    let a = t.v0_u0.to_array()
+    let b = t.v1_v0.to_array()
+    let c = t.v2_u1.to_array()
+    let p0 = pe_math.vec3(a[0u64], a[1u64], a[2u64])
+    let p1 = pe_math.vec3(b[0u64], b[1u64], b[2u64])
+    let p2 = pe_math.vec3(c[0u64], c[1u64], c[2u64])
+    (p0.min(p1).min(p2), p0.max(p1).max(p2))
+}
+
+priv fn hwrt_build_bvh2_rec(
+    mut nodes: Vec<HwrtBvhNodeGpu>,
+    mut tris: Vec<HwrtTraceTriGpu>,
+    node_idx: u64,
+    first: u64,
+    count: u64,
+    depth: u32,
+) {
+    let lo = pe_math.Vec3.splat(1e30f32)
+    let hi = pe_math.Vec3.splat(-1e30f32)
+    let clo = pe_math.Vec3.splat(1e30f32)
+    let chi = pe_math.Vec3.splat(-1e30f32)
+    for i in 0u64..count {
+        let (tlo, thi) = hwrt_tri_aabb(tris[first + i])
+        lo = lo.min(tlo)
+        hi = hi.max(thi)
+        let cent = tlo.add(thi).scale(0.5f32)
+        clo = clo.min(cent)
+        chi = chi.max(cent)
+    }
+    if count <= 4u64 || depth >= 30u32 {
+        nodes[node_idx] = HwrtBvhNodeGpu {
+            min_left: f32x4(lo.x, lo.y, lo.z, std.f32.from_bits(first.to_u32()))
+            max_count: f32x4(hi.x, hi.y, hi.z, std.f32.from_bits(count.to_u32()))
+        }
+        return
+    }
+    let ext = chi.sub(clo)
+    let axis = if ext.y > ext.x && ext.y >= ext.z { 1u32 } else if ext.z > ext.x && ext.z > ext.y { 2u32 } else { 0u32 }
+    let span = if axis == 0u32 { ext.x } else if axis == 1u32 { ext.y } else { ext.z }
+    if span < 1e-6f32 {
+        nodes[node_idx] = HwrtBvhNodeGpu {
+            min_left: f32x4(lo.x, lo.y, lo.z, std.f32.from_bits(first.to_u32()))
+            max_count: f32x4(hi.x, hi.y, hi.z, std.f32.from_bits(count.to_u32()))
+        }
+        return
+    }
+    let split = 0.5f32 * (if axis == 0u32 { clo.x + chi.x } else if axis == 1u32 { clo.y + chi.y } else { clo.z + chi.z })
+    let mid = first
+    let end = first + count
+    for i in first..end {
+        let (tlo, thi) = hwrt_tri_aabb(tris[i])
+        let c = 0.5f32 * (if axis == 0u32 { tlo.x + thi.x } else if axis == 1u32 { tlo.y + thi.y } else { tlo.z + thi.z })
+        if c < split {
+            let tmp = tris[mid]
+            tris[mid] = tris[i]
+            tris[i] = tmp
+            mid += 1u64
+        }
+    }
+    let left_count = mid - first
+    if left_count == 0u64 || left_count == count {
+        left_count = count / 2u64
+    }
+    let left_idx = nodes.len()
+    let zero_node = HwrtBvhNodeGpu { min_left: f32x4_zero(), max_count: f32x4_zero() }
+    nodes.push(zero_node)
+    nodes.push(zero_node)
+    nodes[node_idx] = HwrtBvhNodeGpu {
+        min_left: f32x4(lo.x, lo.y, lo.z, std.f32.from_bits(left_idx.to_u32()))
+        max_count: f32x4(hi.x, hi.y, hi.z, std.f32.from_bits(0u32))
+    }
+    hwrt_build_bvh2_rec(mut nodes, mut tris, left_idx, first, left_count, depth + 1u32)
+    hwrt_build_bvh2_rec(mut nodes, mut tris, left_idx + 1u64, first + left_count, count - left_count, depth + 1u32)
+}
+
+/// Builds a compact BVH2 tree over `tris` in pure Venom (zero unsafe), returning `(nodes, ordered_tris)`.
+pub fn hwrt_build_bvh2(tris: [HwrtTraceTriGpu]) -> (Vec<HwrtBvhNodeGpu>, Vec<HwrtTraceTriGpu>) {
+    let ordered = Vec.with_capacity<HwrtTraceTriGpu>(tris.len())
+    for i in 0u64..tris.len() { ordered.push(tris[i]) }
+    let nodes = Vec.with_capacity<HwrtBvhNodeGpu>(std.num.max(tris.len() * 2u64, 1u64))
+    nodes.push(HwrtBvhNodeGpu { min_left: f32x4_zero(), max_count: f32x4_zero() })
+    if !ordered.is_empty() {
+        hwrt_build_bvh2_rec(mut nodes, mut ordered, 0u64, 0u64, ordered.len(), 0u32)
+    }
+    (move nodes, move ordered)
+}
+
+/// GPU HWRT Path Tracer stage with progressive accumulation & Temporal SVGF AOV buffers,
+/// bound directly to the live `HwrtTlasManager.tlas` (`RES_TLAS`).
+pub struct HwrtPathTracer {
+    pub width: u32
+    pub height: u32
+    pub frame_index: u32 = 0u32
+    pub max_nodes: u32
+    pub max_tris: u32
+    pub max_materials: u32
+    pub active_tris: u32 = 0u32
+    pub mod_pt: pe_gpu_abi.ShaderModule
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pl: pe_gpu_abi.PipelineLayout
+    pub pipe: pe_gpu_abi.ComputePipeline
+    pub cam_buf: pe_gpu_abi.Buffer
+    pub nodes_buf: pe_gpu_abi.Buffer
+    pub tris_buf: pe_gpu_abi.Buffer
+    pub mats_buf: pe_gpu_abi.Buffer
+    pub accum_buf: pe_gpu_abi.Buffer
+    pub aov_normal_depth_buf: pe_gpu_abi.Buffer
+    pub aov_albedo_rough_buf: pe_gpu_abi.Buffer
+    pub bg: pe_gpu_abi.BindGroup
+}
+
+pub fn HwrtPathTracer.create(
+    mut k: pe_render.Keeper,
+    tlas: pe_gpu_abi.Tlas,
+    width: u32,
+    height: u32,
+    max_tris: u32,
+    max_materials: u32,
+) -> HwrtPathTracer fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    let mt = std.num.max(max_tris, 1u32)
+    let mn = mt * 2u32
+    let mm = std.num.max(max_materials, 1u32)
+    let pix_bytes = w.to_u64() * h.to_u64() * 16u64
+
+    let mod_pt = k.dev.create_shader_module("hwrt_path_trace", HWRT_PATH_TRACE_WGSL)?
+    let bgl = k.dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(6u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.tree(7u32, pe_gpu_abi.STAGE_COMPUTE),
+    ])?
+    let pl = k.dev.create_pipeline_layout([bgl])?
+    let pipe = k.dev.create_compute_pipeline(pl.id, mod_pt, "hwrt_path_trace", false)?
+
+    let cam_buf = k.buffer(.Rest, "hwrt_pt_cam", 128u64, gpu.BUF_UNIFORM)?
+    let nodes_buf = k.buffer(.Geometry, "hwrt_pt_nodes", mn.to_u64() * 32u64, gpu.BUF_STORAGE)?
+    let tris_buf = k.buffer(.Geometry, "hwrt_pt_tris", mt.to_u64() * 112u64, gpu.BUF_STORAGE)?
+    let mats_buf = k.buffer(.Rest, "hwrt_pt_mats", mm.to_u64() * 64u64, gpu.BUF_STORAGE)?
+    let accum_buf = k.buffer(.Rest, "hwrt_pt_accum", pix_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let aov_normal_depth_buf = k.buffer(.Rest, "hwrt_pt_aov_nd", pix_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let aov_albedo_rough_buf = k.buffer(.Rest, "hwrt_pt_aov_ar", pix_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    let bg = k.dev.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: cam_buf.id, offset: 0u32, size: 128u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: nodes_buf.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: tris_buf.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: mats_buf.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: accum_buf.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: aov_normal_depth_buf.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: aov_albedo_rough_buf.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_TLAS, res_id: tlas.id, offset: 0u32, size: 0u32 },
+    ])?
+
+    HwrtPathTracer {
+        width: w, height: h, max_nodes: mn, max_tris: mt, max_materials: mm
+        mod_pt, bgl, pl, pipe
+        cam_buf, nodes_buf, tris_buf, mats_buf, accum_buf, aov_normal_depth_buf, aov_albedo_rough_buf, bg
+    }
+}
+
+/// Uploads BVH2 nodes, rich triangles, and PBR materials to GPU storage buffers.
+pub fn HwrtPathTracer.upload_scene(
+    mut pt: HwrtPathTracer,
+    mut dev: pe_gpu_abi.GpuDevice,
+    tris: [HwrtTraceTriGpu],
+    mats: [HwrtMaterialGpu],
+) fails { pe_gpu_abi.AbiError } {
+    let n_tris = std.num.min(tris.len(), pt.max_tris.to_u64())
+    let (nodes, ordered) = hwrt_build_bvh2(tris[0u64..n_tris])
+    let n_nodes = std.num.min(nodes.len(), pt.max_nodes.to_u64())
+
+    let node_bytes = Vec.with_capacity<u8>(n_nodes * 32u64)
+    for i in 0u64..n_nodes {
+        let nb = std.pod.to_bytes<HwrtBvhNodeGpu>(nodes[i])
+        for b in 0u64..nb.len() { node_bytes.push(nb[b]) }
+    }
+    if !node_bytes.is_empty() {
+        dev.queue_write_buffer(pt.nodes_buf, 0u32, node_bytes.view_of())?
+    }
+
+    let tri_bytes = Vec.with_capacity<u8>(ordered.len() * 112u64)
+    for i in 0u64..ordered.len() {
+        let tb = std.pod.to_bytes<HwrtTraceTriGpu>(ordered[i])
+        for b in 0u64..tb.len() { tri_bytes.push(tb[b]) }
+    }
+    if !tri_bytes.is_empty() {
+        dev.queue_write_buffer(pt.tris_buf, 0u32, tri_bytes.view_of())?
+    }
+
+    let n_mats = std.num.min(mats.len(), pt.max_materials.to_u64())
+    let mat_bytes = Vec.with_capacity<u8>(n_mats * 64u64)
+    for i in 0u64..n_mats {
+        let mb = std.pod.to_bytes<HwrtMaterialGpu>(mats[i])
+        for b in 0u64..mb.len() { mat_bytes.push(mb[b]) }
+    }
+    if !mat_bytes.is_empty() {
+        dev.queue_write_buffer(pt.mats_buf, 0u32, mat_bytes.view_of())?
+    }
+    pt.active_tris = ordered.len().to_u32()
+}
+
+/// Uploads the camera uniform and dispatches one progressive path-tracing sample pass.
+pub fn HwrtPathTracer.encode_trace(
+    mut pt: HwrtPathTracer,
+    mut dev: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cam: HwrtPathCameraGpu,
+) fails { pe_gpu_abi.AbiError } {
+    let c = cam
+    let d = c.dims_frame_bounces.to_array()
+    let f = c.flags_inst_tri_reset.to_array()
+    c.dims_frame_bounces = u32x4(pt.width, pt.height, pt.frame_index, std.num.max(d[3u64], 1u32))
+    c.flags_inst_tri_reset = u32x4(f[0u64], f[1u64], pt.active_tris, f[3u64])
+    dev.queue_write_buffer(pt.cam_buf, 0u32, std.pod.to_bytes<HwrtPathCameraGpu>(c))?
+
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("hwrt_path_trace")
+    enc.set_compute_pipeline(pt.pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pt.bg, no_dyn)
+    enc.dispatch_workgroups((pt.width + 7u32) / 8u32, (pt.height + 7u32) / 8u32, 1u32)
+    enc.end_compute_pass()
+    pt.frame_index += 1u32
+}
+
+pub fn HwrtPathTracer.release(move pt: HwrtPathTracer, mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder) {
+    enc.used_leases.push(pt.bg.lease)
+    enc.used_leases.push(pt.pipe.lease)
+    enc.used_leases.push(pt.pl.lease)
+    enc.used_leases.push(pt.bgl.lease)
+    enc.used_leases.push(pt.mod_pt.lease)
+    enc.used_leases.push(pt.cam_buf.lease)
+    enc.used_leases.push(pt.nodes_buf.lease)
+    enc.used_leases.push(pt.tris_buf.lease)
+    enc.used_leases.push(pt.mats_buf.lease)
+    enc.used_leases.push(pt.accum_buf.lease)
+    enc.used_leases.push(pt.aov_normal_depth_buf.lease)
+    enc.used_leases.push(pt.aov_albedo_rough_buf.lease)
+    k.let_go([pt.bg.lease, pt.pipe.lease, pt.pl.lease, pt.bgl.lease, pt.mod_pt.lease])
+    k.release_buffer(.Rest, pt.cam_buf)
+    k.release_buffer(.Geometry, pt.nodes_buf)
+    k.release_buffer(.Geometry, pt.tris_buf)
+    k.release_buffer(.Rest, pt.mats_buf)
+    k.release_buffer(.Rest, pt.accum_buf)
+    k.release_buffer(.Rest, pt.aov_normal_depth_buf)
+    k.release_buffer(.Rest, pt.aov_albedo_rough_buf)
+}
