@@ -1,0 +1,116 @@
+// Shows one actor under several lights and holds its material against values that you expect. Each light is a row of
+// the sheet, with the finished picture, the direct, the indirect and the specular light. The world stays the same.
+// It draws on the graphics card and needs the authoring player. Run cinema-arch.venom first, or name your own actor:
+// {"entity":"walker","tick":360,"camera":{"eye":[1.5,1.7,3.5],"target":[0,1,0],"fov":40},
+//  "lights":[{"label":"Morning","sun":[-0.7,1,0.9],"strength":3.5}],
+//  "rules":[{"buffer":"material","channel":"roughness","minimum":0.1,"maximum":1}]}.
+// A rule has a `target` and a `tolerance`, or a `minimum` and a `maximum`, and takes the `mean` unless `statistic` names
+// `min`, `max`, `median` or `p95`. The answer has `pass` and one row in `checks` for each rule and light.
+
+priv const LIGHTS: str = r##"[
+  {"label": "Morning", "sun": [-0.7, 1, 0.9], "strength": 3.5},
+  {"label": "Copper rim", "sun": [0.8, 0.4, -0.6], "strength": 5, "lights": [{"pos_radius": [-1.5, 1.7, 1, 5], "color_watts": [1, 0.21, 0.06, 30]}]}
+]"##
+priv const RULES: str = r##"[{"buffer": "material", "channel": "roughness", "minimum": 0.1, "maximum": 1}]"##
+
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
+}
+
+// A field of the input as JSON, or what is used without it.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+
+// A copy of an object with one field set.
+priv fn with(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let names: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..keys.len() {
+        if keys[i] != key { names.push(keys[i].clone()); out.push(values[i].clone()) }
+    }
+    names.push(key.clone())
+    out.push(value.clone())
+    std.json.Value.Object { keys: names.items, values: out.items }
+}
+priv fn list(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } { for i in 0u64..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let kept = std.json.Value.parse(state) catch { _ => return .Err("Expected the state of the last step") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    if step == 0u64 {
+        let lights = list(std.json.Value.parse(pick(req, "lights", LIGHTS)) catch { _ => return .Err("lights is a list") })
+        let rules = list(std.json.Value.parse(pick(req, "rules", RULES)) catch { _ => return .Err("rules is a list") })
+        if lights.is_empty() || lights.len() > 6u64 { return .Err("Give one to six lights") }
+        let passes: Vec<str> = ["color", "direct", "indirect", "specular"]
+        for rule in rules {
+            let name = at(rule, "buffer").as_str() ?? ""
+            if !passes.contains(name) { passes.push(name) }
+        }
+        let view = std.json.Value.parse(pick(req, "camera", "{\"eye\":[1.5,1.7,3.5],\"target\":[0,1,0],\"fov\":40}")) catch { _ => return .Err("camera is an object") }
+        let subject = "\"entity\":${pick(req, "entity", "\"walker\"")},\"width\":${pick(req, "width", "480")},\"height\":${pick(req, "height", "270")}"
+        for key in ["build", "run"] { if req.get_view(key) is .Some(v) { subject = "${subject},\"${key}\":${v.encode()}" } }
+        if req.get_view("run") is .None { subject = "${subject},\"revision\":\"$$revision\",\"tick\":${pick(req, "tick", "0")}" }
+        let calls: Vec<str> = []
+        for i in 0u64..lights.len() {
+            let camera = view.clone()
+            for key in ["sun", "strength", "lights"] { if lights[i].get_view(key) is .Some(v) { camera = with(camera, key, v.to_owned()) } }
+            calls.push("{\"op\":\"view.diagnose\",\"args\":{${subject},\"camera\":${camera.encode()},\"passes\":${std.json.encode(passes)},\"overlays\":[],\"isolate\":true,\"requestKey\":\"$$task/light${i}\"}}")
+        }
+        return .Ok("{\"continue\":true,\"lights\":${std.json.encode(lights)},\"rules\":${std.json.encode(rules)},\"calls\":[${std.text.join(calls, ",")}]}")
+    }
+    let lights = list(at(kept, "lights"))
+    let rules = list(at(kept, "rules"))
+    let replies = list(at(req, "lastResults"))
+    if step == 1u64 {
+        let tiles: Vec<str> = []
+        let calls: Vec<str> = []
+        for i in 0u64..lights.len() {
+            let seen = at(replies[i], "result")
+            if (at(seen, "verdict").as_str() ?? "") != "pass" { return .Err("Light ${i} could not be judged: ${at(seen, "reason").encode()}") }
+            if at(seen, "frameStamp.digest") != at(replies[0u64], "result.frameStamp.digest") { return .Err("The world changed between the lights") }
+            for pass in ["color", "direct", "indirect", "specular"] {
+                let label = "${at(lights[i], "label").as_str() ?? "Light ${i}"} ${pass}"
+                tiles.push("{\"label\":${std.json.encode(label)},\"artifact\":${at(seen, "captures.isolated-${pass}").encode()}}")
+            }
+            for rule in rules {
+                calls.push("{\"op\":\"view.buffer\",\"args\":{\"artifact\":${at(seen, "buffers.isolated.${at(rule, "buffer").as_str() ?? ""}").encode()},\"selection\":\"subject\"}}")
+            }
+        }
+        calls.push("{\"op\":\"view.sheet\",\"args\":{\"columns\":4,\"tiles\":[${std.text.join(tiles, ",")}],\"requestKey\":\"$$task/sheet\"}}")
+        return .Ok("{\"continue\":true,\"lights\":${std.json.encode(lights)},\"rules\":${std.json.encode(rules)},\"calls\":[${std.text.join(calls, ",")}]}")
+    }
+    let rows: Vec<str> = []
+    let pass = true
+    for i in 0u64..lights.len() * rules.len() {
+        let rule = rules[i % rules.len()]
+        let name = at(rule, "channel").as_str() ?? ""
+        let row = at(replies[i], "result.stats.${name}")
+        if row.is_null() { return .Err("${at(rule, "buffer").encode()} has no channel ${name}") }
+        let aim = at(rule, "target").as_f64() ?? 0.0f64
+        let off = at(rule, "tolerance").as_f64() ?? 0.0f64
+        let low = at(rule, "minimum").as_f64() ?? aim - off
+        let high = at(rule, "maximum").as_f64() ?? aim + off
+        let seen = at(row, at(rule, "statistic").as_str() ?? "mean")
+        let good = match seen.as_f64() { .Some(v) => v >= low && v <= high && (at(row, "count").as_u64() ?? 0u64) > 0u64 && (at(row, "invalid").as_u64() ?? 0u64) == 0u64, .None => false }
+        pass = pass && good
+        rows.push("{\"light\":${at(lights[i / rules.len()], "label").encode()},\"buffer\":${at(rule, "buffer").encode()},\"channel\":${std.json.encode(name)},\"observed\":${seen.encode()},\"minimum\":${low},\"maximum\":${high},\"pass\":${good}}")
+    }
+    .Ok("{\"pass\":${pass},\"checks\":[${std.text.join(rows, ",")}],\"sheet\":${at(replies[replies.len() - 1u64], "result.image").encode()}}")
+}
