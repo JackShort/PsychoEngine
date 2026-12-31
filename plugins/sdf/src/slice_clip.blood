@@ -10,7 +10,7 @@ pub struct SliceMesh {
     pub extent: f32
 }
 
-priv struct SliceClip {
+struct SliceClip {
     kept: Vec<u32>
     edges: std.Map<u64, u32> = std.Map.new<u64, u32>()
     rim: Vec<[u32; 2]> = []
@@ -140,7 +140,7 @@ priv fn SliceClip.crossing(mut c: SliceClip, vertices: [art.ModelVertex], distan
     .Ok(index)
 }
 
-priv fn SliceClip.triangle(mut c: SliceClip, vertices: [art.ModelVertex], distances: [f64],
+fn SliceClip.triangle(mut c: SliceClip, vertices: [art.ModelVertex], distances: [f64],
     corners: [u32; 3]) -> Result<(), str> {
     let kept = [0u32; 4]
     let boundary = [false; 4]
@@ -196,6 +196,7 @@ fn SliceSource.clip_subset(src: view SliceSource, r: view SculptSlice, subset: [
         !(r.scale > 0.0f32) || !std.f32.is_finite(r.scale) {
         return .Err("sdf: expected a finite cutting plane and positive cap scale")
     }
+    if !r.planes.is_empty() { validate_slice_planes(r)? }
     let skin = slice_palette(r.joint_pose.view_of(), src.palette)?
     if !r.target_pose.is_empty() && skin.is_empty() { return .Err("sdf: targetPose requires jointPose") }
     let target = slice_palette(r.target_pose.view_of(), r.target_pose.len())?
@@ -255,6 +256,9 @@ fn SliceSource.clip_subset(src: view SliceSource, r: view SculptSlice, subset: [
     art.pack_snap_to(mut clip.shell.vertices, extent)
     let cap = if r.cap == SCULPT_NONE { pe_render.MeshPatch { slot: 0u32 } }
         else { slice_cover(clip.shell.vertices.view_of(), clip.rim.view_of(), r)? }
+    // Stay in this posed frame until all cuts are complete. Bind the
+    // resulting sections to their final skin exactly once.
+    if !r.planes.is_empty() { slice_series(mut clip, mut cap, r, extent)? }
     if !skin.is_empty() {
         slice_publish_pose(mut clip.shell.vertices, mut cap.vertices, clip.kept.view_of(),
             distances.view_of(), fitted.view_of(), skin.view_of(), target.view_of(), r.joints.view_of())?

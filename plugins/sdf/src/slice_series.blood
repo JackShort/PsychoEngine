@@ -1,0 +1,103 @@
+/// An ordered intersection of half-spaces. A subsequent stroke can
+/// enter through the wall left by an earlier one. Keep that wall as
+/// actual indexed triangles, with its original tangent frame and UVs.
+/// No source retention or vertex work beyond the ordinary slice when
+/// the plane list is absent.
+namespace pe_sdf
+
+fn validate_slice_planes(r: view SculptSlice) -> Result<(), str> {
+    if r.piece == SCULPT_NONE || r.follow is .Some(_) || r.skin_region is .Some(_) {
+        return .Err("sdf: additional planes require an exterior without follow or skinRegion")
+    }
+    // Match the maximum cut count on a field piece, including the
+    // initial plane supplied directly on the slice.
+    if r.planes.len() >= 256u64 { return .Err("sdf: at most 256 planes per slice") }
+    for p in r.planes {
+        if !valid_sculpt_plane(p.point, p.normal) || p.normal == [0.0f32; 3] ||
+            !(p.scale > 0.0f32) || !std.f32.is_finite(p.scale) {
+            return .Err("sdf: expected a finite additional plane and positive cap scale")
+        }
+    }
+    .Ok(())
+}
+
+// Classify against the preceding output on the common GPU lattice.
+// Process the two materials separately so a cap edge and its matching
+// fabric edge never fight over a single tangent frame or skin record.
+priv fn slice_trim(mesh: view pe_render.MeshPatch, point: pe_math.DVec3, normal: pe_math.DVec3,
+    extent: f32) -> Result<SliceClip, str> {
+    let out = SliceClip { kept: Vec.filled<u32>(mesh.vertices.len(), SCULPT_NONE) }
+    let d = Vec.with_capacity<f64>(mesh.vertices.len())
+    for v in mesh.vertices { d.push(slice_double(v.pos).sub(point).dot(normal)) }
+    let ids = mesh.indices.view_of()
+    out.shell.indices = Vec.with_capacity<u32>(ids.len())
+    for i in 0u64..ids.len() / 3u64 {
+        let k = 3u64 * i
+        out.triangle(mesh.vertices.view_of(), d.view_of(), [ids[k], ids[k + 1u64], ids[k + 2u64]])?
+    }
+    if out.shell.indices.is_empty() {
+        out.shell.vertices.clear()
+        for i in 0u64..out.kept.len() { out.kept[i] = SCULPT_NONE }
+    } else {
+        art.pack_snap_to(mut out.shell.vertices, extent)
+        // An existing on-plane position is a wall corner too. Never
+        // restore its unsnapped bind coordinates at publication.
+        for i in 0u64..out.kept.len() {
+            if d[i] == 0.0 { out.kept[i] = SCULPT_NONE }
+        }
+    }
+    .Ok(move out)
+}
+
+// Weld the two oriented edge sets *only* in the contour builder. Reuse
+// exactly the same coverage, winding, holes and open-sheet checks as on
+// the first cut. New cap and clipped old walls retain disjoint charts.
+priv fn slice_join(mut shell: SliceClip, mut wall: SliceClip, plane: SlicePlane,
+    open_sheets: bool, fill_holes: bool) -> Result<pe_render.MeshPatch, str> {
+    if shell.rim.is_empty() && wall.rim.is_empty() {
+        return .Err("sdf: additional plane misses the retained surface")
+    }
+    let count = shell.shell.vertices.len()
+    if count + wall.shell.vertices.len() >= SCULPT_NONE.to_u64() {
+        return .Err("sdf: combined clipped surface exceeds local indices")
+    }
+    if !wall.rim.is_empty() {
+        let base = count.to_u32()
+        shell.shell.vertices.append_copy(wall.shell.vertices)
+        for edge in wall.rim { shell.rim.push([base + edge[0u64], base + edge[1u64]]) }
+    }
+    let added = slice_close(shell.shell.vertices.view_of(), shell.rim.view_of(),
+        plane, open_sheets, fill_holes)?
+    shell.shell.vertices.truncate(count)
+    if wall.shell.vertices.len() + added.vertices.len() >= SCULPT_NONE.to_u64() {
+        return .Err("sdf: accumulated wall exceeds local indices")
+    }
+    let start = wall.shell.vertices.len().to_u32()
+    wall.shell.vertices.append_copy(added.vertices)
+    for id in added.indices { wall.shell.indices.push(start + id) }
+    .Ok(std.mem.replace(mut wall.shell, pe_render.MeshPatch { slot: 0u32 }))
+}
+
+fn slice_series(mut clip: SliceClip, mut cap: pe_render.MeshPatch, r: view SculptSlice,
+    extent: f32) -> Result<(), str> {
+    for p in r.planes {
+        let origin = slice_double(p.point)
+        let normal = slice_double(p.normal).normalize_or_zero()
+        if normal == pe_math.DVec3.zero() { return .Err("sdf: degenerate additional plane") }
+        let shell = slice_trim(clip.shell, origin, normal, extent)?
+        if r.cap != SCULPT_NONE {
+            let wall = slice_trim(cap, origin, normal, extent)?
+            cap = slice_join(mut shell, mut wall, p, r.open_sheets, r.fill_holes)?
+        }
+        if !r.joint_pose.is_empty() {
+            // Compose the final map to the original fitted skin. Never
+            // recalculate a pose for a corner removed by an earlier cut.
+            for i in 0u64..clip.kept.len() {
+                let prior = clip.kept[i]
+                if prior != SCULPT_NONE { clip.kept[i] = shell.kept[prior.to_u64()] }
+            }
+        }
+        clip.shell = move shell.shell
+    }
+    .Ok(())
+}

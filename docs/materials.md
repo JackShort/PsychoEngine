@@ -568,6 +568,12 @@ Use `jointPose` for a one-time cut on a bent skin. Supply one rigid skin transfo
 * Omit `cap` for a sheet. Use `chartU:[0,1]` on a sheet to select whole UV charts with U in [0,1). A triangle crossing a chart limit fails validation.
 * Omit `piece` for a cap whose exterior is already clipped by its material. A rigid cap with one joint can use `"follow":{"actor":"speaker","expressions":["jaw"],"bound":2}` to follow up to 32 named expression weights. The absolute weight limit defaults to 2. Weights outside it fail validation. This mode cannot be combined with `jointPose`, `targetPose` or `chartU`.
 
+### Trim an earlier cut
+
+On an exterior slice, put additional cuts in `planes` in the order they occurred. Each entry takes a `point`, outward `normal` and optional positive UV `scale` in the same space as the first cut. Each new plane trims both the surviving shell and all earlier closing surfaces. The recipe supports at most 256 planes including the first. It cannot combine extra planes with `follow` or `skinRegion`.
+
+To separate a new piece, give two outputs the same cut history and reverse the last normal on one of them. Keep the output pieces and any cap slots distinct. Send the entire history on each edit. The indexed source stays intact. The game still supplies the new collision shapes, mass and motion.
+
 ## Character exports
 
 A character GLB needs nothing new to import. Everything below is optional, and a file without it reads as it did before: families come from the import settings, hair direction from the UVs, skin depth from the mesh, and no strands grow.

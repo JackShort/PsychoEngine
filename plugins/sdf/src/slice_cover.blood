@@ -40,7 +40,7 @@ priv struct SliceChart {
     scale: f32
 }
 
-priv fn slice_chart(r: view SculptSlice) -> SliceChart {
+priv fn slice_chart(r: SlicePlane) -> SliceChart {
     let n = pe_math.Vec3.from_array(r.normal).normalize_or_zero()
     let a = n.abs()
     let main = if a.x >= a.y && a.x >= a.z { n.x } else if a.y >= a.z { n.y } else { n.z }
@@ -377,6 +377,75 @@ priv fn slice_coverage(ids: [u64], points: [SlicePoint], holes: [u64]) -> Result
     .Ok(())
 }
 
+priv fn slice_indices(points: [SlicePoint], holes: [u64]) -> Result<Vec<u64>, str> {
+    let xy = Vec.with_capacity<f64>(points.len() * 2u64)
+    for p in points { xy.push(p.x); xy.push(p.y) }
+    let ids = pe_math.triangulate_2d(xy.view_of(), holes) catch {
+        pe_math.TriangulationError { message } => return .Err("sdf: cannot close cut contour: ${message}")
+    }
+    slice_recover(mut ids, points, holes)?
+    slice_coverage(ids.view_of(), points, holes)?
+    .Ok(move ids)
+}
+
+// Independent of the edge and area tests above. A contour that crosses
+// itself in the candidate view cannot define a one-to-one surface there.
+priv fn slice_simple(points: [SlicePoint]) -> bool {
+    let count = points.len()
+    for i in 0u64..count {
+        let a = points[i]
+        let b = points[(i + 1u64) % count]
+        for j in 0u64..i {
+            if j + 1u64 == i || (j == 0u64 && i + 1u64 == count) { continue }
+            if slice_touch(a, b, points[j], points[j + 1u64]) { return false }
+        }
+    }
+    true
+}
+
+// A snapped intersection is a spatial polygon. A one-grid-step edge
+// out of the plane can turn back across its neighbour when projected
+// orthogonally. Try bounded oblique views of that same spatial rim.
+// A point on the ideal plane retains its exact coordinates. No vertex
+// is displaced, combined or removed, including the two ends of the turn.
+priv fn slice_oblique_chart(mut points: Vec<SlicePoint>, vertices: [art.ModelVertex],
+    chart: SliceChart) -> Option<Vec<u64>> {
+    let axis = slice_double(chart.normal.to_array()).scale(chart.sign.to_f64())
+    let lift = Vec.with_capacity<f64>(points.len())
+    let reach = 0.0f64
+    let high = 0.0f64
+    for p in points {
+        let v = slice_double(vertices[p.vertex.to_u64()].pos)
+        let z = v.sub(chart.point).dot(axis)
+        high = pe_math.f64_max(high, std.f64.abs(z))
+        reach = pe_math.f64_max(reach, pe_math.f64_max(std.f64.abs(v.x),
+            pe_math.f64_max(std.f64.abs(v.y), std.f64.abs(v.z))))
+        lift.push(z)
+    }
+    // At most the conservative upper bound on a single 18-bit position
+    // interval for this contour, independent of which half was requested.
+    if !(high > 0.0) || high > reach / 131072.0 { return .None }
+    let winding = slice_signed(points.view_of()) > 0.0
+    let projected = Vec.with_capacity<SlicePoint>(points.len())
+    for slope in [0.125f64, -0.125f64, 0.5f64, -0.5f64] {
+        for along_u in [true, false] {
+            projected.clear()
+            for k in 0u64..points.len() {
+                let p = points[k]
+                if along_u { p.x += slope * lift[k] }
+                else { p.y += slope * lift[k] }
+                projected.push(p)
+            }
+            if (slice_signed(projected.view_of()) > 0.0) != winding { continue }
+            let .Ok(ids) = slice_indices(projected.view_of(), []) else { continue }
+            if !slice_simple(projected.view_of()) { continue }
+            points = move projected
+            return .Some(move ids)
+        }
+    }
+    .None
+}
+
 priv fn slice_face(mut cap: pe_render.MeshPatch, vertices: [art.ModelVertex], rings: [SliceLoop],
     index: u64, chart: SliceChart) -> Result<(), str> {
     let points = Vec.new<SlicePoint>()
@@ -387,13 +456,16 @@ priv fn slice_face(mut cap: pe_render.MeshPatch, vertices: [art.ModelVertex], ri
         holes.push(points.len())
         points.append_copy(rings[j].points)
     }
-    let xy = Vec.with_capacity<f64>(points.len() * 2u64)
-    for p in points { xy.push(p.x); xy.push(p.y) }
-    let ids = pe_math.triangulate_2d(xy.view_of(), holes.view_of()) catch {
-        pe_math.TriangulationError { message } => return .Err("sdf: cannot close cut contour: ${message}")
+    let ids = match slice_indices(points.view_of(), holes.view_of()) {
+        .Ok(indices) => move indices
+        .Err(reason) => {
+            // A change of projection must never alter nesting, bridge
+            // a cavity, join components or replace the original error.
+            if rings.len() != 1u64 || !holes.is_empty() { return .Err(move reason) }
+            let .Some(repaired) = slice_oblique_chart(mut points, vertices, chart) else { return .Err(move reason) }
+            move repaired
+        }
     }
-    slice_recover(mut ids, points.view_of(), holes.view_of())?
-    slice_coverage(ids.view_of(), points.view_of(), holes.view_of())?
     let start = cap.vertices.len().to_u32()
     let sign = if chart.sign < 0.0f32 { -127i8 } else { 127i8 }
     for p in points {
@@ -417,13 +489,19 @@ priv fn slice_face(mut cap: pe_render.MeshPatch, vertices: [art.ModelVertex], ri
 
 fn slice_cover(vertices: [art.ModelVertex], edges: [[u32; 2]],
     r: view SculptSlice) -> Result<pe_render.MeshPatch, str> {
-    let chart = slice_chart(r)
+    slice_close(vertices, edges, SlicePlane { point: r.point, normal: r.normal, scale: r.scale },
+        r.open_sheets, r.fill_holes)
+}
+
+fn slice_close(vertices: [art.ModelVertex], edges: [[u32; 2]], plane: SlicePlane,
+    open_sheets: bool, fill_holes: bool) -> Result<pe_render.MeshPatch, str> {
+    let chart = slice_chart(plane)
     let rim = slice_rim(vertices, edges)?
-    let rings = rim.extract_loops(vertices, chart, r.open_sheets)?
-    slice_nest(mut rings, r.fill_holes)?
+    let rings = rim.extract_loops(vertices, chart, open_sheets)?
+    slice_nest(mut rings, fill_holes)?
     let cap = pe_render.MeshPatch { slot: 0u32 }
     for i in 0u64..rings.len() {
-        if r.fill_holes || rings[i].depth % 2u64 == 0u64 {
+        if fill_holes || rings[i].depth % 2u64 == 0u64 {
             slice_face(mut cap, vertices, rings.view_of(), i, chart)?
         }
     }
