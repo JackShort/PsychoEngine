@@ -52,6 +52,7 @@ fn find_pairs(
     swept: bool,
     pad: f64,
     mut candidates: Vec<BodyPair>,
+    mut mobile_tree: QueryBvh,
 ) -> Result<bool, str> {
     let end = bodies.len() - 1u64
     let tick_dt = rules.tick_dt
@@ -111,20 +112,16 @@ fn find_pairs(
         }
     }
 
-    if use_broad_bvh {
-        broad_collect_pairs_bvh(
-            mobile_ivs.view_of(), w.static_broad_bvh.view(), bodies, excluded, mut candidates,
-        )
-    } else if end >= 64u64 {
-        // Large partial tick (>= 64 active bodies): use O(N log N) 3D BVH instead of O(N^2) X-SAP!
-        let f_items = Vec.with_capacity<QueryBvhItem>(fixed_ivs.len())
-        for fi in 0u64..fixed_ivs.len() {
-            f_items.push(QueryBvhItem { bounds: fixed_ivs[fi].bounds, entry_idx: fixed_ivs[fi].index.to_u32() })
+    if end >= 64u64 {
+        // A partial tick uses its own body numbers. Its enabled fixed
+        // intervals must never be looked up in the whole-world tree.
+        let partial = if use_broad_bvh { QueryBvh.empty() } else { fixed_interval_tree(fixed_ivs.view_of()) }
+        let fixed: view QueryBvh = if use_broad_bvh { w.static_broad_bvh.view() } else { partial }
+        if swept {
+            broad_collect_pairs_bvh(mobile_ivs.view_of(), fixed, bodies, excluded, mut candidates)
+        } else {
+            broad_collect_refit(mobile_ivs.view_of(), fixed, bodies, excluded, mut candidates, mut mobile_tree)
         }
-        let partial_static_bvh = QueryBvh.build(move f_items)
-        broad_collect_pairs_bvh(
-            mobile_ivs.view_of(), partial_static_bvh, bodies, excluded, mut candidates,
-        )
     } else {
         broad_collect_pairs(mobile_ivs.view_of(), fixed_ivs.view_of(), mut candidates, |lo, hi| {
             let a: view Rigid = bodies[lo]

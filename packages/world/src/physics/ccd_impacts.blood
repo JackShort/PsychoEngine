@@ -60,10 +60,21 @@ priv fn ccd_sweep_index(fixed: [BroadInterval], mobile: [BroadInterval], affecte
 /// callers sort and deduplicate before evaluating a single contact or cast.
 @deterministic
 priv fn ccd_outside_pairs(
-    index: QueryBvh, fixed: [BroadInterval], mobile: [BroadInterval],
+    index: QueryBvh, mobile_index: QueryBvh, fixed: [BroadInterval], mobile: [BroadInterval],
     base: [Rigid], body_island: [u32], island_id: u32, excluded: [BodyPair],
     m: u64, r: Rigid, box: Bounds, casting: bool, mut pairs: Vec<BodyPair>,
 ) {
+    if !mobile_index.is_empty() {
+        // The refitted tree stores ordinals into the time-zero mobile
+        // intervals, which can have gaps in their body numbers.
+        let walk = BvhWalk.new()
+        while mobile_index.next_near(box, mut walk) is .Some(ordinal) {
+            let other = mobile[ordinal].index
+            if body_island[other] == island_id || (casting && !r.ccd && !base[other].ccd) { continue }
+            let pair = ccd_canon(m, other)
+            if ccd_pairs_collide(r, base[other], pair, excluded) { pairs.push(pair) }
+        }
+    }
     if !index.is_empty() {
         let walk = BvhWalk.new()
         while index.next_near(box, mut walk) is .Some(other) {
@@ -71,8 +82,8 @@ priv fn ccd_outside_pairs(
             let pair = ccd_canon(m, other)
             if ccd_pairs_collide(r, base[other], pair, excluded) { pairs.push(pair) }
         }
-        return
     }
+    if !mobile_index.is_empty() || !index.is_empty() { return }
     for i in 0u64..fixed.len() {
         let other = fixed[i].index
         if !box.intersects(fixed[i].bounds) || (casting && !r.ccd && !base[other].ccd) { continue }
@@ -101,6 +112,7 @@ priv fn solve_local_impact(
     body_island: [u32],
     mobile_t0_bounds: [BroadInterval],
     sweep_index: QueryBvh,
+    mobile_index: QueryBvh,
     island_id: u32,
     island: CcdIsland,
     mut local_members: [Rigid],
@@ -129,7 +141,7 @@ priv fn solve_local_impact(
             impact_pairs.push(BodyPair { a: m, b: terrain_idx })
         }
         ccd_outside_pairs(
-            sweep_index, fixed_bounds, mobile_t0_bounds, base_bodies, body_island,
+            sweep_index, mobile_index, fixed_bounds, mobile_t0_bounds, base_bodies, body_island,
             island_id, excluded, m, rm, bm, false, mut impact_pairs,
         )
         for lj in (li + 1u64)..nm {
@@ -393,6 +405,7 @@ priv fn advance_island(
     body_island: [u32],
     mobile_t0_bounds: [BroadInterval],
     sweep_index: QueryBvh,
+    mobile_index: QueryBvh,
     island_id: u32,
     island: CcdIsland,
     dt: f64,
@@ -456,7 +469,7 @@ priv fn advance_island(
                     local_cands.push(BodyPair { a: m, b: terrain_idx })
                 }
                 ccd_outside_pairs(
-                    sweep_index, fixed_bounds, mobile_t0_bounds, base_bodies, body_island,
+                    sweep_index, mobile_index, fixed_bounds, mobile_t0_bounds, base_bodies, body_island,
                     island_id, excluded, m, rm, bm, true, mut local_cands,
                 )
                 for lj in (li + 1u64)..nm {
@@ -582,7 +595,7 @@ priv fn advance_island(
         last_solve = local_obs.len()
         if solve_local_impact(
             config, entries, terrain, rules, links, excluded, fixed_bounds, base_bodies, body_island,
-            mobile_t0_bounds, sweep_index, island_id, island, mut local_members.slice_mut(0u64, nm),
+            mobile_t0_bounds, sweep_index, mobile_index, island_id, island, mut local_members.slice_mut(0u64, nm),
             t_elapsed, left, winner, allow_escalate, mut local_obs,
                 // #if pe-contact-witnesses
                 mut local_witnesses,
