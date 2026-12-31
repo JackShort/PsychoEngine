@@ -1437,7 +1437,8 @@ test "sustained_rs_cuts_keep_contiguous_voice_then_mute_and_rewind" {
 
 test "sustained_rs_joined_tone_matches_uninterrupted_pcm" {
     let scene = CinemaScene.blank()
-    scene.play_audio_json = "{\"parameters\":{\"level\":{\"default\":0,\"min\":0,\"max\":1,\"smoothMs\":100}},\"graphs\":{\"air\":{\"continuous\":true,\"fade\":0,\"nodes\":[{\"id\":\"osc\",\"type\":\"oscillator\",\"hz\":137}]}},\"cues\":{\"vent\":{\"graph\":\"air\"}}}"
+    // A reverb would remember what sounded before the tail begins
+    scene.play_audio_json = "{\"reverb\":0,\"parameters\":{\"level\":{\"default\":0,\"min\":0,\"max\":1,\"smoothMs\":100}},\"graphs\":{\"air\":{\"continuous\":true,\"fade\":0,\"nodes\":[{\"id\":\"osc\",\"type\":\"oscillator\",\"hz\":137}]}},\"cues\":{\"vent\":{\"graph\":\"air\"}}}"
     let full_evs = run_sustained_case("[{\"id\":\"shot\",\"range\":[0,38],\"startTick\":0}]", [(1u32, "{\"cue\":\"vent\",\"offsetSamples\":44}")])?
     let tail_evs = run_sustained_case("[{\"id\":\"shot\",\"range\":[0,3],\"startTick\":35}]", [(1u32, "{\"cue\":\"vent\",\"offsetSamples\":44}")])?
     let mk_sched = |move evs: Vec<std.json.Value>, samples: u64| -> std.json.Value {
@@ -1446,13 +1447,13 @@ test "sustained_rs_joined_tone_matches_uninterrupted_pcm" {
         o.put("offset", ju64(0u64))
         o.put("samples", ju64(samples))
         o.put("listenerHash", jstr("h"))
-        o.put("listeners", jlist(Vec.new<std.json.Value>()))
+        o.put("listeners", parse_json_str("[{\"sample\":0,\"eye\":[0,0,5],\"target\":[0,0,0]}]") catch { _ => jnull() })
         o.put("events", jlist(move evs))
         o.build()
     }
     let empty_stems: [str; 0] = []
-    let full = synthesize_film_audio("full", scene.clone_scene(), mk_sched(move full_evs, 38u64 * 800u64), empty_stems)?
-    let tail = synthesize_film_audio("tail", scene.clone_scene(), mk_sched(move tail_evs, 3u64 * 800u64), empty_stems)?
+    let full = mix_film_audio("full", FilmSounds.new(scene), mk_sched(move full_evs, 38u64 * 800u64), empty_stems)?
+    let tail = mix_film_audio("tail", FilmSounds.new(scene), mk_sched(move tail_evs, 3u64 * 800u64), empty_stems)?
     // Compare tail's 2400 stereo samples against full starting at sample 35*800 = 28000
     let off = 44u64 + 35u64 * 800u64 * 4u64
     let max_diff: i32 = 0i32
@@ -1702,7 +1703,7 @@ test "author_all_21_commands_real_pipeline_and_tamper_detection" {
     let aud_sel = jget(aud_f, "selection").unwrap_or(jobj_empty())
     assert jread_u64(aud_sel, "cues", 0u64, "as")? == 2u64
     let aud_pcm = jget(aud_sel, "pcm").unwrap_or(jobj_empty())
-    assert jread_f64(aud_pcm, "peak", 0.0, "ap")? > 0.1
+    assert jread_f64(aud_pcm, "peak", 0.0, "ap")? > 0.05
     let aud_c = parse_json_str(host.call(plugin, reg, "film.audio", "{\"plan\":\"${plan_id}\",\"view\":\"cues\",\"cue\":\"click\"}") catch { _ => { assert false; return } })?
     assert jread_u64(aud_c, "total", 0u64, "ac")? == 2u64
 

@@ -3,6 +3,8 @@ namespace pe_cinema
 
 pub const AUDIO_GUARD_SAMPLES: u64 = 512u64
 pub const AUDIO_QUANTUM_SAMPLES: u64 = 128u64
+/// Frames of one packet of the offline mix, a multiple of the quantum.
+priv const AUDIO_PACKET: u64 = 4096u64
 pub const AUDIO_FRACTIONS: u32 = 65536u32
 pub const AUDIO_REACH: f64 = 10000.0
 pub const AUDIO_MATCH_BLOCK: u64 = 2048u64
@@ -19,65 +21,19 @@ pub struct SustainedParamSpec {
     pub smooth_ms: f32
 }
 
-pub struct SustainedGraphSpec {
-    pub continuous: bool
-    pub fade: f32
-    pub osc_hz: f32
-    pub is_noise: bool
-    pub noise_seed: u32
-    pub duration_sec: f32
-    pub gain: f32
-    pub bus: str
-}
-
-pub struct SustainedCueSpec {
-    pub graph: str
-    pub bus: str
-    pub gain: f32
-    pub hz: f32
-    pub duration_sec: f32
-}
-
-pub struct AmbientBedSpec {
-    pub preset: str
-    pub gain: f32
-    pub rise: f32
-    pub bus: str
-}
-
+/// What the schedule needs of the game's sounds: which of them last, and how fast their parameters move.
 pub struct SustainedBank {
     pub parameters: pe_codec.SortedMap<SustainedParamSpec>
-    pub graphs: pe_codec.SortedMap<SustainedGraphSpec>
-    pub cues: pe_codec.SortedMap<SustainedCueSpec>
-    pub ambient: Vec<AmbientBedSpec>
+    /// The continuous graphs by name, and of each cue the graph that it plays.
+    pub continuous: pe_codec.SortedMap<bool>
+    pub graph_of: pe_codec.SortedMap<str>
 }
 
 pub fn SustainedBank.empty() -> SustainedBank {
     SustainedBank {
         parameters: pe_codec.SortedMap.new<SustainedParamSpec>()
-        graphs: pe_codec.SortedMap.new<SustainedGraphSpec>()
-        cues: pe_codec.SortedMap.new<SustainedCueSpec>()
-        ambient: Vec.new<AmbientBedSpec>()
-    }
-}
-
-priv fn parse_ambient_bed(av: std.json.Value) -> Option<AmbientBedSpec> fails { CinemaError } {
-    match av {
-        .Str { value } => {
-            if value.is_empty() || value == "none" { return .None }
-            let rise: f32 = if value == "crowd" { 1.6f32 } else { 0.38f32 }
-            .Some(AmbientBedSpec { preset: value.clone(), gain: 0.3f32, rise, bus: "ambience" })
-        }
-        .Object { .. } => {
-            let preset = jread_str(av, "preset", "wind", "audio.ambient")?
-            if preset.is_empty() || preset == "none" { return .None }
-            let gain = pe_math.f32_clamp(jread_f32(av, "gain", 0.3f32, "audio.ambient")?, 0.0f32, 2.0f32)
-            let def_rise: f32 = if preset == "crowd" { 1.6f32 } else { 0.38f32 }
-            let rise = pe_math.f32_clamp(jread_f32(av, "rise", def_rise, "audio.ambient")?, 0.0f32, 10.0f32)
-            let bus = jread_str(av, "bus", "ambience", "audio.ambient")?
-            .Some(AmbientBedSpec { preset, gain, rise, bus })
-        }
-        _ => .None
+        continuous: pe_codec.SortedMap.new<bool>()
+        graph_of: pe_codec.SortedMap.new<str>()
     }
 }
 
@@ -98,83 +54,22 @@ pub fn SustainedBank.from_json(v: std.json.Value) -> SustainedBank fails { Cinem
         }
     }
     if jget(v, "graphs") is .Some(.Object { keys, values }) {
-        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
-        for i in 0u64..n {
-            let g = values[i]
-            let cont = jread_bool(g, "continuous", false, "audio.graphs")?
-            let fade = jread_f32(g, "fade", 0.0f32, "audio.graphs")?
-            let bus = jread_str(g, "bus", "sfx", "audio.graphs")?
-            let duration_sec = jread_f32(g, "duration", 0.12f32, "audio.graphs")?
-            let has_top_gain = jhas(g, "gain") && !(jget(g, "gain") is .Some(.Null))
-            let gain: f32 = if has_top_gain { jread_f32(g, "gain", 0.5f32, "audio.graphs")? } else { 0.5f32 }
-            let osc_hz: f32 = 220.0f32
-            let is_noise = false
-            let noise_seed: u32 = 1u32
-            if jget(g, "nodes") is .Some(.List { items }) {
-                for ni in 0u64..items.len() {
-                    let nd = items[ni]
-                    let ntype = jread_str(nd, "type", "", "audio.graphs.nodes")?
-                    if ntype == "oscillator" {
-                        osc_hz = jread_f32(nd, "hz", 220.0f32, "audio.graphs.nodes")?
-                    } else if ntype == "noise" {
-                        is_noise = true
-                        noise_seed = jread_u32(nd, "seed", 1u32, "audio.graphs.nodes")?
-                    } else if ntype == "gain" {
-                        let ng = jread_f32(nd, "gain", 1.0f32, "audio.graphs.nodes")?
-                        gain = if has_top_gain { gain * ng } else { ng }
-                    }
-                }
-            }
-            let _ = bank.graphs.insert(keys[i].clone(), SustainedGraphSpec {
-                continuous: cont, fade, osc_hz, is_noise, noise_seed, duration_sec, gain, bus
-            })
+        for i in 0u64..keys.len() {
+            let _ = bank.continuous.insert(keys[i].clone(), jread_bool(values[i], "continuous", false, "audio.graphs")?)
         }
     }
     if jget(v, "cues") is .Some(.Object { keys, values }) {
-        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
-        for i in 0u64..n {
-            let c = values[i]
-            let graph = jread_str(c, "graph", "", "audio.cues")?
-            let bus = jread_str(c, "bus", "sfx", "audio.cues")?
-            let gain = jread_f32(c, "gain", 0.5f32, "audio.cues")?
-            let hz = jread_f32(c, "hz", 440.0f32, "audio.cues")?
-            let dur = jread_f32(c, "duration", 0.08f32, "audio.cues")?
-            let _ = bank.cues.insert(keys[i].clone(), SustainedCueSpec {
-                graph, bus, gain, hz, duration_sec: dur
-            })
-        }
-    }
-    if jget(v, "ambient") is .Some(amb) {
-        match amb {
-            .List { items } => {
-                for i in 0u64..items.len() {
-                    if parse_ambient_bed(items[i])? is .Some(bed) {
-                        bank.ambient.push(move bed)
-                    }
-                }
-            }
-            _ => {
-                if parse_ambient_bed(amb)? is .Some(bed) {
-                    bank.ambient.push(move bed)
-                }
-            }
+        for i in 0u64..keys.len() {
+            let graph = jread_str(values[i], "graph", "", "audio.cues")?
+            if !graph.is_empty() { let _ = bank.graph_of.insert(keys[i].clone(), move graph) }
         }
     }
     bank
 }
 
 pub fn SustainedBank.is_continuous(bank: SustainedBank, cue: str) -> bool {
-    if bank.graphs.get_view(cue) is .Some(g) {
-        if g.continuous { return true }
-    }
-    if bank.cues.get_view(cue) is .Some(c) {
-        if !c.graph.is_empty() {
-            if bank.graphs.get_view(c.graph) is .Some(g) {
-                return g.continuous
-            }
-        }
-    }
-    false
+    if (bank.continuous.get_view(cue) ?? false) { return true }
+    match bank.graph_of.get_view(cue) { .Some(graph) => bank.continuous.get_view(graph) ?? false, .None => false }
 }
 
 // ============================================================================
@@ -699,7 +594,7 @@ pub fn Director.audio_full(mut d: Director, settings: PlanSettings) -> std.json.
         eo.put("frame", ju32(cue.frame))
         eo.put("gain", jf64(cue.gain))
         eo.put("pitch", jf64(cue.pitch))
-        eo.put("bus", match cue.bus { .Some(b) => jstr(b), .None => jnull() })
+        eo.put("bus", match cue.bus { .Some(b) => jstr(bus_name(b)), .None => jnull() })
         eo.put("at", match cue.at { .Some(a) => jvec3_f32(a), .None => jnull() })
         eo.put("caption", match cue.caption { .Some(cp) => jstr(cp), .None => jnull() })
         eo.put("sample", ju64(d.seq.sample(cue.frame) + off))
