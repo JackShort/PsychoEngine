@@ -1319,6 +1319,7 @@ function step(time,eyes,after=false){
     input:activeInput,pulse,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  if(phase==='replay'){
    args.stopAtTick=replayUntil
+   if(fixedReplay)args.measurePasses=true
    if(fixedReplay&&state.elapsed>0){
      // A level can otherwise hand a due tick to the next draw. Each fixed
      // picture is a stop boundary, including the penultimate picture.

@@ -87,14 +87,26 @@ export function passOverlapSummary(gpu,buffers=[]){
     normalizedMs:dist(normByPass[name]),
   })).filter(p=>p.raw.n>0).sort((a,b)=>(b.meanNormalizedMs??0)-(a.meanNormalizedMs??0))
   // Aggregate exact sweep-line interval attribution from renderer.report().timing when present.
-  const timedSnapshots=buffers.map(b=>b?.timing).filter(t=>t&&Array.isArray(t.passes)&&Number.isFinite(t.totalMs)&&t.totalMs>0)
+  // Readbacks can trail the picture that triggered a report. Count a batch
+  // once, and only when its frame is in this measurement window.
+  const eligible=new Set(gpu.map(row=>row[0]))
+  const timedSnapshots=buffers.map(b=>b?.timing).filter(t=>t&&Array.isArray(t.passes)&&Number.isFinite(t.totalMs)&&t.totalMs>0&&
+    (t.frame==null||eligible.delete(t.frame)))
   let intervals=null
   if(timedSnapshots.length){
     const byPass=new Map()
     for(const snap of timedSnapshots){
+      // Several views or dispatches can share a label within a frame.
+      const frameTotals=new Map()
       for(const p of snap.passes){
         const passName=p.name??p.label
         if(!passName)continue
+        if(!frameTotals.has(passName))frameTotals.set(passName,{...p})
+        else for(const key of ['rawMs','exclusiveMs','attributedMs','attributedShare','watermarkDeltaMs']){
+          frameTotals.get(passName)[key]+=p[key]
+        }
+      }
+      for(const [passName,p] of frameTotals){
         let entry=byPass.get(passName)
         if(!entry){entry={raw:[],exclusive:[],attributed:[],share:[],watermark:[]};byPass.set(passName,entry)}
         entry.raw.push(p.rawMs);entry.exclusive.push(p.exclusiveMs);entry.attributed.push(p.attributedMs)
