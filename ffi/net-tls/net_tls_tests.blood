@@ -993,3 +993,110 @@ test "live OpenSSL mTLS s2s mesh PM protocol handoff roundtrip" {
         assert got_ack.contains("\"type\":\"handoffAck\"") && got_ack.contains("\"newEpoch\":2")
     }
 }
+
+test "a host is found by its address and by its name" {
+    provide { NetTlsRaw } {
+        let v4 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 7777u16)
+        let only = |host: str, port: u16, want: std.sys.SocketAddr| -> bool {
+            let found = resolve_host(host, port)
+            found.len() == 1u64 && found[0u64] == want
+        }
+        assert only("127.0.0.1", 7777u16, v4)
+        assert only("::1", 7777u16, .V6 { ip: std.sys.Ipv6Addr { hi: 0u64, lo: 1u64 }, port: 7777u16, scope_id: 0u32 })
+        assert only("2001:db8::ff00:42", 1u16, .V6 { ip: std.sys.Ipv6Addr { hi: 0x2001_0db8_0000_0000u64, lo: 0xff00_0042u64 }, port: 1u16, scope_id: 0u32 })
+        // Many systems put `::1` first, and a server that listens on 127.0.0.1 has to be found too
+        let local = resolve_host("localhost", 7777u16)
+        let listed = for i in 0u64..local.len() { if local[i] == v4 { break true } } else { false }
+        assert listed
+        // `.invalid` never exists (RFC 2606)
+        assert resolve_host("no-such-host.invalid", 7777u16).is_empty()
+        assert resolve_host("", 7777u16).is_empty()
+    }
+}
+
+/// Bytes with the highest one first, as in the header of a packet.
+priv fn put_be(mut out: Vec<u8>, value: u64, count: u64) {
+    for i in 0u64..count { out.push(((value >> ((count - 1u64 - i) * 8u64)) & 255u64).to_u8()) }
+}
+
+/// The packet that closes connection `cid`.
+priv fn close_packet(cid: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(0xC3u8)
+    put_be(mut out, 1u64, 4u64)
+    for id in [cid, cid] { out.push(8u8); put_be(mut out, id, 8u64) }
+    put_be(mut out, 1u64, 4u64)
+    // No protocol, the largest packet, and the hash of a certificate
+    put_be(mut out, 35u64, 2u64)
+    out.push(0u8)
+    put_be(mut out, 1200u64, 2u64)
+    for _ in 0u64..32u64 { out.push(0u8) }
+    out
+}
+
+/// The packet that carries `text` on connection `cid`.
+priv fn data_packet(cid: u64, text: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(0x43u8)
+    put_be(mut out, cid, 8u64)
+    put_be(mut out, 1u64, 4u64)
+    out.push(0x31u8)
+    out.push((text.len() + 1u64).to_u8())
+    out.push(0u8)
+    out.push_bytes(text)
+    out
+}
+
+test "a stranger can neither close, take over nor speak on the connection of a player" {
+    provide { NetTlsRaw } {
+        let .Ok(srv) = QuicEndpoint.open_server_self_signed(loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32) else { assert false; return }
+        defer { srv.close() }
+        let .Ok(cli) = QuicEndpoint.open_client(loopback_v4(0u16), "h3", 1200u32, 0u32) else { assert false; return }
+        defer { cli.close() }
+        let .Ok(cid) = cli.connect(loopback_v4(srv.local_port), "localhost") else { assert false; return }
+        for _ in 0u32..2000u32 {
+            let _ = srv.poll(16u32)
+            let _ = cli.poll(16u32)
+            if cli.stats().handshakes_completed >= 1u32 { break }
+        }
+        let hear = |ep: QuicEndpoint| -> str {
+            for _ in 0u32..400u32 {
+                let _ = ep.poll(64u32)
+                if ep.try_recv_datagram_ex() is .Ok(.Some(rx)) { return std.text.from_utf8_lossy(rx.data.view_of()) }
+            }
+            ""
+        }
+        assert cli.send_datagram(cid, b"player") is .Ok(_)
+        assert hear(srv) == "player"
+
+        let here = zero_addr()
+        let sock = NetTlsRaw.udp_bind(loopback_v4(0u16), mut here)
+        assert sock >= 0i64
+        defer { NetTlsRaw.udp_close(sock) }
+        let io = zero_io_result()
+        // 0 is how this side names its latest connection. From outside it names none
+        NetTlsRaw.udp_send_to(sock, data_packet(0u64, b"mine now").view_of(), loopback_v4(srv.local_port), mut io)
+        NetTlsRaw.udp_send_to(sock, close_packet(0u64).view_of(), loopback_v4(srv.local_port), mut io)
+        assert io.status == NET_OK
+        assert hear(srv) == ""
+        assert srv.stats().active_conns == 1u32
+        assert srv.send_datagram(cid, b"for the player") is .Ok(_)
+        assert hear(cli) == "for the player"
+        // A player listens to nobody but the host
+        let cli_at = zero_addr()
+        assert NetTlsRaw.quic_local_addr(cli.handle, mut cli_at) == NET_OK
+        for id in [0u64, 12345u64] { NetTlsRaw.udp_send_to(sock, data_packet(id, b"a lie").view_of(), loopback_v4(cli_at.port), mut io) }
+        assert hear(cli) == ""
+        // More strangers than the port has places for
+        for i in 0u64..600u64 {
+            NetTlsRaw.udp_send_to(sock, data_packet(1000u64 + i, b"noise").view_of(), loopback_v4(srv.local_port), mut io)
+            let _ = srv.poll(16u32)
+            while srv.try_recv_datagram_ex() is .Ok(.Some(_)) {}
+        }
+        assert srv.stats().active_conns == 256u32
+        assert cli.send_datagram(cid, b"still here") is .Ok(_)
+        assert hear(srv) == "still here"
+        assert srv.send_datagram(cid, b"so am I") is .Ok(_)
+        assert hear(cli) == "so am I"
+    }
+}

@@ -359,6 +359,7 @@ test "cli_dist_net_multiroom_host_ws_isolation_and_sigterm_drain" {
         std.sys.Poll.Live,
         std.sys.Random.Live,
         std.sys.Signals.Live,
+        pe.ffi.net_tls.NetTlsRaw,
     } {
         let sig_watch = match (try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])) {
             .Ok(w) => move w
@@ -451,7 +452,7 @@ test "cli_dist_net_multiroom_host_ws_isolation_and_sigterm_drain" {
 // 3. Live `pe relay`, `pe mesh <coordinator|shard|proxy>`, `pe proxy` & mTLS
 // ---------------------------------------------------------------------------
 
-test "cli_dist_net_relay_mesh_proxy_and_openssl_tls" {
+test "cli_dist_net_relay_mesh_and_proxy" {
     provide {
         std.sys.Env.Snapshot,
         std.sys.SystemFs,
@@ -542,9 +543,18 @@ test "cli_dist_net_relay_mesh_proxy_and_openssl_tls" {
             || -> bool { coord.step(2u64) },
         ) ?? ""
         assert reg_r.contains("\"type\":\"registered\"") && reg_r.contains("\"shardCount\":1")
+        // A shard that reports too many players gives half of its cells to the one that waits
+        let _ = test_pm_roundtrip_stepped(cfd, mut crx, "{\"type\":\"addIdleShard\",\"shard\":5,\"address\":\"127.0.0.1:9005\"}", || -> bool { coord.step(2u64) })
+        let health = |seats: u64| -> str { "{\"type\":\"shardHealth\",\"shard\":1,\"tick\":10,\"seats\":${seats},\"ownedEntities\":50,\"tickMsP95\":2.5}" }
+        let calm = test_pm_roundtrip_stepped(cfd, mut crx, health(4u64), || -> bool { coord.step(2u64) }) ?? ""
+        assert calm.contains("\"change\":null")
+        let split = test_pm_roundtrip_stepped(cfd, mut crx, health(900u64), || -> bool { coord.step(2u64) }) ?? ""
+        assert split.contains("\"change\":{\"kind\":\"split\",\"from\":1,\"to\":5}")
+        let topology = test_pm_roundtrip_stepped(cfd, mut crx, "{\"type\":\"topology\"}", || -> bool { coord.step(2u64) }) ?? ""
+        assert topology.contains("\"shardCount\":2") && topology.contains("127.0.0.1:9005") && !topology.contains("0,0,0:3,0,3")
         std.sys.Net.close_quiet(move cfd)
         let c_end = coord.finish()
-        assert c_end.contains("\"ended\":true") && c_end.contains("\"shards\":1")
+        assert c_end.contains("\"ended\":true") && c_end.contains("\"shards\":2")
 
         let shard = match MeshShardServerCli.start([
             "shard", "--shard", "2", "--bounds", "4,0,0:7,0,3", "--bind", "127.0.0.1:0", "--token", "mesh-secret-1",
@@ -576,7 +586,7 @@ test "cli_dist_net_relay_mesh_proxy_and_openssl_tls" {
 
         // Proxy ingests the exact SlabFrame emitted by the live Shard!
         let proxy = match MeshProxyServerCli.start([
-            "proxy", "--bind", "127.0.0.1:0", "--proxy-id", "edge-1",
+            "proxy", "--bind", "127.0.0.1:0", "--proxy-id", "edge-1", "--token", "mesh-secret-1",
         ], .None) {
             .Ok(s) => move s
             .Err(_) => { assert false; return }
@@ -585,32 +595,23 @@ test "cli_dist_net_relay_mesh_proxy_and_openssl_tls" {
         assert p_ready.contains("\"role\":\"proxy\"") && p_ready.contains("\"wsUrl\":") && p_ready.contains("\"healthzUrl\":")
         let (px_fd, px_p, px_upg) = test_ws_upgrade_stepped(proxy.port, "/ws", || -> bool { proxy.step(2u64) })
         assert px_upg
+        // Players are on this port too, so a slab without the token changes nothing
+        assert test_ws_send_text_stepped(px_fd, slab_json, || -> bool { proxy.step(2u64) })
+        let denied = test_ws_recv_text_stepped(px_fd, mut px_p, || -> bool { proxy.step(2u64) }) ?? ""
+        assert denied.contains("authentication failed")
+        assert proxy.proxy.merged_count() == 0u64
+        let slab_json = "{\"token\":\"mesh-secret-1\",${slab_json[1u64..slab_json.len()]}"
         assert test_ws_send_text_stepped(px_fd, slab_json, || -> bool { proxy.step(2u64) })
         let pack = test_ws_recv_text_stepped(px_fd, mut px_p, || -> bool { proxy.step(2u64) }) ?? ""
         assert pack.contains("\"type\":\"slabAck\"") && pack.contains("\"mergedEntities\":1")
         std.sys.Net.close_quiet(move px_fd)
         let px_end = proxy.finish()
         assert px_end.contains("\"ended\":true") && px_end.contains("\"mergedEntities\":1")
-
-        // 3c. Audited OpenSSL TLS & mTLS PEM verification via pe.ffi.net_tls
-        let tls_dir = test_folder.fresh("cli-dist-net-tls")
-        let ident = match pe.ffi.net_tls.TlsIdentity.generate_self_signed("mesh-test.local", 1u32) {
-            .Ok(id) => move id
-            .Err(_) => { assert false; return }
-        }
-        let cert_p = "${tls_dir}/cert.pem"
-        let key_p = "${tls_dir}/key.pem"
-        assert (try std.sys.Fs.write(cert_p, ident.cert_pem)).is_ok()
-        assert (try std.sys.Fs.write(key_p, ident.key_pem)).is_ok()
-        assert verify_net_tls_pem_files(cert_p, key_p, .None, false).is_ok()
-        assert verify_net_tls_pem_files(cert_p, key_p, .Some(cert_p.clone()), true).is_ok()
-        assert validate_cli_net_tls_flags(["mesh", "coordinator", "--s2s-tls-cert", cert_p.clone(), "--s2s-tls-key", key_p.clone(), "--s2s-tls-ca", cert_p.clone()]).is_ok()
-        assert validate_cli_net_tls_flags(["host", "--tls-cert", cert_p.clone()]).is_err()
     }
 }
 
 test "a shard takes over an actor where it stands and with its player" {
-    provide { std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, pe.ffi.net_tls.NetTlsRaw, std.sys.SystemFs } {
         let shard = match MeshShardServerCli.start([
             "shard", "--shard", "2", "--bounds", "4,0,0:7,0,3", "--bind", "127.0.0.1:0", "--token", "mesh-secret-2",
         ], .None) {

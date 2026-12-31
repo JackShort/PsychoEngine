@@ -28,7 +28,6 @@ struct OpenProject {
     db: Option<engine.SqliteProjectStore>
     jobs: ServiceJobs
     games: LiveHost
-    net: NetworkListenerHost
     /// When it was last used, on the clock of `std.perf.now_ns`.
     used_ns: u64
 }
@@ -40,17 +39,15 @@ needs { std.sys.Fs } {
     let root = match db { .Some(d) => d.root.clone(), .None => "" }
     let jobs = ServiceJobs.new(root, mut own, opts.job_worker)
     let games = LiveHost.new(mut own, opts)
-    let net = NetworkListenerHost.new()
-    OpenProject { number, folder: folder.clone(), svc: move own, db: move db, jobs: move jobs, games: move games, net: move net, used_ns: std.perf.now_ns() }
+    OpenProject { number, folder: folder.clone(), svc: move own, db: move db, jobs: move jobs, games: move games, used_ns: std.perf.now_ns() }
 }
 
 /// How long the service may sleep, at most, without keeping a job or a game of this project waiting.
 fn OpenProject.may_sleep_ns(p: OpenProject, now_ns: u64) -> u64 {
-    let base = p.games.may_sleep_ns(p.svc, now_ns, p.jobs.may_sleep_ns())
-    if p.net.len() > 0u64 { std.num.min(base, 20_000_000u64) } else { base }
+    p.games.may_sleep_ns(p.svc, now_ns, p.jobs.may_sleep_ns())
 }
 
-/// One look at its jobs, live games, and live network listeners. No more than `room` jobs begin.
+/// One look at its jobs and live games. No more than `room` jobs begin.
 /// With `ends` nothing does, and whoever waits for a game hears that.
 fn OpenProject.turn(mut p: OpenProject, mut poller: std.sys.Poller, now_ns: u64, room: u64, ends: bool)
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
@@ -60,29 +57,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
     }
     p.jobs.turn(mut p.svc, p.db, room)
     p.games.turn(mut p.svc, mut poller, now_ns)
-    if p.net.len() > 0u64 {
-        let _ = p.net.pump_all(now_ns / 1_000_000_000u64)
-    }
-}
-
-/// QUIC-enabled `OpenProject.turn`: pumps jobs, live games, and live RFC 9221 QUIC/WebTransport
-/// + TCP/WS + UDP `0xD1` fallback listeners (`pump_all_quic`).
-fn OpenProject.turn_quic(mut p: OpenProject, mut poller: std.sys.Poller, now_ns: u64, room: u64, ends: bool)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
-    if ends {
-        p.games.stop(mut p.svc, mut poller)
-        return
-    }
-    p.jobs.turn(mut p.svc, p.db, room)
-    p.games.turn(mut p.svc, mut poller, now_ns)
-    if p.net.len() > 0u64 {
-        let _ = p.net.pump_all_quic(now_ns / 1_000_000_000u64)
-    }
 }
 
 /// Whether something goes on in it without any request.
 priv fn OpenProject.is_at_work(p: OpenProject) -> bool {
-    p.svc.live.games.count_running() > 0u64 || p.net.len() > 0u64 || p.jobs.has_work(p.svc.jobs)
+    p.svc.live.games.count_running() > 0u64 || p.jobs.has_work(p.svc.jobs)
 }
 
 /// Whether nobody has used it for so long that it can close. With `at_once` that is no time at all, but
@@ -97,36 +76,13 @@ priv fn OpenProject.can_close(p: OpenProject, now_ns: u64, at_once: bool) -> boo
 /// Whether its history is still where it was when the project was opened.
 priv fn OpenProject.is_there(p: OpenProject) -> bool needs { std.sys.Fs } { p.folder.is_empty() || engine.has_history(p.folder) }
 
-/// Stops its players and network listeners, gives its jobs back to the queue for the next service, and saves.
+/// Stops its players, gives its jobs back to the queue for the next service, and saves.
 /// Returns why something is not saved.
 fn OpenProject.end(move p: OpenProject, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
-    let OpenProject { number: _, folder: _, svc, db, jobs, games, net, used_ns: _ } = move p
+    let OpenProject { number: _, folder: _, svc, db, jobs, games, used_ns: _ } = move p
     let own = move svc
     let players = move games
-    net.close_all()
-    players.stop(mut own, mut poller)
-    players.end(mut poller)
-    jobs.end(mut own)
-    let unsaved = save_changes(db, mut own)
-    if db is .Some(d) {
-        let flushed = own.sync_on_service_close(mut d)
-        if unsaved is .None {
-            if flushed is .Err(f) { unsaved = .Some(f) }
-        }
-        close_project_database(d, mut own)
-    }
-    unsaved
-}
-
-/// QUIC-enabled `OpenProject.end`: tears down live RFC 9221 QUIC/WebTransport + TCP/WS/UDP
-/// listeners cleanly via `net.close_all_quic()`, then stops players/jobs and saves.
-fn OpenProject.end_quic(move p: OpenProject, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
-    let OpenProject { number: _, folder: _, svc, db, jobs, games, net, used_ns: _ } = move p
-    let own = move svc
-    let players = move games
-    net.close_all_quic()
     players.stop(mut own, mut poller)
     players.end(mut poller)
     jobs.end(mut own)
@@ -196,21 +152,6 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
     }
 }
 
-/// QUIC-enabled `OpenProjects.turn`: pumps jobs, games, and live RFC 9221 QUIC listeners across all open projects.
-fn OpenProjects.turn_quic(mut all: OpenProjects, mut poller: std.sys.Poller, now_ns: u64, ends: bool)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
-    let running: u64 = 0u64
-    for i in 0u64..all.list.len() { running += all.list[i].jobs.runner.count() }
-    all.first += 1u64
-    let n = all.list.len()
-    for k in 0u64..n {
-        let i = (all.first + k) % n
-        let before = all.list[i].jobs.runner.count()
-        all.list[i].turn_quic(mut poller, now_ns, engine.MAX_RUNNING_JOBS - std.num.min(running, engine.MAX_RUNNING_JOBS), ends)
-        running = running - before + all.list[i].jobs.runner.count()
-    }
-}
-
 /// Closes the projects that nobody uses any more. One that is at work is in use without any request, and
 /// one that cannot be saved stays open and is tried again. The first never closes.
 fn OpenProjects.close_unused(mut all: OpenProjects, mut poller: std.sys.Poller, now_ns: u64)
@@ -265,20 +206,6 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, p
     for one in move list {
         let folder = one.folder.clone()
         if one.end(mut poller) is .Some(f) {
-            if unsaved is .None { unsaved = .Some(engine.EngineFault.with_detail(f.code, if folder.is_empty() { f.message.clone() } else { "${folder}: ${f.message}" }, f.detail_json)) }
-        }
-    }
-    unsaved
-}
-
-/// QUIC-enabled `OpenProjects.end`: closes live RFC 9221 QUIC listeners across all open projects before shutdown.
-fn OpenProjects.end_quic(move all: OpenProjects, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
-    let OpenProjects { list, folders: _, next: _, pages: _, first: _, look_at_ns: _ } = move all
-    let unsaved: Option<engine.EngineFault> = .None
-    for one in move list {
-        let folder = one.folder.clone()
-        if one.end_quic(mut poller) is .Some(f) {
             if unsaved is .None { unsaved = .Some(engine.EngineFault.with_detail(f.code, if folder.is_empty() { f.message.clone() } else { "${folder}: ${f.message}" }, f.detail_json)) }
         }
     }
@@ -419,8 +346,7 @@ priv fn enqueue_host_background_job(
 ///    over both `daemon.cli` and direct RPC envelopes (`enqueue_host_background_job`),
 /// 2. `asset.import` via `ImportersAssetCooker` (`import_model_asset_host`), and
 /// 3. All 22 compiled plugins via full `AuthorCtx` host loop + kept materialization +
-///    Cinema FFmpeg delivery handoff + live `NetworkListenerHost` (`execute_plugin_with_network_host`).
-/// Also intercepts `daemon.cli` forwarded commands whose inner op requires `NetworkListenerHost`.
+///    Cinema FFmpeg delivery handoff. The network commands go another way, `program_request`.
 /// For HTTP `POST /api/rpc`, enforces `engine.refuse_web_request` (token + Host/Origin web guard) FIRST.
 priv fn OpenProject.try_answer_host_envelope(
     mut p: OpenProject,
@@ -512,7 +438,7 @@ priv fn OpenProject.try_answer_host_envelope(
             .Some(enqueue_host_background_job(mut p, cli_op, cli_payload))
         } else if p.svc.plugins.commands.contains(cli_op) {
             read_named_builds(cli_payload, mut p.svc)
-            .Some(execute_plugin_with_network_host(mut p.svc, mut p.net, bundle, cli_op, cli_payload))
+            .Some(execute_plugin_author_loop(mut p.svc, bundle, cli_op, cli_payload))
         } else {
             .None
         }
@@ -546,7 +472,7 @@ priv fn OpenProject.try_answer_host_envelope(
             .Some(import_model_asset_host(mut p.svc, args_json))
         } else if p.svc.plugins.commands.contains(op_name) {
             read_named_builds(trimmed, mut p.svc)
-            .Some(execute_plugin_with_network_host(mut p.svc, mut p.net, bundle, op_name, args_json))
+            .Some(execute_plugin_author_loop(mut p.svc, bundle, op_name, args_json))
         } else {
             .None
         }
@@ -746,5 +672,5 @@ fn OpenProjects.close(mut all: OpenProjects, at: u64, mut poller: std.sys.Poller
 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
     // The last one takes its place
     let one = all.list.swap_remove(at) catch { _ => return .None }
-    one.end_quic(mut poller)
+    one.end(mut poller)
 }

@@ -1,0 +1,381 @@
+/// The local game services: names, lobbies, high scores, releases and saves that one trusted host keeps.
+/// A name is a label the host gave, not proof of who somebody is. Nothing here leaves the machine.
+namespace pe_network
+
+pub const MAX_SERVICE_CHANGE: u64 = 65_536u64
+pub const MAX_SERVICE_STATE: u64 = 4_194_304u64
+pub const MAX_SERVICE_PENDING: u64 = 64u64
+pub const MAX_SERVICE_OPERATIONS: u64 = 8_192u64
+const MAX_SERVICE_POINTS: i64 = 9007199254740991i64
+
+@derive(Copy, Eq, Show)
+pub enum ServiceOpStatus {
+    Pending
+    Committed
+    Conflict
+    Cancelled
+}
+
+pub struct ServiceSaveSlot {
+    pub version: u32
+    pub device: str
+    pub data_json: str
+}
+
+pub struct ServiceLobby {
+    pub id: str
+    pub host: str
+    pub build: str
+    /// The profile on each seat, empty where nobody sits.
+    pub players: Vec<str>
+    pub closed: bool
+}
+
+/// A package of `network.export` that a channel offers.
+pub struct ServiceRelease {
+    pub channel: str
+    pub version: u32
+    pub build: str
+    pub path: str
+    pub manifest_sha256: str
+    pub manifest_digest: str
+}
+
+/// A save that was made from an older version than the stored one.
+pub struct ServiceConflict {
+    /// The operation that proposed it.
+    pub id: str
+    pub profile: str
+    pub slot: str
+    pub base: u32
+    /// The stored version it met.
+    pub observed: u32
+    pub device: str
+    pub incoming_json: str
+    /// The operation that settled it, empty until then.
+    pub resolved_by: str
+}
+
+pub struct ServiceQueuedOp {
+    pub operation_id: str
+    pub kind: str
+    pub status: ServiceOpStatus
+    /// The change as JSON, and what came of it.
+    pub change: str
+    pub result: str
+}
+
+pub struct LocalGameServices {
+    pub identities: pe_codec.SortedMap<str>
+    pub lobbies: Vec<ServiceLobby>
+    pub releases: Vec<ServiceRelease>
+    pub scores: pe_codec.SortedMap<i64>
+    pub saves: pe_codec.SortedMap<ServiceSaveSlot>
+    pub conflicts: Vec<ServiceConflict>
+    pub operations: Vec<ServiceQueuedOp>
+}
+
+pub fn LocalGameServices.new() -> LocalGameServices {
+    LocalGameServices {
+        identities: pe_codec.SortedMap.new<str>()
+        lobbies: Vec.new<ServiceLobby>()
+        releases: Vec.new<ServiceRelease>()
+        scores: pe_codec.SortedMap.new<i64>()
+        saves: pe_codec.SortedMap.new<ServiceSaveSlot>()
+        conflicts: Vec.new<ServiceConflict>()
+        operations: Vec.new<ServiceQueuedOp>()
+    }
+}
+
+fn service_text(change: std.json.Value, name: str) -> str { json_str_field(change, name) ?? "" }
+
+/// The names a change consists of, and its other fields. None for an unknown kind.
+fn service_fields(kind: str) -> Option<(str, str)> {
+    if kind == "identity" { return .Some(("profile", "display")) }
+    if kind == "lobby" { return .Some(("lobby,host,build", "seats")) }
+    if kind == "join" { return .Some(("lobby,profile", "seat")) }
+    if kind == "leave" { return .Some(("lobby,profile", "")) }
+    if kind == "close" { return .Some(("lobby,host", "")) }
+    if kind == "publish" { return .Some(("channel,build", "path,base")) }
+    if kind == "score" { return .Some(("board,profile", "points")) }
+    if kind == "save" { return .Some(("profile,slot", "device,base,data")) }
+    if kind == "resolve" { return .Some(("conflict", "version,keep")) }
+    .None
+}
+
+/// Refuses a change that no state of the services could accept.
+pub fn check_service_change(kind: str, change: std.json.Value) fails { NetworkError } {
+    let .Some((name_list, other_list)) = service_fields(kind) else {
+        fail net_err("unknown service change kind '${kind}'. Kinds are identity, lobby, join, leave, close, publish, score, save and resolve")
+    }
+    let names = name_list.split(",")
+    let others = other_list.split(",")
+    let .Object { keys, .. } = change else { fail net_err("a service change is a JSON object") }
+    for i in 0u64..keys.len() {
+        let known = keys[i] == "kind"
+        for k in 0u64..names.len() { known = known || names[k] == keys[i] }
+        for k in 0u64..others.len() { known = known || others[k] == keys[i] }
+        if !known { fail net_err("a ${kind} change has no field '${keys[i]}'") }
+    }
+    for k in 0u64..names.len() {
+        if !valid_id(service_text(change, names[k])) { fail net_err("a ${kind} change needs a valid '${names[k]}'") }
+    }
+    if kind == "identity" {
+        let display = service_text(change, "display")
+        let raw: [u8] = display
+        for i in 0u64..raw.len() { if raw[i] < 32u8 || raw[i] == 127u8 { fail net_err("a display name has no control characters") } }
+        if display.trim().is_empty() || raw.len() > 96u64 { fail net_err("choose display name 1-96 bytes") }
+    } else if kind == "lobby" {
+        let seats = arg_opt_u64(change, "seats") ?? 0u64
+        if seats == 0u64 || seats > world.MAX_SEATS { fail net_err("a lobby has 1 to ${world.MAX_SEATS} seats") }
+    } else if kind == "join" {
+        if arg_opt_u64(change, "seat") is .None { fail net_err("a join change needs the number of a 'seat', from 0") }
+    } else if kind == "publish" {
+        let path = service_text(change, "path")
+        if !path.starts_with("dist/") || path.len() > 256u64 { fail net_err("'path' is the project-relative path that network.export wrote") }
+    } else if kind == "score" {
+        let .Some(points) = arg_opt_i64(change, "points") else { fail net_err("'points' must be a whole number") }
+        if points > MAX_SERVICE_POINTS || points < -MAX_SERVICE_POINTS { fail net_err("'points' is outside the numbers that JSON keeps exact") }
+    } else if kind == "save" {
+        if !(arg_opt_val(change, "data") is .Some(.Object { .. })) { fail net_err("'data' of a save is a JSON object") }
+        if json_str_field(change, "device") is .Some(device) && !valid_id(device) { fail net_err("a save change needs a valid 'device'") }
+    } else if kind == "resolve" {
+        let keep = service_text(change, "keep")
+        if keep != "current" && keep != "incoming" { fail net_err("'keep' is current or incoming") }
+        if arg_opt_u64(change, "version") is .None { fail net_err("a resolve change needs the 'version' of the save that was reviewed") }
+    }
+    if (kind == "save" || kind == "publish") && arg_opt_val(change, "base") is .Some(_) && arg_opt_u64(change, "base") is .None {
+        fail net_err("'base' is a version number")
+    }
+}
+
+pub fn LocalGameServices.pending(s: LocalGameServices) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..s.operations.len() { if s.operations[i].status == .Pending { n += 1u64 } }
+    n
+}
+
+pub fn LocalGameServices.operation(s: LocalGameServices, op_id: str) -> Option<u64> {
+    for i in 0u64..s.operations.len() { if s.operations[i].operation_id == op_id { return .Some(i) } }
+    .None
+}
+
+/// Queues a change, given as JSON. `flush` applies it.
+pub fn LocalGameServices.enqueue(mut s: LocalGameServices, op_id: str, kind: str, change: str) fails { NetworkError } {
+    if !valid_id(op_id) { fail net_err("invalid operation ID") }
+    if change.len() > MAX_SERVICE_CHANGE { fail net_err("a service change has at most 64 KiB") }
+    if s.operation(op_id) is .Some(_) { fail net_err("duplicate service operation ID") }
+    if s.pending() >= MAX_SERVICE_PENDING { fail net_err("${MAX_SERVICE_PENDING} changes are waiting. Flush or cancel some first") }
+    if s.operations.len() >= MAX_SERVICE_OPERATIONS { fail net_err("this space has ${MAX_SERVICE_OPERATIONS} operations. Go on in another space") }
+    if !kind.starts_with("online.") {
+        let value = std.json.Value.parse(change) catch { _ => fail net_err("a service change is a JSON object") }
+        check_service_change(kind, value)?
+    }
+    s.operations.push(ServiceQueuedOp { operation_id: op_id.clone(), kind: kind.clone(), status: .Pending, change: change.clone(), result: "null" })
+}
+
+pub fn LocalGameServices.cancel(mut s: LocalGameServices, op_id: str) fails { NetworkError } {
+    let .Some(i) = s.operation(op_id) else { fail net_err("unknown operation ID") }
+    if s.operations[i].status != .Pending { fail net_err("committed or resolved operation cannot be cancelled") }
+    s.operations[i].status = .Cancelled
+}
+
+/// Applies one queued change. When it is refused, nothing has changed and it stays in the queue.
+/// `release` is the checked package of a `publish`.
+pub fn LocalGameServices.flush(mut s: LocalGameServices, op_id: str, move release: Option<ServiceRelease>) -> ServiceOpStatus fails { NetworkError } {
+    let .Some(idx) = s.operation(op_id) else { fail net_err("unknown operation ID") }
+    if s.operations[idx].status != .Pending { return s.operations[idx].status }
+    let kind = s.operations[idx].kind.clone()
+    let change = std.json.Value.parse(s.operations[idx].change) catch {
+        _ => fail net_err("an earlier version of the engine queued this change. Cancel it and queue it again")
+    }
+    check_service_change(kind, change)?
+    let status = ServiceOpStatus.Committed
+    let result = if kind == "identity" {
+        let profile = service_text(change, "profile")
+        let row = "{\"profile\":${json_str_lit(profile)},\"registered\":true}"
+        let _ = s.identities.insert(move profile, service_text(change, "display"))
+        row
+    } else if kind == "lobby" || kind == "join" || kind == "leave" || kind == "close" {
+        s.apply_lobby(kind, change)?
+    } else if kind == "publish" {
+        let .Some(package) = move release else { fail net_err("a publish change needs a checked export") }
+        s.apply_publish(change, move package)?
+    } else if kind == "score" {
+        let board = service_text(change, "board")
+        let profile = service_text(change, "profile")
+        let points = arg_opt_i64(change, "points") ?? 0i64
+        let slot = "${board}:${profile}"
+        let best = match s.scores.get_view(slot) { .Some(old) => if old > points { old } else { points }, .None => points }
+        let _ = s.scores.insert(move slot, best)
+        "{\"profile\":${json_str_lit(profile)},\"board\":${json_str_lit(board)},\"best\":${best}}"
+    } else if kind == "save" {
+        let (outcome, row) = s.apply_save(op_id, change)?
+        status = outcome
+        row
+    } else {
+        s.apply_resolve(op_id, change)?
+    }
+    s.operations[idx].status = status
+    s.operations[idx].result = move result
+    status
+}
+
+priv fn LocalGameServices.apply_lobby(mut s: LocalGameServices, kind: str, change: std.json.Value) -> str fails { NetworkError } {
+    let name = service_text(change, "lobby")
+    let who = service_text(change, if kind == "lobby" || kind == "close" { "host" } else { "profile" })
+    let found: Option<u64> = .None
+    for i in 0u64..s.lobbies.len() { if s.lobbies[i].id == name { found = .Some(i) } }
+    if (kind == "lobby" || kind == "join") && s.identities.get_view(who) is .None { fail net_err("register the profile '${who}' first") }
+    if kind == "lobby" {
+        if found is .Some(_) { fail net_err("choose a new lobby ID") }
+        let seats = arg_opt_u64(change, "seats") ?? 1u64
+        let players = Vec.with_capacity<str>(seats)
+        players.push(who.clone())
+        for _ in 1u64..seats { players.push("") }
+        s.lobbies.push(ServiceLobby { id: name.clone(), host: move who, build: service_text(change, "build"), players: move players, closed: false })
+        return "{\"lobby\":${json_str_lit(name)},\"seat\":0}"
+    }
+    let .Some(li) = found else { fail net_err("unknown or closed lobby") }
+    if s.lobbies[li].closed { fail net_err("unknown or closed lobby") }
+    if kind == "close" {
+        if s.lobbies[li].host != who { fail net_err("only the registered host can close this lobby") }
+        s.lobbies[li].closed = true
+        return "{\"lobby\":${json_str_lit(name)},\"closed\":true}"
+    }
+    let sits: Option<u64> = .None
+    for i in 0u64..s.lobbies[li].players.len() { if s.lobbies[li].players[i] == who { sits = .Some(i) } }
+    if kind == "leave" {
+        if s.lobbies[li].host == who { fail net_err("close a lobby before removing its host") }
+        let .Some(seat) = sits else { fail net_err("profile is not seated") }
+        s.lobbies[li].players[seat] = ""
+        return "{\"lobby\":${json_str_lit(name)},\"released\":${seat}}"
+    }
+    if sits is .Some(_) { fail net_err("profile already seated") }
+    let seat = arg_opt_u64(change, "seat") ?? 0u64
+    if seat >= s.lobbies[li].players.len() { fail net_err("seat outside lobby") }
+    if !s.lobbies[li].players[seat].is_empty() { fail net_err("seat already taken") }
+    s.lobbies[li].players[seat] = move who
+    "{\"lobby\":${json_str_lit(name)},\"seat\":${seat}}"
+}
+
+priv fn LocalGameServices.apply_publish(mut s: LocalGameServices, change: std.json.Value, move package: ServiceRelease) -> str fails { NetworkError } {
+    let channel = service_text(change, "channel")
+    let at: Option<u64> = .None
+    for i in 0u64..s.releases.len() { if s.releases[i].channel == channel { at = .Some(i) } }
+    let version = match at { .Some(i) => s.releases[i].version, .None => 0u32 }
+    if (arg_opt_u64(change, "base") ?? 0u64) != version.to_u64() { fail net_err("channel advanced, inspect its current version") }
+    package.channel = move channel
+    package.version = version + 1u32
+    let row = service_release_json(package)
+    match at { .Some(i) => { s.releases[i] = move package }, .None => s.releases.push(move package) }
+    row
+}
+
+priv fn LocalGameServices.apply_save(mut s: LocalGameServices, op_id: str, change: std.json.Value) -> (ServiceOpStatus, str) fails { NetworkError } {
+    let profile = service_text(change, "profile")
+    let slot = service_text(change, "slot")
+    let device = json_str_field(change, "device") ?? "device"
+    let base = arg_opt_u64(change, "base") ?? 0u64
+    let data = json_raw_field(change, "data") ?? "{}"
+    let key = "${profile}:${slot}"
+    let (version, same) = match s.saves.get_view(key) { .Some(head) => (head.version, head.data_json == data), .None => (0u32, false) }
+    if base > version.to_u64() { fail net_err("base version is newer than the stored save") }
+    if same { return (.Committed, "{\"version\":${version},\"changed\":false}") }
+    if base != version.to_u64() {
+        s.conflicts.push(ServiceConflict {
+            id: op_id.clone(), profile: move profile, slot: move slot, base: base.to_u32(), observed: version
+            device: move device, incoming_json: move data, resolved_by: ""
+        })
+        return (.Conflict, "{\"conflict\":${json_str_lit(op_id)},\"base\":${base},\"version\":${version}}")
+    }
+    let _ = s.saves.insert(move key, ServiceSaveSlot { version: version + 1u32, device: move device, data_json: move data })
+    (.Committed, "{\"version\":${version + 1u32},\"changed\":true}")
+}
+
+priv fn LocalGameServices.apply_resolve(mut s: LocalGameServices, op_id: str, change: std.json.Value) -> str fails { NetworkError } {
+    let id = service_text(change, "conflict")
+    let keep = service_text(change, "keep")
+    for i in 0u64..s.conflicts.len() {
+        if s.conflicts[i].id != id { continue }
+        if !s.conflicts[i].resolved_by.is_empty() { fail net_err("conflict already resolved") }
+        let key = "${s.conflicts[i].profile}:${s.conflicts[i].slot}"
+        let version = match s.saves.get_view(key) { .Some(head) => head.version, .None => fail net_err("missing current save") }
+        if arg_opt_u64(change, "version") != .Some(version.to_u64()) { fail net_err("save advanced, review the conflict again") }
+        if keep == "incoming" {
+            version += 1u32
+            let head = ServiceSaveSlot { version, device: s.conflicts[i].device.clone(), data_json: s.conflicts[i].incoming_json.clone() }
+            let _ = s.saves.insert(move key, move head)
+        }
+        s.conflicts[i].resolved_by = op_id.clone()
+        return "{\"version\":${version},\"keep\":${json_str_lit(keep)},\"conflict\":${json_str_lit(id)}}"
+    }
+    fail net_err("unknown save conflict")
+}
+
+fn service_release_json(r: ServiceRelease) -> str {
+    "{\"channel\":${json_str_lit(r.channel)},\"version\":${r.version},\"build\":${json_str_lit(r.build)},\"path\":${json_str_lit(r.path)},\"manifestSha256\":${json_str_lit(r.manifest_sha256)},\"manifestDigest\":${json_str_lit(r.manifest_digest)}}"
+}
+
+fn service_lobby_json(l: ServiceLobby) -> str {
+    let out = Vec.new<u8>()
+    push_bytes(mut out, b"[")
+    for i in 0u64..l.players.len() {
+        if i > 0u64 { out.push(44u8) }
+        if l.players[i].is_empty() { push_bytes(mut out, b"null") } else { append_json_escaped_str(mut out, l.players[i]) }
+    }
+    push_bytes(mut out, b"]")
+    let players = std.text.from_utf8_lossy(out.view_of())
+    "{\"lobby\":${json_str_lit(l.id)},\"host\":${json_str_lit(l.host)},\"build\":${json_str_lit(l.build)},\"players\":${players},\"closed\":${l.closed}}"
+}
+
+/// The open lobbies and their free seats.
+pub fn LocalGameServices.lobbies_json(s: LocalGameServices) -> str {
+    let rows = Vec.new<str>()
+    for i in 0u64..s.lobbies.len() {
+        let l = s.lobbies[i]
+        if l.closed { continue }
+        let free = Vec.new<str>()
+        for k in 0u64..l.players.len() { if l.players[k].is_empty() { free.push("${k}") } }
+        rows.push("{\"lobby\":${json_str_lit(l.id)},\"host\":${json_str_lit(l.host)},\"build\":${json_str_lit(l.build)},\"seats\":${l.players.len()},\"available\":[${std.text.join(free, ",")}]}")
+    }
+    "{\"rooms\":[${std.text.join(rows, ",")}]}"
+}
+
+/// The best scores of a board, equal ones in the order of the profiles.
+pub fn LocalGameServices.leaders_json(s: LocalGameServices, board: str, limit: u64) -> str {
+    let prefix = "${board}:"
+    let order = Vec.new<(i64, u64)>()
+    for i in 0u64..s.scores.len() {
+        if s.scores.key_at(i) is .Some(k) && k.starts_with(prefix) && s.scores.val_at_view(i) is .Some(points) { order.push((points, i)) }
+    }
+    order.sort_by(|a, b| -> std.Ordering {
+        let (pa, ia) = a
+        let (pb, ib) = b
+        if pa > pb || (pa == pb && ia < ib) { .Less } else if pa == pb && ia == ib { .Equal } else { .Greater }
+    })
+    let rows = Vec.new<str>()
+    for rank in 0u64..order.len() {
+        if rank >= limit { break }
+        let (points, at) = order[rank]
+        let .Some(key) = s.scores.key_at(at) else { continue }
+        let profile = str_slice_from(key, prefix.len())
+        let display = match s.identities.get_view(profile) { .Some(d) => json_str_lit(d), .None => "null" }
+        rows.push("{\"rank\":${rank + 1u64},\"profile\":${json_str_lit(profile)},\"display\":${display},\"points\":${points}}")
+    }
+    "{\"board\":${json_str_lit(board)},\"total\":${order.len()},\"entries\":[${std.text.join(rows, ",")}]}"
+}
+
+/// Both sides of a conflict: what came in, and what the slot holds now.
+pub fn LocalGameServices.conflict_json(s: LocalGameServices, id: str) -> Option<str> {
+    for i in 0u64..s.conflicts.len() {
+        let c = s.conflicts[i]
+        if c.id != id { continue }
+        let (version, current) = match s.saves.get_view("${c.profile}:${c.slot}") {
+            .Some(head) => (head.version, "{\"version\":${head.version},\"device\":${json_str_lit(head.device)},\"data\":${head.data_json}}")
+            .None => (0u32, "null")
+        }
+        return .Some("{\"conflict\":${json_str_lit(id)},\"profile\":${json_str_lit(c.profile)},\"slot\":${json_str_lit(c.slot)},\"currentVersion\":${version},\"current\":${current},\"proposal\":{\"base\":${c.base},\"observed\":${c.observed},\"device\":${json_str_lit(c.device)},\"data\":${c.incoming_json}},\"resolved\":${!c.resolved_by.is_empty()}}")
+    }
+    .None
+}

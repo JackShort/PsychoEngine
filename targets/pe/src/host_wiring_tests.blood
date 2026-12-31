@@ -4,8 +4,7 @@
 /// 2. Full 22-plugin `AuthorCtx` (`Waiting -> take_open -> answer`) host loop (`run_plugin_op`),
 ///    real revision commits, AND `ctx.kept` materialization to `.engine/previews/` & `dist/`.
 /// 3. Cinema `film.plan` -> `film.render` -> `film.encode` (`mp4`) host FFmpeg / AVFoundation handoff.
-/// 4. Network `network.listen` / `standby` / `play` / `pause` / `close` live OS `RoomHostRuntime`
-///    TCP + UDP `0xD1` datagram listeners (`NetworkListenerHost`).
+/// 4. `network.open` and the room that its document describes.
 /// 5. `OpenProjects` daemon routing for `asset.import`, all 22 plugins, and Row #21 live editing.
 namespace pe
 
@@ -352,119 +351,35 @@ test "host_wiring cinema film.render and film.encode host FFmpeg delivery handof
     }
 }
 
-test "host_wiring network.listen, standby, play, pause, close spawn real OS RoomHostRuntime listeners" {
+test "host_wiring a network that was opened by command is a room with its build, seats and entities" {
     provide {
-        std.sys.Random.Live,
-        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess,
-        std.sys.Net.Live, std.sys.Clock.Live,
-        pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw,
-        pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
         pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
     } {
-        let (root, svc, bundle, sid, _) = hw_setup_project("net-host", true)
+        let (_, svc, bundle, sid, _) = hw_setup_project("net-host", true)
         let build = hw_network_build(mut svc, sid)
-
-        let net_host = NetworkListenerHost.new()
-        let r_create = match execute_plugin_with_network_host(
-            mut svc, mut net_host, bundle, "network.open",
-            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"build\":\"${build}\",\"seed\":1,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"lamp\"]}],\"requestKey\":\"nh-open\"}",
+        let opened = match execute_plugin_author_loop(
+            mut svc, bundle, "network.open",
+            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"build\":\"${build}\",\"seed\":7,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"lamp\"]}],\"requestKey\":\"nh-open\"}",
         ) {
             .Ok(r) => r
-            .Err(f) => { net_host.close_all_quic(); std.test.assert_eq("network request failed ${f.code} ${f.message}", f.code, ""); return }
+            .Err(f) => { std.test.assert_eq("network.open: ${f.message}", f.code, ""); return }
         }
-        assert r_create.contains("\"room-live\"")
+        assert opened.contains("\"room-live\"")
 
-        // `network.listen` spawns a REAL OS loopback TCP + UDP `0xD1` + RFC 9221 QUIC/WebTransport listener!
-        let r_lst = match execute_plugin_with_network_host(
-            mut svc, mut net_host, bundle, "network.listen",
-            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"transport\":\"ws\",\"lobby\":true,\"standby\":true,\"datagram\":true,\"ttlSeconds\":120,\"requestKey\":\"nh-lst\"}",
-        ) {
-            .Ok(r) => r
-            .Err(f) => { net_host.close_all_quic(); std.test.assert_eq("network request failed ${f.code} ${f.message}", f.code, ""); return }
+        let .Ok(session) = svc.store.get_session(svc.actor, sid) else { assert false; return }
+        let .Ok(head) = svc.store.branch_head(session.branch) else { assert false; return }
+        let .Ok(project) = svc.store.read_revision(head) else { assert false; return }
+        let document: Option<str> = match project.record("documents/network-room-room-live.json") {
+            .Some(d) => .Some(d)
+            .None => project.record("documents/network-room-live.json")
         }
-        assert r_lst.contains("\"hostBound\":true") && r_lst.contains("quic-wt-rfc9221") && net_host.len() == 1u64
-        let port = net_host.listeners[0u64].port
-        let dg_port = net_host.listeners[0u64].datagram_port
-        let qport = net_host.listeners[0u64].quic_port
-        assert port > 0u16 && dg_port > 0u16 && qport > 0u16
-
-        // 1. Live OS TCP GET `/transport.json` served by `net_host.pump_all_quic`!
-        let cfd = match try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None) {
-            .Ok(f) => move f
-            .Err(_) => { net_host.close_all_quic(); assert false; return }
-        }
-        let req_bytes: [u8] = "GET /room-live/transport.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-        let _ = try pe_network.net_write_all(cfd, req_bytes, 500u64)
-        let handled = net_host.pump_all_quic(100u64)
-        assert handled >= 1u64
-        let resp_raw = pe_network.net_recv_wait(cfd, 4096u64, 500u64) catch { _ => .None }
-        std.sys.Net.close_quiet(move cfd)
-        let resp_txt = match resp_raw { .Some(b) => std.text.from_utf8_lossy(b.view_of()), .None => "" }
-        assert resp_txt.contains("200") && resp_txt.contains("\"transport\":\"ws\"") && resp_txt.contains("\"room-live\"")
-
-        // 2. Live OS UDP `0xD1` datagram ping -> pong!
-        let client_udp = match try pe_network.OsUdpDatagramPeer.bind(std.sys.SocketAddr.localhost(0u16), 0u32) {
-            .Ok(u) => move u
-            .Err(_) => { net_host.close_all_quic(); assert false; return }
-        }
-        let ping_b: [u8] = "{\"type\":\"ping\"}"
-        let _ = client_udp.send_frame(std.sys.SocketAddr.localhost(dg_port), ping_b)
-        let _ = net_host.pump_all_quic(101u64)
-        let got_pong = false
-        for _ in 0u64..40u64 {
-            if client_udp.try_recv_frame() is .Some((_, frame)) {
-                let txt = std.text.from_utf8_lossy(frame.view_of())
-                if txt.contains("\"pong\"") && txt.contains("room-live") { got_pong = true; break }
-            }
-            let _ = net_host.pump_all_quic(101u64)
-            std.sys.Clock.sleep(std.time.millis(5i64))
-        }
-        client_udp.close()
-        assert got_pong
-
-        // 3. `network.play` advances live `RoomHostRuntime` ticks, `network.pause` pauses it!
-        let lst_id = net_host.listeners[0u64].listener_id.clone()
-        let _ = match execute_plugin_with_network_host(
-            mut svc, mut net_host, bundle, "network.play",
-            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"listener\":\"${lst_id}\",\"ticks\":5,\"requestKey\":\"nh-play\"}",
-        ) { .Ok(r) => r, .Err(f) => { net_host.close_all_quic(); std.test.assert_eq("network.play: ${f.code}: ${f.message}", f.code, ""); return } }
-        assert net_host.listeners[0u64].rt.room.tick() == 5u32 && net_host.listeners[0u64].playing
-        assert !net_host.listeners[0u64].rt.room.server.recording_json.is_empty()
-        assert !net_host.listeners[0u64].rt.room.server.world.game_digest.is_empty()
-
-        let _ = match execute_plugin_with_network_host(
-            mut svc, mut net_host, bundle, "network.pause",
-            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"requestKey\":\"nh-pause\"}",
-        ) { .Ok(r) => r, .Err(_) => { net_host.close_all_quic(); assert false; return } }
-        assert !net_host.listeners[0u64].playing
-
-        // 4. `network.standby` binds a real standby listener!
-        let sb_tok = match engine.parse_json_obj(r_lst) {
-            .Ok(v) => match v.get_view("details") {
-                .Some(d) => engine.j_opt_str(d, "standbyToken") ?? (engine.j_opt_str(v, "standbyToken") ?? "")
-                .None => engine.j_opt_str(v, "standbyToken") ?? ""
-            }
-            .Err(_) => ""
-        }
-        let had_standby = false
-        if !sb_tok.is_empty() {
-            let r_sb = match execute_plugin_with_network_host(
-                mut svc, mut net_host, bundle, "network.standby",
-                "{\"session\":\"${sid}\",\"host\":\"ws://127.0.0.1:${port}/room-live/ws\",\"token\":\"${sb_tok}\",\"takeoverSeconds\":5,\"datagram\":true,\"requestKey\":\"nh-sb\"}",
-            ) { .Ok(r) => r, .Err(_) => { net_host.close_all_quic(); assert false; return } }
-            assert r_sb.contains("\"hostBound\":true") && r_sb.contains("\"standby-ws\"")
-            had_standby = true
-            assert net_host.len() == 2u64
-        }
-
-        // 5. `network.close` tears down primary OS listener cleanly!
-        let _ = match execute_plugin_with_network_host(
-            mut svc, mut net_host, bundle, "network.close",
-            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"requestKey\":\"nh-cls\"}",
-        ) { .Ok(r) => r, .Err(_) => { net_host.close_all_quic(); assert false; return } }
-        assert net_host.find_index("room-live") is .None
-        assert net_host.len() == (if had_standby { 1u64 } else { 0u64 })
-        net_host.close_all_quic()
+        assert document is .Some(_)
+        let rt = build_room_runtime_from_doc("room-live", document, "{}", "listener")
+        assert rt.room.config.build == build && rt.room.config.seed == 7u32 && rt.room.config.mode == .Projected
+        assert rt.room.config.seats.len() == 1u64 && rt.room.config.seats[0u64].has_axis("moveY")
+        assert rt.room.server.world.pose_of("lamp") is .Some(_)
     }
 }
 

@@ -5,12 +5,21 @@ namespace pe
 const RECIPE_SETTINGS: str = r##"/// What holds for the whole model: its parameters, what it may cost and how it is finished.
 namespace recipe
 
-pub struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, about: str = "" }
+pub struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, vary: f64 = UNSET, step: f64 = UNSET, about: str = "" }
 
-/// A number that the caller may choose. It gives back the chosen one, or `value`.
+/// A number that the caller may choose. It gives back the chosen one, or `value`. The variants of the model get values up to
+/// `vary` to either side of it, within the limits. With `step` they lie whole steps away.
 pub fn param(name: str, value: f64, o: ParamMore = ParamMore {}, @caller site: std.Site) -> f64 needs { Recipe } {
     let line = own_line_of("$site")
-    let spec = DocParam { value: own_number_value(value), min: own_option(o.min), max: own_option(o.max), about: o.about.clone() }
+    if own_given(o.vary) && !(std.f64.is_finite(o.vary) && o.vary > 0.0) {
+        own_refuse("bad_vary", "param(\"$name\") has vary: ${o.vary}. It is how far a variant may go to either side of $value, so it is above 0.", "vary: ${std.num.max(std.f64.abs(value) * 0.2, 0.1)}", line)
+        return value
+    }
+    if own_given(o.step) && !(std.f64.is_finite(o.step) && o.step > 0.0 && own_given(o.vary) && o.step <= o.vary) {
+        own_refuse("bad_vary", "param(\"$name\") has step: ${o.step}. It goes with a `vary` of at least one step.", "vary: 3.0, step: 1.0", line)
+        return value
+    }
+    let spec = DocParam { value: own_number_value(value), min: own_option(o.min), max: own_option(o.max), vary: own_option(o.vary), step: own_option(o.step), about: o.about.clone() }
     let out = value
     match own_asked_param(name, spec, line) {
         .None => {}
@@ -33,15 +42,16 @@ priv fn own_below(a: f64, b: f64) -> bool { own_given(a) && own_given(b) && a < 
 
 priv fn own_bound(n: f64) -> str { if own_given(n) { "$n" } else { "anything" } }
 
-pub struct WordMore { options: Vec<str> = [], about: str = "" }
+pub struct WordMore { options: Vec<str> = [], vary: bool = false, about: str = "" }
 
-/// A word that the caller may choose, such as a color.
+/// A word that the caller may choose, such as a color. With `vary` each variant of the model gets one of the `options`.
 pub fn param_word(name: str, value: str, o: WordMore = WordMore {}, @caller site: std.Site) -> str needs { Recipe } {
     let line = own_line_of("$site")
     let options: Vec<std.json.Value> = []
     for w in o.options { options.push(own_text_value(w)) }
     if o.options.len() != 0u64 && !own_holds(o.options, value) { own_refuse("param_out_of_range", "param_word(\"$name\") has the default \"$value\", which is not one of its options ${own_listed(o.options)}.", "", line) }
-    let spec = DocParam { value: own_text_value(value), options, about: o.about.clone() }
+    if o.vary && o.options.len() < 2 { own_refuse("bad_vary", "param_word(\"$name\") varies, so it needs at least two `options` to choose from.", "options: [\"$value\", \"other\"], vary: true", line) }
+    let spec = DocParam { value: own_text_value(value), options, vary: own_varies(o.vary), about: o.about.clone() }
     match own_asked_param(name, spec, line) {
         .None => value.clone()
         .Some(.Str { value: w }) => {
@@ -53,10 +63,13 @@ pub fn param_word(name: str, value: str, o: WordMore = WordMore {}, @caller site
     }
 }
 
-pub struct FlagMore { about: str = "" }
+priv fn own_varies(yes: bool) -> Option<f64> { if yes { .Some(1.0) } else { .None } }
 
+pub struct FlagMore { vary: bool = false, about: str = "" }
+
+/// A choice between yes and no. With `vary` about half of the model's variants get each.
 pub fn param_flag(name: str, value: bool, o: FlagMore = FlagMore {}, @caller site: std.Site) -> bool needs { Recipe } {
-    match own_asked_param(name, DocParam { value: .Bool { value }, about: o.about.clone() }, own_line_of("$site")) {
+    match own_asked_param(name, DocParam { value: .Bool { value }, vary: own_varies(o.vary), about: o.about.clone() }, own_line_of("$site")) {
         .None => value
         .Some(.Bool { value: chosen }) => chosen
         .Some(other) => { own_wrong_param(name, other, "true or false", "$value"); value }

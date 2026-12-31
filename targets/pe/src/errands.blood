@@ -477,53 +477,6 @@ fn execute_plugin_job_observed(
     .Err(engine.EngineFault.new("plugin_error", "`${op}` asked for more than ${HOST_PLUGIN_MAX_ASKS} things."))
 }
 
-/// Executes a plugin command through `execute_plugin_author_loop` AND wires live OS `pe_network`
-/// listeners (`WsHost` / `RoomHostRuntime` / `RelayClient`) for `network.listen`, `network.standby`,
-/// `network.play`, `network.pause`, and `network.close`.
-pub fn execute_plugin_with_network_host(
-    mut svc: engine.EngineService,
-    mut net: NetworkListenerHost,
-    bundle: StockPluginBundle,
-    op: str,
-    payload: str,
-) -> Result<str, engine.EngineFault>
-needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
-    let out = if op == "network.listen" {
-        execute_plugin_job_loop_with(mut svc, bundle, op, payload, "", source_plugin_replay, new_random_hex()?)?
-    } else { execute_plugin_author_loop(mut svc, bundle, op, payload)? }
-    if op == "network.listen" || op == "network.standby" || op == "network.play" || op == "network.pause" || op == "network.close" {
-        let doc_opt: Option<str> = .None
-        if engine.parse_json_obj(out) is .Ok(ov) {
-            let net_id = match ov.get_view("details") {
-                .Some(dv) => engine.j_opt_str(dv, "network") ?? (engine.j_opt_str(ov, "network") ?? "")
-                .None => engine.j_opt_str(ov, "network") ?? ""
-            }
-            if net_id.is_empty() {
-                if engine.parse_json_obj(payload) is .Ok(av) {
-                    net_id = engine.j_opt_str(av, "network") ?? ""
-                }
-            }
-            if !net_id.is_empty() {
-                let args = engine.parse_json_obj(payload)?
-                let branch = if engine.j_opt_str(args, "session") is .Some(sid) {
-                    let session = svc.store.get_session(svc.actor, sid)?
-                    session.branch.clone()
-                } else { "main" }
-                if svc.store.branch_head(branch) is .Ok(head) {
-                    if svc.store.read_revision(head) is .Ok(proj) {
-                        doc_opt = match proj.record("documents/network-room-${net_id}.json") {
-                            .Some(d) => .Some(d)
-                            .None => proj.record("documents/network-${net_id}.json")
-                        }
-                    }
-                }
-            }
-        }
-        return net.after_network_command_quic(op, payload, out, doc_opt, svc)
-    }
-    .Ok(out)
-}
-
 /// The command of a plugin from the command line, daemon CLI, or script runner:
 /// runs through the full 22-plugin `AuthorCtx` host loop with kept preview/export
 /// materialization and Cinema FFmpeg host delivery handoff.

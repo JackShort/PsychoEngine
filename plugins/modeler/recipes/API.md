@@ -58,11 +58,11 @@ clip(name: str, tracks: Vec<Track>, o: ClipMore = ClipMore {})
 bone(name: str, tail: [f64; 3], o: BoneMore) -> Bone
 rig(bones: Vec<Bone>, o: RigMore = RigMore {})
 
-struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, about: str = "" }
+struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, vary: f64 = UNSET, step: f64 = UNSET, about: str = "" }
 
-struct WordMore { options: Vec<str> = [], about: str = "" }
+struct WordMore { options: Vec<str> = [], vary: bool = false, about: str = "" }
 
-struct FlagMore { about: str = "" }
+struct FlagMore { vary: bool = false, about: str = "" }
 
 struct BudgetMore {
     triangles: u32 = 0
@@ -396,6 +396,8 @@ Shape.paint(s: Shape, material: Material, o: PaintMore = PaintMore {}) -> Shape
 Shape.paint_inside<S: Solids>(s: Shape, material: Material, space: S) -> Shape
 Shape.name(s: Shape, name: str, o: NameMore = NameMore {}) -> Shape
 Shape.mark(s: Shape, name: str, point: [f64; 3], normal: [f64; 3]) -> Shape
+Shape.carve(s: Shape, points: Vec<[f64; 3]>, width: f64, depth: f64, o: TraceMore = TraceMore {}) -> Shape
+Shape.raise(s: Shape, points: Vec<[f64; 3]>, width: f64, height: f64, o: TraceMore = TraceMore {}) -> Shape
 
 struct BoxMore { round: f64 = 0.0, segments: u32 = 0 }
 
@@ -509,6 +511,23 @@ struct PaintMore {
 }
 
 struct NameMore { of: str = "" }
+
+struct TraceMore {
+    /// How it looks when it is cut across.
+    across: Across = .Round
+    /// Each end runs out to a point over this share of the length. 0 leaves it blunt.
+    fade: f64 = 0.12
+    /// How far it strays to its sides, and how far apart its turns are. Without `step`, four widths.
+    wander: f64 = 0.0
+    step: f64 = UNSET
+    seed: u32 = 0
+    /// Lead it back to its first point.
+    closed: bool = false
+    /// Straight from point to point, not in a curve through them.
+    straight: bool = false
+    /// A name for the surface of the line, for `paint(..., on: "seam")`.
+    name: str = ""
+}
 ```
 
 ## soft forms

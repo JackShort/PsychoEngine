@@ -10,16 +10,15 @@ priv struct NwClock {
     next_tick_ns: u64 = 0u64
 }
 
-/// Answers one request of a player. True where the others have to hear of a new roster.
-priv fn nw_answer_player(
-    mut conn: NwWsConn, mut rt: pe_network.RoomHostRuntime, games: [NetworkGame],
-    id_raw: str, inv: str, msg_json: str, now_sec: u64,
-) -> bool {
-    let roster = false
-    let msg_op = match engine.parse_json_obj(msg_json) {
-        .Ok(mv) => engine.j_opt_str(mv, "op") ?? ""
-        .Err(_) => ""
-    }
+priv fn nw_op_of(msg_json: str) -> str {
+    match engine.parse_json_obj(msg_json) { .Ok(mv) => engine.j_opt_str(mv, "op") ?? "", .Err(_) => "" }
+}
+
+/// Puts a message to the room. The answer is its status and its JSON.
+priv fn nw_ask_room(
+    mut rt: pe_network.RoomHostRuntime, games: [NetworkGame], inv: str, msg_json: str, now_sec: u64,
+) -> (u16, str) {
+    let msg_op = nw_op_of(msg_json)
     if (msg_op == "standby" || msg_op == "standby.register" || msg_op == "standby.pull" || (msg_op == "sync" && rt.room.config.mode == .Lockstep && rt.find_invitation(inv) is .Some(_)))
         && !games.is_empty() { games[0u64].save(mut rt.room) }
     let mb: [u8] = msg_json
@@ -30,7 +29,29 @@ priv fn nw_answer_player(
         now_sec,
     )
     let body_str = std.text.from_utf8_lossy(reply.body.view_of())
-    if reply.status == 200u16 {
+    (reply.status, if body_str.is_empty() { "null" } else { body_str })
+}
+
+/// How players reach the game.
+priv struct NwDoor {
+    transport_json: str
+    /// Pages from here may play, besides those of this computer and of the game itself.
+    allow_origins: Vec<str>
+    /// The transport `tcp-json`: one line of JSON for each connection, and nothing else.
+    lines: bool = false
+    /// Off for the transport `http`: every message is a request of its own.
+    sockets: bool = true
+}
+
+/// Answers one request of a player. True where the others have to hear of a new roster.
+priv fn nw_answer_player(
+    mut conn: NwWsConn, mut rt: pe_network.RoomHostRuntime, games: [NetworkGame],
+    id_raw: str, inv: str, msg_json: str, now_sec: u64,
+) -> bool {
+    let roster = false
+    let msg_op = nw_op_of(msg_json)
+    let (status, body_str) = nw_ask_room(mut rt, games, inv, msg_json, now_sec)
+    if status == 200u16 {
         if msg_op == "standby" || msg_op == "standby.register" || msg_op == "standby.pull" {
             roster = true
         } else if engine.parse_json_obj(body_str) is .Ok(bv) {
@@ -47,16 +68,109 @@ priv fn nw_answer_player(
             conn.invitation = inv.clone()
         }
     }
-    let jb_body = if body_str.is_empty() { "null" } else { body_str }
-    nw_queue_ws_text(mut conn.tx, "{\"type\":\"res\",\"id\":${id_raw},\"status\":${reply.status},\"body\":${jb_body}}")
+    nw_queue_ws_text(mut conn, "{\"type\":\"res\",\"id\":${id_raw},\"status\":${status},\"body\":${body_str}}")
     roster
+}
+
+/// Answers one text of a player. True where the others have to hear of a new roster.
+priv fn nw_take_text(
+    mut conn: NwWsConn, mut rt: pe_network.RoomHostRuntime, games: [NetworkGame], media: NetworkMedia,
+    text: str, is_standby: bool, now_sec: u64,
+) -> bool needs { std.sys.Fs } {
+    let .Ok(val) = engine.parse_json_obj(text) else { return false }
+    let mtype = engine.j_opt_str(val, "type") ?? ""
+    if mtype == "ping" {
+        let t_raw = engine.j_field_json(val, "t") ?? "0"
+        nw_queue_ws_text(mut conn, "{\"type\":\"pong\",\"t\":${t_raw}}")
+    } else if mtype == "media" {
+        let data = media.websocket(rt, val)
+        nw_queue_ws_binary(mut conn, data.view_of())
+    } else if mtype == "req" {
+        let id_raw = engine.j_field_json(val, "id") ?? "0"
+        let inv = engine.j_opt_str(val, "invitation") ?? ""
+        let msg_json = engine.j_field_json(val, "message") ?? "{}"
+        if !is_standby { return nw_answer_player(mut conn, mut rt, games, id_raw, inv, msg_json, now_sec) }
+        nw_queue_ws_text(mut conn, "{\"type\":\"res\",\"id\":${id_raw},\"status\":503,\"body\":{\"message\":\"Standby has not taken over yet.\"}}")
+    }
+    false
+}
+
+/// Tells the others what a request of one player changed.
+priv fn nw_tell_others(
+    mut poller: std.sys.Poller, mut ws_conns: Vec<NwWsConn>, mut rt: pe_network.RoomHostRuntime, from: u64, roster: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    if roster { nw_broadcast_roster(mut poller, mut ws_conns, rt.roster_json(), from) }
+    if !rt.lobby.rtc_signals.is_empty() {
+        let sub_keys = nw_subscribed_keys(ws_conns.view_of())
+        let rtc_pushes = rt.drain_rtc_pushes(sub_keys.view_of())
+        nw_deliver_pushes(mut poller, mut ws_conns, move rtc_pushes)
+    }
+}
+
+/// Reads what players on the relay sent and answers it.
+priv fn nw_read_relay(
+    mut poller: std.sys.Poller, mut relay: NwRelay, mut ws_conns: Vec<NwWsConn>, mut next_tok: u64,
+    mut rt: pe_network.RoomHostRuntime, games: [NetworkGame], media: NetworkMedia, is_standby: bool, now_sec: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    for (cid, text) in relay.read(mut ws_conns, mut next_tok) {
+        let ci = relay.player(mut ws_conns, cid, mut next_tok)
+        let roster = nw_take_text(mut ws_conns[ci], mut rt, games, media, text, is_standby, now_sec)
+        let from = ws_conns[ci].token
+        nw_tell_others(mut poller, mut ws_conns, mut rt, from, roster)
+    }
+}
+
+/// Answers a program that sends its one message as a line of JSON. False while the line is not complete.
+priv fn nw_answer_line(
+    mut conn: NwWsConn, mut rt: pe_network.RoomHostRuntime, games: [NetworkGame], is_standby: bool, now_sec: u64,
+) -> bool {
+    let got = conn.rx.view_of()
+    let end = got.len()
+    for i in 0u64..got.len() { if got[i] == 10u8 { end = i; break } }
+    if end == got.len() && got.len() <= pe_network.MAX_WS_CLIENT_FRAME { return false }
+    conn.close_after_tx = true
+    let answer = "{\"status\":400,\"body\":{\"message\":\"expected one line of JSON with invitation and message\"}}"
+    if engine.parse_json_obj(std.text.from_utf8_lossy(got[0u64..end])) is .Ok(said) {
+        if engine.j_field_json(said, "message") is .Some(message) {
+            answer = if is_standby { "{\"status\":503,\"body\":{\"message\":\"Standby has not taken over yet.\"}}" } else {
+                let (status, body) = nw_ask_room(mut rt, games, engine.j_opt_str(said, "invitation") ?? "", message, now_sec)
+                "{\"status\":${status},\"body\":${body}}"
+            }
+        }
+    }
+    conn.tx.push_str(answer)
+    conn.tx.push_byte(10u8)
+    true
+}
+
+/// Answers a message that comes as a request of its own, `POST /<network>/messages`.
+priv fn nw_answer_post(
+    mut rt: pe_network.RoomHostRuntime, games: [NetworkGame], req: pe_network.HttpRequest, is_standby: bool, now_sec: u64,
+) -> (u16, str) {
+    if is_standby { return (503u16, "{\"message\":\"Standby has not taken over yet.\"}") }
+    let auth = req.header("authorization") ?? ""
+    if !auth.starts_with("Bearer ") { return (401u16, "{\"message\":\"This message has no invitation.\"}") }
+    if req.header("content-type") != .Some("application/json") { return (415u16, "{\"message\":\"Send JSON.\"}") }
+    let key = auth[7u64..auth.len()].clone()
+    nw_ask_room(mut rt, games, key, std.text.from_utf8_lossy(req.body.view_of()), now_sec)
+}
+
+/// Lets the game run for this many ticks from now on.
+fn NwClock.start(mut c: NwClock, rt: pe_network.RoomHostRuntime, ticks: u32) needs { std.sys.Clock } {
+    let cur = rt.room.tick()
+    let lim = rt.room.server.world.limit
+    c.start_tick = cur
+    c.target_tick = if cur + ticks > lim { lim } else { cur + ticks }
+    c.playing = true
+    c.state = "running"
+    c.next_tick_ns = std.sys.Clock.now()
 }
 
 /// Reads what a player sent, answers it, and sends what the others wait for.
 priv fn nw_read_player(
     mut poller: std.sys.Poller, mut ws_conns: Vec<NwWsConn>, ci: u64,
     mut rt: pe_network.RoomHostRuntime, games: [NetworkGame], media: NetworkMedia,
-    transport_json: str, is_standby: bool, now_sec: u64,
+    door: NwDoor, is_standby: bool, now_sec: u64,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
     let got_eof = false
@@ -79,17 +193,32 @@ priv fn nw_read_player(
         }
     }
 
-    if !ws_conns[ci].upgraded {
+    if door.lines && !ws_conns[ci].close_after_tx {
+        if nw_answer_line(mut ws_conns[ci], mut rt, games, is_standby, now_sec) { ws_conns[ci].rx.clear() }
+    } else if !ws_conns[ci].upgraded && !door.lines {
         match nw_try_parse_http(ws_conns[ci].rx.view_of()) {
             .Ok(.Some((req, consumed))) => {
                 let path = req.path_only()
-                let hdrs = pe_network.security_headers(.None)
-                if req.method == "OPTIONS" {
+                let page = pe_network.allowed_origin(req, door.allow_origins.view_of())
+                let hdrs = pe_network.security_headers(page)
+                if req.header("origin") is .Some(_) && page is .None && (req.method != "GET" || req.is_websocket_upgrade()) {
+                    let wire = pe_network.encode_http_response(403u16, "text/plain", hdrs.view_of(), b"origin rejected")
+                    ws_conns[ci].tx.push_bytes(wire.view_of())
+                    ws_conns[ci].close_after_tx = true
+                    nw_consume_prefix(mut ws_conns[ci].rx, consumed)
+                } else if req.method == "OPTIONS" {
                     let wire = pe_network.encode_http_response(204u16, "text/plain", hdrs.view_of(), b"")
                     ws_conns[ci].tx.push_bytes(wire.view_of())
                     ws_conns[ci].close_after_tx = true
                     nw_consume_prefix(mut ws_conns[ci].rx, consumed)
-                } else if req.is_websocket_upgrade() && (path.ends_with("/ws") || path == "/ws") {
+                } else if req.method == "POST" && path == "/${rt.network_id}/messages" {
+                    let (status, body) = nw_answer_post(mut rt, games, req, is_standby, now_sec)
+                    let bb: [u8] = body
+                    let wire = pe_network.encode_http_response(status, "application/json", hdrs.view_of(), bb)
+                    ws_conns[ci].tx.push_bytes(wire.view_of())
+                    ws_conns[ci].close_after_tx = true
+                    nw_consume_prefix(mut ws_conns[ci].rx, consumed)
+                } else if door.sockets && req.is_websocket_upgrade() && (path.ends_with("/ws") || path == "/ws") {
                     let key = req.header("sec-websocket-key") ?? ""
                     let upg = pe_network.encode_ws_upgrade_response(key)
                     ws_conns[ci].tx.push_bytes(upg.view_of())
@@ -100,7 +229,7 @@ priv fn nw_read_player(
                     }
                     ws_conns[ci].rx.clear()
                 } else if req.method == "GET" && path.ends_with("/transport.json") {
-                    let tb: [u8] = transport_json
+                    let tb: [u8] = door.transport_json
                     let wire = pe_network.encode_http_response(200u16, "application/json", hdrs.view_of(), tb)
                     ws_conns[ci].tx.push_bytes(wire.view_of())
                     ws_conns[ci].close_after_tx = true
@@ -139,27 +268,7 @@ priv fn nw_read_player(
                         break
                     } else if fr.opcode == .Text {
                         let txt = std.text.from_utf8_lossy(fr.payload.view_of())
-                        if engine.parse_json_obj(txt) is .Ok(val) {
-                            let mtype = engine.j_opt_str(val, "type") ?? ""
-                            if mtype == "ping" {
-                                let t_raw = engine.j_field_json(val, "t") ?? "0"
-                                nw_queue_ws_text(mut ws_conns[ci].tx, "{\"type\":\"pong\",\"t\":${t_raw}}")
-                            } else if mtype == "media" {
-                                let data = media.websocket(rt, val)
-                                nw_queue_ws_binary(mut ws_conns[ci].tx, data.view_of())
-                            } else if mtype == "req" {
-                                let id_raw = engine.j_field_json(val, "id") ?? "0"
-                                let inv = engine.j_opt_str(val, "invitation") ?? ""
-                                let msg_json = engine.j_field_json(val, "message") ?? "{}"
-                                if is_standby {
-                                    nw_queue_ws_text(mut ws_conns[ci].tx, "{\"type\":\"res\",\"id\":${id_raw},\"status\":503,\"body\":{\"message\":\"Standby has not taken over yet.\"}}")
-                                } else {
-                                    if nw_answer_player(mut ws_conns[ci], mut rt, games, id_raw, inv, msg_json, now_sec) {
-                                        push_roster_after = true
-                                    }
-                                }
-                            }
-                        }
+                        if nw_take_text(mut ws_conns[ci], mut rt, games, media, txt, is_standby, now_sec) { push_roster_after = true }
                     }
                 }
                 .Ok(.None) => break
@@ -180,14 +289,7 @@ priv fn nw_read_player(
     if got_eof && !ws_conns[ci].closed && ws_conns[ci].tx_off >= ws_conns[ci].tx.len() {
         nw_close_raw(mut poller, mut ws_conns[ci].fd_raw, mut ws_conns[ci].closed)
     }
-    if push_roster_after {
-        nw_broadcast_roster(mut poller, mut ws_conns, rt.roster_json(), my_tok)
-    }
-    if !rt.lobby.rtc_signals.is_empty() {
-        let sub_keys = nw_subscribed_keys(ws_conns.view_of())
-        let rtc_pushes = rt.drain_rtc_pushes(sub_keys.view_of())
-        nw_deliver_pushes(mut poller, mut ws_conns, move rtc_pushes)
-    }
+    nw_tell_others(mut poller, mut ws_conns, mut rt, my_tok, push_roster_after)
 }
 
 /// Reads a command of the service and answers it. `stop` ends the process.
@@ -232,15 +334,8 @@ priv fn nw_read_command(
                     resp_line = "{\"ok\":false,\"code\":\"stale_listener\",\"message\":\"listener does not match active listener\"}"
                 } else {
                     let ticks = match engine.j_opt_u64(av, "ticks", 60u64) { .Ok(n) => n.to_u32(), .Err(_) => 60u32 }
-                    let cur = rt.room.tick()
-                    let lim = rt.room.server.world.limit
-                    let tgt = if cur + ticks > lim { lim } else { cur + ticks }
-                    clock.start_tick = cur
-                    clock.target_tick = tgt
-                    clock.playing = true
-                    clock.state = "running"
-                    clock.next_tick_ns = std.sys.Clock.now()
-                    let res_j = "{\"network\":${std.json.encode(rt.network_id)},\"clock\":{\"id\":\"clk_${rt.network_id}\",\"listener\":${std.json.encode(lst_id)},\"state\":\"running\",\"startTick\":${clock.start_tick},\"targetTick\":${clock.target_tick},\"tick\":${cur},\"ticks\":${ticks}}}"
+                    clock.start(rt, ticks)
+                    let res_j = "{\"network\":${std.json.encode(rt.network_id)},\"clock\":{\"id\":\"clk_${rt.network_id}\",\"listener\":${std.json.encode(lst_id)},\"state\":\"running\",\"startTick\":${clock.start_tick},\"targetTick\":${clock.target_tick},\"tick\":${rt.room.tick()},\"ticks\":${ticks}}}"
                     resp_line = "{\"ok\":true,\"result\":${res_j}}"
                 }
             } else if cop == "pause" {

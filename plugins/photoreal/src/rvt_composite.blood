@@ -257,6 +257,42 @@ priv fn rvt_composite_wgsl() -> str {
 // 6. Default Procedural Multi-Layer Terrain Preset (56 Stacked Biome Layers!)
 // ---------------------------------------------------------------------------
 
+/// How many bands of height `rvt_height_bands` tells apart.
+pub const RVT_HEIGHT_BANDS: u32 = 128u32
+/// The bytes of `rvt_height_bands`.
+priv const RVT_BANDS_SIZE: u64 = 16u64 + RVT_HEIGHT_BANDS.to_u64() * 8u64
+
+/// Which layers can lie at a height, as the bake shader reads it behind the layers: where the bands begin
+/// and how many there are in a metre, then two words of layers for each band.
+priv fn rvt_height_bands(layers: [RvtTerrainLayerGpu]) -> Vec<u8> {
+    let (lo, hi) = (std.f32.INFINITY, -std.f32.INFINITY)
+    for l in layers {
+        let range = l.height_slope_range.to_array()
+        lo = pe_math.f32_min(lo, range[0u64])
+        hi = pe_math.f32_max(hi, range[1u64])
+    }
+    // Heights that no band can tell apart all fall into the first, which then holds every layer.
+    let told_apart = hi - lo > 0.001f32 && hi - lo < 1.0e6f32
+    let per_m = if told_apart { RVT_HEIGHT_BANDS.to_f32() / (hi - lo) } else { 0.0f32 }
+    let begin = if told_apart { lo } else { 0.0f32 }
+    let words = [std.f32.to_bits(begin), std.f32.to_bits(per_m), 0u32, 0u32].to_vec()
+    for band in 0u32..RVT_HEIGHT_BANDS {
+        let two: [u32; 2] = [0u32, 0u32]
+        for li in 0u64..layers.len() {
+            let range = layers[li].height_slope_range.to_array()
+            // A tenth of a band to either side, for a height that the card rounds into the next one.
+            let first = (range[0u64] - begin) * per_m - 0.1f32
+            let last = (range[1u64] - begin) * per_m + 0.1f32
+            if !told_apart || (last >= band.to_f32() && first <= band.to_f32() + 1.0f32) { two[li / 32u64] |= 1u32 << (li % 32u64).to_u32() }
+        }
+        words.push(two[0u64])
+        words.push(two[1u64])
+    }
+    let bytes = Vec.with_capacity<u8>(RVT_BANDS_SIZE)
+    for word in words { for at in 0u32..4u32 { bytes.push(((word >> (at * 8u32)) & 0xffu32).to_u8()) } }
+    bytes
+}
+
 /// Generates a rich multi-biome terrain splat stack (up to 64 stacked layers: river silt,
 /// wet moss, lush grass, alpine tundra, scree, basalt cliffs, snow caps) for RVT baking.
 pub fn rvt_default_terrain_layers(count: u32 = 56u32) -> Vec<RvtTerrainLayerGpu> {

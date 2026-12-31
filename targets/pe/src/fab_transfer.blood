@@ -71,16 +71,17 @@ priv fn fab_transfer(url: str, size: u64) -> Result<std.bytes.Bytes, engine.Engi
 needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if size == 0u64 {
         if !url.starts_with(FAB_AGENT_BASE) || url.len() > FAB_URL_LIMIT { return .Err(fab_bad_catalog()) }
-    } else if size > engine.FAB_MAX_BYTES || size > engine.FAB_TRANSFER_BYTES || !fab_delivery_url(url) {
+    } else if size > engine.FAB_MAX_BYTES || !fab_delivery_url(url) {
         return .Err(fab_bad_catalog())
     }
     let limit = if size == 0u64 { FAB_CATALOG_LIMIT } else { size }
-    let seconds = if size == 0u64 { 55u64 } else { 480u64 }
+    // A slow line may take long over a large file. One that stands still may not.
+    let seconds = if size == 0u64 { 55u64 } else { 480u64 + size / 1_000_000u64 }
     // Match the native Rust bridge. No shell, credentials, curlrc, redirects or URL globbing.
     let cmd = fab_http_client()?
     for arg in [
         "--disable", "--config", "-", "--silent", "--globoff", "--proto", "=https",
-        "--connect-timeout", "20", "--max-time", "${seconds}", "--max-filesize", "${limit}",
+        "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "45", "--max-time", "${seconds}", "--max-filesize", "${limit}",
         "--write-out", "\n%{http_code}"
     ] { std.sys.arg(mut cmd, arg) }
     std.sys.timeout(mut cmd, (seconds + 5u64) * 1_000_000_000u64)

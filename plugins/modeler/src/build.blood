@@ -302,6 +302,72 @@ fn cached_build(
     args_json: str, seed: Option<Record>, mark: |str| -> (),
 ) -> str fails { pe_plugin.PluginError } {
     let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "The arguments are no JSON object.", "{}") }
+    let own = prepare_build(mut ctx, args, seed)?
+    if variant_plan(mut ctx, args, mut own)? is .Some(plan) {
+        return build_with_variants(mut cache, mut ctx, own, plan, mark)?
+    }
+    let reminder = variants_behind(mut ctx, mut own)?
+    let built = finish_build(mut cache, mut ctx, move own, mark)?
+    if built.changed && reminder is .Some(n) { built.notices.push(n.clone()) }
+    built.text()
+}
+
+/// What a build needs from outside. It is asked for first, because a question to the host starts the command again.
+struct BuildBrief {
+    args: std.json.Value
+    id: str
+    dry_run: bool
+    strict: bool
+    only_parts: Vec<str>
+    style: PictureStyle
+    start_at: u64
+    before_loaded: Option<LoadedModelAsset>
+    before_record: Option<Record>
+    /// A merge has made the record that it starts from.
+    merged: bool
+    source: str
+    quality_name: str
+    quality: Quality
+    params: Map<str, std.json.Value>
+    libraries: Map<str, std.json.Value>
+    rep: recipe.Report
+    own_doc: recipe.Doc
+    doc: recipe.Doc
+    kept: Map<str, Kept>
+    images: Map<str, str>
+    decal_pngs: std.BTreeMap<str, Vec<u8>>
+    notices: Vec<str>
+    /// More settings to keep with the asset, as JSON.
+    extras: Map<str, str>
+    /// How a variant and the model that it comes from are shown beside each other.
+    variant: Option<VariantView>
+}
+
+struct BuiltAsset {
+    record: Record
+    out: Fields
+    ms: Fields
+    previews: Vec<str>
+    thumbs: Vec<str>
+    notices: Vec<str>
+    /// It differs from the stored one.
+    changed: bool
+    findings: u64
+    tile: Option<Picture>
+    prefab: str
+}
+
+fn BuiltAsset.text(mut b: BuiltAsset) -> str {
+    if !b.previews.is_empty() || !b.thumbs.is_empty() {
+        b.out.put("previews", b.previews)
+        b.out.raw("thumbnails", "[${std.text.join(b.thumbs, ",")}]")
+    }
+    if !b.notices.is_empty() { b.out.put("notices", b.notices) }
+    b.out.raw("ms", b.ms.text())
+    b.out.text()
+}
+
+fn prepare_build(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, seed: Option<Record>) -> BuildBrief fails { pe_plugin.PluginError } {
     let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.build needs the `id` of the model.", "{}") }
     if !world.valid_id(id) { fail pe_plugin.refused("invalid_id", "Model id `$id` is not a valid identifier.", "{}") }
 
@@ -313,8 +379,6 @@ fn cached_build(
             if items[i] is .Str { value } { only_parts.push(value.clone()) }
         }
     }
-    let full = only_parts.is_empty()
-
     let style = picture_style(args)?
     let start_at = std.perf.now_ns()
     // 1. Load existing model record & history (if this model ID already exists).
@@ -356,7 +420,7 @@ fn cached_build(
     let pins=match before_record { .Some(br)=>br.libraries.clone(), .None=>Map.new<str,std.json.Value>() }
     let program=live_program(mut ctx,source,pins,args)?
     let rep=run_recipe(mut ctx,program.source,params_json)?
-    let .Some(own_doc) = rep.document else {
+    let .Some(own_doc) = rep.document.take() else {
         fail pe_plugin.refused("recipe_failed", "The recipe ended without a document.", "{}")
     }
 
@@ -431,7 +495,28 @@ fn cached_build(
 
     // 7. Load the pictures visible in the finished document, including restored pieces.
     let decal_pngs=decal_bytes(mut ctx,doc,image_digests,active_kept)?
+    let extras = Map.new<str, str>()
+    if before_loaded is .Some(bl) {
+        for name in VARIANT_MARKS {
+            if place_child(bl.asset_json, "settings").get_view(name) is .Some(v) { extras.insert(name.clone(), v.encode()) }
+        }
+    }
+    BuildBrief {
+        args: args.clone(), id, dry_run, strict, only_parts, style, start_at, before_loaded, before_record, merged: seed is .Some(_)
+        source, quality_name, quality, params, libraries: program.pins.clone(), rep, own_doc, doc, kept: active_kept, images: image_digests
+        decal_pngs, notices, extras, variant: .None
+    }
+}
 
+/// The slow part of a build. It asks for nothing but pictures of the game's own renderer.
+fn finish_build(
+    mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, move brief: BuildBrief, mark: |str| -> (),
+) -> BuiltAsset fails { pe_plugin.PluginError } {
+    let BuildBrief {
+        args, id, dry_run, strict, only_parts, style, start_at, before_loaded, before_record, merged, source, quality_name, quality,
+        params, libraries, rep, own_doc, doc, kept: active_kept, images: image_digests, decal_pngs, notices, extras, variant,
+    } = move brief
+    let full = only_parts.is_empty()
     mark("shapes")
     let shapes_at = std.perf.now_ns()
     // 8. Evaluate geometry via `packages/kernel`!
@@ -470,7 +555,7 @@ fn cached_build(
     record.params = params.clone()
     record.kept = active_kept.clone()
     record.images = image_digests.clone()
-    record.libraries=program.pins.clone()
+    record.libraries=libraries.clone()
     record.quality = quality_name.clone()
     record.attach(facts)
     record.remember(model, marks, doc.finish.contains("atlas"))
@@ -498,6 +583,13 @@ fn cached_build(
     }
     if args.get_view("reference") is .Some(r) {
         compare_reference(mut ctx,id,model,quality,r,style,false,mut out,mut previews,mut thumbs)?
+    }
+
+    let tile: Option<Picture> = .None
+    let prefab = ""
+    if variant is .Some(v) {
+        if v.tile > 0 { tile = .Some(variant_tile(model, id, v)) }
+        if v.prefab { prefab = variant_prefab(id, model, fits_by_part.view_of(), v.body, mut notices)? }
     }
 
     // 13. Build changes diff against `before_record` (omitted on first build, matching Rust `build.rs:386`).
@@ -531,11 +623,6 @@ fn cached_build(
     }
     if changes_opt is .Some(cj) { out.raw("changes", cj) }
     if !shots.is_empty() { out.put("views", [s.label.clone() for s in shots]) }
-    if !previews.is_empty() || !thumbs.is_empty() {
-        out.put("previews", previews)
-        out.raw("thumbnails", "[${std.text.join(thumbs, ",")}]")
-    }
-
     if !record.clips.is_empty() { out.put("clips", record.clips) }
     if before_record is .None && !own_doc.params.is_empty() {
         let pf = Fields.new()
@@ -553,6 +640,7 @@ fn cached_build(
     }
 
     let levels_ns = 0u64
+    let changed = false
     mark("")
     let imported_at = std.perf.now_ns()
     if full {
@@ -566,15 +654,17 @@ fn cached_build(
 
         // Check whether model record & VMD1 bytes are unchanged (so `EngineService.save_edit` emits `unchanged: true`!).
         let same_as_before = match before_loaded {
-            .Some(bl) => seed is .None && bl.record.digest == record.digest && bl.vmd_digest == cooked.digest
+            .Some(bl) => !merged && bl.record.digest == record.digest && bl.vmd_digest == cooked.digest
                 && (text_arg(args,"author") ?? bl.author.clone()) == bl.author
                 && (text_arg(args,"license") ?? bl.license.clone()) == bl.license
                 && bool_arg(args,"distribute",bl.distribute) == bl.distribute
                 && same_json(bl.record.kept, record.kept) && same_json(bl.record.images, record.images)
                 && bl.record.source == record.source && same_json(bl.record.params, record.params)
                 && bl.record.quality == record.quality && args.get_view("place") is .None
+                && same_marks(bl.asset_json, extras)
             .None => false
         }
+        changed = !same_as_before && before_loaded is .Some(_)
 
         let placed_json = "{}"
         let prior=if before_loaded is .Some(asset) {place_child(place_child(asset.asset_json,"settings"),"modelerPlacement")} else {std.json.object().finish()}
@@ -635,6 +725,7 @@ fn cached_build(
                 if !record.shared.is_empty() { settings_f.raw("materials", bind_shared(record.shared)) }
                 settings_f.put("modelerHistory", history)
                 if stamps!="{}" {settings_f.raw("modelerPlacement",stamps)}
+                for k in 0u64..extras.len() { settings_f.raw(extras.keys_view()[k], extras.values_view()[k]) }
                 settings_f.put("files", attached_files)
                 let lvls_wrap = Fields.new()
                 lvls_wrap.put("rows", cooked.levels)
@@ -663,7 +754,6 @@ fn cached_build(
         out.put("dryRun", true)
     }
 
-    if !notices.is_empty() { out.put("notices", notices) }
     let timings = Fields.new()
     let elapsed = imported_at-cook_at
     timings.put("recipe", measured_ms(shapes_at-start_at))
@@ -677,6 +767,7 @@ fn cached_build(
     timings.put("save", measured_ms(std.perf.now_ns()-imported_at))
     timings.put("cook", measured_ms(elapsed))
     timings.put("reused", "${eval_stats.reused} of ${eval_stats.nodes} shapes, $reused_fits of ${record.parts.len()} colliders")
-    out.raw("ms",timings.text())
-    out.text()
+    BuiltAsset {
+        record, out, ms: timings, previews, thumbs, notices, changed, findings: check_report.findings.len(), tile, prefab
+    }
 }

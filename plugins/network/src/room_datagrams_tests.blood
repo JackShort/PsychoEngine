@@ -1,0 +1,172 @@
+/// What a stranger and what a player can do on the datagram port of a room.
+namespace pe_network
+
+/// A room of alice and bob, each with one body, in which each has a secret and the room has one too.
+priv fn port_room() -> RoomHostRuntime fails { NetworkError } {
+    let seats = Vec.new<SeatConfig>()
+    for i in 0u64..2u64 {
+        let seat = SeatConfig.default()
+        seat.axes.push("moveX")
+        seat.entities.push("p${i}")
+        seat.entities.push("hand${i}")
+        seats.push(move seat)
+    }
+    let cfg = RoomConfig.default_with_seats(move seats, 11u32)
+    cfg.mode = .Projected
+    let world = SimWorld.new(11u32, MAX_TICKS)
+    let rules = NetworkRules.new()
+    for i in 0u32..2u32 {
+        world.add_entity(SimEntity.new("p${i}", [i.to_f32(), 0.0f32, 0.0f32], .Some(i)))
+        world.add_entity(SimEntity.new("hand${i}", [i.to_f32(), 1.0f32, 0.0f32], .Some(i)))
+        let _ = rules.entity_visibility.insert("hand${i}", .Owner)
+    }
+    world.add_entity(SimEntity.new("trap", [2.0f32, 0.0f32, 0.0f32], .None))
+    let _ = rules.entity_visibility.insert("trap", .ServerOnly)
+    world.add_entity(SimEntity.new("tree", [3.0f32, 0.0f32, 0.0f32], .None))
+    let room = Room.new(move cfg, move rules, move world)
+    let _ = room.join("alice", 0u32, Impairment.default(), Interest.default())?
+    let _ = room.join("bob", 1u32, Impairment.default(), Interest.default())?
+    RoomHostRuntime.new("net_port", move room, Lobby.new(false, .None, 4u64, 1u64), .None, "listener-port")
+}
+
+priv fn say(mut d: RoomDatagrams, mut rt: RoomHostRuntime, from: str, text: str, now_sec: u64 = 1u64) -> str {
+    let raw: [u8] = text
+    d.answer(mut rt, from, 0u64, "test", raw, now_sec) ?? ""
+}
+
+test "without an invitation the datagram port gives no seat, no tick and no view of the game" {
+    let rt = port_room()?
+    let d = RoomDatagrams.new()
+    let _ = rt.room.advance(3u32, true)?
+    let tries = [
+        r#"{"type":"hello","seat":0,"entity":"p0"}"#,
+        r#"{"type":"hello","invitation":"guess"}"#,
+        r#"{"type":"input","seq":1,"tick":9,"seat":0,"input":{"moveX":1}}"#,
+        r#"{"type":"input","seq":1,"tick":9,"invitation":"","input":{"moveX":1}}"#,
+        r#"{"type":"req","id":4,"invitation":"","message":{"op":"sync"}}"#,
+        r#"{"type":"req","id":5,"invitation":"guess","message":{"op":"input","input":{"moveX":1}}}"#,
+        r#"{"op":"sync"}"#,
+        r#"{"op":"input","seat":0,"input":{"moveX":1}}"#,
+        r#"{"type":"state"}"#,
+        "[]",
+        "no json",
+    ]
+    for i in 0u64..tries.len() {
+        let said = say(mut d, mut rt, "stranger", tries[i])
+        assert !said.contains("p0") && !said.contains("poses") && !said.contains("\"ok\":true") && !said.contains("\"tick\"")
+        assert !said.contains("\"status\":200")
+    }
+    assert d.seats.is_empty()
+    assert rt.room.tick() == 3u32 && rt.room.peers.len() == 2u64
+    assert rt.room.peers[0u64].next_seq == 1u32 && rt.room.peers[1u64].next_seq == 1u32
+    // An echo tells nothing that the address does not
+    assert say(mut d, mut rt, "stranger", r#"{"type":"ping","t":7}"#).contains("\"t\":7")
+}
+
+test "a player on the datagram port plays their own seat, and only the host's clock moves the game" {
+    let rt = port_room()?
+    let d = RoomDatagrams.new()
+    let bob = rt.invitation_of("bob").unwrap_or("")
+    let hello = say(mut d, mut rt, "b", "{\"type\":\"hello\",\"seat\":0,\"invitation\":\"${bob}\"}")
+    assert hello.contains("\"bound\":true") && hello.contains("\"seat\":1") && hello.contains("\"running\":false")
+    rt.run_until = 60u32
+    // Asks for the seat of alice, and for an axis that no seat has
+    let input = |seq: u64, tick: u64| -> str { "{\"type\":\"input\",\"seat\":0,\"seq\":${seq},\"tick\":${tick},\"invitation\":\"${bob}\",\"input\":{\"moveX\":1,\"fly\":1}}" }
+    let first = say(mut d, mut rt, "b", input(1u64, 5u64))
+    assert first.contains("\"tick\":0") && first.contains("\"running\":true") && first.contains("\"ack\":1") && !first.contains("refused")
+    assert rt.room.tick() == 0u32
+    assert rt.room.peers[0u64].next_seq == 1u32 && rt.room.peers[1u64].next_seq == 2u32
+    // The same one again, and a second one for a tick that has its input
+    assert say(mut d, mut rt, "b", input(1u64, 6u64)).contains("\"ack\":1")
+    assert say(mut d, mut rt, "b", input(2u64, 5u64)).contains("\"ack\":2")
+    assert rt.room.peers[1u64].next_seq == 2u32
+    let _ = rt.room.advance(6u32, true)?
+    // One that comes too late counts for the next tick
+    let late = say(mut d, mut rt, "b", input(3u64, 2u64))
+    assert late.contains("\"tick\":6") && rt.room.peers[1u64].next_seq == 3u32 && rt.room.peers[1u64].last_requested == 7u32
+    let .Some(before) = rt.room.server.world.pose_of("p0") else { assert false; return }
+    let _ = rt.room.advance(4u32, true)?
+    let (.Some(alice), .Some(moved)) = (rt.room.server.world.pose_of("p0"), rt.room.server.world.pose_of("p1")) else { assert false; return }
+    assert moved.at[0u64] > 1.0f32 && alice.at[0u64] == before.at[0u64]
+}
+
+test "an answer on the datagram port holds only what the seat may see" {
+    let rt = port_room()?
+    let d = RoomDatagrams.new()
+    let _ = rt.room.advance(1u32, true)?
+    for who in 0u64..2u64 {
+        let key = rt.invitation_of(if who == 0u64 { "alice" } else { "bob" }).unwrap_or("")
+        let said = say(mut d, mut rt, "from${who}", "{\"type\":\"input\",\"seq\":1,\"invitation\":\"${key}\",\"input\":{}}")
+        assert std.json.Value.parse(said)?.is_object()
+        assert said.contains("\"p0\"") && said.contains("\"p1\"") && said.contains("\"tree\"")
+        assert said.contains("\"hand${who}\"") && !said.contains("\"hand${1u64 - who}\"")
+        assert !said.contains("trap")
+        assert said.contains("\"digest\":\"\"")
+    }
+}
+
+test "a large room shares its datagram: the own bodies in each, the others in turn" {
+    let rt = port_room()?
+    for i in 0u64..60u64 { rt.room.server.world.add_entity(SimEntity.new("crate-${i}", [i.to_f32() * 0.1f32, 0.0f32, 1.0f32], .None)) }
+    let d = RoomDatagrams.new()
+    let key = rt.invitation_of("alice").unwrap_or("")
+    let seen = pe_codec.SortedMap.new<bool>()
+    for tick in 1u64..=70u64 {
+        let _ = rt.room.advance(1u32, true)?
+        let said = say(mut d, mut rt, "a", "{\"type\":\"input\",\"seq\":${tick},\"invitation\":\"${key}\",\"input\":{}}", tick)
+        assert said.len() <= 1100u64 && said.contains("\"p0\"") && said.contains("\"hand0\"")
+        let .Some(.Object { keys, .. }) = std.json.Value.parse(said)?.get_view("poses") else { assert false; return }
+        for i in 0u64..keys.len() { let _ = seen.insert(keys[i].clone(), true) }
+    }
+    for i in 0u64..60u64 { assert seen.contains("crate-${i}") }
+}
+
+test "a datagram carries no other request than an input" {
+    let rt = port_room()?
+    let d = RoomDatagrams.new()
+    let key = rt.invitation_of("alice").unwrap_or("")
+    let ask = |message: str| -> str { "{\"type\":\"req\",\"id\":3,\"invitation\":\"${key}\",\"message\":${message}}" }
+    for op in ["sync", "roster", "ready", "disconnect", "rejoin"] {
+        let said = say(mut d, mut rt, "a", ask("{\"op\":\"${op}\"}"))
+        assert said.contains("\"id\":3") && said.contains("\"status\":403")
+    }
+    assert rt.room.peers[0u64].disconnected_until is .None
+    assert say(mut d, mut rt, "a", ask(r#"{"op":"input","sequence":1,"input":{"moveX":1}}"#)).contains("\"status\":200")
+    // Whoever left has no seat to play
+    let _ = rt.room.disconnect("alice")?
+    assert say(mut d, mut rt, "a", "{\"type\":\"hello\",\"invitation\":\"${key}\"}").contains("\"bound\":false")
+}
+
+test "voice goes from player to player, under the seat of the sender" {
+    let rt = port_room()?
+    let d = RoomDatagrams.new()
+    let packet = encode_voip_packet(VoipPacket {
+        header: VoipPacketHeader { seat_id: 0u16, seq: 1u16, timestamp_48k: 0u32, flags: 0u8, channels: 1u8, payload_len: 3u16, _pad: 0u32 }
+        payload: [1u8, 2u8, 3u8].to_vec()
+    })?
+    let join = |mut d: RoomDatagrams, mut rt: RoomHostRuntime, who: str, conn: u64| {
+        let raw: [u8] = "{\"type\":\"hello\",\"invitation\":\"${rt.invitation_of(who).unwrap_or("")}\"}"
+        let _ = d.answer(mut rt, "${conn}", conn, "test", raw, 1u64)
+    }
+    join(mut d, mut rt, "alice", 11u64)
+    assert d.voice(rt, "77", packet.view_of(), 1u64) is .None
+    // Nobody hears their own voice
+    let .Some((_, nobody)) = d.voice(rt, "11", packet.view_of(), 1u64) else { assert false; return }
+    assert nobody.is_empty()
+    join(mut d, mut rt, "bob", 22u64)
+    let .Some((sent, to)) = d.voice(rt, "22", packet.view_of(), 1u64) else { assert false; return }
+    assert to.len() == 1u64 && to[0u64] == 11u64
+    assert decode_voip_packet(sent.view_of())?.header.seat_id == 1u16
+    assert d.voice(rt, "22", b"VOIP", 1u64) is .None
+    // Alice comes back from another address, and leaves
+    join(mut d, mut rt, "alice", 33u64)
+    let .Some((_, moved)) = d.voice(rt, "22", packet.view_of(), 1u64) else { assert false; return }
+    assert moved.len() == 1u64 && moved[0u64] == 33u64
+    let _ = rt.room.disconnect("alice")?
+    assert d.voice(rt, "33", packet.view_of(), 1u64) is .None
+    // A player has a share of each second
+    let taken = 0u32
+    for _ in 0u32..400u32 { if d.voice(rt, "22", packet.view_of(), 9u64) is .Some(_) { taken += 1u32 } }
+    assert taken == DATAGRAMS_PER_SECOND
+    assert d.voice(rt, "22", packet.view_of(), 10u64) is .Some(_)
+}

@@ -1,0 +1,111 @@
+/// The room that the process of a network game holds on a relay (`pe relay`), for a computer that nobody
+/// can connect to. Each player there is a connection of the worker like any other, with the number that the
+/// relay gave it.
+namespace pe
+
+priv const NW_TOK_RELAY: u64 = 4u64
+/// How often to say something, so that no router on the way forgets the connection.
+priv const NW_RELAY_PING_NS: u64 = 20_000_000_000u64
+/// A relay that says nothing for this long, not even to a ping, is gone.
+priv const NW_RELAY_LOST_NS: u64 = 60_000_000_000u64
+
+struct NwRelay {
+    ws: NetWs
+    url: str
+    ws_url: str
+    ttl_seconds: u64
+    tx: std.bytes.Bytes
+    tx_off: u64 = 0u64
+    closed: bool = false
+    heard_ns: u64
+    asked_ns: u64
+}
+
+/// The address where a relay takes hosts. People give the address of the relay itself.
+priv fn nw_relay_door(url: str) -> str {
+    if url.ends_with("/host") { url.clone() } else if url.ends_with("/") { "${url}host" } else { "${url}/host" }
+}
+
+/// Connects to a relay and opens a room there.
+fn NwRelay.open(url: str, token: str, ttl_seconds: u64, lobby: bool, spectators: bool) -> Result<NwRelay, str>
+needs { std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.net_tls.NetTlsRaw } {
+    let ws = NetWs.open(nw_relay_door(url), 4u64 * 1024u64 * 1024u64, 5000u64)?
+    let secret = if token.is_empty() { "" } else { ",\"token\":${std.json.encode(token)}" }
+    let asked = ws.say("{\"type\":\"host_open\",\"ttlSeconds\":${ttl_seconds},\"lobby\":${lobby},\"spectators\":${spectators}${secret}}", 5000u64)
+    let answer = if asked { ws.hear(5000u64) ?? "" } else { "" }
+    let .Ok(said) = engine.parse_json_obj(answer) else { ws.close(); return .Err("the relay did not answer") }
+    let page = engine.j_opt_str(said, "url") ?? ""
+    let ws_url = engine.j_opt_str(said, "wsUrl") ?? ""
+    if engine.j_opt_str(said, "type") != .Some("host_ready") || ws_url.is_empty() {
+        ws.close()
+        return .Err("the relay refused the room: ${engine.j_opt_str(said, "message") ?? "no reason given"}")
+    }
+    let now = std.sys.Clock.now()
+    let lasts = match engine.j_opt_u64(said, "ttlSeconds", ttl_seconds) { .Ok(n) => n, .Err(_) => ttl_seconds }
+    .Ok(NwRelay {
+        ws: move ws, url: page, ws_url
+        ttl_seconds: lasts
+        tx: std.bytes.Bytes.with_capacity(4096u64), heard_ns: now, asked_ns: now
+    })
+}
+
+/// The connection of a player on the relay, new if this is the first that is heard of them.
+fn NwRelay.player(mut r: NwRelay, mut ws_conns: Vec<NwWsConn>, cid: u32, mut next_tok: u64) -> u64 {
+    for ci in 0u64..ws_conns.len() { if ws_conns[ci].cid == cid && !ws_conns[ci].closed { return ci } }
+    let _ = net_mask_key(mut r.ws.mask)
+    ws_conns.push(NwWsConn {
+        token: next_tok, fd_raw: -1i32, cid, mask: r.ws.mask, upgraded: true, invitation: ""
+        rx: std.bytes.Bytes.with_capacity(16u64), tx: std.bytes.Bytes.with_capacity(1024u64), tx_off: 0u64
+        close_after_tx: false, closed: false, parser: pe_network.WsFrameParser.new(16u64, true)
+    })
+    next_tok += 1u64
+    ws_conns.len() - 1u64
+}
+
+/// Everything that the relay has passed on: the number of the player, and their text.
+fn NwRelay.read(mut r: NwRelay, mut ws_conns: Vec<NwWsConn>, mut next_tok: u64) -> Vec<(u32, str)>
+needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let out = Vec.new<(u32, str)>()
+    let got = std.bytes.Bytes.with_capacity(4096u64)
+    if r.ws.sock.read_all(mut got) { r.closed = true }
+    if got.len() > 0u64 { r.heard_ns = std.sys.Clock.now() }
+    r.ws.parser.push(got.view_of())
+    loop {
+        let next = try r.ws.parser.next_frame()
+        if next is .Err(_) { r.closed = true; break }
+        let .Ok(.Some(frame)) = move next else { break }
+        if frame.opcode == .Close { r.closed = true; break }
+        if frame.opcode == .Ping { r.tx.push_bytes(r.ws.wire(.Pong, frame.payload.view_of()).view_of()) }
+        if frame.opcode != .Text { continue }
+        let text = std.text.from_utf8_lossy(frame.payload.view_of())
+        let .Ok(said) = engine.parse_json_obj(text) else { continue }
+        let cid = (match engine.j_opt_u64(said, "cid", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }).to_u32()
+        if cid == 0u32 { continue }
+        let kind = engine.j_opt_str(said, "type") ?? ""
+        if kind == "peer_closed" {
+            for ci in 0u64..ws_conns.len() { if ws_conns[ci].cid == cid { ws_conns[ci].closed = true } }
+            continue
+        }
+        let _ = r.player(mut ws_conns, cid, mut next_tok)
+        if kind != "peer_join" { out.push((cid, text)) }
+    }
+    out
+}
+
+/// Hands the relay what waits for its players, and keeps the connection awake.
+fn NwRelay.send_waiting(mut r: NwRelay, mut poller: std.sys.Poller, mut ws_conns: Vec<NwWsConn>)
+needs { std.sys.Poll, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    for ci in 0u64..ws_conns.len() {
+        if ws_conns[ci].cid == 0u32 || ws_conns[ci].tx.len() == 0u64 { continue }
+        r.tx.push_bytes(ws_conns[ci].tx.view_of())
+        ws_conns[ci].tx.clear()
+    }
+    let now = std.sys.Clock.now()
+    if now - r.asked_ns >= NW_RELAY_PING_NS {
+        r.asked_ns = now
+        let ping: [u8] = "{\"type\":\"ping\",\"t\":0}"
+        r.tx.push_bytes(r.ws.wire(.Text, ping).view_of())
+    }
+    if now - r.heard_ns >= NW_RELAY_LOST_NS { r.closed = true }
+    if r.tx.len() > 0u64 { net_flush_tx(mut poller, mut r.ws.sock, NW_TOK_RELAY, mut r.tx, mut r.tx_off, false, mut r.closed) }
+}

@@ -1,6 +1,6 @@
 # Room depth
 
-This page extends [multiplayer](network.md). It covers what bounds the size of a room, how a room survives the loss of its host, the datagram path next to the WebSocket, and `pe host`, a dedicated server that runs a room with no window and no operator.
+This page extends [multiplayer](network.md). It covers what bounds the size of a room, how a room survives the loss of its host, the UDP port for the desktop player, and `pe host`, a dedicated server that runs a room with no window and no operator.
 
 ## Rooms of up to 1,024 seats
 
@@ -77,7 +77,7 @@ Large persistent worlds using `cells.stream` cell boxes can partition authoritat
 - **Hysteresis & authenticated handoff:** Each shard monitors seated actors against its core box expanded by `hysteresisCells` (preventing rapid boundary ping-pong). Crossing past the hysteresis margin into a neighboring shard's core exports an atomic `ActorHandoff` bundle (actor/entity ID, seat, cell-local and world pose, velocity, authoritative state/SDK component payload, `nextSeq`, `ackSeq`, handle generation, `handoffTick`, `expiresTick`, SHA-256 content digest) signed with RFC 2104 **HMAC-SHA256** (`shd1_...` token) and pushes `{kind: "handoff", shard, url, wsUrl, datagram, handoffToken, handoffTick, nextSeq}` to the migrating client.
 - **Destination import & replay protection:** Destination shards verify the HMAC-SHA256 tag in constant time, content digest, target shard ID, sealed build, and expiry tick, rejecting tampered, expired, wrong-shard, or duplicate-replayed tokens while allowing idempotent network retries carrying the matching `attempt` key.
 - **Read-only border ghosts:** Adjacent shards export and ingest read-only `GhostEntity` snapshots for entities inside neighboring `ghostBorderCells` rings. Ghosts merge into `TickSlab` (never overwriting locally authoritative entities) so players approaching a seam see neighboring-shard actors before crossing.
-- The [compiled room client](../plugins/network/src/client_room.blood) checks the destination, accepts the handoff and selects the inputs to replay from `nextSeq`. The browser reconnects the WebSocket and rebinds WebTransport when advertised. The peer fetches the new baseline and updates `peer.handoffs`.
+- The [compiled room client](../plugins/network/src/client_room.blood) checks the destination, accepts the handoff and selects the inputs to replay from `nextSeq`. The browser reconnects the WebSocket, and a WebTransport session if the shard offers one. The peer fetches the new baseline and updates `peer.handoffs`.
 
 ## Live room hot-patching
 
@@ -129,12 +129,12 @@ pe --session "$SID" network.standby --host "$HOST_WS" --token "$STANDBY_TOKEN" \
 ### How the room moves
 
 1. The standby connects to the host's WebSocket and asks for the journal from the operation it holds. The host answers with at most 256 KiB of operations per reply. The standby applies each one to its own copy of the room and compares the world digest with the host's. It asks again every 100 ms. No world state crosses the link, only the inputs a restarted host would read from its own disk.
-2. Each request carries the standby's own `url`, `wsUrl`, and optional WebTransport `datagram` metadata (`url`, `certificateHashes`, `maxFrameBytes`). The host validates and publishes them in the roster as `successor` (and in `{kind: "migrate", successor}` pushes), so browsers seamlessly rebind UDP WebTransport datagrams to the promoted host instead of degrading permanently to WebSocket. A successor that has not asked for 10 s leaves the roster.
+2. Each request carries the standby's own `url`, `wsUrl`, and its optional `datagram` offer (`url`, `certificateHashes`, `maxFrameBytes`, `protocol`). The host validates and publishes them in the roster as `successor` (and in `{kind: "migrate", successor}` pushes). A successor that has not asked for 10 s leaves the roster.
 3. When the host has not answered for `takeoverSeconds`, the standby stores the journal as a room of its own session, registers its listener and continues the clock interval that was running. `network.play`, `network.pause`, `network.inspect` and `network.close` then work in the standby's session with the `listener` that `network.standby` returned.
 4. A browser whose host connection fails retries once, then alternates between the successor and the old host until one answers as the authority. A standby that has not taken over answers `503`. The browser sends its confirmed tick and that tick's digest with every `sync`. The new authority replies with tick deltas when it committed the same digest at that tick, and with a full baseline when it did not.
 5. The browser sends again every input the old host accepted but had not yet passed on. Sequence numbers continue from the new authority's count, so no input runs twice. `peer.onmigrate` reports `{host, tick, rewound, resent, lost}`, and `peer.migrations` and `peer.lostInputs` count across the session.
 
-Players present the invitations the old host issued. The standby never receives them. It receives a SHA-256 digest of each one and binds a seat to the first connection that presents a matching invitation. A promoted standby returns a `standbyToken` of its own, so a new standby can follow it.
+Players present the invitations the old host issued. The standby never receives them. It receives a SHA-256 digest of each one and binds a seat to the first connection that presents a matching invitation. It does receive the lobby: the join code, the limits, the names and who is ready. Spectators join again with the code. A promoted standby returns a `standbyToken` of its own, so a new standby can follow it.
 
 ### What can be lost
 
@@ -177,74 +177,77 @@ The journal format did not change. A promoted standby stores the same document t
 
 ## Datagram transport
 
-A `ws` listener can open a UDP port next to its TCP port. Browsers then send input and receive tick deltas as unreliable datagrams, and keep the WebSocket for everything that must arrive.
+A `ws` listener can open a UDP port next to its TCP port. The desktop player sends its input there, hears where things are, and carries voice. A lost packet then costs one packet, where a TCP connection would hold everything back until it came again.
 
 ```sh
 pe --session "$SID" network.listen --network "$NETWORK" --clients '["alice","bob"]' \
   --transport ws --bind 0.0.0.0:7777 --datagram true --key match/listen
 ```
 
-The result carries the address of the port:
+The result names the port, and holds an invitation for each player:
 
 ```json
-{"datagram": {"url": "https://192.168.1.20:7777/<room>/wt",
-  "certificateHashes": ["<base64 SHA-256>"], "maxFrameBytes": 8800}}
+{"invitations": {"alice": "peer_..."},
+ "datagram": {"url": "https://192.168.1.20:7777/<room>/wt", "port": 7777, "udpFallbackPort": 51312,
+  "protocol": "pe-datagram", "certificateHashes": ["<base64 SHA-256>"], "maxFrameBytes": 8800}}
 ```
 
-The UDP port takes the number of the TCP port when it is free. The exported page reads the same object from `transport.json` and needs no other setting. `NetworkPeer.connect` and `LobbyClient.open` take it as `options.datagram`.
+Start the player with both:
 
-### Why WebTransport and not WebRTC data channels
+```sh
+PE_NET_HOST=192.168.1.20:7777 PE_NET_INVITATION=peer_... PE_NET_ENTITY=p0 ./game
+```
 
-The browser client always dials an address the host or the relay published, and the host is a process that can listen. That is the shape of WebTransport: one HTTP/3 session from a browser to a URL. WebRTC data channels are built for two peers that cannot listen. They need an offer and an answer carried over some other channel, ICE candidates, and in practice STUN or TURN servers, and the server side is three protocols (ICE, DTLS, SCTP) where WebTransport is QUIC with the TLS library the engine already links. A browser also accepts a WebTransport certificate by its hash, so a host on a LAN address or on localhost needs no certificate from an authority.
+`PE_NET_HOST` takes an IPv4 address or `localhost`, also as the `url` above. It can stand in the project as `play.network.host`. The invitation is a secret, so it comes from the environment only. `PE_NET_ENTITY` names the player's own entity.
 
-WebTransport has costs. The page must be a secure context, so localhost or HTTPS. A browser without `WebTransport` keeps the WebSocket for everything, with no error. The UDP side is in [ffi/net-tls](../ffi/net-tls/net_tls.blood). It uses msquic or quiche when the build finds one of them, and its own datagram session over UDP otherwise. The room loop is unchanged.
+The game in the player stands until the host's clock runs (`network.play`, or a lobby that starts by itself). The player then takes over the host's tick and stays a few ticks ahead of it, so that an input is there in time. It does the same after a long gap, and when it joins a game that is already running.
 
-### What travels where
+### Browsers use the WebSocket
 
-| Frame | Path | Why it may be lost, repeated or reordered |
-|---|---|---|
-| `input` and its receipt | Datagram first. The same request goes out on the WebSocket when no receipt arrives within three round trips (80 to 400 ms). | An input names its sequence number. The host stores one receipt per sequence number and answers any repeat with it. |
-| Tick delta while a clock runs | Datagram, when the seat has a session and the frame is at most 8,800 bytes. | A delta names the ticks it covers. The browser applies commits only in tick order and checks every digest. One that sees a gap asks for the missing ticks with `sync` on the WebSocket. |
-| A delta that reports a clock starting, pausing or ending | WebSocket | It may be the last frame for a while, and nothing later would reveal its loss. |
-| Handshake, baselines, roster, lobby, reconnect, host migration, media | WebSocket | These must arrive once and in order. |
+The port speaks a protocol of its own. It looks like QUIC from outside, but it is neither QUIC nor HTTP/3, and no build of the engine contains a QUIC library. A browser cannot open a WebTransport session to it. A page therefore ignores the offer, and everything goes over the WebSocket.
 
-A frame is the same JSON text the WebSocket carries. It is split over at most eight datagrams of 1,100 payload bytes, each with seven bytes of header: `0xD1`, a 32-bit frame number, this datagram's index and the count. The receiver puts a frame together from datagrams in any order and delivers it once.
+The page can use WebTransport when something else provides it, such as a proxy in front of the room. The `datagram` object given to `NetworkPeer.connect` or `LobbyClient.open` then says `"protocol": "webtransport"`, or names no protocol.
 
-### Why the simulation and the journal stay exact
+### What the port answers
 
-The journal records what the room loop accepted, in the order it accepted it. A datagram is one more way for a request to reach that loop:
+Each message is a JSON text. On `port` it is the payload of one datagram. On `udpFallbackPort` it is a frame split over at most eight datagrams of 1,100 bytes, each with seven bytes of header: `0xD1`, a 32-bit frame number, the index of this datagram and the count.
 
-- A lost input never arrived, so it is not in the journal. The browser sends it again on the WebSocket with the same sequence number.
-- A repeated input finds its receipt and is journaled once. Both end-to-end runs below finish with every sequence number acknowledged exactly once.
-- Inputs cannot overtake each other. A browser has one input in flight per seat, and the room accepts sequence numbers only in order.
-- A replica never skips a tick. It applies a delta only when the delta starts at or before its confirmed tick, and it checks the digest of every commit. Late and repeated deltas are ignored.
+| Message | Answer |
+|---|---|
+| `{"type":"hello","invitation"}` | `bound`, and for a player of this room `seat`, `tick` and `running` |
+| `{"type":"input","invitation","seq","tick","input"}` | `{"type":"state"}` with `tick`, `running`, `ack` (the last `seq` it took), `digest` (lockstep rooms only) and `poses` |
+| `{"type":"req","id","invitation","message"}` | The answer of the WebSocket to the same `message`. Only `input` is allowed. |
+| `{"type":"ping","t"}` | `{"type":"pong","t"}` |
+| A voice packet | None. The other players on `port` get it. |
 
-With two paths a snapshot can arrive after a receipt the host wrote later. The browser therefore moves its input counters only forward, except when a seat is renewed or a new authority takes over.
+- The invitation decides the seat. A message without a valid one changes nothing and learns nothing about the game.
+- An input holds only the axes that the seat owns. Others are left out.
+- Only the host's clock moves the game. An input for a tick that has passed counts for the next one, and one that comes twice counts once.
+- `poses` holds only what the seat may see, its own entities first. When not everything fits into one datagram, the others take turns.
+- Voice carries the seat of the player who sent it, whatever the packet says.
+
+Handshake, baselines, tick deltas, roster, lobby, reconnect, host migration and media stay on the WebSocket.
 
 ### Bounds
 
-- 128 datagram sessions per listener and 256 QUIC connections including handshakes in progress. A connection over the limit is refused before its handshake.
-- A handshake has 10 s. A session with no traffic for 10 s is closed, and the listener sends a keep-alive every 3 s.
-- A session delivers at most 240 frames a second to the room. A receiver holds at most 16 unfinished frames of at most 8,800 bytes.
-- Only the room's own `/<room>/wt` path is accepted, from the origins the WebSocket accepts.
-- A session can be bound only to an invitation the room has already accepted on a WebSocket connection, so the room decides who is a player. The only request a session may carry is `input`.
+- 256 connections on `port`. One that has been silent for 10 s gives its place to a new one.
+- 240 messages a second from each player. The rest is dropped.
+- A receiver holds at most 16 unfinished frames of at most 8,800 bytes.
 
-The browser pings the datagram path once a second. After 3.5 s without any datagram it tells the host on the WebSocket to stop sending deltas into that path, and it tries the path again 15 s later.
+### Nothing on the port is encrypted
+
+Whoever can read the traffic between a player and the host can read the invitation, and use it. Use the port on a network you trust, or inside a tunnel. The certificate and its hash are part of the offer for the day the port speaks QUIC, and protect nothing today. The WebSocket is encrypted when it runs behind TLS (`wss://`).
 
 ### Diagnosing loss
 
-`datagramLoss` takes 0 to 90 and drops that share of all datagrams in both directions, in a fixed pattern. Use it to see a game under loss on one machine. `peer.traffic` reports `datagram` (a session is bound), `datagramsSent`, `datagramsReceived`, `datagramPushes`, `datagramFallbacks` and `datagramRttMs`.
+`datagramLoss` takes 0 to 90 and drops that share of all datagrams in both directions, in a fixed pattern. Use it to see a game under loss on one machine.
 
 ### Limits
 
 - The relay forwards WebSocket frames only. `datagram: true` needs `transport: "ws"`.
-- The datagram port is reached directly. Behind a reverse proxy the address is the host name of `publicUrl` with this machine's UDP port, and that port must be open.
-- A standby opened with `datagram: true` advertises its validated `datagram` endpoint inside `roster.successor` and `{kind: "migrate"}` pushes, and browsers rebind UDP WebTransport datagrams automatically on failover (`peer.traffic.datagramRebinds`).
-- The certificate is made when the listener starts, lives only in that process and is valid for 14 days. A listener lives at most one hour.
-
-### Compatibility
-
-The handshake still reports `engine-local-v1`. A listener without `datagram: true` opens no UDP port and behaves as before. `transport.json` and the result of `network.listen` gain an optional `datagram` object that older pages ignore. The WebSocket gains one optional client frame, `{"type":"datagrams","on":false,"invitation"}`. Peer messages are unchanged.
+- The port is reached directly. Behind a reverse proxy the address is the host name of `publicUrl` with this machine's UDP port, and that port must be open.
+- `port` takes the number of the TCP port when it is free, and another one otherwise.
+- A standby opened with `datagram: true` names its own port in `roster.successor` and in `{kind: "migrate"}` pushes.
 
 ## Dedicated server (single-room and multi-room `pe host`)
 
@@ -259,9 +262,11 @@ pe host --project /srv/games/arena --bind 0.0.0.0:7777 --public-url https://play
 pe host --project /srv/games/arena --rooms 4 --mode projected --package dist/arena
 ```
 
-The server speaks plain HTTP and WebSocket. For `https://` and `wss://` put a reverse proxy with TLS in front of it and pass its address as `--public-url`.
+Pass `--tls-cert FILE` and `--tls-key FILE` (PEM) to serve `https://` and `wss://` directly. Without them the server speaks plain HTTP and WebSocket. You can also put a reverse proxy with TLS in front of it and pass its address as `--public-url`.
 
-In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared listener mounts each room at `/<slug>/...` (`/<slug>/ws`, `/<slug>/transport.json`) and serves a live discovery index at `GET /rooms.json` and readiness probe at `GET /healthz` (returning `503` once draining starts).
+In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared listener mounts each room at `/<slug>/...` (`/<slug>/ws`, `/<slug>/transport.json`) and serves a live discovery index at `GET /rooms.json` and readiness probe at `GET /healthz` (returning `503` once draining starts). A page that cannot use a WebSocket sends its messages to `POST /<slug>/messages` with its invitation as `Authorization: Bearer`.
+
+On `SIGTERM` or `Ctrl+C` the server takes no new players. Matches that are being played go on until they end, for at most `--drain-seconds`. Then the server closes every connection and exits. An option that the server does not know is refused, and so is a value that is not a number where one is needed.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -274,10 +279,14 @@ In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared listener mou
 | `--bind ADDR`, `--public-url URL` | `0.0.0.0:7777` | The address to listen on, and the address players reach it at. |
 | `--mode lockstep\|projected` | `lockstep` | Replication mode (`lockstep` or server-projected `projected`). |
 | `--diagnostics off\|sampled\|all` | `off` | Host diagnostic replica mode (defaults to `off` on `pe host` for 1 sim/tick). |
+| `--no-page` | off | Answer `GET /` with 404, for a server whose players load the page from elsewhere. The files a player needs (`world.json` and others) are still served. |
+| `--allow-origin ORIGIN` | the origin of `--public-url` | A page from here may play too. Repeat it for several. A page of the server itself always may, any other gets `403`. |
+| `--tls-cert FILE`, `--tls-key FILE` | no TLS | Certificate chain and private key in PEM. |
 | `--join-code CODE` | generated | The lobby's join code (single-room or `--rooms 1`). |
 | `--spectators N` | 0 | Spectator slots, 0 to 1,024. |
 | `--min-ready N` | 1 | Ready players that start the match, 1 to 1,024. |
 | `--ttl-seconds N` | 3600 | Listener lifetime. |
+| `--drain-seconds N` | 15 | How long matches may go on after the server was asked to stop, 0 to 300. |
 | `--interval-ticks N` | 3600 | Ticks between two saves of a running room, 1 to 3,600. |
 | `--empty-seconds N` | 60 | Close a started match after no player has been connected this long, 5 to 3,600. |
 | `--linger-seconds N` | 30 | Keep a finished match readable this long before closing, 0 to 600. |
