@@ -1,0 +1,386 @@
+/// Proofs of shapes, water, the game of the tests, sound and network.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Slice 1: `art` Procedural `Echo` Shapes + Real `MLB1` BC7 / ASTC / ETC2
+// ---------------------------------------------------------------------------
+
+pub struct ArtSliceReport {
+    pub shape_verts: u64
+    pub shape_indices: u64
+    pub shapes_blake3: str
+    pub bc7_bytes: u64
+    pub astc_bytes: u64
+    pub etc2_bytes: u64
+    pub mlb1_bc7_blake3: str
+}
+
+pub fn run_art_vertical_slice() -> ArtSliceReport {
+    let echo_ground = art.Mesh.new()
+    echo_ground.slab(0.0f32, -0.5f32, 0.0f32, 24.0f32, 1.0f32, 14.0f32, art.surface_mat(0x3a424du32, art.MAT_GROUND))
+
+    let echo_gate = art.Mesh.new()
+    let gate_s = art.surface_mat(0x6d7c8eu32, art.MAT_METAL)
+    echo_gate.cuboid(pe_math.Vec3.new(-1.8f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.5f32, 3.0f32, 0.5f32), gate_s)
+    echo_gate.cuboid(pe_math.Vec3.new(1.8f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.5f32, 3.0f32, 0.5f32), gate_s)
+    echo_gate.cuboid(pe_math.Vec3.new(0.0f32, 3.2f32, 0.0f32), pe_math.Vec3.new(4.2f32, 0.5f32, 0.6f32), gate_s)
+
+    let echo_line = art.Mesh.new()
+    echo_line.beam(
+        pe_math.Vec3.new(-6.0f32, 0.04f32, 0.0f32),
+        pe_math.Vec3.new(6.0f32, 0.04f32, 0.0f32),
+        0.18f32,
+        0.06f32,
+        art.surface_mat(0xa4f0ffu32, art.MAT_GLOW),
+    )
+
+    let combined = art.Mesh.new()
+    combined.join(echo_ground)
+    combined.join(echo_gate)
+    combined.join(echo_line)
+    let v_count = combined.verts.len()
+    let i_count = combined.indices.len()
+    let vbytes = Vec.with_capacity<u8>(v_count * art.VERTEX_BYTES)
+    for vi in 0u64..v_count {
+        art.push_vertex_le(mut vbytes, combined.verts[vi])
+    }
+    let shapes_blake3 = pe_codec.digest(vbytes.view_of())
+
+    let edge: u32 = 16u32
+    let texels: u64 = edge.to_u64() * edge.to_u64()
+    let color = Vec.with_capacity<u8>(texels * 4u64)
+    let response = Vec.with_capacity<u8>(texels * 4u64)
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            let r = ((x * 15u32 + y * 3u32 + 24u32) & 255u32).to_u8()
+            let g = ((y * 14u32 + x * 5u32 + 40u32) & 255u32).to_u8()
+            let b = (((x ^ y) * 16u32 + 64u32) & 255u32).to_u8()
+            color.push(r); color.push(g); color.push(b); color.push(255u8)
+            response.push(128u8); response.push(128u8); response.push(160u8); response.push(16u8)
+        }
+    }
+    let tile = art.MaterialTile { slot: 1u32, edge, flags: 0u32, color: move color, response: move response }
+
+    let mlb1_bc7 = art.prepare_material_from_tile(tile, .Bc7, edge)
+    let mlb1_astc = art.prepare_material_from_tile(tile, .Astc4x4, edge)
+    let mlb1_etc2 = art.prepare_material_from_tile(tile, .Etc2Rgba8, edge)
+
+    ArtSliceReport {
+        shape_verts: v_count
+        shape_indices: i_count
+        shapes_blake3
+        bc7_bytes: mlb1_bc7.len()
+        astc_bytes: mlb1_astc.len()
+        etc2_bytes: mlb1_etc2.len()
+        mlb1_bc7_blake3: pe_codec.digest(mlb1_bc7.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2 & 3: `world` + `pe-ocean` Coupled Spectral Buoyancy & `boxes` 16/60
+// ---------------------------------------------------------------------------
+
+pub struct OceanBuoyancyReport {
+    pub coupled_physics_hex: str
+    pub ocean_snapshot_blake3: str
+    pub buoy_sphere_y: f32
+    pub buoy_crate_y: f32
+    pub boxes_16_60_hex: str
+}
+
+pub fn build_real_ocean_world() -> Result<(pe_ocean.OceanState, pe_ocean.HydroWorld), str> {
+    let spec = match pe_ocean.preset_by_name("passage") {
+        .Some(p) => p.to_spectral()
+        .None => pe_ocean.SpectralConfig.default()
+    }
+    let cfg = pe_ocean.OceanConfig {
+        spectral: .Some(spec)
+        bodies: [
+            pe_ocean.WaterBody {
+                id: "harbor"
+                flow: [0.2f32, 0.0f32]
+                density: 1.0f32
+                drag: 2.5f32
+                shore_foam: 0.8f32
+                waves: [
+                    pe_ocean.HarmonicWave {
+                        amplitude: 0.12f32
+                        direction: [1.0f32, 0.0f32]
+                        wavelength: 8.0f32
+                        speed: .Some(2.0f32)
+                        phase: 0.0f32
+                    },
+                ]
+                shape: .Lake { height: .Some(0.5f32), center: [-25.0f32, 10.0f32], radius: [8.0f32, 6.0f32], yaw: 0.0f32 }
+            },
+        ]
+        dry: Vec.new<pe_ocean.DryDeck>()
+        ripples: [
+            pe_ocean.ScheduledRipple { tick: 1u32, point: [4.0f32, -2.0f32], amplitude: 0.35f32, radius: 1.2f32 },
+        ]
+    }
+    let hworld = pe_ocean.HydroWorld.new()
+    hworld.insert(pe_ocean.HydroBody.new_dynamic(
+        "packet",
+        50000.0f32,
+        [0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [5.0f32, 0.0f32, 0.0f32],
+        .Box { half_extents: [8.0f32, 3.0f32, 2.5f32] },
+    ))
+    hworld.insert(pe_ocean.HydroBody.new_dynamic(
+        "crate1",
+        200.0f32,
+        [15.0f32, -0.8f32, 4.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        .Box { half_extents: [0.6f32, 0.6f32, 0.6f32] },
+    ))
+    let sim = pe_ocean.OceanState.new(
+        pe_ocean.TerrainSurface.flat(-12.0f32, .Dry),
+        cfg,
+        11u32,
+        0.0f32,
+        .Some(hworld.clone()),
+    ) catch {
+        pe_ocean.OceanError { .. } => return .Err("failed to initialize pe-ocean OceanState")
+    }
+    sim.add_hull("packet", pe_ocean.HullComponent.default()) catch {
+        pe_ocean.OceanError { .. } => return .Err("failed to register ocean hull")
+    }
+    let p_cfg = pe_ocean.PieceComponent.default()
+    p_cfg.model = 1u32
+    p_cfg.column = [0.0f32, 0.0f32, 0.0f32, 1.728f32]
+    p_cfg.half_extents = [0.6f32, 0.6f32, 0.6f32]
+    sim.add_piece("crate1", p_cfg, .None) catch {
+        pe_ocean.OceanError { .. } => return .Err("failed to register ocean piece")
+    }
+    .Ok((move sim, move hworld))
+}
+
+pub fn run_world_ocean_buoyancy_slice() -> Result<OceanBuoyancyReport, str> {
+    let boxes_hex = hex64(world.physics_portable_digest("boxes", 16u64, 60u64))
+
+    let (ocean, hworld) = build_real_ocean_world()?
+    let terr = world.Terrain.default()
+    terr.water = .Sea
+    let phys = world.Physics.default()
+
+    let sphere = world.Body.default()
+    sphere.kind = .Dynamic
+    sphere.shape = .Sphere { radius: 0.5f32 }
+    sphere.buoyancy = 2.4f32
+    if phys.insert("buoy_sphere", sphere, [0.0f32, -0.6f32, 0.0f32], world.IDENTITY_QUAT) is .Err(_) {
+        return .Err("failed to insert buoy_sphere")
+    }
+
+    let crate_b = world.Body.default()
+    crate_b.kind = .Dynamic
+    crate_b.shape = .Box { half_extents: [0.6f32, 0.5f32, 0.6f32] }
+    crate_b.buoyancy = 2.0f32
+    if phys.insert("buoy_crate", crate_b, [4.0f32, -0.5f32, -2.0f32], world.IDENTITY_QUAT) is .Err(_) {
+        return .Err("failed to insert buoy_crate")
+    }
+
+    let dt: f32 = 1.0f32 / 60.0f32
+    for tk in 1u32..31u32 {
+        if (try ocean.step_world(mut hworld, tk, dt, .None)).is_err() {
+            return .Err("pe-ocean step_world failed")
+        }
+        if phys.step_at_with_water(terr, 2.0f32, tk, ocean) is .Err(_) {
+            return .Err("world.Physics.step_at_with_water failed")
+        }
+    }
+
+    let (ok_s, idx_s) = phys.find_body("buoy_sphere")
+    let (ok_c, idx_c) = phys.find_body("buoy_crate")
+    if !ok_s || !ok_c {
+        return .Err("buoyant bodies missing after coupled simulation")
+    }
+    let y_s = phys.entries[idx_s].view().pose.translation[1u64]
+    let y_c = phys.entries[idx_c].view().pose.translation[1u64]
+    let phys_hex = hex64(phys.digest_u64())
+    let snap_bytes = pe_plugin.PluginState.snapshot(ocean)
+    let snap_b3 = pe_codec.digest(snap_bytes.view_of())
+
+    .Ok(OceanBuoyancyReport {
+        coupled_physics_hex: phys_hex
+        ocean_snapshot_blake3: snap_b3
+        buoy_sphere_y: y_s
+        buoy_crate_y: y_c
+        boxes_16_60_hex: boxes_hex
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4: 100% Pure-Venom G12 `world.EchoGame` (4 Routes + Snapshot/Seek/Fork)
+// ---------------------------------------------------------------------------
+
+pub struct EchoVenomReport {
+    pub switches_digest_hex: str
+    pub end_tick: u32
+    pub won: bool
+    pub spawns: u64
+    pub cancels: u64
+    pub routes_passed: u32
+    pub snapshot_seek_fork_ok: bool
+    pub budget_rollback_ok: bool
+    pub hot_reload_ok: bool
+}
+
+pub fn run_echo_venom_g12_suite() -> Result<EchoVenomReport, str> {
+    let routes_ok: u32 = 0u32
+
+    let arc1 = world.echo_build_arcade()?
+    let run1 = world.Run.new(world.SimState.new(move arc1, 1u32, 3600u32, 0u32), world.EchoGame.new(), "echo-switches")?
+    let _ = run1.input(world.Command.input("m1", 1u32, 0u32, "{\"moveX\":1,\"record\":1}"))?
+    let _ = run1.input(world.Command.input("m61", 61u32, 0u32, "{}"))?
+    let _ = run1.step_n(88u32)?
+    let mid_digest = run1.digest()
+    let snap = run1.save_snapshot()
+
+    run1.step_budget = 5u64
+    let budget_failed = run1.step() is .Err(_)
+    let budget_rolled_back = budget_failed && run1.state.tick == 88u32 && run1.digest() == mid_digest
+    run1.step_budget = world.DEFAULT_GAMEPLAY_MAX_STEPS
+
+    let compat_rev2 = world.EchoGame.with_revision(2u32, run1.module.layout_schema)
+    let reload_ok = run1.hot_reload(move compat_rev2) is .Ok(_) && run1.module.revision == 2u32 && run1.digest() == mid_digest
+    let bad_rev3 = world.EchoGame.with_revision(3u32, "echo.state.v2.incompatible")
+    let bad_rejected = run1.hot_reload(move bad_rev3) is .Err(_) && run1.module.revision == 2u32 && run1.digest() == mid_digest
+    let hot_reload_ok = reload_ok && bad_rejected
+
+    let forked = run1.fork(88u32)?
+    let _ = forked.input(world.Command.input("esc", 89u32, 0u32, "{\"moveX\":-1}"))?
+    let _ = forked.step_n(72u32)?
+    let fork_diverged = forked.state.result is .None
+
+    let _ = run1.step_n(72u32)?
+    let won = match run1.state.result { .Some(me) => me.winner == .Some(0u32), .None => false }
+    let end_tick = run1.state.tick
+    let dhex = hex64(run1.digest_u64())
+    let spawns = run1.count_events("entity.spawn")
+    let cancels = run1.count_events("timer.cancelled")
+    if won && end_tick < 160u32 && run1.module.state.open && spawns == 1u64 && cancels == 1u64 {
+        routes_ok += 1u32
+    }
+
+    let restore_d = run1.restore_snapshot(snap)?
+    let _ = run1.seek(34u32)?
+    let _ = run1.step_n(54u32)?
+    let snapshot_seek_fork_ok = fork_diverged && restore_d == mid_digest && run1.digest() == mid_digest
+
+    let arc2 = world.echo_build_arcade()?
+    let run2 = world.Run.new(world.SimState.new(move arc2, 1u32, 3600u32, 0u32), world.EchoGame.new(), "echo-release-early")?
+    let _ = run2.input(world.Command.input("m1", 1u32, 0u32, "{\"moveX\":1,\"record\":1}"))?
+    let _ = run2.input(world.Command.input("m22", 22u32, 0u32, "{}"))?
+    let _ = run2.step_n(145u32)?
+    if (run2.state.result is .None) && !run2.module.state.open && run2.count_events("entity.destroy") == 1u64 {
+        routes_ok += 1u32
+    }
+
+    let arc3 = world.echo_build_arcade()?
+    let run3 = world.Run.new(world.SimState.new(move arc3, 1u32, 3600u32, 0u32), world.EchoGame.new(), "echo-same-switch")?
+    let _ = run3.input(world.Command.input("m1", 1u32, 0u32, "{\"record\":1}"))?
+    let _ = run3.input(world.Command.input("m28", 28u32, 0u32, "{}"))?
+    let _ = run3.step_n(106u32)?
+    if (run3.state.result is .None) && run3.count_events("game.dissolve") == 1u64 {
+        routes_ok += 1u32
+    }
+
+    let arc4 = world.echo_build_arcade()?
+    let run4 = world.Run.new(world.SimState.new(move arc4, 1u32, 3600u32, 0u32), world.EchoGame.new(), "echo-reuse")?
+    let _ = run4.input(world.Command.input("m1", 1u32, 0u32, "{\"record\":1}"))?
+    let _ = run4.input(world.Command.input("m28", 28u32, 0u32, "{}"))?
+    let _ = run4.input(world.Command.input("m115", 115u32, 0u32, "{\"moveX\":1,\"record\":1}"))?
+    let _ = run4.input(world.Command.input("m175", 175u32, 0u32, "{}"))?
+    let _ = run4.step_n(220u32)?
+    if run4.count_events("entity.spawn") == 2u64 && run4.module.state.stale {
+        routes_ok += 1u32
+    }
+
+    .Ok(EchoVenomReport {
+        switches_digest_hex: dhex
+        end_tick
+        won
+        spawns
+        cancels
+        routes_passed: routes_ok
+        snapshot_seek_fork_ok
+        budget_rollback_ok: budget_rolled_back
+        hot_reload_ok
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Desktop-Only Native FFI Proofs: `pe-audio` -> `ffi/sdl3` Ring & `pe-network` -> `ffi/net-tls`
+// ---------------------------------------------------------------------------
+
+priv fn run_native_audio_ring_proof(pcm: [f32]) -> Result<(u64, str), str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let .Some(ring) = pe.ffi.sdl3.AudioRing.open_null(48000u32, 2u32, 2048u32) else {
+        return .Err("AudioRing.open_null failed")
+    }
+    let expected_frames = pcm.len() / 2u64
+    let pushed = ring.push_f32(pcm)
+    let drained_buf = Vec.filled<f32>(pcm.len(), 0.0f32)
+    let drained = ring.drain_null_f32(mut drained_buf.items.slice_mut(0u64, pcm.len()))
+    let ok_stats = match ring.stats() {
+        .Some(st) => st.pushed_frames == expected_frames && st.consumed_frames == expected_frames && st.underruns == 0u64 && st.null_mode == 1u32
+        .None => false
+    }
+    ring.close()
+    if pushed != expected_frames || drained != expected_frames || !ok_stats {
+        return .Err("SDL3 AudioRing push/drain mismatch or overrun/underrun")
+    }
+    let drained_b3 = pe_audio.pcm_block_digest(drained_buf.view_of())
+    .Ok((drained * 2u64, drained_b3))
+}
+
+priv fn run_native_net_tls_loopback_proof() -> Result<(bool, u64, bool), str> needs { pe.ffi.net_tls.NetTlsRaw } {
+    let caps = pe.ffi.net_tls.PeNetCaps {
+        tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
+        tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+    }
+    pe.ffi.net_tls.NetTlsRaw.caps(mut caps)
+
+    let local_a = pe.ffi.net_tls.zero_addr()
+    let local_b = pe.ffi.net_tls.zero_addr()
+    let sock_a = pe.ffi.net_tls.NetTlsRaw.udp_bind(pe.ffi.net_tls.loopback_v4(0u16), mut local_a)
+    let sock_b = pe.ffi.net_tls.NetTlsRaw.udp_bind(pe.ffi.net_tls.loopback_v4(0u16), mut local_b)
+    if sock_a < 0i64 || sock_b < 0i64 || local_a.port == 0u16 || local_b.port == 0u16 {
+        if sock_a >= 0i64 { pe.ffi.net_tls.NetTlsRaw.udp_close(sock_a) }
+        if sock_b >= 0i64 { pe.ffi.net_tls.NetTlsRaw.udp_close(sock_b) }
+        return .Err("pe.ffi.net-tls udp_bind loopback failed")
+    }
+    defer {
+        pe.ffi.net_tls.NetTlsRaw.udp_close(sock_a)
+        pe.ffi.net_tls.NetTlsRaw.udp_close(sock_b)
+    }
+
+    let io = pe.ffi.net_tls.zero_io_result()
+    let payload = b"PE-NET-WAVE3-0xB1-0xD1-STOCK-LOOPBACK"
+    pe.ffi.net_tls.NetTlsRaw.udp_send_to(sock_a, payload, local_b, mut io)
+    if io.status != pe.ffi.net_tls.NET_OK || io.bytes != payload.len() {
+        return .Err("pe.ffi.net-tls udp_send_to failed")
+    }
+
+    let rx: [u8; 128] = [0u8; 128]
+    let from = pe.ffi.net_tls.zero_addr()
+    let got = for _ in 0u32..1000u32 {
+        pe.ffi.net_tls.NetTlsRaw.udp_recv_from(sock_b, mut rx, mut from, mut io)
+        if io.status == pe.ffi.net_tls.NET_OK {
+            break true
+        }
+    } else {
+        false
+    }
+    if !got || io.bytes != payload.len() {
+        return .Err("pe.ffi.net-tls udp_recv_from loopback failed")
+    }
+    let exact = for i in 0u64..payload.len() {
+        if rx[i] != payload[i] { break false }
+    } else {
+        true
+    }
+    .Ok((exact, io.bytes, caps.tls_backend != 0u32))
+}

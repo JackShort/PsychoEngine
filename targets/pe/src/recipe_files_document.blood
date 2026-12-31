@@ -1,5 +1,587 @@
-/// The text of `packages/recipe/src/document.blood` (2 chunks).
+/// The text of `packages/recipe/src/document.blood`.
 /// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
 namespace pe
 
-const RECIPE_DOCUMENT: str = "${RECIPE_DOCUMENT_PART_0}${RECIPE_DOCUMENT_PART_1}"
+const RECIPE_DOCUMENT: str = r##"/// `Doc`: what a recipe returns, a flat, serializable description with no meshes. Every operation
+/// names earlier operations by index, so the document is a graph in evaluation order. Its JSON form
+/// is version 1 of the modeler's document: the same recipe gives the same text in every build of
+/// the engine, and `pe_modeler.doc_tests` holds it to that.
+namespace recipe
+
+// ============================================================================
+// Operations DAG (`Op`, `Node`)
+// ============================================================================
+
+/// Angles in degrees, lengths in metres. Every solid is centred on its own origin unless the
+/// operation says otherwise.
+@derive(std.Json) @std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Op {
+    // Solids. Surfaces: box and wedge name all six sides, round shapes name `side`, `top` and
+    // `bottom` along their own axis.
+    Box { size: [f64; 3], round: f64 = 0.0, segments: Option<u32> }
+    /// `top` is the radius at the +axis end. Zero makes a cone.
+    Cylinder { radius: f64, top: Option<f64>, height: f64, axis: Axis = Axis.Y, segments: Option<u32> }
+    Tube { radius: f64, wall: f64, height: f64, axis: Axis = Axis.Y, segments: Option<u32> }
+    Sphere { radius: f64, segments: Option<u32> }
+    /// `height` includes both caps.
+    Capsule { radius: f64, height: f64, axis: Axis = Axis.Y, segments: Option<u32> }
+    Torus { radius: f64, tube: f64, axis: Axis = Axis.Y, segments: Option<u32> }
+    /// Full height at the back, falling to `lip` at the front. `top` is the slope. Without a lip
+    /// there is no `front`.
+    Wedge { size: [f64; 3], lip: f64 = 0.0 }
+    /// Closed polygon faces, counter-clockwise from outside. `names` has the surface of each face,
+    /// or one name for all of them. Edges that turn by more than `crease` degrees are hard.
+    Mesh { points: Vec<[f64; 3]>, faces: Vec<Vec<u32>>, names: Vec<str> = [], @std.Json(omit_empty) crease: Option<f64> }
+
+    // Solids from outlines. The outline lies in XZ for Y, XY for Z and ZY for X, so an extrusion
+    // always grows along its axis. Walls split into `side.0`, `side.1`... at corners.
+    /// `taper` scales the far end. `twist` is counter-clockwise seen from there, in `segments`
+    /// layers.
+    Extrude { profile: Profile, height: f64, axis: Axis = Axis.Y, taper: f64 = 1.0, twist: f64 = 0.0, segments: Option<u32> }
+    /// The outline is [distance from axis, position along axis]. Flat ends are `top` and `bottom`,
+    /// the rest `side` or `side.N`. Part turns add `start` and `end`.
+    Revolve { profile: Profile, axis: Axis = Axis.Y, angle: f64 = 360.0, segments: Option<u32> }
+    /// Looking along the path, the outline's first coordinate points right and its second up. On a
+    /// helix they point away from the axis and along it. Ends are `start` and `end`. `scale` is at
+    /// evenly spaced stations along the path.
+    Sweep { profile: Profile, path: Path3, scale: Vec<f64> = [], twist: f64 = 0.0, segments: Option<u32> }
+    /// Outlines lie flat in XZ, then turn and move. The upper end is `top`. `segments` counts the
+    /// steps between two sections.
+    Loft { sections: Vec<LoftSection>, smooth: bool = false, segments: Option<u32> }
+
+    // Combinations. Surfaces keep their names. Tool surfaces gain `label.`.
+    Union { items: Vec<u32> }
+    Cut { from: u32, tools: Vec<u32>, label: Option<str> }
+    Intersect { items: Vec<u32> }
+    Hull { items: Vec<u32> }
+    /// Cut by a plane and cap it. Keeps the side the normal points to.
+    Slice { of: u32, point: [f64; 3], normal: [f64; 3], label: Option<str> }
+
+    // Modifiers.
+    /// `width` is the distance from the edge to each side of the bevel. One segment is a chamfer.
+    /// `shape` is 0 for a chamfer, 1 for a round, and scoops inward below 0. `fit` narrows a bevel
+    /// that does not fit, down to this share of `width`; without it that is a fault.
+    Bevel { of: u32, edges: EdgeQuery, width: f64, segments: Option<u32>, shape: Option<f64>, @std.Json(omit_empty) fit: Option<f64> }
+    /// Hollow a solid with walls of one thickness, open at named surfaces.
+    Shell { of: u32, wall: f64, open: Vec<str> = [] }
+    /// `hold` is the share of the length whose cross-section stays in place, 0 for the low end.
+    Bend { of: u32, axis: Axis, angle: f64, toward: Option<[f64; 3]>, hold: f64 = 0.5 }
+    Twist { of: u32, axis: Axis, angle: f64 }
+    Taper { of: u32, axis: Axis, scale: f64 }
+    /// `hold` counts the levels that `keep` stays sharp for. None keeps it sharp for good.
+    Subdivide { of: u32, levels: u32, keep: Option<EdgeQuery>, hold: Option<f64> }
+    /// At most this many triangles, evenly shaped and denser on tight curves.
+    Reduce { of: u32, triangles: u32 }
+    /// Seeded bumps along the surface's normals, up to `by` high and deep and about `size` apart,
+    /// in `detail` layers, each half as large as the one before.
+    Displace { of: u32, by: f64, size: f64, relief: Relief = Relief.Soft, seed: u32 = 0, detail: Option<u32>, stretch: Stretch = Stretch.Axes([1.0, 1.0, 1.0]) }
+    /// Organic union. `radius` is how far neighbours melt into each other.
+    Blend { items: Vec<u32>, radius: f64, cell: Option<f64>, minus: Vec<u32> = [] }
+
+    // Placement.
+    /// Scale, then turn about X, then Y, then Z, around `pivot`, then move.
+    Transform {
+        of: u32
+        move_by: [f64; 3] = [0.0, 0.0, 0.0]
+        rotate: [f64; 3] = [0.0, 0.0, 0.0]
+        scale: [f64; 3] = [1.0, 1.0, 1.0]
+        pivot: [f64; 3] = [0.0, 0.0, 0.0]
+    }
+    /// Put anchor `from` of `of` onto anchor `to`. `offset` runs along the target's u and v. `face`
+    /// turns the shape so the two anchors face each other; otherwise it only slides. `contact`
+    /// then slides it along the target's normal until the two shapes really touch, however their
+    /// bounds compare, and `gap` counts from there. `tilt` leans it over to the target's own
+    /// surface under its middle.
+    Place {
+        of: u32
+        from: Anchor
+        to: Anchor
+        gap: f64 = 0.0
+        offset: [f64; 2] = [0.0, 0.0]
+        spin: f64 = 0.0
+        face: bool = false
+        contact: bool = false
+        @std.Json(omit_empty) tilt: Option<bool>
+    }
+    /// `both` keeps the original too.
+    Mirror { of: u32, axis: Axis, at: f64 = 0.0, both: bool = true }
+    Array { of: u32, layout: ArrayLayout }
+
+    // Naming.
+    /// `bare` leaves surfaces alone that already have a material. `grain` is the way wood runs;
+    /// none follows the longest side.
+    Paint { of: u32, material: u32, surfaces: Option<str>, @std.Json(omit_empty) bare: Option<bool>, @std.Json(omit_empty) grain: Option<Axis> }
+    Rename { of: u32, surfaces: Option<str>, name: str }
+    /// Shapes kept side by side without joining their insides. Stands for an assembly while it is
+    /// placed, never for the material of a part.
+    Group { items: Vec<u32> }
+    /// Move `of` the way the assembly `to` was moved since it was made. Its mark [[HOME_MARK]]
+    /// remembers where it started.
+    Follow { of: u32, to: u32 }
+    /// Stand an upright shape between two places: its origin on `from`, and +Y toward `to`. Its
+    /// front stays in front as far as that allows.
+    Reach { of: u32, from: Anchor, to: Anchor }
+    /// Add a named anchor to a shape.
+    Mark { of: u32, name: str, point: [f64; 3], normal: [f64; 3] }
+}
+
+pub struct Node {
+    pub op: Op
+    /// Recipe line, for messages. Never part of the hash.
+    pub line: Option<u32>
+}
+
+/// Written as the operation with `line` beside its own fields.
+impl std.Json for Node {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.op, mut out, mut at)
+        let .Some(line) = x.line else { return }
+        // Over the closing brace.
+        at -= 1u64
+        std.json.put(mut out, mut at, ",\"line\":$line}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let whole = std.Json.from_json_at<Map<str, std.json.Value>>(bytes, mut at, depth)?
+        let line: Option<u32> = match whole.remove("line") {
+            .Some(value) => std.json.decode<Option<u32>>(std.json.encode(value))?
+            .None => .None
+        }
+        Node { op: std.json.decode<Op>(std.json.encode(whole))?, line }
+    }
+    fn absent() -> Self fails { std.json.Bad } { Node { op: .Union { items: [] }, line: .None } }
+}
+
+/// Every upstream node index referenced by `op`.
+@deterministic
+pub fn Op.inputs(op: Op) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    match op {
+        .Union { items } | .Intersect { items } | .Hull { items } | .Group { items } => {
+            for i in 0u64..items.len() { out.push(items[i]) }
+        }
+        .Blend { items, minus, .. } => {
+            for i in 0u64..items.len() { out.push(items[i]) }
+            for i in 0u64..minus.len() { out.push(minus[i]) }
+        }
+        .Follow { of, to } => { out.push(of); out.push(to) }
+        .Cut { from, tools, .. } => {
+            out.push(from)
+            for i in 0u64..tools.len() { out.push(tools[i]) }
+        }
+        .Place { of, from, to, .. } | .Reach { of, from, to } => {
+            out.push(of)
+            if from.of is .Some(r) { out.push(r) }
+            if to.of is .Some(r) { out.push(r) }
+        }
+        .Slice { of, .. } | .Bevel { of, .. } | .Shell { of, .. }
+        | .Bend { of, .. } | .Twist { of, .. } | .Taper { of, .. }
+        | .Subdivide { of, .. } | .Reduce { of, .. } | .Displace { of, .. }
+        | .Transform { of, .. } | .Mirror { of, .. } | .Array { of, .. }
+        | .Paint { of, .. } | .Rename { of, .. } | .Mark { of, .. } => {
+            out.push(of)
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The same operation on other nodes: `to` has one for each of `inputs`, in their order.
+@deterministic
+pub fn Op.with_inputs(op: Op, to: [u32]) -> Op {
+    if to.is_empty() { return op.clone() }
+    let all = [r for r in to]
+    let one = to[0]
+    match op {
+        .Union { .. } => .Union { items: all }
+        .Intersect { .. } => .Intersect { items: all }
+        .Hull { .. } => .Hull { items: all }
+        .Group { .. } => .Group { items: all }
+        .Blend { items, radius, cell, minus } => .Blend { items: [to[i] for i in 0..items.len()], radius, cell, minus: [to[items.len() + i] for i in 0..minus.len()] }
+        .Follow { .. } => .Follow { of: one, to: to[1] }
+        .Cut { tools, label, .. } => .Cut { from: one, tools: [to[1 + i] for i in 0..tools.len()], label: label.clone() }
+        .Place { from, to: there, gap, offset, spin, face, contact, tilt, .. } => {
+            let (a, b) = own_anchors_on(from, there, to)
+            .Place { of: one, from: a, to: b, gap, offset, spin, face, contact, tilt }
+        }
+        .Reach { from, to: there, .. } => {
+            let (a, b) = own_anchors_on(from, there, to)
+            .Reach { of: one, from: a, to: b }
+        }
+        .Slice { point, normal, label, .. } => .Slice { of: one, point, normal, label: label.clone() }
+        .Bevel { edges, width, segments, shape, fit, .. } => .Bevel { of: one, edges: edges.clone(), width, segments, shape, fit }
+        .Shell { wall, open, .. } => .Shell { of: one, wall, open: open.clone() }
+        .Bend { axis, angle, toward, hold, .. } => .Bend { of: one, axis, angle, toward, hold }
+        .Twist { axis, angle, .. } => .Twist { of: one, axis, angle }
+        .Taper { axis, scale, .. } => .Taper { of: one, axis, scale }
+        .Subdivide { levels, keep, hold, .. } => .Subdivide { of: one, levels, keep: keep.clone(), hold }
+        .Reduce { triangles, .. } => .Reduce { of: one, triangles }
+        .Displace { by, size, relief, seed, detail, stretch, .. } => .Displace { of: one, by, size, relief, seed, detail, stretch }
+        .Transform { move_by, rotate, scale, pivot, .. } => .Transform { of: one, move_by, rotate, scale, pivot }
+        .Mirror { axis, at, both, .. } => .Mirror { of: one, axis, at, both }
+        .Array { layout, .. } => .Array { of: one, layout: layout.clone() }
+        .Paint { material, surfaces, bare, grain, .. } => .Paint { of: one, material, surfaces: surfaces.clone(), bare, grain }
+        .Rename { surfaces, name, .. } => .Rename { of: one, surfaces: surfaces.clone(), name: name.clone() }
+        .Mark { name, point, normal, .. } => .Mark { of: one, name: name.clone(), point, normal }
+        _ => op.clone()
+    }
+}
+/// Both anchors of an operation on the nodes after the first of `to`.
+priv fn own_anchors_on(from: Anchor, there: Anchor, to: [u32]) -> (Anchor, Anchor) {
+    let (a, b) = (from.clone(), there.clone())
+    let next = 1u64
+    if a.of is .Some(_) { a.of = .Some(to[next]); next += 1 }
+    if b.of is .Some(_) { b.of = .Some(to[next]) }
+    (a, b)
+}
+
+/// Every node this anchor reads.
+pub fn Anchor.reads(a: Anchor) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if a.of is .Some(r) { out.push(r) }
+    if a.home is .Some(r) { out.push(r) }
+    out
+}
+
+// ============================================================================
+// Parts, Joints, Sockets, Decals, Colliders, Materials, Clips, Rig, Budget
+// ============================================================================
+
+/// A declared parameter with the value used for this document.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocParam {
+    pub value: std.json.Value
+    @std.Json(omit_empty) pub min: Option<f64> = .None
+    @std.Json(omit_empty) pub max: Option<f64> = .None
+    @std.Json(omit_empty) pub options: Vec<std.json.Value> = []
+    @std.Json(omit_empty) pub about: str = ""
+}
+
+/// Turns or slides a part. `axis` is in model space, and `pivot` becomes the part's origin.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocJoint {
+    pub kind: JointKind
+    pub axis: [f64; 3]
+    pub pivot: Anchor
+    /// Degrees for a hinge, a ball and a screw, metres for a slider.
+    @std.Json(omit_empty) pub limits: Option<[f64; 2]> = .None
+    /// For a screw: metres along the axis for one turn. Below 0 is a left-hand thread.
+    @std.Json(omit_empty) pub pitch: Option<f64> = .None
+    /// Another joint that this one moves with.
+    @std.Json(omit_empty) pub follows: Option<DocFollows> = .None
+    /// Extra settings passed to the physics joint, such as `motorSpeed`.
+    @std.Json(omit_empty) pub physics: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+}
+
+/// Another joint that this one moves with. One of `times`, `values` and `keeps` says how.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocFollows {
+    pub joint: str
+    @std.Json(omit_empty) pub times: Option<f64> = .None
+    @std.Json(omit_empty) pub values: Option<Vec<[f64; 2]>> = .None
+    @std.Json(omit_empty) pub keeps: Option<str> = .None
+}
+
+pub fn DocFollows.by_times(joint: str, times: f64) -> DocFollows {
+    DocFollows { joint: joint.clone(), times: .Some(times), values: .None, keeps: .None }
+}
+
+pub fn DocFollows.by_values(joint: str, move pairs: Vec<[f64; 2]>) -> DocFollows {
+    DocFollows { joint: joint.clone(), times: .None, values: .Some(move pairs), keeps: .None }
+}
+
+pub fn DocFollows.by_keeps(joint: str, link_part: str) -> DocFollows {
+    DocFollows { joint: joint.clone(), times: .None, values: .None, keeps: .Some(link_part.clone()) }
+}
+
+/// The two places that a part stays between.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocReach {
+    pub from: Anchor
+    pub to: Anchor
+    /// The part that `to` is on.
+    pub on: str
+    /// Set, the part grows with the distance: the metres after which its pattern repeats, or 0 for
+    /// a plain one. None keeps its length.
+    @std.Json(omit_empty) pub stretch: Option<f64> = .None
+}
+
+pub fn DocReach.fixed(on: str, move from: Anchor, move to: Anchor) -> DocReach {
+    DocReach { on: on.clone(), from: move from, to: move to, stretch: .None }
+}
+
+pub fn DocReach.stretching(on: str, move from: Anchor, move to: Anchor, pitch: f64) -> DocReach {
+    DocReach { on: on.clone(), from: move from, to: move to, stretch: .Some(pitch) }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocSocket {
+    pub name: str
+    pub anchor: Anchor
+    @std.Json(omit_empty) pub accepts: Vec<str> = []
+}
+
+/// Something drawn on a part. One of `text`, `sign` and `image` says what.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocDecal {
+    pub anchor: Anchor
+    @std.Json(omit_empty) pub text: Option<str> = .None
+    @std.Json(omit_empty) pub sign: Option<Sign> = .None
+    /// The name of a PNG file handed over with the document.
+    @std.Json(omit_empty) pub image: Option<str> = .None
+    /// Width and height. A width of 0 follows from the height.
+    pub size: [f64; 2] = [0.0, 0.0]
+    /// Right and up from the anchor, as seen from outside.
+    pub offset: [f64; 2] = [0.0, 0.0]
+    /// Degrees, counterclockwise as seen from outside.
+    pub angle: f64 = 0.0
+    /// How far it sinks into the surface. Below 0 it stands out.
+    @std.Json(omit_empty) pub depth: Option<f64> = .None
+    @std.Json(omit_empty) pub color: Option<str> = .None
+    @std.Json(omit_empty) pub glow: Option<str> = .None
+    @std.Json(omit_empty) pub strength: Option<f64> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocCollider {
+    pub kind: ColliderKind = ColliderKind.Auto
+    /// A simpler shape to use instead of the part itself.
+    @std.Json(omit_empty) pub node: Option<u32> = .None
+}
+
+/// The pieces that a coat lays over a part.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub enum CoatKind { Feathers, Down, Fur, Scales, Shingles, Leaves, Straw }
+
+/// A direction, and the place where it holds. Without one it holds everywhere.
+@derive(Copy, std.Json) @std.Json(deny_unknown_fields)
+pub struct CoatWay {
+    @std.Json(omit_empty) pub at: Option<[f64; 3]> = .None
+    pub way: [f64; 3]
+}
+
+/// The name of a surface, or a shape around some of the body.
+pub enum CoatRegion {
+    Named(str)
+    Inside(u32)
+}
+
+/// Written as the name or the shape's index itself.
+impl std.Json for CoatRegion {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Named(name) => std.Json.to_json(name, mut out, mut at)
+            .Inside(node) => std.Json.to_json(node, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        if own_json_first(bytes, at) == '"' { .Named(std.Json.from_json_at<str>(bytes, mut at, depth)?) }
+        else { .Inside(std.Json.from_json_at<u32>(bytes, mut at, depth)?) }
+    }
+    fn absent() -> Self fails { std.json.Bad } { .Named("") }
+}
+
+/// Feathers, fur and the like that grow on the finished shape. Angles in degrees, lengths in
+/// metres.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocCoat {
+    @std.Json(omit_empty) pub kind: Option<CoatKind> = .None
+    /// A shape to lay instead. It lies on the ground with its front as the tip.
+    @std.Json(omit_empty) pub piece: Option<u32> = .None
+    @std.Json(omit_empty) pub length: Option<f64> = .None
+    @std.Json(omit_empty) pub width: Option<f64> = .None
+    /// How many pieces lie over one another.
+    @std.Json(omit_empty) pub cover: Option<f64> = .None
+    /// How far a piece stands up at its root, and how far it turns down again on its way to the
+    /// tip.
+    @std.Json(omit_empty) pub lift: Option<f64> = .None
+    @std.Json(omit_empty) pub bend: Option<f64> = .None
+    /// Which way the tips point, near some places or everywhere.
+    @std.Json(omit_empty) pub flow: Vec<CoatWay> = []
+    /// Along the limbs of the body instead.
+    @std.Json(omit_empty) pub along: Option<bool> = .None
+    @std.Json(omit_empty) pub on: Vec<CoatRegion> = []
+    @std.Json(omit_empty) pub bare: Vec<CoatRegion> = []
+    /// How much pieces differ, from 0 to 1.
+    @std.Json(omit_empty) pub vary: Option<f64> = .None
+    /// Instead of the paint below, and what the tips fade to.
+    @std.Json(omit_empty) pub color: Option<str> = .None
+    @std.Json(omit_empty) pub tip: Option<str> = .None
+    @std.Json(omit_empty) pub roughness: Option<f64> = .None
+    @std.Json(omit_empty) pub triangles: Option<u64> = .None
+    @std.Json(omit_empty) pub seed: Option<u32> = .None
+}
+
+/// Every shape that has to be ready first.
+pub fn DocCoat.shapes(c: DocCoat) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.piece is .Some(r) { out.push(r) }
+    for r in c.on { if r is .Inside(n) { out.push(n) } }
+    for r in c.bare { if r is .Inside(n) { out.push(n) } }
+    out
+}
+/// The same coat with every shape numbered 0, for telling two coats apart whatever else a recipe has.
+pub fn DocCoat.unnumbered(c: DocCoat) -> DocCoat {
+    let out = c.clone()
+    if out.piece is .Some(_) { out.piece = .Some(0) }
+    out.on = [(if r is .Inside(_) { CoatRegion.Inside(0) } else { r.clone() }) for r in c.on]
+    out.bare = [(if r is .Inside(_) { CoatRegion.Inside(0) } else { r.clone() }) for r in c.bare]
+    out
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocPart {
+    pub name: str
+    pub node: u32
+    @std.Json(omit_empty) pub parent: Option<str> = .None
+    @std.Json(omit_empty) pub material: Option<u32> = .None
+    @std.Json(omit_empty) pub joint: Option<DocJoint> = .None
+    /// Instead of a joint: the part stays between two places. Its `parent` has the first one.
+    @std.Json(omit_empty) pub reach: Option<DocReach> = .None
+    @std.Json(omit_empty) pub sockets: Vec<DocSocket> = []
+    /// Lettering, signs and small fittings drawn into the texture.
+    @std.Json(omit_empty) pub decals: Vec<DocDecal> = []
+    @std.Json(omit_empty) pub coats: Vec<DocCoat> = []
+    @std.Json(omit_empty) pub colliders: Vec<DocCollider> = []
+    /// Overlaps with these parts are intended, such as a pin in its hole.
+    @std.Json(omit_empty) pub touches: Vec<str> = []
+    /// Kilograms at the size it was modelled. None weighs it by its volume.
+    @std.Json(omit_empty) pub mass: Option<f64> = .None
+}
+
+/// `settings` holds the preset's options. The rest is what the engine draws beyond a plain
+/// surface, see [[Shading]].
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocMaterial {
+    pub name: str = ""
+    @std.Json(omit_empty) pub preset: Option<str> = .None
+    @std.Json(omit_empty) pub settings: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    @std.Json(omit_empty) pub shading: Option<Shading> = .None
+    @std.Json(omit_empty) pub anisotropy: Option<Anisotropy> = .None
+    /// The ID of a material that belongs to the project. The engine draws that one, so nothing else
+    /// may be set here.
+    @std.Json(omit_empty) pub shared: Option<str> = .None
+}
+
+/// The family the engine draws it with.
+pub fn DocMaterial.family(m: DocMaterial) -> ShadingFamily {
+    if m.shading is .Some(shading) { return shading.family }
+    if m.preset is .Some(preset) { if preset == "glass" { return .Glass } }
+    .Standard
+}
+
+/// `value` is the joint's: degrees for a hinge, metres for a slider.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocPoseKey {
+    pub time: f64 = 0.0
+    @std.Json(omit_empty) pub value: Option<f64> = .None
+    @std.Json(omit_empty) pub move_by: Option<[f64; 3]> = .None
+    @std.Json(omit_empty) pub rotate: Option<[f64; 3]> = .None
+    @std.Json(omit_empty) pub scale: Option<[f64; 3]> = .None
+    /// Instead of `rotate`, for a bone. Its tail points at this place in the model.
+    @std.Json(omit_empty) pub aim: Option<[f64; 3]> = .None
+    /// Its front turns to this place, upright.
+    @std.Json(omit_empty) pub look: Option<[f64; 3]> = .None
+    /// Its tail touches this place, and its parent turns with it.
+    @std.Json(omit_empty) pub reach: Option<[f64; 3]> = .None
+    /// The way the joint between the two goes in a reach.
+    @std.Json(omit_empty) pub pole: Option<[f64; 3]> = .None
+    /// Degrees about the bone's length, with `aim` or `reach`.
+    @std.Json(omit_empty) pub roll: Option<f64> = .None
+    /// `linear`, `smooth` or `step` toward the next key.
+    @std.Json(omit_empty) pub ease: str = ""
+}
+
+/// Moves one part, or in a rigged model one bone, in its joint's own units or freely.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocTrack {
+    pub part: str
+    pub keys: Vec<DocPoseKey>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocClip {
+    pub name: str
+    pub seconds: f64
+    pub looping: bool = false
+    pub tracks: Vec<DocTrack>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocBone {
+    pub name: str
+    @std.Json(omit_empty) pub parent: Option<str> = .None
+    pub head: [f64; 3]
+    pub tail: [f64; 3]
+    /// Influence radius. None fits it to the surface, and zero bends no skin.
+    @std.Json(omit_empty) pub radius: Option<f64> = .None
+}
+
+/// A skeleton for organic models. Bones are listed parents first.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocRig {
+    pub bones: Vec<DocBone> = []
+    /// Parts to deform. Empty deforms every part without a joint.
+    pub skin: Vec<str> = []
+    /// Hard parts that move with one bone and do not bend, by part. Naming a pair (`arm` for
+    /// `arm_right` and `arm_left`) splits the part at x = 0.
+    @std.Json(omit_empty) pub rigid: Map<str, str> = Map.new<str, str>()
+}
+
+/// Limits that turn into warnings when a build exceeds them.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct DocBudget {
+    @std.Json(omit_empty) pub triangles: Option<u32> = .None
+    @std.Json(omit_empty) pub materials: Option<u32> = .None
+    /// Expected overall size in metres, to catch unit mistakes.
+    @std.Json(omit_empty) pub size: Option<[f64; 3]> = .None
+    /// Held, hung or mounted, so it need not stand on the ground. Unset, a socket for a hand says
+    /// so.
+    @std.Json(omit_empty) pub held: Option<bool> = .None
+}
+
+pub fn DocBudget.empty() -> DocBudget {
+    DocBudget { triangles: .None, materials: .None, size: .None, held: .None }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Doc {
+    pub version: u32 = 0
+    /// Declared parameters with the values used for this document.
+    @std.Json(omit_empty) pub params: Map<str, DocParam> = Map.new<str, DocParam>()
+    pub nodes: Vec<Node> = []
+    pub parts: Vec<DocPart> = []
+    @std.Json(omit_empty) pub materials: Vec<DocMaterial> = []
+    @std.Json(omit_empty) pub clips: Vec<DocClip> = []
+    @std.Json(omit_empty) pub rig: Option<DocRig> = .None
+    pub budget: DocBudget = DocBudget.empty()
+    /// Surface treatment for the whole model: atlas size, wear, baking.
+    @std.Json(omit_empty) pub finish: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+}
+
+pub fn Doc.empty() -> Doc {
+    Doc {
+        version: DOC_VERSION
+        params: Map.new<str, DocParam>()
+        nodes: [], parts: [], materials: [], clips: []
+        rig: .None
+        budget: DocBudget.empty()
+        finish: Map.new<str, std.json.Value>()
+    }
+}
+
+pub fn Doc.is_held(doc: Doc) -> bool {
+    if doc.budget.held is .Some(h) { return h }
+    for pi in 0u64..doc.parts.len() {
+        let socks = doc.parts[pi].sockets.view_of()
+        for si in 0u64..socks.len() {
+            let acc = socks[si].accepts.view_of()
+            for ai in 0u64..acc.len() {
+                if acc[ai] == "hand" { return true }
+            }
+        }
+    }
+    false
+}
+"##

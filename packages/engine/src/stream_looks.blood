@@ -1,0 +1,576 @@
+/// The looks that cells share, the empty shell of a streamed level and its files.
+namespace engine
+
+/// Merges `base` and `extra` into a single sorted map in O((N + M) log(N + M)) time, rejecting duplicate keys.
+priv fn merge_cooked_file_maps(
+    move base: pe_codec.SortedMap<Vec<u8>>,
+    move extra: Vec<(str, Vec<u8>)>,
+) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> {
+    let (bkeys, bvals) = base.into_parts()
+    let total = bkeys.len() + extra.len()
+    let combined = Vec.with_capacity<(str, Vec<u8>)>(total)
+    for i in 0u64..bkeys.len() {
+        combined.push((std.mem.take(mut bkeys[i]), std.mem.take(mut bvals[i])))
+    }
+    for i in 0u64..extra.len() {
+        let (k, v) = std.mem.replace(mut extra[i], ("", Vec.new<u8>()))
+        combined.push((move k, move v))
+    }
+    sort_file_entries_by_key(mut combined)
+    let out_keys = Vec.with_capacity<str>(combined.len())
+    let out_vals = Vec.with_capacity<Vec<u8>>(combined.len())
+    for i in 0u64..combined.len() {
+        if i > 0u64 && combined[i].0 == out_keys[out_keys.len() - 1u64] {
+            return .Err(EngineFault.new("cook_failed", "duplicate level resource '${combined[i].0}'"))
+        }
+        let (k, v) = std.mem.replace(mut combined[i], ("", Vec.new<u8>()))
+        out_keys.push(move k)
+        out_vals.push(move v)
+    }
+    .Ok(pe_codec.SortedMap.from_sorted(move out_keys, move out_vals))
+}
+
+/// Maximum actors that may visit outside their home cells (`origin/main:crates/world/src/levels/stream/live.rs::MAX_VISITORS`).
+priv const STREAM_MAX_VISITORS: u64 = 65536u64
+
+priv struct StreamLookCount {
+    still: u64
+    mobile: u64
+}
+
+priv fn stream_live_cell_limit(sw: StreamExportWorld) -> u64 {
+    let size = sw.size.to_f64()
+    let release = sw.release_radius
+    let reach = std.f64.ceil(release / size).to_i64() + 1i64
+    let r2 = release * release
+    let around: u64 = 0u64
+    let y = -reach
+    while y <= reach {
+        let ay = if y < 0i64 { -y } else { y }
+        let gy = (if ay > 1i64 { ay - 1i64 } else { 0i64 }).to_f64() * size
+        let z = -reach
+        while z <= reach {
+            let az = if z < 0i64 { -z } else { z }
+            let gz = (if az > 1i64 { az - 1i64 } else { 0i64 }).to_f64() * size
+            let x = -reach
+            while x <= reach {
+                let ax = if x < 0i64 { -x } else { x }
+                let gx = (if ax > 1i64 { ax - 1i64 } else { 0i64 }).to_f64() * size
+                if gx * gx + gy * gy + gz * gz <= r2 { around += 1u64 }
+                x += 1i64
+            }
+            z += 1i64
+        }
+        y += 1i64
+    }
+    let mult = 1u64 + sw.focus_count
+    std.num.min(std.u64.saturating_mul(around, mult), sw.max_live.to_u64())
+}
+
+priv fn stream_stamped_copies(sw: StreamExportWorld, st: world.StreamStampTemplate, live_limit: u64) -> u64 {
+    let domain = if st.has_cells {
+        if st.cells_min.x > st.cells_max.x || st.cells_min.y > st.cells_max.y || st.cells_min.z > st.cells_max.z {
+            0u64
+        } else {
+            let dx = (st.cells_max.x.to_i64() - st.cells_min.x.to_i64() + 1i64).to_u64()
+            let dy = (st.cells_max.y.to_i64() - st.cells_min.y.to_i64() + 1i64).to_u64()
+            let dz = (st.cells_max.z.to_i64() - st.cells_min.z.to_i64() + 1i64).to_u64()
+            dx * dy * dz
+        }
+    } else {
+        sw.total_cells()
+    }
+    std.num.min(domain, live_limit) * st.count.to_u64()
+}
+
+priv fn stream_bare_visual(part: world.VisualSpec) -> world.VisualSpec {
+    let b = part.clone_visual()
+    b.translation = [0.0f32, 0.0f32, 0.0f32]
+    b.rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    b.scale = [1.0f32, 1.0f32, 1.0f32]
+    b.opacity = 1.0f32
+    b.visible = true
+    b.parts.clear()
+    b
+}
+
+priv fn stream_look_dedup_key(geom_key: str, part: world.VisualSpec) -> str {
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_byte(91u8)
+    jb.push_str(geom_key)
+    jb.push_byte(44u8)
+    match part.material {
+        .Some(m) => jb.push_str(m)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",{")
+    for i in 0u64..part.materials.len() {
+        if part.materials.key_at(i) is .Some(mk) && part.materials.val_at_view(i) is .Some(mv) {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(mk.to_owned())
+            jb.push_byte(58u8)
+            jb.push_str(mv.to_owned())
+        }
+    }
+    jb.push_raw("},")
+    match part.clip {
+        .Some(cl) => jb.push_str(cl)
+        .None => jb.push_raw("null")
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn stream_count_visual_parts(
+    v: world.VisualSpec,
+    mobile: bool,
+    mut into: pe_codec.SortedMap<StreamLookCount>,
+    mut own: pe_codec.SortedMap<u64>,
+    mut seen: pe_codec.SortedMap<world.VisualSpec>,
+) {
+    if v.kind != "group" {
+        let key = art.scene_mesh_key(v)
+        let cur = into.get_cloned(key) ?? StreamLookCount { still: 0u64, mobile: 0u64 }
+        cur.still += 1u64
+        if mobile { cur.mobile += 1u64 }
+        let _ = into.insert(key.clone(), cur)
+        let oc = own.get_cloned(key) ?? 0u64
+        let _ = own.insert(key.clone(), oc + 1u64)
+        let dkey = stream_look_dedup_key(key, v)
+        if !seen.contains(dkey) {
+            let _ = seen.insert(move dkey, stream_bare_visual(v))
+        }
+    }
+    for i in 0u64..v.parts.len() {
+        stream_count_visual_parts(v.parts[i], mobile, mut into, mut own, mut seen)
+    }
+}
+
+priv fn stream_count_entity_visuals(
+    e: world.Entity,
+    mobile: bool,
+    mut into: pe_codec.SortedMap<StreamLookCount>,
+    mut most: pe_codec.SortedMap<u64>,
+    mut seen: pe_codec.SortedMap<world.VisualSpec>,
+) {
+    let own = pe_codec.SortedMap.new<u64>()
+    if e.visual is .Some(v) {
+        stream_count_visual_parts(v, mobile, mut into, mut own, mut seen)
+    }
+    for i in 0u64..own.len() {
+        if own.key_at(i) is .Some(k) && own.val_at_view(i) is .Some(n) {
+            let ks = k.to_owned()
+            let nv = n + 0u64
+            let best = most.get_cloned(ks) ?? 0u64
+            if nv > best { let _ = most.insert(move ks, nv) }
+        }
+    }
+}
+
+/// Collects every distinct visual part that streamed cells can draw and the upper bound on live
+/// copies per geometry key (`origin/main:crates/world/src/levels/stream/looks.rs::Looks::new`).
+/// The same shared shell and all stamped cell visuals contribute texture layers
+/// to a streamed project's single pool, including cells outside the first view.
+fn streamed_texture_assets(p: Project, map: LevelMap, project: world.Project) -> Result<Vec<str>, EngineFault> {
+    let sw = parse_stream_export_world(p, map, project)?
+    let shell = stream_build_shell(map, project)?
+    let looks = stream_build_looks(sw)
+    .Ok(art_cook.scene_assets_with_visuals(shell, looks.visuals.view_of()))
+}
+
+priv fn stream_build_looks(sw: StreamExportWorld) -> art_cook.StreamCellLooks {
+    let limit = stream_live_cell_limit(sw)
+    let seen = pe_codec.SortedMap.new<world.VisualSpec>()
+    let most = pe_codec.SortedMap.new<u64>()
+    let places = pe_codec.SortedMap.new<u64>()
+    let cells = pe_codec.SortedMap.new<Vec<u64>>()
+    let movers = pe_codec.SortedMap.new<u64>()
+
+    for ci in 0u64..sw.authored_by_cell.len() {
+        let .Some(roots) = sw.authored_by_cell.val_at_view(ci) else { continue }
+        let here = pe_codec.SortedMap.new<StreamLookCount>()
+        for ti in 0u64..roots.len() {
+            let tree = roots[ti]
+            if tree.is_empty() { continue }
+            let mobile = stream_entity_mobile(tree[0u64])
+            for ei in 0u64..tree.len() {
+                stream_count_entity_visuals(tree[ei], mobile, mut here, mut most, mut seen)
+            }
+        }
+        for hi in 0u64..here.len() {
+            if here.key_at(hi) is .Some(k) && here.val_at_view(hi) is .Some(cnt) {
+                let ks = k.to_owned()
+                let prev_m = movers.get_cloned(ks) ?? 0u64
+                let _ = movers.insert(ks.clone(), prev_m + cnt.mobile)
+                if cells.index_of(ks) is .Some(idx) {
+                    cells.with_val_mut(idx, |mut list: Vec<u64>| { list.push(cnt.still) })
+                } else {
+                    let list = Vec.new<u64>()
+                    list.push(cnt.still)
+                    let _ = cells.insert(move ks, move list)
+                }
+            }
+        }
+    }
+
+    for ci in 0u64..cells.len() {
+        if cells.key_at(ci) is .Some(k) && cells.val_at_view(ci) is .Some(list_v) {
+            let ks = k.to_owned()
+            let list = Vec.with_capacity<u64>(list_v.len())
+            list.append_copy(list_v)
+            list.sort_unstable_by(|a: u64, b: u64| b.cmp(a))
+            let take_n = std.num.min(limit, list.len())
+            let sum: u64 = 0u64
+            for j in 0u64..take_n { sum += list[j] }
+            let away = std.num.min(movers.get_cloned(ks) ?? 0u64, STREAM_MAX_VISITORS)
+            let prev = places.get_cloned(ks) ?? 0u64
+            let _ = places.insert(move ks, prev + sum + away)
+        }
+    }
+
+    for si in 0u64..sw.stamps.len() {
+        let st = sw.stamps[si]
+        if st.nodes.is_empty() { continue }
+        let mobile = stream_entity_mobile(st.nodes[0u64].entity)
+        let one = pe_codec.SortedMap.new<StreamLookCount>()
+        for ni in 0u64..st.nodes.len() {
+            stream_count_entity_visuals(st.nodes[ni].entity, mobile, mut one, mut most, mut seen)
+        }
+        let copies = stream_stamped_copies(sw, st, limit)
+        for oi in 0u64..one.len() {
+            if one.key_at(oi) is .Some(k) && one.val_at_view(oi) is .Some(cnt) {
+                let ks = k.to_owned()
+                let add = cnt.still * copies + std.num.min(cnt.mobile * copies, STREAM_MAX_VISITORS)
+                let prev = places.get_cloned(ks) ?? 0u64
+                let _ = places.insert(move ks, prev + add)
+            }
+        }
+    }
+
+    let entities_cap = sw.max_entities.to_u64() + STREAM_MAX_VISITORS
+    let visuals = Vec.with_capacity<world.VisualSpec>(seen.len())
+    for i in 0u64..seen.len() {
+        if seen.val_at_view(i) is .Some(v) { visuals.push(v.clone_visual()) }
+    }
+    let out_places = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..places.len() {
+        if places.key_at(i) is .Some(k) && places.val_at_view(i) is .Some(n) {
+            let ks = k.to_owned()
+            let nv = n + 0u64
+            let per_ent = most.get_cloned(ks) ?? 1u64
+            let capped = std.num.min(nv, std.u64.saturating_mul(per_ent, entities_cap))
+            let clamped = std.num.min(capped, std.u32.MAX.to_u64()).to_u32()
+            let _ = out_places.insert(move ks, clamped)
+        }
+    }
+    art_cook.StreamCellLooks { visuals: move visuals, places: move out_places }
+}
+
+/// Builds the streamed shell scene (shared roots only, opening camera at index 0, void terrain)
+/// matching `origin/main:crates/world/src/levels/stream/region.rs::shell`.
+priv fn stream_build_shell(map: LevelMap, world_proj: world.Project) -> Result<world.Project, EngineFault> {
+    let shell = world_proj.clone_project()
+    let wanted_cam: Option<str> = match map.config.get_view("scenes") {
+        .Some(sc) => match sc.get_view(map.initial) {
+            .Some(lv) => j_opt_str(lv, "camera")
+            .None => .None
+        }
+        .None => .None
+    }
+    let kept = Vec.new<world.Entity>()
+    for i in 0u64..shell.scene.entities.len() {
+        let e = shell.scene.entities[i]
+        let owner = map.owners.get_cloned(e.id) ?? ""
+        if owner.is_empty() {
+            kept.push(e.clone_entity())
+        }
+    }
+    let cam_idx: Option<u64> = .None
+    for i in 0u64..kept.len() {
+        if kept[i].camera is .None { continue }
+        if wanted_cam is .Some(cid) {
+            if kept[i].id == cid { cam_idx = .Some(i); break }
+        } else {
+            cam_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ci) = cam_idx else {
+        return .Err(EngineFault.new("invalid_request", "${map.initial}: missing opening Camera in shared roots of streamed world"))
+    }
+    if ci > 0u64 {
+        let ordered = Vec.with_capacity<world.Entity>(kept.len())
+        ordered.push(kept[ci].clone_entity())
+        for i in 0u64..kept.len() {
+            if i != ci { ordered.push(kept[i].clone_entity()) }
+        }
+        kept = move ordered
+    }
+    shell.scene.scene = map.initial.clone()
+    shell.scene.entities = move kept
+    let terr = shell.game.terrain_or_default()
+    terr.form = .Void
+    terr.paths.clear()
+    terr.surfaces = .None
+    terr.water = .Dry
+    shell.game.terrain = .Some(move terr)
+    .Ok(move shell)
+}
+
+/// Cooks `levels.json`, `stream/pages/*.json`, `stream/manifests/*.json`, and either
+/// `stream/cells/*.json` (`cells <= threshold`) or `stream/bundles/*.json` (`cells > threshold`),
+/// matching `origin/main:crates/engine/src/levels/stream.rs::cook_with_threshold` 1:1.
+priv fn cook_streamed_level_files_from_world(
+    p: Project,
+    map: LevelMap,
+    sw: StreamExportWorld,
+    threshold: u64,
+) -> Result<Vec<(str, Vec<u8>)>, EngineFault> {
+    let total_cells = sw.total_cells()
+    let paged = total_cells > threshold
+    let page_list = sw.pages()
+    let page_names = Vec.with_capacity<str>(page_list.len())
+    for i in 0u64..page_list.len() {
+        let (pg, y) = page_list[i]
+        page_names.push(stream_page_name(pg[0u64], y, pg[1u64]))
+    }
+
+    let n = sw.tiles.segments.to_i64()
+    let stride = std.num.max(n / STREAM_FAR_SAMPLES.to_i64(), 1i64)
+    let side = STREAM_FAR_PAGE.to_i64() * n / stride + 1i64
+    let est_files = 1u64 + page_list.len() * (if paged { 3u64 } else { 2u64 }) + (if paged { 0u64 } else { total_cells })
+    let out = Vec.with_capacity<(str, Vec<u8>)>(est_files)
+
+    for pi in 0u64..page_list.len() {
+        let (page, y) = page_list[pi]
+        let pname = page_names[pi]
+        let pfile = "stream/pages/${pname}.json"
+        let mfile = "stream/manifests/${pname}.json"
+        let cells = sw.page_cells(page, y)
+
+        // Build every cell package in catalogue order (`dz in 0..16, dx in 0..16`).
+        let built = Vec.with_capacity<StreamCellBuilt>(cells.len())
+        for ci in 0u64..cells.len() {
+            built.push(stream_build_cell_package(p, sw, cells[ci]))
+        }
+
+        // Build far catalogue page (`stream/pages/p*.json`).
+        let base_x = page[0u64].to_i64() * STREAM_FAR_PAGE.to_i64()
+        let base_z = page[1u64].to_i64() * STREAM_FAR_PAGE.to_i64()
+        let pjb = JsonOut.with_capacity(2048u64 + (side * side).to_u64() * 12u64)
+        pjb.push_raw("{\"page\":[")
+        pjb.push_i64(page[0u64].to_i64()); pjb.push_byte(44u8)
+        pjb.push_i64(page[1u64].to_i64())
+        pjb.push_raw("],\"y\":"); pjb.push_i64(y.to_i64())
+        pjb.push_raw(",\"size\":"); pjb.push_u64(sw.size.to_u64())
+        pjb.push_raw(",\"segments\":"); pjb.push_i64(n)
+        pjb.push_raw(",\"stride\":"); pjb.push_i64(stride)
+        pjb.push_raw(",\"side\":"); pjb.push_i64(side)
+        pjb.push_raw(",\"origin\":["); pjb.push_i64(base_x); pjb.push_byte(44u8); pjb.push_i64(base_z)
+        pjb.push_raw("],\"heights\":[")
+        let first_h = true
+        let sj: i64 = 0i64
+        while sj < side {
+            let gz = base_z * n - n / 2i64 + sj * stride
+            let si: i64 = 0i64
+            while si < side {
+                let gx = base_x * n - n / 2i64 + si * stride
+                if !first_h { pjb.push_byte(44u8) }
+                first_h = false
+                pjb.push_i64(sw.lattice(gx, gz, y).to_i64())
+                si += 1i64
+            }
+            sj += 1i64
+        }
+        pjb.push_raw("],\"colors\":[")
+        let first_c = true
+        let cj: i64 = 0i64
+        while cj < side {
+            let gz = base_z * n - n / 2i64 + cj * stride
+            let ci: i64 = 0i64
+            while ci < side {
+                let gx = base_x * n - n / 2i64 + ci * stride
+                if !first_c { pjb.push_byte(44u8) }
+                first_c = false
+                pjb.push_u64(sw.tint(gx, gz, y, stride).to_u64())
+                ci += 1i64
+            }
+            cj += 1i64
+        }
+        pjb.push_raw("],\"cells\":[")
+        for ci in 0u64..built.len() {
+            if ci > 0u64 { pjb.push_byte(44u8) }
+            let cb = built[ci]
+            pjb.push_raw("{\"cell\":[")
+            pjb.push_i64(cb.cell.x.to_i64()); pjb.push_byte(44u8)
+            pjb.push_i64(cb.cell.y.to_i64()); pjb.push_byte(44u8)
+            pjb.push_i64(cb.cell.z.to_i64())
+            pjb.push_raw("],\"name\":"); pjb.push_str(cb.name)
+            pjb.push_raw(",\"entities\":"); pjb.push_u64(cb.entities)
+            pjb.push_raw(",\"proxies\":[")
+            for k in 0u64..cb.standins.len() {
+                if k > 0u64 { pjb.push_byte(44u8) }
+                pjb.push_f32(cb.standins[k])
+            }
+            if !cb.stands.is_empty() { pjb.push_raw("],\"stands\":["); pjb.push_raw(cb.stands) }
+            pjb.push_raw("],\"hlod\":{\"boundsMin\":"); pjb.push_f32_3(cb.hlod_bounds_min)
+            pjb.push_raw(",\"boundsMax\":"); pjb.push_f32_3(cb.hlod_bounds_max)
+            pjb.push_raw(",\"radius\":"); pjb.push_f32(cb.hlod_radius)
+            pjb.push_raw(",\"staticVisuals\":"); pjb.push_u64(cb.hlod_static_visuals.to_u64())
+            pjb.push_raw(",\"modelVisuals\":"); pjb.push_u64(cb.hlod_model_visuals.to_u64())
+            pjb.push_raw("}}")
+        }
+        pjb.push_raw("]}")
+        let page_bytes = std.bytes.of_str(pjb.into_str())
+        let page_len = page_bytes.len()
+        let page_sha = pe_codec.sha256(page_bytes.view_of())
+        out.push((pfile.clone(), move page_bytes))
+
+        // Sort cell indices lexicographically by `cb.key` for deterministic `manifest.cells` & `bundle.cells`.
+        let order = Vec.with_capacity<u64>(built.len())
+        for ci in 0u64..built.len() { order.push(ci) }
+        for i in 1u64..order.len() {
+            let idx = order[i]
+            let j = i
+            while j > 0u64 && built[idx].key < built[order[j - 1u64]].key {
+                order[j] = order[j - 1u64]
+                j -= 1u64
+            }
+            order[j] = idx
+        }
+
+        // Emit either per-page bundle (`paged`) or individual inline cell files (`!paged`).
+        let bundle_len: u64 = 0u64
+        let bundle_sha = ""
+        let bfile = "stream/bundles/${pname}.json"
+        if paged {
+            let bjb = JsonOut.with_capacity(256u64 + built.len() * 512u64)
+            bjb.push_raw("{\"version\":1,\"page\":[")
+            bjb.push_i64(page[0u64].to_i64()); bjb.push_byte(44u8)
+            bjb.push_i64(page[1u64].to_i64())
+            bjb.push_raw("],\"y\":"); bjb.push_i64(y.to_i64())
+            bjb.push_raw(",\"name\":"); bjb.push_str(pname)
+            bjb.push_raw(",\"cells\":{")
+            for oi in 0u64..order.len() {
+                if oi > 0u64 { bjb.push_byte(44u8) }
+                let cb = built[order[oi]]
+                bjb.push_str(cb.key)
+                bjb.push_byte(58u8)
+                // Emit exact verbatim canonical JSON bytes so the compiled archive verifies each SHA-256 exactly.
+                bjb.push_raw(cb.json)
+            }
+            bjb.push_raw("}}")
+            let bundle_bytes = std.bytes.of_str(bjb.into_str())
+            bundle_len = bundle_bytes.len()
+            bundle_sha = pe_codec.sha256(bundle_bytes.view_of())
+            out.push((bfile.clone(), move bundle_bytes))
+        } else {
+            for oi in 0u64..order.len() {
+                let idx = order[oi]
+                let cpath = "stream/cells/${built[idx].key}.json"
+                out.push((move cpath, std.bytes.of_str(built[idx].json)))
+            }
+        }
+
+        // Build per-page manifest (`stream/manifests/p*.json`).
+        let mjb = JsonOut.with_capacity(256u64 + built.len() * 192u64)
+        mjb.push_raw("{\"version\":1,\"mode\":")
+        mjb.push_str(if paged { "paged" } else { "inline" })
+        mjb.push_raw(",\"page\":[")
+        mjb.push_i64(page[0u64].to_i64()); mjb.push_byte(44u8)
+        mjb.push_i64(page[1u64].to_i64())
+        mjb.push_raw("],\"y\":"); mjb.push_i64(y.to_i64())
+        mjb.push_raw(",\"name\":"); mjb.push_str(pname)
+        mjb.push_raw(",\"pageFile\":{\"path\":"); mjb.push_str(pfile)
+        mjb.push_raw(",\"bytes\":"); mjb.push_u64(page_len)
+        mjb.push_raw(",\"sha256\":"); mjb.push_str(page_sha)
+        mjb.push_raw("},\"cellCount\":"); mjb.push_u64(built.len())
+        mjb.push_raw(",\"cells\":{")
+        for oi in 0u64..order.len() {
+            if oi > 0u64 { mjb.push_byte(44u8) }
+            let cb = built[order[oi]]
+            mjb.push_str(cb.key)
+            mjb.push_raw(":{\"cell\":[")
+            mjb.push_i64(cb.cell.x.to_i64()); mjb.push_byte(44u8)
+            mjb.push_i64(cb.cell.y.to_i64()); mjb.push_byte(44u8)
+            mjb.push_i64(cb.cell.z.to_i64())
+            mjb.push_raw("],\"name\":"); mjb.push_str(cb.name)
+            mjb.push_raw(",\"bytes\":"); mjb.push_u64(cb.bytes_len)
+            mjb.push_raw(",\"sha256\":"); mjb.push_str(cb.sha256)
+            mjb.push_raw(",\"entities\":"); mjb.push_u64(cb.entities)
+            mjb.push_raw(",\"models\":"); mjb.push_u64(cb.models)
+            mjb.push_raw(",\"assets\":"); mjb.push_str_list(cb.asset_keys.view_of())
+            if !paged {
+                mjb.push_raw(",\"path\":"); mjb.push_str("stream/cells/${cb.key}.json")
+            }
+            mjb.push_byte(125u8)
+        }
+        mjb.push_byte(125u8)
+        if paged {
+            mjb.push_raw(",\"bundle\":{\"path\":"); mjb.push_str(bfile)
+            mjb.push_raw(",\"bytes\":"); mjb.push_u64(bundle_len)
+            mjb.push_raw(",\"sha256\":"); mjb.push_str(bundle_sha)
+            mjb.push_byte(125u8)
+        }
+        mjb.push_byte(125u8)
+        out.push((move mfile, std.bytes.of_str(mjb.into_str())))
+    }
+
+    let levels_json = build_streamed_levels_catalog_json(sw, map, page_names.view_of(), total_cells, threshold)
+    out.push(("levels.json", std.bytes.of_str(levels_json)))
+    .Ok(move out)
+}
+
+/// Pure-in-memory streamed-world scenery + catalog cooking with an explicit paged threshold
+/// (matching `origin/main:crates/engine/src/levels/stream.rs::cook_with_threshold`).
+pub fn cook_project_streamed_scenery_mem_with_threshold(
+    p: Project,
+    asset_blobs: pe_codec.SortedMap<Vec<u8>>,
+    threshold: u64,
+    fail_on_faults: bool,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<CookedSceneryResult, EngineFault> {
+    let .Some(map) = levels_of(p)? else {
+        return .Err(EngineFault.new("invalid_request", "project has no levels"))
+    }
+    let reading = pe_project.game_project_playable(p.files)
+    let world_proj = move reading.project
+    let sw = parse_stream_export_world(p, map, world_proj)?
+    let shell = stream_build_shell(map, world_proj)?
+    let looks = stream_build_looks(sw)
+    let stream_files = cook_streamed_level_files_from_world(p, map, sw, threshold)?
+    art.select_baked_light(mut shell,.None,"")
+    let wanted = art_cook.scene_assets_with_visuals(shell, looks.visuals.view_of())
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for i in 0u64..wanted.len() {
+        let aid = wanted[i]
+        if p.assets.get_view(aid) is .Some(asset) {
+            match lookup_mem_asset(asset_blobs, aid, asset) {
+                .Some(raw) => {
+                    let model = if pe_plugin.model_exchange_format(asset.format) { model_source_bytes(reader, asset, move raw)? } else { move raw }
+                    let _ = sources.insert(aid.clone(), .Ok(move model))
+                }
+                .None => { let _ = sources.insert(aid.clone(), .Err("asset bytes not loaded in memory")) }
+            }
+        }
+    }
+    let cooked = art_cook.cook_player_scene(shell, sources, pe_stock.DesktopPluginSet.static_water(shell), .None, .Some(move looks), reading.library) catch {
+        e => return .Err(EngineFault.new("cook_failed", "art.cook_scene_streamed failed: ${e}"))
+    }
+    let res = finalize_cooked_scenery(shell, move cooked, fail_on_faults)?
+    res.files = merge_cooked_file_maps(move res.files, move stream_files)?
+    pack_hair_assets_mem(p, asset_blobs, mut res.files)?
+    .Ok(move res)
+}
+
+priv struct ParallelAssetLoadItem {
+    aid: str
+    expected_bytes: u64
+    expected_digest: str
+    source_path: str
+    is_exchange: bool
+    raw: Option<Vec<u8>>
+    err: Option<str>
+    b3_bytes: [u8; 32]
+    b3_hex: str
+}

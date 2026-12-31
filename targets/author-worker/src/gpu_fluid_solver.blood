@@ -1,0 +1,683 @@
+/// The state and the kernels of the solver, and what goes into a step.
+namespace pe_player_desktop
+
+// ============================================================================
+// 3. `GpuFluidSolver` & `GpuFluidTake` (`origin/main:gpu/solver.rs`)
+// ============================================================================
+
+@derive(Copy)
+priv struct GpuMeasure {
+    most: [f32; 4]
+    sums: [f32; 4]
+    flow: [f32; 4]
+    warm: [f32; 4]
+}
+
+priv struct GpuThing {
+    at: [f32; 4]
+    size: [f32; 4]
+    turn: [f32; 4]
+    speed: [f32; 4]
+    gives: [f32; 4]
+    push: [f32; 4]
+    more: [f32; 4]
+    shift_a: [f32; 4]
+    shift_b: [f32; 4]
+}
+
+fn GpuThing.zero() -> GpuThing {
+    GpuThing {
+        at: [0.0f32; 4], size: [0.0f32; 4], turn: [0.0f32; 4], speed: [0.0f32; 4],
+        gives: [0.0f32; 4], push: [0.0f32; 4], more: [0.0f32; 4],
+        shift_a: [0.0f32; 4], shift_b: [0.0f32; 4],
+    }
+}
+
+priv fn pack_gpu_things(ts: [GpuThing]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(ts.len() * 144u64)
+    for i in 0u64..ts.len() {
+        let t = ts[i]
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, t.at[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, t.size[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, t.turn[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, t.speed[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, t.gives[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, t.push[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, t.more[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, t.shift_a[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, t.shift_b[k]) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct GpuForce {
+    at: [f32; 4]
+    axis: [f32; 4]
+    more: [f32; 4]
+}
+
+fn GpuForce.zero() -> GpuForce {
+    GpuForce { at: [0.0f32; 4], axis: [0.0f32; 4], more: [0.0f32; 4] }
+}
+
+priv fn pack_gpu_forces(fs: [GpuForce]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(fs.len() * 48u64)
+    for i in 0u64..fs.len() {
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, fs[i].at[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, fs[i].axis[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, fs[i].more[k]) }
+    }
+    out
+}
+
+priv enum GpuSimStop {
+    Full { bricks: u64, room: u64 }
+    Failed { reason: str }
+}
+
+priv struct GpuSimState {
+    places: Vec<[i32; 3]>
+    gas: Vec<[pe_math.Half; 4]>
+    flow: Vec<[pe_math.Half; 4]>
+    marks: Vec<Vec<[pe_math.Half; 4]>>
+}
+
+fn GpuSimState.clone_st(s: GpuSimState) -> GpuSimState {
+    let places = Vec.with_capacity<[i32; 3]>(s.places.len())
+    for i in 0u64..s.places.len() { places.push(s.places[i]) }
+    let gas = Vec.with_capacity<[pe_math.Half; 4]>(s.gas.len())
+    for i in 0u64..s.gas.len() { gas.push(s.gas[i]) }
+    let flow = Vec.with_capacity<[pe_math.Half; 4]>(s.flow.len())
+    for i in 0u64..s.flow.len() { flow.push(s.flow[i]) }
+    let marks = Vec.with_capacity<Vec<[pe_math.Half; 4]>>(s.marks.len())
+    for m in 0u64..s.marks.len() {
+        let row = Vec.with_capacity<[pe_math.Half; 4]>(s.marks[m].len())
+        for i in 0u64..s.marks[m].len() { row.push(s.marks[m][i]) }
+        marks.push(move row)
+    }
+    GpuSimState { places: move places, gas: move gas, flow: move flow, marks: move marks }
+}
+
+priv struct GpuSolverBuffers {
+    room: u64
+    links: FluidBuf
+    places: FluidBuf
+    active: FluidBuf
+    solved: FluidBuf
+    gas: [FluidBuf; 2]
+    flow: [FluidBuf; 2]
+    spare: FluidBuf
+    marks: Vec<FluidBuf>
+    kinds: FluidBuf
+    swell: FluidBuf
+    pressure: FluidBuf
+    want: FluidBuf
+    rest: FluidBuf
+    measures: FluidBuf
+}
+
+fn GpuSolverBuffers.new(mut gpu: FluidGpu, room: u64, wind: pe_math.Vec3, marked: bool) -> GpuSolverBuffers
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let wide_sz = room * pe_fluid_studio.BRICK_CELLS * 16u64
+    let thin_sz = room * pe_fluid_studio.BRICK_CELLS * 4u64
+    let marks = Vec.new<FluidBuf>()
+    if marked {
+        marks.push(gpu.buffer("marks 1", wide_sz))
+        marks.push(gpu.buffer("marks 2", wide_sz))
+        marks.push(gpu.buffer("marks 1, next", wide_sz))
+        marks.push(gpu.buffer("marks 2, next", wide_sz))
+    }
+    let out = GpuSolverBuffers {
+        room
+        links: gpu.buffer("links", room * 27u64 * 4u64)
+        places: gpu.buffer("places", room * 16u64)
+        active: gpu.buffer("active", room * 4u64)
+        solved: gpu.buffer("solved", room * 4u64)
+        gas: [gpu.buffer("gas", wide_sz), gpu.buffer("gas, next", wide_sz)]
+        flow: [gpu.buffer("flow", wide_sz), gpu.buffer("flow, next", wide_sz)]
+        spare: gpu.buffer("spare", wide_sz)
+        marks: move marks
+        kinds: gpu.buffer("kinds", thin_sz)
+        swell: gpu.buffer("swell", thin_sz)
+        pressure: gpu.buffer("pressure", thin_sz)
+        want: gpu.buffer("want", thin_sz)
+        rest: gpu.buffer("rest", thin_sz)
+        measures: gpu.buffer("measures", room * 2u64 * 64u64)
+    }
+    let ground_k = Vec.filled<u32>(pe_fluid_studio.BRICK_CELLS, 2u32)
+    let gk_bytes = fluid_pack_u32s(ground_k.view_of())
+    gpu.write_buffer(out.kinds, pe_fluid_studio.BRICK_CELLS * 4u64, gk_bytes.view_of())
+
+    let air = Vec.filled<[f32; 4]>(pe_fluid_studio.BRICK_CELLS, [wind.x, wind.y, wind.z, 0.0f32])
+    let air_bytes = fluid_pack_f32x4s(air.view_of())
+    gpu.write_buffer(out.flow[0u64], 0u64, air_bytes.view_of())
+    gpu.write_buffer(out.flow[1u64], 0u64, air_bytes.view_of())
+    out
+}
+
+fn GpuSolverBuffers.destroy(mut b: GpuSolverBuffers, mut gpu: FluidGpu) {
+    gpu.destroy_buffer(b.links)
+    gpu.destroy_buffer(b.places)
+    gpu.destroy_buffer(b.active)
+    gpu.destroy_buffer(b.solved)
+    gpu.destroy_buffer(b.gas[0u64])
+    gpu.destroy_buffer(b.gas[1u64])
+    gpu.destroy_buffer(b.flow[0u64])
+    gpu.destroy_buffer(b.flow[1u64])
+    gpu.destroy_buffer(b.spare)
+    for i in 0u64..b.marks.len() { gpu.destroy_buffer(b.marks[i]) }
+    b.marks.clear()
+    gpu.destroy_buffer(b.kinds)
+    gpu.destroy_buffer(b.swell)
+    gpu.destroy_buffer(b.pressure)
+    gpu.destroy_buffer(b.want)
+    gpu.destroy_buffer(b.rest)
+    gpu.destroy_buffer(b.measures)
+}
+
+priv struct GpuStandingModel {
+    thing: u64
+    solid: pe_fluid_studio.SolidMesh
+    band: f32
+    has_known: bool
+    known_at: [f32; 4]
+    known_speed: pe_math.Vec3
+    field: pe_fluid_studio.MeshField
+    bricks: Vec<[i32; 3]>
+    fastest: f32
+}
+
+priv struct GpuSimKernels {
+    fresh: FluidKernel
+    kinds: FluidKernel
+    matter: FluidKernel
+    whirl: FluidKernel
+    forces: FluidKernel
+    push: FluidKernel
+    before: FluidKernel
+    after: FluidKernel
+    gas_there: FluidKernel
+    gas_back: FluidKernel
+    flow_there: FluidKernel
+    flow_back: FluidKernel
+    carry: FluidKernel
+    carried: FluidKernel
+    unmarked: FluidKernel
+    measure: FluidKernel
+    pack: FluidKernel
+    lead: FluidKernel
+}
+
+fn GpuSimKernels.new(mut gpu: FluidGpu) -> GpuSimKernels needs { pe.ffi.wgpu.WgpuRaw } {
+    let k = |mut g: FluidGpu, name: str, entry: str, uses: str| -> FluidKernel {
+        g.compile_kernel(name, pe_fluid_studio.sim_kernel_wgsl(entry), entry, uses)
+    }
+    GpuSimKernels {
+        fresh: k(mut gpu, "fresh", "fresh", "urrrwww")
+        kinds: k(mut gpu, "kinds", "kinds_of", "urrrwrr")
+        matter: k(mut gpu, "matter", "matter", "urrrwwwrrrr")
+        whirl: k(mut gpu, "whirl", "whirl_of", "urrrrw")
+        forces: k(mut gpu, "forces", "forces_of", "urrrrrrwrr")
+        push: k(mut gpu, "push", "push", "urrrrwrrr")
+        before: k(mut gpu, "before", "before", "urrrrwrww")
+        after: k(mut gpu, "after", "after", "urrrrwrww")
+        gas_there: k(mut gpu, "gas there", "gas_there", "urrrrrrwr")
+        gas_back: k(mut gpu, "gas back", "gas_back", "urrrrrrwr")
+        flow_there: k(mut gpu, "flow there", "flow_there", "urrrrrrwr")
+        flow_back: k(mut gpu, "flow back", "flow_back", "urrrrrrwr")
+        carry: k(mut gpu, "carry", "carry", "urrrrrrwrwr")
+        carried: k(mut gpu, "carried", "carried", "urrrrrrw")
+        unmarked: k(mut gpu, "unmarked", "unmarked", "urrrww")
+        measure: k(mut gpu, "measure", "measure", "urrrrrrrrwr")
+        pack: k(mut gpu, "pack", "pack", "urrrrrrw")
+        lead: k(mut gpu, "lead", "lead_to", "urrrurw")
+    }
+}
+
+fn GpuSimKernels.destroy(k: GpuSimKernels, mut gpu: FluidGpu) {
+    gpu.destroy_kernel(k.fresh)
+    gpu.destroy_kernel(k.kinds)
+    gpu.destroy_kernel(k.matter)
+    gpu.destroy_kernel(k.whirl)
+    gpu.destroy_kernel(k.forces)
+    gpu.destroy_kernel(k.push)
+    gpu.destroy_kernel(k.before)
+    gpu.destroy_kernel(k.after)
+    gpu.destroy_kernel(k.gas_there)
+    gpu.destroy_kernel(k.gas_back)
+    gpu.destroy_kernel(k.flow_there)
+    gpu.destroy_kernel(k.flow_back)
+    gpu.destroy_kernel(k.carry)
+    gpu.destroy_kernel(k.carried)
+    gpu.destroy_kernel(k.unmarked)
+    gpu.destroy_kernel(k.measure)
+    gpu.destroy_kernel(k.pack)
+    gpu.destroy_kernel(k.lead)
+}
+
+priv fn fluid_ragged(m: pe_fluid_studio.ModelSpec, rough: f32, cell: f32) -> f32 {
+    rough * m.layer_m(cell)
+}
+
+priv fn fluid_shows(doc: pe_fluid_studio.Doc) -> f32 {
+    0.1f32 / (8.0f32 * doc.cell * pe_math.f32_max(doc.look.density, 1.0e-3f32))
+}
+
+priv fn fluid_wild_stop() -> GpuSimStop {
+    .Failed { reason: "the simulation left all bounds. Use smaller forces, speeds or pressures" }
+}
+
+struct GpuFluidSolver {
+    doc: pe_fluid_studio.Doc
+    kernels: GpuSimKernels
+    grid: GpuMultigrid
+    noise: FluidBuf
+    models: Vec<GpuStandingModel>
+    fields: FluidBuf
+    b: GpuSolverBuffers
+    limit: u64
+    origin: pe_math.Vec3
+    time: f32
+    live: Vec<[i32; 3]>
+    slots: Vec<pe_fluid_studio.BrickSlot>
+    free: Vec<u32>
+    active: Vec<pe_fluid_studio.BrickSlot>
+    solved: u32
+    measures: Vec<GpuMeasure>
+    speed: f32
+    keep: [f32; 2]
+    cycles: u32
+    turn: f32
+    stay: [f32; 2]
+    pull: f32
+    laps: Option<f32>
+    guests: Vec<[i32; 3]>
+    tally: pe_fluid_studio.Tally
+}
+
+fn GpuFluidSolver.new(mut gpu: FluidGpu, doc: pe_fluid_studio.Doc) -> Result<GpuFluidSolver, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let kernels = GpuSimKernels.new(mut gpu)
+    let grid = GpuMultigrid.new(mut gpu)
+    gpu.check()?
+
+    let lim_bind = gpu.limits.max_storage_buffer_binding_size
+    let lim_buf = gpu.limits.max_buffer_size
+    let u32_cap: u64 = 0x7fff_f000u64
+    let binding0 = if lim_bind < lim_buf { lim_bind } else { lim_buf }
+    let binding = if binding0 < u32_cap { binding0 } else { u32_cap }
+    let mem_mib = match doc.memory { .Some(m) => m, .None => FLUID_DEFAULT_MEMORY_MIB }
+    let mem_bytes = mem_mib.to_u64() << 20u64
+    let marked = doc.detail is .Some(_)
+    let lim_a = mem_bytes / fluid_per_brick_bytes(marked)
+    let lim_b = binding / (pe_fluid_studio.BRICK_CELLS * 16u64)
+    let lim_min = if lim_a < lim_b { lim_a } else { lim_b }
+    let limit = if lim_min < 8u64 { 8u64 } else { lim_min }
+    let room = if limit < 1024u64 { limit } else { 1024u64 }
+    let wind = pe_math.Vec3.from_array(doc.wind)
+
+    let models = Vec.new<GpuStandingModel>()
+    let bodies = doc.bodies()
+    for thing in 0u64..bodies.len() {
+        if bodies[thing].shape is .Model(m) {
+            let .Some(solid) = m.solid else {
+                kernels.destroy(mut gpu)
+                grid.destroy(mut gpu)
+                return .Err("the model `${m.name}` was not loaded")
+            }
+            let band: f32 = if thing < doc.sources.len() {
+                let src = doc.sources[thing]
+                (m.layer_m(doc.cell) + 2.0f32 * fluid_ragged(m, src.rough, doc.cell)) / doc.cell + 2.0f32
+            } else {
+                2.0f32
+            }
+            models.push(GpuStandingModel {
+                thing
+                solid: solid.clone_sm()
+                band
+                has_known: false
+                known_at: [0.0f32; 4]
+                known_speed: pe_math.Vec3.zero()
+                field: pe_fluid_studio.MeshField.default()
+                bricks: Vec.new<[i32; 3]>()
+                fastest: 0.0f32
+            })
+        }
+    }
+
+    let tile = pe_fluid_studio.curl_noise_tile(doc.seed)
+    let tile_bytes = fluid_pack_f32x4s(tile.view_of())
+    let noise_buf = gpu.filled_bytes("noise", tile_bytes.view_of())
+    let fields_buf = gpu.buffer("fields", 16u64)
+    let bufs = GpuSolverBuffers.new(mut gpu, room, wind, marked)
+    gpu.check()?
+
+    let free = Vec.with_capacity<u32>(room)
+    for s in 2u32..room.to_u32() { free.push(s) }
+
+    .Ok(GpuFluidSolver {
+        doc: doc.clone_doc()
+        kernels
+        grid
+        noise: noise_buf
+        models: move models
+        fields: fields_buf
+        b: move bufs
+        limit
+        origin: pe_math.Vec3.new(0.0f32, match doc.ground { .Some(g) => g, .None => 0.0f32 }, 0.0f32)
+        time: -(doc.warm_frames().to_f32()) / doc.fps
+        live: Vec.new<[i32; 3]>()
+        slots: Vec.new<pe_fluid_studio.BrickSlot>()
+        free: move free
+        active: Vec.new<pe_fluid_studio.BrickSlot>()
+        solved: 0u32
+        measures: Vec.new<GpuMeasure>()
+        speed: 0.0f32
+        keep: [1.0f32, 1.0f32]
+        cycles: 3u32
+        turn: 0.0f32
+        stay: [1.0f32, 1.0f32]
+        pull: 0.0f32
+        laps: .None
+        guests: Vec.new<[i32; 3]>()
+        tally: pe_fluid_studio.Tally.default()
+    })
+}
+
+fn GpuFluidSolver.destroy(mut s: GpuFluidSolver, mut gpu: FluidGpu) {
+    s.kernels.destroy(mut gpu)
+    s.grid.destroy(mut gpu)
+    gpu.destroy_buffer(s.noise)
+    gpu.destroy_buffer(s.fields)
+    s.b.destroy(mut gpu)
+}
+
+fn GpuFluidSolver.memory_mib(s: GpuFluidSolver, bricks: u64) -> u64 {
+    fluid_div_ceil_u64((bricks + 2u64) * fluid_per_brick_bytes(s.doc.detail is .Some(_)), 1u64 << 20u64)
+}
+
+fn GpuFluidSolver.push_min_free(mut s: GpuFluidSolver, slot: u32) {
+    let i = s.free.len()
+    s.free.push(slot)
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if s.free[p] <= s.free[i] { break }
+        s.free.swap(p, i)
+        i = p
+    }
+}
+
+fn GpuFluidSolver.pop_min_free(mut s: GpuFluidSolver) -> Option<u32> {
+    if s.free.is_empty() { return .None }
+    let best_v = s.free[0u64]
+    let last = s.free.len() - 1u64
+    s.free[0u64] = s.free[last]
+    let _ = s.free.pop() catch { _ => 0u32 }
+    let n = s.free.len()
+    let i: u64 = 0u64
+    while true {
+        let l = i * 2u64 + 1u64
+        if l >= n { break }
+        let r = l + 1u64
+        let sm = if r < n && s.free[r] < s.free[l] { r } else { l }
+        if s.free[i] <= s.free[sm] { break }
+        s.free.swap(i, sm)
+        i = sm
+    }
+    .Some(best_v)
+}
+
+fn GpuFluidSolver.moment(s: GpuFluidSolver) -> pe_fluid_studio.Moment {
+    let h = s.doc.cell.to_f64()
+    let cube = h * h * h
+    let most0: f32 = 0.0f32
+    let most1: f32 = 0.0f32
+    let sum0: f64 = 0.0
+    let sum2: f64 = 0.0
+    for i in 0u64..s.measures.len() {
+        let m = s.measures[i]
+        if m.most[0u64] > most0 { most0 = m.most[0u64] }
+        if m.most[1u64] > most1 { most1 = m.most[1u64] }
+        sum0 += m.sums[0u64].to_f64()
+        sum2 += m.sums[2u64].to_f64()
+    }
+    let ends = Vec.new<[i32; 3]>()
+    let any_pts = Vec.new<[i32; 3]>()
+    let thin = fluid_shows(s.doc) * 0.1f32
+    let n_pair = if s.active.len() < s.measures.len() { s.active.len() } else { s.measures.len() }
+    for i in 0u64..n_pair {
+        let p = s.active[i].place
+        let m = s.measures[i]
+        if m.flow[2u64] > 0.0f32 {
+            let bits = m.flow[2u64].to_u32()
+            let rx = bits & 255u32
+            let ry = (bits >> 8u32) & 255u32
+            let rz = (bits >> 16u32) & 255u32
+            if rx > 0u32 && ry > 0u32 && rz > 0u32 {
+                ends.push([p[0u64] * 8i32 + fluid_u8_tz(rx), p[1u64] * 8i32 + fluid_u8_tz(ry), p[2u64] * 8i32 + fluid_u8_tz(rz)])
+                ends.push([p[0u64] * 8i32 + 7i32 - fluid_u8_lz(rx), p[1u64] * 8i32 + 7i32 - fluid_u8_lz(ry), p[2u64] * 8i32 + 7i32 - fluid_u8_lz(rz)])
+            }
+        }
+        if m.flow[2u64] > 0.0f32 || m.most[0u64] > thin {
+            any_pts.push([p[0u64] * 8i32, p[1u64] * 8i32, p[2u64] * 8i32])
+            any_pts.push([p[0u64] * 8i32 + 7i32, p[1u64] * 8i32 + 7i32, p[2u64] * 8i32 + 7i32])
+        }
+    }
+    let to_range = |pts: [[i32; 3]]| -> Option<pe_fluid_studio.BoundsRange> {
+        match pe_fluid_studio.brick_bounds(pts) {
+            .Some(bb) => .Some(pe_fluid_studio.BoundsRange {
+                lo: [
+                    s.origin.x + bb.min[0u64].to_f32() * s.doc.cell,
+                    s.origin.y + bb.min[1u64].to_f32() * s.doc.cell,
+                    s.origin.z + bb.min[2u64].to_f32() * s.doc.cell,
+                ]
+                hi: [
+                    s.origin.x + (bb.min[0u64] + bb.size[0u64]).to_f32() * s.doc.cell,
+                    s.origin.y + (bb.min[1u64] + bb.size[1u64]).to_f32() * s.doc.cell,
+                    s.origin.z + (bb.min[2u64] + bb.size[2u64]).to_f32() * s.doc.cell,
+                ]
+            })
+            .None => .None
+        }
+    }
+    pe_fluid_studio.Moment {
+        frame: 0u32
+        bricks: s.active.len().to_u32()
+        smoke: sum0 * cube * s.keep[0u64].to_f64()
+        hottest: most1 * s.keep[1u64]
+        fastest: s.speed
+        fuel: sum2 * cube
+        visible: to_range(ends.view_of())
+        whole: to_range(any_pts.view_of())
+    }
+}
+
+priv fn GpuFluidSolver.change(s: GpuFluidSolver, speed: f32, salt: u32) -> ([[f32; 4]; 2], f32) {
+    let rate = speed
+    let cycle: i64 = 9_223_372_036_854_775_807i64
+    if s.doc.repeat is .Some(r) {
+        let c0 = std.f32.round(r.seconds * speed).to_i64()
+        if speed > 0.0f32 {
+            cycle = if c0 < 1i64 { 1i64 } else { c0 }
+            rate = cycle.to_f32() / (s.doc.frames().to_f32() / s.doc.fps)
+        }
+    }
+    let phase = s.time * rate
+    let first = std.f32.floor(phase).to_i64()
+    let place = |idx: i64| -> [f32; 4] {
+        let n = fluid_rem_euclid_i64(idx, cycle).to_u32()
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_u32_le(s.doc.seed)
+        h.update_u32_le(salt)
+        h.update_u32_le(n)
+        let d = h.finish_bytes()
+        let u0 = d[0u64].to_u32() | (d[1u64].to_u32() << 8u32)
+        let u1 = d[2u64].to_u32() | (d[3u64].to_u32() << 8u32)
+        let u2 = d[4u64].to_u32() | (d[5u64].to_u32() << 8u32)
+        [u0.to_f32() / 65536.0f32, u1.to_f32() / 65536.0f32, u2.to_f32() / 65536.0f32, 0.0f32]
+    }
+    ([place(first), place(first + 1i64)], phase - first.to_f32())
+}
+
+priv fn fluid_settling(time: f32, settle: f32) -> f32 {
+    if settle <= 0.0f32 { return 1.0f32 }
+    // Evaluate exp at higher precision and round once. A one-ULP change
+    // in the injected curl can change the adaptive step schedule.
+    let phase = -pe_math.f32_max(time, 0.0f32) / settle
+    std.f64.exp(phase.to_f64()).to_f32()
+}
+
+priv fn GpuFluidSolver.pattern(s: GpuFluidSolver, n: pe_fluid_studio.Noise, salt: u32) -> ([f32; 4], [[f32; 4]; 2]) {
+    let (shifts, share) = s.change(n.speed, salt)
+    let tiles = 2.0f32 * pe_fluid_studio.NOISE_WHIRL.to_f32() / pe_fluid_studio.NOISE_EDGE.to_f32() / pe_math.f32_max(n.scale, 4.0f32 * s.doc.cell)
+    let pace = pe_math.Vec3.from_array(s.doc.wind).scale(tiles)
+    if s.doc.repeat is .Some(r) {
+        pace = pe_math.Vec3.new(
+            std.f32.round(pace.x * r.seconds) / r.seconds,
+            std.f32.round(pace.y * r.seconds) / r.seconds,
+            std.f32.round(pace.z * r.seconds) / r.seconds,
+        )
+    }
+    let wx = fluid_fract_f32(pace.x * s.time)
+    let wy = fluid_fract_f32(pace.y * s.time)
+    let wz = fluid_fract_f32(pace.z * s.time)
+    for si in 0u64..2u64 {
+        shifts[si][0u64] -= wx
+        shifts[si][1u64] -= wy
+        shifts[si][2u64] -= wz
+    }
+    let left = fluid_settling(s.time, n.settle)
+    ([n.strength * left, tiles, share, 0.0f32], shifts)
+}
+
+fn GpuFluidSolver.forces(s: GpuFluidSolver) -> Vec<GpuForce> {
+    let out = Vec.new<GpuForce>()
+    for i in 0u64..s.doc.forces.len() {
+        let f = s.doc.forces[i]
+        let before_stop = match f.stop { .Some(t) => s.time < t, .None => true }
+        if s.time >= f.start && before_stop {
+            let kind: f32 = match f.kind {
+                .Push => 0.0f32
+                .Vortex => 1.0f32
+                .Attract => 2.0f32
+                .Drag => 3.0f32
+                .Shock => 4.0f32
+            }
+            let av = pe_math.Vec3.from_array(f.axis)
+            let al = av.length()
+            let axis = if al > 1.0e-12f32 { av.scale(1.0f32 / al) } else { pe_math.Vec3.unit_y() }
+            let thick = pe_math.f32_max(f.radius * 0.12f32, 2.0f32 * s.doc.cell)
+            out.push(GpuForce {
+                at: [f.at[0u64], f.at[1u64], f.at[2u64], kind]
+                axis: [axis.x, axis.y, axis.z, f.strength]
+                more: [f.radius, pe_math.f32_max(s.time - f.start, 0.0f32) * f.speed, thick, pe_math.f32_max(f.speed, 1.0e-3f32)]
+            })
+        }
+    }
+    if out.is_empty() { out.push(GpuForce.zero()) }
+    out
+}
+
+fn GpuFluidSolver.pack_settings(s: GpuFluidSolver, dt: f32, active_forces: u32) -> Vec<u8> {
+    let d = s.doc
+    let (stir, a) = s.pattern(d.turbulence, 0u32)
+    let (shred, b) = s.pattern(d.breakup, 1u32)
+    let out = Vec.with_capacity<u8>(240u64)
+    // dt, h, time, ground
+    fluid_push_f32_le(mut out, dt)
+    fluid_push_f32_le(mut out, d.cell)
+    fluid_push_f32_le(mut out, s.time)
+    fluid_push_f32_le(mut out, match d.ground { .Some(g) => g, .None => -1.0e30f32 })
+    // origin
+    fluid_push_f32_le(mut out, s.origin.x); fluid_push_f32_le(mut out, s.origin.y); fluid_push_f32_le(mut out, s.origin.z); fluid_push_f32_le(mut out, 0.0f32)
+    // wind, air
+    fluid_push_f32_le(mut out, d.wind[0u64]); fluid_push_f32_le(mut out, d.wind[1u64]); fluid_push_f32_le(mut out, d.wind[2u64]); fluid_push_f32_le(mut out, d.air)
+    // counts: sources, colliders, active_forces, shows_bits
+    fluid_push_u32_le(mut out, d.sources.len().to_u32())
+    fluid_push_u32_le(mut out, d.colliders.len().to_u32())
+    fluid_push_u32_le(mut out, active_forces)
+    fluid_push_u32_le(mut out, std.f32.to_bits(fluid_shows(d)))
+    // gas
+    fluid_push_f32_le(mut out, d.gas.lift); fluid_push_f32_le(mut out, d.gas.weight); fluid_push_f32_le(mut out, d.gas.fade); fluid_push_f32_le(mut out, d.gas.cool)
+    // more
+    fluid_push_f32_le(mut out, d.gas.swirl); fluid_push_f32_le(mut out, d.gas.drag); fluid_push_f32_le(mut out, s.keep[0u64]); fluid_push_f32_le(mut out, s.keep[1u64])
+    // burn
+    fluid_push_f32_le(mut out, d.burning.rate); fluid_push_f32_le(mut out, d.burning.ignition); fluid_push_f32_le(mut out, d.burning.heat); fluid_push_f32_le(mut out, d.burning.soot)
+    // burn_more
+    fluid_push_f32_le(mut out, d.burning.expand); fluid_push_f32_le(mut out, d.burning.flame); fluid_push_f32_le(mut out, d.burning.glow); fluid_push_f32_le(mut out, d.burning.smother)
+    // stir, shred
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, stir[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, shred[k]) }
+    // shifts[4]
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, a[0u64][k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, a[1u64][k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, b[0u64][k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, b[1u64][k]) }
+    // clear
+    fluid_push_f32_le(mut out, d.gas.clear); fluid_push_f32_le(mut out, s.stay[0u64]); fluid_push_f32_le(mut out, s.stay[1u64]); fluid_push_f32_le(mut out, 0.0f32)
+    out
+}
+
+priv fn GpuFluidSolver.body_thing(s: GpuFluidSolver, b: pe_fluid_studio.Body) -> GpuThing {
+    let (kind, size) = match b.shape {
+        .Sphere { radius } => (0.0f32, [radius, 0.0f32, 0.0f32, 0.0f32])
+        .Box { size: sz } => (1.0f32, [sz[0u64], sz[1u64], sz[2u64], 0.0f32])
+        .Capsule { radius, height } => (2.0f32, [radius, height, 0.0f32, 0.0f32])
+        .Ring { radius, thick } => (3.0f32, [radius, thick, 0.0f32, 0.0f32])
+        .Cone { radius, top, height } => (4.0f32, [radius, top, height, 0.0f32])
+        .Model(_) => (5.0f32, [0.0f32; 4])
+    }
+    let (at, spd) = b.place(s.time)
+    let conj = b.rotation().conjugate()
+    let t = GpuThing.zero()
+    t.at = [at.x, at.y, at.z, kind]
+    t.size = size
+    t.turn = [conj.x, conj.y, conj.z, conj.w]
+    t.speed = [spd.x, spd.y, spd.z, 0.0f32]
+    t
+}
+
+fn GpuFluidSolver.things(s: GpuFluidSolver, dt: f32) -> Vec<GpuThing> {
+    let out = Vec.with_capacity<GpuThing>(s.doc.sources.len() + s.doc.colliders.len())
+    for n in 0u64..s.doc.sources.len() {
+        let src = s.doc.sources[n]
+        let t = s.body_thing(src.body)
+        let mid_t = s.time + dt * 0.5f32
+        let before_stop = match src.stop { .Some(sp) => mid_t < sp, .None => true }
+        if mid_t >= src.start && before_stop {
+            let reach = src.body.shape.reach()
+            let (is_model, rough, layer) = match src.body.shape {
+                .Model(m) => (true, fluid_ragged(m, src.rough, s.doc.cell), m.layer_m(s.doc.cell))
+                _ => (false, src.rough * reach * 0.5f32, 0.0f32)
+            }
+            let grain = if src.grain > 0.0f32 { src.grain } else { reach * 0.3f32 }
+            let spd = if is_model { pe_math.Vec3.zero() } else { pe_math.Vec3.new(t.speed[0u64], t.speed[1u64], t.speed[2u64]) }
+            t.size[1u64] += layer
+            t.speed[3u64] = reach + layer + 2.0f32 * rough + 2.0f32 * s.doc.cell
+            t.gives = [src.smoke, src.heat, src.fuel, if src.add { 1.0f32 } else { 0.0f32 }]
+            let pv = pe_math.Vec3.from_array(src.velocity).add(spd)
+            t.push = [pv.x, pv.y, pv.z, src.spread]
+            let (sh, share) = s.change(src.flicker, 16u32 + n.to_u32())
+            t.more = [src.pressure, rough, 2.0f32 * pe_fluid_studio.NOISE_WHIRL.to_f32() / pe_fluid_studio.NOISE_EDGE.to_f32() / grain, share]
+            t.shift_a = sh[0u64]
+            t.shift_b = sh[1u64]
+            let model_fast = for mi in 0u64..s.models.len() {
+                if s.models[mi].thing == n && s.models[mi].fastest > 0.0f32 { break true }
+            } else { false }
+            let moves = spd.x != 0.0f32 || spd.y != 0.0f32 || spd.z != 0.0f32
+                || model_fast
+                || src.velocity[0u64] != 0.0f32 || src.velocity[1u64] != 0.0f32 || src.velocity[2u64] != 0.0f32
+                || src.spread != 0.0f32
+            t.shift_a[3u64] = if moves { 1.0f32 } else { 0.0f32 }
+        }
+        out.push(move t)
+    }
+    for ci in 0u64..s.doc.colliders.len() {
+        out.push(s.body_thing(s.doc.colliders[ci].body))
+    }
+    for i in 0u64..s.models.len() {
+        out[s.models[i].thing].size[0u64] = (2u64 * i).to_f32()
+    }
+    out
+}

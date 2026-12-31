@@ -1,0 +1,630 @@
+/// Decoders of a sound field for loudspeakers and for two ears.
+namespace sound
+
+// ============================================================================
+// Dual-Band Max-rE Energy-Preserving Surround Speaker Decoders (EPAD + AllRAD)
+// ============================================================================
+
+/// 1st-order bilinear complementary crossover coefficients (`H_LP + H_HP = 1`, `|H_LP|^2 + |H_HP|^2 = 1`).
+@derive(Copy, Eq)
+priv struct DualBandCoeff {
+    b0: f32
+    a1: f32
+}
+
+@deterministic
+priv fn dual_band_coeff(cutoff_hz: f32, sample_rate: f32) -> DualBandCoeff {
+    let w = pe_math.PI_F32 * pe_math.f32_clamp(cutoff_hz, 40.0f32, sample_rate * 0.45f32) / sample_rate
+    let (s, c) = pe_math.libm_sin_cos_f32(w)
+    let k = s / pe_math.f32_max(c, 1.0e-5f32)
+    DualBandCoeff {
+        b0: k / (1.0f32 + k),
+        a1: (k - 1.0f32) / (1.0f32 + k),
+    }
+}
+
+/// Surround speaker-array Ambisonic decoder (`Stereo`, `Quad`, `5.1`, `7.1`) using
+/// AllRAD2D + EPAD polar orthonormalization for exact `sum(g_i^2) == 1.0` (`< 0.01 dB` ripple!).
+pub struct AmbisonicSpeakerDecoder {
+    pub order: AmbisonicOrder
+    pub layout: SpeakerLayout
+    pub mode: AmbisonicDecodeMode
+    pub sample_rate: f32
+    pub num_speakers: u64
+    pub lfe_channel: Option<u64>
+    /// Row-major `num_speakers x num_sh` basic (velocity) decoding matrix (energy-preserving).
+    pub matrix_basic: Vec<f32>
+    /// Row-major `num_speakers x num_sh` Max-rE decoding matrix (energy-preserving).
+    pub matrix_maxre: Vec<f32>
+    /// Per-channel dual-band 700 Hz crossover filter state (`x1`, `y1` per SH channel).
+    x1: Vec<f32>
+    y1: Vec<f32>
+    lfe_x1: f32
+    lfe_y1: f32
+    xover: DualBandCoeff
+    lfe_lp: DualBandCoeff
+}
+
+/// Builds an AllRAD2D + EPAD orthonormal column matrix `D_polar` (`S x K`) for horizontal
+/// speaker angles `angles_deg` and active harmonic basis indices (`K = 3` for FOA: `[W, Y, X]`,
+/// `K = 5` for SOA: `[W, Y, X, V, U]`).
+@deterministic
+priv fn build_allrad_epad_polar(angles_deg: [f64], k_cols: u64) -> Vec<f64> {
+    let n_spk = angles_deg.len()
+    let d0 = Vec.filled<f64>(n_spk * k_cols, 0.0)
+    // Convert speaker angles to sorted `(angle_rad, spk_idx)` ring in [0, 2*pi)
+    let ring_ang = Vec.with_capacity<f64>(n_spk)
+    let ring_idx = Vec.with_capacity<u64>(n_spk)
+    for i in 0u64..n_spk {
+        let a = angles_deg[i] * (pe_math.PI_F64 / 180.0)
+        while a < 0.0 { a += pe_math.TAU_F64 }
+        while a >= pe_math.TAU_F64 { a -= pe_math.TAU_F64 }
+        ring_ang.push(a)
+        ring_idx.push(i)
+    }
+    // Insertion sort by angle ascending
+    for i in 1u64..n_spk {
+        let ka = ring_ang[i]
+        let ki = ring_idx[i]
+        let j = i
+        while j > 0u64 && ring_ang[j - 1u64] > ka {
+            ring_ang[j] = ring_ang[j - 1u64]
+            ring_idx[j] = ring_idx[j - 1u64]
+            j -= 1u64
+        }
+        ring_ang[j] = ka
+        ring_idx[j] = ki
+    }
+
+    // 72-speaker uniform virtual ring -> equal-power VBAP onto surrounding real speaker pair
+    let n_virt = 72u64
+    let s3_half = 0.5 * std.f64.sqrt(3.0)
+    for v in 0u64..n_virt {
+        let phi = (v.to_f64() / n_virt.to_f64()) * pe_math.TAU_F64
+        let (sp, cp) = pe_math.libm_sin_cos(phi)
+        let (s2p, c2p) = pe_math.libm_sin_cos(2.0 * phi)
+        let sh: [f64; 5] = [1.0, sp, cp, s3_half * s2p, s3_half * c2p]
+
+        // Find bracketing real speaker pair on the ring
+        let seg = n_spk - 1u64
+        for s in 0u64..n_spk {
+            if phi >= ring_ang[s] { seg = s }
+        }
+        let next_s = (seg + 1u64) % n_spk
+        let a0 = ring_ang[seg]
+        let a1 = ring_ang[next_s]
+        let span = a1 - a0
+        if span <= 0.0 { span += pe_math.TAU_F64 }
+        let rel = phi - a0
+        if rel < 0.0 { rel += pe_math.TAU_F64 }
+        let u = pe_math.f64_clamp(rel / span, 0.0, 1.0)
+        // Tangent / equal-power VBAP weights on the arc
+        let (g1, g0) = pe_math.libm_sin_cos(u * pe_math.FRAC_PI_2_F64)
+        let i0 = ring_idx[seg]
+        let i1 = ring_idx[next_s]
+        for c in 0u64..k_cols {
+            d0[i0 * k_cols + c] += g0 * sh[c]
+            d0[i1 * k_cols + c] += g1 * sh[c]
+        }
+    }
+
+    // Gram matrix M = D0^T * D0 (k_cols x k_cols)
+    let gram = Vec.filled<f64>(k_cols * k_cols, 0.0)
+    for r in 0u64..k_cols {
+        for c in 0u64..k_cols {
+            let sum = 0.0
+            for s in 0u64..n_spk {
+                sum += d0[s * k_cols + r] * d0[s * k_cols + c]
+            }
+            gram[r * k_cols + c] = sum
+        }
+    }
+    let m_inv_sqrt = sym_inv_sqrt_small(gram.view_of(), k_cols)
+
+    // D_polar = D0 * M^{-1/2}  ==>  D_polar^T * D_polar == I_{k_cols} (exact!)
+    let d_polar = Vec.filled<f64>(n_spk * k_cols, 0.0)
+    for s in 0u64..n_spk {
+        for c in 0u64..k_cols {
+            let sum = 0.0
+            for j in 0u64..k_cols {
+                sum += d0[s * k_cols + j] * m_inv_sqrt[j * k_cols + c]
+            }
+            d_polar[s * k_cols + c] = sum
+        }
+    }
+    move d_polar
+}
+
+/// Fills an `S x C_sh` decoder matrix from horizontal polar matrix `d_polar` (`S_full x K`)
+/// and exact 2D order weights `(a0, a1, a2)`, normalized so `sum_i g_i(phi)^2 == 1.0` for all `phi`.
+@deterministic
+priv fn assemble_epad_matrix(
+    d_polar: [f64],
+    full_indices: [u64],
+    k_cols: u64,
+    total_channels: u64,
+    num_sh: u64,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+) -> Vec<f32> {
+    // Active horizontal SH weights on the unit circle:
+    //   col 0 (ACN 0, W):     1.0
+    //   col 1 (ACN 1, Y):     sin(phi)           } sum of squares = 1.0
+    //   col 2 (ACN 3, X):     cos(phi)           }
+    //   col 3 (ACN 4, V):     sqrt(3)/2*sin(2phi)} sum of squares = 3/4
+    //   col 4 (ACN 8, U):     sqrt(3)/2*cos(2phi)}
+    // With orthonormal columns `d_polar`, scaling col 0 by w0, cols 1..2 by w1, cols 3..4 by w2:
+    //   E(phi) = w0^2 + w1^2 + (3/4)*w2^2  (constant for ALL phi!)
+    let w0_raw = a0
+    let w1_raw = 2.0 * a1
+    let w2_raw = if k_cols >= 5u64 { 2.0 * a2 / (0.5 * std.f64.sqrt(3.0)) } else { 0.0 }
+    let e_const = w0_raw * w0_raw + w1_raw * w1_raw + 0.75 * w2_raw * w2_raw
+    let norm = 1.0 / std.f64.sqrt(pe_math.f64_max(e_const, 1.0e-12))
+    let w: [f64; 5] = [w0_raw * norm, w1_raw * norm, w1_raw * norm, w2_raw * norm, w2_raw * norm]
+    let sh_map: [u64; 5] = [0u64, 1u64, 3u64, 4u64, 8u64]
+
+    let mat = Vec.filled<f32>(total_channels * num_sh, 0.0f32)
+    for si in 0u64..full_indices.len() {
+        let ch_out = full_indices[si]
+        for c in 0u64..k_cols {
+            let sh_ch = sh_map[c]
+            if sh_ch < num_sh {
+                mat[ch_out * num_sh + sh_ch] = (d_polar[si * k_cols + c] * w[c]).to_f32()
+            }
+        }
+    }
+    move mat
+}
+
+@deterministic
+pub fn AmbisonicSpeakerDecoder.new(
+    order: AmbisonicOrder,
+    layout: SpeakerLayout,
+    mode: AmbisonicDecodeMode,
+    sample_rate: f32,
+) -> AmbisonicSpeakerDecoder {
+    let num_sh = order.channels()
+    let total_ch = layout.channel_count()
+    let sr = pe_math.f32_max(sample_rate, 8000.0f32)
+
+    let mat_basic = Vec.filled<f32>(total_ch * num_sh, 0.0f32)
+    let mat_maxre = Vec.filled<f32>(total_ch * num_sh, 0.0f32)
+    let lfe_ch: Option<u64> = .None
+
+    match layout {
+        .Stereo => {
+            // Exact energy-preserving orthonormal Blumlein pair:
+            //   L = (X + Y) / sqrt(2), R = (X - Y) / sqrt(2)
+            //   L^2 + R^2 = X^2 + Y^2 = cos^2(phi) + sin^2(phi) == 1.000000 for ALL phi!
+            mat_basic[0u64 * num_sh + 3u64] = AMBI_INV_SQRT2
+            mat_basic[0u64 * num_sh + 1u64] = AMBI_INV_SQRT2
+            mat_basic[1u64 * num_sh + 3u64] = AMBI_INV_SQRT2
+            mat_basic[1u64 * num_sh + 1u64] = -AMBI_INV_SQRT2
+            for i in 0u64..mat_basic.len() { mat_maxre[i] = mat_basic[i] }
+        }
+        .Quad => {
+            // 4 speakers at FL (+45), FR (-45), RL (+135), RR (-135)
+            // 4 speakers span 3 horizontal harmonics (W, Y, X) with exact 0.000 dB ripple
+            let ang: [f64; 4] = [45.0, -45.0, 135.0, -135.0]
+            let idx: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
+            let polar = build_allrad_epad_polar(ang, 3u64)
+            mat_basic = assemble_epad_matrix(polar.view_of(), idx, 3u64, 4u64, num_sh, 1.0, 1.0, 0.0)
+            // 2D FOA Max-rE: a0 = 1, a1 = cos(pi/4) = 1/sqrt(2)
+            mat_maxre = assemble_epad_matrix(polar.view_of(), idx, 3u64, 4u64, num_sh, 1.0, 0.7071067811865475, 0.0)
+        }
+        .Surround51 => {
+            // ITU-R BS.775 5.1: L(+30), R(-30), C(0), LFE(ch 3), LS(+110), RS(-110)
+            lfe_ch = .Some(3u64)
+            let ang: [f64; 5] = [30.0, -30.0, 0.0, 110.0, -110.0]
+            let idx: [u64; 5] = [0u64, 1u64, 2u64, 4u64, 5u64]
+            let k_cols = if order == .Second { 5u64 } else { 3u64 }
+            let polar = build_allrad_epad_polar(ang, k_cols)
+            mat_basic = assemble_epad_matrix(polar.view_of(), idx, k_cols, 6u64, num_sh, 1.0, 1.0, 1.0)
+            let (a1, a2): (f64, f64) = if order == .Second { (0.8660254037844386f64, 0.5f64) } else { (0.7071067811865475f64, 0.0f64) }
+            mat_maxre = assemble_epad_matrix(polar.view_of(), idx, k_cols, 6u64, num_sh, 1.0, a1, a2)
+        }
+        .Surround71 => {
+            // ITU-R 7.1: L(+30), R(-30), C(0), LFE(ch 3), LS(+90), RS(-90), LRS(+150), RRS(-150)
+            lfe_ch = .Some(3u64)
+            let ang: [f64; 7] = [30.0, -30.0, 0.0, 90.0, -90.0, 150.0, -150.0]
+            let idx: [u64; 7] = [0u64, 1u64, 2u64, 4u64, 5u64, 6u64, 7u64]
+            let k_cols = if order == .Second { 5u64 } else { 3u64 }
+            let polar = build_allrad_epad_polar(ang, k_cols)
+            mat_basic = assemble_epad_matrix(polar.view_of(), idx, k_cols, 8u64, num_sh, 1.0, 1.0, 1.0)
+            let (a1, a2): (f64, f64) = if order == .Second { (0.8660254037844386f64, 0.5f64) } else { (0.7071067811865475f64, 0.0f64) }
+            mat_maxre = assemble_epad_matrix(polar.view_of(), idx, k_cols, 8u64, num_sh, 1.0, a1, a2)
+        }
+    }
+
+    AmbisonicSpeakerDecoder {
+        order,
+        layout,
+        mode,
+        sample_rate: sr,
+        num_speakers: total_ch,
+        lfe_channel: lfe_ch,
+        matrix_basic: move mat_basic,
+        matrix_maxre: move mat_maxre,
+        x1: Vec.filled<f32>(num_sh, 0.0f32),
+        y1: Vec.filled<f32>(num_sh, 0.0f32),
+        lfe_x1: 0.0f32,
+        lfe_y1: 0.0f32,
+        xover: dual_band_coeff(AMBI_DUAL_BAND_HZ, sr),
+        lfe_lp: dual_band_coeff(120.0f32, sr),
+    }
+}
+
+pub fn AmbisonicSpeakerDecoder.reset(mut dec: AmbisonicSpeakerDecoder) {
+    for i in 0u64..dec.x1.len() { dec.x1[i] = 0.0f32; dec.y1[i] = 0.0f32 }
+    dec.lfe_x1 = 0.0f32
+    dec.lfe_y1 = 0.0f32
+}
+
+/// Evaluates static per-speaker decoding gains for a unit plane wave from `dir` (AmbiX frame).
+/// Useful for verifying exact `sum(g_i^2) == 1.0` omnidirectional energy preservation!
+@deterministic
+pub fn AmbisonicSpeakerDecoder.speaker_gains(dec: AmbisonicSpeakerDecoder, dir: [f32; 3], use_maxre: bool) -> Vec<f32> {
+    let num_sh = dec.order.channels()
+    let sh = sh_weights_soa(dir)
+    let out = Vec.filled<f32>(dec.num_speakers, 0.0f32)
+    let mat = if use_maxre { dec.matrix_maxre.view_of() } else { dec.matrix_basic.view_of() }
+    for s in 0u64..dec.num_speakers {
+        let sum = 0.0f32
+        let base = s * num_sh
+        for c in 0u64..num_sh {
+            sum += mat[base + c] * sh.w[c]
+        }
+        out[s] = sum
+    }
+    move out
+}
+
+/// Decodes a planar `AmbisonicBuffer` into interleaved surround speaker PCM `out[frame * num_speakers + spk]`.
+@deterministic
+pub fn AmbisonicSpeakerDecoder.decode_block(
+    mut dec: AmbisonicSpeakerDecoder,
+    buf: AmbisonicBuffer,
+    mut out_interleaved: [f32],
+) {
+    let num_sh = dec.order.channels()
+    let spks = dec.num_speakers
+    let max_frames = out_interleaved.len() / spks
+    let n = if buf.frames < max_frames { buf.frames } else { max_frames }
+    let mb = dec.matrix_basic.view_of()
+    let mh = dec.matrix_maxre.view_of()
+    let b0 = dec.xover.b0
+    let a1 = dec.xover.a1
+    let lb0 = dec.lfe_lp.b0
+    let la1 = dec.lfe_lp.a1
+
+    for i in 0u64..n {
+        let lp: [f32; 9] = [0.0f32; 9]
+        let hp: [f32; 9] = [0.0f32; 9]
+        if dec.mode == .DualBand {
+            for c in 0u64..num_sh {
+                let x = buf.data[c * buf.frames + i]
+                let y = b0 * (x + dec.x1[c]) - a1 * dec.y1[c]
+                dec.x1[c] = x
+                dec.y1[c] = y
+                lp[c] = y
+                hp[c] = x - y
+            }
+        } else {
+            for c in 0u64..num_sh {
+                let x = buf.data[c * buf.frames + i]
+                lp[c] = x
+                hp[c] = x
+            }
+        }
+
+        let out_base = i * spks
+        for s in 0u64..spks {
+            let row = s * num_sh
+            let sum = 0.0f32
+            if dec.mode == .DualBand {
+                for c in 0u64..num_sh {
+                    sum += mb[row + c] * lp[c] + mh[row + c] * hp[c]
+                }
+            } else if dec.mode == .MaxRe {
+                for c in 0u64..num_sh { sum += mh[row + c] * hp[c] }
+            } else {
+                for c in 0u64..num_sh { sum += mb[row + c] * lp[c] }
+            }
+            out_interleaved[out_base + s] = sum
+        }
+
+        // Sub-bass LFE feed (120 Hz LPF of W channel) for 5.1 / 7.1
+        if dec.lfe_channel is .Some(lfe_idx) {
+            let w0 = buf.data[i]
+            let ly = lb0 * (w0 + dec.lfe_x1) - la1 * dec.lfe_y1
+            dec.lfe_x1 = w0
+            dec.lfe_y1 = ly
+            out_interleaved[out_base + lfe_idx] = ly * 0.5f32
+        }
+    }
+}
+
+// ============================================================================
+// Virtual-Loudspeaker Binaural HRTF Decoder (Octahedron FOA / Dodecahedron SOA)
+// ============================================================================
+
+/// Returns the 6 unit directions of a Regular Octahedron (exact spherical 3-design for FOA).
+@deterministic
+pub fn octahedron_virtual_speakers() -> Vec<[f32; 3]> {
+    [
+        [1.0f32, 0.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, -1.0f32],
+    ]
+}
+
+/// Returns the 20 unit directions of a Regular Dodecahedron (exact spherical 5-design for SOA).
+@deterministic
+pub fn dodecahedron_virtual_speakers() -> Vec<[f32; 3]> {
+    let phi = 0.5f32 * (1.0f32 + std.f32.sqrt(5.0f32))
+    let inv_phi = 1.0f32 / phi
+    let s = AMBI_INV_SQRT3
+    let a = s
+    let b = inv_phi * s
+    let c = phi * s
+    [
+        // 8 cube vertices (+/-1, +/-1, +/-1) / sqrt(3)
+        [a, a, a], [a, a, -a], [a, -a, a], [a, -a, -a],
+        [-a, a, a], [-a, a, -a], [-a, -a, a], [-a, -a, -a],
+        // 4 vertices (0, +/-1/phi, +/-phi) / sqrt(3)
+        [0.0f32, b, c], [0.0f32, b, -c], [0.0f32, -b, c], [0.0f32, -b, -c],
+        // 4 vertices (+/-1/phi, +/-phi, 0) / sqrt(3)
+        [b, c, 0.0f32], [b, -c, 0.0f32], [-b, c, 0.0f32], [-b, -c, 0.0f32],
+        // 4 vertices (+/-phi, 0, +/-1/phi) / sqrt(3)
+        [c, 0.0f32, b], [c, 0.0f32, -b], [-c, 0.0f32, b], [-c, 0.0f32, -b],
+    ]
+}
+
+/// Evaluates exact 3D spherical t-design virtual speaker gains for a unit source direction `dir`.
+/// Guaranteed `sum(g_i^2) == 1.0` across the ENTIRE 3D unit sphere (`0.000 dB` ripple!).
+@deterministic
+pub fn virtual_speaker_3d_gains(order: AmbisonicOrder, dir: [f32; 3], use_maxre: bool) -> Vec<f32> {
+    let spks = if order == .First { octahedron_virtual_speakers() } else { dodecahedron_virtual_speakers() }
+    let k = spks.len().to_f32()
+    let (a0, a1, a2) = if order == .First {
+        if use_maxre { (1.0f32, AMBI_INV_SQRT3, 0.0f32) } else { (1.0f32, 1.0f32, 0.0f32) }
+    } else {
+        if use_maxre { (1.0f32, AMBI_SQRT3_5, 0.4f32) } else { (1.0f32, 1.0f32, 1.0f32) }
+    }
+    let denom = k * (a0 * a0 + 3.0f32 * a1 * a1 + if order == .Second { 5.0f32 * a2 * a2 } else { 0.0f32 })
+    let norm = 1.0f32 / std.f32.sqrt(denom)
+    let sh_src = sh_weights_soa(dir)
+    let out = Vec.filled<f32>(spks.len(), 0.0f32)
+    for i in 0u64..spks.len() {
+        let sh_i = sh_weights_soa(spks[i])
+        let g = norm * a0 * sh_i.w[0u64] * sh_src.w[0u64]
+            + norm * 3.0f32 * a1 * (sh_i.w[1u64] * sh_src.w[1u64] + sh_i.w[2u64] * sh_src.w[2u64] + sh_i.w[3u64] * sh_src.w[3u64])
+        if order == .Second {
+            let s2 = sh_i.w[4u64] * sh_src.w[4u64] + sh_i.w[5u64] * sh_src.w[5u64]
+                + sh_i.w[6u64] * sh_src.w[6u64] + sh_i.w[7u64] * sh_src.w[7u64] + sh_i.w[8u64] * sh_src.w[8u64]
+            g += norm * 5.0f32 * a2 * s2
+        }
+        out[i] = g
+    }
+    move out
+}
+
+/// High-performance SH-domain Symmetric Binaural Virtual-Loudspeaker Decoder (non-Copy).
+/// Uses the exact Octahedron (FOA) or Dodecahedron (SOA) virtual speaker array convolved
+/// through Brown & Duda structural HRTF (ITD + head-shadow + 5-tap pinna elevation cues),
+/// mathematically folded into exact L/R symmetric SH-channel HRIR kernels (`H_R = +/- H_L`)
+/// with pre-blended 700 Hz Dual-Band Basic/Max-rE frequency weighting!
+pub struct AmbisonicBinauralDecoder {
+    pub order: AmbisonicOrder
+    pub mode: AmbisonicDecodeMode
+    pub num_virtual_speakers: u64
+    /// Reversed HRIR kernels per SH channel for left ear (`num_sh * AMBI_HRIR_LEN`, SIMD-aligned).
+    hrir_rev: Vec<f32>
+    /// Symmetry sign for right ear: `+1.0` for even-in-Y (`m >= 0`), `-1.0` for odd-in-Y (`m < 0`).
+    right_sign: [f32; 9]
+    /// Ring history per SH channel (`num_sh * AMBI_HRIR_LEN` flat overlap buffer).
+    history: Vec<f32>
+    /// Reusable scratch overlap buffer (zero heap allocations in `decode_block`!).
+    work: Vec<f32>
+}
+
+@deterministic
+pub fn AmbisonicBinauralDecoder.new(
+    order: AmbisonicOrder,
+    mode: AmbisonicDecodeMode,
+) -> AmbisonicBinauralDecoder {
+    let num_sh = order.channels()
+    let spks = if order == .First { octahedron_virtual_speakers() } else { dodecahedron_virtual_speakers() }
+    let k = spks.len()
+    let kf = k.to_f32()
+
+    // Exact 3D spherical t-design order weights (normalized so sum_i g_i^2 == 1.0)
+    let (a0_b, a1_b, a2_b) = (1.0f32, 1.0f32, if order == .Second { 1.0f32 } else { 0.0f32 })
+    let (a0_m, a1_m, a2_m) = if order == .First {
+        (1.0f32, AMBI_INV_SQRT3, 0.0f32)
+    } else {
+        (1.0f32, AMBI_SQRT3_5, 0.4f32)
+    }
+    let norm_b = 1.0f32 / std.f32.sqrt(kf * (a0_b * a0_b + 3.0f32 * a1_b * a1_b + 5.0f32 * a2_b * a2_b))
+    let norm_m = 1.0f32 / std.f32.sqrt(kf * (a0_m * a0_m + 3.0f32 * a1_m * a1_m + 5.0f32 * a2_m * a2_m))
+
+    // Accumulate exact virtual-speaker Brown & Duda HRIRs into SH-channel left-ear HRIRs
+    let h_basic = Vec.filled<f32>(num_sh * AMBI_HRIR_LEN, 0.0f32)
+    let h_maxre = Vec.filled<f32>(num_sh * AMBI_HRIR_LEN, 0.0f32)
+    let shadow = BankShadow.new(AMBI_HEAD_RADIUS_M, AMBI_SPEED_OF_SOUND)
+
+    for si in 0u64..k {
+        let u = spks[si]
+        let sh_i = sh_weights_soa(u)
+        // Map AmbiX `(x_front, y_left, z_up)` -> Brown & Duda head frame `(x_right, y_up, z_front)`
+        let ears = bank_head_ears(-u[1u64], u[2u64], u[0u64], AMBI_HEAD_RADIUS_M, AMBI_SPEED_OF_SOUND)
+        let bin = BankBinaural.new()
+        let imp_l = Vec.filled<f32>(AMBI_HRIR_LEN, 0.0f32)
+        for n in 0u64..AMBI_HRIR_LEN {
+            let x = if n == 0u64 { 1.0f32 } else { 0.0f32 }
+            let lr = bin.process(x, ears, shadow)
+            imp_l[n] = lr[0u64]
+        }
+        for c in 0u64..num_sh {
+            let deg_w = if c == 0u64 { 1.0f32 } else if c < 4u64 { 3.0f32 } else { 5.0f32 }
+            let ab = if c == 0u64 { a0_b } else if c < 4u64 { a1_b } else { a2_b }
+            let am = if c == 0u64 { a0_m } else if c < 4u64 { a1_m } else { a2_m }
+            let wb = norm_b * deg_w * ab * sh_i.w[c]
+            let wm = norm_m * deg_w * am * sh_i.w[c]
+            let base = c * AMBI_HRIR_LEN
+            for n in 0u64..AMBI_HRIR_LEN {
+                h_basic[base + n] += wb * imp_l[n]
+                h_maxre[base + n] += wm * imp_l[n]
+            }
+        }
+    }
+
+    // Pre-blend Dual-Band 700 Hz crossover directly into the HRIR kernels (zero runtime crossover cost!)
+    let xover = dual_band_coeff(AMBI_DUAL_BAND_HZ, 48000.0f32)
+    let hrir_rev = Vec.filled<f32>(num_sh * AMBI_HRIR_LEN, 0.0f32)
+    for c in 0u64..num_sh {
+        let base = c * AMBI_HRIR_LEN
+        let bx1 = 0.0f32
+        let by1 = 0.0f32
+        let mx1 = 0.0f32
+        let my1 = 0.0f32
+        for n in 0u64..AMBI_HRIR_LEN {
+            let val = match mode {
+                .Basic => h_basic[base + n]
+                .MaxRe => h_maxre[base + n]
+                .DualBand => {
+                    let xb = h_basic[base + n]
+                    let yb = xover.b0 * (xb + bx1) - xover.a1 * by1
+                    bx1 = xb; by1 = yb
+                    let xm = h_maxre[base + n]
+                    let ym = xover.b0 * (xm + mx1) - xover.a1 * my1
+                    mx1 = xm; my1 = ym
+                    yb + (xm - ym)
+                }
+            }
+            // Store time-reversed so convolution becomes a forward SIMD dot product!
+            hrir_rev[base + (AMBI_HRIR_LEN - 1u64 - n)] = val
+        }
+    }
+
+    // ACN symmetry under Y -> -Y: even (`+1`) for m >= 0 (ACN 0,2,3,6,7,8), odd (`-1`) for m < 0 (ACN 1,4,5)
+    let right_sign: [f32; 9] = [1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    AmbisonicBinauralDecoder {
+        order,
+        mode,
+        num_virtual_speakers: k,
+        hrir_rev: move hrir_rev,
+        right_sign,
+        history: Vec.filled<f32>(num_sh * AMBI_HRIR_LEN, 0.0f32),
+        work: Vec.filled<f32>(AMBI_HRIR_LEN + 512u64, 0.0f32),
+    }
+}
+
+pub fn AmbisonicBinauralDecoder.reset(mut dec: AmbisonicBinauralDecoder) {
+    for i in 0u64..dec.history.len() { dec.history[i] = 0.0f32 }
+}
+
+/// Decodes a planar FOA or SOA `AmbisonicBuffer` into stereo binaural headphones `left`, `right`
+/// using 4-wide SIMD SH-domain HRIR convolution with exact L/R mirror symmetry.
+@deterministic
+pub fn AmbisonicBinauralDecoder.decode_block(
+    mut dec: AmbisonicBinauralDecoder,
+    buf: AmbisonicBuffer,
+    mut out_left: [f32],
+    mut out_right: [f32],
+) {
+    let num_sh = dec.order.channels()
+    let n0 = if buf.frames < out_left.len() { buf.frames } else { out_left.len() }
+    let n = if n0 < out_right.len() { n0 } else { out_right.len() }
+    if n == 0u64 { return }
+
+    let hlen = AMBI_HRIR_LEN
+    let hist_len = hlen - 1u64
+    let work_len = hist_len + n
+    if dec.work.len() < work_len {
+        dec.work = Vec.filled<f32>(work_len, 0.0f32)
+    }
+
+    for i in 0u64..n {
+        out_left[i] = 0.0f32
+        out_right[i] = 0.0f32
+    }
+
+    for c in 0u64..num_sh {
+        let h_base = c * hlen
+        let src_base = c * buf.frames
+        let sign = dec.right_sign[c]
+
+        // Populate contiguous overlap buffer `[history (hlen-1) | current block (n)]`
+        for k in 0u64..hist_len { dec.work[k] = dec.history[h_base + k] }
+        for i in 0u64..n { dec.work[hist_len + i] = buf.data[src_base + i] }
+
+        // Save trailing `hlen - 1` samples into history for seamless block boundaries
+        let tail_start = work_len - hist_len
+        for k in 0u64..hist_len { dec.history[h_base + k] = dec.work[tail_start + k] }
+
+        // 4-wide SIMD inner dot product across `hlen = 96` taps
+        for i in 0u64..n {
+            let acc = std.simd.f32x4.splat(0.0f32)
+            let k = 0u64
+            while k < hlen {
+                let wv = std.simd.f32x4.from_array([
+                    dec.work[i + k], dec.work[i + k + 1u64], dec.work[i + k + 2u64], dec.work[i + k + 3u64],
+                ])
+                let hv = std.simd.f32x4.from_array([
+                    dec.hrir_rev[h_base + k], dec.hrir_rev[h_base + k + 1u64],
+                    dec.hrir_rev[h_base + k + 2u64], dec.hrir_rev[h_base + k + 3u64],
+                ])
+                acc = acc + wv * hv
+                k += 4u64
+            }
+            let lanes = std.simd.f32x4.to_array(acc)
+            let y = (lanes[0u64] + lanes[1u64]) + (lanes[2u64] + lanes[3u64])
+            out_left[i] = out_left[i] + y
+            out_right[i] = out_right[i] + y * sign
+        }
+    }
+}
+
+/// Decodes a single ACN/SN3D sample `[W, Y, Z, X, ...]` into binaural stereo `[L, R]`
+/// using the exact same 4-wide SIMD 96-tap SH-domain HRIR convolution as `decode_block`
+/// (zero heap allocations and bit-exact identical to `decode_block` across arbitrary block sizes!).
+@deterministic
+pub fn AmbisonicBinauralDecoder.decode_sample(mut dec: AmbisonicBinauralDecoder, sh: [f32; 9]) -> [f32; 2] {
+    let num_sh = dec.order.channels()
+    let hlen = AMBI_HRIR_LEN
+    let hist_len = hlen - 1u64
+    let out_l = 0.0f32
+    let out_r = 0.0f32
+
+    for c in 0u64..num_sh {
+        let h_base = c * hlen
+        let sign = dec.right_sign[c]
+        for k in 0u64..hist_len { dec.work[k] = dec.history[h_base + k] }
+        dec.work[hist_len] = sh[c]
+        for k in 0u64..hist_len { dec.history[h_base + k] = dec.work[k + 1u64] }
+
+        let acc = std.simd.f32x4.splat(0.0f32)
+        let k = 0u64
+        while k < hlen {
+            let wv = std.simd.f32x4.from_array([
+                dec.work[k], dec.work[k + 1u64], dec.work[k + 2u64], dec.work[k + 3u64],
+            ])
+            let hv = std.simd.f32x4.from_array([
+                dec.hrir_rev[h_base + k], dec.hrir_rev[h_base + k + 1u64],
+                dec.hrir_rev[h_base + k + 2u64], dec.hrir_rev[h_base + k + 3u64],
+            ])
+            acc = acc + wv * hv
+            k += 4u64
+        }
+        let lanes = std.simd.f32x4.to_array(acc)
+        let y = (lanes[0u64] + lanes[1u64]) + (lanes[2u64] + lanes[3u64])
+        out_l += y
+        out_r += y * sign
+    }
+    [out_l, out_r]
+}

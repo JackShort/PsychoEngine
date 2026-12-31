@@ -1,0 +1,277 @@
+/// Cuts the source of a menu into tokens.
+namespace pe_menu
+
+// ---------------------------------------------------------------------------
+// Tokenizer
+// ---------------------------------------------------------------------------
+
+priv const TK_EOF: u8      = 0u8
+priv const TK_IDENT: u8    = 1u8
+priv const TK_NUM: u8      = 2u8
+priv const TK_STR: u8      = 3u8
+priv const TK_LPAREN: u8   = 4u8
+priv const TK_RPAREN: u8   = 5u8
+priv const TK_LBRACE: u8   = 6u8
+priv const TK_RBRACE: u8   = 7u8
+priv const TK_LBRACK: u8   = 8u8
+priv const TK_RBRACK: u8   = 9u8
+priv const TK_COMMA: u8    = 10u8
+priv const TK_SEMI: u8     = 11u8
+priv const TK_COLON: u8    = 12u8
+priv const TK_QUEST: u8    = 13u8
+priv const TK_DOT: u8      = 14u8
+priv const TK_QDOT: u8     = 15u8
+priv const TK_SPREAD: u8   = 16u8
+priv const TK_ARROW: u8    = 17u8
+priv const TK_ASSIGN: u8   = 18u8
+priv const TK_OR: u8       = 19u8
+priv const TK_AND: u8      = 20u8
+priv const TK_NULLISH: u8  = 21u8
+priv const TK_EQEQEQ: u8   = 22u8
+priv const TK_NEQEQ: u8    = 23u8
+priv const TK_EQEQ: u8     = 24u8
+priv const TK_NEQ: u8      = 25u8
+priv const TK_LT: u8       = 26u8
+priv const TK_LE: u8       = 27u8
+priv const TK_GT: u8       = 28u8
+priv const TK_GE: u8       = 29u8
+priv const TK_PLUS: u8     = 30u8
+priv const TK_MINUS: u8    = 31u8
+priv const TK_STAR: u8     = 32u8
+priv const TK_SLASH: u8    = 33u8
+priv const TK_PERCENT: u8  = 34u8
+priv const TK_BANG: u8     = 35u8
+priv const TK_INCREMENT: u8 = 36u8
+priv const TK_DECREMENT: u8 = 37u8
+priv const TK_COMPOUND: u8 = 38u8
+priv const TK_TYPEOF: u8 = 39u8
+priv const TK_VOID: u8 = 40u8
+priv const TK_DELETE: u8 = 41u8
+
+priv struct JsTok {
+    kind: u8
+    text: str
+    num: f64
+    line_before: bool
+}
+
+priv fn ui_is_ident_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 36u8
+}
+
+priv fn ui_is_ident_cont(c: u8) -> bool {
+    ui_is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    .None
+}
+
+priv fn js_tokenize(src: str) -> Vec<JsTok> {
+    let b: [u8] = src
+    let n = b.len()
+    let out = Vec.new<JsTok>()
+    let i: u64 = 0u64
+    let saw_nl = false
+    while i < n {
+        let c = b[i]
+        if c == 10u8 || c == 13u8 {
+            saw_nl = true
+            i += 1u64
+            continue
+        }
+        if c == 32u8 || c == 9u8 {
+            i += 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            i += 2u64
+            while i < n && b[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) {
+                if b[i] == 10u8 { saw_nl = true }
+                i += 1u64
+            }
+            if i + 1u64 >= n { return Vec.new<JsTok>() }
+            i += 2u64
+            continue
+        }
+        let lb = saw_nl
+        saw_nl = false
+        if c == 34u8 || c == 39u8 {
+            let quote = c
+            i += 1u64
+            let buf = std.bytes.Bytes.with_capacity(32u64)
+            while i < n && b[i] != quote {
+                if b[i] == 92u8 && i + 1u64 < n {
+                    i += 1u64
+                    let esc = b[i]
+                    if esc == 110u8 { buf.push_byte(10u8) }
+                    else if esc == 114u8 { buf.push_byte(13u8) }
+                    else if esc == 116u8 { buf.push_byte(9u8) }
+                    else if esc == 117u8 && i + 4u64 < n {
+                        // Parse \uXXXX
+                        let code: u32 = 0u32
+                        let ok = true
+                        for k in 1u64..5u64 {
+                            match hex_value(b[i + k]) {
+                                .Some(d) => code = (code << 4u32) | d.to_u32()
+                                .None => ok = false
+                            }
+                        }
+                        if ok {
+                            i += 4u64
+                            if code >= 0xd800u32 && code <= 0xdbffu32 && i+6u64 < n &&
+                                b[i+1u64]==92u8 && b[i+2u64]==117u8 {
+                                let low = 0u32
+                                for k in 3u64..7u64 {
+                                    let .Some(nibble) = hex_value(b[i+k]) else { return Vec.new<JsTok>() }
+                                    low = low*16u32+nibble.to_u32()
+                                }
+                                if low>=0xdc00u32 && low<=0xdfffu32 {
+                                    code = 0x10000u32+(code-0xd800u32)*1024u32+low-0xdc00u32
+                                    i += 6u64
+                                }
+                            }
+                            if code>=0xd800u32 && code<=0xdfffu32 { code=0xfffdu32 }
+                            if code >= 0x10000u32 {
+                                buf.push_byte((0xf0u32 | (code >> 18u32)).to_u8())
+                                buf.push_byte((0x80u32 | ((code >> 12u32) & 0x3fu32)).to_u8())
+                                buf.push_byte((0x80u32 | ((code >> 6u32) & 0x3fu32)).to_u8())
+                                buf.push_byte((0x80u32 | (code & 0x3fu32)).to_u8())
+                            } else if code < 0x80u32 {
+                                buf.push_byte(code.to_u8())
+                            } else if code < 0x800u32 {
+                                buf.push_byte((0xC0u32 | (code >> 6u32)).to_u8())
+                                buf.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+                            } else {
+                                buf.push_byte((0xE0u32 | (code >> 12u32)).to_u8())
+                                buf.push_byte((0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
+                                buf.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+                            }
+                        } else {
+                            buf.push_byte(esc)
+                        }
+                    } else {
+                        buf.push_byte(esc)
+                    }
+                    i += 1u64
+                } else {
+                    buf.push_byte(b[i])
+                    i += 1u64
+                }
+            }
+            if i >= n || b[i] != quote { return Vec.new<JsTok>() }
+            i += 1u64
+            out.push(JsTok { kind: TK_STR, text: buf.into_str_lossy(), num: 0.0, line_before: lb })
+            continue
+        }
+        if (c >= 48u8 && c <= 57u8) || (c == 46u8 && i + 1u64 < n && b[i + 1u64] >= 48u8 && b[i + 1u64] <= 57u8) {
+            let start = i
+            while i < n && ((b[i] >= 48u8 && b[i] <= 57u8) || b[i] == 46u8 || b[i] == 101u8 || b[i] == 69u8) {
+                if (b[i] == 101u8 || b[i] == 69u8) && i + 1u64 < n && (b[i + 1u64] == 43u8 || b[i + 1u64] == 45u8) {
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let num_txt = std.text.from_utf8_lossy(b[start..i])
+            let val = std.num.parse_f64(num_txt) catch { _ => 0.0 }
+            out.push(JsTok { kind: TK_NUM, text: move num_txt, num: val, line_before: lb })
+            continue
+        }
+        if ui_is_ident_start(c) {
+            let start = i
+            while i < n && ui_is_ident_cont(b[i]) { i += 1u64 }
+            let txt = std.text.from_utf8_lossy(b[start..i])
+            out.push(JsTok { kind: TK_IDENT, text: move txt, num: 0.0, line_before: lb })
+            continue
+        }
+        if (c==43u8 || c==45u8) && i+1u64<n && b[i+1u64]==c {
+            let kind = if c==43u8 { TK_INCREMENT } else { TK_DECREMENT }
+            out.push(JsTok { kind, text: "", num: 0.0, line_before: lb })
+            i += 2u64
+            continue
+        }
+        if (c==43u8 || c==45u8 || c==42u8 || c==47u8 || c==37u8) && i+1u64<n && b[i+1u64]==61u8 {
+            let op = if c==43u8 { TK_PLUS } else if c==45u8 { TK_MINUS } else if c==42u8 { TK_STAR }
+                else if c==47u8 { TK_SLASH } else { TK_PERCENT }
+            out.push(JsTok { kind: TK_COMPOUND, text: "", num: op.to_f64(), line_before: lb })
+            i += 2u64
+            continue
+        }
+        // Multi-char operators
+        if c == 46u8 && i + 2u64 < n && b[i + 1u64] == 46u8 && b[i + 2u64] == 46u8 {
+            out.push(JsTok { kind: TK_SPREAD, text: "...", num: 0.0, line_before: lb }); i += 3u64; continue
+        }
+        if c == 61u8 && i + 2u64 < n && b[i + 1u64] == 61u8 && b[i + 2u64] == 61u8 {
+            out.push(JsTok { kind: TK_EQEQEQ, text: "===", num: 0.0, line_before: lb }); i += 3u64; continue
+        }
+        if c == 33u8 && i + 2u64 < n && b[i + 1u64] == 61u8 && b[i + 2u64] == 61u8 {
+            out.push(JsTok { kind: TK_NEQEQ, text: "!==", num: 0.0, line_before: lb }); i += 3u64; continue
+        }
+        if c == 61u8 && i + 1u64 < n && b[i + 1u64] == 62u8 {
+            out.push(JsTok { kind: TK_ARROW, text: "=>", num: 0.0, line_before: lb }); i += 2u64; continue
+        }
+        if c == 61u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(JsTok { kind: TK_EQEQ, text: "==", num: 0.0, line_before: lb }); i += 2u64; continue
+        }
+        if c == 33u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(JsTok { kind: TK_NEQ, text: "!=", num: 0.0, line_before: lb }); i += 2u64; continue
+        }
+        if c == 60u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(JsTok { kind: TK_LE, text: "<=", num: 0.0, line_before: lb }); i += 2u64; continue
+        }
+        if c == 62u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(JsTok { kind: TK_GE, text: ">=", num: 0.0, line_before: lb }); i += 2u64; continue
+        }
+        if c == 38u8 && i + 1u64 < n && b[i + 1u64] == 38u8 {
+            out.push(JsTok { kind: TK_AND, text: "&&", num: 0.0, line_before: lb }); i += 2u64; continue
+        }
+        if c == 124u8 && i + 1u64 < n && b[i + 1u64] == 124u8 {
+            out.push(JsTok { kind: TK_OR, text: "||", num: 0.0, line_before: lb }); i += 2u64; continue
+        }
+        if c == 63u8 && i + 1u64 < n && b[i + 1u64] == 63u8 {
+            out.push(JsTok { kind: TK_NULLISH, text: "??", num: 0.0, line_before: lb }); i += 2u64; continue
+        }
+        if c == 63u8 && i + 1u64 < n && b[i + 1u64] == 46u8 {
+            let next_is_digit = i + 2u64 < n && b[i + 2u64] >= 48u8 && b[i + 2u64] <= 57u8
+            if !next_is_digit {
+                out.push(JsTok { kind: TK_QDOT, text: "?.", num: 0.0, line_before: lb }); i += 2u64; continue
+            }
+        }
+        let kind: u8 = if c == 40u8 { TK_LPAREN }
+            else if c == 41u8 { TK_RPAREN }
+            else if c == 123u8 { TK_LBRACE }
+            else if c == 125u8 { TK_RBRACE }
+            else if c == 91u8 { TK_LBRACK }
+            else if c == 93u8 { TK_RBRACK }
+            else if c == 44u8 { TK_COMMA }
+            else if c == 59u8 { TK_SEMI }
+            else if c == 58u8 { TK_COLON }
+            else if c == 63u8 { TK_QUEST }
+            else if c == 46u8 { TK_DOT }
+            else if c == 61u8 { TK_ASSIGN }
+            else if c == 60u8 { TK_LT }
+            else if c == 62u8 { TK_GT }
+            else if c == 43u8 { TK_PLUS }
+            else if c == 45u8 { TK_MINUS }
+            else if c == 42u8 { TK_STAR }
+            else if c == 47u8 { TK_SLASH }
+            else if c == 37u8 { TK_PERCENT }
+            else if c == 33u8 { TK_BANG }
+            else { TK_EOF }
+        if kind != TK_EOF {
+            out.push(JsTok { kind, text: "", num: 0.0, line_before: lb })
+        }
+        i += 1u64
+    }
+    out.push(JsTok { kind: TK_EOF, text: "", num: 0.0, line_before: false })
+    out
+}

@@ -1,0 +1,397 @@
+/// Speakers, lines, choices and states of a dialogue.
+namespace pe_kits
+
+pub const DLG_VERSION: u32 = 1u32
+pub const DLG_HISTORY: u64 = 1024u64
+pub const DLG_MAX_DIALOGUES: u64 = 4096u64
+pub const DLG_MAX_LOCALES: u64 = 128u64
+pub const DLG_MAX_NODES: u64 = 4096u64
+pub const DLG_MAX_CHOICES: u64 = 64u64
+pub const DLG_MAX_ENTRIES: u64 = 64u64
+pub const DLG_MAX_EFFECTS: u64 = 64u64
+pub const DLG_MAX_CLAUSES: u64 = 64u64
+pub const DLG_MAX_DEPTH: u64 = 16u64
+
+/// Venom `@component` describing an active dialogue speaker & emotion tag.
+@component
+@derive(Eq, Show)
+pub struct DialogueSpeakerComp {
+    pub speaker: str
+    pub emotion: str
+    pub dialogue: str
+    pub node: str
+    pub turn: u32
+}
+
+/// Venom `@state` canonical header summarizing a `DialogueState`.
+@state
+@derive(Copy, Eq, Show)
+pub struct DialogueStateHeader {
+    pub version: u32
+    pub turn: u32
+    pub active: bool
+    pub history_len: u32
+    pub total_visits: i64
+}
+
+/// Composable condition tree evaluated against committed flags, counters, visits, inventory, and quests.
+pub enum DialogueCond {
+    All { clauses: Vec<DialogueCond> }
+    Any { clauses: Vec<DialogueCond> }
+    Not { inner: Vec<DialogueCond> } // len == 1
+    Flag { id: str, is_set: bool }
+    Counter { id: str, min: i64, max: i64 }
+    Visited { dialogue: str, node: str, min: i64 }
+    Item { holder: str, item: str, count: i64 }
+    Room { holder: str, item: str, count: i64 }
+    Worn { holder: str, slot: str, item: Option<str> }
+    Quest { id: str, is_status: QuestStatus }
+    Stage { quest: str, id: str }
+    Objective { quest: str, id: str, min: Option<i64> }
+}
+
+pub fn DialogueCond.clone_cond(c: DialogueCond) -> DialogueCond {
+    match c {
+        .All { clauses } => {
+            let out = Vec.with_capacity<DialogueCond>(clauses.len())
+            for i in 0u64..clauses.len() { out.push(clauses[i].clone_cond()) }
+            .All { clauses: move out }
+        }
+        .Any { clauses } => {
+            let out = Vec.with_capacity<DialogueCond>(clauses.len())
+            for i in 0u64..clauses.len() { out.push(clauses[i].clone_cond()) }
+            .Any { clauses: move out }
+        }
+        .Not { inner } => {
+            let out = Vec.with_capacity<DialogueCond>(inner.len())
+            for i in 0u64..inner.len() { out.push(inner[i].clone_cond()) }
+            .Not { inner: move out }
+        }
+        .Flag { id, is_set } => .Flag { id: id.clone(), is_set }
+        .Counter { id, min, max } => .Counter { id: id.clone(), min, max }
+        .Visited { dialogue, node, min } => .Visited { dialogue: dialogue.clone(), node: node.clone(), min }
+        .Item { holder, item, count } => .Item { holder: holder.clone(), item: item.clone(), count }
+        .Room { holder, item, count } => .Room { holder: holder.clone(), item: item.clone(), count }
+        .Worn { holder, slot, item } => .Worn {
+            holder: holder.clone()
+            slot: slot.clone()
+            item: match item { .Some(s) => .Some(s.clone()), .None => .None }
+        }
+        .Quest { id, is_status } => .Quest { id: id.clone(), is_status }
+        .Stage { quest, id } => .Stage { quest: quest.clone(), id: id.clone() }
+        .Objective { quest, id, min } => .Objective { quest: quest.clone(), id: id.clone(), min }
+    }
+}
+
+pub fn DialogueCond.kind_name(c: DialogueCond) -> str {
+    match c {
+        .All { .. } => "all"
+        .Any { .. } => "any"
+        .Not { .. } => "not"
+        .Flag { .. } => "flag"
+        .Counter { .. } => "counter"
+        .Visited { .. } => "visited"
+        .Item { .. } => "item"
+        .Room { .. } => "room"
+        .Worn { .. } => "worn"
+        .Quest { .. } => "quest"
+        .Stage { .. } => "stage"
+        .Objective { .. } => "objective"
+    }
+}
+
+/// Atomic effect executed by a dialogue choice or arrival node.
+pub enum DialogueEffect {
+    SetFlag { flag: str, value: bool }
+    AddCounter { counter: str, amount: i64 }
+    Give { holder: str, item: str, count: i64 }
+    Take { holder: str, item: str, count: i64 }
+    Move { from: str, to: str, item: str, count: i64 }
+    Equip { holder: str, slot: str, item: str }
+    Unequip { holder: str, slot: str }
+    StartQuest { quest: str }
+    ProgressQuest { quest: str, objective: str, amount: i64 }
+    NotifyQuest { signal: str, amount: i64 }
+    FailQuest { quest: str, reason: str }
+}
+
+pub fn DialogueEffect.clone_eff(e: DialogueEffect) -> DialogueEffect {
+    match e {
+        .SetFlag { flag, value } => .SetFlag { flag: flag.clone(), value }
+        .AddCounter { counter, amount } => .AddCounter { counter: counter.clone(), amount }
+        .Give { holder, item, count } => .Give { holder: holder.clone(), item: item.clone(), count }
+        .Take { holder, item, count } => .Take { holder: holder.clone(), item: item.clone(), count }
+        .Move { from, to, item, count } => .Move { from: from.clone(), to: to.clone(), item: item.clone(), count }
+        .Equip { holder, slot, item } => .Equip { holder: holder.clone(), slot: slot.clone(), item: item.clone() }
+        .Unequip { holder, slot } => .Unequip { holder: holder.clone(), slot: slot.clone() }
+        .StartQuest { quest } => .StartQuest { quest: quest.clone() }
+        .ProgressQuest { quest, objective, amount } => .ProgressQuest { quest: quest.clone(), objective: objective.clone(), amount }
+        .NotifyQuest { signal, amount } => .NotifyQuest { signal: signal.clone(), amount }
+        .FailQuest { quest, reason } => .FailQuest { quest: quest.clone(), reason: reason.clone() }
+    }
+}
+
+pub struct DialogueChoice {
+    pub id: str
+    pub label: str
+    pub next: str // "" ends conversation
+    pub hide: bool
+    pub when: Option<DialogueCond>
+    pub effects: Vec<DialogueEffect>
+}
+
+pub fn DialogueChoice.simple(id: str, label: str, next: str) -> DialogueChoice {
+    DialogueChoice {
+        id: id.clone(), label: label.clone(), next: next.clone(),
+        hide: false, when: .None, effects: Vec.new<DialogueEffect>(),
+    }
+}
+
+pub fn DialogueChoice.clone_choice(c: DialogueChoice) -> DialogueChoice {
+    let effs = Vec.with_capacity<DialogueEffect>(c.effects.len())
+    for i in 0u64..c.effects.len() { effs.push(c.effects[i].clone_eff()) }
+    DialogueChoice {
+        id: c.id.clone()
+        label: c.label.clone()
+        next: c.next.clone()
+        hide: c.hide
+        when: match c.when { .Some(w) => .Some(w.clone_cond()), .None => .None }
+        effects: move effs
+    }
+}
+
+pub struct DialogueNode {
+    pub speaker: str
+    pub emotion: str
+    pub text: str
+    pub label: str
+    pub next: str
+    pub has_choices: bool
+    pub choices: Vec<DialogueChoice>
+    pub effects: Vec<DialogueEffect>
+}
+
+pub fn DialogueNode.with_choices(speaker: str, emotion: str, text: str, move choices: Vec<DialogueChoice>) -> DialogueNode {
+    DialogueNode {
+        speaker: speaker.clone(), emotion: emotion.clone(), text: text.clone(),
+        label: "", next: "", has_choices: true, choices: move choices,
+        effects: Vec.new<DialogueEffect>(),
+    }
+}
+
+pub struct ContinueNodeSpec {
+    pub speaker: str
+    pub emotion: str
+    pub text: str
+    pub label: str
+    pub next: str
+}
+
+pub fn DialogueNode.continue_node(spec: ContinueNodeSpec) -> DialogueNode {
+    DialogueNode {
+        speaker: spec.speaker.clone(), emotion: spec.emotion.clone(), text: spec.text.clone(),
+        label: spec.label.clone(), next: spec.next.clone(), has_choices: false,
+        choices: Vec.new<DialogueChoice>(), effects: Vec.new<DialogueEffect>(),
+    }
+}
+
+pub fn DialogueNode.clone_node(n: DialogueNode) -> DialogueNode {
+    let chs = Vec.with_capacity<DialogueChoice>(n.choices.len())
+    for i in 0u64..n.choices.len() { chs.push(n.choices[i].clone_choice()) }
+    let effs = Vec.with_capacity<DialogueEffect>(n.effects.len())
+    for i in 0u64..n.effects.len() { effs.push(n.effects[i].clone_eff()) }
+    DialogueNode {
+        speaker: n.speaker.clone(), emotion: n.emotion.clone(), text: n.text.clone(),
+        label: n.label.clone(), next: n.next.clone(), has_choices: n.has_choices,
+        choices: move chs, effects: move effs,
+    }
+}
+
+@deterministic
+priv fn node_options(n: DialogueNode) -> Vec<DialogueChoice> {
+    if n.has_choices && n.choices.len() > 0u64 {
+        let out = Vec.with_capacity<DialogueChoice>(n.choices.len())
+        for i in 0u64..n.choices.len() { out.push(n.choices[i].clone_choice()) }
+        return out
+    }
+    let out = Vec.with_capacity<DialogueChoice>(1u64)
+    out.push(DialogueChoice.simple("continue", n.label, n.next))
+    out
+}
+
+pub struct DialogueEntryOption {
+    pub node: str
+    pub when: Option<DialogueCond>
+}
+
+pub fn DialogueEntryOption.clone_opt(o: DialogueEntryOption) -> DialogueEntryOption {
+    DialogueEntryOption {
+        node: o.node.clone()
+        when: match o.when { .Some(w) => .Some(w.clone_cond()), .None => .None }
+    }
+}
+
+pub struct DialogueDef {
+    pub entries: Vec<DialogueEntryOption>
+    pub nodes: pe_codec.SortedMap<DialogueNode>
+}
+
+pub fn DialogueDef.clone_def(d: DialogueDef) -> DialogueDef {
+    let ents = Vec.with_capacity<DialogueEntryOption>(d.entries.len())
+    for i in 0u64..d.entries.len() { ents.push(d.entries[i].clone_opt()) }
+    let ns = pe_codec.SortedMap.with_capacity<DialogueNode>(d.nodes.len())
+    for i in 0u64..d.nodes.len() {
+        let k = match d.nodes.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if d.nodes.val_at_view(i) is .Some(v) { let _ = ns.insert(move k, v.clone_node()) }
+    }
+    DialogueDef { entries: move ents, nodes: move ns }
+}
+
+pub struct DialogueCatalog {
+    pub version: u32
+    pub flags: pe_codec.SortedMap<bool>
+    pub counters: pe_codec.SortedMap<i64>
+    pub locales: pe_codec.SortedMap<pe_codec.SortedMap<str>>
+    pub dialogues: pe_codec.SortedMap<DialogueDef>
+}
+
+pub fn DialogueCatalog.new() -> DialogueCatalog {
+    DialogueCatalog {
+        version: DLG_VERSION
+        flags: pe_codec.SortedMap.new<bool>()
+        counters: pe_codec.SortedMap.new<i64>()
+        locales: pe_codec.SortedMap.new<pe_codec.SortedMap<str>>()
+        dialogues: pe_codec.SortedMap.new<DialogueDef>()
+    }
+}
+
+pub fn DialogueCatalog.clone_cat(b: DialogueCatalog) -> DialogueCatalog {
+    let locs = pe_codec.SortedMap.with_capacity<pe_codec.SortedMap<str>>(b.locales.len())
+    for i in 0u64..b.locales.len() {
+        let k = match b.locales.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if b.locales.val_at_view(i) is .Some(m) { let _ = locs.insert(move k, map_clone_str(m)) }
+    }
+    let talks = pe_codec.SortedMap.with_capacity<DialogueDef>(b.dialogues.len())
+    for i in 0u64..b.dialogues.len() {
+        let k = match b.dialogues.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if b.dialogues.val_at_view(i) is .Some(d) { let _ = talks.insert(move k, d.clone_def()) }
+    }
+    DialogueCatalog {
+        version: b.version
+        flags: map_clone_bool(b.flags)
+        counters: map_clone_i64(b.counters)
+        locales: move locs
+        dialogues: move talks
+    }
+}
+
+@derive(Eq, Show)
+pub struct DialogueHistoryRow {
+    pub tick: u32
+    pub dialogue: str
+    pub node: str
+    pub choice: str
+    pub next: str
+}
+
+pub fn DialogueHistoryRow.clone_row(r: DialogueHistoryRow) -> DialogueHistoryRow {
+    DialogueHistoryRow {
+        tick: r.tick, dialogue: r.dialogue.clone(), node: r.node.clone(),
+        choice: r.choice.clone(), next: r.next.clone(),
+    }
+}
+
+pub struct DialogueState {
+    pub version: u32
+    pub dialogue: str
+    pub node: str
+    pub turn: u32
+    pub flags: pe_codec.SortedMap<bool>
+    pub counters: pe_codec.SortedMap<i64>
+    pub visits: pe_codec.SortedMap<pe_codec.SortedMap<i64>>
+    pub history: Vec<DialogueHistoryRow>
+}
+
+pub fn DialogueState.clone_state(s: DialogueState) -> DialogueState {
+    let vis = pe_codec.SortedMap.with_capacity<pe_codec.SortedMap<i64>>(s.visits.len())
+    for i in 0u64..s.visits.len() {
+        let k = match s.visits.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if s.visits.val_at_view(i) is .Some(m) { let _ = vis.insert(move k, map_clone_i64(m)) }
+    }
+    let hist = Vec.with_capacity<DialogueHistoryRow>(s.history.len())
+    for i in 0u64..s.history.len() { hist.push(s.history[i].clone_row()) }
+    DialogueState {
+        version: s.version
+        dialogue: s.dialogue.clone()
+        node: s.node.clone()
+        turn: s.turn
+        flags: map_clone_bool(s.flags)
+        counters: map_clone_i64(s.counters)
+        visits: move vis
+        history: move hist
+    }
+}
+
+/// Optional live inventory & quest bindings that a conversation reads and atomically mutates.
+pub struct DialogueInvBinding {
+    pub book: InventoryCatalog
+    pub state: InventoryState
+}
+
+pub struct DialogueQuestBinding {
+    pub book: QuestCatalog
+    pub state: QuestState
+}
+
+pub struct DialogueWorld {
+    pub tick: u32
+    pub inventory: Option<DialogueInvBinding>
+    pub quests: Option<DialogueQuestBinding>
+}
+
+pub fn DialogueWorld.empty(tick: u32) -> DialogueWorld {
+    DialogueWorld { tick, inventory: .None, quests: .None }
+}
+
+pub struct DialogueOpenReply {
+    pub dialogue: str
+    pub node: str
+    pub turn: u32
+    pub events: Vec<KitEvent>
+    pub rewards: Vec<QuestRewardPaid>
+}
+
+pub struct DialogueChooseReply {
+    pub turn: u32
+    pub dialogue: str
+    pub node: str
+    pub closed: bool
+    pub events: Vec<KitEvent>
+    pub rewards: Vec<QuestRewardPaid>
+}
+
+pub struct DialogueChoiceView {
+    pub id: str
+    pub key: str
+    pub label: str
+    pub enabled: bool
+    pub reason: str
+    pub detail: str
+}
+
+pub struct DialogueLineView {
+    pub dialogue: str
+    pub node: str
+    pub turn: u32
+    pub speaker: str
+    pub emotion: str
+    pub name: str
+    pub key: str
+    pub text: str
+    pub choices: Vec<DialogueChoiceView>
+}
+
+pub struct DialogueRestoreReply {
+    pub state: DialogueState
+    pub events: Vec<KitEvent>
+}

@@ -1,0 +1,589 @@
+/// One step of a run with its scripts, behaviors and plugins.
+namespace engine
+
+fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>,
+    mut plugin_handle: u64,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<(), str> {
+    if plugin_handle == 0u64 && !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.step()
+    }
+    if !(run.state.result is .None) {
+        return .Err("match_finished")
+    }
+    if run.template is .None { return run.step() }
+
+    if !compiled_vec.is_empty() {
+        compiled_vec[0u64].select_program(run.applied_programs)?
+        follow_project_run(mut run, hooks, mut compiled_vec)?
+    }
+    // Borrow after guest synchronization to avoid cloning the scene on every tick.
+    let .Some(proj) = run.template else { return run.step() }
+    let observation = run.profile.begin()
+    let next_tick = run.state.tick + 1u32
+    let cmds = run.inputs.at_tick(next_tick)
+
+    let saved_play = run.state.play.clone()
+    let saved_mod = run.module.snapshot_state_json()
+    let saved_tick = run.state.tick
+    let saved_orders = run.state.orders
+    let saved_result = run.state.result.clone()
+
+    // Read multi-plugin state from `external_native_states_json` (falling back to legacy internal slot).
+    let cur_states_json = run.state.play.external_native_states_json.clone()
+    let legacy_states = take_play_internal_state(mut run.state.play, WORLD_PLUGIN_STATES_KEY)
+    if cur_states_json.is_empty() && !legacy_states.is_empty() {
+        cur_states_json = move legacy_states
+    }
+    run.state.play.external_native_states_json = ""
+    let cur_compiled_save = take_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY)
+
+    let has_plugins = if plugin_handle != 0u64 {
+        true
+    } else {
+        match hooks {
+            .Some(h) => h.has_active(proj)
+            .None => false
+        }
+    }
+    let has_live = false
+    let has_own_water = false
+    let has_npc = false
+    let has_internal_dispatch = false
+    if has_plugins {
+        if hooks is .Some(h) {
+            if plugin_handle == 0u64 {
+                match h.call_open_session(proj, run.state.seed, run.state.play) {
+                    .Ok((opened, init_s)) => {
+                        if opened != 0u64 {
+                            plugin_handle = opened
+                            if !cur_states_json.is_empty() && run.state.tick > 0u32 {
+                                if h.call_restore_session(plugin_handle, cur_states_json, run.state.play) is .Err(why) {
+                                    h.call_close_session(plugin_handle)
+                                    plugin_handle = 0u64
+                                    restore_pre_step(mut run, move saved_play, saved_mod)
+                                    run.paused_error = .Some(why.clone())
+                                    return .Err(move why)
+                                }
+                            } else if cur_states_json.is_empty() {
+                                cur_states_json = move init_s
+                            }
+                        }
+                    }
+                    .Err(why) => {
+                        restore_pre_step(mut run, move saved_play, saved_mod)
+                        run.paused_error = .Some(why.clone())
+                        return .Err(move why)
+                    }
+                }
+            }
+            if plugin_handle != 0u64 {
+                has_live = true
+                has_internal_dispatch = true
+                has_own_water = match h.call_session_meta(plugin_handle, "has_own_water") {
+                    .Ok(ans) => ans == "true"
+                    .Err(_) => false
+                }
+                has_npc = match h.call_session_meta(plugin_handle, "has_npc") {
+                    .Ok(ans) => ans == "true"
+                    .Err(_) => false
+                }
+            } else {
+                if h.call_ask_query(proj, "", "__pe_internal__", "has_dispatch", "", 0u32, run.state.seed, run.state.play) is .Ok(ans) {
+                    has_internal_dispatch = ans == "true"
+                }
+                if cur_states_json.is_empty() {
+                    match h.call_start_project(proj, run.state.seed, run.state.play) {
+                        .Ok(init_s) => { cur_states_json = move init_s }
+                        .Err(why) => {
+                            restore_pre_step(mut run, move saved_play, saved_mod)
+                            run.paused_error = .Some(why.clone())
+                            return .Err(move why)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_compiled = project_uses_compiled_pe_frame(proj) && !compiled_vec.is_empty()
+    let script_src = match proj.scripts.get_view(proj.game.rules) {
+        .Some(raw) => raw.to_owned()
+        .None => ""
+    }
+    let is_still_script = !is_compiled && (script_src.is_empty() || world.script_keeps_its_state(script_src) || !is_lone_script(script_src))
+
+    // Apply any due level transition BEFORE scripts and physics (exact 1:1 with `Run.step()`).
+    let cancel_level = run.level_cancellation()
+    let level_switched = run.state.play.activate_pending_level(proj, next_tick, cancel_level)
+    // #if pe-vegetation
+    let plant_fitter: Option<world.PlantFitter> = if hooks is .Some(h) { h.plant_fitter } else { .None }
+    if level_switched && run.state.play.seed_hosted_contacts(plant_fitter) is .Err(why) {
+        return rollback_live_step(
+            mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+            hooks, if has_live { plugin_handle } else { 0u64 }, why,
+        )
+    }
+    // #endif pe-vegetation
+    if level_switched && has_live {
+        if hooks is .Some(h) {
+            if h.call_refresh_session(plugin_handle, run.state.play) is .Err(why) {
+                return rollback_live_step(
+                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                    hooks, plugin_handle, why,
+                )
+            }
+        }
+    }
+
+    // 1. Observe the same linked services for every program, including a still world.
+    observation.cut(if level_switched { "cpu.levelLoad" } else { "cpu.dispatch" })
+    let pre_sensed_npc = false
+    if has_plugins {
+        if hooks is .Some(h) {
+            if has_live {
+                if has_npc {
+                    match h.call_session_pre_script(plugin_handle, proj, next_tick, run.state.seed, run.state.play) {
+                        .Ok(frame_json) => {
+                            if !frame_json.is_empty() {
+                                run.state.play.runtime.npc_frame_json = move frame_json
+                                run.state.play.runtime.npc_world_json = ""
+                                pre_sensed_npc = true
+                            }
+                        }
+                        .Err(why) => {
+                            return rollback_live_step(
+                                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                hooks, plugin_handle, why,
+                            )
+                        }
+                    }
+                }
+            } else {
+                match h.call_pre_script(proj, cur_states_json, next_tick, run.state.seed, run.state.play) {
+                    .Ok((next_states, frame_json)) => {
+                        cur_states_json = move next_states
+                        if !frame_json.is_empty() {
+                            if has_internal_dispatch {
+                                run.state.play.runtime.npc_frame_json = move frame_json
+                                run.state.play.runtime.npc_world_json = ""
+                            } else {
+                                run.state.play.runtime.npc_world_json = move frame_json
+                                run.state.play.runtime.spots = pe_codec.SortedMap.new<str>()
+                            }
+                            pre_sensed_npc = true
+                        }
+                    }
+                    .Err(why) => {
+                        restore_pre_step(mut run, move saved_play, saved_mod)
+                        run.paused_error = .Some(why.clone())
+                        return .Err(move why)
+                    }
+                }
+            }
+        }
+    }
+
+    observation.cut("cpu.perception")
+    run.state.play.metrics = move observation
+    let finish_out: Option<world.MatchEnd> = .None
+    let script_npc_changes = ""
+    let script_queries = ""
+    let next_compiled_save = ""
+    let compiled_world_state = ""
+
+    let hooked_plugins = HookedPluginSet.new(
+        if has_plugins { hooks } else { .None },
+        if has_plugins && !has_live { .Some(proj.clone_project()) } else { .None },
+        cur_states_json,
+        run.state.seed,
+        pre_sensed_npc,
+        has_internal_dispatch,
+        if has_live { plugin_handle } else { 0u64 },
+        has_own_water,
+    )
+    let walk = world.WalkGround.none()
+
+    // Loaded guests and JSON games share the same pre and post-script
+    // phases. The saved world above also owns the rollback state of all plugins.
+    let step_events = Vec.new<world.SimEvent>()
+    let step_receipts = Vec.new<world.Receipt>()
+    if is_compiled {
+        if cur_compiled_save.is_empty() && !compiled_vec[0u64].is_private() {
+            match run.guest_opening(compiled_vec[0u64].initial_save) {
+                .Ok(opening) => cur_compiled_save = move opening
+                .Err(why) => {
+                    return rollback_live_step(
+                        mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                        hooks, if has_live { plugin_handle } else { 0u64 }, why,
+                    )
+                }
+            }
+        }
+        let prepared = match run.state.begin_guest_tick(cmds.view_of()) {
+            .Ok(frame) => move frame
+            .Err(why) => {
+                return rollback_live_step(
+                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                    hooks, if has_live { plugin_handle } else { 0u64 }, why,
+                )
+            }
+        }
+        if run.state.play.runtime.frozen("scripts") {
+            next_compiled_save = cur_compiled_save.clone()
+        } else {
+            // The desk stores its world in a typed slot for the duration of a script
+            // call. The host lends the concrete set, keeping its function table outside.
+            let provider = hooked_plugins.hooks ?? WorldPluginHooks.noop()
+            let step = provider.session_script_step
+            match step(
+                provider.filter_bits,
+                hooked_plugins.live_handle,
+                proj,
+                mut hooked_plugins.states_json,
+                mut compiled_vec[0u64],
+                cur_compiled_save,
+                next_tick,
+                run.state.player,
+                run.state.seed,
+                mut run.state.play,
+                mut prepared.events,
+                mut finish_out,
+            ) {
+                .Ok((ws, ns)) => {
+                    compiled_world_state = ws.clone()
+                    next_compiled_save = ns.clone()
+                    let _ = run.module.restore_state_json(compiled_world_state)
+                    script_npc_changes = run.state.play.runtime.npc_world_json.clone()
+                    script_queries = run.state.play.runtime.queries_json.clone()
+                    if run.state.play.runtime.npc_frame_json.is_empty() { run.state.play.runtime.npc_world_json = "" }
+                }
+                .Err(why) => {
+                    let failure = why.clone()
+                    return rollback_live_step(
+                        mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                        hooks, if has_live { plugin_handle } else { 0u64 }, failure,
+                    )
+                }
+            }
+        }
+        run.lend_walk(mut hooked_plugins.walk)
+        let guest_tick = run.state.finish_guest_tick(mut hooked_plugins, move prepared)
+        run.lend_walk(mut hooked_plugins.walk)
+        match guest_tick {
+            .Ok(step_out) => {
+                step_events = move step_out.events
+                step_receipts = move step_out.receipts
+            }
+            .Err(why) => {
+                return rollback_live_step(
+                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                    hooks, if has_live { plugin_handle } else { 0u64 }, why,
+                )
+            }
+        }
+    } else {
+        let vmod = if !is_still_script {
+            world.VenomScriptModule.for_script(script_src, proj.game.rules)
+        } else {
+            world.VenomScriptModule.for_script("", "")
+        }
+        vmod.load_behaviors(proj, script_src)
+        if vmod.restore_state_json(saved_mod) is .Err(e) {
+            return rollback_live_step(
+                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                hooks, if has_live { plugin_handle } else { 0u64 }, e.message(),
+            )
+        }
+        let has_beh = false
+        for ai in 0u64..run.state.play.sdk.actor_count() {
+            if run.state.play.sdk.actor(ai).active && !run.state.play.sdk.actor(ai).bindings.is_empty() {
+                has_beh = true
+                break
+            }
+        }
+        let step_mod = EngineStepModule {
+            proj: proj.clone_project()
+            inner: move vmod
+            prev_state_json: saved_mod.clone()
+            run_behaviors: has_beh
+            skip_script: false
+            captured_npc_changes: ""
+            captured_queries: ""
+        }
+        run.lend_walk(mut walk)
+        let script_tick = run.state.step_staged(cmds.view_of(), mut step_mod, mut hooked_plugins, mut walk, run.step_budget, .None)
+        run.lend_walk(mut walk)
+        match script_tick {
+            .Ok(step_out) => {
+                if run.module.restore_state_json(step_mod.snapshot_state_json()) is .Err(e) {
+                    return rollback_live_step(
+                        mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                        hooks, if has_live { plugin_handle } else { 0u64 }, e.message(),
+                    )
+                }
+                script_npc_changes = move step_mod.captured_npc_changes
+                script_queries = move step_mod.captured_queries
+                step_events = move step_out.events
+                step_receipts = move step_out.receipts
+            }
+            .Err(why) => {
+                return rollback_live_step(
+                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                    hooks, if has_live { plugin_handle } else { 0u64 }, why,
+                )
+            }
+        }
+    }
+
+    if !has_live {
+        cur_states_json = move hooked_plugins.states_json
+    }
+
+    if is_compiled && !compiled_world_state.is_empty() {
+        let _ = run.module.restore_state_json(compiled_world_state)
+    }
+
+    // 3. Post-physics cell streaming and floating-origin shift.
+    if run.state.play.runtime.levels is .Some(lv) && lv.stream is .Some(_) {
+        let shift_before = lv.frame_shift
+        if run.state.play.stream_and_record(proj, next_tick, mut step_events) is .Err(why) {
+            return rollback_live_step(
+                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                hooks, if has_live { plugin_handle } else { 0u64 }, why,
+            )
+        }
+        // #if pe-vegetation
+        if run.state.play.seed_hosted_contacts(plant_fitter) is .Err(why) {
+            return rollback_live_step(
+                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                hooks, if has_live { plugin_handle } else { 0u64 }, why,
+            )
+        }
+        // #endif pe-vegetation
+        if has_plugins {
+            if run.state.play.runtime.levels is .Some(lv_after) {
+                let d0 = (lv_after.frame_shift[0u64] - shift_before[0u64]).to_f32()
+                let d1 = (lv_after.frame_shift[1u64] - shift_before[1u64]).to_f32()
+                let d2 = (lv_after.frame_shift[2u64] - shift_before[2u64]).to_f32()
+                if d0 != 0.0f32 || d1 != 0.0f32 || d2 != 0.0f32 {
+                    if hooks is .Some(h) {
+                        if has_live {
+                            if h.call_session_shift(plugin_handle, [-d0, -d1, -d2]) is .Err(why) {
+                                return rollback_live_step(
+                                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                    hooks, plugin_handle, why,
+                                )
+                            }
+                        } else {
+                            match h.call_shift_all(proj, cur_states_json, run.state.seed, [-d0, -d1, -d2]) {
+                                .Ok(shifted) => { cur_states_json = move shifted }
+                                .Err(why) => {
+                                    return rollback_live_step(
+                                        mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                        hooks, 0u64, why,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A plugin can return an independent Arcade value. Retain the
+    // completed proposal until those final consumers have succeeded.
+    let observed = std.mem.replace(mut run.state.play.metrics,world.RuntimeMetrics.empty())
+    // 4. Score deferred spatial queries after physics. The linked commit
+    // has already run before actor edits. Legacy post hooks still own both.
+    if has_plugins {
+        if hooks is .Some(h) {
+            if has_live {
+                if has_npc && script_queries.contains("\"spots\"") {
+                    let arg_jb = JsonOut.with_capacity(256u64)
+                    arg_jb.push_raw("{\"preSensed\":")
+                    arg_jb.push_bool(false)
+                    arg_jb.push_raw(",\"npcChanges\":")
+                    arg_jb.push_str(script_npc_changes)
+                    arg_jb.push_raw(",\"queries\":")
+                    arg_jb.push_str(script_queries)
+                    arg_jb.push_byte(125u8)
+                    match h.call_session_command(
+                        plugin_handle, "__pe_internal__", "npc_finish", arg_jb.into_str(),
+                        next_tick, run.state.seed, run.state.play,
+                    ) {
+                        .Ok(out) => {
+                            run.state.play = move out.play
+                            run.state.play.hits_json = merge_hits_json(run.state.play.hits_json, out.extra_json)
+                        }
+                        .Err(why) => {
+                            return rollback_live_step(
+                                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                hooks, plugin_handle, why,
+                            )
+                        }
+                    }
+                }
+                match h.call_session_meta(plugin_handle, "states_json") {
+                    .Ok(encoded) => { cur_states_json = move encoded }
+                    .Err(why) => {
+                        return rollback_live_step(
+                            mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                            hooks, plugin_handle, why,
+                        )
+                    }
+                }
+            } else if has_internal_dispatch {
+                if script_queries.contains("\"spots\"") {
+                    let arg_jb = JsonOut.with_capacity(256u64)
+                    arg_jb.push_raw("{\"preSensed\":")
+                    arg_jb.push_bool(false)
+                    arg_jb.push_raw(",\"npcChanges\":")
+                    arg_jb.push_str(script_npc_changes)
+                    arg_jb.push_raw(",\"queries\":")
+                    arg_jb.push_str(script_queries)
+                    arg_jb.push_byte(125u8)
+                    match h.call_tell_command(
+                        proj, cur_states_json, "__pe_internal__", "npc_finish", arg_jb.into_str(),
+                        next_tick, run.state.seed, run.state.play,
+                    ) {
+                        .Ok(out) => {
+                            cur_states_json = move out.states_json
+                            run.state.play = move out.play
+                            run.state.play.hits_json = merge_hits_json(run.state.play.hits_json, out.extra_json)
+                        }
+                        .Err(why) => {
+                            return rollback_live_step(
+                                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                hooks, 0u64, why,
+                            )
+                        }
+                    }
+                }
+            } else {
+                match h.call_post_physics(
+                    proj,
+                    cur_states_json,
+                    next_tick,
+                    run.state.seed,
+                    script_npc_changes,
+                    script_queries,
+                    pre_sensed_npc,
+                    run.state.play,
+                ) {
+                    .Ok(out) => {
+                        cur_states_json = move out.states_json
+                        run.state.play = move out.play
+                        run.state.play.hits_json = merge_hits_json(run.state.play.hits_json, out.extra_json)
+                    }
+                    .Err(why) => {
+                        return rollback_live_step(
+                            mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                            hooks, 0u64, why,
+                        )
+                    }
+                }
+            }
+        }
+        run.state.play.external_native_states_json = move cur_states_json
+    }
+
+    if is_compiled {
+        put_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY, next_compiled_save)
+        run.state.guest_mark = compiled_vec[0u64].marks.now
+    }
+
+    if finish_out is .Some(me) {
+        run.state.result = .Some(move me)
+    }
+
+    observed.stamp(5u64)
+    // 5. Commit events, receipts, horizon, and periodic checkpoint cache (1:1 with `Run.step()`).
+    run.paused_error = .None
+    for ei in 0u64..step_events.len() {
+        let ev = step_events[ei]
+        run.events.push(world.SimEvent.new(ev.tick, ev.kind, ev.detail))
+    }
+
+    for ri in 0u64..step_receipts.len() {
+        let rc = step_receipts[ri]
+        run.receipts.push(world.Receipt {
+            tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone(),
+        })
+    }
+    if run.state.tick > run.horizon { run.horizon = run.state.tick }
+    let keep_seeks = if run.template is .Some(own) { own.game.cache_seeks ?? true } else { true }
+    if run.state.tick % 60u32 == 0u32 && keep_seeks {
+        let has_snap = false
+        for ci in 0u64..run.cache.len() {
+            if run.cache[ci].tick() == run.state.tick {
+                run.cache[ci] = run.cache_point()
+                has_snap = true
+                break
+            }
+        }
+        if !has_snap { run.cache.push(run.cache_point()) }
+    }
+    run.profile.finish(next_tick,mut observed)
+    if !run.program_epochs.is_empty() || !run.interventions.is_empty() {
+        let previous = run.applied_programs
+        run.cross_program()?
+        if previous != run.applied_programs && plugin_handle != 0u64 && hooks is .Some(provider) {
+            provider.call_restore_session(plugin_handle, run.state.play.external_native_states_json, run.state.play)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn restore_pre_step<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    move saved_play: world.Arcade,
+    saved_mod: str,
+) {
+    run.state.play = move saved_play
+    let _ = run.module.restore_state_json(saved_mod)
+}
+
+priv fn step_project_behaviors(proj: world.Project, tick: u32, mut play: world.Arcade) -> Result<(), str> {
+    let beh_scripts = pe_codec.SortedMap.new<str>()
+    let beh_subscribe = pe_codec.SortedMap.new<Vec<str>>()
+    if proj.game.play is .Some(gp) && gp.sdk_json is .Some(sdk_text) {
+        let sdk_v = std.json.Value.parse(sdk_text) catch { _ => empty_object() }
+        if sdk_v.get_view("behaviors") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let bname = keys[i].clone()
+                let sc = j_opt_str(values[i], "script") ?? bname.clone()
+                let _ = beh_scripts.insert(bname.clone(), move sc)
+                let subs = Vec.new<str>()
+                if values[i].get_view("subscribe") is .Some(.List { items }) {
+                    for si in 0u64..items.len() {
+                        if items[si].as_str() is .Some(topic) { subs.push(topic) }
+                    }
+                }
+                let _ = beh_subscribe.insert(move bname, move subs)
+            }
+        }
+    }
+    let na = play.sdk.actor_count()
+    for ai in 0u64..na {
+        if !play.sdk.actor(ai).active { continue }
+        let nb = play.sdk.actor(ai).bindings.len()
+        for bi in 0u64..nb {
+            let mod_name = {
+                let actor = play.sdk.actor(ai)
+                actor.bindings[bi].module.clone()
+            }
+            let script_id = beh_scripts.get_cloned(mod_name) ?? mod_name.clone()
+            if proj.scripts.get_view(script_id) is .Some(src_view) {
+                let src = src_view.to_owned()
+                if src.contains("pub fn on_tick(") {
+                    step_pe_frame_on_tick(proj, mod_name, src, tick, ai, bi, beh_subscribe, mut play)?
+                }
+            }
+        }
+    }
+    .Ok(())
+}

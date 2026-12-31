@@ -1,0 +1,269 @@
+/// Lights, views and buffers for a picture of a fluid.
+namespace pe_player_desktop
+
+// ============================================================================
+// 4. `GpuFluidPainter`: Real WGSL Raymarching & Multiple Scattering (`draw.rs`)
+// ============================================================================
+
+@derive(Copy)
+priv struct GpuStageLight {
+    sun: pe_math.Vec3
+    sunlight: pe_math.Vec3
+    zenith: pe_math.Vec3
+    horizon: pe_math.Vec3
+    fire: f32
+    back: f32
+}
+
+priv fn gpu_stage_light(st: pe_fluid_studio.Stage) -> GpuStageLight {
+    match st {
+        .Day => GpuStageLight {
+            sun: pe_math.Vec3.new(0.8f32, 0.65f32, 0.05f32)
+            sunlight: pe_math.Vec3.new(4.2f32, 3.9f32, 3.45f32)
+            zenith: pe_math.Vec3.new(0.04f32, 0.08f32, 0.18f32)
+            horizon: pe_math.Vec3.new(0.11f32, 0.15f32, 0.2f32)
+            fire: 1.6f32
+            back: 0.8f32
+        }
+        .Dusk => GpuStageLight {
+            sun: pe_math.Vec3.new(0.8f32, 0.35f32, 0.3f32)
+            sunlight: pe_math.Vec3.new(0.3f32, 0.24f32, 0.2f32)
+            zenith: pe_math.Vec3.new(0.018f32, 0.026f32, 0.05f32)
+            horizon: pe_math.Vec3.new(0.07f32, 0.066f32, 0.075f32)
+            fire: 3.0f32
+            back: 0.6f32
+        }
+        .Night => GpuStageLight {
+            sun: pe_math.Vec3.new(-0.4f32, 0.8f32, 0.4f32)
+            sunlight: pe_math.Vec3.new(0.02f32, 0.025f32, 0.035f32)
+            zenith: pe_math.Vec3.new(0.002f32, 0.003f32, 0.007f32)
+            horizon: pe_math.Vec3.new(0.007f32, 0.008f32, 0.012f32)
+            fire: 3.0f32
+            back: 1.0f32
+        }
+    }
+}
+
+priv fn gpu_soft_rounds(deep: f32) -> u64 {
+    let r = std.f32.ceil(deep * 0.5f32 * deep * 0.5f32).to_u64()
+    if r < 2u64 { 2u64 } else if r > 24u64 { 24u64 } else { r }
+}
+
+priv struct GpuPaintView {
+    eye: [f32; 4]
+    right: [f32; 4]
+    up: [f32; 4]
+    ahead: [f32; 4]
+    low: [f32; 4]
+    size: [i32; 4]
+    range_low: [f32; 4]
+    range_high: [f32; 4]
+    sun: [f32; 4]
+    sunlight: [f32; 4]
+    zenith: [f32; 4]
+    horizon: [f32; 4]
+    smoke: [f32; 4]
+    fire: [f32; 4]
+    frame: [u32; 4]
+    lines: [f32; 4]
+    sky: [f32; 4]
+    back: [f32; 4]
+    detail: [f32; 4]
+    turns: [f32; 4]
+    flames: [f32; 4]
+}
+
+priv fn pack_gpu_paint_view(v: GpuPaintView) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(336u64)
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.eye[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.right[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.up[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.ahead[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.low[k]) }
+    for k in 0u64..4u64 { fluid_push_i32_le(mut out, v.size[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.range_low[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.range_high[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.sun[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.sunlight[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.zenith[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.horizon[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.smoke[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.fire[k]) }
+    for k in 0u64..4u64 { fluid_push_u32_le(mut out, v.frame[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.lines[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.sky[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.back[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.detail[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.turns[k]) }
+    for k in 0u64..4u64 { fluid_push_f32_le(mut out, v.flames[k]) }
+    out
+}
+
+priv fn pack_gpu_lamps(lamps: [pe_fluid_studio.LampGpu]) -> Vec<u8> {
+    let n = if lamps.len() > 0u64 { lamps.len() } else { 1u64 }
+    let out = Vec.with_capacity<u8>(n * 32u64)
+    if lamps.is_empty() {
+        for _ in 0u64..8u64 { fluid_push_f32_le(mut out, 0.0f32) }
+        return out
+    }
+    for i in 0u64..lamps.len() {
+        let a = std.simd.f32x4.to_array(lamps[i].at)
+        let p = std.simd.f32x4.to_array(lamps[i].power)
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, a[k]) }
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, p[k]) }
+    }
+    out
+}
+
+priv struct GpuPaintScene {
+    table: FluidBuf
+    most: FluidBuf
+    gas: FluidBuf
+    draw_items: FluidBuf
+    shade: FluidBuf
+    around: FluidBuf
+    bent: FluidBuf
+    body: FluidBuf
+    bumps: FluidBuf
+    view: GpuPaintView
+    tops: [f32; 10]
+    heat: f32
+}
+
+fn GpuPaintScene.destroy(sc: GpuPaintScene, mut gpu: FluidGpu) {
+    gpu.destroy_buffer(sc.table)
+    gpu.destroy_buffer(sc.most)
+    gpu.destroy_buffer(sc.gas)
+    gpu.destroy_buffer(sc.draw_items)
+    gpu.destroy_buffer(sc.shade)
+    gpu.destroy_buffer(sc.around)
+    gpu.destroy_buffer(sc.bent)
+    gpu.destroy_buffer(sc.body)
+    gpu.destroy_buffer(sc.bumps)
+}
+
+priv struct GpuFluidPainter {
+    sun_depth: FluidKernel
+    gather: FluidKernel
+    even: FluidKernel
+    fill: FluidKernel
+    soften: FluidKernel
+    bend_k: FluidKernel
+    sharp: FluidKernel
+    draw_k: FluidKernel
+    bumps_cpu: Vec<f32>
+    bodies: Vec<[f32; 4]>
+}
+
+fn GpuFluidPainter.new(mut gpu: FluidGpu) -> Result<GpuFluidPainter, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let k = |mut g: FluidGpu, name: str, entry: str, uses: str| -> FluidKernel {
+        g.compile_kernel(name, pe_fluid_studio.paint_kernel_wgsl(entry), entry, uses)
+    }
+    let out = GpuFluidPainter {
+        sun_depth: k(mut gpu, "sun depth", "sun_depth", "urrrrwrwr")
+        gather: k(mut gpu, "gather", "gather", "urrrrwrwr")
+        even: k(mut gpu, "even", "even", "urrrrw")
+        fill: k(mut gpu, "fill", "fill", "urrrrrwrw")
+        soften: k(mut gpu, "soften", "soften", "urrrrrwrw")
+        bend_k: k(mut gpu, "bend", "bend", "urrrrrwrw")
+        sharp: k(mut gpu, "sharp", "sharp", "urrrrrw")
+        draw_k: k(mut gpu, "draw", "draw", "urrrrrrrwrr")
+        bumps_cpu: Vec.new<f32>()
+        bodies: pe_fluid_studio.black_body_table()
+    }
+    gpu.check()?
+    .Ok(move out)
+}
+
+fn GpuFluidPainter.destroy(p: GpuFluidPainter, mut gpu: FluidGpu) {
+    gpu.destroy_kernel(p.sun_depth)
+    gpu.destroy_kernel(p.gather)
+    gpu.destroy_kernel(p.even)
+    gpu.destroy_kernel(p.fill)
+    gpu.destroy_kernel(p.soften)
+    gpu.destroy_kernel(p.bend_k)
+    gpu.destroy_kernel(p.sharp)
+    gpu.destroy_kernel(p.draw_k)
+}
+
+priv fn paint_collider_things(doc: pe_fluid_studio.Doc, v: pe_fluid_studio.Volume) -> Result<(Vec<GpuThing>, Vec<[u32; 4]>), str> {
+    let fields = Vec.new<pe_fluid_studio.MeshField>()
+    let out = Vec.new<GpuThing>()
+    for ci in 0u64..doc.colliders.len() {
+        let c = doc.colliders[ci]
+        let (kind, size) = match c.body.shape {
+            .Sphere { radius } => (0.0f32, [radius, 0.0f32, 0.0f32, 0.0f32])
+            .Box { size: sz } => (1.0f32, [sz[0u64], sz[1u64], sz[2u64], 0.0f32])
+            .Capsule { radius, height } => (2.0f32, [radius, height, 0.0f32, 0.0f32])
+            .Ring { radius, thick } => (3.0f32, [radius, thick, 0.0f32, 0.0f32])
+            .Cone { radius, top, height } => (4.0f32, [radius, top, height, 0.0f32])
+            .Model(m) => {
+                let .Some(solid) = m.solid else { return .Err("a model was not loaded") }
+                let (at, spd) = c.body.place(v.time)
+                let stand = pe_fluid_studio.MeshStand {
+                    solid: solid.clone_sm()
+                    time: v.time * m.pace
+                    pace: m.pace
+                    scale: pe_math.Vec3.from_array(m.scale)
+                    turn: c.body.rotation()
+                    at: at.sub(pe_math.Vec3.from_array(v.origin))
+                    speed: spd
+                    cell: v.cell
+                }
+                let fld = pe_fluid_studio.MeshField.new(stand, 3.0f32, false)?
+                let idx = fields.len()
+                fields.push(move fld)
+                let grown = if m.thick() < 2.0f32 * v.cell { 0.75f32 * v.cell } else { 0.0f32 }
+                (5.0f32, [(2u64 * idx).to_f32(), grown, v.cell, 0.0f32])
+            }
+        }
+        let (at, _) = c.body.place(v.time)
+        let conj = c.body.rotation().conjugate()
+        let row = GpuThing.zero()
+        row.at = [at.x, at.y, at.z, kind]
+        row.size = size
+        row.turn = [conj.x, conj.y, conj.z, conj.w]
+        row.speed = [v.origin[0u64], v.origin[1u64], v.origin[2u64], 0.0f32]
+        out.push(move row)
+    }
+    if out.is_empty() { out.push(GpuThing.zero()) }
+    .Ok((move out, pe_fluid_studio.pack_model_fields(fields.view_of())))
+}
+
+fn GpuFluidPainter.run_bend(
+    p: GpuFluidPainter,
+    mut gpu: FluidGpu,
+    sc: GpuPaintScene,
+    list_buf: FluidBuf,
+    drift: [[[pe_math.Half; 4]; 2]],
+    gx: u32,
+    gy: u32,
+) needs { pe.ffi.wgpu.WgpuRaw } {
+    let set_b = pack_gpu_paint_view(sc.view)
+    let set_buf = gpu.uniform_bytes(set_b.view_of())
+    let half_sz = drift.len() * 4u64
+    let full0 = gpu.buffer("full", half_sz)
+    let full1 = gpu.buffer("full, softer", half_sz)
+    let drift_b = fluid_pack_drift_pairs(drift)
+    let drift_buf = gpu.filled_bytes("drift", drift_b.view_of())
+    let rounds = gpu_soft_rounds(sc.view.detail[1u64])
+
+    // fill -> rounds x soften -> bend (swapping full0 <-> full1 after each)
+    let b0: [FluidBuf; 9] = [set_buf, sc.table, sc.most, sc.gas, list_buf, full0, full1, drift_buf, sc.bent]
+    gpu.dispatch(p.fill, b0, gx, gy, 1u32)
+    let tmp = full0; full0 = full1; full1 = tmp
+    for _ in 0u64..rounds {
+        let bs: [FluidBuf; 9] = [set_buf, sc.table, sc.most, sc.gas, list_buf, full0, full1, drift_buf, sc.bent]
+        gpu.dispatch(p.soften, bs, gx, gy, 1u32)
+        let t2 = full0; full0 = full1; full1 = t2
+    }
+    let bb: [FluidBuf; 9] = [set_buf, sc.table, sc.most, sc.gas, list_buf, full0, full1, drift_buf, sc.bent]
+    gpu.dispatch(p.bend_k, bb, gx, gy, 1u32)
+    gpu.submit_work()
+
+    gpu.destroy_buffer(set_buf)
+    gpu.destroy_buffer(full0)
+    gpu.destroy_buffer(full1)
+    gpu.destroy_buffer(drift_buf)
+}

@@ -1,0 +1,556 @@
+/// Runs a preview worker once, with its files, frames and sound.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Direct Subprocess Preview Worker & `--project --screenshot` Execution
+// ---------------------------------------------------------------------------
+
+/// The fault for a worker without an answer. `code` and `unborn` are for one that can't be started.
+priv fn lost_worker(lost: WorkerLost, backend: PreviewBackend, code: str, unborn: str) -> EngineFault {
+    match lost {
+        .NotStarted => EngineFault.new(code, unborn)
+        .Ended { fault } => EngineFault.new(fault.code, explain_preview_error(fault.message, backend))
+    }
+}
+
+/// Spawns `player_bin --preview-worker <worker_dir> --headless --frames <N> ...`,
+/// exchanges `<worker_dir>/preview_request.json` and `<worker_dir>/preview_report.json`, and returns
+/// the parsed `PreviewResponse` with live rendered readback & shapes BLAKE3 digests.
+pub fn invoke_preview_worker(
+    player_bin: str,
+    req: PreviewRequest,
+    patience: PreviewWorkerPatience,
+) -> Result<PreviewResponse, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !is_regular_file(player_bin) {
+        return .Err(EngineFault.new("missing_player", "native preview player binary not found at '${player_bin}'"))
+    }
+    if (try std.sys.Fs.make_dir_all(req.worker_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating preview worker directory '${req.worker_dir}'"))
+    }
+    let req_path = "${req.worker_dir}/preview_request.json"
+    if (try std.sys.Fs.write(req_path, std.bytes.of_str(req.to_json()))).is_err() {
+        return .Err(EngineFault.new("io_error", "failed writing '${req_path}'"))
+    }
+
+    let cmd = std.sys.command(player_bin)
+    let argv = build_preview_worker_argv(req)
+    for i in 0u64..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+
+    let out = match run_worker(cmd, patience) {
+        .Ok(out) => move out
+        .Err(lost) => return .Err(lost_worker(lost, .Native, "preview_worker_spawn", "failed spawning '${player_bin}'"))
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 {
+                let raw_msg = quote_worker(out.stderr,.Some(out.status),worker_hidden()).trim()
+                return .Err(EngineFault.new("preview_worker_failed", explain_preview_error(raw_msg, .Native)))
+            }
+        }
+        _ => return .Err(EngineFault.new("preview_worker_failed", "preview worker terminated abnormally.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}"))
+    }
+
+    let report_path = "${req.worker_dir}/preview_report.json"
+    let report_raw = std.sys.Fs.read_text(report_path) catch {
+        _ => return .Err(EngineFault.new("preview_worker_failed", "missing '${report_path}' after worker exit"))
+    }
+    let rv = parse_json_obj(report_raw)?
+    if j_opt_str(rv, "error") is .Some(werr) {
+        return .Err(EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${werr}", .Native)))
+    }
+    let mode = match j_opt_str(rv, "mode") { .Some(s) => s, .None => "preview-worker" }
+    let frames = (j_opt_u64(rv, "frames", req.frames.to_u64())?).to_u32()
+    let draws = (j_opt_u64(rv, "draws", 0u64)?).to_u32()
+    let dispatches = (j_opt_u64(rv, "dispatches", 0u64)?).to_u32()
+    let readback = match j_opt_str(rv, "readbackBlake3") {
+        .Some(s) => s
+        .None => match j_opt_str(rv, "metalRenderBlake3") { .Some(m) => m, .None => "" }
+    }
+    let shapes = match j_opt_str(rv, "artShapesBlake3") {
+        .Some(s) => s
+        .None => match j_opt_str(rv, "shapesBlake3") { .Some(s2) => s2, .None => "" }
+    }
+    if readback.len() == 0u64 || frames == 0u32 {
+        return .Err(EngineFault.new("preview_worker_failed", "preview report missing readback digest or rendered zero frames"))
+    }
+    .Ok(PreviewResponse {
+        id: req.id.clone()
+        mode
+        ok: true
+        frames_rendered: frames
+        draw_calls: draws
+        compute_dispatches: dispatches
+        readback_blake3: readback
+        shapes_blake3: shapes
+        error: .None
+    })
+}
+
+/// Core capture dispatcher with explicit player path (testable without depending on global PATH/binary).
+/// Refuses honestly with exact `origin/main` errors when no player binary is available — never returns
+/// a fake `ok: true` with `0` frames!
+pub fn execute_preview_capture_with_player(
+    local_player_bin: Option<str>,
+    req: PreviewRequest,
+    backend_req: PreviewBackendRequest,
+) -> Result<PreviewResponse, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let resolved = resolve_preview_backend(backend_req, local_player_bin)?
+    match resolved.backend {
+        .Native => match resolved.player_bin {
+            .Some(bin) => invoke_preview_worker(bin, req, PreviewWorkerPatience.once())
+            .None => .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+        }
+        .Browser => {
+            if resolved.fallback_reason is .Some(_) {
+                return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+            }
+            .Err(EngineFault.new("browser_preview_unavailable", BROWSER_PREVIEW_UNAVAILABLE_MSG))
+        }
+    }
+}
+
+/// Resolves the preview backend and executes a live native preview worker capture when available.
+/// Refuses honestly when no desktop player binary is present (zero fake `ok: true` fallbacks).
+pub fn execute_preview_capture(
+    repo_root: str,
+    req: PreviewRequest,
+    backend_req: PreviewBackendRequest,
+) -> Result<PreviewResponse, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    execute_preview_capture_with_player(discover_native_player_bin(repo_root), req, backend_req)
+}
+
+/// Runs `player_bin --project <project_dir> --screenshot <out_png_path> --width <W> --height <H>`
+/// to render a real PNG of the project's scene on the GPU, validating the PNG magic header and
+/// `IHDR` dimensions and collecting any missing-feature diagnostics emitted on stderr.
+/// A player that was built from other sources than this engine is refused.
+pub fn capture_project_screenshot(
+    player_bin: str,
+    project_dir: str,
+    out_png_path: str,
+    width: u32,
+    height: u32,
+    profile: str,
+    graphics_memory_mib: Option<u32>,
+    patience: PreviewWorkerPatience,
+    own_sources: str = world.player_sources(),
+) -> Result<(Vec<u8>, Vec<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !is_regular_file(player_bin) {
+        return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+    }
+    if rsplit_once_byte(out_png_path, 47u8) is .Some((par, _)) && par.len() > 0u64 {
+        if (try std.sys.Fs.make_dir_all(par)).is_err() {
+            return .Err(EngineFault.new("io_error", "failed creating screenshot directory '${par}'"))
+        }
+    }
+    let _ = try std.sys.Fs.remove(out_png_path)
+
+    let cmd = std.sys.command(player_bin)
+    std.sys.arg(mut cmd, "--project")
+    std.sys.arg(mut cmd, project_dir)
+    std.sys.arg(mut cmd, "--screenshot")
+    std.sys.arg(mut cmd, out_png_path)
+    std.sys.arg(mut cmd, "--width")
+    std.sys.arg(mut cmd, "${width}")
+    std.sys.arg(mut cmd, "--height")
+    std.sys.arg(mut cmd, "${height}")
+    std.sys.arg(mut cmd, "--profile")
+    std.sys.arg(mut cmd, profile)
+    if graphics_memory_mib is .Some(mb) {
+        std.sys.arg(mut cmd, "--graphics-memory")
+        std.sys.arg(mut cmd, "${mb}")
+    }
+
+    let out = match run_worker(cmd, patience) {
+        .Ok(out) => move out
+        .Err(lost) => return .Err(lost_worker(lost, .Native, "preview_worker_spawn", "Could not launch native preview worker. Check ${player_bin}"))
+    }
+
+    let diags = Vec.new<str>()
+    let err_lines = out.stderr.split("\n")
+    for i in 0u64..err_lines.len() {
+        let ln = err_lines[i].trim()
+        if ln.len() > 0u64 { diags.push(ln) }
+    }
+
+    let said = said_player_sources(out.stdout)
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 {
+                let raw_msg = quote_worker(out.stderr,.Some(out.status),worker_hidden()).trim()
+                let fault = EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${raw_msg}", .Native))
+                return .Err(failed_player(player_bin, said, fault, own_sources))
+            }
+        }
+        _ => {
+            let fault = EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally while rendering project.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}")
+            return .Err(failed_player(player_bin, said, fault, own_sources))
+        }
+    }
+    if other_player(player_bin, said, own_sources) is .Some(fault) { return .Err(fault) }
+
+    let png_bytes = std.sys.Fs.read(out_png_path) catch {
+        std.sys.IoError { .. } => {
+            return .Err(EngineFault.new("preview_failed", "preview worker exited 0 but did not write '${out_png_path}'"))
+        }
+    }
+    let .Some((pw, ph)) = read_png_dimensions(png_bytes.view_of()) else {
+        return .Err(EngineFault.new("preview_failed", "preview worker wrote an invalid PNG at '${out_png_path}'"))
+    }
+    if pw != width || ph != height {
+        return .Err(EngineFault.new(
+            "preview_failed",
+            "the preview has another size than was asked for (${pw}x${ph} vs ${width}x${height})",
+        ))
+    }
+    .Ok((move png_bytes, move diags))
+}
+
+/// Recursively copies a directory tree if present without overwriting existing staged files.
+priv fn copy_tree_if_present(src: str, dst: str, depth: u32) needs { std.sys.Fs } {
+    if depth >= 8u32 { return }
+    let entries = std.sys.Fs.list(src) catch { _ => return }
+    if entries.is_empty() { return }
+    if (try std.sys.Fs.make_dir_all(dst)).is_err() { return }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let s = "${src}/${name}"
+        let d = "${dst}/${name}"
+        if entries[i].kind is std.sys.FileKind.Dir {
+            copy_tree_if_present(s, d, depth + 1u32)
+            continue
+        }
+        if !(entries[i].kind is std.sys.FileKind.File) { continue }
+        if (std.sys.Fs.exists(d) catch { _ => false }) { continue }
+        if (try std.sys.Fs.read(s)) is .Ok(raw) {
+            let _ = try std.sys.Fs.write(d, raw)
+        }
+    }
+}
+
+/// Copies a project's binary asset blobs, imported asset sources/models, UI assets, and baked
+/// lightmaps from `source_root` into `stage_dir` so `--preview-worker` / `--project` rendering
+/// resolves every imported texture, model, sky, UI font/image, and lightmap for any revision.
+priv fn stage_project_blobs_if_present(source_root: str, stage_dir: str) needs { std.sys.Fs } {
+    copy_tree_if_present("${source_root}/.engine/blobs", "${stage_dir}/.engine/blobs", 0u32)
+    copy_tree_if_present("${source_root}/.engine/light", "${stage_dir}/.engine/light", 0u32)
+    copy_tree_if_present("${source_root}/assets", "${stage_dir}/assets", 0u32)
+    copy_tree_if_present("${source_root}/ui", "${stage_dir}/ui", 0u32)
+}
+
+/// Canonical public pass name matching `origin/main` `crates/engine/src/preview/frame.rs::public`.
+pub fn public_pass_name(name: str) -> str {
+    if name == "ids" { return "objectIds" }
+    if name == "shadow" { return "shadows" }
+    name.clone()
+}
+
+/// Validates a `render.export` destination folder name (`origin/main` `frame.rs::export` 1:1).
+pub fn validate_export_leaf(path: str) -> Result<str, EngineFault> {
+    let pb: [u8] = path
+    let leaf = if path.starts_with("./") {
+        std.text.from_utf8_lossy(pb[2u64..pb.len()])
+    } else {
+        path.clone()
+    }
+    let lb: [u8] = leaf
+    if lb.len() == 0u64 || lb.len() > 80u64 {
+        return .Err(EngineFault.new("invalid_request", "use a single directory name such as ./diagnostics"))
+    }
+    for i in 0u64..lb.len() {
+        let c = lb[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8
+            || c == 95u8
+        if !ok {
+            return .Err(EngineFault.new("invalid_request", "use a single directory name such as ./diagnostics"))
+        }
+    }
+    .Ok(leaf)
+}
+
+/// Runs `player_bin --preview-worker <work_base> --headless --width <W> --height <H>`, passing
+/// `<work_base>/preview_request.json` and reading `<work_base>/preview_response.json`.
+/// An unresolved shipping hint can use its sibling authoring build. A
+/// player already selected by local_preview_player must run as chosen.
+/// Returns `.Ok(.None)` if the binary exited 0 without writing `preview_response.json` (shipping player).
+/// A player that was built from other sources than this engine is refused.
+fn run_authoring_preview_worker(
+    player_bin: str,
+    work_base: str,
+    width: u32,
+    height: u32,
+    graphics_memory_mib: Option<u32>,
+    req_json: str,
+    patience: PreviewWorkerPatience,
+    shipping_hint: bool = false,
+    own_sources: str = world.player_sources(),
+) -> Result<(Option<std.json.Value>, Vec<str>), EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let eff_bin = if shipping_hint && path_looks_like_shipping_player(player_bin) {
+        discover_authoring_player_bin(".", player_bin) ?? player_bin.clone()
+    } else {
+        player_bin.clone()
+    }
+    if !is_regular_file(eff_bin) {
+        return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+    }
+    if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating preview worker directory '${work_base}'"))
+    }
+    let req_path = "${work_base}/preview_request.json"
+    let resp_path = "${work_base}/preview_response.json"
+    let _ = try std.sys.Fs.remove(resp_path)
+    if (try std.sys.Fs.write(req_path, std.bytes.of_str(req_json))).is_err() {
+        return .Err(EngineFault.new("io_error", "failed writing '${req_path}'"))
+    }
+
+    let attempt_bin = eff_bin.clone()
+    let retried_auth = false
+    let diags = Vec.new<str>()
+    let said: Option<str> = .None
+    loop {
+        let cmd = preview_command(attempt_bin)
+        std.sys.arg(mut cmd, "--preview-worker")
+        std.sys.arg(mut cmd, work_base)
+        std.sys.arg(mut cmd, "--headless")
+        std.sys.arg(mut cmd, "--width")
+        std.sys.arg(mut cmd, "${width}")
+        std.sys.arg(mut cmd, "--height")
+        std.sys.arg(mut cmd, "${height}")
+        if graphics_memory_mib is .Some(mb) {
+            std.sys.arg(mut cmd, "--graphics-memory")
+            std.sys.arg(mut cmd, "${mb}")
+        }
+
+        let out = match PreviewWorkers.run(cmd, patience) {
+            .Ok(out) => move out
+            .Err(lost) => return .Err(lost_worker(lost, .Native, "preview_worker_spawn", "Could not launch native preview worker. Check ${attempt_bin}"))
+        }
+
+        said = said_player_sources(out.stdout)
+        diags.clear()
+        let err_lines = out.stderr.split("\n")
+        for i in 0u64..err_lines.len() {
+            let ln = err_lines[i].trim()
+            if ln.len() > 0u64 { diags.push(ln) }
+        }
+
+        match out.status {
+            std.sys.Exit.Code { code } => {
+                if code != 0u8 {
+                    let err_txt = out.stderr.trim()
+                    if shipping_hint && !retried_auth && err_txt.contains("--preview-worker") {
+                        if discover_authoring_player_bin(".", attempt_bin) is .Some(alt) && alt != attempt_bin {
+                            attempt_bin = alt
+                            retried_auth = true
+                            continue
+                        }
+                    }
+                    let raw_msg = quote_worker(out.stderr,.Some(out.status),worker_hidden()).trim()
+                    let fault = EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${raw_msg}", .Native))
+                    return .Err(failed_player(attempt_bin, said, fault, own_sources))
+                }
+                break
+            }
+            _ => {
+                let fault = EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}")
+                return .Err(failed_player(attempt_bin, said, fault, own_sources))
+            }
+        }
+    }
+
+    // The shipping player has no preview worker and says nothing here. It is asked for a
+    // screenshot next and names its sources there.
+    if said is .Some(_) {
+        if other_player(attempt_bin, said, own_sources) is .Some(fault) { return .Err(fault) }
+    }
+    let resp_raw = std.sys.Fs.read_text(resp_path) catch {
+        _ => return .Ok((.None, move diags))
+    }
+    if other_player(attempt_bin, said, own_sources) is .Some(fault) { return .Err(fault) }
+    let rv = parse_json_obj(resp_raw)?
+    let is_ok = j_opt_bool(rv, "ok", true)
+    if !is_ok || (j_opt_str(rv, "error") is .Some(_)) {
+        let werr = j_opt_str(rv, "error") ?? "preview worker failed"
+        return .Err(EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${werr}", .Native)))
+    }
+    .Ok((.Some(move rv), move diags))
+}
+
+/// Exact 48 kHz clip audio sample count matching `origin/main:crates/engine/src/preview.rs:1040`.
+pub fn preview_audio_samples(frames: u32, fps: u32) -> u64 {
+    let safe_fps = if fps > 0u32 { fps.to_u64() } else { 24u64 }
+    (frames.to_u64() * 48000u64 + (safe_fps / 2u64)) / safe_fps
+}
+
+/// Resolves the revision corresponding to an explicit `build` ID when `revision` is omitted
+/// (so capturing an older sealed build after committing newer revisions still stages that build's exact revision).
+priv fn preview_resolve_build_revision(svc: EngineService, build_id: str) -> Option<str> needs { std.sys.Fs } {
+    if svc.jobs.seals.get_view(build_id) is .Some(seal) {
+        if !seal.revision.is_empty() {
+            return .Some(seal.revision.clone())
+        }
+    }
+    if svc.jobs.sealed_builds.get_view(build_id) is .Some(sb) {
+        if !sb.revision.is_empty() {
+            return .Some(sb.revision.clone())
+        }
+    }
+    if is_valid_build_id(build_id) && svc.folder is .Some(folder) {
+        let mpath = "${folder.root}/.engine/builds/${build_id}/manifest.json"
+        let mtxt = std.sys.Fs.read_text(mpath) catch { _ => "" }
+        if !mtxt.is_empty() {
+            if parse_json_obj(mtxt) is .Ok(mv) {
+                if j_opt_str(mv, "revision") is .Some(rev) && !rev.is_empty() {
+                    return .Some(rev)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Encodes `%06d.png` clip frames (0-indexed) — optionally muxing `mix.wav` — into an MP4 or WebM
+/// file via `ffmpeg` and verifies its container header (`ftyp` / EBML).
+priv fn preview_encode_clip_video(
+    ffmpeg_env: Option<str>,
+    frames_dir: str,
+    format: str,
+    width: u32,
+    height: u32,
+    frames: u32,
+    fps: u32,
+    audio_wav_opt: Option<str>,
+    dest_path: str,
+) -> Result<(u64, str, str, f64), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ffmpeg = ""
+    if ffmpeg_env is .Some(custom) {
+        if custom.len() > 0u64 && is_regular_file(custom) {
+            ffmpeg = custom.clone()
+        }
+    }
+    if ffmpeg.is_empty() {
+        let cands: [str; 3] = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+        for i in 0u64..3u64 {
+            if is_regular_file(cands[i]) {
+                ffmpeg = cands[i].clone()
+                break
+            }
+        }
+    }
+    if ffmpeg.is_empty() {
+        ffmpeg = "ffmpeg"
+    }
+
+    if rsplit_once_byte(dest_path, 47u8) is .Some((par, _)) && par.len() > 0u64 {
+        let _ = try std.sys.Fs.make_dir_all(par)
+    }
+
+    let cmd = std.sys.command(ffmpeg)
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-framerate")
+    std.sys.arg(mut cmd, "${fps}")
+    std.sys.arg(mut cmd, "-start_number")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, clip_frame_pattern(frames_dir, ""))
+    if audio_wav_opt is .Some(wav_path) {
+        std.sys.arg(mut cmd, "-i")
+        std.sys.arg(mut cmd, wav_path)
+        std.sys.arg(mut cmd, "-map")
+        std.sys.arg(mut cmd, "0:v:0")
+        std.sys.arg(mut cmd, "-map")
+        std.sys.arg(mut cmd, "1:a:0")
+        std.sys.arg(mut cmd, "-c:a")
+        std.sys.arg(mut cmd, if format == "webm" { "libopus" } else { "aac" })
+        std.sys.arg(mut cmd, "-ar")
+        std.sys.arg(mut cmd, "48000")
+        std.sys.arg(mut cmd, "-ac")
+        std.sys.arg(mut cmd, "2")
+        std.sys.arg(mut cmd, "-b:a")
+        std.sys.arg(mut cmd, "192k")
+    }
+    std.sys.arg(mut cmd, "-frames:v")
+    std.sys.arg(mut cmd, "${frames}")
+    if format == "webm" {
+        std.sys.arg(mut cmd, "-c:v")
+        std.sys.arg(mut cmd, "libvpx-vp9")
+        std.sys.arg(mut cmd, "-pix_fmt")
+        std.sys.arg(mut cmd, "yuv420p")
+        std.sys.arg(mut cmd, "-b:v")
+        std.sys.arg(mut cmd, "0")
+        std.sys.arg(mut cmd, "-crf")
+        std.sys.arg(mut cmd, "24")
+    } else {
+        std.sys.arg(mut cmd, "-c:v")
+        std.sys.arg(mut cmd, "libx264")
+        std.sys.arg(mut cmd, "-pix_fmt")
+        std.sys.arg(mut cmd, "yuv420p")
+        std.sys.arg(mut cmd, "-color_primaries")
+        std.sys.arg(mut cmd, "bt709")
+        std.sys.arg(mut cmd, "-colorspace")
+        std.sys.arg(mut cmd, "bt709")
+        std.sys.arg(mut cmd, "-color_trc")
+        std.sys.arg(mut cmd, "iec61966-2-1")
+        std.sys.arg(mut cmd, "-color_range")
+        std.sys.arg(mut cmd, "tv")
+        std.sys.arg(mut cmd, "-crf")
+        std.sys.arg(mut cmd, "16")
+        std.sys.arg(mut cmd, "-preset")
+        std.sys.arg(mut cmd, "fast")
+        std.sys.arg(mut cmd, "-movflags")
+        std.sys.arg(mut cmd, "+faststart")
+    }
+    if width > 0u32 && height > 0u32 && ((width & 1u32) == 1u32 || (height & 1u32) == 1u32) {
+        let ew = width + (width & 1u32)
+        let eh = height + (height & 1u32)
+        std.sys.arg(mut cmd, "-vf")
+        std.sys.arg(mut cmd, "scale=${ew}:${eh}")
+    }
+    std.sys.arg(mut cmd, dest_path)
+    std.sys.timeout(mut cmd, 120_000_000_000u64)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            return .Err(EngineFault.new(
+                "missing_encoder",
+                "could not run ffmpeg ('${ffmpeg}'). Install FFmpeg or set ENGINE_FFMPEG",
+            ))
+        }
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 {
+                let detail = quote_worker(out.stderr,.Some(out.status),worker_hidden())
+                return .Err(EngineFault.new("clip_encode_failed", "ffmpeg failed.${detail}"))
+            }
+        }
+        _ => return .Err(EngineFault.new("clip_encode_failed", "ffmpeg terminated abnormally.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}"))
+    }
+
+    let (bytes, b3, s256) = if format == "webm" {
+        verify_webm_artifact(dest_path)?
+    } else {
+        verify_mp4_artifact(dest_path)?
+    }
+    let dur = frames.to_f64() / pe_math.f64_max(fps.to_f64(), 1.0)
+    .Ok((bytes, b3, s256, dur))
+}
+
+priv fn build_frame_stamp_val(tick: u32, digest: str, width: u32, height: u32) -> std.json.Value {
+    let vp = empty_object()
+    set_member(mut vp, "width", std.json.Value.from_u64(width.to_u64()))
+    set_member(mut vp, "height", std.json.Value.from_u64(height.to_u64()))
+    let fs = empty_object()
+    set_member(mut fs, "tick", std.json.Value.from_u64(tick.to_u64()))
+    set_member(mut fs, "digest", text_value(digest))
+    set_member(mut fs, "viewport", move vp)
+    fs
+}

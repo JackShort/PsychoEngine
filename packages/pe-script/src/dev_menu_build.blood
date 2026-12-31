@@ -1,0 +1,430 @@
+/// Compiles the linked package of a menu.
+namespace pe_script
+
+// ---------------------------------------------------------------------------
+// Dynamic Compiled Venom Menu Compiler (`compile_dev_menu`)
+// ---------------------------------------------------------------------------
+
+priv fn generate_dev_menu_entry(spec: DevMenuSpec) -> str {
+    let entry_id = "venom:${spec.package}"
+    let ns = spec.ns
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("// Generated from PE_DEV_GAME menu manifest.\n")
+    out.push_str("namespace pe_menu_entry\n\n")
+    out.push_str("priv const PE_MENU_ENTRY: str = ${std.json.encode<str>(entry_id)}\n")
+    out.push_str("priv const PE_MENU_FUEL_LIMIT: u64 = ${DEV_MENU_FUEL_LIMIT}u64\n\n")
+    out.push_str("fn piece_to_json(p: interface.Piece) -> std.json.Value {\n")
+    out.push_str("    if p.nothing { return .Null }\n")
+    out.push_str("    let o = std.json.object()\n")
+    out.push_str("    if p.tag is .Some(t) { o.push(\"tag\", interface.j_str(t)) }\n")
+    out.push_str("    o.push(\"props\", p.props.clone())\n")
+    out.push_str("    o.push(\"text\", interface.j_str(p.text))\n")
+    out.push_str("    if !(p.runs is .Null) { o.push(\"runs\", p.runs.clone()) }\n")
+    out.push_str("    if p.source is .Some(s) { o.push(\"source\", interface.j_str(s)) }\n")
+    out.push_str("    let kids = Vec.with_capacity<std.json.Value>(p.children.len())\n")
+    out.push_str("    for i in 0u64..p.children.len() { kids.push(piece_to_json(p.children[i])) }\n")
+    out.push_str("    o.push(\"children\", interface.j_list(kids))\n")
+    out.push_str("    o.finish()\n}\n\n")
+    out.push_str("fn write_result(res: Result<str, str>, mut out: [u8], mut meta_out: [u64]) -> i32 {\n")
+    out.push_str("    match res {\n")
+    out.push_str("        .Ok(payload) => {\n")
+    out.push_str("            let nb: [u8] = payload\n")
+    out.push_str("            let n = nb.len()\n")
+    out.push_str("            if meta_out.len() >= 1u64 { meta_out[0u64] = n }\n")
+    out.push_str("            if n > out.len() { return -2i32 }\n")
+    out.push_str("            if n > 0u64 { let _ = std.slice.copy_bytes(mut out[0u64..n], nb) }\n")
+    out.push_str("            0i32\n        }\n")
+    out.push_str("        .Err(err_msg) => {\n")
+    out.push_str("            let eb: [u8] = err_msg\n")
+    out.push_str("            let n = if eb.len() < out.len() { eb.len() } else { out.len() }\n")
+    out.push_str("            if meta_out.len() >= 1u64 { meta_out[0u64] = n }\n")
+    out.push_str("            if n > 0u64 { let _ = std.slice.copy_bytes(mut out[0u64..n], eb[0u64..n]) }\n")
+    out.push_str("            1i32\n        }\n")
+    out.push_str("    }\n}\n\n")
+    out.push_str("@export(\"pe_menu_entry\")\n")
+    out.push_str("pub fn pe_menu_entry(mut out: [u8]) -> u32 {\n")
+    out.push_str("    let eb: [u8] = PE_MENU_ENTRY\n")
+    out.push_str("    let n = eb.len()\n")
+    out.push_str("    if n <= out.len() && n > 0u64 { let _ = std.slice.copy_bytes(mut out[0u64..n], eb) }\n")
+    out.push_str("    n.to_u32()\n}\n\n")
+    out.push_str("@export(\"pe_menu_view\")\n")
+    out.push_str("pub fn pe_menu_view(input: [u8], mut out: [u8], mut meta_out: [u64]) -> i32 {\n")
+    out.push_str("    let raw = std.text.from_utf8_lossy(input)\n")
+    out.push_str("    let metered = std.fuel.run_metered<Result<str, str>>(PE_MENU_FUEL_LIMIT, || -> Result<str, str> {\n")
+    out.push_str("        let doc = std.json.Value.parse(raw) catch { _ => return .Err(\"invalid menu view input JSON\") }\n")
+    out.push_str("        let game = interface.j_get(doc, \"game\")\n")
+    out.push_str("        let frame = interface.j_get(doc, \"frame\")\n")
+    out.push_str("        let state = interface.j_get(doc, \"state\")\n")
+    out.push_str("        let pieces = ${ns}.view(game, frame, state)\n")
+    out.push_str("        let arr = Vec.with_capacity<std.json.Value>(pieces.len())\n")
+    out.push_str("        for i in 0u64..pieces.len() { arr.push(piece_to_json(pieces[i])) }\n")
+    out.push_str("        .Ok(interface.j_list(arr).encode())\n")
+    out.push_str("    })\n")
+    out.push_str("    if meta_out.len() >= 2u64 { meta_out[1u64] = std.fuel.consumed() }\n")
+    out.push_str("    let done: Result<str, str> = match metered {\n")
+    out.push_str("        .Ok(r) => move r\n")
+    out.push_str("        .Err(_) => .Err(\"The menu view exceeded step budget\")\n")
+    out.push_str("    }\n")
+    out.push_str("    write_result(done, mut out, mut meta_out)\n}\n\n")
+    out.push_str("@export(\"pe_menu_handle\")\n")
+    out.push_str("pub fn pe_menu_handle(input: [u8], mut out: [u8], mut meta_out: [u64]) -> i32 {\n")
+    out.push_str("    let raw = std.text.from_utf8_lossy(input)\n")
+    out.push_str("    let metered = std.fuel.run_metered<Result<str, str>>(PE_MENU_FUEL_LIMIT, || -> Result<str, str> {\n")
+    out.push_str("        let doc = std.json.Value.parse(raw) catch { _ => return .Err(\"invalid menu handle input JSON\") }\n")
+    out.push_str("        let event = interface.j_get(doc, \"event\")\n")
+    out.push_str("        let game = interface.j_get(doc, \"game\")\n")
+    out.push_str("        let frame = interface.j_get(doc, \"frame\")\n")
+    out.push_str("        let state = interface.j_get(doc, \"state\")\n")
+    out.push_str("        let cmds = ${ns}.handle(event, game, frame, mut state)\n")
+    out.push_str("        let res = std.json.object()\n")
+    out.push_str("        res.push(\"state\", state)\n")
+    out.push_str("        res.push(\"commands\", interface.j_list(cmds))\n")
+    out.push_str("        .Ok(res.finish().encode())\n")
+    out.push_str("    })\n")
+    out.push_str("    if meta_out.len() >= 2u64 { meta_out[1u64] = std.fuel.consumed() }\n")
+    out.push_str("    let done: Result<str, str> = match metered {\n")
+    out.push_str("        .Ok(r) => move r\n")
+    out.push_str("        .Err(_) => .Err(\"The menu handler exceeded step budget\")\n")
+    out.push_str("    }\n")
+    out.push_str("    write_result(done, mut out, mut meta_out)\n}\n")
+    out.into_str_lossy()
+}
+
+priv fn dev_menu_cache_key(
+    opts: CompileOptions,
+    link: DevLink,
+    spec: DevMenuSpec,
+    needs_play: bool,
+    needs_kits: bool,
+    engine_deps: [StagedEnginePkg],
+    entry_text: str,
+) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_str("${opts.venom_version}\ndev-menu:${DEV_MENU_WRAPPER_VERSION}\n${opts.effective_target()}\n")
+    all.push_str("${spec.package}\n${spec.ns}\n${link.menu_digest}\n")
+    if needs_play {
+        for f in PLAY_FILES { all.push_str("${pe_codec.digest_str(f.1)}\n") }
+    }
+    if needs_kits {
+        for f in KITS_FILES { all.push_str("${pe_codec.digest_str(f.1)}\n") }
+    }
+    for ep in engine_deps {
+        all.push_str("eng:${ep.member_dir}\n")
+        for f in ep.files { all.push_str("${f.rel_path}:${pe_codec.digest_str(f.content)}\n") }
+    }
+    all.push_str(entry_text)
+    pe_codec.digest(all.view_of())
+}
+
+priv fn write_dev_menu_workspace(
+    root: str,
+    cache: str,
+    link: DevLink,
+    spec: DevMenuSpec,
+    menu_indices: [u64],
+    needs_play: bool,
+    needs_kits: bool,
+    engine_deps: [StagedEnginePkg],
+    entry_text: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${cache}/artifacts")?
+    std.sys.Fs.make_dir_all("${root}/entry/src")?
+
+    let members = Vec.new<str>()
+    if needs_play {
+        std.sys.Fs.make_dir_all("${root}/packages/pe-play/src")?
+        for f in PLAY_FILES { put_text("${root}/packages/pe-play/${f.0}", f.1)? }
+        members.push("packages/pe-play")
+    }
+    if needs_kits {
+        std.sys.Fs.make_dir_all("${root}/packages/pe-kits/src")?
+        for f in KITS_FILES { put_text("${root}/packages/pe-kits/${f.0}", f.1)? }
+        members.push("packages/pe-kits")
+    }
+    for ep in engine_deps {
+        write_staged_files("${root}/${ep.member_dir}", ep.files.view_of())?
+        members.push(ep.member_dir.clone())
+    }
+    for idx in menu_indices {
+        let p = link.packages[idx]
+        let rel_member = "dev/${p.name}"
+        write_staged_files("${root}/${rel_member}", p.files.view_of())?
+        members.push(move rel_member)
+    }
+    members.push("entry")
+
+    let ws = std.bytes.Bytes.new()
+    ws.push_str("Workspace { members: [")
+    for i in 0u64..members.len() {
+        if i > 0u64 { ws.push_str(", ") }
+        ws.push_str(std.json.encode<str>(members[i]))
+    }
+    ws.push_str("] }\n")
+    put_text("${root}/workspace.blood", ws.into_str_lossy())?
+
+    let entry_manifest = "Package {\n    name: \"entry\"\n    caps: []\n    deps: [\n        Dep { name: \"interface\", caps: [] }\n        Dep { name: ${std.json.encode<str>(spec.package)}, caps: [] }\n    ]\n    ffi: Ffi { symbols: [\"pe_menu_*\"] }\n}\n"
+    put_text("${root}/entry/package.blood", entry_manifest)?
+    put_text("${root}/entry/src/entry.blood", entry_text)?
+}
+
+/// Compiles the optional `venom:<pkg>` menu package declared in `link.menu` (plus its transitive
+/// pure-Venom dependencies) into a BLAKE3-cached incremental native `cdylib` exporting
+/// `pe_menu_entry`, `pe_menu_view`, and `pe_menu_handle`.
+pub fn compile_dev_menu(
+    opts: CompileOptions,
+    link: DevLink,
+) -> Result<CompiledMenu, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(spec) = link.menu else {
+        return .Err("PE_DEV_GAME manifest '${link.manifest_path}' declares no menu package")
+    }
+    let menu_idx = dev_package_closure(link.packages.view_of(), spec.package)
+    let ext_seeds = Vec.new<str>()
+    ext_seeds.push("interface")
+    let needs_play = false
+    let needs_kits = false
+    for idx in menu_idx {
+        for dep in link.packages[idx].deps {
+            if dep == "pe-play" { needs_play = true }
+            else if dep == "pe-kits" { needs_kits = true }
+            else if !listed(dep, ext_seeds) { ext_seeds.push(dep.clone()) }
+        }
+    }
+    let engine_deps = resolve_engine_deps(ext_seeds.view_of(), link.packages.view_of())?
+    let entry_text = generate_dev_menu_entry(spec)
+    let key = dev_menu_cache_key(opts, link, spec, needs_play, needs_kits, engine_deps.view_of(), entry_text)
+    let ext = host_dylib_ext()
+    let path = "${opts.cache_dir}/artifacts/${key}${ext}"
+    let entry_id = "venom:${spec.package}"
+    if std.sys.Fs.exists(path) ?? false {
+        return .Ok(CompiledMenu { entry: entry_id, path, cache_key: key, cache_hit: true })
+    }
+    let id = "dev_menu_${script_namespace(spec.package)}"
+    let root = "${opts.cache_dir}/dev-menus/${id}"
+    let db = "${opts.cache_dir}/db/${VENOM_TOOLCHAIN}/${id}"
+    if (try std.sys.Fs.make_dir_all(root)).is_err() || (try std.sys.Fs.make_dir_all(db)).is_err() {
+        return .Err("cannot prepare dev menu build folder '${root}'")
+    }
+    let turn = std.sys.Fs.lock_path("${root}/turn") catch {
+        _ => return .Err("cannot lock dev menu build folder '${root}'")
+    }
+    let build_paths = DevBuildPaths { root, db, key, path, entry_id }
+    let res = build_dev_menu_locked(opts, link, spec, menu_idx.view_of(), needs_play, needs_kits, engine_deps.view_of(), entry_text, build_paths)
+    turn.release()
+    res
+}
+
+priv fn build_dev_menu_locked(
+    opts: CompileOptions,
+    link: DevLink,
+    spec: DevMenuSpec,
+    menu_idx: [u64],
+    needs_play: bool,
+    needs_kits: bool,
+    engine_deps: [StagedEnginePkg],
+    entry_text: str,
+    bp: DevBuildPaths,
+) -> Result<CompiledMenu, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Fs.exists(bp.path) ?? false {
+        return .Ok(CompiledMenu { entry: bp.entry_id.clone(), path: bp.path.clone(), cache_key: bp.key.clone(), cache_hit: true })
+    }
+    if (try write_dev_menu_workspace(bp.root, opts.cache_dir, link, spec, menu_idx, needs_play, needs_kits, engine_deps, entry_text)).is_err() {
+        return .Err("cannot stage PE_DEV_GAME menu workspace in '${bp.root}'")
+    }
+    let part = "${opts.cache_dir}/artifacts/.part-${bp.key}${host_dylib_ext()}"
+    let cmd = game_command(bp.root, opts, artifact_rt_prefix(bp.path), bp.db, part)
+    std.sys.in_dir(mut cmd, bp.root)
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return .Err("cannot start the Venom compiler for PE_DEV_GAME menu")
+    }
+    if !(out.status is .Code { code } && code == 0) {
+        let diag = if out.stderr.trim().is_empty() { out.stdout } else { "${out.stdout}\n${out.stderr}" }
+        return .Err("PE_DEV_GAME menu compile failed (${spec.package}):\n${diag.trim()}")
+    }
+    if (try std.sys.Fs.rename(part, bp.path)).is_err() {
+        return .Err("cannot store compiled dev menu '${bp.path}'")
+    }
+    .Ok(CompiledMenu { entry: bp.entry_id.clone(), path: bp.path.clone(), cache_key: bp.key.clone(), cache_hit: false })
+}
+
+test "w12c8_standalone_venom_script_using_pe_kits_compiles_via_dev_link_and_compile_script" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, ScriptDlRaw, std.Unsafe } {
+        let tmp = "${temp_dir()}/pe-w12c8-kits-e2e-${std.sys.Process.pid()}"
+        let cache = "${tmp}/cache"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        // 1. Standalone `pe play --edit` Tier-4 auto-discovered `scripts/game.venom` using `pe_kits`
+        let proj = "${tmp}/kits-edit-proj"
+        assert (try std.sys.Fs.make_dir_all("${proj}/scripts")).is_ok()
+        assert (try std.sys.Fs.write("${proj}/game.json", std.bytes.of_str("{\"schema\":1,\"id\":\"kits-edit\",\"rules\":\"game\"}"))).is_ok()
+        let edit_v1 = r#"@derive(std.Json)
+pub struct State {
+    pub initialized: bool = false
+    pub abilities: pe_kits.AbilitySystem = pe_kits.AbilitySystem.new()
+    pub tag_ok: bool = false
+    pub attr_ok: bool = false
+    pub power: f64 = 0.0
+    pub mana: f64 = 0.0
+}
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if !s.initialized {
+        s.initialized = true
+        let gt = pe_kits.GameplayTag.new("state.debuff.stunned")
+        let parent = pe_kits.GameplayTag.new("state.debuff")
+        s.tag_ok = gt.is_valid() && gt.matches(parent)
+        let attrs = pe_kits.AttributeSet.new()
+        attrs.define_simple("power", 10.0)
+        let _ = attrs.recalculate([pe_kits.AttributeModifier.add_flat("power", 4.0)])
+        s.attr_ok = attrs.get_current_or("power", 0.0) == 14.0
+
+        s.abilities.define_simple_attribute("max_mana", 100.0)
+        s.abilities.define_vital_attribute("mana", 50.0, "max_mana")
+        s.abilities.define_simple_attribute("power", 10.0)
+        let buff = pe_kits.GameplayEffect.timed("buff.focus", 4u32, pe_kits.StackPolicy.RefreshDuration)
+            .with_modifier(pe_kits.AttributeModifier.add_flat("power", 6.0))
+            .with_grant_tag("status.focused")
+        let cast = pe_kits.AbilityDef.new("focus").with_effect(move buff)
+        cast.cost_attribute = .Some("mana")
+        cast.cost_amount = 10.0
+        s.abilities.register_ability(move cast)
+    }
+    if f.tick == 1u32 {
+        let _ = s.abilities.activate_ability("focus", f.tick)
+    }
+    let _ = s.abilities.step_tick(f.tick)
+    s.power = s.abilities.get_current_or("power", 0.0)
+    s.mana = s.abilities.get_current_or("mana", 0.0)
+}
+"#
+        assert (try std.sys.Fs.write("${proj}/scripts/game.venom", std.bytes.of_str(edit_v1))).is_ok()
+        let .Ok(.Some(link_v1)) = DevLink.discover(proj) else { assert false; return }
+        assert link_v1.origin == .ScriptsAuto && link_v1.state_mode == .Json
+        let opts = CompileOptions.default(cache, "kits-edit", "")
+        let built_v1 = match compile_dev_game(opts, link_v1) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_dev_game pe_kits v1", e, ""); return }
+        }
+        let lib_v1 = match GameLibrary.load(built_v1.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("GameLibrary.load pe_kits v1", e, ""); return }
+        }
+        let lim = world.ResolvedSimulationBudgets {
+            sdk_slots: world.UNLIMITED_COUNT
+            receiving_actors: world.UNLIMITED_COUNT
+            actor_changes: world.UNLIMITED_COUNT
+        }
+        let cfg = match world.ScriptConfig.parse("{\"version\":1}") {
+            .Ok(c) => move c
+            .Err(e) => { std.test.assert_eq("ScriptConfig.parse", e, ""); return }
+        }
+        let pl = match world.ScriptPlan.new("kits-edit", cfg, [world.ScriptActor.of("hero")], lim) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("ScriptPlan.new", e, ""); return }
+        }
+        let stage = match world.ScriptStage.start<GameLibrary>(move pl, move lib_v1, 11u32) {
+            .Ok(s) => move s
+            .Err(e) => { std.test.assert_eq("ScriptStage.start pe_kits", e, ""); return }
+        }
+        assert stage.step() is .None
+        let .Ok((st1, _)) = stage.run.state_of(0u32) else { assert false; return }
+        assert st1.contains("\"tag_ok\":true")
+        assert st1.contains("\"attr_ok\":true")
+        assert st1.contains("\"power\":16")
+        assert st1.contains("\"mana\":40")
+        assert st1.contains("status.focused")
+
+        // Hot-reload v1 -> v2 with updated `pe_kits` effect modifier!
+        let edit_v2 = edit_v1.replace("add_flat(\"power\", 6.0)", "add_flat(\"power\", 12.0)")
+        assert (try std.sys.Fs.write("${proj}/scripts/game.venom", std.bytes.of_str(edit_v2))).is_ok()
+        let .Ok(.Some(link_v2)) = DevLink.discover(proj) else { assert false; return }
+        assert link_v2.game_digest != link_v1.game_digest
+        let built_v2 = match compile_dev_game(opts, link_v2) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_dev_game pe_kits v2", e, ""); return }
+        }
+        let lib_v2 = match GameLibrary.load(built_v2.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("GameLibrary.load pe_kits v2", e, ""); return }
+        }
+        let cfg2 = match world.ScriptConfig.parse("{\"version\":1}") {
+            .Ok(c) => move c
+            .Err(e) => { std.test.assert_eq("ScriptConfig.parse v2", e, ""); return }
+        }
+        let pl2 = match world.ScriptPlan.new("kits-edit", cfg2, [world.ScriptActor.of("hero")], lim) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("ScriptPlan.new v2", e, ""); return }
+        }
+        assert stage.reload(move pl2, move lib_v2) is .None
+        assert stage.step() is .None
+        stage.run.close()
+
+        // 2. Standalone single-file `pe run *.venom` (`compile_script`) using `pe_kits`!
+        let run_src = r#"pub fn run(_state: str, _input: str) -> Result<str, str> {
+    let gt = pe_kits.GameplayTag.new("combat.damage.fire")
+    let parent = pe_kits.GameplayTag.new("combat.damage")
+    let attrs = pe_kits.AttributeSet.new()
+    attrs.define_simple("power", 20.0)
+    let _ = attrs.recalculate([pe_kits.AttributeModifier.add_flat("power", 5.0)])
+    let sys = pe_kits.AbilitySystem.new()
+    sys.define_simple_attribute("mana", 40.0)
+    sys.define_simple_attribute("power", 20.0)
+    let eff = pe_kits.GameplayEffect.timed("buff.surge", 5u32, pe_kits.StackPolicy.RefreshDuration)
+        .with_modifier(pe_kits.AttributeModifier.add_flat("power", 8.0))
+        .with_grant_tag("status.surging")
+    let ab = pe_kits.AbilityDef.new("surge").with_effect(move eff)
+    ab.cost_attribute = .Some("mana")
+    ab.cost_amount = 10.0
+    sys.register_ability(move ab)
+    let _ = sys.activate_ability("surge", 1u32)
+    let _ = sys.step_tick(1u32)
+    let ok = gt.is_valid() && gt.matches(parent) && attrs.get_current_or("power", 0.0) == 25.0
+    .Ok("{\"ok\":${ok},\"power\":${sys.get_current_or("power", 0.0)},\"mana\":${sys.get_current_or("mana", 0.0)},\"burning\":${sys.tags.has_tag("status.surging")},\"digest\":\"${sys.digest_hex()}\"}")
+}
+"#
+        let run_opts = CompileOptions.default(cache, "w12c8.run.kits", "v1")
+        let art = match compile_script(run_opts, run_src) {
+            .Ok(a) => move a
+            .Err(.CompilerFailed { stdout, stderr, .. }) => {
+                std.test.assert_eq("compile_script pe_kits failed", "${stdout}\n${stderr}", "")
+                return
+            }
+            .Err(_) => { assert false; return }
+        }
+        let .Ok(sess) = ScriptSession.load(art.abi_tag, art.path, "{}") else { assert false; return }
+        defer sess.close()
+        let .Ok(out) = sess.invoke("{}") else { assert false; return }
+        assert out.next_state.contains("\"ok\":true")
+        assert out.next_state.contains("\"power\":28")
+        assert out.next_state.contains("\"mana\":30")
+        assert out.next_state.contains("\"burning\":true")
+
+        // 3. Also prove shipped `kits/actions/rules.venom` compiles & runs directly via `compile_script` (`pe run`)!
+        let rules_path = if std.sys.Fs.exists("kits/actions/rules.venom") catch { _ => false } {
+            "kits/actions/rules.venom"
+        } else {
+            "../../kits/actions/rules.venom"
+        }
+        let rules_src = std.sys.Fs.read_text(rules_path) catch { _ => "" }
+        assert !rules_src.is_empty()
+        let actions_opts = CompileOptions.default(cache, "w12c8.actions.rules", "v1")
+        let actions_art = match compile_script(actions_opts, rules_src) {
+            .Ok(a) => move a
+            .Err(.CompilerFailed { stdout, stderr, .. }) => {
+                std.test.assert_eq("compile_script kits/actions/rules.venom failed", "${stdout}\n${stderr}", "")
+                return
+            }
+            .Err(_) => { assert false; return }
+        }
+        let .Ok(actions_sess) = ScriptSession.load(actions_art.abi_tag, actions_art.path, "{}") else { assert false; return }
+        defer actions_sess.close()
+        let .Ok(demo_out) = actions_sess.invoke("{\"kind\":\"ability_demo\",\"tick\":1}") else { assert false; return }
+        assert demo_out.next_state.contains("\"ok\":true")
+        assert demo_out.next_state.contains("\"tagValid\":true")
+        assert demo_out.next_state.contains("\"tagMatchesPrefix\":true")
+        assert demo_out.next_state.contains("\"tagBoundarySafe\":true")
+        assert demo_out.next_state.contains("\"attrPowerAfterMod\":15")
+        assert demo_out.next_state.contains("\"manaAfterCast\":35")
+        assert demo_out.next_state.contains("\"powerDuringBuff\":17.5")
+        assert demo_out.next_state.contains("\"hasBurningTag\":true")
+    }
+}

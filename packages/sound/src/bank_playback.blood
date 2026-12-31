@@ -1,0 +1,220 @@
+/// One sound of a mixdown and how it is read.
+namespace sound
+
+// ---------------------------------------------------------------------------
+// Deterministic Offline Mixdown (`origin/main:mix.rs` + `mix/schedule.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct BankMixOutput {
+    pub pcm: Vec<f32>
+    pub report_json: str
+    pub digest: str
+    pub peak: f32
+    pub rms: f32
+    pub clipped: u32
+    pub samples: u32
+    pub scheduled: u64
+    pub dropped: u64
+}
+
+priv struct MixVoiceMeta {
+    id: str
+    cue: str
+    graph: str
+    start: u64
+    end: u64
+    bus: Bus
+    looping: bool
+    gain: f32
+    pitch: f32
+    priority: u8
+    at: Option<[f32; 3]>
+    range: f32
+    initial_pan: f32
+    initial_attenuation: f32
+    levels: BankLevels
+    placed: Option<BankPlaced>
+}
+
+priv struct MixDrop {
+    id: str
+    cue: str
+    sample: u64
+    reason: str
+    by: Option<str>
+}
+
+priv struct MixPlayback {
+    voice: MixVoiceMeta
+    duck: bool
+    meter: BankMeter
+    clip_idx: u64
+    source: SincReader
+    origin: u64
+    filter: BankFilter
+    rise: f32
+    key0: SpatialLocation
+    key1: SpatialLocation
+    spatial: Vec<BankSpatialRenderer> // len 0 or 1, mutated in place
+    velocity: Bv3
+    travelled: f64
+    hush: BankHush
+    peak: f32
+    stands: u64
+    level: f32
+    floor: f32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_read_clip(
+    source: SincReader,
+    origin: u64,
+    start: u64,
+    travelled: f64,
+    tbl: SincTables,
+    clip: BankClip,
+    now: u64,
+    back: u32,
+    moving: bool,
+    ratio: f32,
+) -> [f32; 2] {
+    if !moving {
+        return source.sample(tbl, clip, origin + (now - start) - back.to_u64())
+    }
+    let at = travelled - source.speed * ratio.to_f64() * back.to_f64()
+    if at < 0.0f64 { [0.0f32, 0.0f32] } else { source.at(tbl, clip, at) }
+}
+
+@inline(always)
+@overflow(wrap)
+fn MixPlayback.mix_sample(
+    mut p: MixPlayback,
+    b: GraphBank,
+    sc: [BankScene],
+    i: u32,
+    alpha: f32,
+    tension: f32,
+    metered: bool,
+    keys: [SpatialKey],
+    mut rooms: [BankRooms],
+    mut ambi: [AmbisonicsBus],
+) -> [f32; 2] {
+    let now = i.to_u64()
+    let power = p.voice.gain * (1.0f32 + tension * p.rise)
+    let clip = b.cache[p.clip_idx]
+    if !p.spatial.is_empty() {
+        if sc.is_empty() { return [0.0f32, 0.0f32] }
+        let sc_val = sc[0u64]
+        let source = p.source
+        let origin = p.origin
+        let st = p.voice.start
+        let bus = p.voice.bus
+        let sp = p.spatial.items.slice_mut(0u64, 1u64)
+        let block = BANK_ACOUSTIC_BLOCK.to_u64()
+        let edge = now == st || (now & (block - 1u64)) == 0u64
+        let resting = p.hush.rest != .Awake
+        let look = (resting && edge) || p.hush.due(now - st)
+        if look && resting {
+            sp[0u64].pass((now - p.stands).to_u32())
+            p.stands = now
+        }
+        if edge {
+            let orig = match p.voice.at { .Some(a) => bv3_arr(a), .None => bv3_zero() }
+            let vel = p.velocity
+            let at_now = orig.add(vel.mul((if now > st { now - st } else { 0u64 }).to_f32() / BANK_HZ))
+            let next = (now / block + 1u64) * block
+            let at_next = orig.add(vel.mul((if next > st { next - st } else { 0u64 }).to_f32() / BANK_HZ))
+            if now == st {
+                sp[0u64].retarget(sc_val, SpatialKey.at(keys, now), at_now, vel, now, 0u32)
+                p.voice.initial_pan = bank_from_angle(sp[0u64].placed.azimuth * (pe_math.PI_F32 / 180.0f32))[1u64]
+                p.voice.initial_attenuation = sp[0u64].placed.attenuation
+            }
+            sp[0u64].retarget(sc_val, SpatialKey.at(keys, next), at_next, vel, now, (next - now).to_u32())
+        }
+        let moving = sp[0u64].moving()
+        if look {
+            let most = p.voice.gain * (1.0f32 + std.f32.max(p.rise, 0.0f32)) * p.level
+            let was = p.hush.rest
+            let age = now - st
+            if p.hush.due(age) {
+                let passed = if moving { p.travelled } else { age.to_f64() * source.speed }
+                p.peak = if source.looping { clip.levels.peak } else { clip.after(source.offset + passed) }
+            }
+            let loud = sp[0u64].loudness(p.peak * most)
+            let next_rest = p.hush.look(age, loud, p.floor, 0u32, true)
+            if was == .Awake && next_rest != .Awake {
+                p.stands = now
+            } else if was != .Awake && next_rest == .Awake {
+                let age_c = if age < QUIET_EARS.to_u64() { age.to_u32() } else { QUIET_EARS }
+                let rate_now = sp[0u64].rate_now()
+                let trav = p.travelled
+                let past = Vec.with_capacity<[f32; 2]>(age_c.to_u64())
+                let k = age_c
+                while k >= 1u32 {
+                    let s = mix_read_clip(source, origin, st, trav, b.sinc, clip, now, k, moving, rate_now)
+                    past.push([s[0u64] * power, s[1u64] * power])
+                    k -= 1u32
+                }
+                sp[0u64].warm(sc_val, past.view_of(), b.sin_tbl)
+            }
+        }
+        let n = if p.hush.rest == .Awake { 0u32 } else { (now - p.stands).to_u32() }
+        let ratio = if n == 0u32 { sp[0u64].rate_now() } else { sp[0u64].rate_ahead(n) }
+        let dry = if p.hush.rest == .Asleep {
+            [0.0f32, 0.0f32]
+        } else {
+            let s = mix_read_clip(source, origin, st, p.travelled, b.sinc, clip, now, 0u32, moving, ratio)
+            [s[0u64] * power, s[1u64] * power]
+        }
+        if moving { p.travelled += source.speed * ratio.to_f64() }
+        let out: [f32; 2] = [0.0f32, 0.0f32]
+        if p.hush.rest == .Awake {
+            if !ambi.is_empty() && sp[0u64].source.panning.is_ambisonics() {
+                let m_sig = sp[0u64].frame_ambisonics(sc_val, dry, bus, mut rooms, b.irs.view_of(), b.sin_tbl, mut ambi[bus.index()])
+                if metered { p.meter.measure(m_sig) }
+                return [0.0f32, 0.0f32]
+            }
+            out = sp[0u64].frame(sc_val, dry, bus, mut rooms, b.irs.view_of(), b.sin_tbl)
+        } else if p.hush.rest == .Unplaced {
+            sp[0u64].feed(sc_val, dry, bus, mut rooms, n, b.irs.view_of())
+        }
+        if metered { p.meter.measure(out) }
+        return out
+    }
+
+    let raw = p.source.sample(b.sinc, clip, p.origin + (now - p.voice.start))
+    let frame: [f32; 2] = [raw[0u64] * power, raw[1u64] * power]
+    if p.voice.at is .Some(_) {
+        let loc = p.key0.lerp(p.key1, alpha)
+        if now == p.voice.start {
+            p.voice.initial_pan = loc.pan
+            p.voice.initial_attenuation = loc.gain
+        }
+        frame = loc.apply(frame, mut p.filter, b.sin_tbl)
+    }
+    if metered { p.meter.measure(frame) }
+    frame
+}
+
+priv struct MixAcousticRow {
+    voice: str
+    sample: u64
+    row: [f32; 4]
+    diff: Option<BankDiffractionPath>
+}
+
+priv struct MixPendingFinite {
+    id: str
+    cue: str
+    start: u64
+    options: BankBinding
+    at: Option<[f32; 3]>
+    rise: Option<f32>
+    has_win: bool
+    win_src: f64
+    win_rate: f64
+    win_loop: bool
+    win_until: u64
+    velocity: Bv3
+}

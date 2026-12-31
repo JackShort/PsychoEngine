@@ -1,0 +1,309 @@
+/// A run whose scripts are compiled.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Real Compiled Native `pe.Frame` `GameLibrary` Runner (`pe_script.compile_game` + `GameLibrary.load`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `proj`'s rules script is a typed `pe.Frame` game script that compiles via
+/// `pe_script.compile_game` (leaving legacy `step(state: str, input: str)` scripts on `VenomScriptModule`).
+pub fn project_uses_compiled_pe_frame(proj: world.Project) -> bool {
+    project_uses_typed_pe_scripts(proj)
+}
+
+priv fn hooks_to_script_methods(hooks: Option<WorldPluginHooks>, proj: world.Project) -> Vec<world.ScriptMethod> {
+    let out = Vec.new<world.ScriptMethod>()
+    let .Some(h) = hooks else { return out }
+    let all = h.call_plugin_methods(proj)
+    for i in 0u64..all.len() {
+        let pm = all[i]
+        for j in 0u64..pm.methods.len() {
+            out.push(world.ScriptMethod {
+                plugin: pm.plugin.clone()
+                name: pm.methods[j].name.clone()
+                command: pm.methods[j].command
+            })
+        }
+    }
+    out
+}
+
+/// Each edition owns its own library handle. Rewinding must select the matching
+/// executable before restoring any of its typed states, even at equal versions.
+struct EngineCompiledEdition {
+    index: u64
+    script_run: world.ScriptRun<pe_script.GameLibrary>
+    seen: world.ScriptSeen
+    initial_save: str
+    last_save: str
+}
+
+struct PreparedLibrary {
+    plan: world.ScriptPlan
+    library: pe_script.GameLibrary
+}
+
+fn EngineCompiledSession.select_program(mut s: EngineCompiledSession, index: u64) -> Result<(), str> {
+    if s.active_index == index { return .Ok(()) }
+    for i in 0u64..s.editions.len() {
+        if s.editions[i].index != index { continue }
+        let other = s.editions.remove(i) catch { _ => return .Err("missing program edition") }
+        // The library holds function pointers, so it cannot use std.mem.replace.
+        // Transfer the one dlclose obligation to the retained live copy.
+        let held = s.script_run.fork_run()
+        s.script_run.drop_fork()
+        s.script_run = move other.script_run
+        let previous = EngineCompiledEdition {
+            index: s.active_index
+            script_run: move held
+            seen: std.mem.replace(mut s.seen, move other.seen)
+            initial_save: std.mem.replace(mut s.initial_save, move other.initial_save)
+            last_save: std.mem.replace(mut s.last_save, move other.last_save)
+        }
+        s.editions.push(move previous)
+        s.active_index = index
+        return .Ok(())
+    }
+    .Err("missing compiled program for epoch ${index}")
+}
+
+fn EngineCompiledSession.replace_program(mut s: EngineCompiledSession, move next: EngineCompiledSession) {
+    let from = s.active_index
+    let i = s.editions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.editions[i].index <= from { continue }
+        if (try s.editions.remove(i)) is .Ok(stale) { stale.script_run.close() }
+    }
+    let held = s.script_run.fork_run()
+    s.script_run.drop_fork()
+    s.script_run = move next.script_run
+    s.editions.push(EngineCompiledEdition {
+        index: from
+        script_run: move held
+        seen: std.mem.replace(mut s.seen, move next.seen)
+        initial_save: std.mem.replace(mut s.initial_save, move next.initial_save)
+        last_save: std.mem.replace(mut s.last_save, move next.last_save)
+    })
+    s.active_index = from + 1u64
+}
+
+/// Lend the candidate an independent plugin session. The same plugin bridge
+/// as an ordinary tick gives on_reload the complete native scene and queries.
+fn migrate_compiled_program(
+    before: world.Project, after: world.Project, mut play: world.Arcade,
+    hooks: Option<WorldPluginHooks>, handle: u64, tick: u32, seat: u32, seed: u32,
+    place: pe_script.ProgramPlace,
+) -> Result<(EngineCompiledSession, str), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let plan = world.ScriptPlan.from_project_full(after)?
+    let artifact = compile_project_game_library(after, "", place)?
+    let candidate = EngineCompiledSession.open(before, seed, hooks, place)?
+    let library = match pe_script.GameLibrary.load(artifact.path) {
+        .Ok(lib) => move lib
+        .Err(why) => { candidate.close(); return .Err(why) }
+    }
+    candidate.replacement.push(PreparedLibrary { plan: move plan, library: move library })
+    let saved = take_play_internal_state(mut play, WORLD_PLUGIN_COMPILED_KEY)
+    let states = std.mem.replace(mut play.external_native_states_json, "")
+    let events: Vec<world.SimEvent> = []
+    let finish: Option<world.MatchEnd> = .None
+    let provider = hooks ?? WorldPluginHooks.noop()
+    let step = provider.session_script_step
+    let (world_state, checkpoint) = match step(
+        provider.filter_bits, handle, after, mut states, mut candidate,
+        saved, tick, seat, seed, mut play, mut events, mut finish,
+    ) {
+        .Ok((a, b)) => (a.clone(), b.clone())
+        .Err(why) => { let why_owned = why.clone(); candidate.close(); return .Err(move why_owned) }
+    }
+    if handle != 0u64 {
+        states = match provider.call_session_meta(handle, "states_json") {
+            .Ok(data) => move data
+            .Err(why) => { candidate.close(); return .Err(why) }
+        }
+    }
+    play.external_native_states_json = move states
+    put_play_internal_state(mut play, WORLD_PLUGIN_COMPILED_KEY, checkpoint)
+    .Ok((move candidate, move world_state))
+}
+
+
+/// Persistent compiled native `pe.Frame` `GameLibrary` session owned by `RunnerHost` or a batch step.
+/// A game whose state is JSON hands it over after every tick and goes on from any saved one. The state of
+/// a private one stays in the guest, see run_private.blood.
+pub struct EngineCompiledSession {
+    active_index: u64 = 0u64
+    editions: Vec<EngineCompiledEdition> = []
+    replacement: Vec<PreparedLibrary> = []
+    pub script_run: world.ScriptRun<pe_script.GameLibrary>
+    pub seen: world.ScriptSeen
+    pub initial_save: str
+    pub last_save: str
+    pub seed: u32
+    /// What runs are called when the code is more than the scripts of the revision (`program_simulation`)
+    packaged: Option<str> = .None
+    /// Which private state the guest holds, see `world.SimState.guest_mark`
+    marks: GuestMarks
+}
+
+/// Builds the game of `proj`, with its packages when it has some in `place`, and loads it. Opening a run and
+/// playing it are the same for every way to write a game.
+pub fn EngineCompiledSession.open(
+    proj: world.Project,
+    seed: u32,
+    hooks: Option<WorldPluginHooks>,
+    place: pe_script.ProgramPlace,
+) -> Result<EngineCompiledSession, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    EngineCompiledSession.open_with_methods(proj, seed, hooks_to_script_methods(hooks, proj), place)
+}
+
+pub fn EngineCompiledSession.open_with_methods(
+    proj: world.Project, seed: u32, move methods: Vec<world.ScriptMethod>, place: pe_script.ProgramPlace,
+) -> Result<EngineCompiledSession, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let plan = world.ScriptPlan.from_project_full(proj)?
+    let link = place.link(proj)?
+    let built = pe_script.build_program(proj, link)?
+    let lib = pe_script.GameLibrary.load(built.path)?
+    let seen = world.ScriptSeen.of(plan)
+    let initial_state = proj.initial_state_json()?
+    let script_run = world.ScriptRun.start<pe_script.GameLibrary>(move plan, move lib, seed, move methods)?
+    if script_run.program.recording_only() { world.register_initial_terms(proj, mut script_run) }
+    if proj.game.play is .Some(_) {
+        if script_run.apply_initial_world_state(initial_state) is .Some(why) {
+            script_run.close()
+            return .Err(why)
+        }
+    }
+    let initial_save = script_run.save()?
+    .Ok(EngineCompiledSession {
+        script_run: move script_run
+        seen: move seen
+        initial_save: initial_save.clone()
+        last_save: initial_save
+        seed
+        packaged: packaged_simulation(proj, link)
+        marks: GuestMarks.new()
+    })
+}
+
+pub fn EngineCompiledSession.close(mut s: EngineCompiledSession) {
+    for i in 0u64..s.editions.len() { s.editions[i].script_run.close() }
+    s.editions.clear()
+    for i in 0u64..s.replacement.len() { pe.Program.close(mut s.replacement[i].library) }
+    s.replacement.clear()
+    s.script_run.close()
+}
+
+/// Compiles and attaches a live native `pe_script.GameLibrary` session onto an existing `run_id`
+/// in `svc.runner` so all subsequent `svc.call("run.step" | "run.snapshot" | "run.restore" | ...)`
+/// execute real compiled native `pe.Frame` code with zero capability leaks into `EngineService.call`!
+pub fn EngineService.open_compiled_run(
+    mut svc: EngineService,
+    session_id: str,
+    run_id: str,
+) -> Result<bool, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let .Some(mr) = svc.runner.run_of(session_id, run_id) else {
+        return .Err(no_such_run(run_id))
+    }
+    let .Some(proj) = mr.run.template() else { return .Ok(false) }
+    if !project_uses_compiled_pe_frame(proj) { return .Ok(false) }
+    let seed = mr.run.state.seed
+    let hooks = svc.runner.world_hooks
+    let sess = match EngineCompiledSession.open(proj, seed, hooks, svc.program_place()) {
+        .Ok(s) => move s
+        .Err(why) => return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+    }
+    if svc.runner.runs.index_of(run_id) is .Some(at) && svc.runner.runs.val(at).run.untouched() {
+        svc_sync_compiled_initial_state(mut svc.runner.runs.vals[at].run, mut sess)
+    }
+    svc.runner.close_compiled(run_id)
+    let _ = svc.runner.compiled.insert(run_id.clone(), move sess)
+    .Ok(true)
+}
+
+/// Executes one deterministic compiled native `pe.Frame` tick using the already-loaded `GameLibrary`,
+/// syncing `cur_save` cleanly on `run.restore` / `run.seek` with zero `pe_script.GameDlRaw` needed!
+pub fn EngineCompiledSession.step_tick<P: world.PluginSet + std.Storable>(
+    mut s: EngineCompiledSession,
+    cur_save: str,
+    tick: u32,
+    seat: u32,
+    seed: u32,
+    mut play: world.Arcade,
+    mut plugins: P,
+    mut events: Vec<world.SimEvent>,
+    mut finish_out: Option<world.MatchEnd>,
+) -> Result<(str, str), str> {
+    // The runner has led a private state to this tick already
+    let recorded = s.is_private()
+    s.marks.leave()
+    let target_save = if cur_save.is_empty() { s.initial_save.clone() } else { cur_save.clone() }
+    if !recorded && target_save != s.last_save {
+        if s.script_run.restore(target_save) is .Some(why) {
+            return .Err("compiled script restore failed: ${why}")
+        }
+        s.last_save = target_save
+    }
+    if s.seed != seed {
+        s.script_run.set_seed(seed)
+        s.seed = seed
+    }
+    if !s.replacement.is_empty() {
+        let next = s.replacement.pop() catch { _ => return .Err("missing replacement library") }
+        play.fill_script_seen_full(mut s.script_run, tick, seat, mut s.seen)
+        let bridge = world.ArcadeScriptWorld {
+            arcade: std.mem.replace(mut play, world.Arcade.bare(world.Physics.default(), world.Terrain.default(), -1000.0f32, world.SdkStore.new("")))
+            plugins: std.mem.replace(mut plugins, world.PluginSet.placeholder(plugins))
+            walk: world.WalkGround.none()
+            tick
+            seed
+        }
+        let (back, rejected) = s.script_run.reload<pe_script.GameLibrary, world.ArcadeScriptWorld<P>>(
+            move next.plan, move next.library, move bridge, mut s.seen,
+        )
+        play = move back.arcade
+        plugins = move back.plugins
+        if rejected is .Some(why) { return .Err(why) }
+        s.seen = world.ScriptSeen.of(s.script_run.plan)
+        let (state, save) = s.script_run.state_and_save_for_play(mut play)?
+        s.initial_save = save.clone()
+        s.last_save = save.clone()
+        return .Ok((move state, move save))
+    }
+
+    let intents = s.script_run.json_world_turn(mut play, tick, seat, seed)?
+    s.script_run.measure_calls = play.metrics.enabled
+    play.fill_script_seen_full(mut s.script_run, tick, seat, mut s.seen)
+    let bridge = world.ArcadeScriptWorld {
+        arcade: std.mem.replace(mut play, world.Arcade.bare(world.Physics.default(), world.Terrain.default(), -1000.0f32, world.SdkStore.new("")))
+        plugins: std.mem.replace(mut plugins, world.PluginSet.placeholder(plugins))
+        walk: world.WalkGround.none()
+        tick
+        seed
+    }
+    // Every query and command must see the same set that will advance through physics.
+    // Restore the previous save if a later part of this tick rejects the changes.
+    s.last_save = ""
+    let (back, step_res) = s.script_run.step<pe_script.GameLibrary, world.ArcadeScriptWorld<P>>(move bridge, mut s.seen)
+    play = move back.arcade
+    plugins = move back.plugins
+    let changes = match move step_res {
+        .Ok(c) => move c
+        .Err(why) => return .Err(move why)
+    }
+    s.script_run.record_calls(mut play, tick)
+    play.runtime.npc_world_json = ""
+    play.runtime.queries_json = ""
+    play.apply_intents(intents.view_of(), tick, mut finish_out)?
+    play.apply_script_changes_full(s.script_run.plan, changes, tick, mut events, mut finish_out)?
+    let (world_state_json, next_save) = s.script_run.state_and_save_for_play(mut play)?
+    s.marks.arrive()
+    // What a private game gives is a report. A run that kept it as a save would try to go back to it.
+    if recorded { return .Ok((move world_state_json, "")) }
+    s.last_save = next_save.clone()
+    .Ok((move world_state_json, move next_save))
+}

@@ -1,0 +1,337 @@
+/// Lists of the store, and its journal on disk.
+namespace engine
+
+/// Lists branch lineage revisions newest-first (`revision.list`).
+pub fn ProjectStore.history_rows(st: ProjectStore, start_rev: str) -> Result<Vec<str>, EngineFault> {
+    if !st.revisions.contains(start_rev) {
+        return .Err(EngineFault.new("unknown_revision", "unknown revision '${start_rev}'"))
+    }
+    let lineage = pe_codec.SortedMap.new<bool>()
+    let _ = lineage.insert(start_rev.clone(), true)
+    let i: i64 = st.revision_order.len().to_i64() - 1i64
+    let rows = Vec.new<str>()
+    while i >= 0i64 {
+        let rid = st.revision_order[i.to_u64()]
+        if lineage.contains(rid) {
+            if st.revisions.get_view(rid) is .Some(rev) {
+                rows.push(rev.to_json())
+                if rev.parent is .Some(p) { let _ = lineage.insert(p.clone(), true) }
+                if rev.merged is .Some(m) { let _ = lineage.insert(m.clone(), true) }
+            }
+        }
+        i -= 1i64
+    }
+    .Ok(move rows)
+}
+
+/// Lists all branches in deterministic sorted order (`branch.list`).
+pub fn ProjectStore.branches_json(st: ProjectStore) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"branches\":[")
+    for i in 0u64..st.branches.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if st.branches.val_at_view(i) is .Some(b) {
+            jb.push_raw("{\"branch\":")
+            jb.push_str(b.name)
+            jb.push_raw(",\"revision\":")
+            jb.push_str(b.head)
+            jb.push_raw(",\"owner\":")
+            match b.owner { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Reads sequential audit events strictly after `after_seq` (`events.read`).
+pub fn ProjectStore.read_events_json(st: ProjectStore, after_seq: u64, limit_raw: u64) -> str {
+    let cap = if limit_raw < 1u64 { 1u64 } else if limit_raw > 250u64 { 250u64 } else { limit_raw }
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"rows\":[")
+    let emitted: u64 = 0u64
+    let cursor = after_seq
+    let more = false
+    for i in 0u64..st.events.len() {
+        let ev = st.events[i]
+        if ev.sequence <= after_seq { continue }
+        if emitted == cap {
+            more = true
+            break
+        }
+        if emitted > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(ev.to_json())
+        cursor = ev.sequence
+        emitted += 1u64
+    }
+    jb.push_raw("],\"after\":")
+    jb.push_u64(cursor)
+    jb.push_raw(",\"more\":")
+    jb.push_bool(more)
+    jb.push_raw(",\"gap\":false}")
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Scoped `std.sys.Fs` Disk Persistence for Store Journal + Content Blobs
+// ---------------------------------------------------------------------------
+
+/// Encodes store metadata (revisions, branches, sessions, events, counters) as canonical JSON.
+pub fn ProjectStore.journal_to_json(st: ProjectStore) -> str {
+    let jb = JsonOut.with_capacity(2048u64)
+    jb.push_raw("{\"schema\":1,\"rootLabel\":")
+    jb.push_str(st.root_label)
+    jb.push_raw(",\"nextSeq\":")
+    jb.push_u64(st.next_seq)
+    jb.push_raw(",\"nextToken\":")
+    jb.push_u64(st.next_token)
+    jb.push_raw(",\"clockTick\":")
+    jb.push_u64(st.clock_tick)
+    jb.push_raw(",\"checkoutRevision\":")
+    jb.push_str(st.checkout_revision)
+    jb.push_raw(",\"revisions\":[")
+    for i in 0u64..st.revision_order.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if st.revisions.get_view(st.revision_order[i]) is .Some(r) {
+            jb.push_raw(r.to_json())
+        }
+    }
+    jb.push_raw("],\"branches\":[")
+    for i in 0u64..st.branches.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if st.branches.val_at_view(i) is .Some(b) {
+            jb.push_raw("{\"name\":")
+            jb.push_str(b.name)
+            jb.push_raw(",\"head\":")
+            jb.push_str(b.head)
+            jb.push_raw(",\"owner\":")
+            match b.owner { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
+            jb.push_raw(",\"undo\":")
+            jb.push_str_list(b.undo_stack.view_of())
+            jb.push_raw(",\"redo\":")
+            jb.push_str_list(b.redo_stack.view_of())
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw("],\"events\":[")
+    for i in 0u64..st.events.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(st.events[i].to_json())
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Persists store journal, content-addressed tree blobs, and checked-out source files to `root`.
+pub fn ProjectStore.save_to_disk(st: ProjectStore, root: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let eng_dir = "${root}/.engine"
+    let trees_dir = "${root}/.engine/trees"
+    if (try std.sys.Fs.make_dir_all(trees_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed to create '${trees_dir}'"))
+    }
+    // Persist every unique tree blob content-addressed by BLAKE3 digest
+    for i in 0u64..st.pieces.manifests.len() {
+        if st.pieces.manifests.key_at(i) is .Some(digest) {
+            let tree_path = "${trees_dir}/${digest}.json"
+            let exists = std.sys.Fs.exists(tree_path) catch { std.sys.IoError { .. } => false }
+            if !exists {
+                let body = st.pieces.get(digest)?
+                let b = std.bytes.of_str(body)
+                if (try std.sys.Fs.write(tree_path, b)).is_err() {
+                    return .Err(EngineFault.new("io_error", "failed to write tree '${tree_path}'"))
+                }
+            }
+        }
+    }
+    let jpath = "${eng_dir}/journal.json"
+    let jbytes = std.bytes.of_str(st.journal_to_json())
+    if (try std.sys.Fs.write(jpath, jbytes)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed to write journal '${jpath}'"))
+    }
+    // Materialize checked-out main head to working source files
+    let head_rev = st.branch_head("main")?
+    let head_proj = st.read_revision(head_rev)?
+    let _ = write_project_dir(root, head_proj)?
+    .Ok(())
+}
+
+/// Reloads a persisted `ProjectStore` from `root/.engine/` and verifies every tree BLAKE3 digest.
+pub fn ProjectStore.load_from_disk(root: str) -> Result<ProjectStore, EngineFault> needs { std.sys.Fs } {
+    let jpath = "${root}/.engine/journal.json"
+    let jtxt = std.sys.Fs.read_text(jpath) catch {
+        _ => return .Err(EngineFault.new("io_error", "failed to read '${jpath}'"))
+    }
+    let v = parse_json_obj(jtxt)?
+    let root_label = match j_opt_str(v, "rootLabel") { .Some(s) => s, .None => root.clone() }
+    let next_seq = j_opt_u64(v, "nextSeq", 2u64)?
+    let next_token = j_opt_u64(v, "nextToken", 1u64)?
+    let clock_tick = j_opt_u64(v, "clockTick", 1u64)?
+    let checkout_revision = j_req_str(v, "checkoutRevision")?
+
+    let pieces = PieceStore.new()
+    let revisions = pe_codec.SortedMap.new<Revision>()
+    let rev_order = Vec.new<str>()
+    if v.get_view("revisions") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let rv = items[i]
+            let rid = j_req_str(rv, "revision")?
+            let seq = j_opt_u64(rv, "sequence", i + 1u64)?
+            let tree = j_req_str(rv, "tree")?
+            let parent = j_opt_str(rv, "parent")
+            let merged = j_opt_str(rv, "merged")
+            let actor = match j_opt_str(rv, "actor") { .Some(s) => s, .None => "local" }
+            let message = match j_opt_str(rv, "message") { .Some(s) => s, .None => "" }
+            let created = j_opt_u64(rv, "time", 1u64)?
+
+            // Load and verify content-addressed tree blob from disk
+            if !pieces.manifests.contains(tree) {
+                let tpath = "${root}/.engine/trees/${tree}.json"
+                let tbody = std.sys.Fs.read_text(tpath) catch {
+                    _ => return .Err(EngineFault.new("store_corrupt", "missing tree blob '${tpath}'"))
+                }
+                let actual = pieces.put(tbody)
+                if actual != tree {
+                    return .Err(EngineFault.new("store_corrupt", "tree blob checksum mismatch for '${tree}'"))
+                }
+            }
+            let _ = revisions.insert(rid.clone(), Revision {
+                sequence: seq
+                id: rid.clone()
+                tree
+                parent
+                merged
+                actor
+                message
+                created
+            })
+            rev_order.push(rid)
+        }
+    }
+
+    let branches = pe_codec.SortedMap.new<Branch>()
+    if v.get_view("branches") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let bv = items[i]
+            let name = j_req_str(bv, "name")?
+            let head = j_req_str(bv, "head")?
+            let owner = j_opt_str(bv, "owner")
+            let undo_stack = j_opt_str_list(bv, "undo")
+            let redo_stack = j_opt_str_list(bv, "redo")
+            let _ = branches.insert(name.clone(), Branch {
+                name
+                head
+                owner
+                undo_stack: move undo_stack
+                redo_stack: move redo_stack
+            })
+        }
+    }
+
+    let events = Vec.new<StoreEvent>()
+    if v.get_view("events") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let ev = items[i]
+            let seq = j_opt_u64(ev, "seq", i + 1u64)?
+            let kind = match j_opt_str(ev, "kind") { .Some(s) => s, .None => "event" }
+            let actor = match j_opt_str(ev, "actor") { .Some(s) => s, .None => "local" }
+            let data_json = match j_field_json(ev, "data") { .Some(s) => s, .None => "{}" }
+            let time = j_opt_u64(ev, "time", 1u64)?
+            events.push(StoreEvent { sequence: seq, kind, actor, data_json, time })
+        }
+    }
+
+    let st = ProjectStore {
+        root_label
+        pieces: move pieces
+        revisions: move revisions
+        revision_order: move rev_order
+        branches: move branches
+        sessions: pe_codec.SortedMap.new<Session>()
+        stages: pe_codec.SortedMap.new<StageRecord>()
+        receipts: pe_codec.SortedMap.new<IdempotencyReceipt>()
+        events: move events
+        next_seq
+        next_token
+        clock_tick
+        checkout_revision
+        checkout_files: pe_codec.SortedMap.new<str>()
+        saved_checkpoint: .None
+        rollback_count: 0u64
+        changed: Vec.new<ChangedRow>()
+    }
+    st.changed = every_row(st)
+    // Populate checkout file digest map from disk head
+    if st.branch_head("main") is .Ok(hrev) {
+        if st.read_revision(hrev) is .Ok(hp) {
+            let recs = hp.source_records()
+            for i in 0u64..recs.len() {
+                if recs.key_at(i) is .Some(k) && recs.val_at_view(i) is .Some(val) {
+                    let _ = st.checkout_files.insert(k.to_owned(), pe_codec.digest_str(val))
+                }
+            }
+        }
+    }
+    .Ok(move st)
+}
+
+test "revision pieces preserve Unicode across every interior UTF-8 cut" {
+    let store = PieceStore.new()
+    for scalar in ["é", "…", "🪐"] {
+        for split in 1u64..scalar.len() {
+            let tree = std.bytes.Bytes.with_capacity(PIECE_CHUNK_BYTES * 3u64)
+            for _ in 0u64..(PIECE_CHUNK_BYTES - split) { tree.push_byte(97u8) }
+            tree.push_str(scalar)
+            for _ in 0u64..(PIECE_CHUNK_BYTES - scalar.len() - split) { tree.push_byte(98u8) }
+            tree.push_str(scalar)
+            tree.push_str("tail")
+            let original = tree.into_str_lossy()
+            let digest = store.put(original)
+            assert store.get(digest) is .Ok(actual) && actual == original
+            let count = store.unique_chunks()
+            assert store.put(original) == digest && store.unique_chunks() == count
+            assert store.clone_store().get(digest) is .Ok(again) && again == original
+        }
+    }
+}
+
+@overflow(wrap)
+fn journal_sample(n: u64) -> Vec<u8> {
+    let x = 7u64
+    let data = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        data.push((32u64 + (x >> 33u64) % 90u64).to_u8())
+    }
+    move data
+}
+
+test "revision pieces match native journal cuts and share the unedited tail" {
+    let data = journal_sample(2000000u64)
+    let ends = piece_ends(data.view_of())
+    // Sizes produced by cut(text(2_000_000, 7)) in crates/engine/src/pieces.rs.
+    let expected = [
+        27658u64, 76871u64, 48528u64, 61026u64, 34995u64, 131072u64, 33663u64, 45111u64,
+        77686u64, 46055u64, 128766u64, 8585u64, 21805u64, 9578u64, 20255u64, 26258u64,
+        97814u64, 58039u64, 18588u64, 44661u64, 90340u64, 53840u64, 18656u64, 19039u64,
+        43177u64, 8935u64, 16671u64, 131072u64, 88938u64, 75049u64, 27445u64, 61807u64,
+        16741u64, 27405u64, 16520u64, 73820u64, 127861u64, 13002u64, 59692u64, 12976u64
+    ]
+    assert ends.len() == expected.len()
+    let start = 0u64
+    for i in 0u64..expected.len() {
+        assert ends[i] - start == expected[i]
+        start = ends[i]
+    }
+    let store = PieceStore.new()
+    let original = std.text.from_utf8_lossy(data.view_of())
+    let first = store.put(original)
+    let changed = std.bytes.Bytes.with_capacity(2000040u64)
+    changed.push_bytes(data.view_of()[0u64..900000u64])
+    changed.push_str("something longer than before")
+    changed.push_bytes(data.view_of()[900010u64..])
+    let edited = changed.into_str_lossy()
+    let next = store.put(edited)
+    assert store.unique_chunks() == expected.len() + 1u64
+    assert store.get(first) is .Ok(a) && a == original
+    assert store.get(next) is .Ok(b) && b == edited
+}

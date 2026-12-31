@@ -1,0 +1,309 @@
+/// Tests of the options, the camera and the cells of a scene.
+namespace pe_player_web
+
+test "W9-R1 web: open options propagate Subgroups & Bindless to Keeper and grade JSON round-trips ACES2/AgX/LensOptics/ColorLut" {
+    let opts = match parse_web_scene_open_opts(
+        320u32, 180u32, 320u32, 180u32, false, 0u32, 0u64,
+        "{\"subgroups\":true,\"bindlessTextures\":true,\"maxBindlessTextures\":64}",
+    ) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    assert (opts.gpu_features & pe_gpu_abi.FEAT_SUBGROUPS) != 0u32
+    assert (opts.gpu_features & pe_gpu_abi.FEAT_BINDLESS_TEXTURES) != 0u32
+    assert opts.max_bindless_textures == 64u32
+
+    let project = world.Project.new(world.Game.default("w9w", "W9W"), world.SceneData.new("main"))
+    let (kb, _) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, project, "", opts.gpu_features, opts.max_bindless_textures)
+    assert kb.view_of()[0u64].dev.has_subgroups()
+    assert kb.view_of()[0u64].dev.has_bindless_textures()
+    assert kb.view_of()[0u64].dev.max_bindless_textures == 64u32
+
+    let grade_json = "{\"curve\":\"agxPunchy\",\"lensOptics\":{\"chromaticAberration\":0.015,\"lensDistortion\":-0.1,\"bloomStreak\":0.4,\"lutStrength\":0.75},\"colorLut\":{\"contrast\":1.15,\"warmth\":0.3,\"tealShadows\":0.4,\"saturation\":1.05}}"
+    let val = std.json.Value.parse(grade_json) catch { _ => { assert false; return } }
+    let parsed = match parse_web_grade_value(val) {
+        .Ok(g) => g
+        .Err(_) => { assert false; return }
+    }
+    assert parsed.curve == .AgxPunchy
+    assert parsed.lens_optics is .Some(lo) && std.f32.abs(lo.lut_strength - 0.75f32) < 1e-5f32
+    assert parsed.color_lut is .Some(cl) && std.f32.abs(cl.teal_shadows - 0.4f32) < 1e-5f32
+    let jw = std.json.Writer.new()
+    write_web_grade_json(mut jw, parsed)
+    let emitted = jw.finish()
+    assert emitted.contains("\"agxPunchy\"") && emitted.contains("\"lensOptics\"") && emitted.contains("\"colorLut\"")
+}
+
+test "w12c6_web_cinema_rig_drives_rendered_camera" {
+    let world_json = r##"{
+      "game": {
+        "schema": 1,
+        "id": "w12c6-web-cin",
+        "name": "W12C6 Web Cinema",
+        "scene": "main",
+        "seed": 53,
+        "tickLimit": 600,
+        "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": { "state": {}, "controls": { "move": false } },
+        "pluginConfigs": { "cinema": { "enabled": true } }
+      },
+      "scene": {
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+          {
+            "id": "camera",
+            "name": "Camera",
+            "components": {
+              "Transform": { "translation": [-6, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+              "Camera": { "target": [0, 1, 0], "fov": 50 },
+              "PluginData": {
+                "cinema.CameraRig": {
+                  "kind": "dolly",
+                  "name": "web_live_dolly",
+                  "durationSec": 2.0,
+                  "lookTarget": [0, 1, 0],
+                  "rail": {
+                    "mode": "catmullRom",
+                    "waypoints": [
+                      { "position": [-6, 3, 8], "bankDeg": 15.0 },
+                      { "position": [6, 3, 8], "bankDeg": 15.0 }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "scripts": {
+        "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }"
+      }
+    }"##
+    let .Ok(game) = WebGameSession.open_boxed(world_json, []) else { assert false; return }
+    {
+        let gl = game.view_of_mut()
+        assert gl[0u64].run.step_n(30u32) is .Ok(30u32)
+    }
+    let .Some((c_eye, c_target, c_fov, c_roll)) = web_cinema_rig_camera(game.view_of()[0u64].run.plugins) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(c_eye[0u64] - game.view_of()[0u64].run.state.play.camera.eye[0u64]) > 1.0f32
+
+    let empty_b: [u8; 0] = []
+    let .Ok((spb, _)) = WebScenePainter.open_boxed(
+        game.view_of()[0u64], empty_b, empty_b, empty_b, empty_b,
+        320u32, 180u32, 320u32, 180u32, false, 0u32, 0u64, false, "{}",
+    ) else {
+        assert false
+        return
+    }
+    let ui = WebUiSession.new(320u32, 180u32)
+    let spl = spb.view_of_mut()
+    assert spl[0u64].draw_frame(game.view_of()[0u64], mut ui, 0.0f32, "{}") is .Ok(_)
+    let lens = spl[0u64].running.view_of()[0u64].picture.lens
+    assert std.f32.abs(lens.eye.x - c_eye[0u64]) < 1e-4f32
+    assert std.f32.abs(lens.eye.y - c_eye[1u64]) < 1e-4f32
+    assert std.f32.abs(lens.eye.z - c_eye[2u64]) < 1e-4f32
+    assert std.f32.abs(lens.target.x - c_target[0u64]) < 1e-4f32
+    assert std.f32.abs(lens.fov - c_fov) < 1e-4f32
+    assert std.f32.abs(lens.roll - c_roll) < 1e-4f32
+}
+
+priv fn w12d2_web_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+// #if pe-pcg
+test "w12d2_web_draw_frame_forwards_project_to_pcg_with_zero_idle_alloc_and_live_opaque_indirect_draw" {
+    let empty_b: [u8; 0] = []
+    let idle_world = r##"{
+      "game": {
+        "schema": 1, "id": "w12d2-web-idle", "name": "W12D2 Web Idle",
+        "scene": "main", "seed": 7, "tickLimit": 600, "rules": "game",
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": { "state": {}, "controls": { "move": false } }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [{ "id": "camera", "name": "Camera", "components": { "Transform": { "translation": [0, 8, 16], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Camera": { "target": [0, 1, 0], "fov": 50 } } }]
+      },
+      "scripts": { "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }" }
+    }"##
+    let .Ok(g_idle) = WebGameSession.open_boxed(idle_world, []) else { assert false; return }
+    let .Ok((sp_idle, _)) = WebScenePainter.open_boxed(
+        g_idle.view_of()[0u64], empty_b, empty_b, empty_b, empty_b,
+        128u32, 72u32, 128u32, 72u32, false, 0u32, 0u64, false, "{}",
+    ) else { assert false; return }
+    let ui0 = WebUiSession.new(128u32, 72u32)
+    {
+        let spl = sp_idle.view_of_mut()
+        assert spl[0u64].draw_frame(g_idle.view_of()[0u64], mut ui0, 0.0f32, "{}") is .Ok(_)
+        assert !spl[0u64].effects.pcg.has_gpu()
+        assert spl[0u64].effects.pcg.dispatched_count == 0u64
+        assert spl[0u64].effects.pcg.draws_encoded == 0u64
+    }
+
+    let pcg_world = r##"{
+      "game": {
+        "schema": 1, "id": "w12d2-web-pcg", "name": "W12D2 Web PCG",
+        "scene": "main", "seed": 7, "tickLimit": 600, "rules": "game",
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": { "state": {}, "controls": { "move": false } }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "recipes": {
+          "pcg.monoliths": { "seed": 99, "bounds": [-10, -10, 10, 10], "gridNx": 6, "gridNz": 6, "density": 0.9 }
+        },
+        "entities": [{ "id": "camera", "name": "Camera", "components": { "Transform": { "translation": [0, 8, 16], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Camera": { "target": [0, 1, 0], "fov": 50 } } }]
+      },
+      "scripts": { "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }" }
+    }"##
+    let .Ok(g_pcg) = WebGameSession.open_boxed(pcg_world, []) else { assert false; return }
+    let .Ok((sp_pcg, _)) = WebScenePainter.open_boxed(
+        g_pcg.view_of()[0u64], empty_b, empty_b, empty_b, empty_b,
+        128u32, 72u32, 128u32, 72u32, false, 0u32, 0u64, false, "{}",
+    ) else { assert false; return }
+    let ui1 = WebUiSession.new(128u32, 72u32)
+    {
+        let spl = sp_pcg.view_of_mut()
+        assert spl[0u64].draw_frame(g_pcg.view_of()[0u64], mut ui1, 0.0f32, "{}") is .Ok(_)
+        assert spl[0u64].effects.pcg.has_gpu() && spl[0u64].effects.pcg.has_draw_gpu()
+        assert spl[0u64].effects.pcg.dispatched_count == 1u64
+        assert spl[0u64].effects.pcg.draws_encoded == 1u64
+        // Frame 2 (unchanged recipe): compute does NOT re-run, `.Opaque` indirect draw STILL runs!
+        assert spl[0u64].draw_frame(g_pcg.view_of()[0u64], mut ui1, 0.0f32, "{}") is .Ok(_)
+        assert spl[0u64].effects.pcg.dispatched_count == 1u64
+        assert spl[0u64].effects.pcg.draws_encoded == 2u64
+        let before_ret = spl[0u64].keeper.dev.leases.live_count()
+        let fx_out = std.mem.replace(mut spl[0u64].effects, WebEffects {})
+        fx_out.retire_all(mut spl[0u64].keeper.dev)
+        spl[0u64].effects = move fx_out
+        let seq = spl[0u64].submit_seq + 2u64
+        spl[0u64].keeper.sent(seq)
+        spl[0u64].keeper.finished(seq)
+        let f_end = spl[0u64].keeper.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        let _ = spl[0u64].keeper.dev.complete_fence(f_end)
+        assert spl[0u64].keeper.dev.leases.live_count() < before_ret
+        assert spl[0u64].keeper.dev.leases.retired_count() == 0u64
+    }
+}
+// #endif pe-pcg
+
+test "w12d2_web_streamed_cells_attach_cooked_vmd1_and_imp_hlod_without_box_fallbacks_and_detach_cleanly" {
+    let empty_b: [u8; 0] = []
+    let streamed_world = r##"{
+      "game": {
+        "schema": 1, "id": "w12d2-web-hlod", "name": "W12D2 Web HLOD",
+        "scene": "main", "seed": 11, "tickLimit": 600, "rules": "game",
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": {
+          "state": {},
+          "controls": { "move": false },
+          "levels": {
+            "version": 1, "initial": "start", "shared": ["camera"], "references": [],
+            "scenes": { "start": {} },
+            "cells": {
+              "size": 64, "origins": { "start": [0, 0, 0] },
+              "terrain": { "segments": 8, "seed": 1, "relief": 0.0, "ridges": 0 },
+              "stream": {
+                "extent": { "min": [0, 0, 0], "max": [8, 0, 4] },
+                "assign": true, "stamps": [],
+                "budget": { "maxLive": 9, "loadsPerTick": 4, "maxEntities": 256, "maxParked": 16 },
+                "far": { "cells": 8, "standins": 64 }
+              }
+            }
+          }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [{ "id": "camera", "name": "Camera", "components": { "Transform": { "translation": [0, 8, 16], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Camera": { "target": [128, 12, 0], "fov": 50 } } }]
+      },
+      "scripts": { "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }" }
+    }"##
+    let .Ok(game) = WebGameSession.open_boxed(streamed_world, []) else { assert false; return }
+    let .Ok((spb, _)) = WebScenePainter.open_boxed(
+        game.view_of()[0u64], empty_b, empty_b, empty_b, empty_b,
+        128u32, 72u32, 128u32, 72u32, false, 0u32, 0u64, false, "{}",
+    ) else { assert false; return }
+
+    // 1. Build real binary VMD1 HLOD mesh and IMP1 octahedral impostor atlas.
+    let vs = Vec.new<art.ModelVertex>()
+    vs.push(art.ModelVertex { pos: [0.0f32, 24.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [-10.0f32, 0.0f32, -10.0f32], normal: [-90i8, 90i8, -90i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [10.0f32, 0.0f32, -10.0f32], normal: [90i8, 90i8, -90i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [0.0f32, 0.0f32, 10.0f32], normal: [0i8, 90i8, 90i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    let model = art.Model.none()
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 9u32, min: [-10.0f32, 0.0f32, -10.0f32], max: [10.0f32, 24.0f32, 10.0f32]
+        material: art.Finish { color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], roughness: 0.7f32, metallic: 0.0f32, average: [0.9f32, 0.15f32, 0.12f32] }
+    })
+    let stream = art.VisualStream.new()
+    stream.vertices = move vs
+    stream.indices = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32]
+    let vmd_bytes = art.ModelFile.write(art.ModelFile {
+        model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [],
+    })
+    let imp_bytes = Vec.new<u8>()
+    w12d2_web_push_u32_le(mut imp_bytes, pe_render.FAR_IMP_MAGIC)
+    w12d2_web_push_u32_le(mut imp_bytes, 16u32)
+    w12d2_web_push_u32_le(mut imp_bytes, 16u32)
+    w12d2_web_push_u32_le(mut imp_bytes, 4u32)
+    w12d2_web_push_u32_le(mut imp_bytes, 0u32)
+    for _ in 0u64..256u64 { imp_bytes.push(30u8); imp_bytes.push(220u8); imp_bytes.push(70u8); imp_bytes.push(255u8) }
+
+    let spl = spb.view_of_mut()
+    let cell_json = r##"{"cell":[2,0,0],"name":"web_spire","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":0,"visuals":[],"hlod":{"clusters":[{"boundsMin":[-10,0,-10],"boundsMax":[10,24,10],"dominantColor":"#666b70","roughness":0.7,"metallic":0.0,"hlod1Asset":"hlod/web/spire.vmd1","hlod1Triangles":3,"impostorAsset":"hlod/web/spire.imp","impostorCardCount":4,"octahedralGridSize":4}]}}"##
+    assert spl[0u64].cell_data(cell_json) is .Ok(_)
+
+    // 2. `cell_wants` & `wanted_hlod_assets` advertise both missing cooked HLOD assets.
+    let wants = spl[0u64].cell_wants(game.view_of()[0u64])
+    assert wants.contains("\"hlodAssets\":[\"hlod/web/spire.vmd1\",\"hlod/web/spire.imp\"]")
+    assert spl[0u64].wanted_hlod_assets().len() == 2u64
+
+    // 3. Deliver `.vmd1` via `install_hlod_asset` and `.imp` via JSON `cell_data` base64 envelope!
+    assert spl[0u64].install_hlod_asset("hlod/web/spire.vmd1", vmd_bytes.view_of()) is .Ok(_)
+    let imp_b64 = pe_codec.base64_encode(imp_bytes.view_of())
+    assert spl[0u64].cell_data("{\"hlodAsset\":\"hlod/web/spire.imp\",\"base64\":\"${imp_b64}\"}") is .Ok(_)
+    assert spl[0u64].wanted_hlod_assets().is_empty()
+    assert spl[0u64].hlod_assets_attached == 2u64
+
+    // 4. Prepare streamed cells at HLOD1 distance -> draws real cooked `.vmd1` mesh (0 proxy box fallbacks)!
+    assert spl[0u64].prepare_streamed_cells(game.view_of()[0u64], pe_math.Vec3.new(20.0f32, 10.0f32, 0.0f32), 0.0f32) is .Ok(_)
+    {
+        let ff: view pe_render.FarField = spl[0u64].running.view_of()[0u64].painter.extras.far_field
+        assert ff.cooked_hlod_mesh_draws_count() == 1u64
+        assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+    }
+
+    // 5. Prepare streamed cells at far HLOD2 distance -> draws real `.imp` octahedral impostor (0 box fallbacks)!
+    assert spl[0u64].prepare_streamed_cells(game.view_of()[0u64], pe_math.Vec3.new(-220.0f32, 12.0f32, 0.0f32), 0.0f32) is .Ok(_)
+    {
+        let ff: view pe_render.FarField = spl[0u64].running.view_of()[0u64].painter.extras.far_field
+        assert ff.cooked_hlod_impostor_draws_count() >= 1u64
+        assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+    }
+
+    // 6. Detach & clear HLOD assets cleanly -> retires all HLOD GPU leases with 0 leaks!
+    let before_clear = spl[0u64].keeper.dev.leases.live_count()
+    spl[0u64].clear_hlod_assets()
+    let seq = spl[0u64].submit_seq + 2u64
+    spl[0u64].keeper.sent(seq)
+    spl[0u64].keeper.finished(seq)
+    let f_end = spl[0u64].keeper.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = spl[0u64].keeper.dev.complete_fence(f_end)
+    {
+        let ff: view pe_render.FarField = spl[0u64].running.view_of()[0u64].painter.extras.far_field
+        assert ff.attached_hlod_meshes() == 0u64 && ff.attached_impostor_atlases() == 0u64
+    }
+    assert spl[0u64].keeper.dev.leases.live_count() < before_clear
+    assert spl[0u64].keeper.dev.leases.retired_count() == 0u64
+}

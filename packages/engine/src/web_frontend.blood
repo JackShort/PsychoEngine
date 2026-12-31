@@ -1,0 +1,293 @@
+/// Finds the files of the browser player.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Engine Home & Real Browser Frontend Loader (`pack.rs::root`, `pack.rs::frontend`)
+// ---------------------------------------------------------------------------
+
+priv fn install_root_from_exe(exe_path: str) -> Option<str> {
+    let .Some((dir, _)) = rsplit_once_byte(exe_path, 47u8) else { return .None }
+    if dir.ends_with("/bin") || dir == "bin" {
+        return match rsplit_once_byte(dir, 47u8) { .Some((p, _)) => .Some(p), .None => .None }
+    }
+    let cur = dir
+    for _ in 0u64..4u64 {
+        if cur.ends_with("/target") || cur == "target" {
+            return match rsplit_once_byte(cur, 47u8) { .Some((p, _)) => .Some(p), .None => .None }
+        }
+        match rsplit_once_byte(cur, 47u8) {
+            .Some((p, _)) => { cur = p }
+            .None => break
+        }
+    }
+    .None
+}
+
+/// Discovers the PsychoEngine installation root (`override_home` -> `ENGINE_HOME` -> executable
+/// install root -> current working directory `"."`), matching `pack.rs::root`.
+pub fn discover_engine_home(override_home: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if override_home is .Some(h) {
+        if !h.trim().is_empty() { return h.clone() }
+    }
+    if std.sys.Env.var("ENGINE_HOME") is .Some(h) {
+        if !h.trim().is_empty() { return h }
+    }
+    if (try std.sys.Process.self_path()) is .Ok(exe) {
+        if install_root_from_exe(exe) is .Some(home) {
+            let has_web = std.sys.Fs.exists("${home}/web") catch { _ => false }
+            let has_target = std.sys.Fs.exists("${home}/target") catch { _ => false }
+            if has_web || has_target { return home }
+        }
+    }
+    "."
+}
+
+pub struct LoadedWebFrontend {
+    pub template: str
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    pub notices_bytes: Vec<u8>
+    pub wasm_bytes: u64
+    pub player_js_bytes: u64
+    pub web_module_count: u64
+}
+
+priv fn check_notices_utf8(data: [u8]) -> Result<(), EngineFault> {
+    let txt = std.text.from_utf8_slice(data) catch {
+        _ => return .Err(EngineFault.new("verify_failed", "empty or invalid UTF-8 in ${NOTICES_FILENAME}"))
+    }
+    if txt.trim().is_empty() {
+        return .Err(EngineFault.new("verify_failed", "empty or invalid UTF-8 in ${NOTICES_FILENAME}"))
+    }
+    .Ok(())
+}
+
+pub fn check_notice_link(html: str, folder: str, present: bool) -> Result<(), EngineFault> {
+    if present || html.contains("<link rel=\"license\"") {
+        let wanted = "<link rel=\"license\" href=\"${folder}/${NOTICES_FILENAME}\">"
+        if !present || !html.contains(wanted) {
+            return .Err(EngineFault.new("verify_failed", "missing or inconsistent ${NOTICES_FILENAME} link and manifest entry"))
+        }
+    }
+    .Ok(())
+}
+
+/// The files a page module names as its neighbours: what it imports, and what it starts as a worker or a
+/// worklet. A name in a comment counts as well, which costs one file at most.
+pub fn page_neighbours(text: str) -> Vec<str> {
+    let found = Vec.new<str>()
+    let i = 1u64
+    while i + 2u64 < text.len() {
+        let quote = text.byte(i - 1u64)
+        if text.byte(i) == 46u8 && text.byte(i + 1u64) == 47u8 && (quote == 39u8 || quote == 34u8) {
+            let from = i + 2u64
+            let to = from
+            while to < text.len() && page_name_byte(text.byte(to)) { to += 1u64 }
+            let name = text[from..to].clone()
+            if name.ends_with(".mjs") || name.ends_with(".js") || name.ends_with(".wasm") { found.push(name) }
+            i = to
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn page_name_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8
+}
+
+/// Takes these files out of `sources`, and everything their modules reach. No list has to be kept beside the
+/// modules, and a page never asks its server for a file that the export left out.
+priv fn take_reached(mut sources: pe_codec.SortedMap<Vec<u8>>, first: [str]) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> {
+    let taken = pe_codec.SortedMap.new<Vec<u8>>()
+    let open: Vec<(str, str)> = []
+    for name in first { open.push((name.clone(), "the page")) }
+    while open.try_pop() is .Some((name, by)) {
+        if taken.contains(name) { continue }
+        let .Some(bytes) = sources.remove(name) else {
+            return .Err(EngineFault.new("missing_frontend", "'${by}' needs '${name}', and the web player has no such file"))
+        }
+        if name.ends_with(".mjs") || name.ends_with(".js") {
+            let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+                _ => return .Err(EngineFault.new("missing_frontend", "'${name}' is not UTF-8 text"))
+            }
+            let wanted = page_neighbours(text)
+            for next in wanted { open.push((next.clone(), name.clone())) }
+        }
+        let _ = taken.insert(name, move bytes)
+    }
+    .Ok(move taken)
+}
+
+priv fn is_web_asset_ext(name: str) -> bool {
+    let ext = match rsplit_once_byte(name, 46u8) { .Some((_, e)) => ascii_lower(e), .None => "" }
+    ext == "mjs" || ext == "svg" || ext == "woff2" || ext == "css" || ext == "txt"
+}
+
+/// Loads the real browser player (`target/client/player_bg.wasm` + `player.js`) and `web/` runtime
+/// modules, filters portable vs arcade shell files, strips unused audio modules,
+/// and verifies `THIRD-PARTY-NOTICES.txt`
+/// + zero authoring markers (`pack.rs::frontend` + lines 369-394).
+pub fn load_web_frontend(
+    engine_home: str,
+    p: Project,
+    has_audio_graphs: bool,
+    has_continuous_or_spatial: bool,
+) -> Result<LoadedWebFrontend, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    load_web_frontend_from(engine_home, "${engine_home}/target/client", false, p, has_audio_graphs, has_continuous_or_spatial)
+}
+
+/// Read the unfiltered client once before selecting the current game's frontend.
+/// Build plans fingerprint this full set including both HTML templates.
+fn web_client_sources(
+    engine_home: str, client_dir: str, threaded: bool, profile: Option<WebClientProfile>,
+) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    let web_dir = "${engine_home}/web"
+    let wasm_path = "${client_dir}/player_bg.wasm"
+    let js_path = "${client_dir}/player.js"
+
+    let wasm = std.sys.Fs.read(wasm_path) catch {
+        _ => return .Err(EngineFault.new("missing_player", "missing WebAssembly player in ${client_dir}, run scripts/wasm.sh web with the same PE_WEB_THREADS setting"))
+    }
+    if wasm.len() < 8u64 || wasm[0u64] != 0u8 || wasm[1u64] != 97u8 || wasm[2u64] != 115u8 || wasm[3u64] != 109u8 {
+        return .Err(EngineFault.new("invalid_player", "'${wasm_path}' is not a valid WebAssembly binary"))
+    }
+    if other_web_player(wasm_path, wasm.view_of(), threaded) is .Some(fault) { return .Err(fault) }
+    let authoring = scan_authoring_markers(wasm.view_of())
+    if !authoring.authoring_tools.is_empty() {
+        return .Err(EngineFault.new("authoring_leak", "refusing to export web player containing authoring-only tools"))
+    }
+    let player_js = std.sys.Fs.read(js_path) catch {
+        _ => return .Err(EngineFault.new("missing_player", "missing WebAssembly player in ${client_dir}, run scripts/wasm.sh web with the same PE_WEB_THREADS setting"))
+    }
+    if threaded {
+        verify_threaded_web_client(client_dir, player_js.view_of(), wasm.view_of())?
+    }
+
+    let raw_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = raw_files.insert("player_bg.wasm", move wasm)
+    let _ = raw_files.insert("player.js", move player_js)
+
+    let web_entries = std.sys.Fs.list(web_dir) catch {
+        _ => return .Err(EngineFault.new("missing_frontend", "cannot read web frontend directory '${web_dir}'"))
+    }
+    for i in 0u64..web_entries.len() {
+        let de = web_entries[i]
+        let name = de.name
+        if !(de.kind is .File) { continue }
+        if name == "network.mjs" || name == "network-render.mjs" { continue }
+        if !is_web_asset_ext(name) { continue }
+        let bytes = std.sys.Fs.read("${web_dir}/${name}") catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot read '${web_dir}/${name}'"))
+        }
+        let _ = raw_files.insert(name.clone(), move bytes)
+    }
+
+    if raw_files.contains("runtime.mjs") && !raw_files.contains("keep.mjs") {
+        return .Err(EngineFault.new("missing_frontend", "missing '${web_dir}/keep.mjs', which the player needs to read its files"))
+    }
+
+    if raw_files.get_view("runtime.mjs") is .Some(worker) && needs_transfer(worker.view_of()) {
+        let own = "${client_dir}/transfer.wasm"
+        let present = std.sys.Fs.exists(own) catch { _ => false }
+        // The codec has no dependency on linked game code or shared memory.
+        let path = if !present { "${engine_home}/target/client/transfer.wasm" } else { own }
+        let reader = read_transfer_client(path)?
+        let _ = raw_files.insert("transfer.wasm", move reader)
+    }
+    if profile is .Some(_) { verify_client_calls(raw_files,client_dir,threaded,profile)? }
+    .Ok(move raw_files)
+}
+
+/// Loads the browser player from `client_dir` (default `target/client` or opt-in threaded
+/// `target/client-threaded` / `PE_WEB_CLIENT` when `threaded` is true, ER-113) and `web/` runtime
+/// modules, filters portable vs arcade shell files, strips unused audio modules,
+/// and verifies `THIRD-PARTY-NOTICES.txt` + zero authoring markers.
+pub fn load_web_frontend_from(
+    engine_home: str,
+    client_dir: str,
+    threaded: bool,
+    p: Project,
+    has_audio_graphs: bool,
+    has_continuous_or_spatial: bool,
+) -> Result<LoadedWebFrontend, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    let native = pe_project.game_project_playable(p.files).project.budgets().target == .Native
+    load_target_frontend(engine_home, client_dir, threaded, p, has_audio_graphs, has_continuous_or_spatial, native)
+}
+
+/// A real project cook already resolved the target. This avoids
+/// parsing all scenes and assets again just to select the player contract.
+fn load_target_frontend(
+    engine_home: str, client_dir: str, threaded: bool, p: Project,
+    has_audio_graphs: bool, has_continuous_or_spatial: bool, native: bool,
+) -> Result<LoadedWebFrontend, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    let web_dir = "${engine_home}/web"
+    let profile: Option<WebClientProfile> = if native { .None } else { .Some(web_client_profile(p)?) }
+    let raw_files = web_client_sources(engine_home, client_dir, threaded, profile)?
+    let .Some(wasm) = raw_files.get_view("player_bg.wasm") else {
+        return .Err(EngineFault.new("invalid_player", "Missing player_bg.wasm"))
+    }
+    if linked_binding(p.game.rules, p.scripts)? is .Some(binding) {
+        check_linked_player(wasm.view_of(), binding)?
+    }
+    let wasm_len = wasm.len()
+    let js_len = match raw_files.get_view("player.js") { .Some(bytes) => bytes.len(), .None => 0u64 }
+    let tmpl_name = pack_template_name(p)
+    let tmpl_text = std.sys.Fs.read_text("${web_dir}/${tmpl_name}") catch {
+        _ => return .Err(EngineFault.new("missing_frontend", "missing HTML template '${web_dir}/${tmpl_name}'"))
+    }
+    let notices = match raw_files.get_view(NOTICES_FILENAME) {
+        .Some(nb) => {
+            check_notices_utf8(nb.view_of())?
+            let c = Vec.with_capacity<u8>(nb.len())
+            c.push_bytes(nb.view_of())
+            move c
+        }
+        .None => return .Err(EngineFault.new("missing_frontend", "missing web/${NOTICES_FILENAME}"))
+    }
+    check_notice_link(tmpl_text, "{{APP}}", true)?
+
+    let portable = !(p.ui_json == "null" || p.ui_json.trim().is_empty())
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let mod_count: u64 = 0u64
+    let raw_keys = raw_files.keys_cloned()
+
+    // The page itself, and what is no module: a card's decoder is started by name, and the notices are linked.
+    let entry = if portable { "platform.mjs" } else { "arcade.mjs" }
+    if !raw_files.contains(entry) {
+        return .Err(EngineFault.new("missing_frontend", "missing web/${entry}, the page of the ${if portable { "portable" } else { "arcade" }} player"))
+    }
+    let first: Vec<str> = [entry.clone(), "player.js", "player_bg.wasm", NOTICES_FILENAME.clone()]
+    if raw_files.contains("transfer.wasm") { first.push("transfer.wasm") }
+    if !portable {
+        if !raw_files.contains("arcade.css") {
+            return .Err(EngineFault.new("missing_frontend", "missing web/arcade.css, the style of the arcade player"))
+        }
+        for name in raw_keys {
+            if name.ends_with(".css") || name.ends_with(".svg") || name.ends_with(".woff2") || (name.ends_with(".txt") && name != NOTICES_FILENAME) {
+                first.push(name.clone())
+            }
+        }
+    }
+    let reached = take_reached(mut raw_files, first.view_of())?
+    for name in reached.keys_cloned() {
+        let .Some(bytes) = reached.remove(name) else { continue }
+        let dest_name = if name == entry { "main.mjs" } else if name == "arcade.css" { "style.css" } else { name.clone() }
+        let _ = files.insert(dest_name, move bytes)
+    }
+
+    // All sources feed the same device transport.
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(k) {
+            if k.ends_with(".mjs") { mod_count += 1u64 }
+        }
+    }
+
+    .Ok(LoadedWebFrontend {
+        template: tmpl_text
+        files: move files
+        notices_bytes: move notices
+        wasm_bytes: wasm_len
+        player_js_bytes: js_len
+        web_module_count: mod_count
+    })
+}

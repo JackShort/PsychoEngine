@@ -1,0 +1,346 @@
+/// Reports about a network game, and the files that it serves.
+namespace pe
+
+priv fn network_event_hash(events: [world.SimEvent]) -> str {
+    let out = engine.JsonOut.with_capacity(256u64)
+    out.push_byte(91u8)
+    for i in 0u64..events.len() {
+        if i != 0u64 { out.push_byte(44u8) }
+        let row = events[i]
+        out.push_raw("{\"tick\":")
+        out.push_u64(row.tick.to_u64())
+        out.push_raw(",\"kind\":")
+        out.push_str(row.kind)
+        if !row.detail.is_empty() {
+            out.push_raw(",\"detail\":")
+            out.push_str(row.detail)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    pe_codec.digest_str(out.into_str())
+}
+
+priv fn network_fields(state: std.json.Value, args: std.json.Value) -> Result<str, engine.EngineFault> {
+    let .Some(.List { items }) = args.get_view("fields") else { return .Ok("") }
+    if items.len() > 64u64 { return .Err(engine.EngineFault.new("invalid_fields", "at most 64 JSON pointer fields")) }
+    let fields = pe_codec.SortedMap.new<str>()
+    for i in 0u64..items.len() {
+        let .Str { value: key } = items[i] else {
+            return .Err(engine.EngineFault.new("invalid_fields", "use JSON pointers into world state"))
+        }
+        if key.len() > 256u64 || !key.starts_with("/") {
+            return .Err(engine.EngineFault.new("invalid_fields", "use JSON pointers into world state"))
+        }
+        let row = match engine.route_pointer_get(state, key) {
+            .None => "{\"status\":\"missing\",\"reason\":\"no such state field\"}"
+            .Some(value) => {
+                let raw = std.json.encode<std.json.Value>(value)
+                let small = if raw.len() > 1024u64 {
+                    "{\"abbreviated\":true,\"digest\":\"${pe_codec.digest_str(raw)}\",\"bytes\":${raw.len()}}"
+                } else { raw.clone() }
+                "{\"status\":\"measured\",\"value\":${small}}"
+            }
+        }
+        let _ = fields.insert(key.clone(), move row)
+    }
+    .Ok(",\"fields\":${pe_network.sorted_raw_json_map(fields)}")
+}
+
+priv fn network_game_state(track: NetworkTrack, args: std.json.Value) -> Result<str, engine.EngineFault> {
+    let run = track.run
+    let snapshot = engine.parse_json_obj(run.snapshot_json())?
+    let play = run.state.play
+    let .Some(frame) = snapshot.get_view("play") else {
+        return .Err(engine.EngineFault.new("missing_play", "the network build has no game state"))
+    }
+    let data = engine.j_field_json(frame, "state") ?? "null"
+    let camera = engine.j_field_json(frame, "camera") ?? "null"
+    let ui = engine.j_field_json(frame, "ui") ?? "null"
+    let outcome = engine.j_field_json(snapshot, "result") ?? "null"
+    let error = match run.paused_error { .Some(s) => std.json.encode(s), .None => "null" }
+    let fields = network_fields(snapshot, args)?
+    let world_state = "{\"tick\":${run.state.tick},\"seed\":${run.state.seed},\"seat\":${world.seat_text(run.state.player)},\"limit\":${run.state.limit},\"outcome\":${outcome},\"orders\":${run.state.orders},\"play\":{\"actors\":${play.poses.len()},\"bodies\":${play.physics.len()},\"state\":${data},\"camera\":${camera},\"ui\":${ui}},\"digest\":${std.json.encode(track.digest)},\"simulation\":${std.json.encode(run.simulation)},\"horizon\":${run.horizon},\"events\":${run.events.len()},\"error\":${error}}"
+    .Ok("{\"world\":${world_state}${fields}}")
+}
+
+priv fn network_game_actor_rows(room: pe_network.Room, peers: Option<u64>, w: pe_network.SimWorld,
+    args: std.json.Value, view_name: str, client: str, network: str,
+) -> Result<str, engine.EngineFault> {
+    let alpha = engine.j_opt_f64(args, "alpha", 1.0f64).to_f32()
+    if alpha < 0.0f32 || alpha > 1.0f32 { return .Err(engine.EngineFault.new("invalid_alpha", "alpha must be within zero and one")) }
+    let filter = engine.j_opt_str(args, "entity")
+    let rows = Vec.new<str>()
+    let previous = ""
+    if view_name == "replicated" && peers is .Some(pi) {
+        previous = ",\"fromTick\":${room.peers[pi].previous_tick},\"alpha\":${pe_codec.fmt_f32_shortest(alpha)}"
+    }
+    for i in 0u64..w.entities.len() {
+        let ent = w.entities[i]
+        if !ent.visible { continue }
+        if filter is .Some(id) && id != ent.id { continue }
+        let at = ent.translation
+        let rot = ent.rotation
+        if view_name == "replicated" && peers is .Some(pi) {
+            let .Some(sample) = room.peers[pi].sample_pose(ent.id, alpha, 0.0f32) else { continue }
+            at = sample.at
+            rot = sample.rotation
+        }
+        let owner = match ent.owner_seat { .Some(x) => "${x}", .None => "null" }
+        let row = engine.JsonOut.with_capacity(120u64)
+        row.push_raw("{\"entity\":")
+        row.push_str(ent.id)
+        row.push_raw(",\"translation\":")
+        row.push_f32_3(at)
+        row.push_raw(",\"rotation\":")
+        row.push_f32_4(rot)
+        row.push_raw(",\"owner\":${owner}}")
+        rows.push(row.into_str())
+    }
+    let ent_id = match filter { .Some(id) => std.json.encode(id), .None => "null" }
+    let stamp = pe_codec.digest_str("[${std.json.encode(client)},${std.json.encode(view_name)},${alpha},${ent_id}]")
+    let bind = "${network}-${room.tick()}-${stamp[0u64..12u64]}"
+    let page = engine.paginate_rows(rows.view_of(), bind, engine.j_opt_str(args, "cursor"), engine.j_opt_u64(args, "limit", 25u64)?)?.to_json()
+    .Ok("${page[0u64..(page.len() - 1u64)]},\"view\":${std.json.encode(view_name)},\"sampleTick\":${w.tick}${previous}}")
+}
+
+priv fn NetworkGame.read_track(
+    mut g: NetworkGame, room: pe_network.Room, peer: Option<u64>, tick: u32, predict: bool,
+) -> Result<NetworkTrack, str> {
+    let branch = NetworkGame.replay_to(g.authority, "sample", tick, mut g.sessions)?
+    if predict && peer is .Some(index) {
+        let p = room.peers[index]
+        let w = p.confirmed.duplicate()
+        while branch.run.state.tick < p.predicted.tick {
+            let next = branch.run.state.tick + 1u32
+            let changes = Vec.new<pe_network.SeatAxisFrame>()
+            for i in 0u64..p.proposals.len() {
+                let prop = p.proposals.at(i)
+                if prop.tick != next { continue }
+                let frame = pe_network.SeatAxisFrame { seat: prop.seat, axes: prop.duplicate().axes, raw_input: prop.raw_input.clone() }
+                w.set_seat_input(frame.duplicate())
+                changes.push(move frame)
+            }
+            branch.tick(mut w, room.config, changes.view_of(), mut g.sessions, .None)?
+        }
+        if branch.digest != p.predicted.digest() { return .Err("prediction replay disagrees with the speculative timeline") }
+    }
+    .Ok(move branch)
+}
+
+priv fn network_read_track(
+    track: NetworkTrack, room: pe_network.Room, id: str, op: str, args: std.json.Value, peer: Option<u64>,
+    view_name: str, client: str, clock_json: str, version: u64,
+) -> Result<str, engine.EngineFault> {
+    let client_json = std.json.encode(client)
+    let network = std.json.encode(id)
+    let prefix = "\"network\":${network},\"tick\":${room.tick()}"
+    let tick = track.run.state.tick
+    let data = if op == "network.query" {
+        network_game_query(track, args, room.tick())?
+    } else if op == "network.inspect" {
+        let game = network_game_state(track, args)?
+        let inputs = track.run.inputs.commands.len()
+        room.game_overview(client, view_name, game, inputs, clock_json, version)
+    } else if op == "network.recording" {
+        let tape = track.run.recording_text()
+        let extra = if engine.j_opt_bool(args, "lossless", false) { ",\"recordingText\":${std.json.encode(tape)}" } else { "" }
+        let event_hash = network_event_hash(track.run.events.view_of())
+        "{\"client\":${client_json},\"recording\":${tape},\"eventHash\":${std.json.encode(event_hash)},\"diagnostic\":${room.interventions > 0u32},\"sampleTick\":${tick}${extra}}"
+    } else if op == "network.actors" {
+        if peer is .Some(index) && view_name == "predicted" {
+            network_game_actor_rows(room, peer, room.peers[index].predicted, args, view_name, client, id)?
+        } else if tick == room.tick() {
+            network_game_actor_rows(room, peer, room.server.world, args, view_name, client, id)?
+        } else {
+            let w = pe_network.SimWorld.new(room.config.seed, track.run.state.limit)
+            for i in 0u64..track.run.state.play.poses.len() {
+                let poses = track.run.state.play.poses
+                let .Some(name) = poses.key_at(i) else { continue }
+                let .Some(pose) = poses.val_at_view(i) else { continue }
+                let owner: Option<u32> = for j in 0u64..room.config.seats.len() {
+                    if room.config.seats[j].owns_entity(name) { break Option<u32>.Some(j.to_u32()) }
+                } else { Option<u32>.None }
+                let e = pe_network.SimEntity.new(name.to_owned(), pose.at.translation, owner)
+                e.rotation = pose.at.rotation
+                e.visible = pose.look.visible
+                w.entities.push(move e)
+            }
+            w.tick = tick
+            network_game_actor_rows(room, peer, w, args, view_name, client, id)?
+        }
+    } else { return .Err(engine.EngineFault.new("invalid_query", "unknown network read")) }
+    .Ok("{${prefix},${data[1u64..data.len()]}")
+}
+
+fn NetworkGame.report(
+    mut g: NetworkGame, room: pe_network.Room, id: str, op: str, args: std.json.Value,
+    clock_json: str = "null", version: u64 = 0u64,
+) -> Result<str, engine.EngineFault> {
+    let tick = room.tick()
+    let client = if op == "network.query" { "server" } else { engine.j_opt_str(args, "client") ?? "server" }
+    let name = engine.j_opt_str(args, "view") ?? (if client == "server" { "server" } else { "confirmed" })
+    let prediction = name == "predicted"
+    let peer: Option<u64> = .None
+    if op == "network.query" {
+        let wanted = engine.j_opt_u64(args, "tick", tick.to_u64())?
+        if wanted > tick.to_u64() || tick.to_u64() - wanted > room.config.lag_ticks.to_u64() {
+            return .Err(engine.EngineFault.new("outside_lag_window", "tick outside lag compensation history"))
+        }
+        tick = wanted.to_u32()
+    } else if client != "server" {
+        let .Some(i) = room.find_peer(client) else { return .Err(engine.EngineFault.new("unknown_client", "unknown client")) }
+        if name != "predicted" && name != "confirmed" && name != "replicated" {
+            return .Err(engine.EngineFault.new("invalid_view", "choose client with confirmed, predicted or replicated"))
+        }
+        if prediction && !room.peers[i].has_replicas {
+            return .Err(engine.EngineFault.new("invalid_view", "diagnostic replicas are disabled for this seat"))
+        }
+        if prediction && op == "network.recording" { return .Err(engine.EngineFault.new("invalid_view", "speculation has no committed recording")) }
+        tick = room.peers[i].confirmed_tick
+        peer = .Some(i)
+    } else if name != "server" {
+        return .Err(engine.EngineFault.new("invalid_view", "use server, or choose client with confirmed, predicted or replicated"))
+    }
+    if tick == room.tick() && !prediction {
+        return network_read_track(g.authority, room, id, op, args, peer, name, client, clock_json, version)
+    }
+    let branch = match g.read_track(room, peer, tick, prediction) {
+        .Ok(t) => move t
+        .Err(why) => return .Err(engine.EngineFault.new("replay_failed", why))
+    }
+    network_read_track(branch, room, id, op, args, peer, name, client, clock_json, version)
+}
+
+
+/// A live room is pinned to one checked build or one exported multiplayer
+/// presentation. It cannot follow branch changes or a replaced manifest.
+struct NetworkMedia {
+    root: str = ""
+    home: str = ""
+    folder: str = ""
+    installed_package: bool = false
+    viewer: bool = false
+    manifest: str = ""
+    files: std.json.Value = std.json.Value.Null
+}
+
+fn network_package_seal(project: engine.Project, package_path: str) -> Result<str, engine.EngineFault> {
+    if package_path.is_empty() { return .Ok("") }
+    let folder = engine.sanitize_rel_path(package_path)?
+    if !folder.starts_with("dist/") || folder.contains(":") || folder != package_path {
+        return .Err(engine.EngineFault.new("invalid_path", "use dist/<multiplayer>"))
+    }
+    let .Some(text) = project.record("documents/network-export-${pe_codec.sha256_str(folder)}.json") else {
+        return .Err(engine.EngineFault.new("not_found", "no matching multiplayer export"))
+    }
+    let receipt = engine.parse_json_obj(text)?
+    if engine.j_req_str(receipt, "path")? != folder {
+        return .Err(engine.EngineFault.new("build_mismatch", "network presentation path changed"))
+    }
+    engine.j_req_str(receipt, "manifestSha256")
+}
+
+fn NetworkMedia.open(
+    root: str, cfg: pe_network.RoomConfig, package_path: str, package_seal: str, presentation: bool,
+) -> Result<NetworkMedia, engine.EngineFault> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let installed = !package_path.is_empty()
+    let src = if installed {
+        let settings = engine.parse_json_obj(cfg.presentation_check())?
+        network_package_catalog(root, package_path, package_seal, settings)?
+    } else {
+        network_manifest_at(root, ".engine/builds/${cfg.build}", cfg.seal)?
+    }
+    let spec = engine.parse_json_obj(src)?
+    if engine.j_req_str(spec, "build")? != cfg.build {
+        return .Err(engine.EngineFault.new("build_mismatch", "wrong network media build"))
+    }
+    let .Some(files) = spec.get_view("files") else {
+        return .Err(engine.EngineFault.new("invalid_build", "missing multiplayer file catalog"))
+    }
+    for name in ["world.json", "orders.venom", "player.js", "player_bg.wasm", "THIRD-PARTY-NOTICES.txt"] {
+        if files.get_view(name) is .None {
+            return .Err(engine.EngineFault.new("invalid_build", "missing sealed network file ${name}"))
+        }
+    }
+    // Validate all public resources before publishing any invitation. Installed
+    // packages were already checked in network_package_catalog. Immutable
+    // per-request reads detect changes after this initial check.
+    if !installed {
+        if engine.outdated_build("${root}/.engine/builds/${cfg.build}") is .Some(fault) { return .Err(fault) }
+        for name in ["world.json", "orders.venom", "player.js", "player_bg.wasm", "THIRD-PARTY-NOTICES.txt",
+                     "scripts/game.wasm", "navigation.tiles"] {
+            if files.get_view(name) is .Some(item) {
+                let _ = network_exact(root, ".engine/builds/${cfg.build}/app-${cfg.build}", name, item)?
+            }
+        }
+    }
+    if (presentation || installed) && engine.j_opt_str(spec, "renderer") != .Some("planar") &&
+        (files.get_view("scenery.json") is .None || files.get_view("scenery/foundation.mesh") is .None) {
+        return .Err(engine.EngineFault.new("invalid_build", "sealed renderer assets missing"))
+    }
+    .Ok(NetworkMedia {
+        root: root.clone()
+        home: engine.discover_engine_home(.None)
+        folder: if installed { package_path.clone() } else { ".engine/builds/${cfg.build}/app-${cfg.build}" }
+        installed_package: installed, viewer: installed || presentation
+        manifest: if installed { src.clone() } else { "" }
+        files: files.to_owned()
+    })
+}
+
+priv fn network_media_not_found() -> pe_network.HostReply {
+    pe_network.HostReply.text(404u16, "text/plain", "not found")
+}
+
+fn NetworkMedia.asset(m: NetworkMedia, name: str, active: bool) -> pe_network.HostReply needs { std.sys.Fs } {
+    if m.root.is_empty() { return network_media_not_found() }
+    if m.installed_package && name == "manifest.json" {
+        return pe_network.HostReply.json(200u16, m.manifest)
+    }
+    if !m.installed_package {
+        if name.is_empty() {
+            return pe_network.HostReply.text(200u16, "text/html; charset=utf-8", "<!doctype html><meta charset=\"utf-8\"><title>Local simulation peer</title><link rel=\"license\" href=\"./THIRD-PARTY-NOTICES.txt\"><link rel=\"icon\" href=\"data:,\">")
+        }
+        if name == "network.mjs" || name == "webrtc_voip.mjs" || (m.viewer && (name == "network-render.mjs" || name == "pipelines.mjs")) {
+            let .Ok(bytes) = engine.read_project_file(m.home, "web/${name}", 67108864u64) else { return network_media_not_found() }
+            return pe_network.HostReply { status: 200u16, content_type: "text/javascript", body: move bytes }
+        }
+    }
+    let is_media = name.starts_with("media/")
+    let file = if is_media { name[6u64..name.len()].clone() } else if m.installed_package && name.is_empty() { "index.html" } else { name.clone() }
+    let restricted = network_gpu_file(file) || file == "interface.pui"
+    if is_media {
+        if !active || !m.viewer || !restricted || (file == "interface.pui" && !m.installed_package) { return network_media_not_found() }
+    } else {
+        if restricted { return network_media_not_found() }
+        if m.installed_package {
+            if !(network_cooked_file(file) || network_shell_file(file)) { return network_media_not_found() }
+        } else if !(file == "world.json" || file == "orders.venom" || file == "player.js" || file == "video.mjs" || file == "player_bg.wasm" ||
+                    file == "scripts/game.wasm" || file == "navigation.tiles" || file == "THIRD-PARTY-NOTICES.txt") {
+            return network_media_not_found()
+        }
+    }
+    let .Some(entry) = m.files.get_view(file) else { return network_media_not_found() }
+    match network_exact(m.root, m.folder, file, entry) {
+        .Ok(bytes) => pe_network.HostReply { status: 200u16, content_type: engine.mime_for_path(file), body: move bytes }
+        .Err(_) => pe_network.HostReply.text(409u16, "text/plain", "")
+    }
+}
+
+fn NetworkMedia.websocket(m: NetworkMedia, rt: pe_network.RoomHostRuntime, req: std.json.Value) -> Vec<u8> needs { std.sys.Fs } {
+    let id = match engine.j_opt_u64(req, "id", 0u64) { .Ok(n) => n.to_u32(), .Err(_) => 0u32 }
+    let key = engine.j_opt_str(req, "invitation") ?? ""
+    let name = engine.j_opt_str(req, "path") ?? "#"
+    let answer = m.asset(name, rt.media_authorized(key))
+    pe_network.encode_binary_media(id, answer.status, answer.content_type, answer.body.view_of())
+}
+
+fn NetworkMedia.http(
+    m: NetworkMedia, rt: pe_network.RoomHostRuntime, req: pe_network.HttpRequest, relative: str,
+) -> pe_network.HostReply needs { std.sys.Fs } {
+    if req.method != "GET" || !relative.starts_with("/") { return network_media_not_found() }
+    let auth = req.header("authorization") ?? ""
+    let key = if auth.starts_with("Bearer ") { auth[7u64..auth.len()] } else { "" }
+    m.asset(relative[1u64..relative.len()], rt.media_authorized(key))
+}

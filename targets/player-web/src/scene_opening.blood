@@ -1,0 +1,480 @@
+/// Opens a scene with its options.
+namespace pe_player_web
+
+/// Keep the unpacked scene pack off the caller's frame while the renderer builds its pipelines.
+@inline(never)
+priv fn open_running_scene_boxed(
+    mut keeper: pe_render.Keeper,
+    move pack_box: std.Box<pe_stage.ScenePack>,
+    game: WebGameSession,
+    move opts: pe_stage.SceneOptions,
+    mut effects: WebEffects,
+) -> Result<std.Box<pe_stage.RunningScene>, str> {
+    let gpu_cloth = opts.gpu_cloth
+    let compact = opts.tier.is_compact()
+    if game.run.template is .Some(authored) && authored.game.play is .Some(play) && play.levels is .Some(plan) {
+        opts.shared_air_cells = web_shared_air_cells(plan, authored.game.environment)
+        opts.shared_forward = pe_stage.shared_level_lamps(authored)
+    }
+    let open_env = pack_box.view_of()[0u64].project.game.environment.clone_env()
+    // #if pe-vegetation
+    pe_vegetation.install_contacts(mut keeper, pack_box.view_of()[0u64].project)
+    // #endif pe-vegetation
+    let shore = WebPluginSet.static_water(pack_box.view_of()[0u64].project)
+    opts.discover_skin_streams = false
+    // #if pe-deformer
+    opts.discover_skin_streams = pack_box.view_of()[0u64].project.plugin_enabled("deformer")
+    // #endif pe-deformer
+    let packs = pack_box.view_of_mut()
+    // #if pe-sdf
+    opts.mesh_patches = effects.sculpts.prepare(packs[0u64].project, packs[0u64].catalogue, packs[0u64].base.visuals)?
+    // #endif pe-sdf
+    packs[0u64].terrain_in_water(compact, move shore)
+    // #if pe-cloth
+    let cloth_host = pe_cloth.LiveClothHost.new()
+    // #endif pe-cloth
+    // #if pe-deformer
+    let sb_bridge = pe_deformer.SoftBodyBridge.new()
+    let ml_bridge = pe_deformer.MlDeformerBridge.new()
+    // #endif pe-deformer
+    let built = pe_stage.RunningScene.open_with_vertex_setup(
+        mut keeper, pack_box.take(), game.run.state.play, move opts, game.material_library,
+        { proj: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue, stream: art.VisualStream, budget: u64 =>
+            let out = pe_render.VertexSetup {}
+            // #if pe-cloth
+            out = cloth_host.discover_setup(proj, cast, cat, stream, budget)
+            // #endif pe-cloth
+            // #if pe-deformer
+            if proj.plugin_enabled("deformer") {
+                let _ = sb_bridge.discover_into(proj, cast, cat, stream, budget, mut out.bindings)
+                let _ = ml_bridge.discover_into(proj, cast, cat, stream, budget, mut out.bindings)
+            }
+            // #endif pe-deformer
+            let _ = proj; let _ = cast; let _ = cat; let _ = stream; let _ = budget
+            move out
+        },
+    )?
+    // #if pe-cloth
+    effects.surface.cloth = move cloth_host
+    let stage = built.view_of_mut()
+    effects.surface.queue_cloth(mut keeper, mut stage[0u64], gpu_cloth)
+    // #endif pe-cloth
+    // #if pe-deformer
+    effects.surface.softbodies = move sb_bridge
+    effects.surface.ml_deformer = move ml_bridge
+    // #endif pe-deformer
+    let _ = gpu_cloth
+    // #if pe-atmosphere
+    {
+        let rsl = built.view_of_mut()
+        effects.init_sky(open_env, compact)
+        effects.resolve_sky_for_stage(mut rsl[0u64], open_env.weather(), open_env.water_y, rsl[0u64].picture.lens.eye, 0.0f32, false)
+    }
+    // #endif pe-atmosphere
+    let _ = open_env
+    let _ = effects
+    .Ok(move built)
+}
+
+priv struct ParsedOpenOpts {
+    max_side: u32
+    half_floats: bool = false
+    surface_w: u32
+    surface_h: u32
+    iw: u32
+    ih: u32
+    rw: u32
+    rh: u32
+    scale: f32
+    tier: pe_render.QualityTier
+    smooth: pe_render.AntiAliasing
+    format: art.BlockFormat
+    binding_limit: u64
+    output_requested: str
+    output_mode: str
+    output_hdr: bool
+    output_reason: str
+    display_range: str
+    preferred_format: str
+    surface_format_pascal: str
+    output_headroom: f32
+    output_headroom_source: str
+    gpu_features: u32 = 0u32
+    max_bindless_textures: u32 = 16u32
+    /// What `gpu_device_plan` said about the device
+    draws_once: bool = false
+    /// See `SceneOptions.traces`
+    traces: bool = true
+}
+
+@inline(never)
+priv fn parse_web_scene_open_opts(
+    width: u32,
+    height: u32,
+    resolve_width: u32,
+    resolve_height: u32,
+    compact: bool,
+    block_format_code: u32,
+    binding_limit_in: u64,
+    options_json: str,
+) -> Result<ParsedOpenOpts, str> {
+    let max_side = 8192u32
+    let scale = 1.0f32
+    let tier_name = ""
+    let output_requested = "sdr"
+    let display_range = "unknown"
+    let preferred_format = "bgra8unorm"
+    let half_floats = false
+    let draws_once = false
+    let traces = true
+    let gpu_features: u32 = 0u32
+    let max_bindless_textures: u32 = 16u32
+    let aa_name = "tsr"
+    let extended_surface = true
+    let headroom_opt: Option<f32> = .None
+
+    if !options_json.trim().is_empty() {
+        if (try std.json.Value.parse(options_json)) is .Ok(root) {
+            max_side = web_display_limit(root)
+            if root.get_view("tier") is .Some(v) { if v.as_str() is .Some(s) { tier_name = s.clone() } }
+            if root.get_view("output") is .Some(v) && !v.is_null() {
+                if v.as_str() is .Some(s) {
+                    if s == "auto" || s == "sdr" || s == "hdr" {
+                        output_requested = s.clone()
+                    } else {
+                        return .Err("unknown output ${s}: expected auto, sdr or hdr")
+                    }
+                }
+            }
+            if root.get_view("displayRange") is .Some(v) && !v.is_null() {
+                if v.as_str() is .Some(s) {
+                    if s == "high" || s == "standard" || s == "unknown" {
+                        display_range = s.clone()
+                    } else {
+                        return .Err("unknown display range ${s}: expected high or standard")
+                    }
+                }
+            }
+            if root.get_view("headroom") is .Some(v) && !v.is_null() {
+                if v.as_f64() is .Some(n) {
+                    let hf = n.to_f32()
+                    if !std.f64.is_finite(n) || hf < 1.0f32 || hf > world.GRADE_MAX_HEADROOM {
+                        return .Err("headroom must be in [1,64]")
+                    }
+                    headroom_opt = .Some(hf)
+                }
+            }
+            if root.get_view("extendedSurface") is .Some(v) {
+                if v.as_bool() is .Some(b) { extended_surface = b }
+            }
+            if root.get_view("shaderF16") is .Some(.Bool { value }) { half_floats = value }
+            if root.get_view("drawsOnce") is .Some(.Bool { value }) { draws_once = value }
+            if root.get_view("traces") is .Some(.Bool { value }) { traces = value }
+            if root.get_view("features") is .Some(fv) {
+                if fv.as_u64() is .Some(mask) {
+                    gpu_features |= mask.to_u32()
+                } else if fv is .List { items } {
+                    for fi in 0u64..items.len() {
+                        if items[fi].as_str() is .Some(fname) {
+                            if fname == "subgroups" { gpu_features |= pe_gpu_abi.FEAT_SUBGROUPS }
+                            else if fname == "multi-draw-indirect" { gpu_features |= pe_gpu_abi.FEAT_MULTI_DRAW_INDIRECT }
+                            else if fname == "bindless-textures" { gpu_features |= pe_gpu_abi.FEAT_BINDLESS_TEXTURES }
+                        }
+                    }
+                }
+            }
+            // Ignore any user feature mask for this bit. The browser supplies
+            // the actual granted device flag after spreading renderer options.
+            gpu_features &= ~pe_gpu_abi.FEAT_INDIRECT_FIRST_INSTANCE
+            if root.get_view("indirectFirstInstance") is .Some(.Bool { value: true }) { gpu_features |= pe_gpu_abi.FEAT_INDIRECT_FIRST_INSTANCE }
+            if root.get_view("subgroups") is .Some(.Bool { value: true }) { gpu_features |= pe_gpu_abi.FEAT_SUBGROUPS }
+            if root.get_view("multiDrawIndirect") is .Some(.Bool { value: true }) { gpu_features |= pe_gpu_abi.FEAT_MULTI_DRAW_INDIRECT }
+            if root.get_view("bindlessTextures") is .Some(.Bool { value: true }) { gpu_features |= pe_gpu_abi.FEAT_BINDLESS_TEXTURES }
+            if root.get_view("maxBindlessTextures") is .Some(mv) {
+                if mv.as_u64() is .Some(n) && n > 0u64 { max_bindless_textures = n.to_u32() }
+            }
+            if root.get_view("preferredFormat") is .Some(v) { if v.as_str() is .Some(s) { preferred_format = s.clone() } }
+            if root.get_view("antiAliasing") is .Some(v) { if v.as_str() is .Some(s) { aa_name = s.clone() } }
+            if root.get_view("scale") is .Some(v) {
+                if v.as_f64() is .Some(n) && std.f64.is_finite(n) { scale = n.to_f32() }
+            }
+        }
+    }
+
+    let (output_hdr, output_reason) = web_choose_output(output_requested, extended_surface, display_range)
+    let output_mode = if output_hdr { "hdr" } else { "sdr" }
+    let eff_fmt = if output_hdr { "rgba16float" } else { preferred_format.clone() }
+    let surface_format_pascal = web_surface_format_pascal(eff_fmt)
+    let (output_headroom, output_headroom_source) = match headroom_opt {
+        .Some(hv) => (pe_math.f32_clamp(hv, 1.0f32, world.GRADE_MAX_HEADROOM), "setting")
+        .None => (WEB_HDR_HEADROOM, "assumed")
+    }
+
+    let tier = tier_from_options(compact, tier_name)
+    let smooth = aa_from_name(aa_name)
+    let format = block_format_from_code(block_format_code)
+    let binding_limit = if binding_limit_in >= 65536u64 { binding_limit_in } else { 134_217_728u64 }
+    let (surface, shown) = pe_render.display_targets([width, height], [resolve_width, resolve_height], max_side)
+    let drawn = pe_render.display_drawn(tier, shown, scale, max_side)
+    .Ok(ParsedOpenOpts {
+        max_side, surface_w: surface[0], surface_h: surface[1]
+        iw: drawn[0], ih: drawn[1], rw: shown[0], rh: shown[1], scale, tier, smooth, format, binding_limit, half_floats
+        output_requested, output_mode, output_hdr, output_reason, display_range
+        preferred_format: eff_fmt, surface_format_pascal, output_headroom, output_headroom_source
+        gpu_features, max_bindless_textures, draws_once, traces
+    })
+}
+
+@inline(never)
+priv fn open_keeper_boxed(
+    rw: u32,
+    rh: u32,
+    tier: pe_render.QualityTier,
+    project: world.Project,
+    options_json: str,
+    gpu_features: u32,
+    max_bindless_textures: u32,
+) -> (std.Box<pe_render.Keeper>, pe_render.RenderBudgets) {
+    let (limits, resolved_budgets) = make_web_pool_limits(tier, project, options_json)
+    let keeper = pe_render.Keeper.within(rw, rh, limits)
+    // Group zero survives level switches. Alternate the two scene groups so
+    // the incoming picture can still read the outgoing resident textures.
+    let _ = keeper.dev.set_allocation_group(1u32)
+    keeper.dev.set_features(gpu_features)
+    keeper.dev.set_max_bindless_textures(max_bindless_textures)
+    (std.Box.new(move keeper), resolved_budgets)
+}
+
+@inline(never)
+priv fn finish_web_scene_painter_boxed(
+    move keeper_box: std.Box<pe_render.Keeper>,
+    move running: std.Box<pe_stage.RunningScene>,
+    move effects: WebEffects,
+    move opts: ParsedOpenOpts,
+    resolved_budgets: pe_render.RenderBudgets,
+    has_surface: bool,
+    tick: u32,
+    ocean_active: bool,
+    switching_levels: bool,
+    can_coat: bool,
+    opening_grade: world.Grade,
+    move labels: Vec<(u32, str)>,
+    move material_layers: Vec<art.MaterialLayer>,
+    move pages_meta: Vec<art.ScenePage>,
+    move groups_meta: Vec<art.ClusterGroup>,
+    move models_meta: Vec<WebModelAdviceMeta>,
+    active_cloth: u64,
+    active_grooms: u64,
+    proxies_count: u64,
+    move proxies_digest: str,
+    move conventional_json: str,
+) -> (std.Box<WebScenePainter>, pe_gpu_abi.FrameHeader) {
+    let keeper = keeper_box.take()
+    let is_srgb = opts.preferred_format.ends_with("-srgb")
+    {
+        let rsl = running.view_of_mut()
+        rsl[0u64].ticks = tick
+        if has_surface {
+            let _ = rsl[0u64].painter.use_swapchain_present(mut keeper, 0u32, if is_srgb { 1.0f32 } else { 0.0f32 })
+        }
+    }
+    let pic_view = running.view_of()[0u64].painter.picture_view()
+    let present_opt: Option<WebPresentBlit> = match try WebPresentBlit.new(mut keeper, pic_view) {
+        .Ok(b) => .Some(move b)
+        .Err(_) => .None
+    }
+    let setup_hdr = keeper.dev.finish_frame()
+
+    (std.Box.new(WebScenePainter {
+        keeper: move keeper
+        running: move running
+        effects: move effects
+        present: move present_opt
+        live: WebLiveInspector.new()
+        ui_apart: false
+        ui_layer_tex: .None
+        ui_layer_view: .None
+        ui_layer_swap_bg: .None
+        ui_layer_pic_bg: .None
+        ui_layer_readback: .None
+        ui_layer_plan: .None
+        ui_layer_w: 0u32
+        ui_layer_h: 0u32
+        ui_layer_drawn: false
+        labels: move labels
+        material_layers: move material_layers
+        pages_meta: move pages_meta
+        groups_meta: move groups_meta
+        models_meta: move models_meta
+        active_cloth
+        active_grooms
+        cluster_snap_batch: .None
+        proxies_count
+        proxies_digest
+        conventional_json
+        pages_budget_opt: .None
+        model_generation: 1u64
+        tier: opts.tier
+        resolved_budgets
+        smooth: opts.smooth
+        drawn: [opts.iw, opts.ih]
+        shown: [opts.rw, opts.rh]
+        scale: opts.scale
+        half_floats: opts.half_floats
+        block_format: opts.format
+        binding_limit: opts.binding_limit
+        has_surface
+        is_srgb_surface: is_srgb
+        compact: opts.tier.is_compact()
+        output_requested: opts.output_requested
+        output_mode: opts.output_mode
+        output_hdr: opts.output_hdr
+        output_reason: opts.output_reason
+        display_range: opts.display_range
+        preferred_format: opts.preferred_format
+        surface_format_pascal: opts.surface_format_pascal
+        output_headroom: opts.output_headroom
+        output_headroom_source: opts.output_headroom_source
+        surface_width: opts.surface_w
+        surface_height: opts.surface_h
+        last_grade: opening_grade
+        last_optics: .None
+        last_debug: 0u32
+        debug_draw: false
+        submit_seq: 0u64
+        frames_drawn: 0u32
+        scene_frames: 0u32
+        settled_any: false
+        running_fresh: true
+        last_tick_seen: tick
+        last_shading_json: "{}"
+        last_cluster_error_scale: 1.0f32
+        last_live_view: WebLiveViewConfig.inactive()
+        last_plugin_payload: ""
+        held_active: false
+        custom_weather_active: false
+        pending_setup: false
+        switching_levels
+        can_coat
+        ocean_active
+        last_err: ""
+        slice_slot: 0u32
+        slice_edge: 0u32
+        slice_buf: []
+    }), setup_hdr)
+}
+
+/// Boxed `WebScenePainter.open` keeping `Keeper`, JSON options, and `WebScenePainter` off
+/// the stack while `open_running_scene_boxed -> RunningScene.open -> Painter.open` executes.
+/// `given` is the foundation if it is handed over and not lent in `foundation_bytes`.
+@inline(never)
+pub fn WebScenePainter.open_boxed(
+    game: WebGameSession,
+    scenery_json: [u8],
+    foundation_bytes: [u8],
+    coarse_bytes: [u8],
+    sky_bytes: [u8],
+    width: u32,
+    height: u32,
+    resolve_width: u32,
+    resolve_height: u32,
+    compact: bool,
+    block_format_code: u32,
+    binding_limit_in: u64,
+    has_surface: bool,
+    options_json: str,
+    move given: Vec<u8> = [],
+) -> Result<(std.Box<WebScenePainter>, pe_gpu_abi.FrameHeader), str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
+    let opts = parse_web_scene_open_opts(
+        width, height, resolve_width, resolve_height,
+        compact, block_format_code, binding_limit_in, options_json,
+    )?
+    let opening_grade = authored.game.environment.grade ?? world.Grade.default()
+    let max_side = opts.max_side
+    let (
+        pack_box, active_cloth, active_grooms,
+        labels, material_layers, pages_meta, groups_meta, models_meta,
+        proxies_count, proxies_digest, conventional_json,
+    ) = prepare_web_scene_pack_meta(game, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, opts.format, move given)?
+
+    let (keeper_box, resolved_budgets) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, authored, options_json, opts.gpu_features, opts.max_bindless_textures)
+    let effects = WebEffects {}
+    let running = {
+        let kl = keeper_box.view_of_mut()
+        open_running_scene_boxed(mut kl[0u64], move pack_box, game, pe_stage.SceneOptions {
+            gpu_cloth: true
+            half_floats: opts.half_floats
+            max_texture_side: max_side
+            drawn: [opts.iw, opts.ih]
+            shown: [opts.rw, opts.rh]
+            tier: opts.tier
+            smooth: opts.smooth
+            binding: opts.binding_limit
+            notes: opts.draws_once
+            traces: opts.traces
+            jitter: opts.smooth.is_temporal()
+            read: false
+        }, mut effects)?
+    }
+
+    let can_coat = false
+    for i in 0u64..authored.scripts.len() {
+        if authored.scripts.val_at_view(i) is .Some(raw) && raw.contains("coat") { can_coat = true; break }
+    }
+    let keepers = keeper_box.view_of_mut()
+    effects.precompile(mut keepers[0u64], running.view_of()[0u64].painter, game.run.plugins, .Some(authored))?
+    let switching = game.run.state.play.runtime.levels is .Some(_)
+    running.view_of()[0u64].painter.prepare_surface_modules(mut keepers[0u64], switching, can_coat) catch {
+        _ => return .Err("Cannot prepare WebGPU surface modules")
+    }
+    .Ok(finish_web_scene_painter_boxed(
+        move keeper_box,
+        move running,
+        move effects,
+        move opts,
+        resolved_budgets,
+        has_surface,
+        game.run.state.tick,
+        world.PluginServices.has_water(game.run.plugins),
+        switching,
+        can_coat,
+        opening_grade,
+        move labels,
+        move material_layers,
+        move pages_meta,
+        move groups_meta,
+        move models_meta,
+        active_cloth,
+        active_grooms,
+        proxies_count,
+        move proxies_digest,
+        move conventional_json,
+    ))
+}
+
+/// Opens a REAL `pe_stage.RunningScene` + `pe_render.Painter` for `game` on a fresh `pe_render.Keeper`,
+/// returning `(WebScenePainter, setup_frame_header)` ready for immediate GPU command replay!
+pub fn WebScenePainter.open(
+    game: WebGameSession,
+    scenery_json: [u8],
+    foundation_bytes: [u8],
+    coarse_bytes: [u8],
+    sky_bytes: [u8],
+    width: u32,
+    height: u32,
+    resolve_width: u32,
+    resolve_height: u32,
+    compact: bool,
+    block_format_code: u32,
+    binding_limit_in: u64,
+    has_surface: bool,
+    options_json: str,
+) -> Result<(WebScenePainter, pe_gpu_abi.FrameHeader), str> {
+    let (spb, fh) = WebScenePainter.open_boxed(
+        game, scenery_json, foundation_bytes, coarse_bytes, sky_bytes,
+        width, height, resolve_width, resolve_height, compact, block_format_code,
+        binding_limit_in, has_surface, options_json,
+    )?
+    .Ok((spb.take(), fh))
+}

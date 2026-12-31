@@ -1,0 +1,289 @@
+/// The runs and projects that a service keeps warm between commands.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Stay-Alive Ephemeral Resident Server (`pe __resident <addr>`)
+// Matches `origin/main:crates/engine/src/transport/resident.rs` + `unix.rs` 1:1:
+// - Single-claim lockfile (`<sock>.lock`, `flock`) so concurrent spawners leave
+//   at most ONE process and `SIGKILL` recovery rebinds immediately.
+// - Opens SQLite per request and releases `.engine/jobs.lock` immediately after
+//   each call so direct CLI calls (`session.open`, `scene.patch`, etc.) never
+//   collide with `project_in_use`, while keeping up to 16 warm runs in memory
+//   validated against the journal's exact `(project, run, session, revision, data)`.
+// - Exits cleanly after 5 minutes idle (`STAY_RESIDENT_IDLE_NS`), on SIGTERM/SIGINT,
+//   or if its socket file is removed.
+// ---------------------------------------------------------------------------
+
+priv const STAY_RESIDENT_IDLE_NS: u64 = 300_000_000_000u64
+priv const STAY_MAX_WARM_RUNS: u64 = 16u64
+
+priv struct StayWarmEntry {
+    project: str
+    run_id: str
+    session_id: str
+    revision: str
+    data_json: str
+    used_ns: u64
+    managed: engine.ManagedRun<world.StillModule>
+    compiled: Option<engine.EngineCompiledSession>
+    world_hooks: Option<engine.WorldPluginHooks>
+}
+
+struct StayWarmCache {
+    entries: Vec<StayWarmEntry>
+}
+
+fn StayWarmCache.new() -> StayWarmCache {
+    StayWarmCache { entries: Vec.new<StayWarmEntry>() }
+}
+
+priv fn StayWarmCache.close_entry(move e: StayWarmEntry) {
+    let StayWarmEntry { project: _, run_id: _, session_id: _, revision: _, data_json: _, used_ns: _, managed, compiled, world_hooks } = move e
+    if move compiled is .Some(cs) {
+        cs.close()
+    }
+    if managed.plugin_handle != 0u64 {
+        if world_hooks is .Some(h) { h.call_close_session(managed.plugin_handle) }
+    }
+}
+
+fn StayWarmCache.close_all(mut cache: StayWarmCache) {
+    while !cache.entries.is_empty() {
+        if (try cache.entries.pop()) is .Ok(e) {
+            StayWarmCache.close_entry(move e)
+        }
+    }
+}
+
+fn StayWarmCache.evict(mut cache: StayWarmCache, project: str, run_id: str) {
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].project == project && cache.entries[i].run_id == run_id {
+            if (try cache.entries.swap_remove(i)) is .Ok(e) {
+                StayWarmCache.close_entry(move e)
+            }
+            continue
+        }
+        i += 1u64
+    }
+}
+
+fn StayWarmCache.evict_expired(mut cache: StayWarmCache, now_ns: u64) {
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if now_ns >= cache.entries[i].used_ns + STAY_RESIDENT_IDLE_NS {
+            if (try cache.entries.swap_remove(i)) is .Ok(e) {
+                StayWarmCache.close_entry(move e)
+            }
+            continue
+        }
+        i += 1u64
+    }
+}
+
+fn StayWarmCache.take_matching(
+    mut cache: StayWarmCache,
+    project: str,
+    run_id: str,
+    session_id: str,
+    revision: str,
+    data_json: str,
+) -> Option<(engine.ManagedRun<world.StillModule>, Option<engine.EngineCompiledSession>)> {
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].project == project && cache.entries[i].run_id == run_id {
+            let exact = cache.entries[i].session_id == session_id
+                && cache.entries[i].revision == revision
+                && cache.entries[i].data_json == data_json
+            if (try cache.entries.swap_remove(i)) is .Ok(e) {
+                if exact {
+                    let StayWarmEntry { project: _, run_id: _, session_id: _, revision: _, data_json: _, used_ns: _, managed, compiled, world_hooks: _ } = move e
+                    return .Some((move managed, move compiled))
+                }
+                StayWarmCache.close_entry(move e)
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn StayWarmCache.put(mut cache: StayWarmCache, move entry: StayWarmEntry) {
+    cache.evict(entry.project, entry.run_id)
+    while cache.entries.len() >= STAY_MAX_WARM_RUNS {
+        let oldest_idx: u64 = 0u64
+        for i in 1u64..cache.entries.len() {
+            if cache.entries[i].used_ns < cache.entries[oldest_idx].used_ns {
+                oldest_idx = i
+            }
+        }
+        if (try cache.entries.swap_remove(oldest_idx)) is .Ok(old) {
+            StayWarmCache.close_entry(move old)
+        } else {
+            break
+        }
+    }
+    cache.entries.push(move entry)
+}
+
+priv fn close_svc_compiled_sessions(mut svc: engine.EngineService) {
+    let keys = svc.runner.compiled.keys_cloned()
+    for i in 0u64..keys.len() {
+        if svc.runner.compiled.remove(keys[i]) is .Some(cs) {
+            cs.close()
+        }
+    }
+    svc.runner.close_all_plugin_handles()
+}
+
+priv fn sync_svc_runner_next_id(mut svc: engine.EngineService) {
+    for i in 0u64..svc.store.runs.len() {
+        if svc.store.runs.key_at(i) is .Some(k) {
+            let n: u64 = if k.starts_with("run_") {
+                std.num.parse_u64(k[4u64..k.len()]) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+            } else if k.starts_with("snap_") {
+                std.num.parse_u64(k[5u64..k.len()]) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+            } else {
+                0u64
+            }
+            if n >= svc.runner.next_id {
+                svc.runner.next_id = n + 1u64
+            }
+        }
+    }
+}
+
+priv fn claim_stay_lock(sock_path: str) -> Result<Option<i32>, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Process } {
+    if !sock_path.starts_with("/") {
+        return .Err(engine.EngineFault.new("invalid_socket", "socket path must be absolute: '${sock_path}'"))
+    }
+    if sock_path.len() >= 100u64 {
+        return .Err(engine.EngineFault.new("invalid_socket", "socket path exceeds 99 bytes (macOS sun_path limit)"))
+    }
+    if engine.rsplit_once_byte(sock_path, 47u8) is .Some((par, _)) {
+        if par.len() > 0u64 {
+            if (try std.sys.Fs.make_dir_all(par)).is_err() {
+                return .Err(engine.EngineFault.new("io_error", "failed creating socket parent dir '${par}'"))
+            }
+        }
+    }
+    let lock_path = "${sock_path}.lock"
+    let fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        _ => return .Err(engine.EngineFault.new("socket_lock_failed", "could not open resident lock '${lock_path}'"))
+    }
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+        .Ok(_) => {
+            let pid = std.sys.Process.pid()
+            let _ = try std.sys.Fs.write(daemon_pid_path(sock_path), std.bytes.of_str("${pid}\n"))
+            .Ok(.Some(std.os.into_raw(move fd)))
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind is .WouldBlock {
+                return .Ok(.None)
+            }
+            .Err(engine.EngineFault.new("socket_lock_failed", "could not lock resident lock '${lock_path}'"))
+        }
+    }
+}
+
+/// Opens the project database for short-lived standalone CLI commands and ephemeral
+/// `pe __resident` requests, waiting cleanly up to `max_wait_ms` when another short-lived
+/// CLI or resident call momentarily holds `.engine/jobs.lock` (matching SQLite `busy_timeout`
+/// in `origin/main` so concurrent agent & live-studio calls do not spuriously fail with
+/// `project_in_use`). Persistent `pe serve` (`OpenProjects.open`) continues calling
+/// `open_project_database` directly without waiting.
+fn open_project_database_waiting(
+    folder: str,
+    mut svc: engine.EngineService,
+    max_wait_ms: u64,
+) -> Result<engine.SqliteProjectStore, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let deadline_ns = std.perf.now_ns() + max_wait_ms * 1_000_000u64
+    loop {
+        match open_project_database(folder, mut svc) {
+            .Ok(db) => {
+                if svc.jobs.hold.ours || std.perf.now_ns() >= deadline_ns {
+                    return .Ok(move db)
+                }
+                close_project_database(db, mut svc)
+                std.sys.Clock.sleep(std.time.millis(15i64))
+            }
+            .Err(f) => {
+                if f.code == "project_in_use" && std.perf.now_ns() < deadline_ns {
+                    std.sys.Clock.sleep(std.time.millis(15i64))
+                    continue
+                }
+                return .Err(engine.EngineFault.with_detail(f.code.clone(), f.message.clone(), f.detail_json.clone()))
+            }
+        }
+    }
+}
+
+priv fn open_project_database_for_resident(
+    folder: str,
+    mut svc: engine.EngineService,
+) -> Result<engine.SqliteProjectStore, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    open_project_database_waiting(folder, mut svc, 20_000u64)
+}
+
+priv fn stay_resident_dispatch_op(
+    program: |mut engine.EngineService, str, str| -> Result<str, engine.EngineFault>,
+    mut svc: engine.EngineService,
+    has_db: bool,
+    home: str,
+    bundle: StockPluginBundle,
+    op_name: str,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs {
+    std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net,
+    std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
+    if op_name == "verify" {
+        let scope_opt: Option<str> = if svc.scope.is_empty() { .None } else { .Some(svc.scope.clone()) }
+        execute_verify_json(args_json, scope_opt)
+    } else if op_name == "build.create" && has_db && !svc.jobs.has_worker {
+        execute_sync_build_create(mut svc, args_json)
+    } else if op_name == "build.verify" && has_db {
+        execute_host_build_verify(svc, args_json)
+    } else if op_name == "export.web" && has_db {
+        execute_host_export_web(mut svc, home, args_json)
+    } else if op_name == "export.native" && has_db {
+        execute_host_export_native(mut svc, home, args_json)
+    } else if op_name == "export.zip" && has_db {
+        svc.export_zip_with_host(args_json)
+    } else if op_name == "runtime.draft" && has_db {
+        refresh_named_builds_for_draft("runtime.draft ${args_json}", home, mut svc)
+        svc.run(op_name, args_json)
+    } else if browser_game_operation(svc, op_name, args_json) && has_db {
+        execute_host_runtime_op(mut svc, home, op_name, args_json)
+    } else if op_name == "render.capture" {
+        host_execute_render_capture(mut svc, home, args_json)
+    } else if op_name == "view.diagnose" {
+        host_execute_view_diagnose(mut svc, home, args_json)
+    } else if op_name == "render.sweep" {
+        host_execute_render_sweep(mut svc, home, args_json)
+    } else if op_name == "render.export" {
+        engine.execute_render_export(mut svc, args_json)
+    } else if op_name == "render.close" {
+        host_close_session_preview_worker(svc, args_json)
+        engine.execute_render_close(mut svc, args_json)
+    } else if op_name == "session.close" {
+        host_close_session_preview_worker(svc, args_json)
+        svc.run(op_name, args_json)
+    } else if op_name == "kit.generate" {
+        svc.kit_generate(args_json)
+    } else if op_name == "asset.import" {
+        import_model_asset_host(mut svc, args_json)
+    } else if program_request(op_name) {
+        program(mut svc, op_name, args_json)
+    } else if svc.plugins.commands.contains(op_name) {
+        run_plugin_op(mut svc, bundle, op_name, args_json)
+    } else {
+        svc.run(op_name, args_json)
+    }
+}

@@ -1,0 +1,272 @@
+/// Reads Venom source and package manifests as text.
+namespace pe
+
+fn is_blood_ident_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+/// Advance over one byte of code, or a complete comment / literal. Use
+/// the same lexer when cutting out functions and selecting plugin blocks.
+/// In particular a whole SDK file inside a raw string is data, not source.
+fn next_blood_token(text: str, start: u64) -> u64 {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let c = bytes[start]
+    let i = start + 1u64
+    if c == 47u8 && i < n {
+        if bytes[i] == 47u8 {
+            while i < n && bytes[i] != 10u8 { i += 1u64 }
+            return i
+        }
+        if bytes[i] == 42u8 {
+            let depth = 1u64
+            i += 1u64
+            while i + 1u64 < n {
+                if bytes[i] == 47u8 && bytes[i+1u64] == 42u8 {
+                    depth += 1u64
+                    i += 2u64
+                } else if bytes[i] == 42u8 && bytes[i+1u64] == 47u8 {
+                    depth -= 1u64
+                    i += 2u64
+                    if depth == 0u64 { return i }
+                } else { i += 1u64 }
+            }
+            return n
+        }
+    }
+    if c != 34u8 && c != 114u8 && c != 98u8 { return i }
+    if c != 34u8 && start != 0u64 && is_blood_ident_byte(bytes[start-1u64]) { return i }
+    // Raw strings close only on a quote with the opening hash count.
+    if c == 114u8 {
+        let first = i
+        while i < n && bytes[i] == 35u8 { i += 1u64 }
+        if i == n || bytes[i] != 34u8 { return first }
+        let hashes = i - first
+        i += 1u64
+        while i < n {
+            if bytes[i] == 34u8 {
+                let seen = 0u64
+                i += 1u64
+                while seen < hashes && i < n && bytes[i] == 35u8 { i += 1u64; seen += 1u64 }
+                if seen == hashes { return i }
+            } else { i += 1u64 }
+        }
+        return n
+    }
+    if c == 98u8 {
+        if i == n || bytes[i] != 34u8 { return i }
+        i += 1u64
+    }
+    while i < n {
+        let b = bytes[i]
+        i += 1u64
+        if b == 34u8 { return i }
+        if b == 92u8 && i < n { i += 1u64 }
+        else if c == 34u8 && b == 36u8 && i < n && bytes[i] == 123u8 {
+            i = after_blood_block(text, i)
+        }
+    }
+    n
+}
+
+/// Offset after the closing brace of a code block or interpolation.
+fn after_blood_block(text: str, open_brace: u64) -> u64 {
+    let bytes: [u8] = text
+    let depth = 1u64
+    let i = open_brace + 1u64
+    while i < bytes.len() {
+        if bytes[i] == 123u8 { depth += 1u64 }
+        if bytes[i] == 125u8 {
+            depth -= 1u64
+            if depth == 0u64 { return i + 1u64 }
+        }
+        i = next_blood_token(text, i)
+    }
+    bytes.len()
+}
+
+/// Finds the byte offset immediately after the closing `}` of the function starting at `fn_start`,
+/// skipping its parameter list `(...)` and any `needs { ... }` / `fails { ... }` clauses.
+fn find_fn_body_end(text: str, fn_start: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let .Ok(open_paren) = (try std.text.find_from(text, "(", fn_start)) else { return .None }
+    let i = open_paren
+    let pdepth = 0u64
+    while i < n {
+        let c = bytes[i]
+        if c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+            while i < n && bytes[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if c == 40u8 {
+            pdepth += 1u64
+        } else if c == 41u8 {
+            if pdepth <= 1u64 { i += 1u64; break }
+            pdepth -= 1u64
+        }
+        i += 1u64
+    }
+    let last_word = ""
+    while i < n {
+        let c = bytes[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+            while i < n && bytes[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if is_blood_ident_byte(c) {
+            let ws = i
+            while i < n && is_blood_ident_byte(bytes[i]) { i += 1u64 }
+            last_word = text[ws..i].clone()
+            continue
+        }
+        if c == 123u8 {
+            if last_word == "needs" || last_word == "fails" {
+                i = after_blood_block(text, i)
+                last_word = ""
+                continue
+            }
+            return .Some(after_blood_block(text, i))
+        }
+        last_word = ""
+        i += 1u64
+    }
+    .None
+}
+
+// --- Manifests. Only what a custom workspace needs to know of them is read.
+
+struct ManifestDep {
+    name: str
+    source: Option<(u64, u64)>
+    from_folder: bool
+}
+
+fn without_comments(text: str) -> str {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + 1u64)
+    let line_start = 0u64
+    loop {
+        let line_end = line_start
+        while line_end < n && bytes[line_end] != 10u8 { line_end += 1u64 }
+        let content_end = if line_end < n && line_end > line_start && bytes[line_end - 1u64] == 13u8 {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        let ws = line_start
+        while ws < content_end && (bytes[ws] == 32u8 || bytes[ws] == 9u8 || bytes[ws] == 13u8 || bytes[ws] == 11u8 || bytes[ws] == 12u8) {
+            ws += 1u64
+        }
+        let is_comment = ws + 1u64 < content_end && bytes[ws] == 47u8 && bytes[ws + 1u64] == 47u8
+        if !is_comment {
+            if content_end > line_start { out.push_bytes(bytes[line_start..content_end]) }
+            out.push_byte(10u8)
+        }
+        if line_end >= n { break }
+        line_start = line_end + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn quoted_from(text: str, at: u64) -> str {
+    let .Ok(from) = (try std.text.find_from(text, "\"", at)) else { return "" }
+    let .Ok(to) = (try std.text.find_from(text, "\"", from + 1u64)) else { return "" }
+    text[from + 1u64..to].clone()
+}
+
+fn package_name_of(manifest: str) -> str {
+    let .Ok(at) = (try std.text.find(manifest, "name:")) else { return "" }
+    quoted_from(manifest, at)
+}
+
+fn after_braces(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let depth = 0u64
+    for i in at..bytes.len() {
+        if bytes[i] == 123u8 { depth += 1u64 }
+        if bytes[i] == 125u8 {
+            if depth <= 1u64 { return i + 1u64 }
+            depth -= 1u64
+        }
+    }
+    bytes.len()
+}
+
+priv fn after_brackets(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let depth = 0u64
+    for i in at..bytes.len() {
+        if bytes[i] == 91u8 { depth += 1u64 }
+        if bytes[i] == 93u8 {
+            if depth <= 1u64 { return i + 1u64 }
+            depth -= 1u64
+        }
+    }
+    bytes.len()
+}
+
+/// Removes `test_deps: [ ... ]` from a copied library manifest so test-only plugins never leak
+/// into a pruned custom build workspace.
+fn strip_test_deps(manifest: str) -> str {
+    let .Ok(start) = (try std.text.find(manifest, "test_deps:")) else { return manifest.clone() }
+    let .Ok(open) = (try std.text.find_from(manifest, "[", start)) else { return manifest.clone() }
+    let end = after_brackets(manifest, open)
+    let bytes: [u8] = manifest
+    if end < bytes.len() && bytes[end] == 44u8 { end += 1u64 }
+    let out = std.bytes.Bytes.with_capacity(manifest.len())
+    out.push_str(manifest[0u64..start])
+    out.push_str(manifest[end..manifest.len()])
+    out.into_str_lossy()
+}
+
+fn deps_of(manifest: str) -> Vec<ManifestDep> {
+    let out = Vec.new<ManifestDep>()
+    let bytes: [u8] = manifest
+    let at = 0u64
+    loop {
+        let .Ok(start) = (try std.text.find_from(manifest, "Dep {", at)) else { break }
+        let end = after_braces(manifest, start)
+        let source: Option<(u64, u64)> = .None
+        let from_folder = false
+        if (try std.text.find_from(manifest, "source:", start)) is .Ok(from) && from < end {
+            let to = from + 7u64
+            while to < end && bytes[to] != 123u8 && bytes[to] != 125u8 && bytes[to] != 44u8 && bytes[to] != 10u8 { to += 1u64 }
+            if to < end && bytes[to] == 123u8 { to = after_braces(manifest, to) }
+            from_folder = manifest[from..to].contains(".Path")
+            let begin = from
+            if to < end && bytes[to] == 44u8 {
+                to += 1u64
+            } else {
+                while begin > start && (bytes[begin - 1u64] == 32u8 || bytes[begin - 1u64] == 10u8) { begin -= 1u64 }
+                if bytes[begin - 1u64] == 44u8 { begin -= 1u64 }
+                while to > from && bytes[to - 1u64] == 32u8 { to -= 1u64 }
+            }
+            source = .Some((begin, to))
+        }
+        out.push(ManifestDep { name: quoted_from(manifest, start), source, from_folder })
+        at = end
+    }
+    out
+}
+
+fn without_sources(manifest: str, known: pe_codec.SortedMap<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(manifest.len())
+    let at = 0u64
+    let deps = deps_of(manifest)
+    for i in 0u64..deps.len() {
+        if !known.contains(deps[i].name) { continue }
+        if deps[i].source is .Some(place) {
+            let (from, to) = place
+            out.push_str(manifest[at..from])
+            at = to
+        }
+    }
+    out.push_str(manifest[at..manifest.len()])
+    out.into_str_lossy()
+}

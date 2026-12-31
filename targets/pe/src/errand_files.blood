@@ -1,0 +1,403 @@
+/// Writes the files of a plugin into the project and commits its changes.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Project Root & Atomic Materialization Helpers (`.engine/previews/`, `dist/`, `.engine/films/`)
+// ---------------------------------------------------------------------------
+
+priv fn host_project_root(svc: engine.EngineService) -> str {
+    match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+}
+
+fn has_disk_project_root(root: str) -> bool needs { std.sys.Fs } {
+    if root.is_empty() || root == "nowhere" { return false }
+    std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => false }
+}
+
+fn write_file_atomic(full_path: str, bytes: Vec<u8>) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    if engine.rsplit_once_byte(full_path, 47u8) is .Some((par, _)) {
+        if !par.is_empty() {
+            if (try std.sys.Fs.make_dir_all(par)).is_err() {
+                return .Err(engine.EngineFault.new("io_error", "failed creating parent directory '${par}'"))
+            }
+        }
+    }
+    let tmp = "${full_path}.${std.perf.now_ns()}.part"
+    if (try std.sys.Fs.write(tmp, bytes)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .Err(engine.EngineFault.new("io_error", "failed writing '${full_path}'"))
+    }
+    if (try std.sys.Fs.rename(tmp, full_path)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .Err(engine.EngineFault.new("io_error", "failed publishing '${full_path}'"))
+    }
+    .Ok(())
+}
+
+priv fn find_kept_bytes(kept: [pe_plugin.KeptFile], digest: str) -> Option<Vec<u8>> {
+    for i in 0u64..kept.len() {
+        if kept[i].digest == digest {
+            return .Some(kept[i].bytes.clone())
+        }
+    }
+    .None
+}
+
+priv fn safe_join_under(root: str, rel: str) -> Result<str, engine.EngineFault> {
+    let clean = engine.sanitize_rel_path(rel)?
+    if root.ends_with("/") { .Ok("${root}${clean}") } else { .Ok("${root}/${clean}") }
+}
+
+/// Materializes `ctx.kept` previews into `<root>/.engine/previews/` (and `assets/data/` for modeler),
+/// exports into `<root>/dist/...` (`model.export`, `fluid.export`), and Cinema
+/// film master frames/WAV/manifest into `<root>/.engine/films/<plan>/` so `film.encode` can run FFmpeg.
+pub fn materialize_plugin_kept_files(
+    root: str,
+    op: str,
+    out_json: str,
+    changed: [pe_plugin.Change],
+    kept: [pe_plugin.KeptFile],
+    replace_export: bool = false,
+) -> Result<Vec<str>, engine.EngineFault> needs { std.sys.Fs } {
+    let written = Vec.new<str>()
+    if !has_disk_project_root(root) { return .Ok(move written) }
+
+    // 1. Always materialize PNG/JPEG previews from `light-baker`, `fluid-studio`, `modeler`, `cinema`
+    //    into `.engine/previews/<digest>.<ext>` (and `assets/data/<digest>.png` for modeler previews).
+    let is_preview_producer = op == "scene.bake"
+        || op.starts_with("fluid.")
+        || op.starts_with("model.")
+        || op == "scene.lint"
+        || op == "terrain.inspect"
+        || op.starts_with("film.")
+    if is_preview_producer {
+        for i in 0u64..kept.len() {
+            let kf = kept[i]
+            if kf.format == "png" || kf.format == "jpeg" || kf.format == "jpg" {
+                let ext = if kf.format == "jpeg" { "jpg" } else { kf.format.clone() }
+                let preview_rel = ".engine/previews/${kf.digest}.${ext}"
+                let preview_full = safe_join_under(root, preview_rel)?
+                if !(std.sys.Fs.exists(preview_full) catch { _ => false }) {
+                    write_file_atomic(preview_full, kf.bytes.clone())?
+                    written.push(preview_rel)
+                }
+                if (op.starts_with("model.") || op == "scene.lint") && kf.format == "png" {
+                    let asset_rel = "assets/data/${kf.digest}.png"
+                    let asset_full = safe_join_under(root, asset_rel)?
+                    if !(std.sys.Fs.exists(asset_full) catch { _ => false }) {
+                        write_file_atomic(asset_full, kf.bytes.clone())?
+                        written.push(asset_rel)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Materialize explicit exports to `dist/` (or `exports/`) for `model.export`, `fluid.export`.
+    let parsed_out = engine.parse_json_obj(out_json)
+    if op == "model.export" {
+        if parsed_out is .Ok(ov) {
+            if engine.j_opt_str(ov, "path") is .Some(out_rel) {
+                if engine.j_opt_str(ov, "digest") is .Some(dig) {
+                    if find_kept_bytes(kept, dig) is .Some(bytes) {
+                        let prefix = if root.ends_with("/") {root.clone()} else {"${root}/"}
+                        let relative = if out_rel.starts_with(prefix) {out_rel[prefix.len()..out_rel.len()].clone()} else {out_rel.clone()}
+                        if !relative.starts_with("dist/") || !std.text.lower(relative).ends_with(".glb") {
+                            return .Err(engine.EngineFault.new("bad_export_path", "Choose a .glb beneath this project's dist folder."))
+                        }
+                        let full = safe_join_under(root, relative)?
+                        let present = std.sys.Fs.exists(full) catch {
+                            _ => return .Err(engine.EngineFault.new("io_error", "Could not check '${full}' before export."))
+                        }
+                        let same = false
+                        if present {
+                            let previous = std.sys.Fs.read(full) catch {
+                                _ => return .Err(engine.EngineFault.new("io_error", "Could not read the previous file '${full}'."))
+                            }
+                            same = pe_codec.digest(previous) == dig
+                            if !same && !replace_export {
+                                return .Err(engine.EngineFault.with_detail("export_exists", "${relative} holds another file.",
+                                    "{\"fix\":\"Choose another path, or add replace: true.\"}"))
+                            }
+                        }
+                        if !same {
+                            write_file_atomic(full, bytes)?
+                            written.push(relative)
+                        }
+                    }
+                }
+            }
+        }
+    } else if op == "fluid.export" {
+        if parsed_out is .Ok(ov) {
+            if ov.get_view("files") is .Some(.List { items }) {
+                // Pass 1: validate every target path before writing any file (matching Rust `author/bake.rs:810-816`).
+                let pending = Vec.with_capacity<(str, str, bool, Vec<u8>)>(items.len())
+                for i in 0u64..items.len() {
+                    let it = items[i]
+                    if engine.j_opt_str(it, "path") is .Some(fpath) {
+                        if engine.j_opt_str(it, "digest") is .Some(dig) {
+                            if find_kept_bytes(kept, dig) is .Some(bytes) {
+                                let full = safe_join_under(root, fpath)?
+                                let present = std.sys.Fs.exists(full) catch {
+                                    _ => return .Err(engine.EngineFault.new("io_error", "Could not check '${full}' before export."))
+                                }
+                                let same = false
+                                if present {
+                                    let previous = std.sys.Fs.read(full) catch {
+                                        _ => return .Err(engine.EngineFault.new("io_error", "Could not read the previous file '${full}'."))
+                                    }
+                                    same = pe_codec.digest(previous) == dig
+                                    if !same && !replace_export {
+                                        return .Err(engine.EngineFault.with_detail(
+                                            "export_exists",
+                                            "${fpath} holds another file.",
+                                            "{\"fix\":\"Choose another path, or add replace: true.\"}",
+                                        ))
+                                    }
+                                }
+                                pending.push((fpath, full, same, move bytes))
+                            }
+                        }
+                    }
+                }
+                // Pass 2: publish all non-identical files atomically.
+                for i in 0u64..pending.len() {
+                    let (fpath, full, same, bytes) = pending[i]
+                    if !same {
+                        write_file_atomic(full, bytes.clone())?
+                        written.push(fpath.clone())
+                    }
+                }
+            }
+        }
+    } else if op == "film.render" || op == "film.resume" || op == "film.preview" || op == "film.direct" {
+        // Materialize committed Cinema master frames (`png/000000.png`, `mix.wav`, `contact.png`, `manifest.json`)
+        // into the plan’s film folder for the installed delivery adapter.
+        if parsed_out is .Ok(ov) {
+            if engine.j_opt_str(ov, "plan") is .Some(plan_id) {
+                let man_path = "documents/${plan_id}.manifest.json"
+                for ci in 0u64..changed.len() {
+                    if changed[ci].path == man_path {
+                        if changed[ci].text is .Some(man_txt) {
+                            let mfull = safe_join_under(root, ".engine/films/${plan_id}/manifest.json")?
+                            write_file_atomic(mfull, std.bytes.of_str(man_txt))?
+                            written.push(".engine/films/${plan_id}/manifest.json")
+                            if engine.parse_json_obj(man_txt) is .Ok(mv) {
+                                if mv.get_view("files") is .Some(.Object { keys, values }) {
+                                    for fi in 0u64..keys.len() {
+                                        let rel_item = keys[fi]
+                                        if engine.j_opt_str(values[fi], "blake3") is .Some(dig) {
+                                            let fmt = engine.j_opt_str(values[fi], "format") ?? (
+                                                if rel_item.ends_with(".png") { "png" }
+                                                else if rel_item.ends_with(".wav") { "wav" }
+                                                else if rel_item.ends_with(".exr") { "exr" }
+                                                else { "json" }
+                                            )
+                                            let bytes_opt: Option<Vec<u8>> = match find_kept_bytes(kept, dig) {
+                                                .Some(b) => .Some(move b)
+                                                .None => engine.read_stored(root, dig, fmt)?
+                                            }
+                                            if bytes_opt is .Some(bytes) {
+                                                let item_rel = ".engine/films/${plan_id}/${rel_item}"
+                                                let item_full = safe_join_under(root, item_rel)?
+                                                write_file_atomic(item_full, bytes)?
+                                                written.push(item_rel)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(move written)
+}
+
+fn normalize_plugin_asset_record(path: str, text: str) -> str {
+    if !path.starts_with("assets/") || !path.ends_with(".asset.json") { return text.clone() }
+    let parsed = match engine.parse_json_obj(text) {
+        .Ok(v) => move v
+        .Err(_) => return text.clone()
+    }
+    let dig = engine.j_opt_str(parsed, "digest") ?? ""
+    let fmt = engine.j_opt_str(parsed, "format") ?? ""
+    let src = engine.j_opt_str(parsed, "source") ?? ""
+    if dig.is_empty() || fmt.is_empty() { return text.clone() }
+    let canon = engine.canonical_asset_source(dig, fmt)
+    if src == canon { return text.clone() }
+    let .Object { keys, values } = parsed else { return text.clone() }
+    let jb = engine.JsonOut.with_capacity(text.len() + 64u64)
+    jb.push_byte(123u8)
+    for i in 0u64..keys.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(keys[i])
+        jb.push_byte(58u8)
+        if keys[i] == "source" {
+            jb.push_str(canon)
+        } else {
+            jb.push_raw(std.json.encode<std.json.Value>(values[i]))
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn inject_json_field(obj_json: str, key: str, raw_val_json: str) -> str {
+    let trimmed = obj_json.trim()
+    let b: [u8] = trimmed
+    if b.len() < 2u64 || b[0u64] != 123u8 || b[b.len() - 1u64] != 125u8 { return obj_json.clone() }
+    let jb = engine.JsonOut.with_capacity(trimmed.len() + key.len() + raw_val_json.len() + 16u64)
+    jb.push_raw(std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)]))
+    if b.len() > 2u64 { jb.push_byte(44u8) }
+    jb.push_str(key)
+    jb.push_byte(58u8)
+    jb.push_raw(raw_val_json)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Full 22-Plugin `AuthorCtx` Host Loop (`Waiting -> take_open -> answer` + Revision Commit + Kept Materialization)
+// ---------------------------------------------------------------------------
+
+priv fn host_branch_advanced(base: str, head: str) -> engine.EngineFault {
+    engine.EngineFault.with_detail(
+        "revision_conflict",
+        "The target branch advanced",
+        "{\"base\":\"${base}\",\"head\":\"${head}\",\"retry\":\"read_then_rebase\"}",
+    )
+}
+
+fn host_held_elsewhere() -> engine.EngineFault {
+    engine.EngineFault.new(
+        "project_in_use",
+        "Another service has this project open, and only that one can change it. Send this to that one, or end it: then this one takes over within a second or two",
+    )
+}
+
+fn commit_plugin_changes(
+    mut svc: engine.EngineService,
+    sess: engine.Session,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+    base: str,
+    old: engine.Project,
+    next: engine.Project,
+    details: str,
+    lean: bool,
+    publish_receipt: bool = true,
+) -> Result<str, engine.EngineFault> {
+    let dry = engine.j_opt_bool(args, "dryRun", false)
+    let staged = engine.j_opt_bool(args, "stage", false)
+    sess.require_grant(.Stage)?
+    if !dry && !staged { sess.require_grant(.Commit)? }
+    let key = if dry { "" } else { engine.extract_request_key(args)? }
+    let rows = if op == "terrain.build" {
+        diff_projects_terrain_build(old, next)?
+    } else {
+        engine.diff_projects(old, next)?
+    }
+    let committed_tree: Option<str> = .None
+    let gone = engine.JsonOut.with_capacity(256u64)
+    if dry {
+        gone.push_raw("\"dryRun\":true")
+    } else if staged {
+        gone.push_raw("\"stageId\":")
+        gone.push_str(svc.store.stage_tree(sess, base, next)?.id)
+    } else if rows.is_empty() {
+        gone.push_raw("\"revision\":")
+        gone.push_str(base)
+        gone.push_raw(",\"unchanged\":true")
+    } else {
+        let message = engine.j_opt_str(args, "message") ?? op.clone()
+        let rev = svc.store.commit_tree(sess, base, .None, next, message)?
+        gone.push_raw("\"revision\":")
+        gone.push_str(rev.id)
+        committed_tree = .Some(move rev.tree)
+    }
+    let jb = engine.JsonOut.with_capacity(details.len() + 512u64)
+    if lean {
+        let gone_s = gone.into_str()
+        // Guard against duplicate keys (`revision`, `dryRun`, `stageId`, `unchanged`) when merging lean plugin output.
+        if (details.contains("\"revision\":") || details.contains("\"dryRun\":")
+            || details.contains("\"stageId\":") || details.contains("\"unchanged\":"))
+            && engine.parse_json_obj(details) is .Ok(dv)
+            && engine.parse_json_obj("{${gone_s}}") is .Ok(gv)
+        {
+            let merged = std.json.object()
+            if dv is .Object { keys: dk, values: dv_vals } {
+                for i in 0u64..dk.len() {
+                    if gv.get_view(dk[i]) is .None {
+                        merged.push(dk[i].clone(), dv_vals[i].clone())
+                    }
+                }
+            }
+            if gv is .Object { keys: gk, values: gv_vals } {
+                for i in 0u64..gk.len() {
+                    merged.push(gk[i].clone(), gv_vals[i].clone())
+                }
+            }
+            let out_m = merged.finish().encode()
+            if !dry && publish_receipt { out_m = svc.store.commit_receipt(svc.actor, op, key, engine.request_hash(args_json), out_m)? }
+            return .Ok(out_m)
+        }
+        let own: [u8] = details.trim()
+        jb.push_raw(std.text.from_utf8_lossy(own[0u64..(own.len() - 1u64)]))
+        if own.len() > 2u64 { jb.push_byte(44u8) }
+        jb.push_raw(gone_s)
+    } else {
+        jb.push_byte(123u8)
+        jb.push_raw(gone.into_str())
+        jb.push_raw(",\"base\":")
+        jb.push_str(base)
+        jb.push_raw(",\"tree\":")
+        let tree_fp = match committed_tree {
+            .Some(fp) => fp.clone()
+            .None => next.fingerprint()
+        }
+        jb.push_str(tree_fp)
+        jb.push_raw(",\"changes\":")
+        jb.push_u64(rows.len())
+        jb.push_raw(",\"invalidated\":")
+        let inv = if op == "terrain.build" {
+            invalidated_subsystems_terrain_build(old, next, rows.view_of())
+        } else {
+            engine.invalidated_subsystems(old, next, rows.view_of())
+        }
+        jb.push_str_list(inv.view_of())
+        jb.push_raw(",\"details\":")
+        jb.push_raw(details)
+    }
+    jb.push_byte(125u8)
+    let out = jb.into_str()
+    if !dry && publish_receipt { out = svc.store.commit_receipt(svc.actor, op, key, engine.request_hash(args_json), out)? }
+    .Ok(out)
+}
+
+priv fn resolve_cinema_build_revision(svc: engine.EngineService, selected_rev: str, args: std.json.Value) -> str {
+    if engine.j_opt_str(args, "build") is .Some(bid) && !bid.is_empty() {
+        if svc.jobs.seals.get_view(bid) is .Some(seal) && !seal.revision.is_empty() {
+            return seal.revision.clone()
+        }
+        if svc.jobs.sealed_builds.get_view(bid) is .Some(sb) && !sb.revision.is_empty() {
+            return sb.revision.clone()
+        }
+        for i in 0u64..svc.evidence.descriptors.len() {
+            if svc.evidence.descriptors.val_at_view(i) is .Some(desc) {
+                if desc.kind == "application/x-pe-build-manifest" && desc.metadata_json.contains("\"${bid}\"") && !desc.revision.is_empty() {
+                    return desc.revision.clone()
+                }
+            }
+        }
+    }
+    selected_rev.clone()
+}

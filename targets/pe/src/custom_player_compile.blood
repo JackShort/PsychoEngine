@@ -1,0 +1,242 @@
+/// Compiles a custom player or tool.
+namespace pe
+
+// --- Compiling Any Generated Custom Target (`desktop`, `web`, `pe`)
+
+/// Locates `wasm-ld` directory on macOS/Linux when not already on `PATH` (matching `scripts/with-env`).
+priv fn extra_wasm_ld_dir() -> Option<str> needs { std.sys.Fs } {
+    let dirs: [str; 6] = [
+        "/opt/homebrew/opt/lld@22/bin",
+        "/opt/homebrew/opt/lld/bin",
+        "/opt/homebrew/opt/llvm@22/bin",
+        "/opt/homebrew/opt/llvm/bin",
+        "/usr/local/opt/lld/bin",
+        "/usr/local/opt/llvm/bin",
+    ]
+    for i in 0u64..6u64 {
+        if std.sys.Fs.exists("${dirs[i]}/wasm-ld") catch { _ => false } {
+            return .Some(dirs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Stages the opt-in threaded browser client pair (`client-threaded/player.js` +
+/// `client-threaded/player_bg.wasm`) for a compiled custom Pure-Venom `web` target (ER-113).
+/// Zero Cargo or `wasm-bindgen`; keeps the raw `player.wasm` artifact in the report as before.
+pub fn stage_threaded_web_client(
+    output_dir: str,
+    artifact_bytes: [u8],
+    engine_home: str,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let player_js_src = std.sys.Fs.read_text("${engine_home}/web/player.mjs") catch {
+        _ => std.sys.Fs.read_text("web/player.mjs") catch {
+            _ => return .Err(engine.EngineFault.new("io_error", "cannot find web/player.mjs for the threaded web player"))
+        }
+    }
+    let .Some(pages) = engine.threaded_player_pages(artifact_bytes) else {
+        return .Err(engine.EngineFault.new("invalid_player", "custom threaded player needs shared env.memory and worker exports"))
+    }
+    let threads = std.sys.Fs.read_text("${engine_home}/web/thread-player.mjs") catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot find web/thread-player.mjs for the threaded web player"))
+    }
+    let video = std.sys.Fs.read("${engine_home}/web/video.mjs") catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot find web/video.mjs for the threaded web player"))
+    }
+    let threaded_js = engine.threaded_web_adapter(player_js_src, pages, threads)
+    let js = std.bytes.of_str(threaded_js)
+    engine.verify_threaded_web_client(output_dir, js.view_of(), artifact_bytes)?
+    let client = "${output_dir}/client-threaded"
+    if (try std.sys.Fs.make_dir_all(client)) is .Err(e) {
+        return .Err(engine.EngineFault.new("io_error", "cannot create ${client}: ${e.kind.message()}"))
+    }
+    let wasm_out = "${client}/player_bg.wasm"
+    let wasm_copy = Vec.with_capacity<u8>(artifact_bytes.len())
+    wasm_copy.push_bytes(artifact_bytes)
+    if (try std.sys.Fs.write(wasm_out, wasm_copy)) is .Err(e) {
+        return .Err(engine.EngineFault.new("io_error", "cannot write ${wasm_out}: ${e.kind.message()}"))
+    }
+    if (try std.sys.Fs.write("${client}/video.mjs", video)) is .Err(e) {
+        return .Err(engine.EngineFault.new("io_error", "cannot write ${client}/video.mjs: ${e.kind.message()}"))
+    }
+    let js_out = "${client}/player.js"
+    if (try std.sys.Fs.write(js_out, js)) is .Err(e) {
+        return .Err(engine.EngineFault.new("io_error", "cannot write ${js_out}: ${e.kind.message()}"))
+    }
+    let has_js = std.sys.Fs.exists(js_out) catch { _ => false }
+    let has_wasm = std.sys.Fs.exists(wasm_out) catch { _ => false }
+    if !has_js || !has_wasm {
+        return .Err(engine.EngineFault.new("compile_failed", "did not produce the threaded web player in ${client}"))
+    }
+    .Ok(client)
+}
+
+/// Preserved public helper for compiling a custom `desktop` player.
+pub fn compile_player(output: str, release: bool) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let done = compile_custom_target(.Desktop, output, release, 0u64)?
+    .Ok(done.artifact)
+}
+
+/// Compiles a written custom `desktop`, `web` (0-import `wasm32` by default), or `pe` workspace via `venom`.
+pub fn compile_custom_target(
+    target: BuildTarget,
+    output: str,
+    release: bool,
+    max_rel_len: u64,
+) -> Result<CompileOutcome, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let folder = full_path(output)?
+    let own_path = std.sys.Process.self_path() catch { _ => "" }
+    let is_windows = std.os.target_os() == 2u8 || own_path.ends_with(".exe")
+    let ending = if is_windows { ".exe" } else { "" }
+
+    let artifact = match target {
+        .Desktop => "${folder}/player${ending}"
+        .Web => "${folder}/player.wasm"
+        .Pe => "${folder}/pe${ending}"
+    }
+    let threaded = (target is .Web) && engine.web_threads_enabled()
+    // Only relocate `.db` to `TEMP` on Windows (`MAX_PATH = 260`). On POSIX, deep checkout paths
+    // (such as linked worktrees) must keep `.db` inside `folder` so `--force` rebuilds stay warm
+    // instead of falling into an ephemeral `TMPDIR`.
+    let base_db = if is_windows {
+        short_staging_dir(folder, host_temp_dir())
+    } else {
+        "${folder}/.db"
+    }
+    let db_dir = if threaded { "${base_db}-threaded" } else { base_db }
+    if is_windows {
+        if check_windows_path_budget(folder, db_dir, max_rel_len, "") is .Some(why) {
+            return .Err(engine.EngineFault.new("path_too_long", why))
+        }
+    }
+
+    let (compiler, store) = pe_script.venom_toolchain()
+    let wasm_path_env = if (target is .Web) && !is_windows {
+        let base_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        match extra_wasm_ld_dir() {
+            .Some(d) => if base_path.contains(d) { "" } else { "${d}:${base_path}" }
+            .None => ""
+        }
+    } else {
+        ""
+    }
+
+    let has_nonempty_env = |key: str| -> bool {
+        match std.sys.Env.var(key) {
+            .Some(v) => !v.trim().is_empty()
+            .None => false
+        }
+    }
+    // On macOS, default non-threaded native builds to in-process libLLVM when `BLOOD_LIBLLVM` is
+    // present and neither `BLOOD_CC` nor `BLOOD_DEV_CC` is set, avoiding hundreds of clang spawns.
+    let set_dev_cc_libllvm = std.os.target_os() == 1u8
+        && !threaded
+        && !(target is .Web)
+        && has_nonempty_env("BLOOD_LIBLLVM")
+        && !has_nonempty_env("BLOOD_CC")
+        && !has_nonempty_env("BLOOD_DEV_CC")
+
+    let home = full_path(std.sys.Env.var("ENGINE_HOME") ?? ".")?
+    let executable = if threaded { "python3" } else { compiler.clone() }
+    let cmd = if !is_windows && (store.len() > 0u64 || !wasm_path_env.is_empty() || set_dev_cc_libllvm) {
+        let c = std.sys.command("/usr/bin/env")
+        if store.len() > 0u64 { std.sys.arg(mut c, "BLOOD_STD_STORE=${store}") }
+        if !wasm_path_env.is_empty() { std.sys.arg(mut c, "PATH=${wasm_path_env}") }
+        if set_dev_cc_libllvm { std.sys.arg(mut c, "BLOOD_DEV_CC=libllvm") }
+        std.sys.arg(mut c, executable)
+        c
+    } else {
+        std.sys.command(executable)
+    }
+    if threaded {
+        std.sys.arg(mut cmd, "-B")
+        std.sys.arg(mut cmd, "${home}/scripts/wasm_stage.py")
+        std.sys.arg(mut cmd, "--custom-threads")
+        std.sys.arg(mut cmd, db_dir)
+        std.sys.arg(mut cmd, compiler)
+    }
+
+    let words = match target {
+        .Desktop => player_build_words(release)
+        .Web => {
+            let decl = std.sys.Fs.read_text("${folder}/program/package.blood") catch { _ => "" }
+            web_build_words(release, decl.contains("name: \"pe-sdf\""))
+        }
+        .Pe => pe_build_words(release)
+    }
+    // For non-threaded web builds, emit Venom's unpatched Wasm binary into `db_dir` before
+    // `link_player_clock` writes the final `player.wasm`. Never mutating Venom's `-o` target
+    // in place lets Venom hit `build_product_hit` and keeps `--force` re-compiles idempotent.
+    let raw_out = if (target is .Web) && !threaded {
+        "${db_dir}/player.raw.wasm"
+    } else {
+        artifact.clone()
+    }
+    for i in 0u64..words.len() { std.sys.arg(mut cmd, words[i]) }
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, db_dir)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, raw_out)
+    std.sys.in_dir(mut cmd, folder)
+
+    if (try std.sys.Fs.make_dir_all(db_dir)) is .Err(e) {
+        return .Err(engine.EngineFault.new("io_error", "cannot create ${db_dir}: ${e.kind.message()}"))
+    }
+    let done = std.sys.Process.run_status(cmd) catch {
+        e => return .Err(engine.EngineFault.new("compiler_missing", "cannot start the compiler ${compiler}: ${e.kind.message()}"))
+    }
+    if !(done.status is std.sys.Exit.Code { code: 0u8 }) {
+        if is_windows {
+            if check_windows_path_budget(folder, db_dir, max_rel_len, done.stderr) is .Some(why) {
+                return .Err(engine.EngineFault.new("path_too_long", why))
+            }
+        }
+        return .Err(engine.EngineFault.new("compile_failed", "the custom ${target.as_str()} build in ${folder} does not compile:\n${done.stderr}"))
+    }
+
+    let raw_artifact = std.sys.Fs.read(raw_out) catch {
+        e => return .Err(engine.EngineFault.new("compile_failed", "compiled artifact missing at ${raw_out}: ${e.kind.message()}"))
+    }
+    let host_imports: Option<u64> = if target is .Web {
+        match inspect_wasm_imports(raw_artifact.view_of()) {
+            .Ok(n) => {
+                if threaded {
+                    if n != 1u64 || engine.threaded_player_pages(raw_artifact.view_of()) is .None {
+                        return .Err(engine.EngineFault.new("wasm_imports_forbidden", "threaded custom player needs exactly one shared env.memory and the worker entry points"))
+                    }
+                } else if n != 0u64 {
+                    return .Err(engine.EngineFault.new("wasm_imports_forbidden", "custom web Wasm binary ${artifact} declared ${n} host imports (expected 0)"))
+                }
+                .Some(n)
+            }
+            .Err(why) => return .Err(engine.EngineFault.new("compile_failed", "invalid Wasm binary ${artifact}: ${why}"))
+        }
+    } else {
+        .None
+    }
+
+    if target is .Web {
+        raw_artifact = match link_player_clock(raw_artifact.view_of()) {
+            .Ok(bytes) => move bytes
+            .Err(why) => return .Err(engine.EngineFault.new("compile_failed", "player profile clock: ${why}"))
+        }
+        if (try std.sys.Fs.write(artifact, raw_artifact)) is .Err(e) {
+            return .Err(engine.EngineFault.new("io_error", "cannot write ${artifact}: ${e.kind.message()}"))
+        }
+    }
+    let threaded_client: Option<str> = if threaded {
+        .Some(stage_threaded_web_client(folder, raw_artifact.view_of(), home)?)
+    } else {
+        .None
+    }
+
+    .Ok(CompileOutcome {
+        artifact
+        artifact_bytes: raw_artifact.len()
+        host_imports
+        db_dir
+        threaded_client
+    })
+}

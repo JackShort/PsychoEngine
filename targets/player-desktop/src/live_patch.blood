@@ -1,0 +1,333 @@
+/// Changes the looks and the parameters of a scene that runs.
+namespace pe_player_desktop
+
+priv fn same_transform_exact(a: world.Transform, b: world.Transform) -> bool {
+    a.translation[0u64] == b.translation[0u64]
+        && a.translation[1u64] == b.translation[1u64]
+        && a.translation[2u64] == b.translation[2u64]
+        && a.rotation[0u64] == b.rotation[0u64]
+        && a.rotation[1u64] == b.rotation[1u64]
+        && a.rotation[2u64] == b.rotation[2u64]
+        && a.rotation[3u64] == b.rotation[3u64]
+        && a.scale[0u64] == b.scale[0u64]
+        && a.scale[1u64] == b.scale[1u64]
+        && a.scale[2u64] == b.scale[2u64]
+}
+
+priv fn same_opt_str_live(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+/// Returns true when `old` and `next` have the exact same entity ID set, parent links, and physics
+/// structure so live look/visibility/light/transform updates can be applied in O(N) without rebuilding
+/// the whole `Arcade` world or scanning entity lists linearly.
+priv fn can_fast_patch_scene(old: world.Project, next: world.Project, old_idx: std.Map<str, u64>) -> bool {
+    if old.scene.entities.len() != next.scene.entities.len() { return false }
+    if !old.game.environment.same(next.game.environment) { return false }
+    let same_terrain = match (old.game.terrain, next.game.terrain) {
+        (.None, .None) => true
+        (.Some(a), .Some(b)) => a.same(b)
+        _ => false
+    }
+    if !same_terrain { return false }
+    for i in 0u64..next.scene.entities.len() {
+        let ne = next.scene.entities[i]
+        let .Some(oi) = old_idx.lookup(ne.id) else { return false }
+        let oe = old.scene.entities[oi]
+        if !same_opt_str_live(oe.parent, ne.parent) { return false }
+        let bodies_match = match (oe.body, ne.body) {
+            (.None, .None) => true
+            (.Some(a), .Some(b)) => a.kind == b.kind && a.enabled == b.enabled && a.mass == b.mass && a.sensor == b.sensor
+            _ => false
+        }
+        if !bodies_match { return false }
+        let has_body = (oe.body is .Some(_)) || (ne.body is .Some(_))
+        if has_body && !same_transform_exact(oe.transform, ne.transform) { return false }
+    }
+    true
+}
+
+/// Applies new look/visibility/light/transform edits directly onto `run.state.play.poses` in O(N)
+/// using `old_idx` (`std.Map<str, u64>`) — ZERO O(N²) full-list scans!
+/// Updates `visible`, `tint`, `emission`, `opacity`, `roughness`, `metallic`, `wetness`,
+/// `section_mask`, `sort_offset`, and `light` immediately on objects already in the running world.
+priv fn sync_visual_looks_fast(
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    old: world.Project,
+    next: world.Project,
+    old_idx: std.Map<str, u64>,
+    mode: world.PoseMode,
+    apply_transforms: bool,
+) -> Vec<str> {
+    let changed = Vec.new<str>()
+    let terrain = next.game.terrain_or_default()
+    for i in 0u64..next.scene.entities.len() {
+        let ne = next.scene.entities[i]
+        let .Some(who) = run.state.play.poses.ref_of(ne.id) else { continue }
+        let oe_opt: Option<u64> = old_idx.lookup(ne.id)
+        let moved = match oe_opt {
+            .Some(oi) => !same_transform_exact(old.scene.entities[oi].transform, ne.transform)
+            .None => true
+        }
+        let vis_changed = false
+        if ne.visual is .Some(nv) {
+            let ov_differs = match oe_opt {
+                .Some(oi) => match old.scene.entities[oi].visual {
+                    .Some(ov) => ov.visible != nv.visible
+                        || ov.color != nv.color
+                        || ov.emission != nv.emission
+                        || ov.opacity != nv.opacity
+                        || ov.roughness != nv.roughness
+                        || ov.metallic != nv.metallic
+                        || ov.wetness != nv.wetness
+                        || ov.section_mask != nv.section_mask
+                        || ov.sort_offset != nv.sort_offset
+                        || ov.clip != nv.clip
+                    .None => true
+                }
+                .None => true
+            }
+            if ov_differs {
+                vis_changed = true
+                let clip_name = match nv.clip { .Some(c) => c.clone(), .None => "" }
+                let _ = run.state.play.poses.show(who, nv.visible, clip_name)
+                let aidx = who.index.to_u64()
+                if aidx < run.state.play.sdk.actor_count() {
+                    let own = run.state.play.sdk.edit_spot(aidx)
+                    own[0u64].visible = nv.visible
+                }
+                let new_tint = hex_color_to_rgb(nv.color)
+                let new_em = nv.emission
+                let new_op = nv.opacity
+                let new_r = nv.roughness
+                let new_m = nv.metallic
+                let new_w = nv.wetness
+                let new_sm = nv.section_mask
+                let new_so = nv.sort_offset
+                let _ = run.state.play.poses.edit(who, { mut p: world.ActorLook =>
+                    p.tint = new_tint
+                    p.emission = new_em
+                    p.opacity = new_op
+                    p.roughness = .Some(new_r)
+                    p.metallic = .Some(new_m)
+                    p.wetness = new_w
+                    p.section_mask = new_sm
+                    p.sort_offset = new_so
+                })
+            }
+        }
+        let light_changed = match (oe_opt, ne.light) {
+            (.Some(oi), .Some(nl)) => match old.scene.entities[oi].light {
+                .Some(ol) => ol.color != nl.color || ol.lumens != nl.lumens || ol.radius != nl.radius
+                .None => true
+            }
+            (.Some(oi), .None) => old.scene.entities[oi].light is .Some(_)
+            (.None, .Some(_)) => true
+            _ => false
+        }
+        if light_changed {
+            let nl_opt: Option<world.LightSpec> = match ne.light { .Some(l) => .Some(l.clone()), .None => .None }
+            let _ = run.state.play.poses.edit(who, { mut p: world.ActorLook =>
+                p.set_light(match nl_opt { .Some(l) => .Some(l.clone()), .None => .None })
+            })
+        }
+        if apply_transforms && (mode == .Authored || (mode == .Preserve && moved)) {
+            let tr = ne.transform.translation
+            if ne.parent is .None { tr[1u64] += terrain.height(tr[0u64], tr[2u64]) }
+            let rot = ne.transform.rotation
+            let scl = ne.transform.scale
+            let _ = run.state.play.poses.put(who, world.Presentation { translation: tr, rotation: rot, scale: scl })
+            let idx = who.index.to_u64()
+            if idx < run.state.play.sdk.actor_count() {
+                let own = run.state.play.sdk.edit_spot(idx)
+                own[0u64].translation = tr
+                own[0u64].rotation = rot
+                own[0u64].scale = scl
+            }
+        }
+        if vis_changed || light_changed || (apply_transforms && moved) {
+            changed.push(ne.id.clone())
+        }
+    }
+    changed
+}
+
+/// Parses a JSON value into a `world.ParamValue` according to `hint` (if already defined) or inferred type.
+pub fn json_to_param_value(v: std.json.Value, hint: Option<world.ParamType>) -> Option<world.ParamValue> {
+    match (hint, v) {
+        (.Some(.Bool), .Bool { value }) => .Some(.Bool { v: value })
+        (.Some(.Number), _) => match v.as_f64() { .Some(n) => .Some(.Number { v: n.to_f32() }), .None => .None }
+        (.Some(.Vec2), .List { items }) if items.len() == 2u64 => {
+            .Some(.Vec2 { v: [(items[0u64].as_f64() ?? 0.0f64).to_f32(), (items[1u64].as_f64() ?? 0.0f64).to_f32()] })
+        }
+        (.Some(.Vec3), .List { items }) if items.len() == 3u64 => {
+            .Some(.Vec3 { v: [
+                (items[0u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[1u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[2u64].as_f64() ?? 0.0f64).to_f32(),
+            ] })
+        }
+        (.Some(.Color), .List { items }) if items.len() == 3u64 => {
+            .Some(.Vec3 { v: [
+                (items[0u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[1u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[2u64].as_f64() ?? 0.0f64).to_f32(),
+            ] })
+        }
+        (.Some(.Vec4), .List { items }) if items.len() == 4u64 => {
+            .Some(.Vec4 { v: [
+                (items[0u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[1u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[2u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[3u64].as_f64() ?? 0.0f64).to_f32(),
+            ] })
+        }
+        (.None, .Bool { value }) => .Some(.Bool { v: value })
+        (.None, .List { items }) if items.len() == 2u64 => {
+            .Some(.Vec2 { v: [(items[0u64].as_f64() ?? 0.0f64).to_f32(), (items[1u64].as_f64() ?? 0.0f64).to_f32()] })
+        }
+        (.None, .List { items }) if items.len() == 3u64 => {
+            .Some(.Vec3 { v: [
+                (items[0u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[1u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[2u64].as_f64() ?? 0.0f64).to_f32(),
+            ] })
+        }
+        (.None, .List { items }) if items.len() == 4u64 => {
+            .Some(.Vec4 { v: [
+                (items[0u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[1u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[2u64].as_f64() ?? 0.0f64).to_f32(),
+                (items[3u64].as_f64() ?? 0.0f64).to_f32(),
+            ] })
+        }
+        (.None, _) => match v.as_f64() { .Some(n) => .Some(.Number { v: n.to_f32() }), .None => .None }
+        _ => .None
+    }
+}
+
+priv fn param_type_of_val(val: world.ParamValue) -> world.ParamType {
+    match val {
+        .Bool { .. } => .Bool
+        .Number { .. } => .Number
+        .Vec2 { .. } => .Vec2
+        .Vec3 { .. } => .Vec3
+        .Vec4 { .. } => .Vec4
+    }
+}
+
+priv fn push_param_val_json(mut jb: world.JsonBuf, val: world.ParamValue) {
+    match val {
+        .Bool { v } => jb.push_bool(v)
+        .Number { v } => jb.push_f32(v)
+        .Vec2 { v } => {
+            jb.push_byte(91u8)
+            jb.push_f32(v[0u64])
+            jb.push_byte(44u8)
+            jb.push_f32(v[1u64])
+            jb.push_byte(93u8)
+        }
+        .Vec3 { v } => jb.push_f32_3(v)
+        .Vec4 { v } => jb.push_f32_4(v)
+    }
+}
+
+/// Syncs authored `game.play.params` / `triggers` definitions and changed defaults from `next` into `store`.
+priv fn sync_authored_params(old: world.Project, next: world.Project, mut store: world.ParamStore) -> Vec<str> {
+    let changed = Vec.new<str>()
+    let next_play = match next.game.play { .Some(p) => p, .None => return changed }
+    let old_params_json = match old.game.play { .Some(p) => p.params_json.clone(), .None => "{}" }
+    let old_v = std.json.Value.parse(old_params_json) catch { _ => interface.j_empty_obj() }
+    if (try std.json.Value.parse(next_play.params_json)) is .Ok(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            let spec_v = values[i]
+            let hint: Option<world.ParamType> = match store.specs.get_view(name) {
+                .Some(sp) => .Some(sp.kind)
+                .None => .None
+            }
+            let pv_opt = match spec_v.get_view("default") {
+                .Some(d) => json_to_param_value(d, hint)
+                .None => json_to_param_value(spec_v, hint)
+            }
+            if pv_opt is .Some(pv) {
+                let was_same = match old_v.get_view(name) {
+                    .Some(ov) => std.json.encode<std.json.Value>(ov) == std.json.encode<std.json.Value>(spec_v)
+                    .None => false
+                }
+                if !store.specs.contains(name) {
+                    let _ = store.define(name, world.ParamSpec {
+                        kind: param_type_of_val(pv), default_val: pv, min: .None, max: .None,
+                        unit: "", description: "", slot: .None,
+                    })
+                    changed.push(name.clone())
+                } else if !was_same {
+                    let _ = store.set(name, pv)
+                    changed.push(name.clone())
+                }
+            }
+        }
+    }
+    if (try std.json.Value.parse(next_play.triggers_json)) is .Ok(.Object { keys, .. }) {
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            if !store.triggers.contains(name) {
+                let _ = store.triggers.insert(name.clone(), world.TriggerSpec { description: "", slot: .None })
+            }
+        }
+    }
+    changed
+}
+
+/// One recorded edit on the live timeline so `seek` can rewind BEFORE an edit and replay ACROSS it.
+pub struct LiveEpoch {
+    pub tick: u32
+    pub kind: str
+    pub from_rev: str
+    pub to_rev: str
+    pub pose_mode: world.PoseMode
+    pub project: Option<world.Project>
+    pub param_name: str
+    pub param_val: Option<world.ParamValue>
+    pub trigger_name: str
+}
+
+fn LiveEpoch.clone_epoch(e: LiveEpoch) -> LiveEpoch {
+    LiveEpoch {
+        tick: e.tick
+        kind: e.kind.clone()
+        from_rev: e.from_rev.clone()
+        to_rev: e.to_rev.clone()
+        pose_mode: e.pose_mode
+        project: match e.project { .Some(p) => .Some(p.clone_project()), .None => .None }
+        param_name: e.param_name.clone()
+        param_val: e.param_val
+        trigger_name: e.trigger_name.clone()
+    }
+}
+
+priv struct LiveRefusal {
+    code: str
+    message: str
+    issues: Vec<world.Issue>
+    needs_restart: bool
+}
+
+priv fn live_refusal(code: str, message: str) -> LiveRefusal {
+    LiveRefusal { code: code.clone(), message: message.clone(), issues: Vec.new<world.Issue>(), needs_restart: false }
+}
+
+/// Full Row #21 Live Editing Player Session supporting:
+/// - real `.venom` project scripts, played as in the window (`live_program.blood`),
+/// - O(N) live scene/look/visibility/light/parameter/script hot-swaps,
+/// - timeline `LiveEpoch` rewind & forward replay over live edits (`seek` / `restore`),
+/// - world-part inspection (`look` / `query`),
+/// - live parameter edits (`params` / `param.set` / `trigger.fire`),
+/// - live input injection & stepping (`input` / `step` / `pause` / `resume`).
+priv fn clone_param_store(s: world.ParamStore) -> world.ParamStore {
+    s.clone()
+}

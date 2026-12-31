@@ -44,7 +44,7 @@ priv struct WebFramePlan {
 }
 
 /// `seconds` of the elapsed time count for the game.
-priv fn WebFrameInput.plan(r: WebFrameInput, mut carry: f64, seconds: f64) -> WebFramePlan {
+fn WebFrameInput.plan(r: WebFrameInput, mut carry: f64, seconds: f64) -> WebFramePlan {
     let rate = if r.hold && !r.timeline && !r.menu && !r.stereo { 0.0 } else { frame_bound(r.speed, 0.0, 16.0) }
     let elapsed = frame_bound(seconds, 0.0, 0.24)
     // A timeline owns its clock. A level load or explicit stop tick must
@@ -175,7 +175,7 @@ priv struct WebFrameClock {
     reduced_motion: bool
 }
 
-priv fn WebFrameClock.new() -> WebFrameClock {
+fn WebFrameClock.new() -> WebFrameClock {
     WebFrameClock {
         carry: 0.0, committed: [0.0, 0.0], pending: [0.0, 0.0], queued: []
         cuts: [.None, .None, .None], tick: 0u32, before: 0u32
@@ -234,7 +234,7 @@ priv fn WebFrameClock.live_elapsed(mut c: WebFrameClock, r: WebFrameInput) -> f6
     std.num.min(due, limit)
 }
 
-priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
+fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
     // Debit a submitted batch only once its accepted tick is known. A skipped
     // surface, cancelled handoff or partial advance must leave the rest due.
     if c.sent && request.tick > c.tick {
@@ -273,7 +273,7 @@ priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
 /// Debit only the prefix actually published when a worker defers work.
 /// Streaming can discard the waiting interval explicitly at a level change.
 /// `spare` ticks beyond this one are finished too.
-priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advanced: u32, reset: bool, spare: u32) {
+fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advanced: u32, reset: bool, spare: u32) {
     c.tick = tick
     c.ended = ended
     c.depth = 0u32
@@ -334,7 +334,7 @@ pub fn pe_frame_unpublished(handle: u64, accepted: u32, cold: bool) -> u32 {
 /// The envelope is sampled before the worker advances. The input queue
 /// retires a sample only if this callback actually consumed it. For
 /// speculative work, the authoritative queue can choose a later free tick.
-priv fn WebFrameClock.input_tick(c: WebFrameClock, accepted: u32, recorded: u32) -> u32 {
+fn WebFrameClock.input_tick(c: WebFrameClock, accepted: u32, recorded: u32) -> u32 {
     if accepted <= c.before || !c.plan.controls || c.timeline || c.menu { return 0 }
     // Reaffirming unchanged levels returns the last consumed tick from
     // Run.control. It does not insert a command into the replay. The new
@@ -356,7 +356,7 @@ priv fn WebFrameClock.release(c: WebFrameClock, first: u32) -> (u32, u32) {
     (release, if c.depth > count { c.depth } else { count })
 }
 
-priv fn WebFrameClock.look(mut c: WebFrameClock, input_tick: u32, delta: [f64; 2]) {
+fn WebFrameClock.look(mut c: WebFrameClock, input_tick: u32, delta: [f64; 2]) {
     c.pending = [0.0, 0.0]
     if c.menu || c.plan.rate == 0.0 || c.ended || c.timeline {
         c.committed = [0.0, 0.0]
@@ -392,7 +392,7 @@ priv fn WebFrameClock.look(mut c: WebFrameClock, input_tick: u32, delta: [f64; 2
     }
 }
 
-priv fn WebFrameClock.present(mut c: WebFrameClock, held: bool, time: f64, sample_alpha: f64,
+fn WebFrameClock.present(mut c: WebFrameClock, held: bool, time: f64, sample_alpha: f64,
     sample_seconds: f64, fov_scale: f64, reduced_motion: bool) -> f64 {
     c.fov_scale = frame_bound(fov_scale, 0.6, 1.5)
     c.reduced_motion = reduced_motion
@@ -415,7 +415,7 @@ priv fn WebFrameClock.fresh(mut c: WebFrameClock, group: u64, cut: bool) -> bool
 
 /// The uncommitted part stays visible until camera interpolation catches up.
 /// At a hard cut the previous tick must no longer influence the new camera.
-priv fn WebFrameClock.preview(mut c: WebFrameClock, cut: bool, enabled: bool,
+fn WebFrameClock.preview(mut c: WebFrameClock, cut: bool, enabled: bool,
     yaw: f64, pitch: f64) -> Option<[f64; 2]> {
     if cut { c.committed = [0.0, 0.0] }
     if !enabled || c.menu || c.plan.rate == 0.0 || c.ended { return .None }
@@ -648,7 +648,7 @@ priv fn reserve_draw_ticks(clock: u64, game: u64, held: [u8]) -> u32 {
 /// full plan on the owner before presenting, just like the serial player.
 /// Splitting a due batch would give a later input sample the previous
 /// sample's ticks and display the pre-stall picture for an extra frame.
-priv fn WebFrameClock.reserve_batch(mut c: WebFrameClock) -> u32 {
+fn WebFrameClock.reserve_batch(mut c: WebFrameClock) -> u32 {
     if c.plan.steps > 6u32 { return 0u32 }
     // The draw always samples the start of this display interval. When
     // no whole tick is due, sampling its end instead would show the next
@@ -685,441 +685,4 @@ pub fn pe_batch_open(owner: u64, clock: u64) -> u64 {
     c[0].overlap = false
     c[0].sent = true
     mail
-}
-
-test "Sampling and committing a live worker batch preserve interpolation and owed time" {
-    let c = WebFrameClock.new()
-    let r = WebFrameInput {
-        tick: 5u32, elapsed: 7.25 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
-        hold: false, levels: false, timeline: false, menu: false, stereo: false
-        ended: false, worker: false, publish: false, asynchronous: true
-        play: true, input: true, pulse: false, live: false
-    }
-    let absent = std.f64.sqrt(-1.0)
-    c.carry = 0.25
-    c.begin(r)
-    assert c.available && c.reserve_batch() == 0u32
-    assert !c.overlap && c.plan.steps == 7u32
-    c.commit(12u32, false, 0u32, false, 0u32)
-    assert c.carry == 0.5 && c.input_tick(12u32, 0u32) == 6u32
-    c = WebFrameClock.new()
-    c.carry = 0.25
-    r.elapsed = 6.25 / 60.0
-    c.begin(r)
-    assert c.available && c.reserve_batch() == 6u32
-    c.commit(5u32, false, 0u32, false, 0u32)
-    assert c.present(false, 0.0, absent, absent, 1.0, false) == 4.25 / 60.0
-    assert c.alpha == 0.25 && c.carry == 6.5
-    assert c.input_tick(5u32, 6u32) == 0u32
-    assert c.input_tick(9u32, 0u32) == 6u32
-    assert c.input_tick(9u32, 5u32) == 6u32
-    assert c.input_tick(9u32, 4u32) == 6u32
-    assert c.input_tick(9u32, 12u32) == 12u32
-    // The surface was unavailable. No simulation owner changed hands.
-    r.elapsed = 0.0
-    c.begin(r)
-    assert c.carry == 6.5 && c.reserve_batch() == 6u32
-    c.commit(5u32, false, 0u32, false, 0u32)
-    c.sent = true
-    // Only four of the submitted steps reached the authoritative session.
-    r.tick = 9u32
-    c.begin(r)
-    assert c.before == 9u32 && c.carry == 2.5 && c.reserve_batch() == 2u32
-    c.commit(9u32, false, 0u32, false, 0u32)
-    c.sent = true
-    r.tick = 11u32
-    c.begin(r)
-    assert c.carry == 0.5 && c.fraction == 0.5 && c.plan.steps == 0u32
-    r.pulse = true
-    c.begin(r)
-    assert !c.available
-    r.pulse = false
-    r.stopping = true
-    c.begin(r)
-    assert !c.available
-}
-
-test "Overlapped level draws keep advancing through short intervals without scheduling empty batches" {
-    let c = WebFrameClock.new()
-    let r = WebFrameInput {
-        tick: 10u32, elapsed: 0.0, speed: 1.0, stopping: false, stop_tick: 0u32
-        hold: false, levels: true, timeline: false, menu: false, stereo: false
-        ended: false, worker: false, publish: false, asynchronous: true
-        play: true, input: true, pulse: false, live: false
-    }
-    let absent = std.f64.sqrt(-1.0)
-    // Jitter either side of a 60 Hz boundary, then three 240 Hz draws with
-    // no complete tick. Repeat on the same clock with recorded controls.
-    let intervals = [63.0f64,65.0,16.0,16.0,16.0,16.0]
-    let due = [0u32,2u32,0u32,0u32,0u32,1u32]
-    let expected = 9.0f64
-    for pass in 0u32..2u32 {
-        r.stopping = pass == 1u32
-        r.input = !r.stopping
-        r.stop_tick = 30u32
-        for i in 0u64..intervals.len() {
-            r.elapsed = intervals[i] / (64.0 * 60.0)
-            c.begin(r)
-            assert c.available
-            let count = c.reserve_batch()
-            assert count == due[i]
-            c.commit(r.tick, false, 0u32, false, 0u32)
-            let shown = c.present(false, 0.0, absent, absent, 1.0, false)
-            assert std.f64.abs(shown * 60.0 - expected) < 1e-9
-            expected += intervals[i] / 64.0
-            if count > 0u32 {
-                c.overlap = false
-                c.sent = true
-                r.tick += count
-            }
-        }
-    }
-    assert r.tick == 16u32 && expected == 15.0
-    // If the scene cannot overlap (a handoff, for example), the owner
-    // still presents current time, even for a short interval.
-    c.begin(r)
-    c.commit(r.tick, false, 0u32, false, 0u32)
-    let owner = c.present(false, 0.0, absent, absent, 1.0, false)
-    assert std.f64.abs(owner * 60.0 - 15.25) < 1e-9
-}
-
-test "Recorded level steps can overlap a draw strictly before the replay stop" {
-    let c = WebFrameClock.new()
-    let r = WebFrameInput {
-        tick: 44u32, elapsed: 4.25 / 60.0, speed: 1.0, stopping: true, stop_tick: 49u32
-        hold: false, levels: true, timeline: false, menu: false, stereo: false
-        ended: false, worker: false, publish: false, asynchronous: true
-        play: true, input: false, pulse: false, live: false
-    }
-    c.begin(r)
-    assert c.available && c.reserve_batch() == 4u32
-    assert !c.plan.controls && !c.plan.predict && !c.plan.pipeline
-    c.commit(44u32, false, 0u32, false, 0u32)
-    c.sent = true
-    // Two ticks were accepted. Keep the remaining two and one new tick
-    // synchronous because this callback reaches the authored stop.
-    r.tick = 46u32
-    r.elapsed = 1.0 / 60.0
-    c.begin(r)
-    assert !c.available && c.plan.steps == 3u32 && c.carry == 3.25
-    assert c.input_tick(49u32, 0u32) == 0u32
-    c.commit(49u32, false, 3u32, false, 0u32)
-    assert c.carry == 0.25
-    r.tick = 49u32
-    c.begin(r)
-    assert !c.available && c.plan.steps == 0u32
-    r.stop_tick = 2u32
-    c.begin(r)
-    assert !c.available && c.plan.steps == 0u32
-    r.stop_tick = 90u32
-    r.speed = 0.5
-    c.begin(r)
-    assert !c.available
-    r.speed = 1.0
-    r.input = true
-    c.begin(r)
-    assert !c.available
-    r.input = false
-    r.levels = false
-    c.begin(r)
-    assert !c.available
-}
-
-test "A level handoff charges only its accepted prefix and never predicts through a transition" {
-    let c = WebFrameClock.new()
-    let r = WebFrameInput {
-        tick: 44u32, elapsed: 4.25 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
-        hold: false, levels: true, timeline: false, menu: false, stereo: false
-        ended: false, worker: false, publish: false, asynchronous: true
-        play: true, input: true, pulse: false, live: false
-    }
-    c.begin(r)
-    assert !c.plan.predict && c.available && c.reserve_batch() == 4u32
-    c.commit(44u32, false, 0u32, false, 0u32)
-    c.sent = true
-    // Two steps ran before the loader received a new request. The owner
-    // handles activation and explicitly discards the held interval.
-    r.tick = 46u32
-    r.elapsed = 0.0
-    c.begin(r)
-    assert c.carry == 2.25 && c.plan.steps == 2u32
-    c.commit(46u32, false, 0u32, true, 0u32)
-    assert c.carry == 0.0
-    r.input = false
-    c.begin(r)
-    assert !c.available
-    r.input = true
-    r.pulse = true
-    c.begin(r)
-    assert !c.available
-}
-
-test "web level edge requires a discrete live game and explicit control restoration" {
-    let c = WebFrameClock.new()
-    let r = WebFrameInput {
-        tick: 7u32, elapsed: 2.0 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
-        hold: false, levels: true, timeline: false, menu: false, stereo: false
-        ended: false, worker: false, publish: false, asynchronous: true
-        play: true, input: true, pulse: true, live: false
-    }
-    c.begin(r)
-    assert c.level_edge && !c.available && !c.overlap
-    assert c.plan.pulse && c.plan.steps == 2u32
-    c.restore_controls = "{}"
-    r.hold = true
-    c.begin(r)
-    assert !c.level_edge && c.restore_controls.is_empty()
-    r.hold = false
-    r.levels = false
-    c.begin(r)
-    assert !c.level_edge && !c.available
-    r.levels = true
-    r.stopping = true
-    r.stop_tick = 12u32
-    c.begin(r)
-    assert !c.level_edge
-    r.stopping = false
-    r.asynchronous = false
-    c.begin(r)
-    assert !c.level_edge
-    r.asynchronous = true
-    r.pulse = false
-    c.begin(r)
-    assert !c.level_edge && c.available
-}
-
-test "A fresh look pulse follows completed worker ticks without losing its preview" {
-    let r = WebFrameInput {
-        tick: 3u32, elapsed: 0.0, speed: 1.0, stopping: false, stop_tick: 0u32
-        hold: false, levels: false, timeline: false, menu: false, stereo: false
-        ended: false, worker: false, publish: false, asynchronous: true
-        play: true, input: true, pulse: true, live: false
-    }
-    let absent = std.f64.sqrt(-1.0)
-    for steps in [0u32, 1u32, 2u32] {
-        let c = WebFrameClock.new()
-        c.committed = [0.4, 0.2]
-        c.carry = 3.0
-        c.plan.steps = 3u32
-        c.sent = true
-        r.elapsed = (steps.to_f64() + 0.5) / 60.0
-        c.begin(r)
-        assert !c.available && c.plan.steps == steps
-        c.commit(3u32 + steps, false, 0u32, false, 0u32)
-        let expected = if steps > 0u32 { 4u32 } else { 0u32 }
-        assert c.input_tick(3u32 + steps, 0u32) == expected
-        c.look(0u32, [0.8, -0.4])
-        let _ = c.present(false, 0.0, absent, absent, 1.0, false)
-        assert c.alpha == 0.5
-        let preview = c.preview(false, true, 1.0, 2.0)
-        if steps == 0u32 { assert preview == .Some([0.8, -0.8]) }
-        if steps == 1u32 { assert preview == .Some([0.4, -0.4]) }
-        if steps == 2u32 { assert preview is .None }
-    }
-}
-
-test "WebFrameClock.look drains queued deltas in FIFO order across compaction and reset" {
-    let c = WebFrameClock.new()
-    c.plan.rate = 1.0
-    c.plan.pipeline = true
-    c.before = 0u32
-    c.tick = 0u32
-
-    // Enqueue a pipeline of 60 future look pulses (ticks 1..=60), advancing
-    // one tick at a time behind a 10-tick lookahead so the head advances past
-    // the 32-item compaction watermark while future ticks stay pending.
-    for t in 1u32..=10u32 {
-        c.look(t, [t.to_f64(), -(t.to_f64())])
-    }
-    c.look(0u32, [0.0, 0.0])
-    assert c.queued.len() == 10u64 && c.queued_head == 0u64
-    // Sum of 1..=10 == 55.
-    assert c.pending == [55.0, -55.0]
-
-    for cur in 1u32..=50u32 {
-        c.before = cur - 1u32
-        c.tick = cur
-        let future = cur + 10u32
-        c.look(future, [future.to_f64(), -(future.to_f64())])
-        // Exact FIFO match: committed equals the delta queued for `cur`.
-        assert c.committed == [cur.to_f64(), -(cur.to_f64())]
-        // Pending equals the sum of (cur+1)..=(cur+10).
-        let want = (10u32 * (2u32 * cur + 11u32) / 2u32).to_f64()
-        assert c.pending == [want, -want]
-    }
-    // Backing vec was compacted rather than growing unboundedly.
-    assert c.queued.len() < 64u64
-    // Advancing past all remaining queued ticks drains to empty and resets head.
-    c.before = 50u32
-    c.tick = 60u32
-    c.look(0u32, [0.0, 0.0])
-    assert c.committed == [60.0, -60.0]
-    assert c.pending == [0.0, 0.0]
-    assert c.queued.is_empty() && c.queued_head == 0u64
-
-    // Menu clears queued state and resets head cleanly.
-    c.tick = 60u32
-    c.before = 60u32
-    c.look(61u32, [1.5, -2.5])
-    c.look(62u32, [3.0, 4.0])
-    c.before = 60u32
-    c.tick = 61u32
-    c.look(0u32, [0.0, 0.0])
-    assert c.queued_head == 1u64
-    c.menu = true
-    c.look(63u32, [9.0, 9.0])
-    assert c.committed == [0.0, 0.0] && c.pending == [0.0, 0.0] && c.queued.is_empty() && c.queued_head == 0u64
-}
-
-/// Pictures of a pipeline at the rate of the ticks. `late` says for which the simulation has none finished.
-priv fn piped(mut c: WebFrameClock, mut tick: u32, pictures: u32, spare: u32, late: bool) {
-    let r = WebFrameInput {
-        tick, elapsed: 1.0 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
-        hold: false, levels: false, timeline: false, menu: false, stereo: false
-        ended: false, worker: true, publish: true, asynchronous: true
-        play: true, input: true, pulse: false, live: true
-    }
-    for _ in 0u32..pictures {
-        r.tick = tick
-        c.begin(r)
-        if !late { tick += c.plan.steps }
-        c.commit(tick, false, 0u32, false, spare)
-    }
-}
-
-test "a tick that comes late gives the pictures a reserve, and a long calm ends it" {
-    let c = WebFrameClock.new()
-    c.settling = 0u32
-    c.carry = 0.5
-    let tick = 5u32
-    piped(mut c, mut tick, 1u32, 0u32, true)
-    assert c.pipelined && c.reserve.ticks == 0u32
-    // Ticks that are there in time need none, also when none is left over.
-    piped(mut c, mut tick, 700u32, 0u32, false)
-    assert c.reserve.ticks == 0u32 && c.depth == 1u32
-
-    piped(mut c, mut tick, 1u32, 0u32, true)
-    assert c.reserve.ticks == 1u32
-    piped(mut c, mut tick, 1u32, 0u32, false)
-    assert c.depth == 2u32
-    // As long as nothing is ever left over, the reserve is needed.
-    piped(mut c, mut tick, 5000u32, 0u32, false)
-    assert c.reserve.ticks == 1u32
-    piped(mut c, mut tick, 599u32, 1u32, false)
-    assert c.reserve.ticks == 1u32
-    piped(mut c, mut tick, 1u32, 1u32, false)
-    assert c.reserve.ticks == 0u32
-    // It was needed after all: the next calm has to be four times as long.
-    piped(mut c, mut tick, 30u32, 0u32, false)
-    piped(mut c, mut tick, 1u32, 0u32, true)
-    piped(mut c, mut tick, 2399u32, 1u32, false)
-    assert c.reserve.ticks == 1u32 && c.depth == 2u32
-    piped(mut c, mut tick, 1u32, 1u32, false)
-    assert c.reserve.ticks == 0u32
-    // Two at most, however late
-    piped(mut c, mut tick, 5u32, 0u32, true)
-    assert c.reserve.ticks == 2u32
-    piped(mut c, mut tick, 1u32, 0u32, false)
-    assert c.depth <= 4u32
-}
-
-test "the time of a game starts once its pictures come in time and ticks are finished ahead" {
-    let r = WebFrameInput {
-        tick: 0u32, elapsed: 0.0, speed: 1.0, stopping: false, stop_tick: 0u32
-        hold: false, levels: false, timeline: false, menu: false, stereo: false
-        ended: false, worker: true, publish: true, asynchronous: true
-        play: true, input: true, pulse: false, live: true
-    }
-    let c = WebFrameClock.new()
-    c.begin(r)
-    c.commit(0u32, false, 0u32, false, 0u32)
-    assert c.depth == 2u32
-    // The ticks are there, but the pictures before took too long. Then pictures come in time without ticks.
-    let late: [f64] = [0.057, 0.048, 0.05, 0.017, 0.017]
-    let spares: [u32] = [1u32, 2u32, 0u32, 1u32, 2u32]
-    for i in 0u64..late.len() {
-        let spare = spares[i]
-        r.elapsed = late[i]
-        c.begin(r)
-        assert c.plan.steps == 0u32 && c.carry == 0.0
-        c.commit(0u32, false, 0u32, false, spare)
-        assert c.depth == 0u32
-    }
-    r.elapsed = 1.0 / 60.0
-    c.begin(r)
-    assert c.plan.steps == 1u32 && c.settling == 0u32
-    c.commit(1u32, false, 0u32, false, 1u32)
-    assert c.reserve.ticks == 0u32 && c.depth >= 1u32
-    // From now on all time counts.
-    r.tick = 1u32
-    r.elapsed = 0.05
-    c.begin(r)
-    assert c.plan.steps == 3u32
-
-    // Where nothing ever gets ahead, or every picture is slow, it starts all the same.
-    for spare in [0u32, 2u32] {
-        let slow = WebFrameClock.new()
-        r.tick = 0u32
-        r.elapsed = 0.1
-        let still = 0u32
-        while still < 100u32 {
-            slow.begin(r)
-            if slow.plan.steps > 0u32 { break }
-            slow.commit(0u32, false, 0u32, false, spare)
-            still += 1u32
-        }
-        assert still == SETTLE_PICTURES - 1u32
-    }
-    // A level load, a stop at a tick or a simulation without a thread of its own starts at once.
-    for way in 0u32..3u32 {
-        let now = WebFrameClock.new()
-        let q = WebFrameInput {
-            tick: 0u32, elapsed: 0.05, speed: 1.0, stopping: way == 1u32, stop_tick: 9u32
-            hold: false, levels: way == 0u32, timeline: false, menu: false, stereo: false
-            ended: false, worker: way != 2u32, publish: true, asynchronous: true
-            play: true, input: true, pulse: false, live: true
-        }
-        now.begin(q)
-        assert now.plan.steps == 3u32
-    }
-}
-
-test "the first ticks of a match are made ready behind its menu" {
-    let r = WebFrameInput {
-        tick: 0u32, elapsed: 1.0 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
-        hold: false, levels: false, timeline: false, menu: true, stereo: false
-        ended: false, worker: true, publish: true, asynchronous: true
-        play: true, input: true, pulse: false, live: true
-    }
-    let c = WebFrameClock.new()
-    r.speed = 0.0
-    c.begin(r)
-    assert c.plan.prepare && c.plan.steps == 0u32 && !c.plan.predict && !c.plan.pipeline
-    c.commit(0u32, false, 0u32, false, 2u32)
-    assert c.depth == SETTLE_TICKS
-    // The start resets the clock. It sees the finished ticks at its first picture and plays from the second.
-    c = WebFrameClock.new()
-    r.menu = false
-    r.speed = 1.0
-    c.begin(r)
-    assert !c.plan.prepare && c.plan.pipeline && c.plan.steps == 0u32
-    c.commit(0u32, false, 0u32, false, 2u32)
-    c.begin(r)
-    assert c.plan.steps == 1u32
-    // A run that has begun, a level load, a player without a second thread or a game that plays on behind
-    // its menu prepares nothing.
-    r.menu = true
-    for way in 0u32..5u32 {
-        let q = WebFrameInput {
-            tick: if way == 0u32 { 5u32 } else { 0u32 }, elapsed: 1.0 / 60.0, speed: if way == 4u32 { 1.0 } else { 0.0 }
-            stopping: false, stop_tick: 0u32
-            hold: false, levels: way == 1u32, timeline: false, menu: true, stereo: false
-            ended: false, worker: way != 2u32, publish: true, asynchronous: way != 3u32
-            play: true, input: true, pulse: false, live: true
-        }
-        c.begin(q)
-        assert !c.plan.prepare
-        c.commit(q.tick, false, 0u32, false, 0u32)
-        assert c.depth == 0u32
-    }
 }

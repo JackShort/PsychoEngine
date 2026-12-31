@@ -1,0 +1,506 @@
+/// The loop of the process that serves a network game.
+namespace pe
+
+priv fn run_network_worker_core(
+    args: [str],
+    stop_sig_fd: Option<std.os.BorrowedFd>,
+    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+    open_quic: || -> Option<pe.ffi.net_tls.QuicEndpoint>,
+    pump_quic: |pe.ffi.net_tls.QuicEndpoint, mut pe_network.RoomHostRuntime, mut Vec<u64>, u64| -> (),
+    close_quic: |mut pe.ffi.net_tls.QuicEndpoint| -> (),
+) -> u8
+needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe_script.ScriptDlRaw } {
+    if args.len() == 0u64 { return 2u8 }
+    let .Ok(listener_key) = new_random_hex() else { return 1u8 }
+    let worker_dir = args[0u64]
+    let startup_raw = std.sys.Fs.read_text("${worker_dir}/startup.json") catch { _ => return 2u8 }
+    let sv = match engine.parse_json_obj(startup_raw) { .Ok(v) => move v, .Err(_) => return 2u8 }
+
+    let kind = engine.j_opt_str(sv, "kind") ?? "primary"
+    let is_standby = kind == "standby"
+    let state_dir = engine.j_opt_str(sv, "stateDir") ?? worker_dir.clone()
+    let initial_net_id = engine.j_opt_str(sv, "network") ?? "net_room"
+    let lst_id = engine.j_opt_str(sv, "listener") ?? "lst_${initial_net_id}"
+    let bind_str = engine.j_opt_str(sv, "bind") ?? "127.0.0.1:0"
+    let ttl_secs = match engine.j_opt_u64(sv, "ttlSeconds", 120u64) { .Ok(n) => n, .Err(_) => 120u64 }
+    let want_dg = engine.j_opt_bool(sv, "datagram", false)
+    let want_lobby = engine.j_opt_bool(sv, "lobby", false)
+    let following_url = engine.j_opt_str(sv, "following") ?? ""
+    let standby_token = engine.j_opt_str(sv, "standbyToken") ?? ""
+    let takeover_secs = match engine.j_opt_u64(sv, "takeoverSeconds", 5u64) { .Ok(n) => n, .Err(_) => 5u64 }
+    let reply_json = engine.j_opt_str(sv, "replyJson") ?? "{}"
+    let doc_json_opt = engine.j_opt_str(sv, "roomDocJson")
+    let project = match engine.Project.from_json(engine.j_opt_str(sv, "project") ?? "{}") {
+        .Ok(p) => move p
+        .Err(fault) => {
+            let _ = nw_write_atomic("${worker_dir}/ready.json", "{\"ready\":false,\"message\":${std.json.encode(fault.message)}}")
+            return 2u8
+        }
+    }
+
+    let media_root = engine.j_opt_str(sv, "mediaRoot") ?? ""
+    let package_path = engine.j_opt_str(sv, "packagePath") ?? ""
+    let package_seal = engine.j_opt_str(sv, "packageSeal") ?? ""
+    let viewer = engine.j_opt_bool(sv, "presentation", false)
+    let rt = build_room_runtime_from_doc(initial_net_id, doc_json_opt, reply_json, listener_key)
+    let media = if is_standby || media_root.is_empty() { NetworkMedia {} } else {
+        match NetworkMedia.open(media_root, rt.room.config, package_path, package_seal, viewer) {
+            .Ok(checked) => move checked
+            .Err(problem) => {
+                let _ = nw_write_atomic("${worker_dir}/ready.json", "{\"ready\":false,\"message\":${std.json.encode(problem.message)}}")
+                return 2u8
+            }
+        }
+    }
+    rt.game_module = media.files.get_view("scripts/game.wasm") is .Some(_)
+
+    let (ws_listener_raw, ws_port) = match nw_bind_tcp_raw(bind_str) {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            let jb = engine.JsonOut.with_capacity(128u64)
+            jb.push_raw("{\"ready\":false,\"message\":")
+            jb.push_str(msg)
+            jb.push_byte(125u8)
+            let _ = nw_write_atomic("${worker_dir}/ready.json", jb.into_str())
+            return 1u8
+        }
+    }
+    let (ctrl_listener_raw, ctrl_port) = match nw_bind_tcp_raw("127.0.0.1:0") {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            let fd = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move fd)
+            let jb = engine.JsonOut.with_capacity(128u64)
+            jb.push_raw("{\"ready\":false,\"message\":")
+            jb.push_str(msg)
+            jb.push_byte(125u8)
+            let _ = nw_write_atomic("${worker_dir}/ready.json", jb.into_str())
+            return 1u8
+        }
+    }
+
+    let dg_port: u16 = 0u16
+    let worker_quic_port: u16 = 0u16
+    let worker_quic_cert: str = ""
+    let dg_json_opt: Option<str> = .None
+    let worker_quic_ep: Option<pe.ffi.net_tls.QuicEndpoint> = .None
+    let worker_quic_conns = Vec.new<u64>()
+    if want_dg {
+        if open_quic() is .Some(qep) {
+            worker_quic_port = qep.local_port
+            worker_quic_cert = qep.cert_sha256_b64.clone()
+            worker_quic_ep = .Some(move qep)
+        }
+    }
+    let udp_peer: Option<pe_network.OsUdpDatagramPeer> = if want_dg {
+        match try pe_network.OsUdpDatagramPeer.bind(std.sys.SocketAddr.localhost(0u16), 0u32) {
+            .Ok(up) => {
+                dg_port = up.local_port
+                let wt_port = if worker_quic_port > 0u16 { worker_quic_port } else { dg_port }
+                let durl = "https://127.0.0.1:${wt_port}/${initial_net_id}/wt"
+                let cert_h = if !worker_quic_cert.is_empty() {
+                    worker_quic_cert.clone()
+                } else {
+                    pe_network.cert_hash_base64("cert:${lst_id}:${wt_port}")
+                }
+                let proto = if worker_quic_port > 0u16 { "quic-wt-rfc9221" } else { "udp-d1" }
+                dg_json_opt = .Some("{\"url\":\"${durl}\",\"port\":${wt_port},\"udpFallbackPort\":${dg_port},\"protocol\":\"${proto}\",\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":${pe_network.DATAGRAM_MAX_FRAME}}")
+                .Some(move up)
+            }
+            .Err(e) => {
+                let fd1 = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move fd1)
+                let fd2 = std.os.from_raw(ctrl_listener_raw); std.sys.Net.close_quiet(move fd2)
+                if move worker_quic_ep is .Some(q) { let q_own = move q; close_quic(mut q_own) }
+                let jb = engine.JsonOut.with_capacity(128u64)
+                jb.push_raw("{\"ready\":false,\"message\":")
+                jb.push_str(e.message)
+                jb.push_byte(125u8)
+                let _ = nw_write_atomic("${worker_dir}/ready.json", jb.into_str())
+                return 1u8
+            }
+        }
+    } else {
+        .None
+    }
+
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p
+        .Err(_) => {
+            let fd1 = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move fd1)
+            let fd2 = std.os.from_raw(ctrl_listener_raw); std.sys.Net.close_quiet(move fd2)
+            if move worker_quic_ep is .Some(q) { let q_own = move q; close_quic(mut q_own) }
+            match move udp_peer { .Some(up) => up.close(), .None => () }
+            return 1u8
+        }
+    }
+    let _ = try std.sys.Poll.register(mut poller, ws_listener_raw, std.sys.Token { raw: NW_TOK_WS_LISTENER }, std.sys.Interest.of(.Readable))
+    let _ = try std.sys.Poll.register(mut poller, ctrl_listener_raw, std.sys.Token { raw: NW_TOK_CTRL_LISTENER }, std.sys.Interest.of(.Readable))
+    if stop_sig_fd is .Some(sfd) {
+        let _ = try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: NW_TOK_SIGNAL }, std.sys.Interest.of(.Readable))
+    }
+
+    let live_url = "http://127.0.0.1:${ws_port}/${initial_net_id}/"
+    let live_ws = "ws://127.0.0.1:${ws_port}/${initial_net_id}/ws"
+    let transport_json = match dg_json_opt {
+        .Some(dg) => "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":\"${live_ws}\",\"push\":true,\"binaryDelta\":true,\"lobby\":${want_lobby},\"network\":\"${initial_net_id}\",\"datagram\":${dg}}"
+        .None => "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":\"${live_ws}\",\"push\":true,\"binaryDelta\":true,\"lobby\":${want_lobby},\"network\":\"${initial_net_id}\"}"
+    }
+
+    let games = Vec.new<NetworkGame>()
+    if !is_standby {
+        match NetworkGame.open(project, mut rt.room, compile) {
+            .Ok(game) => games.push(move game)
+            .Err(why) => {
+                let _ = nw_write_atomic("${worker_dir}/ready.json", "{\"ready\":false,\"message\":${std.json.encode(why)}}")
+                let _ = try std.sys.Poll.close(mut poller)
+                let ws = std.os.from_raw(ws_listener_raw)
+                std.sys.Net.close_quiet(move ws)
+                let ctrl = std.os.from_raw(ctrl_listener_raw)
+                std.sys.Net.close_quiet(move ctrl)
+                if move worker_quic_ep is .Some(q) { let q_own = move q; close_quic(mut q_own) }
+                match move udp_peer { .Some(up) => up.close(), .None => () }
+                return 2u8
+            }
+        }
+    }
+
+    let reg_paths = Vec.new<str>()
+    reg_paths.push(nw_register_by_net(state_dir, initial_net_id, lst_id, ctrl_port, ws_port, worker_dir))
+
+    let rjb = engine.JsonOut.with_capacity(384u64)
+    rjb.push_raw("{\"ready\":true,\"pid\":")
+    rjb.push_u64(std.sys.Process.pid().to_u64())
+    rjb.push_raw(",\"network\":")
+    rjb.push_str(initial_net_id)
+    rjb.push_raw(",\"listener\":")
+    rjb.push_str(lst_id)
+    rjb.push_raw(",\"url\":")
+    rjb.push_str(live_url)
+    rjb.push_raw(",\"wsUrl\":")
+    rjb.push_str(live_ws)
+    rjb.push_raw(",\"port\":")
+    rjb.push_u64(ws_port.to_u64())
+    rjb.push_raw(",\"ctrlPort\":")
+    rjb.push_u64(ctrl_port.to_u64())
+    rjb.push_raw(",\"datagramPort\":")
+    rjb.push_u64(dg_port.to_u64())
+    if dg_json_opt is .Some(dg) {
+        rjb.push_raw(",\"datagram\":")
+        rjb.push_raw(dg)
+    }
+    rjb.push_byte(125u8)
+    let _ = nw_write_atomic("${worker_dir}/ready.json", rjb.into_str())
+
+    let ws_conns = Vec.new<NwWsConn>()
+    let ctrl_conns = Vec.new<NwCtrlConn>()
+    let next_tok: u64 = NW_TOK_CONN_BASE
+    let stop = false
+    let clock = NwClock {}
+
+    let now0_ns = std.sys.Clock.now()
+    let deadline_ns = now0_ns + ttl_secs * 1_000_000_000u64
+
+    // Standby follower state
+    let standby_ws: Option<pe_network.WsClient> = .None
+    let ever_heard = false
+    let last_heard_ns = now0_ns
+    let next_standby_poll_ns = now0_ns
+    let standby_req_id: u32 = 1u32
+    let last_snapshot_json = ""
+
+    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    while !stop {
+        let now_ns = std.sys.Clock.now()
+        let now_sec = now_ns / 1_000_000_000u64
+        if now_ns >= deadline_ns { break }
+
+        let wait_ms: u64 = if clock.playing && !is_standby { 2u64 } else if is_standby { 20u64 } else { 25u64 }
+        events.clear()
+        let nev = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1_000_000u64)) catch { _ => 0u64 }
+
+        for ei in 0u64..nev {
+            let ev = events[ei]
+            let tok = ev.token.raw
+            if tok == NW_TOK_SIGNAL {
+                stop = true
+                break
+            }
+            if tok == NW_TOK_WS_LISTENER {
+                loop {
+                    let lfd = std.os.from_raw(ws_listener_raw)
+                    let acc = try std.sys.Net.accept_nonblocking(lfd)
+                    let _ = std.os.into_raw(move lfd)
+                    match move acc {
+                        .Ok(cfd) => {
+                            let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                            let c_raw = std.os.into_raw(move cfd)
+                            let c_tok = next_tok
+                            next_tok += 1u64
+                            if (try std.sys.Poll.register(mut poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
+                                ws_conns.push(NwWsConn {
+                                    token: c_tok
+                                    fd_raw: c_raw
+                                    upgraded: false
+                                    invitation: ""
+                                    rx: std.bytes.Bytes.with_capacity(4096u64)
+                                    tx: std.bytes.Bytes.with_capacity(4096u64)
+                                    tx_off: 0u64
+                                    close_after_tx: true
+                                    closed: false
+                                    parser: pe_network.WsFrameParser.new(pe_network.MAX_WS_CLIENT_FRAME, true)
+                                })
+                            } else {
+                                let d = std.os.from_raw(c_raw); std.sys.Net.close_quiet(move d)
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                continue
+            }
+            if tok == NW_TOK_CTRL_LISTENER {
+                loop {
+                    let lfd = std.os.from_raw(ctrl_listener_raw)
+                    let acc = try std.sys.Net.accept_nonblocking(lfd)
+                    let _ = std.os.into_raw(move lfd)
+                    match move acc {
+                        .Ok(cfd) => {
+                            let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                            let c_raw = std.os.into_raw(move cfd)
+                            let c_tok = next_tok
+                            next_tok += 1u64
+                            if (try std.sys.Poll.register(mut poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
+                                ctrl_conns.push(NwCtrlConn {
+                                    token: c_tok
+                                    fd_raw: c_raw
+                                    rx: std.bytes.Bytes.with_capacity(2048u64)
+                                    tx: std.bytes.Bytes.with_capacity(2048u64)
+                                    tx_off: 0u64
+                                    close_after_tx: true
+                                    closed: false
+                                })
+                            } else {
+                                let d = std.os.from_raw(c_raw); std.sys.Net.close_quiet(move d)
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                continue
+            }
+
+            // Check WS client connections
+            let ws_idx: Option<u64> = .None
+            for ci in 0u64..ws_conns.len() {
+                if ws_conns[ci].token == tok { ws_idx = .Some(ci); break }
+            }
+            if ws_idx is .Some(ci) {
+                if ws_conns[ci].closed { continue }
+                if ev.writable && ws_conns[ci].tx_off < ws_conns[ci].tx.len() {
+                    nw_flush_tx(
+                        mut poller, mut ws_conns[ci].fd_raw, ws_conns[ci].token,
+                        mut ws_conns[ci].tx, mut ws_conns[ci].tx_off,
+                        ws_conns[ci].close_after_tx, mut ws_conns[ci].closed,
+                    )
+                    if ws_conns[ci].closed { continue }
+                }
+                if ev.readable {
+                    nw_read_player(mut poller, mut ws_conns, ci, mut rt, games.view_of(), media, transport_json, is_standby, now_sec)
+                }
+                continue
+            }
+
+            // Check Control TCP connections
+            let ctrl_idx: Option<u64> = .None
+            for ci in 0u64..ctrl_conns.len() {
+                if ctrl_conns[ci].token == tok { ctrl_idx = .Some(ci); break }
+            }
+            if ctrl_idx is .Some(ci) {
+                if ctrl_conns[ci].closed { continue }
+                if ev.writable && ctrl_conns[ci].tx_off < ctrl_conns[ci].tx.len() {
+                    nw_flush_tx(
+                        mut poller, mut ctrl_conns[ci].fd_raw, ctrl_conns[ci].token,
+                        mut ctrl_conns[ci].tx, mut ctrl_conns[ci].tx_off,
+                        ctrl_conns[ci].close_after_tx, mut ctrl_conns[ci].closed,
+                    )
+                    if ctrl_conns[ci].closed { continue }
+                }
+                if ev.readable {
+                    nw_read_command(mut poller, mut ctrl_conns, ci, mut ws_conns, mut rt, mut games, mut clock, lst_id, mut stop)
+                }
+            }
+        }
+
+        // Pump optional RFC 9221 QUIC/WebTransport endpoint
+        worker_quic_ep = match move worker_quic_ep {
+            .Some(qep) => {
+                pump_quic(qep, mut rt, mut worker_quic_conns, now_sec)
+                .Some(move qep)
+            }
+            .None => .None
+        }
+
+        // Pump optional UDP 0xD1 fallback datagrams
+        udp_peer = match move udp_peer {
+            .Some(up) => {
+                for _ in 0u64..8u64 {
+                    let .Some((from_addr, frame)) = up.try_recv_frame() else { break }
+                    if dispatch_host_datagram_payload(mut rt, rt.network_id, "udp-d1", frame.view_of(), now_sec) is .Some(rep) {
+                        let rb: [u8] = rep
+                        let _ = up.send_frame(from_addr, rb)
+                    }
+                }
+                .Some(move up)
+            }
+            .None => .None
+        }
+
+        // Standby follower poll & automatic failover takeover
+        let after_ns = std.sys.Clock.now()
+        if is_standby && !stop && after_ns >= next_standby_poll_ns {
+            next_standby_poll_ns = after_ns + 150_000_000u64
+            let polled_ok = false
+            standby_ws = match move standby_ws {
+                .Some(c) => .Some(move c)
+                .None => {
+                    if !following_url.is_empty() {
+                        match try pe_network.WsClient.connect(following_url, [], 400u64) {
+                            .Ok(c) => .Some(move c)
+                            .Err(_) => .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+            }
+            standby_ws = match move standby_ws {
+                .Some(c) => {
+                    let rid = standby_req_id
+                    standby_req_id += 1u32
+                    let dg_field = match dg_json_opt { .Some(dg) => ",\"datagram\":${dg}", .None => "" }
+                    // A client can redirect immediately after seeing the roster.
+                    // Publish the successor only after receiving a complete snapshot.
+                    let offer = if ever_heard {
+                        "{\"op\":\"standby\",\"url\":${std.json.encode(live_url)},\"wsUrl\":${std.json.encode(live_ws)}${dg_field}}"
+                    } else { "{\"op\":\"standby.pull\"}" }
+                    let req_txt = "{\"type\":\"req\",\"id\":${rid},\"invitation\":${std.json.encode(standby_token)},\"message\":${offer}}"
+                    if (try c.send_text(req_txt)).is_ok() {
+                        let got_reply = false
+                        let drop_conn = false
+                        for _ in 0u64..8u64 {
+                            match try c.recv_frame(200u64) {
+                                .Ok(.Some(fr)) => {
+                                    if fr.opcode == .Ping {
+                                        let _ = try c.send_pong(fr.payload.view_of())
+                                    } else if fr.opcode == .Close {
+                                        drop_conn = true
+                                        break
+                                    } else if fr.opcode == .Text {
+                                        let rtxt = std.text.from_utf8_lossy(fr.payload.view_of())
+                                        if engine.parse_json_obj(rtxt) is .Ok(rv) {
+                                            if (engine.j_opt_str(rv, "type") ?? "") == "res" {
+                                                let st = match engine.j_opt_u64(rv, "status", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+                                                if st == 200u64 {
+                                                    if engine.j_field_json(rv, "body") is .Some(bjson) {
+                                                        last_snapshot_json = bjson
+                                                        ever_heard = true
+                                                        last_heard_ns = std.sys.Clock.now()
+                                                        polled_ok = true
+                                                    }
+                                                }
+                                                got_reply = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                                .Ok(.None) => break
+                                .Err(_) => { drop_conn = true; break }
+                            }
+                        }
+                        if drop_conn || !got_reply {
+                            c.close()
+                            .None
+                        } else {
+                            .Some(move c)
+                        }
+                    } else {
+                        c.close()
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            if !polled_ok && ever_heard && (std.sys.Clock.now() - last_heard_ns) >= takeover_secs * 1_000_000_000u64 {
+                match try pe_network.RoomHostRuntime.promote_from_standby_reply(last_snapshot_json, listener_key) {
+                    .Ok(promoted_rt) => {
+                        match move standby_ws { .Some(c) => c.close(), .None => () }
+                        standby_ws = .None
+                        match NetworkGame.open(project, mut promoted_rt.room, compile) {
+                            .Ok(game) => games.push(move game)
+                            .Err(why) => {
+                                let _ = nw_write_atomic("${worker_dir}/promotion.json", "{\"ready\":false,\"message\":${std.json.encode(why)}}")
+                                stop = true
+                                continue
+                            }
+                        }
+                        if !media_root.is_empty() {
+                            match NetworkMedia.open(media_root, promoted_rt.room.config, package_path, package_seal, viewer) {
+                                .Ok(checked) => media = move checked
+                                .Err(problem) => {
+                                    let _ = nw_write_atomic("${worker_dir}/promotion.json", "{\"ready\":false,\"message\":${std.json.encode(problem.message)}}")
+                                    stop = true
+                                    continue
+                                }
+                            }
+                        }
+                        promoted_rt.game_module = media.files.get_view("scripts/game.wasm") is .Some(_)
+                        rt = move promoted_rt
+                        is_standby = false
+                        reg_paths.push(nw_register_by_net(state_dir, rt.network_id, lst_id, ctrl_port, ws_port, worker_dir))
+                    }
+                    .Err(failure) => {
+                        let _ = nw_write_atomic("${worker_dir}/promotion.json", "{\"ready\":false,\"message\":${std.json.encode(failure.message)}}")
+                        stop = true
+                    }
+                }
+            }
+        }
+
+        // 60 Hz real-time simulation stepping + push delivery
+        if !is_standby && clock.playing && !stop {
+            nw_step_due(mut poller, mut ws_conns, mut rt, mut games, mut clock)
+        }
+    }
+
+    // Graceful shutdown: close all sockets, script session, and registry files
+    for ci in 0u64..ws_conns.len() {
+        if !ws_conns[ci].closed && ws_conns[ci].upgraded {
+            nw_queue_ws_close(mut ws_conns[ci].tx, 1001u16)
+            ws_conns[ci].close_after_tx = true
+            nw_flush_tx(
+                mut poller, mut ws_conns[ci].fd_raw, ws_conns[ci].token,
+                mut ws_conns[ci].tx, mut ws_conns[ci].tx_off, true, mut ws_conns[ci].closed,
+            )
+        }
+        nw_close_raw(mut poller, mut ws_conns[ci].fd_raw, mut ws_conns[ci].closed)
+    }
+    for ci in 0u64..ctrl_conns.len() {
+        nw_close_raw(mut poller, mut ctrl_conns[ci].fd_raw, mut ctrl_conns[ci].closed)
+    }
+    let _ = try std.sys.Poll.deregister(mut poller, ws_listener_raw)
+    let _ = try std.sys.Poll.deregister(mut poller, ctrl_listener_raw)
+    let lfd1 = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move lfd1)
+    let lfd2 = std.os.from_raw(ctrl_listener_raw); std.sys.Net.close_quiet(move lfd2)
+    let _ = try std.sys.Poll.close(mut poller)
+    if move worker_quic_ep is .Some(qep) {
+        let q_own = move qep
+        close_quic(mut q_own)
+    }
+    match move udp_peer { .Some(up) => up.close(), .None => () }
+    match move standby_ws { .Some(c) => c.close(), .None => () }
+    for i in 0u64..games.len() { games[i].close() }
+    for ri in 0u64..reg_paths.len() {
+        let _ = try std.sys.Fs.remove(reg_paths[ri])
+    }
+    0u8
+}

@@ -50,8 +50,9 @@ class FileLocRatchet(unittest.TestCase):
             self.assertEqual(res_bad["violations"][0]["loc"], 801)
 
     def test_legacy_file_at_ceiling_passes_and_plus_one_fails(self):
-        sample_rel, sample_cap = next(iter(guards.LEGACY_MAX_FILE_LOC.items()))
-        with tempfile.TemporaryDirectory(prefix="pe-loc-legacy-") as tmp:
+        sample_rel, sample_cap = "packages/world/src/listed.blood", 900
+        with patch.dict(guards.LEGACY_MAX_FILE_LOC, {sample_rel: sample_cap}), \
+                tempfile.TemporaryDirectory(prefix="pe-loc-legacy-") as tmp:
             root = Path(tmp)
             p = root / sample_rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -83,14 +84,8 @@ class FileLocRatchet(unittest.TestCase):
             self.assertEqual(sorted(v["file"] for v in res["violations"]), generated)
             self.assertEqual(res["stats"]["scanned_files"], len(generated))
 
-    def test_split_monoliths_are_locked_under_800_loc(self):
-        for rel in (
-            "targets/player-web/src/lib.blood",
-            "targets/player-desktop/src/play_project.blood",
-            "targets/author-worker/src/preview_worker_dispatch.blood",
-            "plugins/cinema/src/author.blood",
-        ):
-            self.assertNotIn(rel, guards.LEGACY_MAX_FILE_LOC)
+    def test_no_file_is_excused_from_the_limit(self):
+        self.assertEqual(guards.LEGACY_MAX_FILE_LOC, {})
 
 
 if __name__ == "__main__":

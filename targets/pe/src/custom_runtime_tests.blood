@@ -1,0 +1,576 @@
+/// Tests that a custom player holds no line of a plugin that it does not link.
+namespace pe
+
+/// A file of a player and the files that hold the rest of its topic. A test that looks for a
+/// plugin has to look into all of them.
+priv fn file_parts(path: str) -> Vec<str> {
+    let stem = path.split("/")[path.split("/").len() - 1u64].clone()
+    let folder = path[0u64..path.len() - stem.len()]
+    let rest = match stem {
+        "desktop_effects.blood" => "effects_draw effects_pcg"
+        "shown_scene.blood" => "interface_blit shown_characters shown_draw shown_video"
+        "web_effects.blood" => "web_pcg"
+        "scene_render.blood" => "scene_options scene_pack scene_video scene_advice scene_opening scene_layers scene_prepare scene_replace scene_pages scene_cells scene_snapshot scene_report"
+        "game_session.blood" => "game_session_run game_session_state game_session_levels"
+        _ => ""
+    }
+    let out: Vec<str> = [path.clone()]
+    if rest.is_empty() { return out }
+    for name in rest.split(" ") { out.push("${folder}${name}.blood") }
+    out
+}
+
+fn read_parts(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = ""
+    for part in file_parts(path) { out.push(std.sys.Fs.read_text(part)?) }
+    move out
+}
+
+fn text_of_parts(files: pe_codec.SortedMap<Vec<u8>>, path: str) -> str needs { std.test.Asserts } {
+    let out = ""
+    for part in file_parts(path) {
+        std.test.assert_eq("${part} is in the player", files.contains(part), true)
+        out.push(text_of(files, part))
+    }
+    move out
+}
+
+test "B0-2 P0-BUILD: custom_runtime strips all optional // #if pe-* plugin blocks and PLAYER_NEEDS excludes pe.ffi.codecs" {
+    // 1. PLAYER_NEEDS must NEVER include author-only `pe.ffi.codecs`.
+    for i in 0u64..PLAYER_NEEDS.len() {
+        assert PLAYER_NEEDS[i] != "pe.ffi.codecs"
+    }
+
+    // 2. `runtime_for_plugins` strips `pe-pcg`, `pe-terrain`, `pe-atmosphere`, `pe-vfx`,
+    //    `pe-deformer`, `pe-hair`, `pe-cloth`, `pe-fluids`, `pe-ocean`, `pe-destruction` cleanly
+    //    when absent, and preserves + remaps slots for linked plugins.
+    let sample = r#"struct Effects {
+    // #if pe-pcg
+    pcg: pe_pcg.PcgScatterPresentation = pe_pcg.PcgScatterPresentation {}
+    // #endif pe-pcg
+    // #if pe-terrain
+    terrain: pe_terrain.TerrainPresentation = pe_terrain.TerrainPresentation {}
+    // #endif pe-terrain
+    // #if pe-atmosphere
+    atmosphere: pe_atmosphere.AtmospherePresentation = pe_atmosphere.AtmospherePresentation {}
+    // #endif pe-atmosphere
+    // #if pe-vfx
+    vfx: pe_vfx.VfxPresentation = pe_vfx.VfxPresentation {}
+    // #endif pe-vfx
+    // #if pe-deformer
+    deformer: pe_deformer.DeformerPresentation = pe_deformer.DeformerPresentation {}
+    // #endif pe-deformer
+    // #if pe-hair
+    hair: pe_hair.HairPresentation = pe_hair.HairPresentation {}
+    // #endif pe-hair
+    active: bool = false
+}
+fn check(plugins: Linked) {
+    // #if pe-atmosphere
+    let _ = plugins.slots[0u64].atmosphere
+    // #endif pe-atmosphere
+    // #if pe-terrain
+    let _ = plugins.slots[0u64].terrain
+    // #endif pe-terrain
+    // #if pe-vfx
+    let _ = plugins.slots[0u64].vfx
+    // #endif pe-vfx
+}
+"#
+    let empty_world: [str; 0] = []
+    let .Ok(stripped_all) = runtime_for_plugins(sample, empty_world, RuntimeFeatures {}) else {
+        assert false; return
+    }
+    assert stripped_all.contains("struct Effects") && stripped_all.contains("active: bool = false")
+    assert !stripped_all.contains("pe_pcg.") && !stripped_all.contains("pe-pcg")
+    assert !stripped_all.contains("pe_terrain.") && !stripped_all.contains("pe-terrain")
+    assert !stripped_all.contains("pe_atmosphere.") && !stripped_all.contains("pe-atmosphere")
+    assert !stripped_all.contains("pe_vfx.") && !stripped_all.contains("pe-vfx")
+    assert !stripped_all.contains("pe_deformer.") && !stripped_all.contains("pe-deformer")
+    assert !stripped_all.contains("pe_hair.") && !stripped_all.contains("pe-hair")
+
+    // When `pe-atmosphere` (p0) and `pe-vfx` (p1) are linked, only those remain and slots remap!
+    let chosen: [str; 2] = ["pe-atmosphere", "pe-vfx"]
+    let .Ok(kept_some) = runtime_for_plugins(sample, chosen, RuntimeFeatures {}) else {
+        assert false; return
+    }
+    assert kept_some.contains("pe_atmosphere.AtmospherePresentation")
+    assert kept_some.contains("plugins.slots[0u64].p0")
+    assert !kept_some.contains("plugins.slots[0u64].atmosphere")
+    assert kept_some.contains("pe_vfx.VfxPresentation")
+    assert kept_some.contains("plugins.slots[0u64].p1")
+    assert !kept_some.contains("plugins.slots[0u64].vfx")
+    assert !kept_some.contains("pe_pcg.") && !kept_some.contains("pe_terrain.") && !kept_some.contains("pe_deformer.")
+}
+
+test "Phase A Test 5: unlinked compile-time stripping removes 100% of pe-deformer symbols from real player sources" {
+    provide { std.sys.SystemFs } {
+        let files: [str; 4] = [
+            "targets/player-desktop/src/desktop_effects.blood",
+            "targets/player-web/src/web_effects.blood",
+            "targets/player-web/src/scene_render.blood",
+            "targets/player-web/src/submitted_picture.blood",
+        ]
+        let linked_deformer: [str; 1] = ["pe-deformer"]
+        for i in 0u64..files.len() {
+            let src = read_parts(files[i])?
+            assert src.contains("// #if pe-deformer") && src.contains("// #endif pe-deformer")
+            // Unlinked game: 0 bytes of pe-deformer code/symbols remain!
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_deformer")
+            assert !stripped.contains("pe-deformer")
+            assert !stripped.contains("prepare_deformers")
+            // Linked game with `pe-deformer`: blocks preserved cleanly!
+            let .Ok(kept) = runtime_for_plugins(src, linked_deformer, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains("prepare_deformers")
+        }
+    }
+}
+
+test "Wave B1-2: unlinked compile-time stripping removes 100% of pe-atmosphere and pe-cloth symbols from player sources" {
+    provide { std.sys.SystemFs } {
+        let cloth_files: [str; 5] = [
+            "targets/player-desktop/src/desktop_effects.blood",
+            "targets/player-desktop/src/shown_scene.blood",
+            "targets/player-web/src/web_effects.blood",
+            "targets/player-web/src/scene_render.blood",
+            "targets/player-web/src/submitted_picture.blood",
+        ]
+        let linked_cloth: [str; 1] = ["pe-cloth"]
+        for i in 0u64..cloth_files.len() {
+            let src = read_parts(cloth_files[i])?
+            assert src.contains("// #if pe-cloth") && src.contains("// #endif pe-cloth")
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_cloth")
+            assert !stripped.contains("pe-cloth")
+            let .Ok(kept) = runtime_for_plugins(src, linked_cloth, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains("cloth")
+        }
+
+        let atmo_files: [str; 6] = [
+            "targets/player-desktop/src/desktop_effects.blood",
+            "targets/player-desktop/src/shown_scene.blood",
+            "targets/player-desktop/src/scene_view.blood",
+            "targets/player-desktop/src/project_view.blood",
+            "targets/player-web/src/web_effects.blood",
+            "targets/player-web/src/scene_render.blood",
+        ]
+        let linked_atmo: [str; 1] = ["pe-atmosphere"]
+        for i in 0u64..atmo_files.len() {
+            let src = read_parts(atmo_files[i])?
+            assert src.contains("// #if pe-atmosphere") && src.contains("// #endif pe-atmosphere")
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_atmosphere")
+            assert !stripped.contains("pe-atmosphere")
+            let .Ok(kept) = runtime_for_plugins(src, linked_atmo, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains("sky")
+        }
+    }
+}
+
+test "Wave B5-VOIP-NET-GATE: offline custom desktop strips pe.ffi.net-tls/pe-network/pe-voip while --plugins=network retains pe.ffi.net-tls" {
+    // 1. `PLAYER_NEEDS` must NEVER unconditionally include `pe.ffi.net-tls` or `pe.ffi.codecs`!
+    for i in 0u64..PLAYER_NEEDS.len() {
+        assert PLAYER_NEEDS[i] != "pe.ffi.net-tls"
+        assert PLAYER_NEEDS[i] != "pe.ffi.codecs"
+    }
+
+    provide { std.sys.SystemFs } {
+        // 2. Offline `--no-plugins` custom desktop player carries 0 bytes of `pe-network`,
+        //    `pe.ffi.net-tls` (OpenSSL/QUIC), and `pe-voip`!
+        let .Ok(offline) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(offline.files, "workspace.blood")
+        let off_pkg = text_of(offline.files, "program/package.blood")
+        let off_main = text_of(offline.files, "program/src/main.blood")
+        let off_play = text_of(offline.files, "program/src/play_project.blood")
+        let off_sound = text_of(offline.files, "program/src/sound_output.blood")
+
+        assert !off_ws.contains("ffi/net-tls")
+        assert !off_ws.contains("plugins/network")
+        assert !off_ws.contains("plugins/voip")
+        assert !off_pkg.contains("pe.ffi.net-tls")
+        assert !off_pkg.contains("pe-network")
+        assert !off_pkg.contains("pe-voip")
+        assert !off_main.contains("pe.ffi.net_tls") && !off_main.contains("NetTlsRaw")
+        assert !off_play.contains("pe_network") && !off_play.contains("pe.ffi.net_tls")
+        assert !off_play.contains("OpusEncoder") && !off_play.contains("QuicEndpoint")
+        assert !off_play.contains("pe_voip")
+        assert !off_sound.contains("pe_voip") && !off_sound.contains("VoipVoiceBus")
+
+        // 3. `--plugins=network` custom desktop player retains `pe.ffi.net-tls` & `pe-network` cleanly
+        //    while still keeping `pe-voip` stripped when `pe-voip` is not requested!
+        let with_net_chosen: [(str, str); 1] = [("network", "pe-network")]
+        let .Ok(net_only) = PlayerFiles.gather(".", with_net_chosen, []) else { assert false; return }
+        let net_ws = text_of(net_only.files, "workspace.blood")
+        let net_pkg = text_of(net_only.files, "program/package.blood")
+        let net_main = text_of(net_only.files, "program/src/main.blood")
+        let net_play = text_of(net_only.files, "program/src/play_project.blood")
+        let net_sound = text_of(net_only.files, "program/src/sound_output.blood")
+
+        assert net_ws.contains("ffi/net-tls") && net_ws.contains("plugins/network")
+        assert !net_ws.contains("plugins/voip")
+        assert net_pkg.contains("pe.ffi.net-tls") && net_pkg.contains("pe-network")
+        assert !net_pkg.contains("pe-voip")
+        assert net_main.contains("pe.ffi.net_tls.NetTlsRaw")
+        assert net_play.contains("DesktopMultiplayerClient") && net_play.contains("pe.ffi.net_tls")
+        assert !net_play.contains("pe_voip")
+        assert !net_sound.contains("pe_voip")
+
+        // 4. `--plugins=voip` custom desktop & web players link `pe-voip` cleanly while offline
+        //    custom web player strips 100% of `pe_voip` & `pe_speaker_voip_*` symbols!
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_ss = text_of(web_off.files, "program/src/sound_session.blood")
+        let web_off_spk = text_of(web_off.files, "program/src/speaker.blood")
+        assert !web_off_ws.contains("plugins/voip") && !web_off_pkg.contains("pe-voip")
+        assert !web_off_ss.contains("pe_voip") && !web_off_spk.contains("pe_voip")
+        assert !web_off_spk.contains("pe_speaker_voip_")
+
+        let with_voip_chosen: [(str, str); 1] = [("voip", "pe-voip")]
+        let .Ok(web_voip) = PlayerFiles.gather_web(".", with_voip_chosen, [], "") else { assert false; return }
+        let web_voip_ws = text_of(web_voip.files, "workspace.blood")
+        let web_voip_pkg = text_of(web_voip.files, "program/package.blood")
+        let web_voip_ss = text_of(web_voip.files, "program/src/sound_session.blood")
+        let web_voip_spk = text_of(web_voip.files, "program/src/speaker.blood")
+        assert web_voip_ws.contains("plugins/voip") && web_voip_pkg.contains("pe-voip")
+        assert web_voip_ss.contains("pe_voip.VoipVoiceBus")
+        assert web_voip_spk.contains("pe_speaker_voip_enable")
+    }
+}
+
+test "Wave B4-PHOTOREAL: unlinked compile-time stripping removes 100% of pe-photoreal symbols from desktop player" {
+    provide { std.sys.SystemFs } {
+        let src = read_parts("targets/player-desktop/src/desktop_effects.blood")?
+        assert src.contains("// #if pe-photoreal") && src.contains("// #endif pe-photoreal")
+        let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert !stripped.contains("pe_photoreal")
+        assert !stripped.contains("pe-photoreal")
+        assert !stripped.contains("PhotorealBloomExt")
+        assert !stripped.contains("PhotorealSubsurfaceExt")
+        let linked_photoreal: [str; 1] = ["pe-photoreal"]
+        let .Ok(kept) = runtime_for_plugins(src, linked_photoreal, RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert kept.contains("pe_photoreal.PhotorealRenderState")
+        assert kept.contains("pe_photoreal.PhotorealBloomExt")
+        assert kept.contains("pe_photoreal.PhotorealSubsurfaceExt")
+
+        // Offline custom desktop & web players carry 0 bytes of `pe-photoreal`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_fx = text_of_parts(off.files, "program/src/desktop_effects.blood")
+        assert !off_ws.contains("plugins/photoreal")
+        assert !off_pkg.contains("pe-photoreal")
+        assert !off_fx.contains("pe_photoreal") && !off_fx.contains("pe-photoreal")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_fx = text_of_parts(web_off.files, "program/src/web_effects.blood")
+        assert !web_off_ws.contains("plugins/photoreal")
+        assert !web_off_pkg.contains("pe-photoreal")
+        assert !web_off_fx.contains("pe_photoreal") && !web_off_fx.contains("pe-photoreal")
+    }
+}
+
+test "Wave B4-VSM: unlinked compile-time stripping removes 100% of pe-vsm symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        let src = read_parts("targets/player-desktop/src/desktop_effects.blood")?
+        assert src.contains("// #if pe-vsm") && src.contains("// #endif pe-vsm")
+        let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert !stripped.contains("pe_vsm")
+        assert !stripped.contains("pe-vsm")
+        assert !stripped.contains("VsmShadowProvider")
+
+        let linked_vsm: [str; 1] = ["pe-vsm"]
+        let .Ok(kept_vsm_only) = runtime_for_plugins(src, linked_vsm, RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert kept_vsm_only.contains("pe_vsm.VsmShadowProvider")
+        assert !kept_vsm_only.contains("pe_photoreal") && !kept_vsm_only.contains("pe-photoreal")
+
+        let linked_both: [str; 2] = ["pe-vsm", "pe-photoreal"]
+        let .Ok(kept_both) = runtime_for_plugins(src, linked_both, RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert kept_both.contains("pe_vsm.VsmShadowProvider")
+        assert kept_both.contains("pe_photoreal.PhotorealBloomExt")
+
+        // Offline custom desktop & web players carry 0 bytes of `pe-vsm`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_fx = text_of_parts(off.files, "program/src/desktop_effects.blood")
+        assert !off_ws.contains("plugins/vsm")
+        assert !off_pkg.contains("pe-vsm")
+        assert !off_fx.contains("pe_vsm") && !off_fx.contains("pe-vsm")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_fx = text_of_parts(web_off.files, "program/src/web_effects.blood")
+        assert !web_off_ws.contains("plugins/vsm")
+        assert !web_off_pkg.contains("pe-vsm")
+        assert !web_off_fx.contains("pe_vsm") && !web_off_fx.contains("pe-vsm")
+    }
+}
+
+test "Wave B4-RAY-TRACING: unlinked compile-time stripping removes 100% of pe-ray-tracing symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        let src = read_parts("targets/player-desktop/src/desktop_effects.blood")?
+        assert src.contains("// #if pe-ray-tracing") && src.contains("// #endif pe-ray-tracing")
+        let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert !stripped.contains("pe_ray_tracing")
+        assert !stripped.contains("pe-ray-tracing")
+        assert !stripped.contains("RayTracingLightingExt")
+
+        let linked_rt: [str; 1] = ["pe-ray-tracing"]
+        let .Ok(kept_rt_only) = runtime_for_plugins(src, linked_rt, RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert kept_rt_only.contains("pe_ray_tracing.RayTracingLightingExt")
+        assert !kept_rt_only.contains("pe_vsm") && !kept_rt_only.contains("pe-vsm")
+        assert !kept_rt_only.contains("pe_photoreal") && !kept_rt_only.contains("pe-photoreal")
+
+        let linked_rt_vsm: [str; 2] = ["pe-vsm", "pe-ray-tracing"]
+        let .Ok(kept_rt_vsm) = runtime_for_plugins(src, linked_rt_vsm, RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert kept_rt_vsm.contains("pe_ray_tracing.RayTracingLightingExt")
+        assert kept_rt_vsm.contains("pe_vsm.VsmShadowProvider")
+        assert !kept_rt_vsm.contains("pe_photoreal")
+
+        let linked_all3: [str; 3] = ["pe-vsm", "pe-photoreal", "pe-ray-tracing"]
+        let .Ok(kept_all3) = runtime_for_plugins(src, linked_all3, RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert kept_all3.contains("pe_ray_tracing.RayTracingLightingExt")
+        assert kept_all3.contains("pe_vsm.VsmShadowProvider")
+        assert kept_all3.contains("pe_photoreal.PhotorealBloomExt")
+
+        // Offline custom desktop & web players carry 0 bytes of `pe-ray-tracing`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_fx = text_of_parts(off.files, "program/src/desktop_effects.blood")
+        assert !off_ws.contains("plugins/ray-tracing")
+        assert !off_pkg.contains("pe-ray-tracing")
+        assert !off_fx.contains("pe_ray_tracing") && !off_fx.contains("pe-ray-tracing")
+        assert !off_fx.contains("RayTracingLightingExt")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_fx = text_of_parts(web_off.files, "program/src/web_effects.blood")
+        assert !web_off_ws.contains("plugins/ray-tracing")
+        assert !web_off_pkg.contains("pe-ray-tracing")
+        assert !web_off_fx.contains("pe_ray_tracing") && !web_off_fx.contains("pe-ray-tracing")
+        assert !web_off_fx.contains("RayTracingLightingExt")
+    }
+}
+
+test "Wave B3-HAIR: unlinked compile-time stripping removes 100% of pe-hair symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        let hair_files: [str; 3] = [
+            "targets/player-desktop/src/desktop_effects.blood",
+            "targets/player-desktop/src/shown_scene.blood",
+            "targets/player-desktop/src/play_project.blood",
+        ]
+        let linked_hair: [str; 1] = ["pe-hair"]
+        for i in 0u64..hair_files.len() {
+            let src = read_parts(hair_files[i])?
+            assert src.contains("// #if pe-hair") && src.contains("// #endif pe-hair")
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_hair")
+            assert !stripped.contains("pe-hair")
+            assert !stripped.contains("HairRenderState")
+            assert !stripped.contains("HairStageBridge")
+            assert !stripped.contains("desktop_load_project_hair_assets")
+            let .Ok(kept) = runtime_for_plugins(src, linked_hair, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains("pe_hair.")
+        }
+
+        // Offline custom desktop & web players carry 0 bytes of `pe-hair`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_fx = text_of_parts(off.files, "program/src/desktop_effects.blood")
+        let off_sc = text_of_parts(off.files, "program/src/shown_scene.blood")
+        let off_pp = text_of(off.files, "program/src/play_project.blood")
+        assert !off_ws.contains("plugins/hair")
+        assert !off_pkg.contains("pe-hair")
+        assert !off_fx.contains("pe_hair") && !off_fx.contains("pe-hair")
+        assert !off_sc.contains("pe_hair") && !off_sc.contains("pe-hair")
+        assert !off_pp.contains("pe_hair") && !off_pp.contains("pe-hair")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_fx = text_of_parts(web_off.files, "program/src/web_effects.blood")
+        assert !web_off_ws.contains("plugins/hair")
+        assert !web_off_pkg.contains("pe-hair")
+        assert !web_off_fx.contains("pe_hair") && !web_off_fx.contains("pe-hair")
+    }
+}
+
+test "Wave B4-NANITE-EXT: unlinked compile-time stripping removes 100% of pe-nanite-ext symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        let nanite_files: [str; 2] = [
+            "targets/player-desktop/src/desktop_effects.blood",
+            "targets/player-desktop/src/shown_scene.blood",
+        ]
+        let linked_nanite: [str; 1] = ["pe-nanite-ext"]
+        for i in 0u64..nanite_files.len() {
+            let src = read_parts(nanite_files[i])?
+            assert src.contains("// #if pe-nanite-ext") && src.contains("// #endif pe-nanite-ext")
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_nanite_ext")
+            assert !stripped.contains("pe-nanite-ext")
+            assert !stripped.contains("NaniteExtRenderState")
+            assert !stripped.contains("NaniteMicroDispBridge")
+            assert !stripped.contains("discover_authored_micro_disp")
+            let .Ok(kept) = runtime_for_plugins(src, linked_nanite, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains("pe_nanite_ext.")
+        }
+
+        // Offline custom desktop & web players carry 0 bytes of `pe-nanite-ext`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_fx = text_of_parts(off.files, "program/src/desktop_effects.blood")
+        let off_sc = text_of_parts(off.files, "program/src/shown_scene.blood")
+        assert !off_ws.contains("plugins/nanite-ext")
+        assert !off_pkg.contains("pe-nanite-ext")
+        assert !off_fx.contains("pe_nanite_ext") && !off_fx.contains("pe-nanite-ext")
+        assert !off_sc.contains("pe_nanite_ext") && !off_sc.contains("pe-nanite-ext")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_fx = text_of_parts(web_off.files, "program/src/web_effects.blood")
+        assert !web_off_ws.contains("plugins/nanite-ext")
+        assert !web_off_pkg.contains("pe-nanite-ext")
+        assert !web_off_fx.contains("pe_nanite_ext") && !web_off_fx.contains("pe-nanite-ext")
+    }
+}
+
+test "Wave B2-UI-PASS: unlinked compile-time stripping removes 100% of pe-ui symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        // Each with a name from its part for the interface.
+        let ui_files: [(str, str); 4] = [
+            ("targets/player-desktop/src/shown_scene.blood", "pe_ui."),
+            ("targets/player-desktop/src/play_project.blood", "ui_pipe"),
+            ("targets/player-web/src/scene_render.blood", "pe_ui."),
+            ("targets/player-web/src/plane_renderer.blood", "pe_ui."),
+        ]
+        let linked_ui: [str; 1] = ["pe-ui"]
+        for (file, name) in ui_files {
+            let src = read_parts(file)?
+            assert src.contains("// #if pe-ui") && src.contains("// #endif pe-ui")
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_ui.") && !stripped.contains(name)
+            assert !stripped.contains("pe-ui")
+            assert !stripped.contains("UiOverlayPipelines")
+            let .Ok(kept) = runtime_for_plugins(src, linked_ui, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains(name)
+        }
+
+        // Offline custom desktop & web players without `pe-ui` carry 0 bytes of `plugins/ui`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_sc = text_of_parts(off.files, "program/src/shown_scene.blood")
+        let off_pp = text_of(off.files, "program/src/play_project.blood")
+        assert !off_ws.contains("plugins/ui")
+        assert !off_pkg.contains("pe-ui")
+        assert !off_sc.contains("pe_ui.") && !off_sc.contains("pe-ui") && !off_sc.contains("UiOverlayPipelines")
+        assert !off_pp.contains("pe_ui.") && !off_pp.contains("pe-ui") && !off_pp.contains("UiOverlayPipelines")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_sr = text_of_parts(web_off.files, "program/src/scene_render.blood")
+        let web_off_pr = text_of(web_off.files, "program/src/plane_renderer.blood")
+        assert !web_off_ws.contains("plugins/ui")
+        assert !web_off_pkg.contains("pe-ui")
+        assert !web_off_sr.contains("pe_ui.") && !web_off_sr.contains("pe-ui") && !web_off_sr.contains("UiOverlayPipelines")
+        assert !web_off_pr.contains("pe_ui.") && !web_off_pr.contains("pe-ui") && !web_off_pr.contains("UiOverlayPipelines")
+    }
+}
+
+test "Wave B5-VIDEO: unlinked compile-time stripping removes 100% of pe-video symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        let video_files: [str; 3] = [
+            "targets/player-desktop/src/shown_scene.blood",
+            "targets/player-web/src/lib.blood",
+            "targets/player-web/src/scene_render.blood",
+        ]
+        let linked_video: [str; 1] = ["pe-video"]
+        for i in 0u64..video_files.len() {
+            let src = read_parts(video_files[i])?
+            assert src.contains("// #if pe-video") && src.contains("// #endif pe-video")
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_video.")
+            assert !stripped.contains("pe-video")
+            assert !stripped.contains("VideoSurfaceRegistry")
+            assert !stripped.contains("CutsceneVideoDirector")
+            let .Ok(kept) = runtime_for_plugins(src, linked_video, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains("pe_video.")
+        }
+
+        // Offline custom desktop & web players without `pe-video` carry 0 bytes of `plugins/video`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_sc = text_of_parts(off.files, "program/src/shown_scene.blood")
+        assert !off_ws.contains("plugins/video")
+        assert !off_pkg.contains("pe-video")
+        assert !off_sc.contains("pe_video.") && !off_sc.contains("pe-video") && !off_sc.contains("VideoSurfaceRegistry")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_ex = text_of(web_off.files, "program/src/exports.blood")
+        let web_off_sr = text_of_parts(web_off.files, "program/src/scene_render.blood")
+        assert !web_off_ws.contains("plugins/video")
+        assert !web_off_pkg.contains("pe-video")
+        assert !web_off_ex.contains("pe_video.") && !web_off_ex.contains("pe-video") && !web_off_ex.contains("pe_gpu_video_")
+        assert !web_off_sr.contains("pe_video.") && !web_off_sr.contains("pe-video") && !web_off_sr.contains("VideoSurfaceRegistry")
+    }
+}

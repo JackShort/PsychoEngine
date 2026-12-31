@@ -1,0 +1,359 @@
+/// Finds progress that no script reads, and checks where actors can walk.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Unread Progress Detection (`qa_check.rs::stores_progress_unread`)
+// ---------------------------------------------------------------------------
+
+priv fn qa_strip_comments_and_strings(src: str) -> str {
+    let b: [u8] = src
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            while i < n && b[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i += 1u64 }
+            i = std.num.min(i + 2u64, n)
+            out.push_byte(32u8)
+            continue
+        }
+        if c == 34u8 || c == 39u8 || c == 96u8 {
+            let q = c
+            i += 1u64
+            while i < n {
+                if b[i] == 92u8 { i += 2u64; continue }
+                if b[i] == q { i += 1u64; break }
+                i += 1u64
+            }
+            out.push_byte(32u8)
+            continue
+        }
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { out.push_byte(c) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Checks whether a script writes persistent progress (`progress:{sections...}` / `ProgressWrite`)
+/// while no script in the project reads `.progress` (`qa_check.rs::stores_progress_unread`).
+priv fn check_unread_progress(p: Project, mut f: GameFaults) {
+    let writer: Option<str> = .None
+    for i in 0u64..p.scripts.len() {
+        let .Some(id) = p.scripts.key_at(i) else { continue }
+        let .Some(src) = p.scripts.val_at_view(i) else { continue }
+        let bare = qa_strip_comments_and_strings(src)
+        if bare.contains(".progress") || bare.contains("progress}=") || bare.contains("progress_document") || bare.contains("read_progress") {
+            return
+        }
+        if bare.contains("progress:{sections") || bare.contains("ProgressWrite") || bare.contains("progress_sections") {
+            if writer is .None { writer = .Some(id.to_owned()) }
+        }
+    }
+    if writer is .Some(name) {
+        f.warning(
+            "unread_progress",
+            "script/${name}",
+            "Script '${name}' writes persistent progress sections, but no script reads saved progress",
+            "Read saved progress on start (e.g. f.progress) so returning players resume their stored progress.",
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Walking Mesh & Region Connectivity Audit (`qa_check.rs::audit_navigation`)
+// ---------------------------------------------------------------------------
+
+priv fn check_navigation_mesh(p: Project, game: std.json.Value, mut f: GameFaults) -> std.json.Value {
+    let before = f.len()
+    let play = value_below(game, ["play"])
+    let .Some(nav) = play.get_view("navigation") else {
+        let out = empty_object()
+        set_member(mut out, "configured", std.json.Value.Bool { value: false })
+        set_member(mut out, "issues", std.json.Value.from_u64(0u64))
+        return move out
+    }
+    if nav.is_null() || !nav.is_object() {
+        let out = empty_object()
+        set_member(mut out, "configured", std.json.Value.Bool { value: false })
+        set_member(mut out, "issues", std.json.Value.from_u64(0u64))
+        return move out
+    }
+
+    let ground = match ground_of(p, empty_object()) {
+        .Ok(g) => move g
+        .Err(why) => {
+            f.error("navigation_bake_failed", "play.navigation", "Navigation terrain error: ${why.message}", "Repair game.terrain.")
+            let out = empty_object()
+            set_member(mut out, "configured", std.json.Value.Bool { value: true })
+            set_member(mut out, "issues", std.json.Value.from_u64(f.len() - before))
+            return move out
+        }
+    }
+    let env = value_below(game, ["environment"])
+    let water_y = j_opt_f64(env, "waterY", world.Environment.default().water_y.to_f64()).to_f32()
+    let wf = wr_build_water_field(game, water_y)
+    let obstacles = wr_collect_obstacles(p)
+
+    // Parse bounds [minX, minZ, maxX, maxZ] or {min:[x,y,z], max:[x,y,z]}
+    let min_x = -32.0f32
+    let min_z = -32.0f32
+    let max_x = 32.0f32
+    let max_z = 32.0f32
+    if nav.get_view("bounds") is .Some(bv) {
+        if bv is .List { items } && items.len() == 4u64 {
+            min_x = (items[0u64].as_f64() ?? -32.0).to_f32()
+            min_z = (items[1u64].as_f64() ?? -32.0).to_f32()
+            max_x = (items[2u64].as_f64() ?? 32.0).to_f32()
+            max_z = (items[3u64].as_f64() ?? 32.0).to_f32()
+        } else if bv.is_object() {
+            if bv.get_view("min") is .Some(mn) && wr_vec3(mn) is .Some(v3) { min_x = v3[0u64]; min_z = v3[2u64] }
+            if bv.get_view("max") is .Some(mx) && wr_vec3(mx) is .Some(v3) { max_x = v3[0u64]; max_z = v3[2u64] }
+        }
+    }
+    if !(max_x > min_x && max_z > min_z) {
+        f.error("navigation_bake_failed", "play.navigation", "Navigation bounds must have max > min", "Set play.navigation.bounds with positive extent.")
+        let out = empty_object()
+        set_member(mut out, "configured", std.json.Value.Bool { value: true })
+        set_member(mut out, "issues", std.json.Value.from_u64(f.len() - before))
+        return move out
+    }
+
+    let cell_size = pe_math.f32_max(j_opt_f64(nav, "cellSize", 1.0).to_f32(), 0.25f32)
+    let raw_cols = std.f32.ceil((max_x - min_x) / cell_size).to_u64()
+    let raw_rows = std.f32.ceil((max_z - min_z) / cell_size).to_u64()
+    // Cap diagnostic bake grid at 64x64 while keeping full coverage of bounds
+    let cols = std.num.max(1u64, std.num.min(raw_cols, 64u64))
+    let rows = std.num.max(1u64, std.num.min(raw_rows, 64u64))
+    let dx = (max_x - min_x) / cols.to_f32()
+    let dz = (max_z - min_z) / rows.to_f32()
+
+    // Collect navigable actors / spawns (Driver or NPC agent)
+    let npc_agents = value_below(play, ["npc", "agents"])
+    let actors = Vec.new<(str, [f32; 3])>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let is_spawn = e.components.contains("Driver") || npc_agents.get_view(e.id) is .Some(_)
+        if !is_spawn { continue }
+        actors.push((e.id.clone(), e.transform.translation))
+    }
+
+    // Parse navigation links for connecting islands
+    let links = Vec.new<([f32; 2], [f32; 2], bool)>()
+    if nav.get_view("links") is .Some(.List { items: litems }) {
+        for li in 0u64..litems.len() {
+            let lv = litems[li]
+            let from_opt: Option<[f32; 3]> = match lv.get_view("from") { .Some(fv) => wr_vec3(fv), .None => .None }
+            let to_opt: Option<[f32; 3]> = match lv.get_view("to") { .Some(tv) => wr_vec3(tv), .None => .None }
+            if from_opt is .Some(fr) && to_opt is .Some(to) {
+                let bidir = j_opt_bool(lv, "bidirectional", true)
+                links.push(([fr[0u64], fr[2u64]], [to[0u64], to[2u64]], bidir))
+            }
+        }
+    }
+
+    let profiles = value_below(nav, ["profiles"])
+    let profile_names = member_names(profiles)
+    if profile_names.is_empty() { profile_names.push("default") }
+
+    let profile_reports = empty_object()
+    for pi in 0u64..profile_names.len() {
+        let pname = profile_names[pi]
+        let pspec = match profiles.get_view(pname) { .Some(v) => v.to_owned(), .None => empty_object() }
+        let radius = j_opt_f64(pspec, "radius", 0.38).to_f32()
+        let max_slope = j_opt_f64(pspec, "maxSlope", ground.max_grade.to_f64()).to_f32()
+
+        let total_cells = cols * rows
+        let walkable = Vec.filled<bool>(total_cells, false)
+        let free_cells = 0u64
+        for rz in 0u64..rows {
+            for cx in 0u64..cols {
+                let wx = min_x + (cx.to_f32() + 0.5f32) * dx
+                let wz = min_z + (rz.to_f32() + 0.5f32) * dz
+                let ok = if ground.form is .Void {
+                    false
+                } else {
+                    let y = ground.height(wx, wz)
+                    let n = ground.normal(wx, wz)
+                    let grade = if n.y > 1.0e-5f32 { std.f32.sqrt(n.x * n.x + n.z * n.z) / n.y } else { 1.0e6f32 }
+                    let wl = wr_water_height(wf, ground, water_y, wx, y, wz, 0.0f32)
+                    let depth = match wl { .Some(wh) => pe_math.f32_max(wh - y, 0.0f32), .None => 0.0f32 }
+                    let blocked = false
+                    for oi in 0u64..obstacles.len() {
+                        let ob = obstacles[oi]
+                        if ob.max_y <= y + 0.15f32 || ob.min_y >= y + 1.8f32 { continue }
+                        if wx + radius > ob.min_x && wx - radius < ob.max_x && wz + radius > ob.min_z && wz - radius < ob.max_z {
+                            blocked = true; break
+                        }
+                    }
+                    !blocked && grade <= max_slope && depth <= ground.wade_depth
+                }
+                if ok {
+                    walkable[rz * cols + cx] = true
+                    free_cells += 1u64
+                }
+            }
+        }
+
+        // Connected component labeling (4-neighbor BFS + navigation links)
+        let cell_reg = Vec.filled<u64>(total_cells, 0u64)
+        let region_sizes = Vec.new<u64>()
+        let next_reg = 1u64
+        for idx in 0u64..total_cells {
+            if !walkable[idx] || cell_reg[idx] != 0u64 { continue }
+            let q = Vec.new<u64>()
+            q.push(idx)
+            cell_reg[idx] = next_reg
+            let head = 0u64
+            let count = 0u64
+            while head < q.len() {
+                let cur = q[head]
+                head += 1u64
+                count += 1u64
+                let cx = cur % cols
+                let rz = cur / cols
+                if cx > 0u64 {
+                    let nb = cur - 1u64
+                    if walkable[nb] && cell_reg[nb] == 0u64 { cell_reg[nb] = next_reg; q.push(nb) }
+                }
+                if cx + 1u64 < cols {
+                    let nb = cur + 1u64
+                    if walkable[nb] && cell_reg[nb] == 0u64 { cell_reg[nb] = next_reg; q.push(nb) }
+                }
+                if rz > 0u64 {
+                    let nb = cur - cols
+                    if walkable[nb] && cell_reg[nb] == 0u64 { cell_reg[nb] = next_reg; q.push(nb) }
+                }
+                if rz + 1u64 < rows {
+                    let nb = cur + cols
+                    if walkable[nb] && cell_reg[nb] == 0u64 { cell_reg[nb] = next_reg; q.push(nb) }
+                }
+            }
+            region_sizes.push(count)
+            next_reg += 1u64
+        }
+
+        // Apply navigation links between regions to merge connected islands & detect one-way traps
+        let num_regs = region_sizes.len()
+        let out_deg = Vec.filled<u64>(num_regs, 0u64)
+        let in_deg = Vec.filled<u64>(num_regs, 0u64)
+        let parent_reg = Vec.with_capacity<u64>(num_regs)
+        for ri in 0u64..num_regs { parent_reg.push(ri) }
+
+        for li in 0u64..links.len() {
+            let (fr, to, bidir) = links[li]
+            let r1 = qa_nav_region_at(fr[0u64], fr[1u64], min_x, min_z, dx, dz, cols, rows, cell_reg.view_of())
+            let r2 = qa_nav_region_at(to[0u64], to[1u64], min_x, min_z, dx, dz, cols, rows, cell_reg.view_of())
+            if r1 > 0u64 && r2 > 0u64 && r1 != r2 {
+                let a = r1 - 1u64
+                let b = r2 - 1u64
+                out_deg[a] = out_deg[a] + 1u64
+                in_deg[b] = in_deg[b] + 1u64
+                if bidir {
+                    out_deg[b] = out_deg[b] + 1u64
+                    in_deg[a] = in_deg[a] + 1u64
+                }
+                let ra = qa_uf_find(parent_reg.view_of(), a)
+                let rb = qa_uf_find(parent_reg.view_of(), b)
+                if ra != rb { parent_reg[rb] = ra }
+            }
+        }
+
+        let islands = std.Set.new<u64>()
+        for ri in 0u64..num_regs { let _ = islands.insert(qa_uf_find(parent_reg.view_of(), ri)) }
+
+        if free_cells == 0u64 || num_regs == 0u64 {
+            f.error(
+                "navigation_empty",
+                "play.navigation.profiles/${pname}",
+                "Navigation profile '${pname}' has zero walkable cells",
+                "Verify play.navigation.bounds covers walkable floor/terrain and agent slope limits fit.",
+            )
+        } else if islands.len() > 1u64 {
+            // Find largest connected island
+            let island_cells = pe_codec.SortedMap.new<u64>()
+            for ri in 0u64..num_regs {
+                let root_i = qa_uf_find(parent_reg.view_of(), ri)
+                let key = "${root_i}"
+                let cur = island_cells.get_cloned(key) ?? 0u64
+                let _ = island_cells.insert(key, cur + region_sizes[ri])
+            }
+            let max_cells = 0u64
+            for ii in 0u64..island_cells.len() {
+                if island_cells.val_at_view(ii) is .Some(c) && c > max_cells { max_cells = c }
+            }
+            let skipped_primary = false
+            for ii in 0u64..island_cells.len() {
+                let .Some(ikey) = island_cells.key_at(ii) else { continue }
+                let .Some(icells) = island_cells.val_at_view(ii) else { continue }
+                if !skipped_primary && icells == max_cells { skipped_primary = true; continue }
+                f.error(
+                    "disconnected_nav_region",
+                    "play.navigation/${pname}/region/${ikey}",
+                    "Navigation profile '${pname}' has ${islands.len()} disconnected walkable islands (isolated region #${ikey} has ${icells} cells)",
+                    "Connect the islands with walkable geometry or a play.navigation.links entry.",
+                )
+            }
+        } else if num_regs > 1u64 {
+            for ri in 0u64..num_regs {
+                if in_deg[ri] > 0u64 && out_deg[ri] == 0u64 {
+                    f.warning(
+                        "one_way_nav_trap",
+                        "play.navigation/${pname}/region/${ri}",
+                        "Navigation region #${ri} in profile '${pname}' is a one-way trap with no outgoing path",
+                        "Add a return traversal or bidirectional link so actors cannot get permanently trapped.",
+                    )
+                }
+            }
+        }
+
+        // Check spawn/actor reachability on this profile
+        for ai in 0u64..actors.len() {
+            let (aid, foot) = actors[ai]
+            let r = qa_nav_region_at(foot[0u64], foot[2u64], min_x, min_z, dx, dz, cols, rows, cell_reg.view_of())
+            if r == 0u64 {
+                f.error(
+                    "unreachable_spawn",
+                    "entity/${aid}",
+                    "Spawn/actor '${aid}' at [${pe_codec.fmt_f32_shortest(foot[0u64])}, ${pe_codec.fmt_f32_shortest(foot[1u64])}, ${pe_codec.fmt_f32_shortest(foot[2u64])}] is off the walkable navigation mesh for profile '${pname}'",
+                    "Place the entity onto walkable terrain/geometry within play.navigation.bounds.",
+                )
+            }
+        }
+
+        let prep = empty_object()
+        set_member(mut prep, "freeCells", std.json.Value.from_u64(free_cells))
+        set_member(mut prep, "regions", std.json.Value.from_u64(num_regs))
+        set_member(mut prep, "islands", std.json.Value.from_u64(islands.len()))
+        set_member(mut profile_reports, pname, move prep)
+    }
+
+    let out = empty_object()
+    set_member(mut out, "configured", std.json.Value.Bool { value: true })
+    set_member(mut out, "profiles", move profile_reports)
+    set_member(mut out, "issues", std.json.Value.from_u64(f.len() - before))
+    move out
+}
+
+priv fn qa_nav_region_at(x: f32, z: f32, min_x: f32, min_z: f32, dx: f32, dz: f32, cols: u64, rows: u64, cell_reg: [u64]) -> u64 {
+    if x < min_x || z < min_z { return 0u64 }
+    let cx = std.f32.floor((x - min_x) / dx).to_u64()
+    let rz = std.f32.floor((z - min_z) / dz).to_u64()
+    if cx >= cols || rz >= rows { return 0u64 }
+    cell_reg[rz * cols + cx]
+}
+
+priv fn qa_uf_find(parent: [u64], start: u64) -> u64 {
+    let x = start
+    let steps = 0u64
+    while parent[x] != x && steps < parent.len() {
+        x = parent[x]
+        steps += 1u64
+    }
+    x
+}

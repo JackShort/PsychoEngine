@@ -1,0 +1,368 @@
+/// Runs every author plugin and every world plugin once in a live run.
+namespace pe_verify
+
+/// Runs the in-memory `AuthorCtx` Ask/Answer replay loop against any `AuthorPlugin`!
+priv fn run_author_ctx_loop<P: pe_plugin.AuthorPlugin>(
+    plugin: P,
+    creg: pe_plugin.CommandRegistry,
+    mut ctx: pe_plugin.AuthorCtx,
+    files: pe_codec.SortedMap<str>,
+    cmd: str,
+    args: str,
+) -> (Result<str, pe_plugin.PluginError>, u32) {
+    let waits: u32 = 0u32
+    for _ in 0u32..16u32 {
+        let r = try pe_plugin.dispatch_author_command(plugin, creg, mut ctx, cmd, args)
+        if r is .Err(.Waiting) {
+            waits += 1u32
+            if ctx.take_open() is .Some(ask) {
+                let ans = match ask {
+                    .Record { path } => match files.get_cloned(path) {
+                        .Some(txt) => pe_plugin.Answer.Text { text: txt }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .File { path } => match files.get_cloned(path) {
+                        .Some(txt) => pe_plugin.Answer.Text { text: txt }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move ans)
+                continue
+            }
+        }
+        return (r, waits)
+    }
+    (.Err(.Waiting), waits)
+}
+
+/// Registers ALL 22 Tier 1 `AuthorPlugin`s into ONE `CommandRegistry` & `SchemaRegistry` and
+/// verifies `AuthorCtx` grant denial, Ask/Answer suspension/replay, and read-only contracts!
+pub fn verify_all_22_author_plugins_and_ctx() -> Result<(u64, u64, u64, bool), str> {
+    let cmd_reg = pe_plugin.CommandRegistry.new()
+    let sch_reg = pe_plugin.SchemaRegistry.new()
+    let seen_ids = pe_codec.SortedMap.new<bool>()
+
+    let add_author = |p_id: str| -> Result<(), str> {
+        if !pe_plugin.valid_id(p_id) { return .Err("invalid author plugin id: ${p_id}") }
+        if seen_ids.contains(p_id) { return .Err("duplicate author plugin id: ${p_id}") }
+        let _ = seen_ids.insert(p_id.clone(), true)
+        .Ok(())
+    }
+
+    let a_ocean = pe_ocean.OceanAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_ocean).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_ocean, mut cmd_reg) catch { e => return .Err("ocean cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_ocean, mut sch_reg) catch { e => return .Err("ocean schemas: ${e}") }
+
+    let a_atmo = pe_atmosphere.AtmosphereAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_atmo).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_atmo, mut cmd_reg) catch { e => return .Err("atmosphere cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_atmo, mut sch_reg) catch { e => return .Err("atmosphere schemas: ${e}") }
+
+    let a_nav = pe_navigation.NavigationAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_nav).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_nav, mut cmd_reg) catch { e => return .Err("navigation cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_nav, mut sch_reg) catch { e => return .Err("navigation schemas: ${e}") }
+
+    let a_anim = pe_animation.AnimationAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_anim).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_anim, mut cmd_reg) catch { e => return .Err("animation cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_anim, mut sch_reg) catch { e => return .Err("animation schemas: ${e}") }
+
+    let a_vfx = pe_vfx.VfxAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_vfx).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_vfx, mut cmd_reg) catch { e => return .Err("vfx cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_vfx, mut sch_reg) catch { e => return .Err("vfx schemas: ${e}") }
+
+    let a_fluids = pe_fluids.FluidsAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_fluids).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_fluids, mut cmd_reg) catch { e => return .Err("fluids cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_fluids, mut sch_reg) catch { e => return .Err("fluids schemas: ${e}") }
+
+    let a_cloth = pe_cloth.ClothAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_cloth).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_cloth, mut cmd_reg) catch { e => return .Err("cloth cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_cloth, mut sch_reg) catch { e => return .Err("cloth schemas: ${e}") }
+
+    let a_audio = pe_audio.AudioAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_audio).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_audio, mut cmd_reg) catch { e => return .Err("audio cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_audio, mut sch_reg) catch { e => return .Err("audio schemas: ${e}") }
+
+    let a_dest = pe_destruction.DestructionAuthorPlugin.new()
+    add_author(pe_plugin.AuthorPlugin.id(a_dest).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_dest, mut cmd_reg) catch { e => return .Err("destruction cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_dest, mut sch_reg) catch { e => return .Err("destruction schemas: ${e}") }
+
+    let a_crowds = pe_crowds.CrowdsAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_crowds).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_crowds, mut cmd_reg) catch { e => return .Err("crowds cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_crowds, mut sch_reg) catch { e => return .Err("crowds schemas: ${e}") }
+
+    let a_veh = pe_vehicles.VehiclesAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_veh).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_veh, mut cmd_reg) catch { e => return .Err("vehicles cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_veh, mut sch_reg) catch { e => return .Err("vehicles schemas: ${e}") }
+
+    let a_npc = pe_npc.NpcAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_npc).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_npc, mut cmd_reg) catch { e => return .Err("npc cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_npc, mut sch_reg) catch { e => return .Err("npc schemas: ${e}") }
+
+    let a_veg = pe_vegetation.VegetationAuthorPlugin.new()
+    add_author(pe_plugin.AuthorPlugin.id(a_veg).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_veg, mut cmd_reg) catch { e => return .Err("vegetation cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_veg, mut sch_reg) catch { e => return .Err("vegetation schemas: ${e}") }
+
+    let a_ui = pe_ui.UiAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_ui).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_ui, mut cmd_reg) catch { e => return .Err("ui cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_ui, mut sch_reg) catch { e => return .Err("ui schemas: ${e}") }
+
+    let a_pcg = pe_pcg.PcgAuthorPlugin.new()
+    add_author(pe_plugin.AuthorPlugin.id(a_pcg).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_pcg, mut cmd_reg) catch { e => return .Err("pcg cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_pcg, mut sch_reg) catch { e => return .Err("pcg schemas: ${e}") }
+
+    let a_terr = pe_terrain.TerrainAuthorDesc {}
+    add_author(pe_plugin.AuthorPlugin.id(a_terr).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_terr, mut cmd_reg) catch { e => return .Err("terrain cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_terr, mut sch_reg) catch { e => return .Err("terrain schemas: ${e}") }
+
+    let a_cin = pe_cinema.CinemaAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_cin).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_cin, mut cmd_reg) catch { e => return .Err("cinema cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_cin, mut sch_reg) catch { e => return .Err("cinema schemas: ${e}") }
+
+    let a_net = pe_network.NetworkAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_net).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_net, mut cmd_reg) catch { e => return .Err("network cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_net, mut sch_reg) catch { e => return .Err("network schemas: ${e}") }
+
+    let a_imp = pe_importers.ImportersAuthorPlugin.new()
+    add_author(pe_plugin.AuthorPlugin.id(a_imp).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_imp, mut cmd_reg) catch { e => return .Err("importers cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_imp, mut sch_reg) catch { e => return .Err("importers schemas: ${e}") }
+
+    let a_mod = pe_modeler.ModelerAuthorPlugin.new()
+    add_author(pe_plugin.AuthorPlugin.id(a_mod).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_mod, mut cmd_reg) catch { e => return .Err("modeler cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_mod, mut sch_reg) catch { e => return .Err("modeler schemas: ${e}") }
+
+    let a_lb = pe_light_baker.LightBakerPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_lb).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_lb, mut cmd_reg) catch { e => return .Err("light-baker cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_lb, mut sch_reg) catch { e => return .Err("light-baker schemas: ${e}") }
+
+    let a_fs = pe_fluid_studio.FluidStudioAuthorPlugin {}
+    add_author(pe_plugin.AuthorPlugin.id(a_fs).raw)?
+    pe_plugin.AuthorPlugin.register_commands(a_fs, mut cmd_reg) catch { e => return .Err("fluid-studio cmds: ${e}") }
+    pe_plugin.AuthorPlugin.register_schemas(a_fs, mut sch_reg) catch { e => return .Err("fluid-studio schemas: ${e}") }
+
+    // --- AuthorCtx Contract Invariant Checks ---
+    let files = pe_codec.SortedMap.new<str>()
+    let game_json = "{\"schema\":1,\"id\":\"ctx-test\",\"scene\":\"main\",\"terrain\":{\"form\":\"flat\"},\"environment\":{\"waterY\":-10},\"play\":{\"npc\":{\"profiles\":{\"unit\":{\"range\":12}},\"agents\":{\"a0\":{\"profile\":\"unit\"}}}}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a0\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Policy\":{\"policy\":\"patrol\"}}}]}"
+    let _ = files.insert("game.json", game_json)
+    let _ = files.insert("scenes/main.scene.json", scene_json)
+
+    // 1. Grant enforcement: mutating commands with Read-only grant MUST fail with GrantDenied & zero mutations!
+    let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r0")
+    let denied_npc = try pe_plugin.dispatch_author_command(a_npc, cmd_reg, mut ro_ctx, "npc.policy.set", "{\"id\":\"patrol\",\"value\":{\"entry\":\"idle\",\"modes\":{\"idle\":{}}}}")
+    let grant_ok_1 = (denied_npc is .Err(.GrantDenied { .. })) && ro_ctx.changed.is_empty() && ro_ctx.kept.is_empty()
+
+    let ro_ctx2 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r0")
+    let denied_ui = try pe_plugin.dispatch_author_command(a_ui, cmd_reg, mut ro_ctx2, "ui.set", "{\"jsx\":\"function view(){return <screen/>}\"}")
+    let grant_ok_2 = (denied_ui is .Err(.GrantDenied { .. })) && ro_ctx2.changed.is_empty() && ro_ctx2.kept.is_empty()
+
+    // 2. Ask/Answer suspension & replay contract: `npc.policy.set` suspends with `Waiting`,
+    //    requests `game.json`, clears uncommitted buffers on `answer`, and commits cleanly on replay!
+    let rw_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
+    let set_args = "{\"id\":\"patrol\",\"value\":{\"entry\":\"idle\",\"modes\":{\"idle\":{}}}}"
+    let (set_res, waits) = run_author_ctx_loop(a_npc, cmd_reg, mut rw_ctx, files, "npc.policy.set", set_args)
+    let ask_replay_ok = (set_res is .Ok(_)) && waits >= 1u32
+        && rw_ctx.changed.len() == 1u64 && rw_ctx.changed[0u64].path == "game.json"
+    if rw_ctx.changed.len() == 1u64 {
+        if rw_ctx.changed[0u64].text is .Some(updated) {
+            let _ = files.insert("game.json", updated.clone())
+        }
+    }
+
+    // 3. Read-only inspection across multiple WorldPlugin AuthorPlugins produces zero writes!
+    let insp_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r2")
+    let (insp_res, _) = run_author_ctx_loop(a_npc, cmd_reg, mut insp_ctx, files, "npc.policy.inspect", "{\"id\":\"patrol\"}")
+    let read_npc_ok = (insp_res is .Ok(out_s)) && out_s.contains("patrol") && insp_ctx.changed.is_empty()
+
+    let desc_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r2")
+    let (desc_atmo, _) = run_author_ctx_loop(a_atmo, cmd_reg, mut desc_ctx, files, "atmosphere.describe", "{}")
+    let (desc_vfx, _) = run_author_ctx_loop(a_vfx, cmd_reg, mut desc_ctx, files, "vfx.describe", "{}")
+    let (desc_ui, _) = run_author_ctx_loop(a_ui, cmd_reg, mut desc_ctx, files, "ui.schema", "{}")
+    let reads_ok = (desc_atmo is .Ok(_)) && (desc_vfx is .Ok(_)) && (desc_ui is .Ok(_)) && desc_ctx.changed.is_empty()
+
+    let contracts_ok = grant_ok_1 && grant_ok_2 && ask_replay_ok && read_npc_ok && reads_ok
+    .Ok((seen_ids.len(), cmd_reg.len(), sch_reg.len(), contracts_ok))
+}
+
+/// Where a project was refused, and why
+priv fn first_reason(issues: [world.Issue]) -> str {
+    if issues.is_empty() { "no reason given" } else { "${issues[0u64].path} ${issues[0u64].message}" }
+}
+
+/// Executes the FULL Live 15-`WorldPlugin` `world.Run.start_with` + `AuthorCtx` Gauntlet!
+pub fn run_live_world_plugin_gauntlet(seed: u32) -> Result<WorldPluginGauntletReport, str> {
+    // 1. Dormancy on blank project (0 active plugins, bit-exact digest match vs `world.NoPlugins {}`)
+    let blank_p = make_gauntlet_world_project("{}", "")
+    let run_no = match world.Run.start_with(blank_p.clone_project(), "", world.StillModule.new(), world.NoPlugins {}, seed) {
+        .Ok(run) => move run
+        .Err(e) => return .Err("NoPlugins failed to start on blank project: ${first_reason(e)}")
+    }
+    let run_dorm = match world.Run.start_with(blank_p, "", world.StillModule.new(), GauntletWorldSet.new(), seed) {
+        .Ok(run) => move run
+        .Err(e) => return .Err("GauntletWorldSet failed to start on blank project: ${first_reason(e)}")
+    }
+    if !run_dorm.plugins.active_ids().is_empty() || !world.PluginSet.states(run_dorm.plugins).is_empty() {
+        return .Err("blank project activated unexpected WorldPlugin(s)")
+    }
+    if run_no.step_n(10u32) is .Err(e) { return .Err("NoPlugins step failed: ${e}") }
+    if run_dorm.step_n(10u32) is .Err(e) { return .Err("dormant GauntletWorldSet step failed: ${e}") }
+    let dormant_blank_ok = run_dorm.digest() == run_no.digest()
+
+    // 2. Dormancy on explicitly disabled project (`enabled: false` / `false` across all 14 config-gated
+    //    WorldPlugins; `terrain` omits its key because `pe_terrain.Sim` uses default `contains("terrain")`!)
+    let off_cfgs = "{\"ocean\":false,\"destruction\":{\"enabled\":false},\"fluids\":{\"enabled\":false},\"vfx\":{\"enabled\":false},\"atmosphere\":false,\"vegetation\":false,\"navigation\":false,\"npc\":false,\"crowds\":false,\"vehicles\":{\"enabled\":false},\"cloth\":{\"enabled\":false},\"character-animation\":{\"enabled\":false},\"audio\":{\"enabled\":false},\"ui\":{\"enabled\":false}}"
+    let off_p = make_gauntlet_world_project(off_cfgs, "")
+    let run_off = match world.Run.start_with(off_p, "", world.StillModule.new(), GauntletWorldSet.new(), seed) {
+        .Ok(run) => move run
+        .Err(e) => return .Err("GauntletWorldSet failed on explicitly disabled project: ${first_reason(e)}")
+    }
+    let dormant_disabled_ok = run_off.plugins.active_ids().is_empty() && world.PluginSet.states(run_off.plugins).is_empty()
+
+    // 3. Live ALL-15 `WorldPlugin` project inside real `world.Run.start_with`!
+    let all_cfgs = "{\"ocean\":{\"spectral\":{\"level\":0,\"wind\":[6,2],\"fetch\":20000,\"seed\":7}},\"destruction\":{},\"fluids\":{},\"vfx\":{},\"atmosphere\":{},\"vegetation\":{},\"navigation\":{},\"npc\":{},\"crowds\":{},\"vehicles\":{},\"cloth\":{},\"character-animation\":{},\"audio\":{},\"ui\":{\"enabled\":true},\"terrain\":{}}"
+    let live_p = make_gauntlet_world_project(all_cfgs, "{\"jsx\":\"function view(u){return <screen id='hud'><text id='t'>ok</text></screen>}\",\"css\":\"screen{width:400px;height:200px}\"}")
+    let run = match world.Run.start_with(live_p.clone_project(), "", world.StillModule.new(), GauntletWorldSet.new(), seed) {
+        .Ok(r) => move r
+        .Err(issues) => {
+            let msg = ""
+            for i in 0u64..issues.len() { msg = "${msg}${issues[i].path}: ${issues[i].message}; " }
+            return .Err("all-15 WorldPlugin start_with failed: ${msg}")
+        }
+    }
+    let active_ids = run.plugins.active_ids()
+    if active_ids.len() != 15u64 {
+        return .Err("expected 15 active WorldPlugins, got ${active_ids.len()}")
+    }
+
+    // Verify topological order across all cross-plugin optional dependency edges!
+    let edges: [(str, str); 18] = [
+        ("atmosphere", "ocean"),
+        ("ocean", "destruction"),
+        ("atmosphere", "destruction"),
+        ("ocean", "fluids"),
+        ("atmosphere", "fluids"),
+        ("ocean", "vfx"),
+        ("atmosphere", "vfx"),
+        ("ocean", "vegetation"),
+        ("atmosphere", "vegetation"),
+        ("ocean", "navigation"),
+        ("navigation", "npc"),
+        ("atmosphere", "npc"),
+        ("ocean", "crowds"),
+        ("atmosphere", "crowds"),
+        ("navigation", "crowds"),
+        ("character-animation", "crowds"),
+        ("character-animation", "cloth"),
+        ("ocean", "terrain"),
+    ]
+    let topo_ok: u64 = 0u64
+    for i in 0u64..18u64 {
+        let (a, b) = edges[i]
+        if !precedes(active_ids.view_of(), a, b) {
+            return .Err("WorldPlugin topo violation: ${a} did not precede ${b}")
+        }
+        topo_ok += 1u64
+    }
+
+    let methods_list = world.PluginSet.methods(run.plugins)
+    let methods_count: u64 = 0u64
+    for i in 0u64..methods_list.len() { methods_count += methods_list[i].methods.len() }
+
+    // 4. 30-tick deterministic stepping + snapshot/restore + seek(0/15/30) + fork(15) + Base64 PluginStateStore round-trip!
+    let d0 = run.digest()
+    if run.step_n(15u32) is .Err(e) { return .Err("step 0..15 failed: ${e}") }
+    let d15 = run.digest()
+    let snap15 = run.save_snapshot()
+    let store15 = world.PluginSet.states(run.plugins)
+    let store15_dig = store15.digest()
+    let store15_b64 = store15.to_base64_json()
+    if store15.len() != 15u64 { return .Err("expected 15 PluginStateStore entries, got ${store15.len()}") }
+
+    if run.step_n(15u32) is .Err(e) { return .Err("step 15..30 failed: ${e}") }
+    let d30 = run.digest()
+
+    let seek0_ok = run.seek(0u32) == .Ok(d0.clone())
+    let seek15_ok = run.seek(15u32) == .Ok(d15.clone())
+    let seek30_ok = run.seek(30u32) == .Ok(d30.clone())
+
+    let fork_ok = match run.fork(15u32) {
+        .Ok(f) => f.digest() == d15 && (f.step_n(15u32) is .Ok(30u32)) && f.digest() == d30
+        .Err(_) => false
+    }
+
+    let snap_ok = match run.restore_snapshot(snap15) {
+        .Ok(rd) => rd == d15 && (run.step_n(15u32) is .Ok(30u32)) && run.digest() == d30
+        .Err(_) => false
+    }
+
+    // Base64 JSON PluginStateStore decode + restore into fresh 15-plugin GauntletWorldSet!
+    let decoded15 = pe_plugin.PluginStateStore.from_base64_json(store15_b64) catch {
+        e => return .Err("world store from_base64_json failed: ${e}")
+    }
+    let fresh_run = match world.Run.start_with(live_p.clone_project(), "", world.StillModule.new(), GauntletWorldSet.new(), seed) {
+        .Ok(r) => move r
+        .Err(_) => return .Err("fresh all-15 WorldPlugin run failed to start")
+    }
+    fresh_run.plugins.restore_store(decoded15)?
+    let b64_ok = world.PluginSet.states(fresh_run.plugins).digest() == store15_dig
+
+    // 5. Floating-origin `WorldPlugin.shift_frame(delta)` additivity & inverse round-trip across ALL 15 plugins!
+    let r_split = match world.Run.start_with(live_p.clone_project(), "", world.StillModule.new(), GauntletWorldSet.new(), seed) {
+        .Ok(run) => move run
+        .Err(e) => return .Err("shift split run failed: ${first_reason(e)}")
+    }
+    let r_comb = match world.Run.start_with(live_p, "", world.StillModule.new(), GauntletWorldSet.new(), seed) {
+        .Ok(run) => move run
+        .Err(e) => return .Err("shift combined run failed: ${first_reason(e)}")
+    }
+    if r_split.step_n(5u32) is .Err(e) { return .Err("shift split step failed: ${e}") }
+    if r_comb.step_n(5u32) is .Err(e) { return .Err("shift combined step failed: ${e}") }
+    let pre_shift_d = world.PluginSet.states(r_split.plugins).digest()
+    r_split.plugins.shift_all([64.0f32, 0.0f32, -32.0f32])?
+    r_split.plugins.shift_all([-16.0f32, 0.0f32, 48.0f32])?
+    r_comb.plugins.shift_all([48.0f32, 0.0f32, 16.0f32])?
+    let add_ok = world.PluginSet.states(r_split.plugins).digest() == world.PluginSet.states(r_comb.plugins).digest()
+    r_comb.plugins.shift_all([-48.0f32, 0.0f32, -16.0f32])?
+    let rt_ok = world.PluginSet.states(r_comb.plugins).digest() == pre_shift_d
+
+    // 6. All 22 AuthorPlugins + AuthorCtx contract invariants!
+    let (auth_n, _, _, auth_ctx_ok) = verify_all_22_author_plugins_and_ctx()?
+
+    .Ok(WorldPluginGauntletReport {
+        active_world_plugins: active_ids.len()
+        dormant_blank_ok
+        dormant_disabled_ok
+        topo_edges_verified: topo_ok
+        methods_published: methods_count
+        tick0_digest: d0
+        tick15_digest: d15
+        tick30_digest: d30
+        seek_exact_ok: seek0_ok && seek15_ok && seek30_ok
+        snapshot_restore_ok: snap_ok
+        fork_exact_ok: fork_ok
+        store_b64_roundtrip_ok: b64_ok
+        shift_additive_ok: add_ok && rt_ok
+        author_plugins_registered: auth_n
+        author_ctx_contracts_ok: auth_ctx_ok
+    })
+}

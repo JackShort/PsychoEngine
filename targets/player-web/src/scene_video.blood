@@ -1,0 +1,170 @@
+/// Videos on surfaces and in the interface.
+namespace pe_player_web
+
+// #if pe-video
+/// Registers a GPU-resident video surface texture (`Fullscreen`, `UiPanel`, or `WorldSurface`)
+/// whose texture ID can be written by `web/video.mjs` (`copyExternalImageToTexture` / `importExternalTexture`).
+/// Preserves queued GPU create commands into the next `draw_frame` submission via `pending_setup`.
+pub fn WebScenePainter.register_video_surface(
+    mut sp: WebScenePainter,
+    track_id: str,
+    width: u32,
+    height: u32,
+    target: world.CutsceneVideoTarget,
+) -> Result<u32, str> {
+    // A registered surface can span multiple scenes.
+    let prior_group = sp.keeper.dev.set_allocation_group(0u32)
+    defer { let _ = sp.keeper.dev.set_allocation_group(prior_group) }
+    if !sp.pending_setup {
+        sp.begin_stream()
+        sp.pending_setup = true
+    }
+    let w = std.num.max<u32>(width, 1u32)
+    let h = std.num.max<u32>(height, 1u32)
+    if sp.video_registry is .None {
+        let dst_fmt = if sp.output_hdr { pe_gpu_abi.FMT_RGBA16FLOAT } else { pe_gpu_abi.FMT_BGRA8UNORM }
+        let reg = pe_video.VideoSurfaceRegistry.create(mut sp.keeper, dst_fmt) catch {
+            e => return .Err("web video surface registry failed: ${e}")
+        }
+        sp.video_registry = .Some(move reg)
+    }
+    let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) else {
+        return .Err("web video surface registry unavailable")
+    }
+    let reg = move reg_in
+    let tex_opt: Option<u32> = try reg.register_surface(mut sp.keeper, track_id.clone(), target.clone(), w, h)
+    sp.video_registry = .Some(move reg)
+    match tex_opt {
+        .Some(tex_id) => .Ok(tex_id)
+        .None => .Err("web video surface registration failed")
+    }
+}
+
+/// Unregisters a web GPU video surface and retires all of its GPU leases cleanly.
+pub fn WebScenePainter.unregister_video_surface(mut sp: WebScenePainter, track_id: str) -> bool {
+    let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) else {
+        return false
+    }
+    if !sp.pending_setup {
+        sp.begin_stream()
+        sp.pending_setup = true
+    }
+    let reg = move reg_in
+    let removed = reg.unregister_surface(mut sp.keeper, track_id)
+    if reg.surfaces.is_empty() {
+        reg.give_back(mut sp.keeper)
+    } else {
+        sp.video_registry = .Some(move reg)
+    }
+    removed
+}
+
+/// Records the latest presented timestamp for a browser video surface track.
+pub fn WebScenePainter.note_video_frame(mut sp: WebScenePainter, track_id: str, pts_ns: u64) -> bool {
+    let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) else {
+        return false
+    }
+    let reg = move reg_in
+    let ok = reg.note_frame(track_id, pts_ns)
+    sp.video_registry = .Some(move reg)
+    ok
+}
+
+/// Syncs in-world `WorldSurface` video overrides into `Painter.wear` (`TextureStore`) and encodes
+/// any active `Fullscreen` video tracks onto the swapchain / scene view.
+pub fn WebScenePainter.sync_video_surfaces(mut sp: WebScenePainter) -> Result<u32, str> {
+    let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) else {
+        return .Ok(0u32)
+    }
+    let reg = move reg_in
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let prior_group = sp.keeper.dev.set_allocation_group(0u32)
+    defer { let _ = sp.keeper.dev.set_allocation_group(prior_group) }
+    let applied = 0u32
+    let rsl = sp.running.view_of_mut()
+    let res = try {
+        applied += pe_video.sync_world_video_overrides(reg, mut rsl[0u64].painter.wear, mut sp.keeper, mut enc)?
+        let fs_tracks = reg.fullscreen_tracks()
+        if !fs_tracks.is_empty() {
+            let dst_view = if sp.has_surface { 0u32 } else { rsl[0u64].painter.picture_view().id }
+            let dst_fmt = if sp.output_hdr { pe_gpu_abi.FMT_RGBA16FLOAT } else if sp.has_surface { pe_gpu_abi.FMT_BGRA8UNORM } else { pe_gpu_abi.FMT_RGBA8UNORM }
+            let dw = std.num.max<u32>(sp.surface_width, 1u32)
+            let dh = std.num.max<u32>(sp.surface_height, 1u32)
+            for fi in 0u64..fs_tracks.len() {
+                let (tid, lb) = fs_tracks[fi]
+                if reg.encode_present(mut sp.keeper, mut enc, tid, pe_video.VideoPresentOptions {
+                    dst_view_id: dst_view
+                    dst_width: dw
+                    dst_height: dh
+                    dst_format: dst_fmt
+                    clear_target: true
+                    letterbox: lb
+                })? {
+                    applied += 1u32
+                }
+            }
+        }
+        if applied > 0u32 {
+            let _ = sp.keeper.submit(enc)?
+        }
+        Result<u32, str>.Ok(applied)
+    } catch {
+        e => Result<u32, str>.Err("web video surface sync failed: ${e}")
+    }
+    sp.video_registry = .Some(move reg)
+    res
+}
+
+// #endif pe-video
+
+// #if pe-video
+/// Resolves normalized `[x, y, w, h]` screen rects from `surf.tree` for active `UiPanel` video tracks.
+priv fn web_resolve_ui_video_rects(
+    reg: pe_video.VideoSurfaceRegistry,
+    surf: interface.Surface,
+    shown: [u32; 2],
+) -> Vec<(str, [f32; 4])> {
+    let out = Vec.new<(str, [f32; 4])>()
+    let panels = reg.ui_panel_tracks()
+    if panels.is_empty() || surf.tree.nodes.is_empty() { return out }
+    let vp_w = if surf.tree.viewport.size[0u64] > 0.0f32 {
+        surf.tree.viewport.size[0u64]
+    } else {
+        std.num.max<u32>(shown[0u64], 1u32).to_f32()
+    }
+    let vp_h = if surf.tree.viewport.size[1u64] > 0.0f32 {
+        surf.tree.viewport.size[1u64]
+    } else {
+        std.num.max<u32>(shown[1u64], 1u32).to_f32()
+    }
+    for i in 0u64..panels.len() {
+        let tid = panels[i].0
+        let wid = panels[i].1
+        let node_idx: Option<u64> = surf.tree.lookup.get_cloned(wid)
+        if node_idx is .None {
+            for ni in 0u64..surf.tree.nodes.len() {
+                let attr_match = match surf.tree.nodes[ni].attr("videoTrack") {
+                    .Some(vt) => vt == tid
+                    .None => false
+                }
+                if surf.tree.nodes[ni].id == wid || attr_match {
+                    node_idx = .Some(ni)
+                    break
+                }
+            }
+        }
+        let .Some(ni) = node_idx else { continue }
+        if ni >= surf.tree.nodes.len() { continue }
+        let node = surf.tree.nodes[ni]
+        if !node.visible { continue }
+        let nx = pe_math.f32_clamp(node.bounds.x / vp_w, 0.0f32, 1.0f32)
+        let ny = pe_math.f32_clamp(node.bounds.y / vp_h, 0.0f32, 1.0f32)
+        let nw = pe_math.f32_clamp(node.bounds.width / vp_w, 0.0f32, 1.0f32 - nx)
+        let nh = pe_math.f32_clamp(node.bounds.height / vp_h, 0.0f32, 1.0f32 - ny)
+        if nw > 0.0f32 && nh > 0.0f32 {
+            out.push((wid.clone(), [nx, ny, nw, nh]))
+        }
+    }
+    out
+}
+// #endif pe-video

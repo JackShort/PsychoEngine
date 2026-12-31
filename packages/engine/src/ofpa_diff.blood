@@ -1,0 +1,346 @@
+/// What two trees of files differ in.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Semantic OFPA Diff (`diff_ofpa_trees`)
+// ---------------------------------------------------------------------------
+
+priv fn join_field_path(prefix: str, key: str) -> str {
+    if prefix.is_empty() { key.clone() } else { "${prefix}.${key}" }
+}
+
+priv fn diff_json_fields(
+    a: std.json.Value,
+    b: std.json.Value,
+    component: str,
+    prefix: str,
+    mut out: Vec<ActorFieldDiff>,
+) {
+    if ofpa_json_eq(a, b) { return }
+    if a is .Object { keys: ak, values: av } && b is .Object { keys: bk, values: bv } {
+        let a_map = pe_codec.SortedMap.with_capacity<u64>(ak.len())
+        let b_map = pe_codec.SortedMap.with_capacity<u64>(bk.len())
+        let all_keys = pe_codec.SortedMap.with_capacity<bool>(ak.len() + bk.len())
+        for i in 0u64..ak.len() {
+            let _ = a_map.insert(ak[i].clone(), i)
+            let _ = all_keys.insert(ak[i].clone(), true)
+        }
+        for i in 0u64..bk.len() {
+            let _ = b_map.insert(bk[i].clone(), i)
+            let _ = all_keys.insert(bk[i].clone(), true)
+        }
+        for i in 0u64..all_keys.len() {
+            let .Some(k_view) = all_keys.key_at(i) else { continue }
+            let k = k_view.to_owned()
+            let path = join_field_path(prefix, k)
+            match (a_map.get_cloned(k), b_map.get_cloned(k)) {
+                (.Some(ai), .Some(bi)) => diff_json_fields(av[ai], bv[bi], component, path, mut out)
+                (.Some(ai), .None) => out.push(ActorFieldDiff {
+                    component: component.clone()
+                    field_path: move path
+                    kind: .Removed
+                    before_json: .Some(encode_value_compact(av[ai]))
+                    after_json: .None
+                })
+                (.None, .Some(bi)) => out.push(ActorFieldDiff {
+                    component: component.clone()
+                    field_path: move path
+                    kind: .Added
+                    before_json: .None
+                    after_json: .Some(encode_value_compact(bv[bi]))
+                })
+                (.None, .None) => {}
+            }
+        }
+        return
+    }
+    out.push(ActorFieldDiff {
+        component: component.clone()
+        field_path: prefix.clone()
+        kind: .Modified
+        before_json: .Some(encode_value_compact(a))
+        after_json: .Some(encode_value_compact(b))
+    })
+}
+
+priv fn diff_actor_objects(a: std.json.Value, b: std.json.Value) -> Vec<ActorFieldDiff> {
+    let out = Vec.new<ActorFieldDiff>()
+    let .Object { keys: ak, values: av } = a else { return move out }
+    let .Object { keys: bk, values: bv } = b else { return move out }
+
+    let a_map = pe_codec.SortedMap.with_capacity<u64>(ak.len())
+    let b_map = pe_codec.SortedMap.with_capacity<u64>(bk.len())
+    let all_keys = pe_codec.SortedMap.with_capacity<bool>(ak.len() + bk.len())
+    for i in 0u64..ak.len() {
+        let _ = a_map.insert(ak[i].clone(), i)
+        let _ = all_keys.insert(ak[i].clone(), true)
+    }
+    for i in 0u64..bk.len() {
+        let _ = b_map.insert(bk[i].clone(), i)
+        let _ = all_keys.insert(bk[i].clone(), true)
+    }
+
+    for i in 0u64..all_keys.len() {
+        let .Some(k_view) = all_keys.key_at(i) else { continue }
+        let k = k_view.to_owned()
+        // Data layer membership changes are surfaced as dedicated `OfpaChange.DataLayerChanged`
+        if k == "dataLayers" { continue }
+        if k == "components" {
+            match (a_map.get_cloned(k), b_map.get_cloned(k)) {
+                (.Some(ai), .Some(bi)) => {
+                    if av[ai] is .Object { keys: cak, values: cav } && bv[bi] is .Object { keys: cbk, values: cbv } {
+                        let ca_map = pe_codec.SortedMap.with_capacity<u64>(cak.len())
+                        let cb_map = pe_codec.SortedMap.with_capacity<u64>(cbk.len())
+                        let comp_keys = pe_codec.SortedMap.with_capacity<bool>(cak.len() + cbk.len())
+                        for j in 0u64..cak.len() {
+                            let _ = ca_map.insert(cak[j].clone(), j)
+                            let _ = comp_keys.insert(cak[j].clone(), true)
+                        }
+                        for j in 0u64..cbk.len() {
+                            let _ = cb_map.insert(cbk[j].clone(), j)
+                            let _ = comp_keys.insert(cbk[j].clone(), true)
+                        }
+                        for j in 0u64..comp_keys.len() {
+                            let .Some(cname_view) = comp_keys.key_at(j) else { continue }
+                            let cname = cname_view.to_owned()
+                            match (ca_map.get_cloned(cname), cb_map.get_cloned(cname)) {
+                                (.Some(cai), .Some(cbi)) => diff_json_fields(cav[cai], cbv[cbi], cname, "", mut out)
+                                (.Some(cai), .None) => out.push(ActorFieldDiff {
+                                    component: cname.clone()
+                                    field_path: ""
+                                    kind: .Removed
+                                    before_json: .Some(encode_value_compact(cav[cai]))
+                                    after_json: .None
+                                })
+                                (.None, .Some(cbi)) => out.push(ActorFieldDiff {
+                                    component: cname.clone()
+                                    field_path: ""
+                                    kind: .Added
+                                    before_json: .None
+                                    after_json: .Some(encode_value_compact(cbv[cbi]))
+                                })
+                                (.None, .None) => {}
+                            }
+                        }
+                    } else {
+                        diff_json_fields(av[ai], bv[bi], "components", "", mut out)
+                    }
+                }
+                (.Some(ai), .None) => out.push(ActorFieldDiff {
+                    component: "components"
+                    field_path: ""
+                    kind: .Removed
+                    before_json: .Some(encode_value_compact(av[ai]))
+                    after_json: .None
+                })
+                (.None, .Some(bi)) => out.push(ActorFieldDiff {
+                    component: "components"
+                    field_path: ""
+                    kind: .Added
+                    before_json: .None
+                    after_json: .Some(encode_value_compact(bv[bi]))
+                })
+                (.None, .None) => {}
+            }
+            continue
+        }
+        match (a_map.get_cloned(k), b_map.get_cloned(k)) {
+            (.Some(ai), .Some(bi)) => diff_json_fields(av[ai], bv[bi], "", k, mut out)
+            (.Some(ai), .None) => out.push(ActorFieldDiff {
+                component: ""
+                field_path: k.clone()
+                kind: .Removed
+                before_json: .Some(encode_value_compact(av[ai]))
+                after_json: .None
+            })
+            (.None, .Some(bi)) => out.push(ActorFieldDiff {
+                component: ""
+                field_path: k.clone()
+                kind: .Added
+                before_json: .None
+                after_json: .Some(encode_value_compact(bv[bi]))
+            })
+            (.None, .None) => {}
+        }
+    }
+    move out
+}
+
+priv fn diff_sorted_string_sets(before: [str], after: [str]) -> (Vec<str>, Vec<str>) {
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    let i = 0u64
+    let j = 0u64
+    while i < before.len() && j < after.len() {
+        match pe_codec.cmp_str_bytes(before[i], after[j]) {
+            .Less => {
+                removed.push(before[i].clone())
+                i += 1u64
+            }
+            .Greater => {
+                added.push(after[j].clone())
+                j += 1u64
+            }
+            .Equal => {
+                i += 1u64
+                j += 1u64
+            }
+        }
+    }
+    while i < before.len() {
+        removed.push(before[i].clone())
+        i += 1u64
+    }
+    while j < after.len() {
+        added.push(after[j].clone())
+        j += 1u64
+    }
+    (move added, move removed)
+}
+
+/// Computes a structured semantic diff between two OFPA trees on disk.
+/// Uses manifest content digests to skip reading unchanged `.actor.json` files completely!
+pub fn diff_ofpa_trees(before_root: str, after_root: str) -> Result<OfpaDiff, EngineFault> needs { std.sys.Fs } {
+    let before = read_ofpa_manifest(before_root)?
+    let after = read_ofpa_manifest(after_root)?
+
+    let added_dls = Vec.new<str>()
+    let removed_dls = Vec.new<str>()
+    let modified_dls = Vec.new<str>()
+    {
+        let i = 0u64
+        let j = 0u64
+        while i < before.data_layers.len() && j < after.data_layers.len() {
+            match pe_codec.cmp_str_bytes(before.data_layers[i].name, after.data_layers[j].name) {
+                .Less => {
+                    removed_dls.push(before.data_layers[i].name.clone())
+                    i += 1u64
+                }
+                .Greater => {
+                    added_dls.push(after.data_layers[j].name.clone())
+                    j += 1u64
+                }
+                .Equal => {
+                    if before.data_layers[i] != after.data_layers[j] {
+                        modified_dls.push(before.data_layers[i].name.clone())
+                    }
+                    i += 1u64
+                    j += 1u64
+                }
+            }
+        }
+        while i < before.data_layers.len() {
+            removed_dls.push(before.data_layers[i].name.clone())
+            i += 1u64
+        }
+        while j < after.data_layers.len() {
+            added_dls.push(after.data_layers[j].name.clone())
+            j += 1u64
+        }
+    }
+
+    let changes = Vec.new<OfpaChange>()
+    let files_read = 0u64
+    let i = 0u64
+    let j = 0u64
+    while i < before.actors.len() && j < after.actors.len() {
+        let ba = before.actors[i]
+        let aa = after.actors[j]
+        match pe_codec.cmp_str_bytes(ba.actor_id, aa.actor_id) {
+            .Less => {
+                changes.push(OfpaChange.Removed {
+                    actor_id: ba.actor_id.clone()
+                    file_rel_path: ba.file_rel_path.clone()
+                    cell_x: ba.cell_x
+                    cell_z: ba.cell_z
+                    data_layers: ba.data_layers.clone()
+                    content_digest: ba.content_digest.clone()
+                })
+                i += 1u64
+            }
+            .Greater => {
+                changes.push(OfpaChange.Added {
+                    actor_id: aa.actor_id.clone()
+                    file_rel_path: aa.file_rel_path.clone()
+                    cell_x: aa.cell_x
+                    cell_z: aa.cell_z
+                    data_layers: aa.data_layers.clone()
+                    content_digest: aa.content_digest.clone()
+                })
+                j += 1u64
+            }
+            .Equal => {
+                let cell_moved = ba.cell_x != aa.cell_x || ba.cell_z != aa.cell_z
+                let layers_changed = ba.data_layers != aa.data_layers
+                let content_changed = ba.content_digest != aa.content_digest
+
+                if cell_moved {
+                    changes.push(OfpaChange.CellMoved {
+                        actor_id: aa.actor_id.clone()
+                        from_cell: GridCellCoord { x: ba.cell_x, z: ba.cell_z }
+                        to_cell: GridCellCoord { x: aa.cell_x, z: aa.cell_z }
+                    })
+                }
+                if layers_changed {
+                    let (added_l, removed_l) = diff_sorted_string_sets(ba.data_layers.view_of(), aa.data_layers.view_of())
+                    changes.push(OfpaChange.DataLayerChanged {
+                        actor_id: aa.actor_id.clone()
+                        added_layers: move added_l
+                        removed_layers: move removed_l
+                    })
+                }
+                if content_changed {
+                    let b_val = read_verified_actor_from_disk(before_root, before.level_slug, ba)?
+                    let a_val = read_verified_actor_from_disk(after_root, after.level_slug, aa)?
+                    files_read += 2u64
+                    let fdiffs = diff_actor_objects(b_val, a_val)
+                    if !fdiffs.is_empty() {
+                        changes.push(OfpaChange.Modified {
+                            actor_id: aa.actor_id.clone()
+                            file_rel_path: aa.file_rel_path.clone()
+                            field_diffs: move fdiffs
+                        })
+                    }
+                }
+                i += 1u64
+                j += 1u64
+            }
+        }
+    }
+    while i < before.actors.len() {
+        let ba = before.actors[i]
+        changes.push(OfpaChange.Removed {
+            actor_id: ba.actor_id.clone()
+            file_rel_path: ba.file_rel_path.clone()
+            cell_x: ba.cell_x
+            cell_z: ba.cell_z
+            data_layers: ba.data_layers.clone()
+            content_digest: ba.content_digest.clone()
+        })
+        i += 1u64
+    }
+    while j < after.actors.len() {
+        let aa = after.actors[j]
+        changes.push(OfpaChange.Added {
+            actor_id: aa.actor_id.clone()
+            file_rel_path: aa.file_rel_path.clone()
+            cell_x: aa.cell_x
+            cell_z: aa.cell_z
+            data_layers: aa.data_layers.clone()
+            content_digest: aa.content_digest.clone()
+        })
+        j += 1u64
+    }
+
+    .Ok(OfpaDiff {
+        level_slug: after.level_slug.clone()
+        grid_cell_size_changed: before.grid_cell_size != after.grid_cell_size
+        before_grid_cell_size: before.grid_cell_size
+        after_grid_cell_size: after.grid_cell_size
+        added_data_layer_defs: move added_dls
+        removed_data_layer_defs: move removed_dls
+        modified_data_layer_defs: move modified_dls
+        changes: move changes
+        actor_files_read: files_read
+    })
+}

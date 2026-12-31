@@ -1,0 +1,277 @@
+/// Reads a Windows program: its parts, libraries and resources.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Full Pure-Venom Windows PE32+ `.rsrc` Resource Branding (`desktop/windows.rs`)
+// ---------------------------------------------------------------------------
+
+priv const PE_RT_ICON: u32 = 3u32
+priv const PE_RT_GROUP_ICON: u32 = 14u32
+priv const PE_RT_VERSION: u32 = 16u32
+priv const PE_RT_MANIFEST: u32 = 24u32
+priv const PE_LANG_ENGLISH: u32 = 0x0409u32
+priv const PE_DIR_IMPORTS: u64 = 1u64
+priv const PE_DIR_RESOURCES: u64 = 2u64
+priv const PE_DIR_CERTIFICATES: u64 = 4u64
+priv const PE_DIR_DELAY_IMPORTS: u64 = 13u64
+
+priv fn pe_u16(b: [u8], at: u64) -> Option<u16> {
+    if at + 2u64 > b.len() { return .None }
+    .Some(b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16))
+}
+
+priv fn pe_u32(b: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > b.len() { return .None }
+    .Some(
+        b[at].to_u32()
+            | (b[at + 1u64].to_u32() << 8u32)
+            | (b[at + 2u64].to_u32() << 16u32)
+            | (b[at + 3u64].to_u32() << 24u32),
+    )
+}
+
+priv fn pe_put_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn pe_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn pe_set_u16(mut out: Vec<u8>, at: u64, v: u16) {
+    out[at] = (v & 0xffu16).to_u8()
+    out[at + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+priv fn pe_set_u32(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn pe_pad(mut out: Vec<u8>, align: u64) {
+    if align == 0u64 { return }
+    let rem = out.len() % align
+    if rem != 0u64 {
+        let n = align - rem
+        for _ in 0u64..n { out.push(0u8) }
+    }
+}
+
+priv fn align_up_u32(val: u32, align: u32) -> u32 {
+    if align <= 1u32 { return val }
+    let rem = val % align
+    if rem == 0u32 { val } else { val + (align - rem) }
+}
+
+priv fn is_pow2_u32(v: u32) -> bool { v != 0u32 && (v & (v - 1u32)) == 0u32 }
+
+/// Reads the PE32+ subsystem word (`2 == WINDOWS_SUBSYSTEM_GUI`).
+pub fn pe_subsystem(program: [u8]) -> Option<u16> {
+    let pe = pe_u32(program, 60u64)?.to_u64()
+    pe_u16(program, pe + 24u64 + 68u64)
+}
+
+priv struct PeHeader {
+    optional: u64
+    table: u64
+    sections: u64
+    section_align: u32
+    file_align: u32
+}
+
+priv fn read_pe_header(data: [u8]) -> Result<PeHeader, EngineFault> {
+    let bad = || -> EngineFault { EngineFault.new("invalid_player", "the Windows player has a damaged header") }
+    if data.len() < 64u64 || data[0u64] != 77u8 || data[1u64] != 90u8 { return .Err(bad()) }
+    let .Some(pe32) = pe_u32(data, 60u64) else { return .Err(bad()) }
+    let pe = pe32.to_u64()
+    if pe + 24u64 > data.len() { return .Err(bad()) }
+    if data[pe] != 80u8 || data[pe + 1u64] != 69u8 || data[pe + 2u64] != 0u8 || data[pe + 3u64] != 0u8 {
+        return .Err(bad())
+    }
+    let optional = pe + 24u64
+    let .Some(opt_sz) = pe_u16(data, pe + 20u64) else { return .Err(bad()) }
+    let .Some(sections) = pe_u16(data, pe + 6u64) else { return .Err(bad()) }
+    let .Some(opt_magic) = pe_u16(data, optional) else { return .Err(bad()) }
+    let .Some(sec_align) = pe_u32(data, optional + 32u64) else { return .Err(bad()) }
+    let .Some(file_align) = pe_u32(data, optional + 36u64) else { return .Err(bad()) }
+    let .Some(dirs) = pe_u32(data, optional + 108u64) else { return .Err(bad()) }
+    let table = optional + opt_sz.to_u64()
+    if opt_magic != 0x020bu16 || dirs != 16u32 || sections == 0u16
+        || table + 40u64 * sections.to_u64() > data.len()
+        || !is_pow2_u32(sec_align) || !is_pow2_u32(file_align)
+    {
+        return .Err(bad())
+    }
+    .Ok(PeHeader {
+        optional
+        table
+        sections: sections.to_u64()
+        section_align: sec_align
+        file_align
+    })
+}
+
+priv fn pe_directory(hdr: PeHeader, data: [u8], index: u64) -> (u32, u32) {
+    let at = hdr.optional + 112u64 + 8u64 * index
+    (pe_u32(data, at) ?? 0u32, pe_u32(data, at + 4u64) ?? 0u32)
+}
+
+/// Returns whether a Windows PE32+ executable carries an Authenticode certificate table.
+pub fn pe_is_signed(program: [u8]) -> bool {
+    match read_pe_header(program) {
+        .Ok(h) => {
+            let (addr, sz) = pe_directory(h, program, PE_DIR_CERTIFICATES)
+            addr != 0u32 || sz != 0u32
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn pe_mapped_slice(hdr: PeHeader, data: [u8], rva: u32) -> Option<(u64, u64)> {
+    for i in 0u64..hdr.sections {
+        let at = hdr.table + 40u64 * i
+        let start = pe_u32(data, at + 12u64)?
+        let size = pe_u32(data, at + 16u64)?
+        let from = pe_u32(data, at + 20u64)?
+        if rva >= start && (rva - start) < size {
+            let off = from.to_u64() + (rva - start).to_u64()
+            let end = from.to_u64() + size.to_u64()
+            if end <= data.len() { return .Some((off, end)) }
+        }
+    }
+    .None
+}
+
+priv fn pe_read_cstr_lower(hdr: PeHeader, data: [u8], rva: u32) -> Option<str> {
+    let (off, end) = pe_mapped_slice(hdr, data, rva)?
+    let limit = if off + 260u64 < end { off + 260u64 } else { end }
+    let pos = off
+    while pos < limit && data[pos] != 0u8 { pos += 1u64 }
+    if pos == off || pos >= limit { return .None }
+    .Some(ascii_lower(std.text.from_utf8_lossy(data[off..pos])))
+}
+
+/// Reads standard and delay-load PE32+ imported DLL names (lowercase, sorted, deduplicated).
+/// Minimal header-only synthetic binaries with zero sections return an empty list.
+priv fn pe_imported_dlls(data: [u8]) -> Result<Vec<str>, EngineFault> {
+    let hdr = match read_pe_header(data) {
+        .Ok(h) => h
+        .Err(f) => {
+            if data.len() >= 64u64 {
+                if pe_u32(data, 60u64) is .Some(pe32) {
+                    if pe_u16(data, pe32.to_u64() + 6u64) == .Some(0u16) {
+                        return .Ok(Vec.new<str>())
+                    }
+                }
+            }
+            return .Err(f)
+        }
+    }
+    let seen = pe_codec.SortedMap.new<bool>()
+    let (imp_rva, imp_sz) = pe_directory(hdr, data, PE_DIR_IMPORTS)
+    if imp_rva != 0u32 && imp_sz != 0u32 {
+        let .Some((base, end)) = pe_mapped_slice(hdr, data, imp_rva) else {
+            return .Err(EngineFault.new("invalid_player", "the Windows binary has an unmapped import table"))
+        }
+        let max_end = base + imp_sz.to_u64()
+        let limit = if max_end > base && max_end < end { max_end } else { end }
+        let pos = base
+        while pos + 20u64 <= limit {
+            let w0 = pe_u32(data, pos) ?? 0u32
+            let w1 = pe_u32(data, pos + 4u64) ?? 0u32
+            let w2 = pe_u32(data, pos + 8u64) ?? 0u32
+            let name_rva = pe_u32(data, pos + 12u64) ?? 0u32
+            let w4 = pe_u32(data, pos + 16u64) ?? 0u32
+            if w0 == 0u32 && w1 == 0u32 && w2 == 0u32 && name_rva == 0u32 && w4 == 0u32 { break }
+            if name_rva != 0u32 {
+                let .Some(dll) = pe_read_cstr_lower(hdr, data, name_rva) else {
+                    return .Err(EngineFault.new("invalid_player", "the Windows binary has an unmapped import name"))
+                }
+                let _ = seen.insert(dll, true)
+            }
+            pos += 20u64
+        }
+    }
+    let (dimp_rva, dimp_sz) = pe_directory(hdr, data, PE_DIR_DELAY_IMPORTS)
+    if dimp_rva != 0u32 && dimp_sz != 0u32 {
+        let .Some((base, end)) = pe_mapped_slice(hdr, data, dimp_rva) else {
+            return .Err(EngineFault.new("invalid_player", "the Windows binary has an unmapped delay-import table"))
+        }
+        let max_end = base + dimp_sz.to_u64()
+        let limit = if max_end > base && max_end < end { max_end } else { end }
+        let pos = base
+        while pos + 32u64 <= limit {
+            let attrs = pe_u32(data, pos) ?? 0u32
+            let name_rva = pe_u32(data, pos + 4u64) ?? 0u32
+            if name_rva == 0u32 { break }
+            if (attrs & 1u32) != 0u32 {
+                let .Some(dll) = pe_read_cstr_lower(hdr, data, name_rva) else {
+                    return .Err(EngineFault.new("invalid_player", "the Windows binary has an unmapped delay-import name"))
+                }
+                let _ = seen.insert(dll, true)
+            }
+            pos += 32u64
+        }
+    }
+    .Ok(seen.keys_cloned())
+}
+
+/// Official Microsoft Visual C++ 14.x non-debug redistributable CRT DLLs eligible for app-local staging.
+priv fn is_approved_vc_runtime_dll(lower: str) -> bool {
+    lower == "concrt140.dll"
+        || lower == "msvcp140.dll"
+        || lower == "msvcp140_1.dll"
+        || lower == "msvcp140_2.dll"
+        || lower == "msvcp140_atomic_wait.dll"
+        || lower == "msvcp140_codecvt_ids.dll"
+        || lower == "vcruntime140.dll"
+        || lower == "vcruntime140_1.dll"
+        || lower == "vcruntime140_threads.dll"
+}
+
+priv fn is_vc_runtime_family(lower: str) -> bool {
+    lower.starts_with("msvcp")
+        || lower.starts_with("vcruntime")
+        || lower.starts_with("concrt")
+        || lower.starts_with("vccorlib")
+        || lower.starts_with("ucrtbased")
+}
+
+/// Resource ID: either a UTF-16 string name (sorts before numeric IDs) or a 32-bit integer ID.
+priv struct PeResId {
+    is_name: bool
+    name_u16: Vec<u16>
+    number: u32
+}
+
+fn PeResId.num(n: u32) -> PeResId {
+    PeResId { is_name: false, name_u16: Vec.new<u16>(), number: n }
+}
+
+fn PeResId.clone_id(id: PeResId) -> PeResId {
+    let v = Vec.with_capacity<u16>(id.name_u16.len())
+    for i in 0u64..id.name_u16.len() { v.push(id.name_u16[i]) }
+    PeResId { is_name: id.is_name, name_u16: move v, number: id.number }
+}
+
+priv fn pe_res_id_cmp(a: PeResId, b: PeResId) -> i32 {
+    if a.is_name && !b.is_name { return -1i32 }
+    if !a.is_name && b.is_name { return 1i32 }
+    if !a.is_name {
+        if a.number < b.number { return -1i32 }
+        if a.number > b.number { return 1i32 }
+        return 0i32
+    }
+    let n = if a.name_u16.len() < b.name_u16.len() { a.name_u16.len() } else { b.name_u16.len() }
+    for i in 0u64..n {
+        if a.name_u16[i] < b.name_u16[i] { return -1i32 }
+        if a.name_u16[i] > b.name_u16[i] { return 1i32 }
+    }
+    if a.name_u16.len() < b.name_u16.len() { -1i32 } else if a.name_u16.len() > b.name_u16.len() { 1i32 } else { 0i32 }
+}

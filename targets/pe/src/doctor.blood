@@ -1,0 +1,283 @@
+/// Tells whether a checkout is fresh and what it lacks.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Checkout Source Freshness Scanner & `pe doctor`
+// ---------------------------------------------------------------------------
+
+/// What the dates say about the engine. The players are compared by the marks of their sources.
+pub struct FreshnessReport {
+    pub binary_stale: bool
+    pub newest_source: Option<str>
+    pub action: Option<str>
+}
+
+priv fn is_tracked_source_name(name: str) -> bool {
+    // No program holds the tests, so an edit there leaves it current
+    if name.ends_with("_tests.blood") { return false }
+    name == "package.blood"
+        || name == "workspace.blood"
+        || name.ends_with(".blood")
+        || name.ends_with(".venom")
+        || name.ends_with(".wgsl")
+        || name.ends_with(".c")
+        || name.ends_with(".h")
+}
+
+priv fn scan_newest_mtime(
+    root: str,
+    rel_dir: str,
+    mut best_ns: i64,
+    mut best_rel: Option<str>,
+    depth: u32,
+) needs { std.sys.Fs } {
+    if depth > 8u32 { return }
+    let full = if rel_dir.len() == 0u64 { root.clone() } else { "${root}/${rel_dir}" }
+    let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if ent.name.starts_with(".") || ent.name == "tests" || ent.name == "target" || ent.name == "dist" || ent.name == "node_modules" {
+            continue
+        }
+        let child_rel = if rel_dir.len() == 0u64 { ent.name.clone() } else { "${rel_dir}/${ent.name}" }
+        let child_full = "${root}/${child_rel}"
+        if ent.kind is .Dir {
+            scan_newest_mtime(root, child_rel, mut best_ns, mut best_rel, depth + 1u32)
+        } else if ent.kind is .File && is_tracked_source_name(ent.name) {
+            if (try std.sys.Fs.stat(child_full)) is .Ok(st) {
+                if st.modified.ns > best_ns {
+                    best_ns = st.modified.ns
+                    best_rel = .Some(child_rel)
+                }
+            }
+        }
+    }
+}
+
+pub fn check_checkout_freshness(home: str, binary_path: str) -> FreshnessReport needs { std.sys.Fs } {
+    let best_ns: i64 = 0i64
+    let best_rel: Option<str> = .None
+    let dirs: [str; 4] = ["packages", "plugins", "ffi", "targets"]
+    for i in 0u64..4u64 {
+        scan_newest_mtime(home, dirs[i], mut best_ns, mut best_rel, 0u32)
+    }
+
+    let bin_ns: i64 = match (try std.sys.Fs.stat(binary_path)) {
+        .Ok(st) => st.modified.ns
+        .Err(_) => 0i64
+    }
+
+    let binary_stale = bin_ns > 0i64 && best_ns > bin_ns
+    let action: Option<str> = if binary_stale { .Some("Run ./scripts/build.sh") } else { .None }
+    FreshnessReport {
+        binary_stale
+        newest_source: move best_rel
+        action: move action
+    }
+}
+
+/// Runs `pe doctor` returning `(json_output, ok_exit)`.
+/// In `mode == "distribution"`:
+/// - Does NOT require `~/.blood/toolchains/venom-v15` (`venom_ready && store_ready`) for `ready: true`.
+/// - Returns `ok_exit == false` when `inventory.verified == false` so CLI exits non-zero!
+/// - Emits `active`, `previous`, and `dispatcher` (`version`, `runtime`, `sha256`,
+///   `bootstrapVersion`, `bootstrapSha256`, `bootstrapMatchesReceipt`) when invoked via managed launcher.
+pub fn run_doctor_with_status(
+    home: str,
+    exe_path: str,
+    reg_summary: PluginRegistrationSummary,
+    catalog: str = "",
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs } {
+    let packaged = std.sys.Fs.exists("${home}/${DISTRIBUTION_MANIFEST}") catch { std.sys.IoError { .. } => false }
+    let sdk_mode = std.sys.Fs.exists("${home}/sdk.json") catch { std.sys.IoError { .. } => false }
+    let mode = if packaged { "distribution" } else if sdk_mode { "sdk" } else { "checkout" }
+
+    let skill_path = "${home}/skills/psychoengine/SKILL.md"
+    let skill_ok = std.sys.Fs.exists(skill_path) catch { std.sys.IoError { .. } => false }
+    if !skill_ok && !packaged {
+        let alt1 = "${home}/.agents/skills/psychoengine/SKILL.md"
+        if (std.sys.Fs.exists(alt1) catch { std.sys.IoError { .. } => false }) {
+            skill_path = alt1
+            skill_ok = true
+        } else {
+            let alt2 = "${home}/packages/engine/skills/psychoengine/SKILL.md"
+            if (std.sys.Fs.exists(alt2) catch { std.sys.IoError { .. } => false }) {
+                skill_path = alt2
+                skill_ok = true
+            }
+        }
+    }
+
+    let (venom_bin, std_store) = pe_script.venom_toolchain()
+    let venom_ready = std.sys.Fs.exists(venom_bin) catch { std.sys.IoError { .. } => false }
+    let store_ready = std.sys.Fs.exists(std_store) catch { std.sys.IoError { .. } => false }
+
+    let player_wasm = "${home}/target/client/player_bg.wasm"
+    let player_js = "${home}/target/client/player.js"
+    let web_rt = "${home}/web/runtime.mjs"
+    let player_web_src = "${home}/targets/player-web/package.blood"
+    let player_ready = if packaged {
+        (std.sys.Fs.exists(player_wasm) catch { _ => false })
+            && (std.sys.Fs.exists(player_js) catch { _ => false })
+            && (std.sys.Fs.exists(web_rt) catch { _ => false })
+    } else {
+        (std.sys.Fs.exists(player_wasm) catch { _ => false })
+            || (std.sys.Fs.exists(player_web_src) catch { _ => false })
+    }
+
+    let pin_opt: Option<str> = match find_project_root(.None) {
+        .Some(pdir) => match read_pin_file(pdir) { .Ok(v) => v, .Err(_) => .None }
+        .None => match read_pin_file(home) { .Ok(v) => v, .Err(_) => .None }
+    }
+
+    let inventory_ok = true
+    let inv_json = if packaged {
+        match verify_distribution_dir(home, engine.ENGINE_VERSION) {
+            .Ok(j) => j
+            .Err(f) => {
+                inventory_ok = false
+                "{\"verified\":false,\"error\":${encode_str_json(f.message)}}"
+            }
+        }
+    } else {
+        "null"
+    }
+
+    let is_ready = if mode == "distribution" {
+        inventory_ok && skill_ok && reg_summary.collisions == 0u64
+    } else {
+        venom_ready && store_ready && reg_summary.collisions == 0u64
+    }
+
+    let jb = engine.JsonOut.with_capacity(1536u64)
+    jb.push_raw("{\"name\":\"PsychoEngine\",\"version\":")
+    jb.push_str(engine.ENGINE_VERSION)
+    jb.push_raw(",\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"dispatcherProtocol\":")
+    jb.push_u64(DISPATCHER_PROTOCOL.to_u64())
+    jb.push_raw(",\"schema\":")
+    if catalog.is_empty() { jb.push_str(engine.registry_schema_digest()) } else { jb.push_str(catalog) }
+    jb.push_raw(",\"mode\":")
+    jb.push_str(mode)
+    jb.push_raw(",\"home\":")
+    jb.push_str(home)
+    jb.push_raw(",\"executable\":")
+    jb.push_str(exe_path)
+    jb.push_raw(",\"inventory\":")
+    jb.push_raw(inv_json)
+    jb.push_raw(",\"plugins\":{\"compiled\":")
+    jb.push_u64(COMPILED_PLUGIN_COUNT)
+    jb.push_raw(",\"active\":")
+    jb.push_u64(reg_summary.total_plugins)
+    jb.push_raw(",\"commands\":")
+    jb.push_u64(reg_summary.total_commands)
+    jb.push_raw(",\"schemas\":")
+    jb.push_u64(reg_summary.total_schemas)
+    jb.push_raw(",\"collisions\":")
+    jb.push_u64(reg_summary.collisions)
+    jb.push_raw(",\"reservedSlots\":[]}")
+    jb.push_raw(",\"venomToolchain\":{\"compiler\":")
+    jb.push_str(venom_bin)
+    jb.push_raw(",\"compilerReady\":")
+    jb.push_bool(venom_ready)
+    jb.push_raw(",\"stdStore\":")
+    jb.push_str(std_store)
+    jb.push_raw(",\"stdStoreReady\":")
+    jb.push_bool(store_ready)
+    jb.push_raw(",\"scripting\":\"Venom (pe-script cdylib + --fuel)\"}")
+    jb.push_raw(",\"player\":{\"ready\":")
+    jb.push_bool(player_ready)
+    jb.push_raw(",\"wasm\":")
+    jb.push_str(player_wasm)
+    jb.push_raw("},\"skill\":")
+    jb.push_str(skill_path)
+    jb.push_raw(",\"skillReady\":")
+    jb.push_bool(skill_ok)
+    if pin_opt is .Some(pv) {
+        jb.push_raw(",\"projectPin\":")
+        jb.push_str(pv)
+    }
+    if mode == "checkout" {
+        let fresh = check_checkout_freshness(home, exe_path)
+        jb.push_raw(",\"checkout\":{\"binaryStale\":")
+        jb.push_bool(fresh.binary_stale)
+        // Both players by their marks and not by their dates. A browser player that is missing has to
+        // be built too.
+        let player_stale = !is_regular_file(player_wasm) || engine.is_outdated_web_player(player_wasm)
+        jb.push_raw(",\"playerStale\":")
+        jb.push_bool(player_stale)
+        if player_stale { jb.push_raw(",\"playerAction\":\"Run ${engine.web_build(false)}\"") }
+        let native_stale = match engine.discover_native_player_bin(home) {
+            .Some(found) => engine.is_outdated_player(found)
+            .None => false
+        }
+        jb.push_raw(",\"nativePlayerStale\":")
+        jb.push_bool(native_stale)
+        if native_stale { jb.push_raw(",\"nativePlayerAction\":\"Run ./scripts/native.sh\"") }
+        if fresh.newest_source is .Some(ns) {
+            jb.push_raw(",\"newestSource\":")
+            jb.push_str(ns)
+        }
+        if fresh.action is .Some(act) {
+            jb.push_raw(",\"action\":")
+            jb.push_str(act)
+        }
+        jb.push_byte(125u8)
+    }
+    if std.sys.Env.var("PSYCHOENGINE_HOME") is .Some(prefix) && !prefix.is_empty() && is_regular_file("${prefix}/active") {
+        if read_active_record(prefix) is .Ok(rec) {
+            jb.push_raw(",\"active\":")
+            jb.push_str(rec.current)
+            jb.push_raw(",\"previous\":")
+            match rec.previous { .Some(pr) => jb.push_str(pr), .None => jb.push_raw("null") }
+            if std.sys.Env.var("PSYCHOENGINE_BOOTSTRAP") is .Some(bootstrap) && std.sys.Env.var("PSYCHOENGINE_DISPATCH") is .Some(selector) {
+                let launcher = "${prefix}/bin/${pe_exe_name()}"
+                let b_sha = match file_sha256(launcher) { .Ok(s) => s, .Err(_) => "" }
+                let matches_receipt = match read_small_file("${prefix}/bootstrap.sha256") {
+                    .Ok(r) => r.trim() == b_sha && !b_sha.is_empty()
+                    .Err(_) => false
+                }
+                let disp_sha_opt: Option<str> = match std.sys.Env.var("PSYCHOENGINE_DISPATCH_SHA256") {
+                    .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                    .None => match file_sha256("${prefix}/versions/${selector}/bin/${pe_exe_name()}") {
+                        .Ok(s) => .Some(s)
+                        .Err(_) => .None
+                    }
+                }
+                jb.push_raw(",\"dispatcher\":{\"bootstrapVersion\":")
+                jb.push_str(bootstrap)
+                jb.push_raw(",\"bootstrapSha256\":")
+                jb.push_str(b_sha)
+                jb.push_raw(",\"bootstrapMatchesReceipt\":")
+                jb.push_bool(matches_receipt)
+                jb.push_raw(",\"version\":")
+                jb.push_str(selector)
+                jb.push_raw(",\"runtime\":")
+                jb.push_str(engine.ENGINE_VERSION)
+                jb.push_raw(",\"sha256\":")
+                match disp_sha_opt { .Some(ds) => jb.push_str(ds), .None => jb.push_raw("null") }
+                jb.push_byte(125u8)
+            } else if packaged
+                && is_regular_file("${home}/${DISPATCHER_FILE}")
+                && std.sys.Env.var("PSYCHOENGINE_SELECTED") == .Some(engine.ENGINE_VERSION)
+                && !(std.sys.Fs.exists("${prefix}/bootstrap.sha256") catch { _ => false })
+            {
+                jb.push_raw(",\"dispatcher\":{\"runtime\":")
+                jb.push_str(engine.ENGINE_VERSION)
+                jb.push_raw(",\"adoptionRequired\":true,\"action\":\"Run the current verified release installer directly once\"}")
+            }
+        }
+    }
+    jb.push_raw(",\"mcp\":{\"name\":\"psychoengine\",\"command\":\"pe\",\"args\":[\"mcp\"]}")
+    jb.push_raw(",\"ready\":")
+    jb.push_bool(is_ready)
+    jb.push_byte(125u8)
+    (jb.into_str(), !packaged || inventory_ok)
+}
+
+priv fn encode_str_json(s: str) -> str {
+    let jb = engine.JsonOut.with_capacity(s.len() + 8u64)
+    jb.push_str(s)
+    jb.into_str()
+}

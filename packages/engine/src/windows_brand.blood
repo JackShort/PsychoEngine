@@ -1,0 +1,562 @@
+/// Writes the icon, the version and the manifest into a Windows program.
+namespace engine
+
+priv struct PeResLeaf {
+    kind: PeResId
+    name: PeResId
+    lang: u32
+    data: Vec<u8>
+}
+
+priv fn pe_leaf_cmp(a: PeResLeaf, b: PeResLeaf) -> i32 {
+    let c1 = pe_res_id_cmp(a.kind, b.kind)
+    if c1 != 0i32 { return c1 }
+    let c2 = pe_res_id_cmp(a.name, b.name)
+    if c2 != 0i32 { return c2 }
+    if a.lang < b.lang { -1i32 } else if a.lang > b.lang { 1i32 } else { 0i32 }
+}
+
+priv fn read_pe_dir_entries(base: [u8], at: u64) -> Option<Vec<(PeResId, u32)>> {
+    let n_named = pe_u16(base, at + 12u64)?.to_u64()
+    let n_id = pe_u16(base, at + 14u64)?.to_u64()
+    let count = n_named + n_id
+    let out = Vec.with_capacity<(PeResId, u32)>(count)
+    for i in 0u64..count {
+        let raw_id = pe_u32(base, at + 16u64 + 8u64 * i)?
+        let to = pe_u32(base, at + 20u64 + 8u64 * i)?
+        let id = if (raw_id >> 31u32) == 1u32 {
+            let from = (raw_id & 0x7fff_ffffu32).to_u64()
+            let len = pe_u16(base, from)?.to_u64()
+            let chars = Vec.with_capacity<u16>(len)
+            for k in 0u64..len { chars.push(pe_u16(base, from + 2u64 + 2u64 * k)?) }
+            PeResId { is_name: true, name_u16: move chars, number: 0u32 }
+        } else {
+            PeResId.num(raw_id)
+        }
+        out.push((move id, to))
+    }
+    .Some(move out)
+}
+
+priv fn read_existing_pe_resources(hdr: PeHeader, data: [u8]) -> Result<Vec<PeResLeaf>, EngineFault> {
+    let (addr, sz) = pe_directory(hdr, data, PE_DIR_RESOURCES)
+    if addr == 0u32 || sz == 0u32 { return .Ok(Vec.new<PeResLeaf>()) }
+    let bad = || -> EngineFault { EngineFault.new("invalid_player", "the Windows player's resources are damaged") }
+    let .Some((base_off, base_end)) = pe_mapped_slice(hdr, data, addr) else { return .Err(bad()) }
+    let base = data[base_off..base_end]
+    let .Some(kinds) = read_pe_dir_entries(base, 0u64) else { return .Err(bad()) }
+    let leaves = Vec.new<PeResLeaf>()
+    for ki in 0u64..kinds.len() {
+        let (kind_id, kind_to) = kinds[ki]
+        if (kind_to >> 31u32) != 1u32 { return .Err(bad()) }
+        let .Some(names) = read_pe_dir_entries(base, (kind_to & 0x7fff_ffffu32).to_u64()) else { return .Err(bad()) }
+        for ni in 0u64..names.len() {
+            let (name_id, name_to) = names[ni]
+            if (name_to >> 31u32) != 1u32 { return .Err(bad()) }
+            let .Some(langs) = read_pe_dir_entries(base, (name_to & 0x7fff_ffffu32).to_u64()) else { return .Err(bad()) }
+            for li in 0u64..langs.len() {
+                let (lang_id, leaf_to) = langs[li]
+                if lang_id.is_name { return .Err(bad()) }
+                let loff = leaf_to.to_u64()
+                let .Some(item_rva) = pe_u32(base, loff) else { return .Err(bad()) }
+                let .Some(item_sz) = pe_u32(base, loff + 4u64) else { return .Err(bad()) }
+                let .Some((ioff, iend)) = pe_mapped_slice(hdr, data, item_rva) else { return .Err(bad()) }
+                if ioff + item_sz.to_u64() > iend { return .Err(bad()) }
+                let copy = Vec.with_capacity<u8>(item_sz.to_u64())
+                copy.push_bytes(data[ioff..(ioff + item_sz.to_u64())])
+                leaves.push(PeResLeaf {
+                    kind: kind_id.clone_id()
+                    name: name_id.clone_id()
+                    lang: lang_id.number
+                    data: move copy
+                })
+            }
+        }
+    }
+    .Ok(move leaves)
+}
+
+/// Encodes a sorted list of PE resource leaves into a 3-level `.rsrc` section body relocated to `address`.
+priv fn encode_pe_rsrc_section(mut leaves: Vec<PeResLeaf>, address: u32) -> Vec<u8> {
+    // Insertion sort leaves by (kind, name, lang)
+    let n = leaves.len()
+    let si: u64 = 1u64
+    while si < n {
+        let sj = si
+        while sj > 0u64 && pe_leaf_cmp(leaves[sj - 1u64], leaves[sj]) > 0i32 {
+            leaves.swap(sj - 1u64, sj)
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+
+    // Group leaves into (kind -> names -> langs) index ranges
+    let kind_starts = Vec.new<u64>()
+    let kind_ends = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n && pe_res_id_cmp(leaves[i].kind, leaves[j].kind) == 0i32 { j += 1u64 }
+        kind_starts.push(i); kind_ends.push(j)
+        i = j
+    }
+
+    // For each kind, group into distinct names
+    let name_starts = Vec.new<u64>()
+    let name_ends = Vec.new<u64>()
+    let kind_name_counts = Vec.new<u64>()
+    for ki in 0u64..kind_starts.len() {
+        let ks = kind_starts[ki]
+        let ke = kind_ends[ki]
+        let nc: u64 = 0u64
+        let p = ks
+        while p < ke {
+            let q = p + 1u64
+            while q < ke && pe_res_id_cmp(leaves[p].name, leaves[q].name) == 0i32 { q += 1u64 }
+            name_starts.push(p); name_ends.push(q)
+            nc += 1u64
+            p = q
+        }
+        kind_name_counts.push(nc)
+    }
+
+    let row = |cnt: u64| -> u64 { 16u64 + 8u64 * cnt }
+    let second = row(kind_starts.len())
+    let third = second
+    for ki in 0u64..kind_name_counts.len() { third += row(kind_name_counts[ki]) }
+    let entries_off = third
+    for ni in 0u64..name_starts.len() { entries_off += row(name_ends[ni] - name_starts[ni]) }
+    let strings_off = entries_off + 16u64 * n
+
+    let text = Vec.new<u8>()
+    let out = Vec.with_capacity<u8>(strings_off + 256u64)
+
+    // Level 1 directory (types)
+    let named_kinds: u64 = 0u64
+    for ki in 0u64..kind_starts.len() { if leaves[kind_starts[ki]].kind.is_name { named_kinds += 1u64 } }
+    for _ in 0u64..12u64 { out.push(0u8) }
+    pe_put_u16(mut out, named_kinds.to_u16())
+    pe_put_u16(mut out, (kind_starts.len() - named_kinds).to_u16())
+    let cur_l2 = second
+    for ki in 0u64..kind_starts.len() {
+        let id = leaves[kind_starts[ki]].kind
+        let id_word: u32 = if id.is_name {
+            let at = strings_off + text.len()
+            pe_put_u16(mut text, id.name_u16.len().to_u16())
+            for ci in 0u64..id.name_u16.len() { pe_put_u16(mut text, id.name_u16[ci]) }
+            at.to_u32() | 0x8000_0000u32
+        } else {
+            id.number
+        }
+        pe_put_u32(mut out, id_word)
+        pe_put_u32(mut out, cur_l2.to_u32() | 0x8000_0000u32)
+        cur_l2 += row(kind_name_counts[ki])
+    }
+
+    // Level 2 directories (names per type)
+    let cur_l3 = third
+    let name_idx: u64 = 0u64
+    for ki in 0u64..kind_name_counts.len() {
+        let nc = kind_name_counts[ki]
+        let named_n: u64 = 0u64
+        for offset in 0u64..nc {
+            if leaves[name_starts[name_idx + offset]].name.is_name { named_n += 1u64 }
+        }
+        for _ in 0u64..12u64 { out.push(0u8) }
+        pe_put_u16(mut out, named_n.to_u16())
+        pe_put_u16(mut out, (nc - named_n).to_u16())
+        for offset in 0u64..nc {
+            let ni = name_idx + offset
+            let id = leaves[name_starts[ni]].name
+            let id_word: u32 = if id.is_name {
+                let at = strings_off + text.len()
+                pe_put_u16(mut text, id.name_u16.len().to_u16())
+                for ci in 0u64..id.name_u16.len() { pe_put_u16(mut text, id.name_u16[ci]) }
+                at.to_u32() | 0x8000_0000u32
+            } else {
+                id.number
+            }
+            pe_put_u32(mut out, id_word)
+            pe_put_u32(mut out, cur_l3.to_u32() | 0x8000_0000u32)
+            cur_l3 += row(name_ends[ni] - name_starts[ni])
+        }
+        name_idx += nc
+    }
+
+    // Level 3 directories (languages per name)
+    let cur_leaf = entries_off
+    for ni in 0u64..name_starts.len() {
+        let ls = name_starts[ni]
+        let le = name_ends[ni]
+        let lc = le - ls
+        for _ in 0u64..12u64 { out.push(0u8) }
+        pe_put_u16(mut out, 0u16)
+        pe_put_u16(mut out, lc.to_u16())
+        for li in ls..le {
+            pe_put_u32(mut out, leaves[li].lang)
+            pe_put_u32(mut out, cur_leaf.to_u32())
+            cur_leaf += 16u64
+        }
+    }
+
+    // Data entry descriptors
+    let data_off = ((strings_off + text.len() + 7u64) / 8u64) * 8u64
+    for li in 0u64..n {
+        let len = leaves[li].data.len()
+        pe_put_u32(mut out, address + data_off.to_u32())
+        pe_put_u32(mut out, len.to_u32())
+        pe_put_u32(mut out, 0u32)
+        pe_put_u32(mut out, 0u32)
+        data_off = ((data_off + len + 7u64) / 8u64) * 8u64
+    }
+
+    // UTF-16 string names then 8-byte-aligned leaf payloads
+    out.push_bytes(text.view_of())
+    for li in 0u64..n {
+        pe_pad(mut out, 8u64)
+        out.push_bytes(leaves[li].data.view_of())
+    }
+    out
+}
+
+/// Encodes a UTF-8 string into null-terminated UTF-16LE bytes (skipping NULs, full BMP + surrogate pairs).
+priv fn utf8_to_utf16le_nul(text: str) -> Vec<u8> {
+    let b: [u8] = text
+    let out = Vec.with_capacity<u8>(b.len() * 2u64 + 2u64)
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n {
+        let c0 = b[i]
+        let cp: u32 = 0u32
+        if c0 < 0x80u8 {
+            cp = c0.to_u32()
+            i += 1u64
+        } else if (c0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            cp = ((c0 & 0x1Fu8).to_u32() << 6u32) | (b[i + 1u64] & 0x3Fu8).to_u32()
+            i += 2u64
+        } else if (c0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            cp = ((c0 & 0x0Fu8).to_u32() << 12u32) | ((b[i + 1u64] & 0x3Fu8).to_u32() << 6u32) | (b[i + 2u64] & 0x3Fu8).to_u32()
+            i += 3u64
+        } else if (c0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            cp = ((c0 & 0x07u8).to_u32() << 18u32) | ((b[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+                | ((b[i + 2u64] & 0x3Fu8).to_u32() << 6u32) | (b[i + 3u64] & 0x3Fu8).to_u32()
+            i += 4u64
+        } else {
+            cp = 0xFFFDu32
+            i += 1u64
+        }
+        if cp == 0u32 { continue }
+        if cp <= 0xFFFFu32 {
+            pe_put_u16(mut out, cp.to_u16())
+        } else {
+            let u = cp - 0x10000u32
+            pe_put_u16(mut out, (0xD800u32 + (u >> 10u32)).to_u16())
+            pe_put_u16(mut out, (0xDC00u32 + (u & 0x3FFu32)).to_u16())
+        }
+    }
+    pe_put_u16(mut out, 0u16)
+    out
+}
+
+priv fn pe_ver_block(key: str, value: [u8], is_text: bool, children: [Vec<u8>]) -> Vec<u8> {
+    let val_len: u16 = if is_text { (value.len() / 2u64).to_u16() } else { value.len().to_u16() }
+    let out = Vec.with_capacity<u8>(64u64)
+    pe_put_u16(mut out, 0u16)
+    pe_put_u16(mut out, val_len)
+    pe_put_u16(mut out, if is_text { 1u16 } else { 0u16 })
+    let wk = utf8_to_utf16le_nul(key)
+    out.push_bytes(wk.view_of())
+    pe_pad(mut out, 4u64)
+    out.push_bytes(value)
+    for i in 0u64..children.len() {
+        pe_pad(mut out, 4u64)
+        out.push_bytes(children[i].view_of())
+    }
+    pe_set_u16(mut out, 0u64, out.len().to_u16())
+    out
+}
+
+priv fn build_win_icon_bitmap(img: art.RgbaImage) -> Vec<u8> {
+    let w = img.width
+    let h = img.height
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let mask_stride = ((w64 + 31u64) / 32u64) * 4u64
+    let out = Vec.with_capacity<u8>(40u64 + w64 * h64 * 4u64 + mask_stride * h64)
+    pe_put_u32(mut out, 40u32)
+    pe_put_u32(mut out, w)
+    pe_put_u32(mut out, h * 2u32)
+    pe_put_u32(mut out, 1u32 | (32u32 << 16u32))
+    for _ in 0u64..6u64 { pe_put_u32(mut out, 0u32) }
+    // Bottom-up BGRA color rows
+    let ry = h64
+    while ry > 0u64 {
+        ry -= 1u64
+        for x in 0u64..w64 {
+            let off = (ry * w64 + x) * 4u64
+            out.push(img.rgba[off + 2u64])
+            out.push(img.rgba[off + 1u64])
+            out.push(img.rgba[off])
+            out.push(img.rgba[off + 3u64])
+        }
+    }
+    // Bottom-up 1bpp AND mask
+    let my = h64
+    while my > 0u64 {
+        my -= 1u64
+        let bits = Vec.filled<u8>(mask_stride, 0u8)
+        for x in 0u64..w64 {
+            if img.rgba[(my * w64 + x) * 4u64 + 3u64] < 128u8 {
+                let idx = x / 8u64
+                let shift = (7u64 - (x % 8u64)).to_u8()
+                bits[idx] = bits[idx] | (1u8 << shift)
+            }
+        }
+        out.push_bytes(bits.view_of())
+    }
+    out
+}
+
+priv fn build_win_icon_group(source: art.RgbaImage) -> Result<(Vec<u8>, Vec<Vec<u8>>), EngineFault> {
+    let sides: [u32; 9] = [16u32, 20u32, 24u32, 32u32, 40u32, 48u32, 64u32, 128u32, 256u32]
+    let group = Vec.with_capacity<u8>(6u64 + 14u64 * 9u64)
+    group.push(0u8); group.push(0u8); group.push(1u8); group.push(0u8); group.push(9u8); group.push(0u8)
+    let images = Vec.with_capacity<Vec<u8>>(9u64)
+    for i in 0u64..9u64 {
+        let side = sides[i]
+        let resized = scale_rgba_premul(source, side)
+        let data = if side == 256u32 {
+            art.png_encode_rgba(resized.rgba.view_of(), resized.width, resized.height) catch {
+                e => return .Err(EngineFault.new("encode_failed", "Windows 256px PNG icon encode failed: ${e}"))
+            }
+        } else {
+            build_win_icon_bitmap(resized)
+        }
+        let s_byte: u8 = if side == 256u32 { 0u8 } else { side.to_u8() }
+        group.push(s_byte); group.push(s_byte); group.push(0u8); group.push(0u8)
+        group.push(1u8); group.push(0u8); group.push(32u8); group.push(0u8)
+        pe_put_u32(mut group, data.len().to_u32())
+        pe_put_u16(mut group, (i + 1u64).to_u16())
+        images.push(move data)
+    }
+    .Ok((move group, move images))
+}
+
+pub struct WindowsBrand {
+    pub name: str
+    pub executable: str
+    pub version: str
+    pub company: Option<str>
+    pub copyright: Option<str>
+    pub icon: art.RgbaImage
+}
+
+priv fn build_win_version_info(brand: WindowsBrand) -> Vec<u8> {
+    let nums: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    let num_head = match split_once_byte(brand.version, 45u8) { .Some((h, _)) => h, .None => brand.version.clone() }
+    let parts = num_head.split(".")
+    let idx: u64 = 0u64
+    for i in 0u64..parts.len() {
+        if idx >= 4u64 { break }
+        if parse_u16_decimal(parts[i]) is .Some(v) {
+            nums[idx] = v
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    let high = (nums[0u64].to_u32() << 16u32) | nums[1u64].to_u32()
+    let low = (nums[2u64].to_u32() << 16u32) | nums[3u64].to_u32()
+    let fixed = Vec.with_capacity<u8>(52u64)
+    let fvals: [u32; 13] = [
+        0xfeef_04bdu32, 0x0001_0000u32, high, low, high, low,
+        0x3fu32, 0u32, 0x0004_0004u32, 1u32, 0u32, 0u32, 0u32,
+    ]
+    for i in 0u64..13u64 { pe_put_u32(mut fixed, fvals[i]) }
+
+    let short_name = if brand.name.len() > 200u64 { brand.name[0u64..200u64].clone() } else { brand.name.clone() }
+    let empty_children: [Vec<u8>; 0] = []
+    let str_blocks = Vec.new<Vec<u8>>()
+    if brand.company is .Some(c) {
+        let w = utf8_to_utf16le_nul(c)
+        str_blocks.push(pe_ver_block("CompanyName", w.view_of(), true, empty_children))
+    }
+    let w_desc = utf8_to_utf16le_nul(short_name)
+    str_blocks.push(pe_ver_block("FileDescription", w_desc.view_of(), true, empty_children))
+    let w_fver = utf8_to_utf16le_nul(brand.version)
+    str_blocks.push(pe_ver_block("FileVersion", w_fver.view_of(), true, empty_children))
+    if brand.copyright is .Some(c) {
+        let w = utf8_to_utf16le_nul(c)
+        str_blocks.push(pe_ver_block("LegalCopyright", w.view_of(), true, empty_children))
+    }
+    let w_orig = utf8_to_utf16le_nul(brand.executable)
+    str_blocks.push(pe_ver_block("OriginalFilename", w_orig.view_of(), true, empty_children))
+    let w_prod = utf8_to_utf16le_nul(short_name)
+    str_blocks.push(pe_ver_block("ProductName", w_prod.view_of(), true, empty_children))
+    let w_pver = utf8_to_utf16le_nul(brand.version)
+    str_blocks.push(pe_ver_block("ProductVersion", w_pver.view_of(), true, empty_children))
+
+    let empty_val: [u8; 0] = []
+    let tbl = pe_ver_block("040904B0", empty_val, true, str_blocks.view_of())
+    let tbl_arr: [Vec<u8>; 1] = [move tbl]
+    let sfi = pe_ver_block("StringFileInfo", empty_val, true, tbl_arr)
+
+    let tr_val = Vec.with_capacity<u8>(4u64)
+    pe_put_u32(mut tr_val, 0x04b0_0409u32)
+    let tr = pe_ver_block("Translation", tr_val.view_of(), false, empty_children)
+    let tr_arr: [Vec<u8>; 1] = [move tr]
+    let vfi = pe_ver_block("VarFileInfo", empty_val, true, tr_arr)
+
+    let top_children: [Vec<u8>; 2] = [move sfi, move vfi]
+    pe_ver_block("VS_VERSION_INFO", fixed.view_of(), false, top_children)
+}
+
+priv fn ensure_segment_heap_manifest(raw: [u8]) -> Vec<u8> {
+    if bytes_contains_ascii(raw, ">SegmentHeap<") {
+        let out = Vec.with_capacity<u8>(raw.len())
+        out.push_bytes(raw)
+        return move out
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    let heap_tag = "<heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>"
+    if text.contains("</windowsSettings>") {
+        return std.bytes.of_str(text.replace("</windowsSettings>", "  ${heap_tag}\n    </windowsSettings>"))
+    }
+    if text.contains("</assembly>") {
+        let block = "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n    <windowsSettings>\n      ${heap_tag}\n    </windowsSettings>\n  </application>\n</assembly>"
+        return std.bytes.of_str(text.replace("</assembly>", block))
+    }
+    std.bytes.of_str(WINDOWS_PLAYER_MANIFEST_XML)
+}
+
+/// Appends a branded PE32+ `.rsrc` section containing 9 `RT_ICON`s (16..256px, 256 as PNG),
+/// `RT_GROUP_ICON`, UTF-16LE `VS_VERSION_INFO`, and `SegmentHeap` `RT_MANIFEST`, renaming any
+/// pre-existing `.rsrc` to `.oldrsrc` without touching code or data (`desktop/windows.rs::branded` 1:1).
+pub fn brand_windows_pe(player: [u8], brand: WindowsBrand) -> Result<Vec<u8>, EngineFault> {
+    let hdr = read_pe_header(player)?
+    let (cert_addr, cert_sz) = pe_directory(hdr, player, PE_DIR_CERTIFICATES)
+    if cert_addr != 0u32 || cert_sz != 0u32 {
+        return .Err(EngineFault.new("invalid_player", "the Windows player is signed, and adding the game's icon would break the signature. Use an unsigned player and sign the exported program"))
+    }
+    let existing = read_existing_pe_resources(hdr, player)?
+    let leaves = Vec.new<PeResLeaf>()
+    let has_manifest = false
+    for i in 0u64..existing.len() {
+        let lf = existing[i]
+        if !lf.kind.is_name && (lf.kind.number == PE_RT_ICON || lf.kind.number == PE_RT_GROUP_ICON || lf.kind.number == PE_RT_VERSION) {
+            continue
+        }
+        let is_manifest = !lf.kind.is_name && lf.kind.number == PE_RT_MANIFEST
+        if is_manifest { has_manifest = true }
+        let dcopy = if is_manifest {
+            ensure_segment_heap_manifest(lf.data.view_of())
+        } else {
+            let c = Vec.with_capacity<u8>(lf.data.len())
+            c.push_bytes(lf.data.view_of())
+            move c
+        }
+        leaves.push(PeResLeaf {
+            kind: lf.kind.clone_id()
+            name: lf.name.clone_id()
+            lang: lf.lang
+            data: move dcopy
+        })
+    }
+
+    let (group, images) = build_win_icon_group(brand.icon)?
+    for i in 0u64..images.len() {
+        let dcopy = Vec.with_capacity<u8>(images[i].len())
+        dcopy.push_bytes(images[i].view_of())
+        leaves.push(PeResLeaf {
+            kind: PeResId.num(PE_RT_ICON)
+            name: PeResId.num((i + 1u64).to_u32())
+            lang: PE_LANG_ENGLISH
+            data: move dcopy
+        })
+    }
+    leaves.push(PeResLeaf {
+        kind: PeResId.num(PE_RT_GROUP_ICON)
+        name: PeResId.num(1u32)
+        lang: PE_LANG_ENGLISH
+        data: move group
+    })
+    leaves.push(PeResLeaf {
+        kind: PeResId.num(PE_RT_VERSION)
+        name: PeResId.num(1u32)
+        lang: PE_LANG_ENGLISH
+        data: build_win_version_info(brand)
+    })
+    if !has_manifest {
+        leaves.push(PeResLeaf {
+            kind: PeResId.num(PE_RT_MANIFEST)
+            name: PeResId.num(1u32)
+            lang: PE_LANG_ENGLISH
+            data: std.bytes.of_str(WINDOWS_PLAYER_MANIFEST_XML)
+        })
+    }
+
+    // Find end of virtual memory image and verify room for one more 40-byte section header
+    let row = hdr.table + 40u64 * hdr.sections
+    let .Some(soh) = pe_u32(player, hdr.optional + 60u64) else {
+        return .Err(EngineFault.new("invalid_player", "damaged Windows PE header"))
+    }
+    let first = soh.to_u64()
+    let end_va: u32 = 0u32
+    for i in 0u64..hdr.sections {
+        let at = hdr.table + 40u64 * i
+        let vsize = pe_u32(player, at + 8u64) ?? 0u32
+        let vaddr = pe_u32(player, at + 12u64) ?? 0u32
+        let rsize = pe_u32(player, at + 16u64) ?? 0u32
+        let rptr = pe_u32(player, at + 20u64) ?? 0u32
+        let span = if vsize == 0u32 { rsize } else { vsize }
+        let sec_end = vaddr + span
+        if sec_end > end_va { end_va = sec_end }
+        if rptr != 0u32 && rptr.to_u64() < first { first = rptr.to_u64() }
+    }
+    if row + 40u64 > first {
+        return .Err(EngineFault.new("invalid_player", "the Windows player's header has no room for a resource section"))
+    }
+    for j in 0u64..40u64 {
+        if player[row + j] != 0u8 {
+            return .Err(EngineFault.new("invalid_player", "the Windows player's header has no room for a resource section"))
+        }
+    }
+
+    let rsrc_va = align_up_u32(end_va, hdr.section_align)
+    let body = encode_pe_rsrc_section(mut leaves, rsrc_va)
+
+    let out = Vec.with_capacity<u8>(player.len() + body.len() + hdr.file_align.to_u64() * 2u64)
+    out.push_bytes(player)
+    pe_pad(mut out, hdr.file_align.to_u64())
+    let from = out.len().to_u32()
+    out.push_bytes(body.view_of())
+    pe_pad(mut out, hdr.file_align.to_u64())
+    let stored = out.len().to_u32() - from
+
+    // Rename any existing `.rsrc\0\0\0` section to `.oldrsrc`
+    for i in 0u64..hdr.sections {
+        let at = hdr.table + 40u64 * i
+        if out[at] == 46u8 && out[at + 1u64] == 114u8 && out[at + 2u64] == 115u8 && out[at + 3u64] == 114u8
+            && out[at + 4u64] == 99u8 && out[at + 5u64] == 0u8 && out[at + 6u64] == 0u8 && out[at + 7u64] == 0u8
+        {
+            let old_name: [u8] = ".oldrsrc"
+            for k in 0u64..8u64 { out[at + k] = old_name[k] }
+        }
+    }
+    let new_name: [u8] = ".rsrc"
+    for k in 0u64..5u64 { out[row + k] = new_name[k] }
+    pe_set_u32(mut out, row + 8u64, body.len().to_u32())
+    pe_set_u32(mut out, row + 12u64, rsrc_va)
+    pe_set_u32(mut out, row + 16u64, stored)
+    pe_set_u32(mut out, row + 20u64, from)
+    pe_set_u32(mut out, row + 36u64, 0x4000_0040u32) // IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+
+    let prev_init = pe_u32(player, hdr.optional + 8u64) ?? 0u32
+    pe_set_u32(mut out, hdr.optional + 8u64, prev_init + stored)
+    pe_set_u32(mut out, hdr.optional + 56u64, align_up_u32(rsrc_va + body.len().to_u32(), hdr.section_align))
+    pe_set_u32(mut out, hdr.optional + 64u64, 0u32) // CheckSum = 0
+    pe_set_u32(mut out, hdr.optional + 112u64 + 8u64 * PE_DIR_RESOURCES, rsrc_va)
+    pe_set_u32(mut out, hdr.optional + 116u64 + 8u64 * PE_DIR_RESOURCES, body.len().to_u32())
+    pe_set_u16(mut out, hdr.optional - 18u64, (hdr.sections + 1u64).to_u16())
+    .Ok(move out)
+}

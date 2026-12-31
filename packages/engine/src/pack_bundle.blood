@@ -1,0 +1,551 @@
+/// Packs the files of a game together and checks the result.
+namespace engine
+
+/// One file of a build as it goes out: its row in the manifest, and the copies that lie on the host.
+priv struct Packing {
+    entry: PackedFileEntry
+    /// Whether the file itself lies there, and not only its Brotli stream.
+    whole: bool
+    gzip: Option<Vec<u8>> = .None
+    brotli: Option<Vec<u8>> = .None
+}
+
+/// Unpacking costs a visitor time as well. A stream has to save at least an eighth, unless the
+/// file does not fit on its host without.
+priv fn worth_packing(stream: u64, raw: u64) -> bool { stream <= raw - raw / 8u64 }
+
+/// Whether to try and send a file as its Brotli stream alone. A host compresses text by itself, but
+/// not the pieces of a text, so above its limit that is worth a try for everything.
+priv fn may_go_packed(name: str, bytes: u64, opts: ExportOptions) -> bool {
+    if !opts.enable_brotli || opts.originals_only { return false }
+    if bytes > (opts.max_file_bytes ?? std.u64.MAX) { return can_go_packed(name, bytes) }
+    opts.compressed_only && is_standalone_brotli(name, bytes)
+}
+
+/// Decides how one file of a build goes out. `gzip` and `brotli` are its streams where they have
+/// been made already.
+priv fn pack_file(
+    lpath: str,
+    dpath: str,
+    raw: [u8],
+    sha: str,
+    b3: str,
+    move gzip: Option<(Vec<u8>, str)>,
+    move brotli: Option<Vec<u8>>,
+    startup: bool,
+    opts: ExportOptions,
+) -> Result<Packing, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let raw_len = raw.len()
+    let limit = opts.max_file_bytes ?? std.u64.MAX
+    let entry = PackedFileEntry {
+        logical_path: lpath.clone()
+        delivery_path: dpath.clone()
+        sha256: sha.clone()
+        blake3: b3.clone()
+        raw_bytes: raw_len
+        transfer_bytes: raw_len
+        gzip_sha256: .None
+        brotli_bytes: .None
+        brotli_sha256: .None
+        brotli_direct: false
+        brotli_only: false
+        startup
+        mime: mime_for_path(lpath)
+    }
+    if may_go_packed(lpath, raw_len, opts) {
+        let stream = match std.mem.take(mut brotli) { .Some(made) => move made, .None => wire_brotli_stream(lpath, raw)? }
+        let n = stream.len()
+        if worth_packing(n, raw_len) {
+            entry.transfer_bytes = n
+            entry.brotli_bytes = .Some(n)
+            entry.brotli_sha256 = .Some(pe_codec.sha256(stream.view_of()))
+            entry.brotli_direct = true
+            entry.brotli_only = true
+            entry.brotli_piece = piece_size("${dpath}.br", n, limit)?
+            return .Ok(Packing { entry: move entry, whole: false, brotli: .Some(move stream) })
+        }
+        brotli = .Some(move stream)
+    }
+
+    // A file in pieces has no other copies: a host picks those by the name of the file.
+    if opts.originals_only || raw_len > limit {
+        entry.piece = piece_size(dpath, raw_len, limit)?
+        return .Ok(Packing { entry: move entry, whole: true })
+    }
+    let (gz, gz_sha) = match move gzip {
+        .Some(pair) => move pair
+        .None => {
+            let g = gzip_compress_bytes(raw)
+            let s = pe_codec.sha256(g.view_of())
+            (move g, move s)
+        }
+    }
+    let gz_len = gz.len()
+    if gz_len > limit {
+        // What cannot be compressed grows a little.
+        if !can_split(lpath) { return .Err(over_the_limit("${dpath}.gz", gz_len, limit)) }
+        entry.piece = limit
+        return .Ok(Packing { entry: move entry, whole: true })
+    }
+    entry.transfer_bytes = gz_len
+    entry.gzip_sha256 = .Some(gz_sha)
+    let out = Packing { entry: move entry, whole: true, gzip: .Some(move gz) }
+    if opts.enable_brotli && startup && raw_len >= 32768u64 {
+        let made: Option<Vec<u8>> = match std.mem.take(mut brotli) {
+            .Some(made) => .Some(move made)
+            .None => match wire_brotli_stream(lpath, raw) { .Ok(br) => .Some(move br), .Err(_) => .None }
+        }
+        if move made is .Some(br) && br.len() < gz_len {
+            out.entry.brotli_direct = is_direct_brotli(lpath, raw_len, gz_len, br.len())
+            out.entry.brotli_bytes = .Some(br.len())
+            out.entry.brotli_sha256 = .Some(pe_codec.sha256(br.view_of()))
+            out.brotli = .Some(move br)
+        }
+    }
+    .Ok(move out)
+}
+
+/// Hands out every file that lies on the host.
+fn Packing.each(p: Packing, raw: [u8], sink: |str, [u8]| -> Result<(), EngineFault>) -> Result<(), EngineFault> {
+    if p.whole { each_piece(p.entry.delivery_path, raw, p.entry.piece, sink)? }
+    if p.gzip is .Some(gz) { sink("${p.entry.delivery_path}.gz", gz.view_of())? }
+    if p.brotli is .Some(br) { each_piece("${p.entry.delivery_path}.br", br.view_of(), p.entry.brotli_piece, sink)? }
+    .Ok(())
+}
+
+/// Removes what an earlier export with other settings left beside the files of this one.
+fn Packing.drop_old(p: Packing, dest: str) needs { std.sys.Fs } {
+    drop_old_copies(
+        dest, p.entry.delivery_path, p.entry.raw_bytes, if p.whole { .Some(p.entry.piece) } else { .None }, p.gzip is .Some(_),
+        p.entry.brotli_bytes ?? 0u64, if p.brotli is .Some(_) { .Some(p.entry.brotli_piece) } else { .None },
+    )
+}
+
+/// `piece` and `br_piece` are .None where the file itself, or its Brotli stream, does not go out.
+priv fn drop_old_copies(
+    dest: str, path: str, bytes: u64, piece: Option<u64>, gzip: bool, br_bytes: u64, br_piece: Option<u64>,
+) needs { std.sys.Fs } {
+    drop_old_files(dest, path, bytes, piece)
+    if !gzip { remove_if_exists_disk(dest, "${path}.gz") }
+    drop_old_files(dest, "${path}.br", br_bytes, br_piece)
+}
+
+priv fn over_the_limit(name: str, bytes: u64, limit: u64) -> EngineFault {
+    EngineFault.new("size_limit", "export file '${name}' (${bytes} bytes) exceeds maxFileBytes (${limit})")
+}
+
+/// The size of the pieces for a stream, or 0 where its host takes it whole.
+priv fn piece_size(name: str, bytes: u64, limit: u64) -> Result<u64, EngineFault> {
+    if bytes <= limit { return .Ok(0u64) }
+    if !can_split(name) || stream_files(bytes, limit) > MAX_PIECES { return .Err(over_the_limit(name, bytes, limit)) }
+    .Ok(limit)
+}
+
+/// Packs a `Project` + optional extra logical payloads (`path -> bytes`) into a deterministic
+/// static web bundle with real scenery cooking (`art_cook.cook_scene`), real portable UI compilation
+/// (`interface.pui`), real pure-Venom script bundling (`scripts/*.venom`, `orders.venom`),
+/// real audio cooking, BLAKE3 content deduplication, Gzip + Brotli sidecars / compressed-only
+/// delivery, `THIRD-PARTY-NOTICES.txt` + `index.html` license link, and SHA-256 sealed `manifest.json`.
+pub fn pack_project_bundle(
+    p: Project,
+    extra_files: pe_codec.SortedMap<Vec<u8>>,
+    opts: ExportOptions,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<PackedBundle, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    check_distribution_rights(p)?
+    opts.validate()?
+    check_model_pins_mem(p, extra_files, reader)?
+    let dedup = ContentDedupStore.new()
+    let inputs = pe_codec.SortedMap.new<Vec<u8>>()
+
+    // 1. credits.txt, THIRD-PARTY-NOTICES.txt
+
+    let credits = generate_credit_text(p)
+    let credits_body = if credits.len() > 0u64 { credits } else { "All assets authored locally.\n" }
+    let _ = inputs.insert("credits.txt", std.bytes.of_str(credits_body))
+
+    let notices = "PsychoEngine Pure-Venom Runtime\nLicense: Project & third-party notices bundled per release.\n"
+    let _ = inputs.insert(NOTICES_FILENAME.clone(), std.bytes.of_str(notices))
+
+    // 2. Real portable UI compilation (`interface.pui` with CSS, transformed JSX, real fonts & images!)
+    let is_planar = false
+    let presentation_json: Option<str> = .None
+    if cook_project_interface_pui_mem(p, extra_files, opts.originals_only)? is .Some(ui_res) {
+        is_planar = ui_res.is_planar
+        presentation_json = move ui_res.presentation_json
+        let _ = inputs.insert("interface.pui", move ui_res.pui_bytes)
+        for li in 0u64..ui_res.license_files.len() {
+            let (lname, lbytes) = ui_res.license_files[li]
+            let copy = Vec.with_capacity<u8>(lbytes.len())
+            copy.push_bytes(lbytes.view_of())
+            let _ = inputs.insert(lname.clone(), move copy)
+        }
+    }
+
+    let packed_ui = inputs.contains("interface.pui")
+    pack_played_world(p, "", mut inputs, packed_ui)?
+
+    // 3. Real scenery, models, materials & sky via `art_cook.cook_scene` (unless caller overrides scenery.json)
+    if !extra_files.contains("scenery.json") {
+        let sc = cook_project_scenery_mem(p, extra_files, false, reader)?
+        for si in 0u64..sc.files.len() {
+            if sc.files.key_at(si) is .Some(sk) && sc.files.val_at_view(si) is .Some(sv) {
+                let copy = Vec.with_capacity<u8>(sv.len())
+                copy.push_bytes(sv.view_of())
+                let _ = inputs.insert(sk.to_owned(), move copy)
+            }
+        }
+    }
+
+    // 4. Real pure-Venom scripts (`scripts/*.venom`, `scripts/manifest.json`, `orders.venom`)
+    let cooked_scripts = cook_project_scripts(p)?
+    let gameplay_digest = cooked_scripts.module_digest.clone()
+    for si in 0u64..cooked_scripts.files.len() {
+        if cooked_scripts.files.key_at(si) is .Some(sk) && cooked_scripts.files.val_at_view(si) is .Some(sv) {
+            let copy = Vec.with_capacity<u8>(sv.len())
+            copy.push_bytes(sv.view_of())
+            let _ = inputs.insert(sk.to_owned(), move copy)
+        }
+    }
+
+    // 5. Real audio WAV assets supplied in memory (if any)
+    let cooked_audio = cook_project_audio_mem(p, extra_files)?
+    for ai in 0u64..cooked_audio.files.len() {
+        if cooked_audio.files.key_at(ai) is .Some(ak) && cooked_audio.files.val_at_view(ai) is .Some(av) {
+            let copy = Vec.with_capacity<u8>(av.len())
+            copy.push_bytes(av.view_of())
+            let _ = inputs.insert(ak.to_owned(), move copy)
+        }
+    }
+
+    // 6. Merge caller-supplied extra files (e.g., player_bg.wasm, player.js, web/*.mjs, custom assets)
+    for i in 0u64..extra_files.len() {
+        if extra_files.key_at(i) is .Some(k) && extra_files.val_at_view(i) is .Some(v) {
+            let clean = sanitize_rel_path(k.to_owned())?
+            let copy = Vec.with_capacity<u8>(v.len())
+            copy.push_bytes(v.view_of())
+            let _ = inputs.insert(clean, move copy)
+        }
+    }
+
+    // Deterministic 20-hex build ID over template + sorted (path, 32-byte blake3) content hashes (`pack.rs::identity`)
+    let template = pack_default_template(p)
+    let part_names = Vec.with_capacity<str>(inputs.len())
+    let part_digests = Vec.with_capacity<[u8; 32]>(inputs.len())
+    let has_coarse = false
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(k) && inputs.val_at_view(i) is .Some(v) {
+            let name = k.to_owned()
+            let _ = dedup.put(name.clone(), v.view_of())
+            if (name == "scenery.json" || (name.starts_with("levels/") && name.ends_with("/scenery.json"))) && scenery_has_coarse_traced(v.view_of()) {
+                has_coarse = true
+            }
+            part_names.push(name)
+            part_digests.push(pe_codec.digest_bytes(v.view_of()))
+        }
+    }
+    let build_id = compute_build_identity(template, opts.originals_only, part_names.view_of(), part_digests.view_of())
+    let parts = BuildParts { coarse: has_coarse, digests: move part_digests }
+    let app_dir = "app-${build_id}"
+
+    // Emit index.html with verified license link to THIRD-PARTY-NOTICES.txt
+    let html = pack_html_page(template, build_id, p)
+    let html_bytes = std.bytes.of_str(html)
+
+    let emitted = pe_codec.SortedMap.new<Vec<u8>>()
+    let entries = Vec.with_capacity<PackedFileEntry>(inputs.len())
+
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(logical) && inputs.val_at_view(i) is .Some(data) {
+            let lpath = logical.to_owned()
+            let dpath = "${app_dir}/${lpath}"
+            let startup = is_startup_bundle_file(lpath, is_planar)
+            let raw = data.view_of()
+            let packing = pack_file(lpath, dpath, raw, pe_codec.sha256(raw), pe_codec.digest(raw), .None, .None, startup, opts)?
+            packing.each(raw, |name: str, bytes: [u8]| -> Result<(), EngineFault> {
+                let copy = Vec.with_capacity<u8>(bytes.len())
+                copy.push_bytes(bytes)
+                let _ = emitted.insert(name.clone(), move copy)
+                .Ok(())
+            })?
+            entries.push(move packing.entry)
+        }
+    }
+
+    let html_sha = pe_codec.sha256(html_bytes.view_of())
+    let html_len = html_bytes.len()
+    let html_gz_sha: Option<str> = .None
+    let html_transfer = html_len
+    if !opts.originals_only {
+        let html_gz = gzip_compress_bytes(html_bytes.view_of())
+        html_transfer = html_gz.len()
+        html_gz_sha = .Some(pe_codec.sha256(html_gz.view_of()))
+        let _ = emitted.insert("index.html.gz", move html_gz)
+    }
+    let _ = emitted.insert("index.html", move html_bytes)
+
+    let target_name = if opts.originals_only { "native" } else { "web" }
+    let renderer_name = if is_planar { "planar" } else { "spatial" }
+    let scene_fp = pe_codec.digest_str(p.scene.to_json())
+
+    // Assemble canonical manifest.json
+    let mj = JsonOut.with_capacity(2048u64)
+    mj.push_raw("{\"kind\":\"local-webgpu\",\"schema\":1,\"build\":")
+    mj.push_str(build_id)
+    mj.push_raw(",\"project\":")
+    mj.push_str(p.game.id)
+    mj.push_raw(",\"scene\":")
+    mj.push_str(scene_fp)
+    mj.push_raw(",\"wire\":")
+    mj.push_str(WIRE_FORMAT)
+    mj.push_raw(",\"version\":")
+    mj.push_str(ENGINE_VERSION)
+    mj.push_raw(",\"engine\":")
+    mj.push_str(ENGINE_VERSION)
+    mj.push_raw(",\"target\":")
+    mj.push_str(target_name)
+    mj.push_raw(",\"renderer\":")
+    mj.push_str(renderer_name)
+    mj.push_raw(",\"entities\":")
+    mj.push_u64(p.scene.entities.len())
+    mj.push_raw(",\"gameplay\":")
+    mj.push_str(gameplay_digest)
+    if cooked_scripts.typed_pe {
+        mj.push_raw(",\"typedScripts\":true")
+        if cooked_scripts.game_entry_path is .Some(ep) {
+            mj.push_raw(",\"gameEntry\":")
+            mj.push_str(ep)
+        }
+        if cooked_scripts.game_wasm_path is .Some(wp) {
+            mj.push_raw(",\"gameWasm\":")
+            mj.push_str(wp)
+        }
+    }
+    if presentation_json is .Some(pj) {
+        mj.push_raw(",\"presentation\":")
+        mj.push_raw(pj)
+    }
+    if cooked_audio.audio_limits_json is .Some(al) {
+        mj.push_raw(",\"audioLimits\":")
+        mj.push_raw(al)
+    }
+    mj.push_raw(",\"dedup\":{\"logicalFiles\":")
+    mj.push_u64(dedup.logical_count())
+    mj.push_raw(",\"uniqueBlobs\":")
+    mj.push_u64(dedup.unique_count())
+    mj.push_raw(",\"savedBytes\":")
+    mj.push_u64(dedup.saved_bytes())
+    mj.push_raw("},\"entry\":{\"path\":\"index.html\",\"sha256\":")
+    mj.push_str(html_sha)
+    mj.push_raw(",\"bytes\":")
+    mj.push_u64(html_len)
+    mj.push_raw(",\"transfer\":")
+    mj.push_u64(html_transfer)
+    if html_gz_sha is .Some(hgs) {
+        mj.push_raw(",\"gzipSha256\":")
+        mj.push_str(hgs)
+    }
+    mj.push_raw(",\"type\":\"text/html; charset=utf-8\",\"startup\":true},\"files\":{")
+    for i in 0u64..entries.len() {
+        if i > 0u64 { mj.push_byte(44u8) }
+        mj.push_str(entries[i].logical_path)
+        mj.push_byte(58u8)
+        mj.push_raw(entries[i].to_json())
+    }
+    mj.push_raw("}}")
+    let manifest_json = mj.into_str()
+    let manifest_bytes = std.bytes.of_str(manifest_json)
+    let manifest_sha256 = pe_codec.sha256(manifest_bytes.view_of())
+    let app_manifest_bytes = Vec.with_capacity<u8>(manifest_bytes.len())
+    app_manifest_bytes.push_bytes(manifest_bytes.view_of())
+    if !opts.originals_only {
+        let mgz1 = gzip_compress_bytes(manifest_bytes.view_of())
+        let mgz2 = Vec.with_capacity<u8>(mgz1.len())
+        mgz2.push_bytes(mgz1.view_of())
+        let _ = emitted.insert("manifest.json.gz", move mgz1)
+        let _ = emitted.insert("${app_dir}/manifest.json.gz", move mgz2)
+    }
+    let _ = emitted.insert("${app_dir}/manifest.json", move app_manifest_bytes)
+    let _ = emitted.insert("manifest.json", move manifest_bytes)
+
+    .Ok(PackedBundle {
+        build_id
+        project_id: p.game.id.clone()
+        wire_format: WIRE_FORMAT
+        manifest_json
+        manifest_sha256
+        entries: move entries
+        files: move emitted
+        dedup: move dedup
+        parts: move parts
+        template
+        originals_only: opts.originals_only
+        target: target_name
+    })
+}
+
+/// A stream of the bundle, joined where it goes out in pieces.
+fn PackedBundle.stream(b: PackedBundle, path: str, bytes: u64, piece: u64) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity<u8>(bytes)
+    for i in 0u64..stream_files(bytes, piece) {
+        let .Some(part) = b.files.get_view(stream_file(path, piece, i)) else { return .None }
+        out.push_bytes(part.view_of())
+    }
+    .Some(move out)
+}
+
+/// Verifies every SHA-256 digest, `THIRD-PARTY-NOTICES.txt` link, `scenery.json` foundation parts,
+/// and Brotli/Gzip sidecars (including `brotli.only` entries) in `bundle`.
+pub fn verify_packed_bundle(bundle: PackedBundle) -> Result<u64, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let .Some(mbytes) = bundle.files.get_view("manifest.json") else {
+        return .Err(EngineFault.new("verify_failed", "missing manifest.json"))
+    }
+    if pe_codec.sha256(mbytes.view_of()) != bundle.manifest_sha256 {
+        return .Err(EngineFault.new("verify_failed", "manifest.json SHA-256 mismatch"))
+    }
+    if bundle.files.get_view("app-${bundle.build_id}/manifest.json") is .Some(ambytes) {
+        if pe_codec.sha256(ambytes.view_of()) != bundle.manifest_sha256 {
+            return .Err(EngineFault.new("verify_failed", "inconsistent app manifest.json"))
+        }
+    }
+    let .Some(hbytes) = bundle.files.get_view("index.html") else {
+        return .Err(EngineFault.new("verify_failed", "missing index.html"))
+    }
+    let html_txt = std.text.from_utf8_lossy(hbytes.view_of())
+    let expected_link = "<link rel=\"license\" href=\"app-${bundle.build_id}/${NOTICES_FILENAME}\">"
+    if !html_txt.contains(expected_link) {
+        return .Err(EngineFault.new("verify_failed", "index.html missing THIRD-PARTY-NOTICES license link"))
+    }
+    let present_logical = pe_codec.SortedMap.with_capacity<bool>(bundle.entries.len())
+    let startup_map = pe_codec.SortedMap.with_capacity<bool>(bundle.entries.len())
+    let files_meta = pe_codec.SortedMap.with_capacity<(u64, str)>(bundle.entries.len())
+    let logical_sceneries = pe_codec.SortedMap.new<Vec<u8>>()
+    let logical_stream = pe_codec.SortedMap.new<Vec<u8>>()
+    let scenery_text: Option<str> = .None
+    let levels_text: Option<str> = .None
+    let verified: u64 = 0u64
+    let transfer_needed = false
+    let transfer_binding = false
+    for i in 0u64..bundle.entries.len() {
+        let e = bundle.entries[i]
+        if e.logical_path == "transfer.wasm" && (e.brotli_only || e.brotli_direct) {
+            return .Err(EngineFault.new("verify_failed","transfer.wasm must bootstrap without a decoder"))
+        }
+        if e.brotli_only {
+            if bundle.files.contains(e.delivery_path) || bundle.files.contains("${e.delivery_path}.gz") || bundle.files.contains("${e.delivery_path}.0") {
+                return .Err(EngineFault.new("verify_failed", "unexpected uncompressed copy for compressed-only file '${e.delivery_path}'"))
+            }
+            let .Some(bs) = e.brotli_sha256 else {
+                return .Err(EngineFault.new("verify_failed", "missing brotli digest for compressed-only file '${e.delivery_path}'"))
+            }
+            let .Some(br) = bundle.stream("${e.delivery_path}.br", e.transfer_bytes, e.brotli_piece) else {
+                return .Err(EngineFault.new("verify_failed", "missing brotli payload for '${e.delivery_path}'"))
+            }
+            if pe_codec.sha256(br.view_of()) != bs {
+                return .Err(EngineFault.new("verify_failed", "brotli SHA-256 mismatch for '${e.delivery_path}'"))
+            }
+            let decoded = brotli_decompress_bytes(br.view_of(), e.raw_bytes)?
+            if decoded.len() != e.raw_bytes || pe_codec.sha256(decoded.view_of()) != e.sha256 || pe_codec.digest(decoded.view_of()) != e.blake3 {
+                return .Err(EngineFault.new("verify_failed", "brotli source checksum mismatch for '${e.delivery_path}'"))
+            }
+            let _ = present_logical.insert(e.logical_path.clone(), true)
+            let _ = startup_map.insert(e.logical_path.clone(), e.startup)
+            let _ = files_meta.insert(e.logical_path.clone(), (e.raw_bytes, e.sha256.clone()))
+            if e.logical_path == "scenery.json" {
+                scenery_text = .Some(std.text.from_utf8_lossy(decoded.view_of()))
+            }
+            if e.logical_path == "levels.json" {
+                levels_text = .Some(std.text.from_utf8_lossy(decoded.view_of()))
+            }
+            if e.logical_path == "scenery.json" || (e.logical_path.starts_with("levels/") && e.logical_path.ends_with("/scenery.json")) {
+                let _ = logical_sceneries.insert(e.logical_path.clone(), move decoded)
+            } else if e.logical_path.starts_with("stream/manifests/") || e.logical_path.starts_with("stream/bundles/") {
+                let _ = logical_stream.insert(e.logical_path.clone(), move decoded)
+            }
+            verified += 1u64
+            continue
+        }
+        let .Some(fbytes) = bundle.stream(e.delivery_path, e.raw_bytes, e.piece) else {
+            return .Err(EngineFault.new("verify_failed", "missing packed file '${e.delivery_path}'"))
+        }
+        if fbytes.len() != e.raw_bytes || pe_codec.sha256(fbytes.view_of()) != e.sha256 || pe_codec.digest(fbytes.view_of()) != e.blake3 {
+            return .Err(EngineFault.new("verify_failed", "checksum mismatch for '${e.delivery_path}'"))
+        }
+        if e.logical_path == "runtime.mjs" { transfer_needed = needs_transfer(fbytes.view_of()) }
+        if e.logical_path == "transfer.mjs" { transfer_binding = needs_transfer(fbytes.view_of()) }
+        if e.logical_path == "transfer.wasm" && validate_transfer(fbytes.view_of()) is .Err(why) {
+            return .Err(EngineFault.new("verify_failed",why))
+        }
+        let _ = present_logical.insert(e.logical_path.clone(), true)
+        let _ = startup_map.insert(e.logical_path.clone(), e.startup)
+        let _ = files_meta.insert(e.logical_path.clone(), (e.raw_bytes, e.sha256.clone()))
+        if e.logical_path == "scenery.json" {
+            scenery_text = .Some(std.text.from_utf8_lossy(fbytes.view_of()))
+        }
+        if e.logical_path == "levels.json" {
+            levels_text = .Some(std.text.from_utf8_lossy(fbytes.view_of()))
+        }
+        if e.logical_path == "scenery.json" || (e.logical_path.starts_with("levels/") && e.logical_path.ends_with("/scenery.json")) {
+            let copy = Vec.with_capacity<u8>(fbytes.len())
+            copy.push_bytes(fbytes.view_of())
+            let _ = logical_sceneries.insert(e.logical_path.clone(), move copy)
+        } else if e.logical_path.starts_with("stream/manifests/") || e.logical_path.starts_with("stream/bundles/") {
+            let copy = Vec.with_capacity<u8>(fbytes.len())
+            copy.push_bytes(fbytes.view_of())
+            let _ = logical_stream.insert(e.logical_path.clone(), move copy)
+        }
+        if e.gzip_sha256 is .Some(gs) {
+            let .Some(gz) = bundle.files.get_view("${e.delivery_path}.gz") else {
+                return .Err(EngineFault.new("verify_failed", "missing gzip sidecar for '${e.delivery_path}'"))
+            }
+            if pe_codec.sha256(gz.view_of()) != gs {
+                return .Err(EngineFault.new("verify_failed", "gzip SHA-256 mismatch for '${e.delivery_path}'"))
+            }
+        }
+        if e.brotli_sha256 is .Some(bs) {
+            let .Some(br) = bundle.files.get_view("${e.delivery_path}.br") else {
+                return .Err(EngineFault.new("verify_failed", "missing brotli sidecar for '${e.delivery_path}'"))
+            }
+            if pe_codec.sha256(br.view_of()) != bs {
+                return .Err(EngineFault.new("verify_failed", "brotli SHA-256 mismatch for '${e.delivery_path}'"))
+            }
+        }
+        verified += 1u64
+    }
+    if transfer_needed && (!transfer_binding || !present_logical.contains("transfer.wasm")) {
+        return .Err(EngineFault.new("verify_failed","missing transfer.wasm or transfer.mjs binding"))
+    }
+    if scenery_text is .Some(st) {
+        let _ = verify_scenery_foundation_parts(st, present_logical)?
+    }
+    if levels_text is .Some(lt) {
+        if startup_map.get_cloned("levels.json") != .Some(true) {
+            return .Err(EngineFault.new("verify_failed", "level builds need startup levels.json"))
+        }
+        if present_logical.contains("main.mjs") && !present_logical.contains("levels.mjs") {
+            return .Err(EngineFault.new("verify_failed", "level builds need levels.mjs"))
+        }
+        let (streamed, scenes) = validate_levels_index_doc(lt)?
+        if streamed {
+            verify_streamed_levels_mem(lt, present_logical, startup_map, files_meta, logical_stream)?
+        } else {
+            for si in 0u64..scenes.len() {
+                let (lname, base) = scenes[si]
+                let sc_key = "${base}scenery.json"
+                let .Some(sc_b) = logical_sceneries.get_view(sc_key) else {
+                    return .Err(EngineFault.new("verify_failed", "level '${lname}' is missing '${sc_key}'"))
+                }
+                verify_level_scenery_entries(lname, base, sc_b.view_of(), present_logical, startup_map)?
+            }
+        }
+    } else {
+        for pi in 0u64..present_logical.len() {
+            if present_logical.key_at(pi) is .Some(pk) {
+                if pk.starts_with("levels/") || pk.starts_with("stream/") {
+                    return .Err(EngineFault.new("verify_failed", "missing level index"))
+                }
+            }
+        }
+    }
+    .Ok(verified)
+}

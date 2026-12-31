@@ -1,0 +1,638 @@
+/// Answers one request to the service, from a socket, MCP or HTTP.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Live Resident Request Dispatch (Unix Socket Envelopes, MCP, CLI & HTTP/1.1)
+// ---------------------------------------------------------------------------
+
+priv fn build_daemon_status_json(
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    svc: engine.EngineService,
+    reg_summary: PluginRegistrationSummary,
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    requests_served: u64,
+    active_conns: u64,
+) -> str needs { std.sys.Process } {
+    let head_rev = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "r_0" }
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"ok\":true,\"ready\":true,\"pid\":")
+    jb.push_u64(std.sys.Process.pid().to_u64())
+    jb.push_raw(",\"engine\":")
+    jb.push_str(engine.ENGINE_VERSION)
+    jb.push_raw(",\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"schema\":")
+    jb.push_str(engine.registry_schema_digest())
+    jb.push_raw(",\"socket\":")
+    match opts.socket_path { .Some(s) => jb.push_str(s), .None => jb.push_raw("null") }
+    jb.push_raw(",\"http\":")
+    match actual_http_port {
+        .Some(p) => jb.push_str("http://127.0.0.1:${p}")
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"port\":")
+    match actual_http_port { .Some(p) => jb.push_u64(p.to_u64()), .None => jb.push_raw("null") }
+    jb.push_raw(",\"dir\":")
+    jb.push_str(opts.serve_dir)
+    jb.push_raw(",\"activePlugins\":")
+    jb.push_u64(reg_summary.total_plugins)
+    jb.push_raw(",\"pluginCommands\":")
+    jb.push_u64(reg_summary.total_commands)
+    jb.push_raw(",\"headRevision\":")
+    jb.push_str(head_rev)
+    jb.push_raw(",\"requestsServed\":")
+    jb.push_u64(requests_served)
+    jb.push_raw(",\"activeConnections\":")
+    jb.push_u64(active_conns)
+    jb.push_raw(",\"sqliteWal\":")
+    match sqlite_db {
+        .Some(db) => {
+            jb.push_bool(true)
+            jb.push_raw(",\"journalMode\":")
+            jb.push_str(db.journal_mode)
+            jb.push_raw(",\"dbPath\":")
+            jb.push_str(db.db_path)
+            jb.push_raw(",\"notices\":")
+            jb.push_raw(match svc.folder { .Some(f) => f.notices_json(), .None => db.notices_json() })
+        }
+        .None => jb.push_bool(false)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// 64 random hex digits, new for each start: the token that every command over HTTP has to bring,
+/// and the seed of the job IDs.
+priv fn new_random_hex() -> Result<str, engine.EngineFault> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32u64) catch {
+        std.os.Errno { .. } => return .Err(engine.EngineFault.new("no_random", "the system gave no random numbers"))
+    }
+    if raw.len() != 32u64 {
+        return .Err(engine.EngineFault.new("no_random", "the system gave too few random numbers"))
+    }
+    .Ok(pe_codec.hex_encode(raw.view_of()))
+}
+
+/// The line that tells whoever started the service that it is ready: its state and the token,
+/// which otherwise only the page at `/` holds.
+priv fn build_ready_line_json(status_json: str, http_port: Option<u16>, web_token: str) -> str {
+    if http_port is .None { return status_json.clone() }
+    let sb: [u8] = status_json
+    let jb = engine.JsonOut.with_capacity(status_json.len() + 256u64)
+    jb.push_raw(std.text.from_utf8_lossy(sb[0u64..(sb.len() - 1u64)]))
+    jb.push_raw(",\"token\":")
+    jb.push_str(web_token)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn execute_resident_cli_op(
+    program: |mut engine.EngineService, str, str| -> Result<str, engine.EngineFault>,
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    argv: [str],
+) -> (u8, Option<str>, Option<str>) needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
+    if argv.len() == 0u64 || argv[0u64] == "--help" || argv[0u64] == "-h" || argv[0u64] == "help" {
+        return (0u8, .None, .Some(CLI_HELP))
+    }
+    let op = argv[0u64]
+
+    if op == "--version" || op == "-V" || op == "version" {
+        let jb = engine.JsonOut.with_capacity(384u64)
+        jb.push_raw("{\"name\":\"PsychoEngine\",\"version\":")
+        jb.push_str(engine.ENGINE_VERSION)
+        jb.push_raw(",\"engine\":")
+        jb.push_str(engine.ENGINE_VERSION)
+        jb.push_raw(",\"api\":")
+        jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"dispatcherProtocol\":")
+        jb.push_u64(DISPATCHER_PROTOCOL.to_u64())
+        jb.push_raw(",\"schema\":")
+        jb.push_str(svc.plugins.catalog_digest())
+        jb.push_raw(",\"compiledPlugins\":")
+        jb.push_u64(COMPILED_PLUGIN_COUNT)
+        jb.push_raw(",\"activePlugins\":")
+        jb.push_u64(reg_summary.total_plugins)
+        jb.push_raw(",\"pluginCommands\":")
+        jb.push_u64(reg_summary.total_commands)
+        jb.push_raw(",\"pluginSchemas\":")
+        jb.push_u64(reg_summary.total_schemas)
+        jb.push_raw(",\"builtinCommands\":")
+        jb.push_u64(engine.all_core_commands().len())
+        jb.push_raw(",\"resident\":true,\"language\":\"Venom\"}")
+        return (0u8, .Some(jb.into_str()), .None)
+    }
+
+    if op == "plugins" || op == "--plugins" {
+        let sub = if argv.len() > 1u64 && !argv[1u64].starts_with("-") { argv[1u64] } else { "list" }
+        let include_cmds = sub == "commands" || has_flag(argv, "--commands")
+        return (0u8, .Some(reg_summary.to_json(include_cmds)), .None)
+    }
+
+    if op == "cache" {
+        return match cache_warm(argv, resolve_home_dir()) {
+            .Ok(j) => (0u8, .Some(j), .None)
+            .Err(f) => (1u8, .Some(f.to_envelope_json(op)), .None)
+        }
+    }
+    if op == "api" {
+        return (0u8, .Some(cli_api_json(mut svc, reg_summary)), .None)
+    }
+
+    if op == "verify" && has_flag(argv, "--echo") {
+        return match run_echo_verify_suite() {
+            .Ok(rep) => (if rep.verdict == "pass" { 0u8 } else { 1u8 }, .Some(rep.to_json()), .None)
+            .Err(f) => (1u8, .Some(f.to_envelope_json("verify")), .None)
+        }
+    }
+
+    if op == "mcp" && has_flag(argv, "--self-test") {
+        return match run_mcp_self_test(mut svc, bundle, reg_summary, []) {
+            .Ok(j) => (0u8, .Some(j), .None)
+            .Err(f) => (1u8, .Some(f.to_envelope_json("mcp")), .None)
+        }
+    }
+
+    if op == "doctor" {
+        let home = resolve_home_dir()
+        let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "pe" }
+        let (doc_json, ok_exit) = run_doctor_with_status(home, exe, reg_summary, svc.plugins.catalog_digest())
+        return (if ok_exit { 0u8 } else { 1u8 }, .Some(doc_json), .None)
+    }
+
+    // Direct engine or compiled plugin command
+    let raw = match build_direct_args_json_checked(op, argv) {
+        .Ok(p) => p
+        .Err(f) => return (1u8, .Some(f.to_envelope_json(op)), .None)
+    }
+    let payload_json = match svc.plugins.prepare_arguments(op, raw) {
+        .Ok(p) => p
+        .Err(f) => return (1u8, .Some(f.to_envelope_json(op)), .None)
+    }
+    let res: Result<str, engine.EngineFault> = if op == "render.capture" {
+        let home = resolve_home_dir()
+        engine.execute_render_capture(mut svc, home, payload_json)
+    } else if op == "view.diagnose" {
+        let home = resolve_home_dir()
+        engine.execute_view_diagnose(mut svc, home, payload_json)
+    } else if op == "render.sweep" {
+        let home = resolve_home_dir()
+        engine.execute_render_sweep(mut svc, home, payload_json)
+    } else if op == "render.export" {
+        engine.execute_render_export(mut svc, payload_json)
+    } else if op == "render.close" {
+        engine.execute_render_close(mut svc, payload_json)
+    } else if op == "asset.import" {
+        import_model_asset_host(mut svc, payload_json)
+    } else if program_request(op) || browser_game_operation(svc, op, payload_json) {
+        program(mut svc, op, payload_json)
+    } else if svc.plugins.commands.contains(op) {
+        run_plugin_op(mut svc, bundle, op, payload_json)
+    } else {
+        svc.run(op, payload_json)
+    }
+    match res {
+        .Ok(val) => (0u8, .Some(val), .None)
+        .Err(f) => (1u8, .Some(f.to_envelope_json(op)), .None)
+    }
+}
+
+priv fn fault_envelope(actor: str, id_json: str, schema: str, op_name: str, f: engine.EngineFault) -> str {
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":")
+    jb.push_raw(id_json)
+    jb.push_raw(",\"actor\":")
+    jb.push_str(actor)
+    jb.push_raw(",\"schema\":")
+    jb.push_str(schema)
+    jb.push_raw(",\"error\":")
+    jb.push_raw(f.to_envelope_json(op_name))
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// The answer to a command line that the service has run.
+priv fn cli_envelope(actor: str, id_json: str, schema: str, code: u8, json: Option<str>, text: Option<str>) -> str {
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":")
+    jb.push_raw(id_json)
+    jb.push_raw(",\"actor\":")
+    jb.push_str(actor)
+    jb.push_raw(",\"schema\":")
+    jb.push_str(schema)
+    jb.push_raw(",\"result\":{\"exitCode\":")
+    jb.push_u64(code.to_u64())
+    jb.push_raw(",\"json\":")
+    match json { .Some(j) => jb.push_raw(j), .None => jb.push_raw("null") }
+    jb.push_raw(",\"text\":")
+    match text { .Some(t) => jb.push_str(t), .None => jb.push_raw("null") }
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+/// Saves what a request has changed. Its answer must be this error if there is one: a request that
+/// is not on the disk has not succeeded. Jobs come second, as they refer to sessions and revisions, and
+/// drafts last, as they refer to builds.
+///
+/// If another service has the project, nothing is saved. Its sessions are only in memory then, and
+/// changes have been refused before they ran.
+priv fn save_changes(
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    mut svc: engine.EngineService,
+) -> Option<engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let .Some(db) = sqlite_db else { return .None }
+    if !svc.jobs.hold.ours { return svc.check_unsaved() }
+    if db.save_service(svc.store, mut svc.jobs) is .Err(f) { return .Some(f) }
+    match db.save_drafts(mut svc.live.drafts, svc.jobs.now) { .Ok(_) => .None, .Err(f) => .Some(f) }
+}
+
+/// Opens the database of the project and goes on with what the service before had saved there.
+priv fn open_project_database(
+    folder: str,
+    mut svc: engine.EngineService,
+) -> Result<engine.SqliteProjectStore, engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let db = svc.open_history(folder)?
+    let loaded: Result<(), engine.EngineFault> = match db.load_jobs(mut svc.jobs) {
+        .Ok(_) => db.load_drafts(mut svc.live.drafts)
+        .Err(f) => .Err(f)
+    }
+    match loaded {
+        .Ok(_) => .Ok(move db)
+        .Err(f) => {
+            close_project_database(db, mut svc)
+            .Err(f)
+        }
+    }
+}
+
+/// After the last save. From here on another service may have the project.
+priv fn close_project_database(db: engine.SqliteProjectStore, mut svc: engine.EngineService) needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    db.close()
+    svc.jobs.hold.give_back()
+}
+
+/// Whether a request is one of MCP and no envelope of the service.
+priv fn is_mcp_message(text: str) -> bool {
+    text.trim().starts_with("[") || text.contains("\"jsonrpc\"")
+}
+
+/// Refreshes every finished build named by a `runtime.draft` request (including the finished
+/// `base` of any named draft) directly from disk, always re-reading `parts.b3` and matching
+/// this engine's HTML template against `manifest["entry"]["sha256"]` (`origin/main` 1:1).
+fn refresh_named_builds_for_draft(request: str, home: str, mut svc: engine.EngineService) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !request.contains("runtime.draft") && !request.contains("runtime_draft") { return }
+    let root = match svc.folder { .Some(folder) => folder.root.clone(), .None => return }
+    let wanted = Vec.new<str>()
+    let ids = svc.jobs.list_builds_ids()
+    for i in 0u64..ids.len() {
+        if request.contains(ids[i]) { wanted.push(ids[i].clone()) }
+    }
+    // A draft is compared with the build that it stands on.
+    for i in 0u64..svc.live.drafts.order.len() {
+        if svc.live.drafts.drafts.get_view(svc.live.drafts.order[i]) is .Some(d) {
+            if request.contains(d.build_id) {
+                let seen = false
+                for j in 0u64..wanted.len() {
+                    if wanted[j] == d.base { seen = true; break }
+                }
+                if !seen { wanted.push(d.base.clone()) }
+            }
+        }
+    }
+    if wanted.is_empty() { return }
+    let effective_home = if !home.is_empty() && (std.sys.Fs.exists("${home}/web") catch { _ => false }) {
+        home.clone()
+    } else {
+        engine.discover_engine_home(.None)
+    }
+    let home_opt: Option<str> = if effective_home.is_empty() { .None } else { .Some(effective_home) }
+    for i in 0u64..wanted.len() {
+        let _ = svc.jobs.refresh_sealed_build_for_draft(svc.store, root, home_opt, wanted[i])
+    }
+}
+
+/// Handles one framed Unix-socket or `/api/rpc` request against the resident daemon.
+/// Returns `(response_json_opt, should_shutdown)`.
+priv fn dispatch_daemon_message(
+    program: |mut engine.EngineService, str, str| -> Result<str, engine.EngineFault>,
+    raw_line: str,
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    mut svc: engine.EngineService,
+    mut mcp: engine.McpServer,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    requests_served: u64,
+    active_conns: u64,
+) -> (Option<str>, bool) needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
+    let trimmed = raw_line.trim()
+    if trimmed.len() == 0u64 { return (.None, false) }
+    refresh_named_builds_for_draft(trimmed, opts.repo_root, mut svc)
+
+    // 1. Direct JSON-RPC 2.0 MCP message (single request or batch array)
+    if is_mcp_message(trimmed) {
+        let reply = handle_program_tools(mut mcp, mut svc, bundle, trimmed, program)
+        if save_changes(sqlite_db, mut svc) is .Some(f) {
+            return (.Some(engine.mcp_fault_reply(trimmed, f)), false)
+        }
+        return (reply, false)
+    }
+
+    // 2. Versioned daemon protocol envelope (`{"api":1,"id":...,"actor":...,"op":...,"args":...}`)
+    let req = match engine.parse_json_obj(trimmed) {
+        .Ok(v) => move v
+        .Err(_) => return (.Some("{\"error\":\"invalid envelope\"}"), false)
+    }
+    let schema = engine.registry_schema_digest()
+    let id_json = match engine.j_field_json(req, "id") { .Some(s) => s, .None => "null" }
+    let op_name = match engine.j_opt_str(req, "op") { .Some(o) => o, .None => "" }
+    let raw = match engine.j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
+    let args_json = match svc.plugins.prepare_arguments(op_name, raw) {
+        .Ok(p) => move p
+        .Err(f) => return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+    }
+
+    if op_name == engine.DAEMON_SHUTDOWN_OP || op_name == "shutdown" {
+        let res = "{\"ok\":true,\"shuttingDown\":true,\"requestsServed\":${requests_served}}"
+        let out = "{\"api\":${engine.ENGINE_API},\"id\":${id_json},\"actor\":\"${svc.actor}\",\"schema\":\"${schema}\",\"result\":${res}}"
+        return (.Some(out), true)
+    }
+
+    if op_name == engine.DAEMON_STATUS_OP || op_name == "status" {
+        let st = build_daemon_status_json(opts, actual_http_port, svc, reg_summary, sqlite_db, requests_served, active_conns)
+        let out = "{\"api\":${engine.ENGINE_API},\"id\":${id_json},\"actor\":\"${svc.actor}\",\"schema\":\"${schema}\",\"result\":${st}}"
+        return (.Some(out), false)
+    }
+
+    if op_name == engine.DAEMON_CLI_OP {
+        let argv = match engine.parse_json_obj(args_json) {
+            .Ok(av) => engine.j_opt_str_list(av, "argv")
+            .Err(_) => Vec.new<str>()
+        }
+        let (code, j_opt, t_opt) = execute_resident_cli_op(program, mut svc, bundle, reg_summary, argv.view_of())
+        if save_changes(sqlite_db, mut svc) is .Some(f) {
+            return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+        }
+        return (.Some(cli_envelope(svc.actor, id_json, schema, code, j_opt, t_opt)), false)
+    }
+
+    // Sweeps need validation and a pinned plan before a job can be queued.
+    if program_request(op_name) || browser_game_operation(svc, op_name, args_json) {
+        let reply = engine.handle_daemon_envelope_with(mut svc, trimmed, program)
+        if save_changes(sqlite_db, mut svc) is .Some(f) {
+            return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+        }
+        return (.Some(reply), false)
+    }
+
+    // Any background-capable op (including plugin ops like `scene.bake`, `fluid.build`, `film.render`, `model.build`)
+    // with `"background": true` enqueues into `svc.jobs` before synchronous plugin/host dispatch.
+    if op_name != "build.create" && engine.JobKind.of_operation(op_name) is .Some(_) {
+        if engine.parse_json_obj(args_json) is .Ok(av) && engine.j_opt_bool(av, "background", false) {
+            let reply = engine.handle_daemon_envelope(mut svc, trimmed)
+            if save_changes(sqlite_db, mut svc) is .Some(f) {
+                return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+            }
+            return (.Some(reply), false)
+        }
+    }
+
+    // Live render.capture / view.diagnose / render.sweep / render.export / render.close over daemon envelope
+    if op_name == "render.capture" || op_name == "view.diagnose" || op_name == "render.sweep" || op_name == "render.export" || op_name == "render.close" {
+        let pres = if op_name == "render.capture" {
+            engine.execute_render_capture(mut svc, opts.repo_root, args_json)
+        } else if op_name == "view.diagnose" {
+            engine.execute_view_diagnose(mut svc, opts.repo_root, args_json)
+        } else if op_name == "render.sweep" {
+            engine.execute_render_sweep(mut svc, opts.repo_root, args_json)
+        } else if op_name == "render.export" {
+            engine.execute_render_export(mut svc, args_json)
+        } else {
+            engine.execute_render_close(mut svc, args_json)
+        }
+        if save_changes(sqlite_db, mut svc) is .Some(f) {
+            return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+        }
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"api\":")
+        jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"id\":")
+        jb.push_raw(id_json)
+        jb.push_raw(",\"actor\":")
+        jb.push_str(svc.actor)
+        jb.push_raw(",\"schema\":")
+        jb.push_str(schema)
+        match pres {
+            .Ok(r) => { jb.push_raw(",\"result\":"); jb.push_raw(r) }
+            .Err(f) => { jb.push_raw(",\"error\":"); jb.push_raw(f.to_envelope_json(op_name)) }
+        }
+        jb.push_byte(125u8)
+        return (.Some(jb.into_str()), false)
+    }
+
+    // Full asset.import with `pe-importers` (`ImportersAssetCooker`) over HTTP `/api/rpc` and Unix
+    if op_name == "asset.import" {
+        let pres = import_model_asset_host(mut svc, args_json)
+        if save_changes(sqlite_db, mut svc) is .Some(f) {
+            return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+        }
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"api\":")
+        jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"id\":")
+        jb.push_raw(id_json)
+        jb.push_raw(",\"actor\":")
+        jb.push_str(svc.actor)
+        jb.push_raw(",\"schema\":")
+        jb.push_str(schema)
+        match pres {
+            .Ok(r) => { jb.push_raw(",\"result\":"); jb.push_raw(r) }
+            .Err(f) => { jb.push_raw(",\"error\":"); jb.push_raw(f.to_envelope_json(op_name)) }
+        }
+        jb.push_byte(125u8)
+        return (.Some(jb.into_str()), false)
+    }
+
+    // Live Pure-Venom `kit.generate` execution over daemon RPC (matches CLI & MCP)
+    if op_name == "kit.generate" {
+        let pres = svc.kit_generate(args_json)
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"api\":")
+        jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"id\":")
+        jb.push_raw(id_json)
+        jb.push_raw(",\"actor\":")
+        jb.push_str(svc.actor)
+        jb.push_raw(",\"schema\":")
+        jb.push_str(schema)
+        match pres {
+            .Ok(r) => { jb.push_raw(",\"result\":"); jb.push_raw(r) }
+            .Err(f) => { jb.push_raw(",\"error\":"); jb.push_raw(f.to_envelope_json(op_name)) }
+        }
+        jb.push_byte(125u8)
+        return (.Some(jb.into_str()), false)
+    }
+
+    // Plugin command via daemon envelope (full 22-plugin `AuthorCtx` host loop + materialization + Cinema FFmpeg)
+    if svc.plugins.commands.contains(op_name) {
+        let pres = run_plugin_op(mut svc, bundle, op_name, args_json)
+        if save_changes(sqlite_db, mut svc) is .Some(f) {
+            return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+        }
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"api\":")
+        jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"id\":")
+        jb.push_raw(id_json)
+        jb.push_raw(",\"actor\":")
+        jb.push_str(svc.actor)
+        jb.push_raw(",\"schema\":")
+        jb.push_str(schema)
+        match pres {
+            .Ok(r) => { jb.push_raw(",\"result\":"); jb.push_raw(r) }
+            .Err(f) => { jb.push_raw(",\"error\":"); jb.push_raw(f.to_envelope_json(op_name)) }
+        }
+        jb.push_byte(125u8)
+        return (.Some(jb.into_str()), false)
+    }
+
+    // Built-in engine service op
+    let reply = engine.handle_daemon_envelope(mut svc, trimmed)
+    if save_changes(sqlite_db, mut svc) is .Some(f) {
+        return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+    }
+    (.Some(reply), false)
+}
+
+/// The page at `/`, the only answer that holds the token.
+priv fn own_page_response(html: [u8], web_token: str, head_only: bool) -> std.bytes.Bytes {
+    engine.encode_http_binary_response(engine.HttpBinaryResponse {
+        status: 200u32
+        reason: "OK"
+        content_type: "text/html; charset=utf-8"
+        extra_headers: engine.TOKEN_PAGE_HEADERS.clone()
+        body: engine.page_with_token(html, web_token)
+    }, head_only)
+}
+
+/// Handles one complete HTTP/1.1 preview/API request and returns `(wire_bytes, should_shutdown)`.
+priv fn dispatch_http_request(
+    program: |mut engine.EngineService, str, str| -> Result<str, engine.EngineFault>,
+    req: engine.HttpRequest,
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    web_token: str,
+    mut svc: engine.EngineService,
+    mut mcp: engine.McpServer,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    requests_served: u64,
+    active_conns: u64,
+) -> (std.bytes.Bytes, bool) needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
+    let head_only = req.method == "HEAD"
+    let clean_path = engine.strip_http_query(req.path)
+
+    // 0. Before anything else: whether this caller may ask at all (`web_guard.blood`)
+    let port = match actual_http_port { .Some(p) => p, .None => 0u16 }
+    if engine.refuse_web_request(req, port, web_token) is .Some(no) {
+        let resp = engine.http_text_response(no.status, no.reason, "application/json; charset=utf-8", no.fault.to_envelope_json("http"))
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
+
+    // 1. Live JSON API endpoints
+    if clean_path == "/api/status" {
+        let body = build_daemon_status_json(opts, actual_http_port, svc, reg_summary, sqlite_db, requests_served, active_conns)
+        let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", body)
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
+
+    if clean_path == "/api/mcp" {
+        if req.method != "POST" {
+            let resp = engine.http_text_response(405u32, "Method Not Allowed", "application/json", "{\"error\":\"use POST /api/mcp\"}")
+            return (engine.encode_http_binary_response(resp, head_only), false)
+        }
+        refresh_named_builds_for_draft(req.body, opts.repo_root, mut svc)
+        let reply = match handle_program_tools(mut mcp, mut svc, bundle, req.body, program) {
+            .Some(r) => r
+            .None => "{\"ok\":true,\"notification\":true}"
+        }
+        let unsaved = save_changes(sqlite_db, mut svc)
+        if unsaved is .Some(f) { reply = engine.mcp_fault_reply(req.body, f) }
+        let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", reply)
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
+
+    if clean_path == "/api/rpc" {
+        if req.method != "POST" {
+            let resp = engine.http_text_response(405u32, "Method Not Allowed", "application/json", "{\"error\":\"use POST /api/rpc\"}")
+            return (engine.encode_http_binary_response(resp, head_only), false)
+        }
+        let (reply_opt, stop) = dispatch_daemon_message(
+            program,
+            req.body, opts, actual_http_port, mut svc, mut mcp, bundle, reg_summary, sqlite_db, requests_served, active_conns,
+        )
+        let body = match reply_opt { .Some(r) => r, .None => "{}" }
+        let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", body)
+        return (engine.encode_http_binary_response(resp, head_only), stop)
+    }
+
+    if clean_path == "/api/shutdown" && req.method == "POST" {
+        let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"shuttingDown\":true}")
+        return (engine.encode_http_binary_response(resp, head_only), true)
+    }
+
+    // 2. Binary-safe static asset & bundle serving (`.wasm`, `.js`, `.mjs`, `.html`, `.json`, `.png`, ...)
+    if req.method != "GET" && req.method != "HEAD" {
+        let resp = engine.http_text_response(405u32, "Method Not Allowed", "text/plain", "method not allowed")
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
+
+    let rel = match engine.sanitize_web_static_rel_path(req.path) {
+        .Ok(r) => r
+        .Err(no) => {
+            let resp = engine.http_text_response(no.status, no.reason, "application/json; charset=utf-8", no.fault.to_envelope_json("http"))
+            return (engine.encode_http_binary_response(resp, head_only), false)
+        }
+    }
+
+    let full_path = match engine.resolve_web_preview_file(opts.serve_dir, opts.repo_root, req.path) {
+        .Ok(p) => p
+        .Err(no) => {
+            if no.status == 403u32 {
+                let resp = engine.http_text_response(no.status, no.reason, "application/json; charset=utf-8", no.fault.to_envelope_json("http"))
+                return (engine.encode_http_binary_response(resp, head_only), false)
+            }
+            if clean_path == "/" {
+                let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>PsychoEngine Preview</title></head><body><h1>PsychoEngine Venom Preview Server</h1><ul><li><a href=\"/api/status\">/api/status</a></li><li><a href=\"/player.js\">/player.js</a></li><li><a href=\"/player_bg.wasm\">/player_bg.wasm</a></li></ul></body></html>\n"
+                return (own_page_response(html, web_token, head_only), false)
+            }
+            let resp = engine.http_text_response(404u32, "Not Found", "text/plain", "not found: ${rel}")
+            return (engine.encode_http_binary_response(resp, head_only), false)
+        }
+    }
+
+    let raw_bytes = std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => {
+            let resp = engine.http_text_response(500u32, "Internal Server Error", "text/plain", "read error")
+            return (engine.encode_http_binary_response(resp, head_only), false)
+        }
+    }
+    if clean_path == "/" { return (own_page_response(raw_bytes.view_of(), web_token, head_only), false) }
+    let mime = engine.mime_type_for_path(rel)
+    let resp = engine.HttpBinaryResponse {
+        status: 200u32
+        reason: "OK"
+        content_type: mime
+        extra_headers: ""
+        body: move raw_bytes
+    }
+    (engine.encode_http_binary_response(resp, head_only), false)
+}

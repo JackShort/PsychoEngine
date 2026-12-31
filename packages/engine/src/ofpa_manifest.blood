@@ -1,0 +1,486 @@
+/// The file of one actor and the manifest over all of them.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Actor File Serialization & Verification (`.actor.json`)
+// ---------------------------------------------------------------------------
+
+priv fn build_actor_file_and_entry(
+    level_slug: str,
+    grid_cell_size: f64,
+    actor_val: std.json.Value,
+) -> Result<(ActorSpatialEntry, str, str), EngineFault> {
+    let actor_id = require_actor_id(actor_val)?
+    let rel_path = ofpa_actor_rel_path(level_slug, actor_id)?
+    let (cell, bmin, bmax) = extract_actor_bounds_and_cell(actor_val, grid_cell_size)
+    let layers = extract_actor_data_layers(actor_val)?
+
+    let env = empty_object()
+    add_member(mut env, "format", text_value(OFPA_ACTOR_FORMAT_VERSION))
+    add_member(mut env, "actorId", text_value(actor_id))
+    let cell_items = Vec.with_capacity<std.json.Value>(2u64)
+    cell_items.push(std.json.Value.Number { value: std.json.Number { text: "${cell.x}" } })
+    cell_items.push(std.json.Value.Number { value: std.json.Number { text: "${cell.z}" } })
+    add_member(mut env, "cell", list_value(move cell_items))
+    add_member(mut env, "boundsMin", numbers_value(bmin))
+    add_member(mut env, "boundsMax", numbers_value(bmax))
+    add_member(mut env, "dataLayers", texts_value(layers.view_of()))
+    add_member(mut env, "actor", actor_val.clone())
+
+    let file_text = encode_value_pretty(env)
+    let digest = pe_codec.digest_str(file_text)
+    let actor_canon = encode_value_compact(actor_val)
+
+    let entry = ActorSpatialEntry {
+        actor_id: move actor_id
+        file_rel_path: move rel_path
+        cell_x: cell.x
+        cell_z: cell.z
+        bounds_min: bmin
+        bounds_max: bmax
+        data_layers: move layers
+        content_digest: move digest
+    }
+    .Ok((move entry, move file_text, move actor_canon))
+}
+
+/// Parses and validates an `.actor.json` file text, returning `(actor_id, actor_value)`.
+priv fn parse_actor_file_text(
+    text: str,
+    expected_actor_id: Option<str>,
+    expected_digest: Option<str>,
+) -> Result<(str, std.json.Value), EngineFault> {
+    if expected_digest is .Some(exp) {
+        let got = pe_codec.digest_str(text)
+        if got != exp {
+            return .Err(EngineFault.new("ofpa_malformed_actor", "actor file digest mismatch (expected ${exp}, got ${got})"))
+        }
+    }
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err(EngineFault.new("ofpa_malformed_actor", "malformed JSON in .actor.json"))
+    }
+    if !root.is_object() {
+        return .Err(EngineFault.new("ofpa_malformed_actor", ".actor.json root must be a JSON object"))
+    }
+    let .Some(.Str { value: fmt }) = root.get_view("format") else {
+        return .Err(EngineFault.new("ofpa_malformed_actor", ".actor.json missing 'format'"))
+    }
+    if fmt != OFPA_ACTOR_FORMAT_VERSION {
+        return .Err(EngineFault.new("ofpa_malformed_actor", "unsupported .actor.json format '${fmt}'"))
+    }
+    let .Some(.Str { value: aid }) = root.get_view("actorId") else {
+        return .Err(EngineFault.new("ofpa_malformed_actor", ".actor.json missing 'actorId'"))
+    }
+    validate_actor_id(aid)?
+    if expected_actor_id is .Some(exp_id) {
+        if aid != exp_id {
+            return .Err(EngineFault.new("ofpa_malformed_actor", "actorId mismatch: manifest='${exp_id}', file='${aid}'"))
+        }
+    }
+    let .Some(actor_val) = root.get_view("actor") else {
+        return .Err(EngineFault.new("ofpa_malformed_actor", ".actor.json missing 'actor' object"))
+    }
+    let inner_id = require_actor_id(actor_val)?
+    if inner_id != aid {
+        return .Err(EngineFault.new("ofpa_malformed_actor", "actor.id '${inner_id}' disagrees with actorId '${aid}'"))
+    }
+    .Ok((aid.clone(), actor_val.to_owned()))
+}
+
+priv fn read_verified_actor_from_disk(
+    ofpa_root: str,
+    level_slug: str,
+    entry: ActorSpatialEntry,
+) -> Result<std.json.Value, EngineFault> needs { std.sys.Fs } {
+    let expected_rel = ofpa_actor_rel_path(level_slug, entry.actor_id)?
+    if entry.file_rel_path != expected_rel {
+        return .Err(EngineFault.new("ofpa_path_traversal", "manifest fileRelPath does not match actor_id hash path"))
+    }
+    validate_ofpa_rel_path(entry.file_rel_path)?
+    let text = read_safe_ofpa_file(ofpa_root, entry.file_rel_path)?
+    let (_, actor_val) = parse_actor_file_text(text, .Some(entry.actor_id.clone()), .Some(entry.content_digest.clone()))?
+    .Ok(move actor_val)
+}
+
+// ---------------------------------------------------------------------------
+// Manifest Validation, Serialization & Data Layer Hierarchy
+// ---------------------------------------------------------------------------
+
+priv fn validate_data_layer_defs(defs: [DataLayerDef]) -> Result<(), EngineFault> {
+    let names = pe_codec.SortedMap.with_capacity<u64>(defs.len())
+    for i in 0u64..defs.len() {
+        validate_data_layer_name(defs[i].name)?
+        if names.contains(defs[i].name) {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "duplicate data layer '${defs[i].name}'"))
+        }
+        let _ = names.insert(defs[i].name.clone(), i)
+    }
+    for i in 0u64..defs.len() {
+        if defs[i].parent_layer is .Some(p) {
+            validate_data_layer_name(p)?
+            if p == defs[i].name {
+                return .Err(EngineFault.new("ofpa_malformed_manifest", "data layer '${defs[i].name}' cannot be its own parent"))
+            }
+            if !names.contains(p) {
+                return .Err(EngineFault.new("ofpa_malformed_manifest", "data layer '${defs[i].name}' references missing parent '${p}'"))
+            }
+        }
+    }
+    // Cycle check across parent chains (max depth bounded by defs.len())
+    for i in 0u64..defs.len() {
+        let cur_idx = i
+        let steps = 0u64
+        while defs[cur_idx].parent_layer is .Some(parent_name) {
+            steps += 1u64
+            if steps > defs.len() {
+                return .Err(EngineFault.new("ofpa_malformed_manifest", "cycle detected in data layer parent hierarchy at '${defs[i].name}'"))
+            }
+            match names.get_cloned(parent_name) {
+                .Some(next_idx) => { cur_idx = next_idx }
+                .None => break
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn sort_data_layer_defs(mut defs: Vec<DataLayerDef>) {
+    defs.sort_by(|a: DataLayerDef, b: DataLayerDef| -> Ordering {
+        pe_codec.cmp_str_bytes(a.name, b.name)
+    })
+}
+
+priv fn sort_actor_entries(mut entries: Vec<ActorSpatialEntry>) {
+    entries.sort_by(|a: ActorSpatialEntry, b: ActorSpatialEntry| -> Ordering {
+        pe_codec.cmp_str_bytes(a.actor_id, b.actor_id)
+    })
+}
+
+/// Validates every invariant of `OfpaManifest` (slug, grid size, data layers, actor paths/bounds/digests).
+pub fn OfpaManifest.validate(m: OfpaManifest) -> Result<(), EngineFault> {
+    if m.format != OFPA_FORMAT_VERSION {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "unsupported OFPA manifest format '${m.format}'"))
+    }
+    if m.schema != ENGINE_API {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "unsupported OFPA manifest schema ${m.schema}"))
+    }
+    validate_level_slug(m.level_slug)?
+    if m.scene_name.is_empty() || has_nul_or_control(m.scene_name) {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "invalid sceneName in OFPA manifest"))
+    }
+    if !std.f64.is_finite(m.grid_cell_size) || m.grid_cell_size <= 0.0 || m.grid_cell_size > OFPA_MAX_CELL_SIZE {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "gridCellSize must be finite and in (0, 1000000]"))
+    }
+    let meta = std.json.Value.parse(m.scene_meta_json) catch {
+        std.json.Bad { .. } => return .Err(EngineFault.new("ofpa_malformed_manifest", "sceneMeta is malformed JSON"))
+    }
+    if !meta.is_object() {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "sceneMeta must be a JSON object"))
+    }
+    if meta.get_view("entities") is .Some(_) {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "sceneMeta must not contain inline 'entities'"))
+    }
+    validate_data_layer_defs(m.data_layers.view_of())?
+
+    let seen_actors = pe_codec.SortedMap.with_capacity<bool>(m.actors.len())
+    for i in 0u64..m.actors.len() {
+        let a = m.actors[i]
+        validate_actor_id(a.actor_id)?
+        if seen_actors.contains(a.actor_id) {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "duplicate actorId '${a.actor_id}' in manifest"))
+        }
+        let _ = seen_actors.insert(a.actor_id.clone(), true)
+        validate_ofpa_rel_path(a.file_rel_path)?
+        let expected_rel = ofpa_actor_rel_path(m.level_slug, a.actor_id)?
+        if a.file_rel_path != expected_rel {
+            return .Err(EngineFault.new("ofpa_path_traversal", "manifest fileRelPath '${a.file_rel_path}' does not match canonical hash path for '${a.actor_id}'"))
+        }
+        for k in 0u64..3u64 {
+            if !std.f32.is_finite(a.bounds_min[k]) || !std.f32.is_finite(a.bounds_max[k]) || a.bounds_min[k] > a.bounds_max[k] {
+                return .Err(EngineFault.new("ofpa_malformed_manifest", "invalid AABB bounds for actor '${a.actor_id}'"))
+            }
+        }
+        for j in 0u64..a.data_layers.len() {
+            validate_data_layer_name(a.data_layers[j])?
+        }
+        if !is_hex_digest_64(a.content_digest) {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "invalid contentDigest for actor '${a.actor_id}'"))
+        }
+    }
+    .Ok(())
+}
+
+/// Binary-search lookup of an `ActorSpatialEntry` by `actor_id` in O(log N).
+pub fn OfpaManifest.find_actor_index(m: OfpaManifest, actor_id: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = m.actors.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(m.actors[mid].actor_id, actor_id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+/// Binary-search lookup of a `DataLayerDef` by `name` in O(log L).
+pub fn OfpaManifest.find_data_layer_index(m: OfpaManifest, name: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = m.data_layers.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(m.data_layers[mid].name, name) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+/// Computes the effective runtime state of a registered Data Layer taking parent layers into account.
+/// If any ancestor is `Unloaded`, the child is effectively `Unloaded`; if any ancestor is `Loaded`
+/// (not `Activated`), the child caps at `Loaded`.
+pub fn OfpaManifest.effective_layer_state(m: OfpaManifest, name: str) -> Option<DataLayerRuntimeState> {
+    let .Some(idx) = m.find_data_layer_index(name) else { return .None }
+    let state = m.data_layers[idx].runtime_state
+    let cur = idx
+    let guard = 0u64
+    while m.data_layers[cur].parent_layer is .Some(pname) {
+        guard += 1u64
+        if guard > m.data_layers.len() { return .Some(.Unloaded) }
+        let .Some(pidx) = m.find_data_layer_index(pname) else { return .Some(.Unloaded) }
+        let pstate = m.data_layers[pidx].runtime_state
+        if pstate == .Unloaded {
+            return .Some(.Unloaded)
+        }
+        if pstate == .Loaded && state == .Activated {
+            state = .Loaded
+        }
+        cur = pidx
+    }
+    .Some(state)
+}
+
+/// Returns sorted names of all Data Layers whose effective runtime state is `Loaded` or `Activated`.
+pub fn OfpaManifest.active_layer_names(m: OfpaManifest) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..m.data_layers.len() {
+        let name = m.data_layers[i].name
+        if m.effective_layer_state(name) is .Some(st) && st != .Unloaded {
+            out.push(name.clone())
+        }
+    }
+    move out
+}
+
+/// Serializes `OfpaManifest` to deterministic pretty-printed Git-friendly JSON.
+pub fn OfpaManifest.to_json(m: OfpaManifest) -> Result<str, EngineFault> {
+    m.validate()?
+    let root = empty_object()
+    add_member(mut root, "format", text_value(m.format))
+    add_member(mut root, "schema", std.json.Value.Number { value: std.json.Number { text: "${m.schema}" } })
+    add_member(mut root, "levelSlug", text_value(m.level_slug))
+    add_member(mut root, "sceneName", text_value(m.scene_name))
+    add_member(mut root, "sceneSchema", std.json.Value.Number { value: std.json.Number { text: "${m.scene_schema}" } })
+    add_member(mut root, "gridCellSize", std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f64_shortest(m.grid_cell_size) } })
+
+    let dl_items = Vec.with_capacity<std.json.Value>(m.data_layers.len())
+    for i in 0u64..m.data_layers.len() {
+        let d = m.data_layers[i]
+        let obj = empty_object()
+        add_member(mut obj, "name", text_value(d.name))
+        add_member(mut obj, "runtimeState", text_value(d.runtime_state.as_str()))
+        add_member(mut obj, "editorVisible", std.json.Value.Bool { value: d.editor_visible })
+        match d.parent_layer {
+            .Some(p) => add_member(mut obj, "parentLayer", text_value(p))
+            .None => add_member(mut obj, "parentLayer", std.json.Value.Null)
+        }
+        dl_items.push(move obj)
+    }
+    add_member(mut root, "dataLayers", list_value(move dl_items))
+
+    let meta_val = std.json.Value.parse(m.scene_meta_json) catch {
+        std.json.Bad { .. } => return .Err(EngineFault.new("ofpa_malformed_manifest", "sceneMeta is malformed JSON"))
+    }
+    add_member(mut root, "sceneMeta", move meta_val)
+
+    let actor_items = Vec.with_capacity<std.json.Value>(m.actors.len())
+    for i in 0u64..m.actors.len() {
+        let a = m.actors[i]
+        let obj = empty_object()
+        add_member(mut obj, "actorId", text_value(a.actor_id))
+        add_member(mut obj, "fileRelPath", text_value(a.file_rel_path))
+        add_member(mut obj, "cellX", std.json.Value.Number { value: std.json.Number { text: "${a.cell_x}" } })
+        add_member(mut obj, "cellZ", std.json.Value.Number { value: std.json.Number { text: "${a.cell_z}" } })
+        add_member(mut obj, "boundsMin", numbers_value(a.bounds_min))
+        add_member(mut obj, "boundsMax", numbers_value(a.bounds_max))
+        add_member(mut obj, "dataLayers", texts_value(a.data_layers.view_of()))
+        add_member(mut obj, "contentDigest", text_value(a.content_digest))
+        actor_items.push(move obj)
+    }
+    add_member(mut root, "actors", list_value(move actor_items))
+    .Ok(encode_value_pretty(root))
+}
+
+priv fn parse_req_i32(v: std.json.Value, key: str) -> Result<i32, EngineFault> {
+    let .Some(.Number { value }) = v.get_view(key) else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "missing integer '${key}'"))
+    }
+    let n = std.num.parse_i64(value.text) catch {
+        _ => return .Err(EngineFault.new("ofpa_malformed_manifest", "invalid integer '${key}'"))
+    }
+    if n < -2147483648i64 || n > 2147483647i64 {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "integer '${key}' out of i32 range"))
+    }
+    .Ok(n.to_i32())
+}
+
+priv fn parse_req_u32(v: std.json.Value, key: str) -> Result<u32, EngineFault> {
+    let .Some(.Number { value }) = v.get_view(key) else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "missing unsigned integer '${key}'"))
+    }
+    let n = std.num.parse_u64(value.text) catch {
+        _ => return .Err(EngineFault.new("ofpa_malformed_manifest", "invalid unsigned integer '${key}'"))
+    }
+    if n > 4294967295u64 {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "unsigned integer '${key}' out of u32 range"))
+    }
+    .Ok(n.to_u32())
+}
+
+/// Parses and strictly validates `level.ofpa.json`.
+pub fn OfpaManifest.from_json(raw: str) -> Result<OfpaManifest, EngineFault> {
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .Err(EngineFault.new("ofpa_malformed_manifest", "malformed JSON in level.ofpa.json"))
+    }
+    if !root.is_object() {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "level.ofpa.json root must be a JSON object"))
+    }
+    let .Some(.Str { value: format }) = root.get_view("format") else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "level.ofpa.json missing 'format'"))
+    }
+    let schema = parse_req_u32(root, "schema")?
+    let .Some(.Str { value: level_slug }) = root.get_view("levelSlug") else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "level.ofpa.json missing 'levelSlug'"))
+    }
+    let .Some(.Str { value: scene_name }) = root.get_view("sceneName") else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "level.ofpa.json missing 'sceneName'"))
+    }
+    let scene_schema = parse_req_u32(root, "sceneSchema")?
+    let .Some(grid_cell_size) = extract_finite_f64_opt(root, "gridCellSize") else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "level.ofpa.json missing finite numeric 'gridCellSize'"))
+    }
+
+    let .Some(.List { items: dl_raw }) = root.get_view("dataLayers") else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "level.ofpa.json missing 'dataLayers' array"))
+    }
+    let data_layers = Vec.with_capacity<DataLayerDef>(dl_raw.len())
+    for i in 0u64..dl_raw.len() {
+        let item = dl_raw[i]
+        if !item.is_object() {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "dataLayers entry must be an object"))
+        }
+        let .Some(.Str { value: dname }) = item.get_view("name") else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "dataLayers entry missing 'name'"))
+        }
+        let .Some(.Str { value: state_str }) = item.get_view("runtimeState") else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "dataLayers entry missing 'runtimeState'"))
+        }
+        let runtime_state = DataLayerRuntimeState.parse(state_str)?
+        let .Some(.Bool { value: editor_visible }) = item.get_view("editorVisible") else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "dataLayers entry missing boolean 'editorVisible'"))
+        }
+        let parent_layer: Option<str> = match item.get_view("parentLayer") {
+            .None | .Some(.Null) => .None
+            .Some(.Str { value: ps }) => .Some(ps.clone())
+            _ => return .Err(EngineFault.new("ofpa_malformed_manifest", "dataLayers entry 'parentLayer' must be string or null"))
+        }
+        data_layers.push(DataLayerDef {
+            name: dname.clone()
+            runtime_state
+            editor_visible
+            parent_layer: move parent_layer
+        })
+    }
+    sort_data_layer_defs(mut data_layers)
+
+    let .Some(meta_val) = root.get_view("sceneMeta") else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "level.ofpa.json missing 'sceneMeta' object"))
+    }
+    if !meta_val.is_object() {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "level.ofpa.json 'sceneMeta' must be an object"))
+    }
+    let scene_meta_json = encode_value_compact(meta_val)
+
+    let .Some(.List { items: actors_raw }) = root.get_view("actors") else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "level.ofpa.json missing 'actors' array"))
+    }
+    let actors = Vec.with_capacity<ActorSpatialEntry>(actors_raw.len())
+    for i in 0u64..actors_raw.len() {
+        let item = actors_raw[i]
+        if !item.is_object() {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry must be an object"))
+        }
+        let .Some(.Str { value: actor_id }) = item.get_view("actorId") else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry missing 'actorId'"))
+        }
+        let .Some(.Str { value: file_rel_path }) = item.get_view("fileRelPath") else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry missing 'fileRelPath'"))
+        }
+        let cell_x = parse_req_i32(item, "cellX")?
+        let cell_z = parse_req_i32(item, "cellZ")?
+        let .Some(bmin_v) = item.get_view("boundsMin") else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry missing 'boundsMin'"))
+        }
+        let .Some(bounds_min) = extract_finite_f32_3(bmin_v) else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry 'boundsMin' must be 3 finite numbers"))
+        }
+        let .Some(bmax_v) = item.get_view("boundsMax") else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry missing 'boundsMax'"))
+        }
+        let .Some(bounds_max) = extract_finite_f32_3(bmax_v) else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry 'boundsMax' must be 3 finite numbers"))
+        }
+        let .Some(.List { items: litems }) = item.get_view("dataLayers") else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry missing 'dataLayers' array"))
+        }
+        let alayers = Vec.with_capacity<str>(litems.len())
+        for j in 0u64..litems.len() {
+            let .Str { value: lv } = litems[j] else {
+                return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry 'dataLayers' must contain strings"))
+            }
+            alayers.push(lv.clone())
+        }
+        let .Some(.Str { value: content_digest }) = item.get_view("contentDigest") else {
+            return .Err(EngineFault.new("ofpa_malformed_manifest", "actors entry missing 'contentDigest'"))
+        }
+        actors.push(ActorSpatialEntry {
+            actor_id: actor_id.clone()
+            file_rel_path: file_rel_path.clone()
+            cell_x
+            cell_z
+            bounds_min
+            bounds_max
+            data_layers: sort_and_dedup_strings(move alayers)
+            content_digest: content_digest.clone()
+        })
+    }
+    sort_actor_entries(mut actors)
+
+    let m = OfpaManifest {
+        format: format.clone()
+        schema
+        level_slug: level_slug.clone()
+        scene_name: scene_name.clone()
+        scene_schema
+        grid_cell_size
+        data_layers: move data_layers
+        scene_meta_json: move scene_meta_json
+        actors: move actors
+    }
+    m.validate()?
+    .Ok(move m)
+}

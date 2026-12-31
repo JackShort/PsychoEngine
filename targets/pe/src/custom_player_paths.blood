@@ -1,0 +1,218 @@
+/// Paths that every system accepts, and writing the workspace safely.
+namespace pe
+
+// --- Windows Long-Path & `\\?\` Prefix Hygiene
+
+/// Strips Windows extended-length `\\?\` / `\\?\UNC\` prefixes and normalizes slashes while
+/// preserving drive roots (`C:/`) and POSIX root (`/`).
+pub fn normalize_path(path: str) -> str {
+    let clean = if path.starts_with("\\\\?\\UNC\\") || path.starts_with("//?/UNC/") {
+        let rest = path[8u64..path.len()].clone()
+        "//${rest.replace("\\", "/")}"
+    } else if path.starts_with("\\\\?\\") || path.starts_with("//?/") {
+        let rest = path[4u64..path.len()].clone()
+        rest.replace("\\", "/")
+    } else {
+        path.replace("\\", "/")
+    }
+    while clean.len() > 1u64 && clean.ends_with("/") && !is_windows_drive_root(clean) {
+        clean = clean[0u64..clean.len() - 1u64].clone()
+    }
+    clean
+}
+
+/// True for `C:/` or `C:` (Windows drive root, case-insensitive ASCII drive letter).
+pub fn is_windows_drive_root(path: str) -> bool {
+    let b: [u8] = path
+    if b.len() != 2u64 && b.len() != 3u64 { return false }
+    let letter = (b[0u64] >= 65u8 && b[0u64] <= 90u8) || (b[0u64] >= 97u8 && b[0u64] <= 122u8)
+    if !letter || b[1u64] != 58u8 { return false }
+    b.len() == 2u64 || b[2u64] == 47u8
+}
+
+/// Rejects `..` path traversal even inside Windows `\\?\` paths where OS canonicalizers treat
+/// `..` as a literal segment.
+pub fn has_parent_traversal(path: str) -> bool {
+    let norm = normalize_path(path)
+    let parts = norm.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." { return true }
+    }
+    false
+}
+
+/// Counts UTF-16 code units of a UTF-8 string (Windows Win32 `MAX_PATH` counts UTF-16 units).
+pub fn windows_utf16_len(path: str) -> u64 {
+    let b: [u8] = path
+    let units: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let lead = b[i]
+        if lead < 0x80u8 {
+            units += 1u64
+            i += 1u64
+        } else if (lead & 0xe0u8) == 0xc0u8 {
+            units += 1u64
+            i += 2u64
+        } else if (lead & 0xf0u8) == 0xe0u8 {
+            units += 1u64
+            i += 3u64
+        } else {
+            // 4-byte UTF-8 -> UTF-16 surrogate pair (2 code units)
+            units += 2u64
+            i += 4u64
+        }
+    }
+    units
+}
+
+/// Checks Windows 258-char CWD and 260-char MAX_PATH limits, returning an actionable error when
+/// exceeded (port of `origin/main:crates/pe/src/custom_build.rs::too_long_for_windows`).
+pub fn check_windows_path_budget(
+    output_dir: str,
+    db_dir: str,
+    max_rel_len: u64,
+    stderr: str,
+) -> Option<str> {
+    let norm_out = normalize_path(output_dir)
+    let norm_db = normalize_path(db_dir)
+    let out_len = windows_utf16_len(norm_out)
+    let db_len = windows_utf16_len(norm_db)
+    if out_len > WIN_MAX_CWD {
+        return .Some("the path of the output directory has ${out_len} UTF-16 characters, and Windows can run the compiler only where it has at most ${WIN_MAX_CWD}; choose a shorter --output")
+    }
+    if max_rel_len > 0u64 && out_len + 1u64 + max_rel_len >= WIN_MAX_PATH {
+        let worst = out_len + 1u64 + max_rel_len
+        return .Some("the output workspace reaches ${worst} UTF-16 characters (Windows limit ${WIN_MAX_PATH}); choose a shorter --output")
+    }
+    if db_len + WIN_DB_HEADROOM >= WIN_MAX_PATH
+        && (stderr.is_empty() || stderr.contains("LNK1104") || stderr.contains("path too long") || stderr.contains("filename or extension is too long"))
+    {
+        return .Some("the compiler database path has ${db_len} UTF-16 characters, leaving less than ${WIN_DB_HEADROOM} below the Windows ${WIN_MAX_PATH}-character limit; set TEMP to a shorter path")
+    }
+    .None
+}
+
+/// Picks a short deterministic compiler DB path so deep output folders never overflow Windows
+/// `MAX_PATH`. Uses `<output>/.db` when compact, otherwise `<temp_root>/pe-<8hex>`.
+pub fn short_staging_dir(output_dir: str, temp_root: Option<str>) -> str {
+    let norm = normalize_path(output_dir)
+    let local_db = "${norm}/.db"
+    if windows_utf16_len(local_db) + WIN_DB_HEADROOM < WIN_MAX_PATH {
+        return local_db
+    }
+    let h = pe_codec.Sha256Hasher.new()
+    h.update_str(norm)
+    let tag = h.finish_hex()[0u64..8u64].clone()
+    match temp_root {
+        .Some(tmp) => {
+            let clean_tmp = normalize_path(tmp)
+            if !clean_tmp.is_empty() { return "${clean_tmp}/pe-${tag}" }
+            local_db
+        }
+        .None => local_db
+    }
+}
+
+priv fn host_temp_dir() -> Option<str> needs { std.sys.Env } {
+    for key in ["PE_CUSTOM_TMP", "TEMP", "TMP", "TMPDIR"] {
+        if std.sys.Env.var(key) is .Some(v) && !v.trim().is_empty() {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// The full normalized path of a folder that need not exist yet.
+priv fn full_path(path: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let clean = normalize_path(path)
+    if clean == "/" || is_windows_drive_root(clean) { return .Ok(clean) }
+    if (try std.sys.Fs.resolve(clean)) is .Ok(full) { return .Ok(normalize_path(full)) }
+    let (parent, name) = match engine.rsplit_once_byte(clean, 47u8) {
+        .Some((before, after)) => (if before.is_empty() { "/" } else { before }, after)
+        .None => (".", clean.clone())
+    }
+    if name.is_empty() || name == "." || name == ".." || parent == clean {
+        return .Err(engine.EngineFault.new("io_error", "cannot open '${path}'"))
+    }
+    let p_full = full_path(parent)?
+    if p_full.ends_with("/") { .Ok("${p_full}${name}") } else { .Ok("${p_full}/${name}") }
+}
+
+// --- Writing the Workspace Safely
+
+/// Writes the custom workspace into `output`, an empty folder or (with `force`) one previously
+/// written by `pe build --custom`. Old generated folders are removed first so stale files never linger.
+pub fn PlayerFiles.write_to(
+    p: PlayerFiles, output: str, engine_root: str, outside: [ThirdPartyPlugin], force: bool,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let to = full_path(output)?
+    let root = full_path(engine_root)?
+    if to == root || root.starts_with("${to}/") {
+        return .Err(refuse("the output must not be the folder of the engine or one around it"))
+    }
+    for group in ["pkg", "packages", "plugins", "ffi", "targets"] {
+        if "${to}/".starts_with("${root}/${group}/") {
+            return .Err(refuse("the output must not be in the source of the engine: ${root}/${group}"))
+        }
+    }
+    for i in 0u64..outside.len() {
+        let from = full_path(outside[i].path)?
+        if to == from || from.starts_with("${to}/") || to.starts_with("${from}/") {
+            return .Err(refuse("the output and the folder of the plugin '${outside[i].package_name}' must not hold each other"))
+        }
+    }
+    if std.os.target_os() == 2u8 {
+        if check_windows_path_budget(to, "${to}/.db", p.max_rel_len, "") is .Some(why) {
+            return .Err(refuse(why))
+        }
+    }
+    let there = std.sys.Fs.list(to) catch { _ => Vec.new<std.sys.DirEntry>() }
+    if !there.is_empty() {
+        let is_player = std.sys.Fs.exists("${to}/${PLAYER_MARK}") catch { _ => false }
+        if !is_player || !force {
+            let hint = if is_player { "pass --force to replace the player in it" } else { "it holds no player, so nothing in it is replaced" }
+            return .Err(engine.EngineFault.new("output_exists", "output directory '${output}' is not empty; ${hint}"))
+        }
+        for part in ["program", "linked", "x", "pkg", "packages", "plugins", "ffi", "src"] {
+            if (try std.sys.Fs.remove_tree("${to}/${part}")) is .Err(e) && !(e.kind is .NotFound) {
+                return .Err(engine.EngineFault.new("io_error", "cannot replace ${to}/${part}: ${e.kind.message()}"))
+            }
+        }
+        let _ = try std.sys.Fs.remove("${to}/package.blood")
+    }
+    let made = std.Set.new<str>()
+    let names = p.files.keys_view()
+    write_file_bytes(to, PLAYER_MARK, b"Written by pe build --custom. With --force it replaces everything here.\n", mut made)?
+    for i in 0u64..names.len() {
+        write_file_bytes(to, names[i], p.files.val(i).view_of(), mut made)?
+    }
+    .Ok(())
+}
+
+priv const PLAYER_MARK: str = "custom-player.txt"
+
+priv fn write_file_bytes(
+    root: str, path: str, bytes: [u8], mut made: std.Set<str>,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let folder = match engine.rsplit_once_byte(path, 47u8) { .Some((before, _)) => "${root}/${before}", .None => root.clone() }
+    if !made.contains(folder) {
+        if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) {
+            return .Err(engine.EngineFault.new("io_error", "cannot create ${folder}: ${e.kind.message()}"))
+        }
+        made.insert(move folder)
+    }
+    let full = "${root}/${path}"
+    let fd = std.sys.Fs.open(full, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => return .Err(engine.EngineFault.new("io_error", "cannot write ${full}: ${e.kind.message()}"))
+    }
+    let write_res = try std.sys.Fs.write_all(fd, bytes)
+    let close_res = try std.sys.Fs.close(move fd)
+    if write_res is .Err(e) {
+        return .Err(engine.EngineFault.new("io_error", "cannot write ${full}: ${e.kind.message()}"))
+    }
+    if close_res is .Err(e) {
+        return .Err(engine.EngineFault.new("io_error", "cannot write ${full}: ${e.kind.message()}"))
+    }
+    .Ok(())
+}

@@ -1,0 +1,420 @@
+/// Hands a command to the installed version, and verifies a distribution.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Bootstrap Dispatcher Handoff (`installation.rs::launch`)
+// ---------------------------------------------------------------------------
+
+pub enum DispatchResult {
+    /// Proceed in-process with these arguments (with `__pe_dispatch_v1` stripped if delegated).
+    Continue { args: Vec<str> }
+    /// Already executed (delegated child exited with `exit_code`, or JSON/error produced directly).
+    Done { exit_code: u8, output_json: Option<str> }
+}
+
+priv fn exit_to_u8(ex: std.sys.Exit) -> u8 {
+    match ex {
+        .Code { code } => code
+        .Signal { number } => 128u8 + number
+        .Unknown => 1u8
+    }
+}
+
+priv fn spawn_dispatched_child(
+    exe_path: str,
+    argv: [str],
+    overrides: [(str, str)],
+    removals: [str],
+    stdin_replay: Option<str>,
+) -> Result<u8, engine.EngineFault> needs { std.sys.Env, std.sys.Process } {
+    let raw_argv = Vec.with_capacity<std.bytes.Bytes>(argv.len() + 1u64)
+    let p_bytes = std.bytes.Bytes.with_capacity(exe_path.len())
+    p_bytes.push_str(exe_path)
+    raw_argv.push(move p_bytes)
+    for i in 0u64..argv.len() {
+        let ab = std.bytes.Bytes.with_capacity(argv[i].len())
+        ab.push_str(argv[i])
+        raw_argv.push(move ab)
+    }
+    let env_map = build_child_env_map(overrides, removals)?
+    let rcmd = std.sys.RawCommand {
+        argv: move raw_argv
+        cwd: ""
+        env: .Some(move env_map)
+        raw_win_args: .None
+    }
+    match stdin_replay {
+        .Some(input_txt) => {
+            let opts = std.sys.SpawnOptions {
+                stdin: .Pipe
+                stdout: .Inherit
+                stderr: .Inherit
+                own_group: false
+                reset_sigpipe: true
+                detached: false
+            }
+            let child = std.sys.spawn_stdin_raw(rcmd, opts) catch {
+                _ => return .Err(engine.EngineFault.new("dispatch_error", "failed to spawn '${exe_path}'"))
+            }
+            let ib: [u8] = input_txt
+            let write_res = try child.write_all(ib)
+            let ex = child.close_exit() catch {
+                _ => return .Err(engine.EngineFault.new("dispatch_error", "failed waiting on '${exe_path}'"))
+            }
+            let code = exit_to_u8(ex)
+            if code == 0u8 && write_res is .Err(_) {
+                return .Err(engine.EngineFault.new("dispatch_error", "failed writing stdin replay to '${exe_path}'"))
+            }
+            .Ok(code)
+        }
+        .None => {
+            let opts = std.sys.SpawnOptions {
+                stdin: .Inherit
+                stdout: .Inherit
+                stderr: .Inherit
+                own_group: false
+                reset_sigpipe: true
+                detached: false
+            }
+            let ex = std.sys.run_raw_inherit(rcmd, opts) catch {
+                _ => return .Err(engine.EngineFault.new("dispatch_error", "failed to execute '${exe_path}'"))
+            }
+            .Ok(exit_to_u8(ex))
+        }
+    }
+}
+
+priv fn read_selector_source_io(op: str, path: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw_bytes = if path == "-" {
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let chunk = std.bytes.Bytes.with_capacity(65536u64)
+        loop {
+            chunk.clear()
+            let got = std.sys.Stdio.read_in(mut chunk) catch {
+                std.sys.IoError { .. } => return .Err(engine.EngineFault.new("io_error", "failed reading standard input"))
+            }
+            if got == 0u64 { break }
+            out.push_bytes(chunk.view_of())
+            if out.len() > engine.MAX_CLI_INPUT_BYTES + 1u64 { break }
+        }
+        out.into_vec()
+    } else if is_regular_file(path) {
+        std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => return .Err(engine.EngineFault.new("io_error", "failed reading '${path}'"))
+        }
+    } else {
+        return .Ok("")
+    }
+    if raw_bytes.len() > engine.MAX_CLI_INPUT_BYTES {
+        return .Err(engine.EngineFault.new("oversized_request", "input of ${op} exceeds 64 MiB"))
+    }
+    .Ok(std.text.from_utf8_lossy(raw_bytes.view_of()))
+}
+
+priv fn is_management_op(op: str) -> bool {
+    op == "install" || op == "rollback" || op == "update" || op == "pin" || op == "unpin" || op == "versions"
+}
+
+priv fn is_pure_rollback_args(args: [str]) -> bool {
+    if args.len() == 0u64 || args[0u64] != "rollback" { return false }
+    for i in 1u64..args.len() {
+        if args[i] != "--pretty" && args[i] != "--json" { return false }
+    }
+    true
+}
+
+priv fn clone_args_vec(args: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(args.len())
+    for i in 0u64..args.len() { out.push(args[i].clone()) }
+    out
+}
+
+/// Only the installed dispatcher chooses an SDK. Project files and a development
+/// ENGINE_HOME must never select a compiler executable implicitly.
+priv fn installed_toolchain(home: str) -> str needs { std.sys.Fs } {
+    let dir = "${home}/toolchain"
+    if is_symlink_path(dir) || !is_regular_file("${dir}/sdk") || !is_regular_file("${dir}/std-store/sysroot.k2") { return "" }
+    dir
+}
+
+/// Implements the 2-stage bootstrap dispatcher handoff matching `origin/main::installation::launch`:
+/// - When running from `$prefix/bin/pe` with `$prefix/active` (and `$prefix/bootstrap.sha256` or active):
+///   snapshots `active`, verifies `DISPATCHER`, handles damaged-`DISPATCHER` recovery on `rollback`,
+///   and delegates to `$prefix/versions/<current>/bin/pe __pe_dispatch_v1 ...`
+/// - When delegated via `__pe_dispatch_v1` in `$prefix/versions/<current>`:
+///   validates handoff env, selects target version (session > `PSYCHOENGINE_VERSION` > pin > active),
+///   refuses unavailable pins cleanly, and delegates with `ENGINE_HOME=$prefix/versions/<selected>`
+///   (replaying stdin if consumed by selector!).
+pub fn try_bootstrap_dispatch(raw_args: [str]) -> DispatchResult
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if raw_args.len() > 0u64 && raw_args[0u64] == "__pe_activation_guard" {
+        return .Continue { args: clone_args_vec(raw_args) }
+    }
+    let exe_raw = std.sys.Process.self_path() catch { _ => return .Continue { args: clone_args_vec(raw_args) } }
+    let exe_norm = exe_raw.replace("\\", "/")
+    let .Some((bin_dir, exe_name)) = engine.rsplit_once_byte(exe_norm, 47u8) else {
+        return .Continue { args: clone_args_vec(raw_args) }
+    }
+    if exe_name != pe_exe_name() {
+        return .Continue { args: clone_args_vec(raw_args) }
+    }
+    let .Some((root, bin_leaf)) = engine.rsplit_once_byte(bin_dir, 47u8) else {
+        return .Continue { args: clone_args_vec(raw_args) }
+    }
+    if bin_leaf != "bin" || root.is_empty() {
+        return .Continue { args: clone_args_vec(raw_args) }
+    }
+    if is_regular_file("${root}/sdk.json") {
+        return .Continue { args: clone_args_vec(raw_args) }
+    }
+
+    let delegated = is_regular_file("${root}/${DISTRIBUTION_MANIFEST}")
+    if !delegated && !is_regular_file("${root}/active") {
+        // Regular local checkout binary under some bin/ dir, not a managed installation prefix
+        return .Continue { args: clone_args_vec(raw_args) }
+    }
+
+    let work_args = clone_args_vec(raw_args)
+    let prefix = ""
+    let current = ""
+
+    if delegated {
+        if work_args.len() == 0u64 || work_args[0u64] != DISPATCHER_HANDOFF {
+            return .Continue { args: move work_args }
+        }
+        let .Some(p_env) = std.sys.Env.var("PSYCHOENGINE_HOME") else {
+            let f = engine.EngineFault.new("missing_launcher", "missing launcher")
+            return .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+        }
+        let cur_v = engine.ENGINE_VERSION
+        let disp_v = std.sys.Env.var("PSYCHOENGINE_DISPATCH") ?? ""
+        let inst_dir = match installation_dir(p_env, cur_v) {
+            .Ok(d) => d
+            .Err(f) => return .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+        }
+        let c_inst = std.sys.Fs.resolve(inst_dir) catch { _ => inst_dir.clone() }
+        let c_root = std.sys.Fs.resolve(root) catch { _ => root.clone() }
+        if disp_v != cur_v || c_inst != c_root {
+            let f = engine.EngineFault.new("invalid_dispatcher", "incorrect dispatcher handoff")
+            return .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+        }
+        // Strip __pe_dispatch_v1 prefix
+        let stripped = Vec.with_capacity<str>(work_args.len() - 1u64)
+        for i in 1u64..work_args.len() { stripped.push(work_args[i].clone()) }
+        work_args = move stripped
+        prefix = p_env
+        current = cur_v.clone()
+    } else {
+        prefix = root.clone()
+        current = match read_active_record(prefix) {
+            .Ok(rec) => rec.current
+            .Err(f) => return .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+        }
+    }
+
+    let state = match std.sys.Env.var("ENGINE_STATE") {
+        .Some(s) => if !s.is_empty() { s } else { "${prefix}/state" }
+        .None => "${prefix}/state"
+    }
+
+    // Stage 1: Bootstrap launcher ($prefix/bin/pe) delegates to active release's verified dispatcher
+    if !delegated {
+        let undo = is_pure_rollback_args(work_args.view_of())
+        let disp_res = verify_dispatcher(prefix, current)
+        match disp_res {
+            .Ok(.None) => {
+                if undo {
+                    return match rollback_installation_json(prefix, current, .None) {
+                        .Ok(j) => .Done { exit_code: 0u8, output_json: .Some(j) }
+                        .Err(f) => .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("rollback")) }
+                    }
+                }
+            }
+            .Err(reason) => {
+                if undo {
+                    // Never execute a damaged dispatcher to undo it; recover directly!
+                    return match rollback_installation_json(prefix, current, .Some(reason.message)) {
+                        .Ok(j) => .Done { exit_code: 0u8, output_json: .Some(j) }
+                        .Err(f) => .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("rollback")) }
+                    }
+                }
+                return .Done { exit_code: 1u8, output_json: .Some(reason.to_envelope_json("dispatch")) }
+            }
+            .Ok(.Some((home, digest))) => {
+                let child_args = Vec.with_capacity<str>(work_args.len() + 1u64)
+                child_args.push(DISPATCHER_HANDOFF.clone())
+                for i in 0u64..work_args.len() { child_args.push(work_args[i].clone()) }
+                let ov = Vec.new<(str, str)>()
+                ov.push(("ENGINE_HOME", home.clone()))
+                ov.push(("PE_INSTALLED_TOOLCHAIN", installed_toolchain(home)))
+                ov.push(("ENGINE_STATE", state.clone()))
+                ov.push(("PSYCHOENGINE_HOME", prefix.clone()))
+                ov.push(("PSYCHOENGINE_SELECTED", current.clone()))
+                ov.push(("PSYCHOENGINE_BOOTSTRAP", engine.ENGINE_VERSION.clone()))
+                ov.push(("PSYCHOENGINE_DISPATCH", current.clone()))
+                ov.push(("PSYCHOENGINE_DISPATCH_SHA256", digest))
+                if !(std.os.target() is .Windows) && work_args.len() > 0u64 && (work_args[0u64] == "install" || work_args[0u64] == "update") {
+                    ov.push(("PATH", unix_system_path_env()))
+                }
+                let child_exe = "${home}/bin/${pe_exe_name()}"
+                return match spawn_dispatched_child(child_exe, child_args.view_of(), ov.view_of(), [], .None) {
+                    .Ok(code) => .Done { exit_code: code, output_json: .None }
+                    .Err(f) => .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+                }
+            }
+        }
+    }
+
+    // Stage 2: Select target runtime version (session > PSYCHOENGINE_VERSION > project pin > current)
+    let verified = current.clone()
+    let is_mgmt = work_args.len() > 0u64 && is_management_op(work_args[0u64])
+    let route = if is_mgmt {
+        VersionSelection.empty()
+    } else {
+        match select_version_route(work_args.view_of(), |op, p| -> Result<str, engine.EngineFault> {
+            read_selector_source_io(op, p)
+        }) {
+            .Ok(r) => move r
+            .Err(f) => return .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+        }
+    }
+    let selected = if is_mgmt {
+        current.clone()
+    } else {
+        match select_installed_version(route, state, current) {
+            .Ok(v) => v
+            .Err(f) => return .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+        }
+    }
+
+    // Fast path: already running the selected version and stdin wasn't consumed!
+    if delegated && selected == verified && (route.stdin_payload is .None) {
+        return .Continue { args: move work_args }
+    }
+
+    let target_home = match installation_dir(prefix, selected) {
+        .Ok(h) => h
+        .Err(f) => return .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+    }
+    if selected != verified {
+        if verify_dispatcher(prefix, selected) is .Err(f) {
+            return .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+        }
+    }
+
+    let ov = Vec.new<(str, str)>()
+    let rem = Vec.new<str>()
+    ov.push(("ENGINE_HOME", target_home.clone()))
+    ov.push(("PE_INSTALLED_TOOLCHAIN", installed_toolchain(target_home)))
+    ov.push(("ENGINE_STATE", state))
+    ov.push(("PSYCHOENGINE_HOME", prefix))
+    ov.push(("PSYCHOENGINE_SELECTED", selected))
+    if !delegated {
+        ov.push(("PSYCHOENGINE_BOOTSTRAP", engine.ENGINE_VERSION.clone()))
+        ov.push(("PSYCHOENGINE_DISPATCH", engine.ENGINE_VERSION.clone()))
+        rem.push("PSYCHOENGINE_DISPATCH_SHA256")
+        if !(std.os.target() is .Windows) && work_args.len() > 0u64 && (work_args[0u64] == "install" || work_args[0u64] == "update") {
+            ov.push(("PATH", unix_system_path_env()))
+        }
+    }
+    let child_exe = "${target_home}/bin/${pe_exe_name()}"
+    match spawn_dispatched_child(child_exe, work_args.view_of(), ov.view_of(), rem.view_of(), route.stdin_payload) {
+        .Ok(code) => .Done { exit_code: code, output_json: .None }
+        .Err(f) => .Done { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dispatch")) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Distribution Inventory Verifier (`verify_distribution_dir`)
+// ---------------------------------------------------------------------------
+
+/// Verifies a signed distribution directory (`distribution.json` schema, version, optional
+/// `DISPATCHER` binding, symlink rejection, exact byte size, and SHA-256 of every listed file).
+pub fn verify_distribution_dir(home: str, expected_version: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${home}/${DISTRIBUTION_MANIFEST}") catch {
+        _ => return .Err(engine.EngineFault.new("missing_manifest", "missing ${DISTRIBUTION_MANIFEST}"))
+    }
+    let v = engine.parse_json_obj(raw)?
+    let schema = match engine.j_opt_str(v, "schema") { .Some(s) => s, .None => "" }
+    let ver = match engine.j_opt_str(v, "version") { .Some(s) => s, .None => "" }
+    if schema != "psychoengine.distribution.v1" || ver != expected_version {
+        return .Err(engine.EngineFault.new("invalid_manifest", "distribution metadata does not match PsychoEngine ${expected_version}"))
+    }
+    let total_bytes: u64 = 0u64
+    let file_count: u64 = 0u64
+    let bin_rel = "bin/${pe_exe_name()}"
+    let bin_sha = ""
+    let has_disp_in_files = false
+
+    if v.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let rel = keys[i].clone()
+            if rel.contains("..") || rel.starts_with("/") || rel.contains("\\") || rel.contains(":") {
+                return .Err(engine.EngineFault.new("invalid_manifest", "unsafe distribution path '${rel}'"))
+            }
+            // Reject any symlink along the path inside the distribution
+            let segs = rel.split("/")
+            let cur = home.clone()
+            for si in 0u64..segs.len() {
+                let seg = segs[si]
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    return .Err(engine.EngineFault.new("invalid_manifest", "unsafe distribution path '${rel}'"))
+                }
+                cur = "${cur}/${seg}"
+                if is_symlink_path(cur) {
+                    return .Err(engine.EngineFault.new("invalid_manifest", "link in distribution at '${rel}'"))
+                }
+            }
+            let expected_sha = match engine.j_opt_str(values[i], "sha256") { .Some(s) => s, .None => "" }
+            let expected_len = engine.j_opt_u64(values[i], "bytes", 0u64)?
+            if rel == bin_rel { bin_sha = expected_sha.clone() }
+            if rel == DISPATCHER_FILE { has_disp_in_files = true }
+
+            let st = std.sys.Fs.lstat(cur) catch {
+                _ => return .Err(engine.EngineFault.new("missing_file", "missing distribution file '${rel}'"))
+            }
+            if !(st.kind is std.sys.FileKind.File) || st.len != expected_len {
+                return .Err(engine.EngineFault.new("size_mismatch", "incorrect size for '${rel}'"))
+            }
+            let data = std.sys.Fs.read(cur) catch {
+                _ => return .Err(engine.EngineFault.new("missing_file", "missing distribution file '${rel}'"))
+            }
+            if data.len() != expected_len {
+                return .Err(engine.EngineFault.new("size_mismatch", "incorrect size for '${rel}'"))
+            }
+            if pe_codec.sha256(data.view_of()) != expected_sha {
+                return .Err(engine.EngineFault.new("checksum_mismatch", "checksum mismatch for '${rel}'"))
+            }
+            total_bytes += data.len()
+            file_count += 1u64
+        }
+    } else {
+        return .Err(engine.EngineFault.new("invalid_manifest", "missing files inventory"))
+    }
+
+    if read_dispatch_digest(home, expected_version)? is .Some(disp_dig) {
+        if !has_disp_in_files || bin_sha != disp_dig {
+            return .Err(engine.EngineFault.new("invalid_dispatcher", "dispatcher is not bound to the verified CLI"))
+        }
+    }
+
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"verified\":true,\"files\":")
+    jb.push_u64(file_count)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(total_bytes)
+    if engine.j_opt_str(v, "target") is .Some(t) {
+        jb.push_raw(",\"target\":")
+        jb.push_str(t)
+    }
+    if engine.j_opt_str(v, "licenseStatus") is .Some(ls) {
+        jb.push_raw(",\"licenseStatus\":")
+        jb.push_str(ls)
+    }
+    if engine.j_opt_str(v, "signingKey") is .Some(sk) {
+        jb.push_raw(",\"signingKey\":")
+        jb.push_str(sk)
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}

@@ -1,0 +1,583 @@
+/// Tests of sound and compiled runs through the service.
+namespace engine
+
+priv fn svc_test_read_wav_pcm16(mut svc: EngineService, sid: str, art_id: str) -> Vec<i16> {
+    let wav = Vec.new<u8>()
+    let off = 0u64
+    while true {
+        let r = match svc.call("artifact.read", "{\"session\":\"${sid}\",\"id\":\"${art_id}\",\"offset\":${off},\"bytes\":262144}") {
+            .Ok(s) => s
+            .Err(_) => break
+        }
+        let rv = object_value(r)
+        let b64 = j_opt_str(rv, "data") ?? ""
+        if b64.is_empty() { break }
+        let chunk = match (try pe_codec.base64_decode(b64)) {
+            .Ok(b) => move b
+            .Err(_) => break
+        }
+        if chunk.is_empty() { break }
+        for bi in 0u64..chunk.len() { wav.push(chunk[bi]) }
+        off = wav.len()
+        let total = j_opt_u64(rv, "total", 0u64) catch { _ => 0u64 }
+        if total > 0u64 && off >= total { break }
+        if chunk.len() < 262144u64 { break }
+    }
+    let n = if wav.len() > 44u64 { (wav.len() - 44u64) / 2u64 } else { 0u64 }
+    let out = Vec.with_capacity<i16>(n)
+    for i in 0u64..n {
+        let p = 44u64 + i * 2u64
+        let u = wav[p].to_u16() | (wav[p + 1u64].to_u16() << 8u16)
+        let s = if u >= 32768u16 { (u.to_i32() - 65536i32).to_i16() } else { u.to_i32().to_i16() }
+        out.push(s)
+    }
+    out
+}
+
+priv fn svc_test_tick_sides(pcm: [i16], tick_idx: u64, ticks_n: u64) -> (f64, f64) {
+    let lo = tick_idx * 800u64
+    let hi = lo + ticks_n * 800u64
+    let el = 0.0
+    let er = 0.0
+    for f in lo..hi {
+        let l = pcm[f * 2u64].to_i32().to_f64()
+        let r = pcm[f * 2u64 + 1u64].to_i32().to_f64()
+        el += l * l
+        er += r * r
+    }
+    (el, er)
+}
+
+test "audio_render_procedural_mix_and_run_replay_parity" {
+    // 1. Direct mix + run replay matching `film_audio.py::check()` (`motor` with move + velocity + stop)
+    let p = Project.blank("aud-check", "Aud Check")
+    let svc = EngineService.local("/tmp/svc-audio-check", p)
+    let (sess, info_json) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    let head = j_opt_str(object_value(info_json), "revision") ?? ""
+    let sid = sess.id.clone()
+    let script = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let t = ci.i64_or(\"tick\", 0i64) catch { _ => 0i64 }\n    if t == 1i64 { return .Ok(\"{\\\"sounds\\\":[{\\\"cue\\\":\\\"motor\\\",\\\"instance\\\":\\\"craft\\\",\\\"at\\\":[-3,1,0],\\\"velocity\\\":[0,0,0]}],\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50}}\") }\n    if t == 8i64 { return .Ok(\"{\\\"sounds\\\":[{\\\"move\\\":\\\"craft\\\",\\\"at\\\":[3,1,0],\\\"velocity\\\":[1,0,0]}],\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50}}\") }\n    if t == 15i64 { return .Ok(\"{\\\"sounds\\\":[{\\\"stop\\\":\\\"craft\\\"}],\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50}}\") }\n    .Ok(\"{\\\"sounds\\\":[],\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50}}\")\n}\n"
+    let play_json = "{\"state\":{},\"controls\":{\"move\":false,\"look\":false},\"audio\":{\"graphs\":{\"motor\":{\"continuous\":true,\"bus\":\"effects\",\"gain\":0.35,\"spatial\":{\"distance\":{\"model\":\"inverse\",\"min\":3,\"max\":100,\"rolloff\":0.05}},\"nodes\":[{\"type\":\"oscillator\",\"id\":\"hum\",\"hz\":450}]},\"bell\":{\"duration\":0.2,\"bus\":\"ui\",\"nodes\":[{\"type\":\"oscillator\",\"id\":\"o\",\"hz\":660}]}},\"graphMix\":{\"spatial\":{\"panning\":\"pan\"}}}}"
+    let sjb = JsonOut.with_capacity(512u64)
+    sjb.push_str(script)
+    let script_q = sjb.into_str()
+    let patch_args = "{\"session\":\"${sid}\",\"base\":\"${head}\",\"ops\":[{\"op\":\"game.set\",\"field\":\"play\",\"value\":${play_json}},{\"op\":\"script.set\",\"id\":\"game\",\"source\":${script_q}}],\"requestKey\":\"p1\"}"
+    let patched = match svc.call("scene.patch", patch_args) {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq("patch: ${e.message} args=${patch_args}", e.code, ""); return }
+    }
+    let rev = j_opt_str(patched, "revision") ?? ""
+    assert !rev.is_empty()
+
+    // Refuses mixing `sample` and `tick` (`tests/plugins/audio.py:235`)
+    let bad_res = svc.call("audio.render", "{\"session\":\"${sid}\",\"mix\":{\"events\":[{\"sample\":8,\"tick\":0,\"cue\":\"bell\"}]},\"requestKey\":\"bad-t\"}")
+    assert bad_res.is_err()
+
+    // Direct `mix` with duplicate ID drop (`tests/plugins/audio.py:239-255`)
+    let dmix = svc.call("audio.render", "{\"session\":\"${sid}\",\"mix\":{\"samples\":16000,\"loops\":false,\"events\":[{\"id\":\"a\",\"cue\":\"bell\",\"sample\":800},{\"id\":\"a\",\"cue\":\"bell\",\"sample\":1600}]},\"requestKey\":\"dmix\"}")
+    let dmv = match dmix { .Ok(s) => object_value(s), .Err(e) => { std.test.assert_eq("dmix: ${e.message}", e.code, ""); return } }
+    assert j_opt_str(dmv, "physicalOutput") == .Some("unmeasured")
+    let drep = value_below(dmv, ["report"])
+    assert (j_opt_u64(drep, "scheduled", 0u64) catch { _ => 0u64 }) == 1u64
+    assert (j_opt_u64(drep, "dropped", 0u64) catch { _ => 0u64 }) == 1u64
+
+    // Run replay (`film_audio.py::check()` + `fromTick` refusal + `play.inspect` unchanged)
+    let started = match svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"requestKey\":\"rs1\"}") {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq("run.start: ${e.message}", e.code, ""); return }
+    }
+    let rid = j_opt_str(started, "run") ?? ""
+    assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"ticks\":20,\"requestKey\":\"st1\"}") is .Ok(_)
+    let before_inspect = match svc.call("play.inspect", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") { .Ok(s) => s, .Err(_) => "" }
+
+    let rendered = match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"requestKey\":\"ar1\"}") {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq("audio.render run: ${e.message}", e.code, ""); return }
+    }
+    // Live run must never be mutated by `audio.render`
+    let after_inspect = match svc.call("play.inspect", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") { .Ok(s) => s, .Err(_) => "" }
+    assert before_inspect == after_inspect
+    // Refuses `fromTick` beyond cursor
+    assert svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"fromTick\":21,\"requestKey\":\"ar-bad\"}").is_err()
+
+    let art_id = j_opt_str(value_below(rendered, ["artifact"]), "id") ?? ""
+    let pcm = svc_test_read_wav_pcm16(mut svc, sid, art_id)
+    assert pcm.len() == 21u64 * 800u64 * 2u64
+    let (bl, br) = svc_test_tick_sides(pcm.view_of(), 4u64, 2u64)
+    let (al, ar) = svc_test_tick_sides(pcm.view_of(), 11u64, 2u64)
+    let (sl, sr) = svc_test_tick_sides(pcm.view_of(), 18u64, 2u64)
+    assert bl > br
+    assert ar > al
+    let min_act = if bl < ar { bl } else { ar }
+    assert (sl + sr) * 100.0 < min_act
+
+    // Offset crop matches slice of full render byte-for-byte (`tests/plugins/audio.py:273-275`)
+    let cropped = match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"mix\":{\"offset\":3200,\"samples\":8000},\"requestKey\":\"ar-crop\"}") {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq("crop: ${e.message}", e.code, ""); return }
+    }
+    let crop_id = j_opt_str(value_below(cropped, ["artifact"]), "id") ?? ""
+    let cpcm = svc_test_read_wav_pcm16(mut svc, sid, crop_id)
+    assert cpcm.len() == 8000u64 * 2u64
+    for i in 0u64..cpcm.len() {
+        assert cpcm[i] == pcm[3200u64 * 2u64 + i]
+    }
+}
+
+test "audio_render_floating_origin_voyage_matches_unshifted_world" {
+    let run_voyage = |recenter: u64| -> Vec<i16> {
+        let p = Project.blank("voyage-${recenter}", "Voyage")
+        let svc = EngineService.local("/tmp/svc-audio-voyage-${recenter}", p)
+        let (sess, info_json) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => return Vec.new<i16>()
+        }
+        let head = j_opt_str(object_value(info_json), "revision") ?? ""
+        let sid = sess.id.clone()
+        let vscript = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.i64_or(\"tick\", 0i64) catch { _ => 0i64 }\n    let actors_c = ci.field(\"actors\") catch { _ => std.json.Cursor.new(\"{}\") }\n    let hero_c = actors_c.field(\"hero\") catch { _ => std.json.Cursor.new(\"{}\") }\n    let tr_c = hero_c.field(\"translation\") catch { _ => std.json.Cursor.new(\"[0,0,0]\") }\n    let x_c = tr_c.index(0u64) catch { _ => std.json.Cursor.new(\"0\") }\n    let hx = x_c.as_f64() catch { _ => 0.0f64 }\n    let eye_x = hx\n    if tick >= 30i64 && tick < 44i64 { eye_x = hx + 9.0f64 }\n    let tgt_x = hx + 3.0f64\n    let ahead = hx + 4.5f64\n    if tick == 2i64 { ahead = hx + 4.0f64 }\n    let is_cut = tick == 30i64 || tick == 44i64\n    let rem = tick % 20i64\n    if tick == 2i64 { return .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[$${eye_x},2,6],\\\"target\\\":[$${tgt_x},1,0],\\\"fov\\\":50,\\\"cut\\\":$${is_cut}},\\\"sounds\\\":[{\\\"cue\\\":\\\"motor\\\",\\\"instance\\\":\\\"craft\\\",\\\"at\\\":[$${ahead},1,0],\\\"velocity\\\":[60,0,0]}]}\") }\n    if rem == 0i64 || tick == 48i64 { return .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[$${eye_x},2,6],\\\"target\\\":[$${tgt_x},1,0],\\\"fov\\\":50,\\\"cut\\\":$${is_cut}},\\\"sounds\\\":[{\\\"move\\\":\\\"craft\\\",\\\"at\\\":[$${ahead},1,0],\\\"velocity\\\":[60,0,0]}]}\") }\n    .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[$${eye_x},2,6],\\\"target\\\":[$${tgt_x},1,0],\\\"fov\\\":50,\\\"cut\\\":$${is_cut}}}\")\n}\n"
+        let levels = "{\"version\":1,\"initial\":\"start\",\"shared\":[\"camera\",\"hero\"],\"references\":[\"hero\"],\"scenes\":{\"start\":{}},\"cells\":{\"size\":32,\"origins\":{\"start\":[0,0,0]},\"focus\":\"hero\",\"terrain\":{\"segments\":16,\"seed\":9,\"relief\":0.2,\"ridges\":2},\"stream\":{\"extent\":{\"min\":[-2,0,-2],\"max\":[12,0,2]},\"recenter\":${recenter}}}}"
+        let play = "{\"state\":{},\"controls\":{\"move\":false,\"look\":false},\"physics\":{\"gravity\":[0,0,0]},\"levels\":${levels},\"audio\":{\"reverb\":0,\"graphs\":{\"motor\":{\"continuous\":true,\"gain\":0.35,\"spatial\":{\"distance\":{\"model\":\"inverse\",\"min\":3,\"max\":100,\"rolloff\":0.05}},\"nodes\":[{\"type\":\"oscillator\",\"id\":\"hum\",\"hz\":450}]}},\"graphMix\":{\"spatial\":{\"panning\":\"pan\"}}}}"
+        let body = "{\"velocity\":[60,0,0],\"linearDamping\":0,\"shape\":{\"type\":\"sphere\",\"radius\":0.4}}"
+        let vjb = JsonOut.with_capacity(1024u64)
+        vjb.push_str(vscript)
+        let vscript_q = vjb.into_str()
+        let ops = "[{\"op\":\"create\",\"id\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0,4,0]},\"Driver\":{},\"Body\":${body}}},{\"op\":\"game.set\",\"field\":\"play\",\"value\":${play}},{\"op\":\"game.set\",\"field\":\"terrain\",\"value\":{\"form\":\"flat\",\"water\":\"dry\"}},{\"op\":\"script.set\",\"id\":\"game\",\"source\":${vscript_q}}]"
+        let patched = match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head}\",\"ops\":${ops},\"requestKey\":\"pv\"}") {
+            .Ok(s) => object_value(s)
+            .Err(e) => { std.test.assert_eq("voyage patch(${recenter}): ${e.message}", e.code, ""); return Vec.new<i16>() }
+        }
+        let rev = j_opt_str(patched, "revision") ?? ""
+        let st = match svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"requestKey\":\"rsv\"}") {
+            .Ok(s) => object_value(s)
+            .Err(e) => { std.test.assert_eq("voyage start(${recenter}): ${e.message}", e.code, ""); return Vec.new<i16>() }
+        }
+        let rid = j_opt_str(st, "run") ?? ""
+        if svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"ticks\":80,\"requestKey\":\"stv\"}") is .Err(e) {
+            std.test.assert_eq("voyage step(${recenter}): ${e.message}", e.code, ""); return Vec.new<i16>()
+        }
+        let ren = match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"requestKey\":\"arv\"}") {
+            .Ok(s) => object_value(s)
+            .Err(e) => { std.test.assert_eq("voyage render(${recenter}): ${e.message}", e.code, ""); return Vec.new<i16>() }
+        }
+        let aid = j_opt_str(value_below(ren, ["artifact"]), "id") ?? ""
+        svc_test_read_wav_pcm16(mut svc, sid, aid)
+    }
+    let rec1 = run_voyage(1u64)
+    let rec8 = run_voyage(8u64)
+    assert rec1.len() == 81u64 * 800u64 * 2u64
+    assert rec1.len() == rec8.len()
+    let diff_sq = 0.0
+    let tot_sq = 0.0
+    for i in (4u64 * 1600u64)..rec1.len() {
+        let a = rec1[i].to_i32().to_f64()
+        let b = rec8[i].to_i32().to_f64()
+        let d = a - b
+        diff_sq += d * d
+        tot_sq += b * b
+    }
+    assert tot_sq > 1000000.0
+    assert std.f64.sqrt(diff_sq) < std.f64.sqrt(tot_sq) * 0.005
+}
+
+priv fn svc_test_make_mono_wav(rate: u32, frames: u64, hz: f64, amp: f64) -> Vec<u8> {
+    let data_bytes = (frames * 2u64).to_u32()
+    let riff_size = data_bytes + 36u32
+    let out = Vec.with_capacity<u8>(44u64 + frames * 2u64)
+    out.push_bytes(b"RIFF")
+    out.push((riff_size & 0xffu32).to_u8()); out.push(((riff_size >> 8u32) & 0xffu32).to_u8())
+    out.push(((riff_size >> 16u32) & 0xffu32).to_u8()); out.push(((riff_size >> 24u32) & 0xffu32).to_u8())
+    out.push_bytes(b"WAVEfmt ")
+    out.push(16u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(1u8); out.push(0u8); out.push(1u8); out.push(0u8)
+    out.push((rate & 0xffu32).to_u8()); out.push(((rate >> 8u32) & 0xffu32).to_u8())
+    out.push(((rate >> 16u32) & 0xffu32).to_u8()); out.push(((rate >> 24u32) & 0xffu32).to_u8())
+    let br = rate * 2u32
+    out.push((br & 0xffu32).to_u8()); out.push(((br >> 8u32) & 0xffu32).to_u8())
+    out.push(((br >> 16u32) & 0xffu32).to_u8()); out.push(((br >> 24u32) & 0xffu32).to_u8())
+    out.push(2u8); out.push(0u8); out.push(16u8); out.push(0u8)
+    out.push_bytes(b"data")
+    out.push((data_bytes & 0xffu32).to_u8()); out.push(((data_bytes >> 8u32) & 0xffu32).to_u8())
+    out.push(((data_bytes >> 16u32) & 0xffu32).to_u8()); out.push(((data_bytes >> 24u32) & 0xffu32).to_u8())
+    for i in 0u64..frames {
+        let s = std.f64.round(std.f64.sin(pe_math.TAU_F64 * hz * i.to_f64() / rate.to_f64()) * amp).to_i32()
+        let u = if s < 0i32 { (65536i32 + s).to_u16() } else { s.to_u16() }
+        out.push((u & 0xffu16).to_u8())
+        out.push(((u >> 8u16) & 0xffu16).to_u8())
+    }
+    out
+}
+
+/// The sound nodes that a host hands over where it links the plugin for sound. This package links none.
+priv fn svc_test_sound_nodes(plugin: str) -> Option<std.json.Value> {
+    if plugin != "audio" { return .None }
+    let .Ok(library) = try std.json.Value.parse(r#"{"version":1,"nodes":{"glass":{"inputs":[],"controls":{"hz":{"default":440,"min":20,"max":12000},"modHz":{"default":1256,"min":20,"max":12000},"depth":{"default":330,"min":0,"max":4000},"level":{"default":0.24,"min":0,"max":1}},"nodes":[{"id":"mod","type":"oscillator","hz":{"control":"modHz"}},{"id":"tone","type":"oscillator","hz":{"control":"hz"},"modulator":"mod","depth":{"control":"depth"}},{"id":"out","type":"gain","input":"tone","gain":{"control":"level"}}],"output":"out"}}}"#) else { return .None }
+    .Some(move library)
+}
+
+test "audio_py_and_sound_events_py_full_engine_parity" {
+    // Part A: Full `tests/plugins/audio.py` engine flow (inspect, budget, plugin glass == plain, refusals, draft set/remove)
+    let p = Project.blank("aud-full", "Aud Full")
+    let tone_wav = svc_test_make_mono_wav(16000u32, 4000u64, 440.0f64, 5000.0f64)
+    let tone_dig = pe_codec.digest(tone_wav.view_of())
+    let tone_rec = "{\"format\":\"wav\",\"digest\":\"${tone_dig}\",\"bytes\":${tone_wav.len()},\"source\":\"assets/tone.wav\",\"author\":\"test\",\"license\":\"test\",\"distribute\":true,\"settings\":{\"cue\":\"beep\",\"pcm\":{\"sampleRate\":16000,\"frames\":4000,\"channels\":1}}}"
+    assert p.put_record("assets/tone.asset.json", .Some(tone_rec)) is .Ok(_)
+    let svc = EngineService.local("/tmp/svc-audio-py-full", p)
+    svc.plugins.dsp_library = .Some(pe_plugin.DspLibraryProvider { lookup: svc_test_sound_nodes })
+    let _ = svc.evidence.blobs.insert(move tone_dig, move tone_wav)
+    let (sess, info_json) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    let sid = sess.id.clone()
+    let head = j_opt_str(object_value(info_json), "revision") ?? ""
+
+    // Empty inspect has graphs == []
+    let empty_insp = match svc.call("audio.inspect", "{\"session\":\"${sid}\"}") { .Ok(s) => object_value(s), .Err(_) => { assert false; return } }
+    assert match empty_insp.get_view("graphs") { .Some(.List { items }) => items.len() == 0u64, _ => false }
+
+    // Patch play.audio + 4 graphs (`bell`, `air`, `chime` via plugin audio:glass, `chimePlain`)
+    let ops = "[{\"op\":\"game.set\",\"field\":\"play\",\"value\":{\"state\":{},\"sdk\":{\"version\":1},\"controls\":{\"move\":false,\"actions\":[{\"id\":\"reply\",\"key\":\"Space\"}]},\"audio\":{\"reverb\":0,\"graphMix\":{\"voices\":4,\"gains\":{\"music\":0.65},\"zones\":[{\"id\":\"hall\",\"center\":[0,0,0],\"halfExtents\":[50,50,50],\"fade\":2,\"send\":0.55}]},\"ambient\":{\"graph\":\"air\",\"gain\":0.12},\"cues\":{\"answer\":{\"graph\":\"bell\",\"gain\":0.65,\"pitch\":1.25,\"bus\":\"ui\",\"caption\":\"Reply\"},\"beep\":{\"file\":\"tone\"},\"alias\":{\"file\":\"tone\",\"pitch\":1.5}}}}},{\"op\":\"audio.set\",\"id\":\"bell\",\"value\":{\"duration\":0.74,\"gain\":0.33,\"bus\":\"effects\",\"seed\":17,\"nodes\":[{\"id\":\"mod\",\"type\":\"oscillator\",\"hz\":4.2},{\"id\":\"strike\",\"type\":\"oscillator\",\"wave\":\"triangle\",\"hz\":{\"keys\":[[0,920],[0.018,660],[0.7,630]]},\"modulator\":\"mod\",\"depth\":8},{\"id\":\"hiss\",\"type\":\"noise\",\"color\":\"pink\"},{\"id\":\"soft\",\"type\":\"gain\",\"input\":\"hiss\",\"gain\":0.07},{\"id\":\"sum\",\"type\":\"mix\",\"inputs\":[\"strike\",\"soft\"]},{\"id\":\"tone\",\"type\":\"filter\",\"input\":\"sum\",\"mode\":\"lowpass\",\"hz\":3500},{\"id\":\"v\",\"type\":\"envelope\",\"input\":\"tone\",\"attack\":0.003,\"decay\":0.18,\"sustain\":0.02,\"release\":0.16,\"duration\":0.36},{\"id\":\"echo\",\"type\":\"delay\",\"input\":\"v\",\"seconds\":0.108,\"feedback\":0.22,\"mix\":0.23,\"pingPong\":true},{\"id\":\"room\",\"type\":\"reverb\",\"input\":\"echo\",\"mix\":0.14}]}},{\"op\":\"audio.set\",\"id\":\"air\",\"value\":{\"duration\":1,\"gain\":0.1,\"bus\":\"ambient\",\"fade\":0.022,\"seed\":23,\"nodes\":[{\"id\":\"airflow\",\"type\":\"noise\",\"color\":\"brown\"},{\"id\":\"breeze\",\"type\":\"filter\",\"mode\":\"lowpass\",\"input\":\"airflow\",\"hz\":580}]}},{\"op\":\"audio.set\",\"id\":\"chime\",\"value\":{\"duration\":0.4,\"nodes\":[{\"id\":\"body\",\"type\":\"plugin\",\"plugin\":\"audio\",\"node\":\"glass\",\"controls\":{\"hz\":660}},{\"id\":\"ring\",\"type\":\"envelope\",\"input\":\"body\",\"attack\":0.004,\"decay\":0.2,\"sustain\":0.1,\"release\":0.05}]}},{\"op\":\"audio.set\",\"id\":\"chimePlain\",\"value\":{\"duration\":0.4,\"nodes\":[{\"id\":\"mod\",\"type\":\"oscillator\",\"hz\":1256},{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":660,\"modulator\":\"mod\",\"depth\":330},{\"id\":\"body\",\"type\":\"gain\",\"input\":\"tone\",\"gain\":0.24},{\"id\":\"ring\",\"type\":\"envelope\",\"input\":\"body\",\"attack\":0.004,\"decay\":0.2,\"sustain\":0.1,\"release\":0.05}]}}]"
+    let patched = match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head}\",\"ops\":${ops},\"requestKey\":\"g1\"}") {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq("patch: ${e.message}", e.code, ""); return }
+    }
+    let rev = j_opt_str(patched, "revision") ?? ""
+    let plan = match svc.call("audio.inspect", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"bake\":true,\"source\":true}") {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq("inspect: ${e.message}", e.code, ""); return }
+    }
+    assert j_opt_str(plan, "verdict") == .Some("pass")
+    assert (j_opt_u64(plan, "impulseBytes", 0u64) catch { _ => 0u64 }) == 4u64 * 4u64 * 96000u64
+    let costs = value_below(plan, ["files"])
+    assert (j_opt_u64(costs, "decodeRate", 0u64) catch { _ => 0u64 }) == 16000u64
+    assert (j_opt_u64(costs, "encodedBytes", 0u64) catch { _ => 0u64 }) == 8044u64
+    assert (j_opt_u64(costs, "decodedBytes", 0u64) catch { _ => 0u64 }) == 16000u64
+    assert j_opt_str(costs, "decodePolicy") == .Some("source")
+
+    let chime_dig = ""
+    let plain_dig = ""
+    let bell_frames = 0u64
+    let air_frames = 0u64
+    if plan.get_view("graphs") is .Some(.List { items }) {
+        assert items.len() == 4u64
+        for i in 0u64..items.len() {
+            let gid = j_opt_str(items[i], "id") ?? ""
+            let clip = value_below(items[i], ["clip"])
+            let fr = j_opt_u64(clip, "frames", 0u64) catch { _ => 0u64 }
+            let dg = j_opt_str(clip, "digest") ?? ""
+            if gid == "bell" { bell_frames = fr }
+            if gid == "air" { air_frames = fr }
+            if gid == "chime" { chime_dig = dg.clone() }
+            if gid == "chimePlain" { plain_dig = dg.clone() }
+        }
+    } else { assert false; return }
+    assert bell_frames == 35520u64 && air_frames == 48000u64
+    assert !chime_dig.is_empty() && chime_dig == plain_dig
+
+    // Preview with missing file
+    let prev = match svc.call("audio.inspect", "{\"session\":\"${sid}\",\"value\":{\"music\":{\"file\":\"missing\"}}}") {
+        .Ok(s) => object_value(s)
+        .Err(_) => { assert false; return }
+    }
+    assert j_opt_bool(prev, "preview", false) && j_opt_str(prev, "verdict") == .Some("fail")
+
+    // Refusals: strange plugin, cycle, removing referenced bell
+    match svc.call("audio.set", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"id\":\"strange\",\"value\":{\"duration\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"plugin\",\"plugin\":\"nobody\",\"node\":\"glass\"}]},\"dryRun\":true}") {
+        .Err(e) => assert e.message.contains("plugin nobody")
+        .Ok(_) => assert false
+    }
+    match svc.call("audio.set", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"id\":\"bad\",\"value\":{\"duration\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"gain\",\"input\":\"a\"}]},\"dryRun\":true}") {
+        .Err(e) => assert e.message.contains("cycle")
+        .Ok(_) => assert false
+    }
+    match svc.call("audio.remove", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"id\":\"bell\",\"dryRun\":true}") {
+        .Err(e) => assert e.message.contains("bell")
+        .Ok(_) => assert false
+    }
+
+    // Part A2: `tests/plugins/audio.py:260-284` run.start + run.input(12, reply) + run.step(93) + audio.render + crop + fromTick
+    let game_src = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.u64_or(\"tick\", 0u64) catch { _ => 0u64 }\n    let reply = ci.bool_or(\"reply\", false) catch { _ => false }\n    let out = std.bytes.Bytes.with_capacity(128u64)\n    out.push_str(\"{\\\"sounds\\\":[\")\n    let first = true\n    if tick == 3u64 {\n        out.push_str(\"{\\\"cue\\\":\\\"bell\\\",\\\"at\\\":[2,1,0],\\\"offsetSamples\\\":120}\")\n        first = false\n    }\n    if reply {\n        if !first { out.push_byte(44u8) }\n        out.push_str(\"{\\\"cue\\\":\\\"answer\\\"}\")\n    }\n    out.push_str(\"]}\")\n    .Ok(out.into_str_lossy())\n}\n"
+    let gjb = JsonOut.with_capacity(512u64)
+    gjb.push_str(game_src)
+    let rev_game = j_opt_str(object_value(match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"ops\":[{\"op\":\"script.set\",\"id\":\"game\",\"source\":${gjb.into_str()}}],\"requestKey\":\"gs1\"}") {
+        .Ok(s) => s
+        .Err(e) => { std.test.assert_eq("script.set: ${e.message}", e.code, ""); return }
+    }), "revision") ?? ""
+    let run_a = j_opt_str(object_value(match svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev_game}\",\"seat\":0,\"requestKey\":\"ar-play\"}") {
+        .Ok(s) => s
+        .Err(e) => { std.test.assert_eq("run.start a: ${e.message}", e.code, ""); return }
+    }), "run") ?? ""
+    assert svc.call("run.input", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"expectedTick\":0,\"command\":{\"id\":\"cmd-12\",\"action\":\"input\",\"input\":{\"reply\":1},\"tick\":12,\"seat\":0},\"requestKey\":\"cmd-12\"}") is .Ok(_)
+    assert svc.call("run.input", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"expectedTick\":0,\"command\":{\"id\":\"cmd-13\",\"action\":\"input\",\"input\":{},\"tick\":13,\"seat\":0},\"requestKey\":\"cmd-13\"}") is .Ok(_)
+    assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"expectedTick\":0,\"ticks\":93,\"requestKey\":\"adv93\"}") is .Ok(_)
+    let st_a = match svc.call("play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run_a}\"}") { .Ok(s) => s, .Err(_) => "" }
+    let take_a = match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"requestKey\":\"auto93\"}") {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq("take_a: ${e.message}", e.code, ""); return }
+    }
+    let tl_a = value_below(take_a, ["report"])
+    assert (j_opt_u64(tl_a, "scheduled", 0u64) catch { _ => 0u64 }) == 3u64
+    assert (j_opt_u64(value_below(take_a, ["source"]), "events", 0u64) catch { _ => 0u64 }) == 2u64
+    assert (j_opt_u64(tl_a, "samples", 0u64) catch { _ => 0u64 }) == 94u64 * 800u64
+    if tl_a.get_view("voices") is .Some(.List { items: vs }) {
+        assert vs.len() == 3u64
+        assert j_opt_bool(vs[0u64], "looping", false)
+        assert (j_opt_u64(vs[0u64], "start", 99u64) catch { _ => 99u64 }) == 0u64
+        assert (j_opt_u64(vs[1u64], "start", 0u64) catch { _ => 0u64 }) == 2520u64
+        assert (j_opt_u64(vs[2u64], "start", 0u64) catch { _ => 0u64 }) == 9600u64
+        assert j_opt_str(vs[0u64], "bus") == .Some("ambient")
+        assert j_opt_str(vs[1u64], "bus") == .Some("effects")
+        assert j_opt_str(vs[2u64], "bus") == .Some("ui")
+    } else { assert false; return }
+    let full_a = svc_test_read_wav_pcm16(mut svc, sid, j_opt_str(value_below(take_a, ["artifact"]), "id") ?? "")
+    let crop_a = match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"requestKey\":\"crop93\",\"mix\":{\"offset\":8000,\"samples\":47000}}") {
+        .Ok(s) => svc_test_read_wav_pcm16(mut svc, sid, j_opt_str(value_below(object_value(s), ["artifact"]), "id") ?? "")
+        .Err(_) => Vec.new<i16>()
+    }
+    assert crop_a.len() == 47000u64 * 2u64
+    for i in 0u64..crop_a.len() { assert crop_a[i] == full_a[8000u64 * 2u64 + i] }
+    let bed_a = svc_test_read_wav_pcm16(mut svc, sid, j_opt_str(value_below(object_value(match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"mix\":{\"stem\":\"ambient\"},\"requestKey\":\"bed93\"}") { .Ok(s) => s, .Err(_) => "{}" }), ["artifact"]), "id") ?? "")
+    let tail_a = svc_test_read_wav_pcm16(mut svc, sid, j_opt_str(value_below(object_value(match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"mix\":{\"stem\":\"ambient\"},\"fromTick\":80,\"requestKey\":\"tail93\"}") { .Ok(s) => s, .Err(_) => "{}" }), ["artifact"]), "id") ?? "")
+    assert tail_a.len() == bed_a.len() - 800u64 * 80u64 * 2u64
+    for i in 0u64..tail_a.len() { assert tail_a[i] == bed_a[800u64 * 80u64 * 2u64 + i] }
+    let wet_a = svc_test_read_wav_pcm16(mut svc, sid, j_opt_str(value_below(object_value(match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"mix\":{\"offset\":64000},\"requestKey\":\"wet93\"}") { .Ok(s) => s, .Err(_) => "{}" }), ["artifact"]), "id") ?? "")
+    assert wet_a.len() == full_a.len() - 64000u64 * 2u64
+    for i in 0u64..wet_a.len() { assert wet_a[i] == full_a[64000u64 * 2u64 + i] }
+    assert match svc.call("play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run_a}\"}") { .Ok(s) => s == st_a, .Err(_) => false }
+    match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"fromTick\":94,\"requestKey\":\"rng93\"}") {
+        .Err(e) => assert e.message.contains("fromTick")
+        .Ok(_) => assert false
+    }
+
+    // Draft audio.set + audio.inspect(id="draft", source=true) + audio.remove
+    let dry_str = "{\"duration\":0.04,\"nodes\":[{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":220}]}"
+    let staged = match svc.call("audio.set", "{\"session\":\"${sid}\",\"base\":\"${rev_game}\",\"id\":\"draft\",\"value\":${dry_str},\"requestKey\":\"dr1\"}") {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq("draft: ${e.message}", e.code, ""); return }
+    }
+    let rev_dr = j_opt_str(staged, "revision") ?? ""
+    let dr_insp = match svc.call("audio.inspect", "{\"session\":\"${sid}\",\"id\":\"draft\",\"source\":true}") { .Ok(s) => object_value(s), .Err(_) => { assert false; return } }
+    assert j_opt_str(value_below(dr_insp, ["source", "nodes"]), "0") is .None
+    assert match value_below(dr_insp, ["source"]).get_view("duration") { .Some(v) => std.f64.abs((v.as_f64() ?? 0.0f64) - 0.04f64) < 1.0e-6, _ => false }
+    assert svc.call("audio.remove", "{\"session\":\"${sid}\",\"base\":\"${rev_dr}\",\"id\":\"draft\",\"requestKey\":\"rm1\"}") is .Ok(_)
+
+    // Part B: Full `tests/plugins/sound-events.py` engine flow (Venom step, soundTimeline, soundCursors, snapshot/restore)
+    let p2 = Project.blank("snd-ev", "Sound Events")
+    let probe_wav = svc_test_make_mono_wav(48000u32, 48000u64, 330.0f64, 8192.0f64)
+    let probe_dig = pe_codec.digest(probe_wav.view_of())
+    let probe_rec = "{\"format\":\"wav\",\"digest\":\"${probe_dig}\",\"bytes\":${probe_wav.len()},\"source\":\"assets/probe.wav\",\"author\":\"test\",\"license\":\"test\",\"distribute\":true,\"settings\":{\"cue\":\"bed\",\"pcm\":{\"sampleRate\":48000,\"frames\":48000,\"channels\":1}}}"
+    assert p2.put_record("assets/source.asset.json", .Some(probe_rec)) is .Ok(_)
+    let svc2 = EngineService.local("/tmp/svc-sound-events", p2)
+    let _ = svc2.evidence.blobs.insert(move probe_dig, move probe_wav)
+    let (sess2, info2) = match svc2.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    let sid2 = sess2.id.clone()
+    let head2 = j_opt_str(object_value(info2), "revision") ?? ""
+    let se_audio = "{\"parameters\":{\"speed\":{\"default\":0,\"min\":0,\"max\":1,\"smoothMs\":10}},\"voiceLimits\":{\"tracked\":1},\"cues\":{\"voice\":{\"file\":\"source\",\"bus\":\"dialogue\",\"priority\":5},\"bed\":{\"file\":\"source\",\"bus\":\"music\",\"priority\":1},\"heel\":{\"file\":\"source\",\"bus\":\"effects\"}},\"graphs\":{\"left\":{\"duration\":0.12,\"nodes\":[{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":320}]},\"right\":{\"duration\":0.12,\"nodes\":[{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":470}]}},\"soundEvents\":{\"walk\":{\"layers\":[{\"noRepeat\":true,\"variants\":[{\"cue\":\"left\",\"weight\":3,\"pitchSpread\":0.06},{\"cue\":\"right\",\"gainSpread\":0.12}]},{\"when\":{\"parameter\":\"speed\",\"min\":0.5},\"afterSamples\":820,\"variants\":[{\"cue\":\"heel\"}]}]}}}"
+    let se_script = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let t = ci.u64_or(\"tick\", 0u64) catch { _ => 0u64 }\n    let clock = ci.field(\"soundClock\") catch { _ => std.json.Cursor.new(\"{}\") }\n    let sample = clock.u64_or(\"sample\", 0u64) catch { _ => 0u64 }\n    let rate = clock.u64_or(\"rate\", 0u64) catch { _ => 0u64 }\n    let sp = ci.field(\"soundParameters\") catch { _ => std.json.Cursor.new(\"{}\") }\n    let absent = sp.f64_or(\"absent\", -1.0f64) catch { _ => -1.0f64 }\n    let speed = sp.f64_or(\"speed\", 0.0f64) catch { _ => 0.0f64 }\n    if sample != t * 800u64 || rate != 48000u64 || absent != -1.0f64 { return .Err(\"clock\") }\n    if t == 2u64 && speed != 1.0f64 { return .Err(\"parameter ramp\") }\n    let out = std.bytes.Bytes.with_capacity(512u64)\n    out.push_str(\"{\\\"state\\\":{\\\"speed\\\":$${speed}},\\\"sounds\\\":[\")\n    if t == 1u64 {\n        out.push_str(\"{\\\"parameter\\\":\\\"speed\\\",\\\"value\\\":1,\\\"offsetSamples\\\":200},{\\\"event\\\":\\\"walk\\\",\\\"id\\\":\\\"first\\\",\\\"offsetSamples\\\":21},{\\\"event\\\":\\\"walk\\\",\\\"id\\\":\\\"first\\\",\\\"offsetSamples\\\":21},{\\\"cue\\\":\\\"bed\\\",\\\"instance\\\":\\\"quiet\\\"},{\\\"cue\\\":\\\"voice\\\",\\\"instance\\\":\\\"line\\\"}\")\n    }\n    if t == 2u64 {\n        let next_sample = sample + 1000u64\n        out.push_str(\"{\\\"event\\\":\\\"walk\\\",\\\"id\\\":\\\"next\\\",\\\"sample\\\":$${next_sample}}\")\n    }\n    if t == 5u64 { out.push_str(\"{\\\"instance\\\":\\\"line\\\",\\\"action\\\":\\\"stop\\\"}\") }\n    if t == 6u64 { out.push_str(\"{\\\"parameter\\\":\\\"speed\\\",\\\"value\\\":0,\\\"offsetSamples\\\":50}\") }\n    if t == 7u64 { out.push_str(\"{\\\"event\\\":\\\"walk\\\",\\\"id\\\":\\\"last\\\"}\") }\n    out.push_str(\"]}\")\n    .Ok(out.into_str_lossy())\n}\n"
+    let s2jb = JsonOut.with_capacity(1024u64)
+    s2jb.push_str(se_script)
+    let se_script_q = s2jb.into_str()
+    let se_ops = "[{\"op\":\"game.set\",\"field\":\"play.audio\",\"value\":${se_audio}},{\"op\":\"game.set\",\"field\":\"play.sdk\",\"value\":{\"version\":1,\"actorView\":\"none\"}},{\"op\":\"script.set\",\"id\":\"game\",\"source\":${se_script_q}}]"
+    let se_patch = match svc2.call("scene.patch", "{\"session\":\"${sid2}\",\"base\":\"${head2}\",\"ops\":${se_ops},\"requestKey\":\"se-a\"}") {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq("se patch: ${e.message}", e.code, ""); return }
+    }
+    let se_rev = j_opt_str(se_patch, "revision") ?? ""
+    let se_run = j_opt_str(object_value(match svc2.call("run.start", "{\"session\":\"${sid2}\",\"revision\":\"${se_rev}\",\"requestKey\":\"se-st\"}") {
+        .Ok(s) => s
+        .Err(e) => { std.test.assert_eq("se start: ${e.message}", e.code, ""); return }
+    }), "run") ?? ""
+
+    // Tick 0 -> 1 -> 2
+    assert svc2.call("run.step", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\",\"ticks\":1,\"expectedTick\":0,\"requestKey\":\"t1\"}") is .Ok(_)
+    let g1 = object_value(match svc2.call("play.inspect", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\"}") { .Ok(s) => s, .Err(_) => "{}" })
+    assert (j_opt_u64(value_below(g1, ["soundTimeline"]), "pending", 99u64) catch { _ => 99u64 }) == 1u64
+    assert !(value_below(g1, ["soundCursors", "quiet"]) is .Null) && !(value_below(g1, ["soundCursors", "line"]) is .Null)
+
+    assert svc2.call("run.step", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\",\"ticks\":1,\"expectedTick\":1,\"requestKey\":\"t2\"}") is .Ok(_)
+    let g2 = object_value(match svc2.call("play.inspect", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\"}") { .Ok(s) => s, .Err(_) => "{}" })
+    assert (j_opt_u64(value_below(g2, ["soundTimeline"]), "pending", 99u64) catch { _ => 99u64 }) == 2u64
+    let snap_id = j_opt_str(object_value(match svc2.call("run.snapshot", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\",\"expectedTick\":2,\"requestKey\":\"sn\"}") {
+        .Ok(s) => s
+        .Err(_) => "{}"
+    }), "snapshot") ?? ""
+    assert !snap_id.is_empty()
+
+    assert svc2.call("run.step", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\",\"ticks\":3,\"expectedTick\":2,\"requestKey\":\"t5\"}") is .Ok(_)
+    let end_step = object_value(match svc2.call("run.step", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\",\"ticks\":5,\"expectedTick\":5,\"requestKey\":\"t10\"}") {
+        .Ok(s) => s
+        .Err(e) => { std.test.assert_eq("t10: ${e.message}", e.code, ""); return }
+    })
+    let end_dig = j_opt_str(end_step, "digest") ?? ""
+    let g10 = object_value(match svc2.call("play.inspect", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\"}") { .Ok(s) => s, .Err(_) => "{}" })
+    let tl10 = std.json.encode<std.json.Value>(value_below(g10, ["soundTimeline"]))
+    assert (j_opt_u64(value_below(g10, ["soundTimeline"]), "pending", 99u64) catch { _ => 99u64 }) == 0u64
+    assert match value_below(g10, ["soundTimeline", "parameters"]).get_view("speed") { .Some(v) => (v.as_f64() ?? 1.0f64) == 0.0f64, _ => false }
+
+    // Restore to tick 2 and replay 2 -> 10
+    assert svc2.call("run.restore", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\",\"expectedTick\":10,\"snapshot\":\"${snap_id}\",\"requestKey\":\"re\"}") is .Ok(_)
+    let again_step = object_value(match svc2.call("run.step", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\",\"ticks\":8,\"expectedTick\":2,\"requestKey\":\"ag\"}") {
+        .Ok(s) => s
+        .Err(_) => "{}"
+    })
+    assert j_opt_str(again_step, "digest") == .Some(end_dig)
+    let g10_b = object_value(match svc2.call("play.inspect", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\"}") { .Ok(s) => s, .Err(_) => "{}" })
+    assert std.json.encode<std.json.Value>(value_below(g10_b, ["soundTimeline"])) == tl10
+
+    // Verify exact 5 audio cue events [821, 1641, 2600, 3420, 5600] & a==e, a!=c, b==d=="heel"
+    let evs = object_value(match svc2.call("run.events", "{\"session\":\"${sid2}\",\"run\":\"${se_run}\",\"kind\":\"audio\",\"limit\":100}") { .Ok(s) => s, .Err(_) => "{}" })
+    let ev_samples = Vec.new<u64>()
+    let ev_cues = Vec.new<str>()
+    if evs.get_view("rows") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let row = items[i]
+            let rtick = j_opt_u64(row, "tick", 0u64) catch { _ => 0u64 }
+            let det: std.json.Value = match row.get_view("detail") {
+                .Some(.Str { value: s }) => std.json.Value.parse(s) catch { _ => empty_object() }
+                .Some(dv) => dv.to_owned()
+                .None => empty_object()
+            }
+            if det.get_view("cursor") is .None && j_opt_str(det, "cue") is .Some(cue) {
+                let off = j_opt_u64(det, "offsetSamples", 0u64) catch { _ => 0u64 }
+                ev_samples.push(rtick * 800u64 + off)
+                ev_cues.push(cue)
+            }
+        }
+    }
+    assert ev_samples.len() == 5u64
+    assert ev_samples[0u64] == 821u64 && ev_samples[1u64] == 1641u64 && ev_samples[2u64] == 2600u64 && ev_samples[3u64] == 3420u64 && ev_samples[4u64] == 5600u64
+    assert ev_cues[0u64] == ev_cues[4u64] && ev_cues[0u64] != ev_cues[2u64]
+    assert ev_cues[1u64] == "heel" && ev_cues[3u64] == "heel"
+}
+
+test "compiled_pe_frame_dialogue_kit_route_play_and_cross_process_hydration" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        pe_script.GameDlRaw,
+        std.Unsafe,
+        Errands.Folderless,
+    } {
+        let proj = Project.blank("dialogue-compiled-test", "DialogueCompiled")
+        let svc = EngineService.local("/tmp/dialogue-compiled-test", proj)
+        let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"dlg-open\"}") else { assert false; return }
+        let open_v = object_value(open_j)
+        let sid = j_opt_str(open_v, "session") ?? ""
+        let rev = j_opt_str(open_v, "revision") ?? ""
+        assert !sid.is_empty() && !rev.is_empty()
+
+        // Apply all 4 kits (`inventory`, `quest`, `dialogue`, `saves`) just like `tests/plugins/dialogue.py`!
+        let kit_paths: [str; 4] = [
+            "kits/saves/1.1.0.json",
+            "kits/inventory/1.0.0.json",
+            "kits/quest/1.0.0.json",
+            "kits/dialogue/1.0.0.json",
+        ]
+        for ki in 0u64..4u64 {
+            let man_txt = std.sys.Fs.read_text(kit_paths[ki]) catch { _ => { assert false; return } }
+            let ka = match svc.call("kit.apply", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"manifest\":${man_txt},\"requestKey\":\"k${ki}\"}") {
+                .Ok(s) => object_value(s)
+                .Err(e) => { std.test.assert_eq("kit.apply ${kit_paths[ki]}: ${e.message}", e.code, ""); return }
+            }
+            rev = j_opt_str(ka, "revision") ?? rev
+        }
+
+        // Install `kits/dialogue/example.venom` as `scripts/game.venom`
+        let ex_src = std.sys.Fs.read_text("kits/dialogue/example.venom") catch { _ => { assert false; return } }
+        let ejb = JsonOut.with_capacity(ex_src.len() + 64u64)
+        ejb.push_str(ex_src)
+        let ex_q = ejb.into_str()
+        let patched = match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"ops\":[{\"op\":\"script.set\",\"id\":\"game\",\"source\":${ex_q}}],\"requestKey\":\"dlg-script\"}") {
+            .Ok(s) => object_value(s)
+            .Err(e) => { std.test.assert_eq("scene.patch: ${e.message}", e.code, ""); return }
+        }
+        rev = j_opt_str(patched, "revision") ?? rev
+
+        // 1. Native compiled `route.play` with `uiEvents` + save/load + `expect` assertions!
+        let route_req = "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"runner\":\"native\",\"requestKey\":\"dlg-rp\",\"route\":{\"id\":\"keeper\",\"ticks\":7,\"seat\":0,\"commands\":[{\"id\":\"ui1\",\"tick\":1,\"seat\":0,\"action\":\"input\",\"input\":{\"uiEvents\":[{\"type\":\"dialogue\",\"kind\":\"open\",\"dialogue\":\"keeper\"}]}},{\"id\":\"ui2\",\"tick\":2,\"seat\":0,\"action\":\"input\",\"input\":{\"uiEvents\":[{\"type\":\"dialogue\",\"kind\":\"choose\",\"choice\":\"trade\",\"turn\":1}]}},{\"id\":\"ui3\",\"tick\":3,\"seat\":0,\"action\":\"input\",\"input\":{\"uiEvents\":[{\"type\":\"saves\",\"kind\":\"write\",\"slot\":\"stall\",\"label\":\"At the stall\"}]}},{\"id\":\"ui4\",\"tick\":4,\"seat\":0,\"action\":\"input\",\"input\":{\"uiEvents\":[{\"type\":\"dialogue\",\"kind\":\"choose\",\"choice\":\"buy\",\"turn\":2}]}},{\"id\":\"ui5\",\"tick\":5,\"seat\":0,\"action\":\"input\",\"input\":{\"uiEvents\":[{\"type\":\"saves\",\"kind\":\"load\",\"slot\":\"stall\"}]}}],\"expect\":{\"state/last\":\"ok\",\"state/saves/slots/0/tick\":3,\"ui/line/node\":\"shop\",\"ui/line/text\":\"Two coins a herb.\",\"events/game.dialogue.opened\":1,\"events/game.saves.written\":1,\"events/game.saves.loaded\":1,\"events/game.dialogue.restored\":1,\"events/game.inventory.restored\":1,\"events/game.quest.restored\":1}}}"
+        let rp_raw = match svc.run_compiled_op_with_host("", "route.play", route_req) {
+            .Ok(s) => s
+            .Err(e) => { std.test.assert_eq("route.play err: ${e.message}", e.code, ""); return }
+        }
+        let rp_v = object_value(rp_raw)
+        std.test.assert_eq("dialogue route.play verdict: ${rp_raw}", j_opt_str(rp_v, "verdict") ?? "", "pass")
+
+        // 2. Session `run.start` -> `run.input(uiEvents)` -> `run.step` -> simulated CLI process boundary -> `play.inspect` -> `run.recording` -> `run.start(recording=...)`!
+        let run_a = j_opt_str(object_value(match svc.run_compiled_op_with_host("", "run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"dlg-ra\"}") {
+            .Ok(s) => s
+            .Err(e) => { std.test.assert_eq("run.start a: ${e.message}", e.code, ""); return }
+        }), "run") ?? ""
+        assert !run_a.is_empty()
+
+        let ev_cmds: [str; 4] = [
+            "{\"type\":\"dialogue\",\"kind\":\"open\",\"dialogue\":\"keeper\"}",
+            "{\"type\":\"dialogue\",\"kind\":\"choose\",\"choice\":\"trade\",\"turn\":1}",
+            "{\"type\":\"saves\",\"kind\":\"write\",\"slot\":\"stall\",\"label\":\"At the stall\"}",
+            "{\"type\":\"saves\",\"kind\":\"exportSlot\",\"slot\":\"stall\"}",
+        ]
+        for ci in 0u64..4u64 {
+            let t = ci + 1u64
+            let _ = match svc.run_compiled_op_with_host("", "run.input", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"expectedTick\":${ci},\"command\":{\"id\":\"ui${t}\",\"tick\":${t},\"action\":\"input\",\"input\":{\"uiEvents\":[${ev_cmds[ci]}]}},\"requestKey\":\"in${t}\"}") {
+                .Ok(s) => s
+                .Err(e) => { std.test.assert_eq("run.input ${t}: ${e.message}", e.code, ""); return }
+            }
+            // Simulate separate CLI subprocess by clearing in-memory runner & closing compiled handles!
+            svc.close_all_compiled_runs()
+            svc.runner.runs = pe_codec.Registry.new<ManagedRun<world.StillModule>>()
+            let st_s = match svc.run_compiled_op_with_host("", "run.step", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"expectedTick\":${ci},\"ticks\":1,\"requestKey\":\"st${t}\"}") {
+                .Ok(s) => s
+                .Err(e) => { std.test.assert_eq("run.step ${t}: ${e.message}", e.code, ""); return }
+            }
+            assert (j_opt_u64(object_value(st_s), "tick", 0u64) catch { _ => 0u64 }) == t
+        }
+        // Clear in-memory runner again before `play.inspect` and `run.recording`!
+        svc.close_all_compiled_runs()
+        svc.runner.runs = pe_codec.Registry.new<ManagedRun<world.StillModule>>()
+        let insp_a = object_value(match svc.run_compiled_op_with_host("", "play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run_a}\"}") {
+            .Ok(s) => s
+            .Err(e) => { std.test.assert_eq("play.inspect a: ${e.message}", e.code, ""); return }
+        })
+        std.test.assert_eq("dialogue last ok", j_opt_str(value_below(insp_a, ["state"]), "last") ?? "", "ok")
+        std.test.assert_eq("dialogue ui line node", j_opt_str(value_below(insp_a, ["ui", "line"]), "node") ?? "", "shop")
+        let doc_val = value_below(insp_a, ["ui", "document"])
+        assert doc_val.is_object() && !(value_below(doc_val, ["sections", "dialogue"]) is .Null)
+        assert !(value_below(doc_val, ["sections", "inventory"]) is .Null) && !(value_below(doc_val, ["sections", "quest"]) is .Null)
+
+        let rec_a_wrap = object_value(match svc.run_compiled_op_with_host("", "run.recording", "{\"session\":\"${sid}\",\"run\":\"${run_a}\"}") {
+            .Ok(s) => s
+            .Err(e) => { std.test.assert_eq("run.recording a: ${e.message}", e.code, ""); return }
+        })
+        let rec_a_json = std.json.encode<std.json.Value>(value_below(rec_a_wrap, ["recording"]))
+        let run_c = j_opt_str(object_value(match svc.run_compiled_op_with_host("", "run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"recording\":${rec_a_json},\"requestKey\":\"dlg-rc\"}") {
+            .Ok(s) => s
+            .Err(e) => { std.test.assert_eq("run.start c: ${e.message}", e.code, ""); return }
+        }), "run") ?? ""
+        svc.close_all_compiled_runs()
+        svc.runner.runs = pe_codec.Registry.new<ManagedRun<world.StillModule>>()
+        let rec_c_wrap = object_value(match svc.run_compiled_op_with_host("", "run.recording", "{\"session\":\"${sid}\",\"run\":\"${run_c}\"}") {
+            .Ok(s) => s
+            .Err(e) => { std.test.assert_eq("run.recording c: ${e.message}", e.code, ""); return }
+        })
+        std.test.assert_eq(
+            "compiled dialogue recording replay parity",
+            std.json.encode<std.json.Value>(value_below(rec_c_wrap, ["recording"])),
+            rec_a_json,
+        )
+        let insp_c = object_value(match svc.run_compiled_op_with_host("", "play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run_c}\"}") {
+            .Ok(s) => s
+            .Err(e) => { std.test.assert_eq("play.inspect c: ${e.message}", e.code, ""); return }
+        })
+        std.test.assert_eq(
+            "compiled dialogue state replay parity",
+            std.json.encode<std.json.Value>(value_below(insp_c, ["state"])),
+            std.json.encode<std.json.Value>(value_below(insp_a, ["state"])),
+        )
+        svc.close_all_compiled_runs()
+    }
+}

@@ -1,0 +1,458 @@
+/// Writes a function without what cannot run.
+namespace pe_gpu_abi
+
+// ---------------------------------------------------------------------------
+// Writing a function without what cannot run
+// ---------------------------------------------------------------------------
+
+/// Appends a stretch of the pool.
+fn Programs.say(mut p: Programs, a: u32, b: u32) {
+    if b <= a { return }
+    let n = p.out.len()
+    if n > 0u64 && in_word(p.out[n - 1u64]) && in_word(p.pool[a.to_u64()]) { p.out.push(32u8) }
+    p.out.push_bytes(p.pool.view_of()[a.to_u64()..b.to_u64()])
+}
+
+/// Appends the tokens from `a` to `b` as they stand.
+fn Programs.repeat(mut p: Programs, a: u64, b: u64) {
+    if a < b { p.say(p.toks[a].at, p.toks[b - 1u64].end) }
+}
+
+fn Programs.put(mut p: Programs, text: str) {
+    let bytes: [u8] = text
+    let n = p.out.len()
+    if n > 0u64 && in_word(p.out[n - 1u64]) && in_word(bytes[0u64]) { p.out.push(32u8) }
+    p.out.push_bytes(bytes)
+}
+
+priv fn Programs.put_truth(mut p: Programs, came: u8) { p.put(if came == E_TRUE { "true" } else { "false" }) }
+
+/// Whether anything between `a` and `b` is known because of the pipeline.
+priv fn Programs.touches(p: Programs, a: u64, b: u64) -> bool {
+    for i in a..b {
+        if p.toks[i].kind != T_WORD { continue }
+        let name = p.toks[i].what
+        match p.local(name) {
+            .Some(f) => if f.kind != F_OPEN { return true }
+            .None => if p.decider(name) { return true }
+        }
+    }
+    false
+}
+
+/// Whether it matters that this runs, beside the value it gives.
+priv fn Programs.acts(mut p: Programs, s: u64, a: u64, b: u64) -> bool {
+    if p.deep > 32u32 { return true }
+    for i in a..b {
+        if p.toks[i].kind != T_WORD || i + 1u64 >= b || !p.sign(i + 1u64, S_OPEN) { continue }
+        let piece = p.declared(s, p.toks[i].what)
+        if piece == NONE {
+            let at = p.toks[i].at.to_u64()
+            let end = p.toks[i].end.to_u64()
+            if end - at >= 6u64 && says(p.pool.view_of()[at..at + 6u64], "atomic") { return true }
+            continue
+        }
+        if p.pieces[piece.to_u64()].kind != IS_FN { continue }
+        if !p.pieces[piece.to_u64()].short { return true }
+        let toks = p.lex(piece)
+        let open = p.next(toks.at.to_u64(), toks.end.to_u64(), S_BLOCK)
+        p.deep += 1u32
+        let inside = p.acts(s, open, toks.end.to_u64())
+        p.deep -= 1u32
+        if inside { return true }
+    }
+    false
+}
+
+/// Appends an expression without its decided parts, or appends nothing and says that it is true or false.
+priv fn Programs.expression(mut p: Programs, s: u64, a: u64, b: u64) -> u8 {
+    if a >= b { return E_OPEN }
+    if !p.touches(a, b) {
+        p.repeat(a, b)
+        return E_OPEN
+    }
+    let f = p.eval(s, a, b)
+    if f.kind == F_BOOL { return if f.v != 0i64 { E_TRUE } else { E_FALSE } }
+    if p.next(a, b, S_COMMA) < b {
+        let i = a
+        while i < b {
+            let to = p.next(i, b, S_COMMA)
+            let came = p.expression(s, i, to)
+            if came != E_OPEN { p.put_truth(came) }
+            if to < b { p.out.push(44u8) }
+            i = to + 1u64
+        }
+        return E_OPEN
+    }
+    if p.next(a, b, S_OR) < b { return p.chain(s, a, b, S_OR) }
+    if p.next(a, b, S_AND) < b { return p.chain(s, a, b, S_AND) }
+    if p.sign(a, S_NOT) && p.is_one(a + 1u64, b) {
+        let from = p.out.len()
+        p.out.push(33u8)
+        let came = p.expression(s, a + 1u64, b)
+        if came == E_OPEN { return E_OPEN }
+        p.out.truncate(from)
+        return if came == E_TRUE { E_FALSE } else { E_TRUE }
+    }
+    if p.sign(a, S_OPEN) && p.close(a, b) == b - 1u64 {
+        let from = p.out.len()
+        p.out.push(40u8)
+        let came = p.expression(s, a + 1u64, b - 1u64)
+        if came == E_OPEN {
+            p.out.push(41u8)
+            return E_OPEN
+        }
+        p.out.truncate(from)
+        return came
+    }
+    // Anything else keeps its form. What is in its brackets may still be decided.
+    let from = a
+    let i = a
+    while i < b {
+        if p.opens(i) {
+            let c = p.close(i, b)
+            p.repeat(from, i + 1u64)
+            let came = p.expression(s, i + 1u64, c)
+            if came != E_OPEN { p.put_truth(came) }
+            from = c
+            i = c + 1u64
+            continue
+        }
+        if p.toks[i].kind == T_WORD {
+            let called = i + 1u64 < b && p.sign(i + 1u64, S_OPEN)
+            let to = if called { p.close(i + 1u64, b) + 1u64 } else { i + 1u64 }
+            if to <= b && p.touches(i, i + 1u64) {
+                let one = p.eval(s, i, to)
+                if one.kind == F_BOOL {
+                    p.repeat(from, i)
+                    p.put_truth(if one.v != 0i64 { E_TRUE } else { E_FALSE })
+                    from = to
+                    i = to
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    p.repeat(from, b)
+    E_OPEN
+}
+
+/// Whether this is one operand: a name, a call or a bracket, with what is taken from it.
+priv fn Programs.is_one(p: Programs, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        if p.opens(i) {
+            i = p.close(i, b) + 1u64
+            continue
+        }
+        let t = p.toks[i]
+        if t.kind == T_SIGN && t.what != 46u32 && t.what != S_NOT { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// `a || b || c`, or the same with `&&`.
+priv fn Programs.chain(mut p: Programs, s: u64, a: u64, b: u64, op: u32) -> u8 {
+    let start = p.out.len()
+    let nothing = if op == S_OR { E_FALSE } else { E_TRUE }
+    let any = false
+    let acts = false
+    let i = a
+    while i < b {
+        let to = p.next(i, b, op)
+        let from = p.out.len()
+        if any { p.put(if op == S_OR { "||" } else { "&&" }) }
+        let came = p.expression(s, i, to)
+        if came == E_OPEN {
+            any = true
+            acts = acts || p.acts(s, i, to)
+        } else if came == nothing {
+            p.out.truncate(from)
+        } else if acts {
+            // What stands before still has to run.
+            p.put_truth(came)
+            return E_OPEN
+        } else {
+            p.out.truncate(start)
+            return came
+        }
+        i = to + 1u64
+    }
+    if any { E_OPEN } else { nothing }
+}
+
+/// Appends the statements from `a` to `b`. True if nothing behind them can run.
+priv fn Programs.block(mut p: Programs, s: u64, a: u64, b: u64) -> bool {
+    let had = p.locals.len()
+    let left = false
+    let i = a
+    while i < b && !left && !p.odd {
+        let t = p.toks[i]
+        if t.kind == T_SIGN && t.what == S_SEMI {
+            i += 1u64
+        } else if t.kind == T_SIGN && t.what == S_BLOCK {
+            let c = p.close(i, b)
+            left = p.inner(s, i, c)
+            i = c + 1u64
+        } else if t.kind == T_SIGN && t.what == S_AT {
+            p.odd = true // a rule for one statement: such a function stays as it is
+        } else if t.kind == T_WORD && t.what == W_IF {
+            left = p.branch(s, mut i, b)
+        } else if t.kind == T_WORD && t.what == W_FOR {
+            p.count(s, mut i, b)
+        } else if t.kind == T_WORD && t.what == W_WHILE {
+            let open = p.next(i, b, S_BLOCK)
+            let c = p.close(open, b)
+            let from = p.out.len()
+            p.put("while ")
+            let came = p.expression(s, i + 1u64, open)
+            if came == E_FALSE {
+                p.out.truncate(from)
+            } else {
+                if came == E_TRUE { p.put("true") }
+                let _ = p.inner(s, open, c)
+            }
+            i = c + 1u64
+        } else if t.kind == T_WORD && t.what == W_LOOP {
+            let open = p.next(i, b, S_BLOCK)
+            let c = p.close(open, b)
+            p.put("loop")
+            let _ = p.inner(s, open, c)
+            i = c + 1u64
+        } else if t.kind == T_WORD && t.what == W_SWITCH {
+            let open = p.next(i, b, S_BLOCK)
+            let c = p.close(open, b)
+            p.repeat(i, open + 1u64)
+            let k = open + 1u64
+            while k < c {
+                let body = p.next(k, c, S_BLOCK)
+                if body >= c { p.odd = true; break }
+                p.repeat(k, body)
+                let to = p.close(body, c)
+                let _ = p.inner(s, body, to)
+                k = to + 1u64
+            }
+            p.out.push(125u8)
+            i = c + 1u64
+        } else if t.kind == T_WORD && t.what == W_CONTINUING {
+            let c = p.close(i + 1u64, b)
+            p.repeat(i, c + 1u64)
+            i = c + 1u64
+        } else {
+            left = p.statement(s, i, p.next(i, b, S_SEMI))
+            i = p.next(i, b, S_SEMI) + 1u64
+        }
+    }
+    // A loop still does after each round what it did.
+    while left && i < b {
+        if p.word(i, W_CONTINUING) {
+            p.repeat(i, p.close(i + 1u64, b) + 1u64)
+            break
+        }
+        i = if p.opens(i) { p.close(i, b) + 1u64 } else { i + 1u64 }
+    }
+    p.locals.truncate(had)
+    left
+}
+
+/// The block between the brackets `open` and `close`.
+priv fn Programs.inner(mut p: Programs, s: u64, open: u64, close: u64) -> bool {
+    p.out.push(123u8)
+    let left = p.block(s, open + 1u64, close)
+    p.out.push(125u8)
+    left
+}
+
+/// An `if` with all that hangs on it. `i` goes behind it.
+priv fn Programs.branch(mut p: Programs, s: u64, mut i: u64, b: u64) -> bool {
+    let any = false
+    let at = i
+    loop {
+        let open = p.next(at, b, S_BLOCK)
+        let c = p.close(open, b)
+        let from = p.out.len()
+        p.put(if any { "else if " } else { "if " })
+        let came = p.expression(s, at + 1u64, open)
+        let left = false
+        if came == E_OPEN {
+            let _ = p.inner(s, open, c)
+            any = true
+        } else {
+            p.out.truncate(from)
+            if came == E_TRUE {
+                if any { p.put("else") }
+                left = p.inner(s, open, c) && !any
+            }
+        }
+        let next = c + 1u64
+        let more = next + 1u64 < b && p.word(next, W_ELSE)
+        if came == E_TRUE {
+            // The rest of the chain never runs.
+            while next + 1u64 < b && p.word(next, W_ELSE) { next = p.close(p.next(next, b, S_BLOCK), b) + 1u64 }
+            i = next
+            return left
+        }
+        if !more {
+            i = next
+            return false
+        }
+        if p.word(next + 1u64, W_IF) {
+            at = next + 1u64
+            continue
+        }
+        let last = p.close(next + 1u64, b)
+        if any { p.put("else") }
+        left = p.inner(s, next + 1u64, last) && !any
+        i = last + 1u64
+        return left
+    }
+}
+
+/// `for (start; while; step) { }`. `i` goes behind it.
+fn Programs.count(mut p: Programs, s: u64, mut i: u64, b: u64) {
+    let c = p.close(i + 1u64, b)
+    let open = c + 1u64
+    let end = p.close(open, b)
+    let first = p.next(i + 2u64, c, S_SEMI)
+    let second = p.next(first + 1u64, c, S_SEMI)
+    let had = p.locals.len()
+    let from = p.out.len()
+    p.repeat(i, first + 1u64)
+    if p.word(i + 2u64, W_VAR) || p.word(i + 2u64, W_LET) {
+        if p.toks[i + 3u64].kind == T_WORD { p.locals.push(Local { name: p.toks[i + 3u64].what, fact: UNKNOWN }) } else { p.odd = true }
+    }
+    let came = p.expression(s, first + 1u64, second)
+    if came == E_FALSE && !p.acts(s, i + 2u64, first) {
+        p.out.truncate(from)
+    } else {
+        if came != E_OPEN { p.put_truth(came) }
+        p.repeat(second, c + 1u64)
+        let _ = p.inner(s, open, end)
+    }
+    p.locals.truncate(had)
+    i = end + 1u64
+}
+
+/// The statement before the sign at `end`. True if nothing behind it can run.
+priv fn Programs.statement(mut p: Programs, s: u64, a: u64, end: u64) -> bool {
+    let t = p.toks[a]
+    let word = if t.kind == T_WORD { t.what } else { NONE }
+    if word == W_BREAK || word == W_CONTINUE {
+        p.repeat(a, end)
+        p.out.push(59u8)
+        return true
+    }
+    if word == W_RETURN {
+        p.put("return ")
+        let came = p.expression(s, a + 1u64, end)
+        if came != E_OPEN { p.put_truth(came) }
+        p.out.push(59u8)
+        return true
+    }
+    if word == W_LET || word == W_VAR || word == W_CONST {
+        let at = a + 1u64
+        if at < end && p.sign(at, S_LESS) {
+            while at < end && !p.sign(at, S_MORE) { at += 1u64 }
+            at += 1u64
+        }
+        if at >= end || p.toks[at].kind != T_WORD {
+            p.odd = true
+            return false
+        }
+        let set = p.next(at, end, S_SET)
+        let fact = if word == W_VAR || set >= end { UNKNOWN } else { p.eval(s, set + 1u64, end) }
+        // A type can turn a number into one of another kind.
+        if fact.kind != F_BOOL && p.next(at, set, S_COLON) < set { fact = UNKNOWN }
+        p.repeat(a, if set < end { set + 1u64 } else { end })
+        let came = p.expression(s, set + 1u64, end)
+        if came != E_OPEN { p.put_truth(came) }
+        p.out.push(59u8)
+        p.locals.push(Local { name: p.toks[at].what, fact })
+        return false
+    }
+    // `place = value`, a call, or a step.
+    let set = a
+    while set < end {
+        let k = p.toks[set]
+        let last = if k.what > 0xffffu32 { k.what >> 16u32 } else if k.what > 0xffu32 { k.what >> 8u32 } else { k.what }
+        if k.kind == T_SIGN && last == S_SET { break }
+        set = if p.opens(set) { p.close(set, end) + 1u64 } else { set + 1u64 }
+    }
+    if set < end { p.repeat(a, set + 1u64) } else { set = a }
+    let from = if set > a { set + 1u64 } else { a }
+    let came = p.expression(s, from, end)
+    if came != E_OPEN { p.put_truth(came) }
+    p.out.push(59u8)
+    false
+}
+
+/// What the names of a declaration mean here, as a number. Two texts with the same meanings give the
+/// same function.
+priv fn Programs.sense(mut p: Programs, s: u64, name: u32) -> u64 {
+    let had = p.senses[name.to_u64()]
+    if had.turn == p.turn { return had.v }
+    p.senses[name.to_u64()] = Sense { turn: p.turn, v: 5u64 }
+    let piece = p.declared(s, name)
+    let v = if piece == NONE { 1u64 } else {
+        let kind = p.pieces[piece.to_u64()].kind
+        if kind == IS_CONST || kind == IS_OVERRIDE {
+            let f = p.fact(s, name)
+            std.hash.wymix(f.kind.to_u64() + 11u64, (f.v + 0x1_0000_0000i64).to_u64() ^ 0x9e37_79b9_7f4a_7c15u64)
+        } else if p.pieces[piece.to_u64()].short {
+            p.senses_of(s, piece)
+        } else if kind == IS_FN { 3u64 } else { 4u64 }
+    }
+    p.senses[name.to_u64()] = Sense { turn: p.turn, v }
+    v
+}
+
+priv fn Programs.senses_of(mut p: Programs, s: u64, piece: u32) -> u64 {
+    let uses = p.learn(piece)
+    let h = std.hash.wymix(piece.to_u64() + 101u64, 0xa076_1d64_78bd_642fu64)
+    for i in uses.at.to_u64()..uses.end.to_u64() {
+        h = std.hash.wymix(h ^ p.sense(s, p.uses[i]), 0xe703_7ed1_a0b4_28dbu64 ^ (i - uses.at.to_u64()))
+    }
+    h
+}
+
+/// The number of a function as it is once the constants of the pipeline are decided.
+fn Programs.decided(mut p: Programs, s: u64, piece: u32) -> u32 {
+    let uses = p.learn(piece)
+    let touched = false
+    for i in uses.at.to_u64()..uses.end.to_u64() { touched = touched || p.decider(p.uses[i]) }
+    if !touched { return piece }
+    let key = p.senses_of(s, piece)
+    if p.folded.lookup(key) is .Some(had) { return had }
+    let toks = p.lex(piece)
+    let a = toks.at.to_u64()
+    let end = toks.end.to_u64()
+    p.out.clear()
+    p.locals.clear()
+    p.base = 0u64
+    p.odd = false
+    let open = p.parameters(a, end)
+    let close = p.close(open, end)
+    let k = open + 1u64
+    while k < close {
+        if p.toks[k].kind == T_WORD && k + 1u64 < close && p.sign(k + 1u64, S_COLON) {
+            p.locals.push(Local { name: p.toks[k].what, fact: UNKNOWN })
+        }
+        k = if p.opens(k) { p.close(k, close) + 1u64 } else { k + 1u64 }
+    }
+    let body = p.next(close + 1u64, end, S_BLOCK)
+    let made = piece
+    if body < end && p.close(body, end) == end - 1u64 {
+        p.repeat(a, body)
+        let _ = p.inner(s, body, end - 1u64)
+        if !p.odd {
+            let from = p.pool.len()
+            p.pool.push_bytes(p.out.view_of())
+            made = p.keep(from)
+        }
+    }
+    p.locals.clear()
+    let _ = p.folded.insert(key, made)
+    made
+}

@@ -1,0 +1,401 @@
+/// Reads what a script gives back, and the changes in it.
+namespace engine
+
+/// Extracts the string literal inside `.Ok("...")` from a pure-Venom authoring script.
+priv fn svc_extract_ok_literal(source: str) -> Option<str> {
+    let words = script_words(source)
+    for i in 0u64..words.len() {
+        if words[i].given_to == "Ok" { return .Some(words[i].text.clone()) }
+    }
+    .None
+}
+
+priv fn svc_is_word_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+/// Skips past a comment, string literal, raw string literal, or char literal at `pos`,
+/// returning the next byte index if one started at `pos` or `.None` for ordinary code.
+priv fn svc_skip_non_code(b: [u8], pos: u64) -> Option<u64> {
+    let n = b.len()
+    if pos >= n { return .None }
+    let c = b[pos]
+    let next = if pos + 1u64 < n { b[pos + 1u64] } else { 0u8 }
+    if c == 47u8 && next == 47u8 {
+        let i = pos + 2u64
+        while i < n && b[i] != 10u8 { i += 1u64 }
+        return .Some(i)
+    }
+    if c == 47u8 && next == 42u8 {
+        let i = pos + 2u64
+        while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i += 1u64 }
+        return .Some(if i + 1u64 < n { i + 2u64 } else { n })
+    }
+    if c == 34u8 {
+        let i = pos + 1u64
+        while i < n {
+            if b[i] == 92u8 { i += 2u64; continue }
+            if b[i] == 34u8 { return .Some(i + 1u64) }
+            i += 1u64
+        }
+        return .Some(n)
+    }
+    if c == 114u8 && (next == 34u8 || next == 35u8) && (pos == 0u64 || !svc_is_word_byte(b[pos - 1u64])) {
+        let marks = 0u64
+        while pos + 1u64 + marks < n && b[pos + 1u64 + marks] == 35u8 { marks += 1u64 }
+        if pos + 1u64 + marks < n && b[pos + 1u64 + marks] == 34u8 {
+            let i = pos + 2u64 + marks
+            while i < n {
+                if b[i] == 34u8 {
+                    let k = 0u64
+                    while k < marks && i + 1u64 + k < n && b[i + 1u64 + k] == 35u8 { k += 1u64 }
+                    if k == marks { return .Some(i + 1u64 + marks) }
+                }
+                i += 1u64
+            }
+            return .Some(n)
+        }
+    }
+    if c == 39u8 {
+        let end = if next == 92u8 { pos + 3u64 } else { pos + 2u64 }
+        if end < n && b[end] == 39u8 { return .Some(end + 1u64) }
+    }
+    .None
+}
+
+/// Returns the brace-enclosed body of the LAST occurrence of `needle` (e.g. `"fn push_payload("`
+/// or `"pub fn run("`) outside comments and string literals.
+priv fn svc_find_last_fn_body(source: str, needle: str) -> Option<str> {
+    let b: [u8] = source
+    let nb: [u8] = needle
+    let n = b.len()
+    let m = nb.len()
+    if m == 0u64 || n < m { return .None }
+    let found_after: Option<u64> = .None
+    let i = 0u64
+    while i < n {
+        if svc_skip_non_code(b, i) is .Some(next_i) {
+            i = next_i
+            continue
+        }
+        if i + m <= n && (i == 0u64 || !svc_is_word_byte(b[i - 1u64])) && std.bytes.starts_with(b[i..n], nb) {
+            found_after = .Some(i + m)
+        }
+        i += 1u64
+    }
+    let .Some(pos0) = found_after else { return .None }
+    let pos = pos0
+    while pos < n {
+        if svc_skip_non_code(b, pos) is .Some(next_p) {
+            pos = next_p
+            continue
+        }
+        if b[pos] == 123u8 { break }
+        pos += 1u64
+    }
+    if pos >= n || b[pos] != 123u8 { return .None }
+    let open_pos = pos
+    pos += 1u64
+    let depth = 1u64
+    while pos < n && depth > 0u64 {
+        if svc_skip_non_code(b, pos) is .Some(next_p) {
+            pos = next_p
+            continue
+        }
+        if b[pos] == 123u8 { depth += 1u64 } else if b[pos] == 125u8 { depth -= 1u64 }
+        pos += 1u64
+    }
+    if depth != 0u64 { return .None }
+    .Some(std.text.from_utf8_lossy(b[(open_pos + 1u64)..(pos - 1u64)]))
+}
+
+/// Concatenates gap-free string literals passed to `push_str(...)` inside a function body.
+priv fn svc_concat_push_str(body: str) -> Option<str> {
+    let words = script_words(body)
+    let buf = std.bytes.Bytes.new()
+    let count = 0u64
+    for i in 0u64..words.len() {
+        if words[i].given_to == "push_str" && !has_gap(words[i].text) {
+            buf.push_str(words[i].text)
+            count += 1u64
+        }
+    }
+    if count == 0u64 { .None } else { .Some(buf.into_str_lossy()) }
+}
+
+/// Extracts the JSON authoring payload from a Pure-Venom script, supporting:
+/// 1. Chunked `priv fn push_payload(mut out: std.bytes.Bytes)` (`out.push_str(...)`)
+/// 2. Direct `.Ok("...")` / `.Ok(r#"..."#)` or `out.push_str(...)` inside the last `pub fn run(` / `pub fn step(`
+/// 3. Fallback to the last `.Ok("...")` literal in `source`.
+priv fn svc_extract_script_payload(source: str) -> Option<str> {
+    if svc_find_last_fn_body(source, "fn push_payload(") is .Some(pbody) {
+        if svc_concat_push_str(pbody) is .Some(joined) {
+            if (try std.json.Value.parse(joined)).is_ok() {
+                return .Some(joined)
+            }
+        }
+    }
+    let entry_opt: Option<str> = match svc_find_last_fn_body(source, "pub fn run(") {
+        .Some(b) => .Some(b)
+        .None => svc_find_last_fn_body(source, "pub fn step(")
+    }
+    if entry_opt is .Some(ebody) {
+        let words = script_words(ebody)
+        let wi = words.len()
+        while wi > 0u64 {
+            wi -= 1u64
+            if words[wi].given_to == "Ok" && !has_gap(words[wi].text) {
+                return .Some(words[wi].text.clone())
+            }
+        }
+        if svc_concat_push_str(ebody) is .Some(joined) {
+            if (try std.json.Value.parse(joined)).is_ok() {
+                return .Some(joined)
+            }
+        }
+    }
+    svc_extract_ok_literal(source)
+}
+
+priv fn svc_parse_u64_digits(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.is_empty() { return .None }
+    let acc = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn svc_is_placeholder_rev(s: str) -> bool {
+    if s.is_empty() || s == "$$revision" || s == "$$base" || s == "$$head" { return true }
+    if s.starts_with("rev_") {
+        return svc_parse_u64_digits(s[4u64..]).is_some()
+    }
+    false
+}
+
+priv fn svc_is_placeholder_run(s: str) -> bool {
+    if s.is_empty() || s == "$$run" { return true }
+    if s.starts_with("run_") {
+        return svc_parse_u64_digits(s[4u64..]).is_some()
+    }
+    false
+}
+
+priv fn svc_lookup_dot_path(root: std.json.Value, path: str) -> std.json.Value {
+    if path.is_empty() { return root.clone() }
+    let parts = path.split(".")
+    let cur = root.clone()
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() { continue }
+        cur = match cur {
+            .Object { .. } => match cur.get_view(seg) {
+                .Some(v) => v.to_owned()
+                .None => return std.json.Value.Null
+            }
+            .List { items } => match svc_parse_u64_digits(seg) {
+                .Some(idx) if idx < items.len() => items[idx].clone()
+                _ => return std.json.Value.Null
+            }
+            _ => return std.json.Value.Null
+        }
+    }
+    cur
+}
+
+priv fn svc_is_null_omittable_placeholder(v: std.json.Value) -> bool {
+    match v {
+        .Str { value: s } => s.starts_with("$$input.") || s.starts_with("$$calls.") || s.starts_with("$$last.")
+        _ => false
+    }
+}
+
+priv fn svc_sig_has_field(sig: str, field: str) -> bool {
+    let b: [u8] = sig
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != 32u8 && b[i] != 9u8 { i += 1u64 }
+        let tok = std.text.from_utf8_lossy(b[start..i])
+        let raw_name = match split_once_byte(tok, 58u8) {
+            .Some((k, _)) => k
+            .None => tok
+        }
+        let nb: [u8] = raw_name
+        let cname = if nb.len() > 0u64 && nb[nb.len() - 1u64] == 63u8 {
+            std.text.from_utf8_lossy(nb[0u64..(nb.len() - 1u64)])
+        } else {
+            raw_name.clone()
+        }
+        if cname == field { return true }
+    }
+    false
+}
+
+priv fn svc_op_accepts_field(svc: EngineService, op: str, field: str) -> bool {
+    if find_core_command(op) is .Some(c) {
+        return svc_sig_has_field(c.signature, field)
+    }
+    if svc.plugins.commands.get_view(op) is .Some(pdef) {
+        if svc_sig_has_field(pdef.signature, field) { return true }
+        if field == "requestKey" && (pdef.effect is .Edit) { return true }
+        return false
+    }
+    false
+}
+
+/// Resolves declarative script placeholders (`$input`, `$input.<path>`, `$last`, `$last.<path>`,
+/// `$calls.<idx>[.<path>]`, `$revision`, `$base`, `$head`, `$run`, `$task`, `$key`) recursively.
+priv fn svc_resolve_script_value(
+    val: std.json.Value,
+    input_val: std.json.Value,
+    cur_head: str,
+    last_run_id: Option<str>,
+    task_key: str,
+    last_val: std.json.Value,
+    call_vals: Vec<std.json.Value>,
+) -> std.json.Value {
+    match val {
+        .Object { keys, values } => {
+            let out = empty_object()
+            for i in 0u64..keys.len() {
+                let raw_v = values[i].clone()
+                if keys[i] == "$$spread" {
+                    let spread_v = svc_resolve_script_value(raw_v, input_val, cur_head, last_run_id, task_key, last_val, call_vals)
+                    if spread_v is .Object { keys: sk, values: sv } {
+                        for si in 0u64..sk.len() {
+                            set_member(mut out, sk[si], sv[si].clone())
+                        }
+                    }
+                    continue
+                }
+                let omittable = svc_is_null_omittable_placeholder(raw_v)
+                let rv = svc_resolve_script_value(raw_v, input_val, cur_head, last_run_id, task_key, last_val, call_vals)
+                if omittable && (rv is .Null) { continue }
+                set_member(mut out, keys[i], move rv)
+            }
+            move out
+        }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                out.push(svc_resolve_script_value(items[i].clone(), input_val, cur_head, last_run_id, task_key, last_val, call_vals))
+            }
+            list_value(move out)
+        }
+        .Str { value: s } => {
+            if s == "$$input" { return input_val.clone() }
+            if s.starts_with("$$input.") { return svc_lookup_dot_path(input_val, s[7u64..]) }
+            if s == "$$last" { return last_val.clone() }
+            if s.starts_with("$$last.") { return svc_lookup_dot_path(last_val, s[6u64..]) }
+            if s.starts_with("$$calls.") {
+                let rest = s[7u64..]
+                let (idx_s, sub_path) = match split_once_byte(rest, 46u8) {
+                    .Some((a, b)) => (a, b)
+                    .None => (rest.clone(), "")
+                }
+                if svc_parse_u64_digits(idx_s) is .Some(ci) && ci < call_vals.len() {
+                    return svc_lookup_dot_path(call_vals[ci], sub_path)
+                }
+                return std.json.Value.Null
+            }
+            if s == "$$revision" || s == "$$base" || s == "$$head" { return text_value(cur_head) }
+            if s == "$$run" {
+                return match last_run_id { .Some(rid) => text_value(rid), .None => text_value(s) }
+            }
+            if s == "$$task" || s == "$$key" { return text_value(task_key) }
+            let out = s.clone()
+            if out.contains("$$task") { out = out.replace("$$task", task_key) }
+            if out.contains("$$key") { out = out.replace("$$key", task_key) }
+            if out.contains("$$revision") { out = out.replace("$$revision", cur_head) }
+            if out.contains("$$run") {
+                if last_run_id is .Some(rid) { out = out.replace("$$run", rid) }
+            }
+            text_value(out)
+        }
+        _ => val.clone()
+    }
+}
+
+/// Executes registered `<plugin>.configure` / `<plugin>.clear` plugin commands called inside
+/// `script.run` when no external host plugin callback was supplied, preserving real grant checks
+/// and committing `game.pluginConfigs.<plugin>` atomically through `scene.patch`.
+fn EngineService.dispatch_script_plugin_config(
+    mut svc: EngineService,
+    sid: str,
+    call_op: str,
+    call_args: std.json.Value,
+    cur_head: str,
+    fallback_key: str,
+) -> Result<str, EngineFault> {
+    let is_cfg = call_op.ends_with(".configure")
+    let is_clr = call_op.ends_with(".clear")
+    if !is_cfg && !is_clr {
+        return .Err(EngineFault.with_detail(
+            "host_dispatch_required",
+            "plugin operation '${call_op}' inside script.run requires host plugin dispatch",
+            "{\"operation\":\"${call_op}\"}",
+        ))
+    }
+    let .Some(plugin_id) = missing_plugin_for_operation(call_op) else {
+        return .Err(EngineFault.new("unknown_operation", "unknown plugin operation '${call_op}'"))
+    }
+    let sess = svc.store.get_session(svc.actor, sid)?
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    svc.plugins.authorize(sess.grants, cur_head, call_op)?
+    let dry = j_opt_bool(call_args, "dryRun", false)
+    let staged = j_opt_bool(call_args, "stage", false)
+    if !dry && !staged { sess.require_grant(.Commit)? }
+
+    let base_rev = match j_opt_str(call_args, "base") {
+        .Some(bv) if !svc_is_placeholder_rev(bv) => bv
+        _ => cur_head.clone()
+    }
+    let old = svc.store.read_revision(base_rev)?
+    let game = file_value(old.files, "game.json")?
+    let pcfgs = match game.get_view("pluginConfigs") {
+        .Some(pv) if pv.is_object() => pv.to_owned()
+        _ => empty_object()
+    }
+    if is_cfg {
+        let cfg_val = match call_args.get_view("value") {
+            .Some(v) => v.to_owned()
+            .None => match j_opt_str(call_args, "preset") {
+                .Some(ps) => {
+                    let o = empty_object()
+                    set_member(mut o, "preset", text_value(ps))
+                    move o
+                }
+                .None => empty_object()
+            }
+        }
+        set_member(mut pcfgs, plugin_id, move cfg_val)
+    } else {
+        if !drop_member(mut pcfgs, plugin_id) {
+            return .Err(EngineFault.new("validation_failed", "game.pluginConfigs.${plugin_id} is not configured"))
+        }
+    }
+    let patch_op = empty_object()
+    set_member(mut patch_op, "op", text_value("game.set"))
+    set_member(mut patch_op, "field", text_value("pluginConfigs"))
+    set_member(mut patch_op, "value", move pcfgs)
+    let ops = Vec.new<std.json.Value>()
+    ops.push(move patch_op)
+
+    let req = empty_object()
+    set_member(mut req, "session", text_value(sid))
+    set_member(mut req, "base", text_value(base_rev))
+    let rk = j_opt_str(call_args, "requestKey") ?? j_opt_str(call_args, "key") ?? fallback_key
+    set_member(mut req, "requestKey", text_value("__plugin_${call_op}__${rk}"))
+    if dry { set_member(mut req, "dryRun", std.json.Value.Bool { value: true }) }
+    if staged { set_member(mut req, "stage", std.json.Value.Bool { value: true }) }
+    set_member(mut req, "ops", list_value(move ops))
+    svc.call("scene.patch", std.json.encode<std.json.Value>(req))
+}

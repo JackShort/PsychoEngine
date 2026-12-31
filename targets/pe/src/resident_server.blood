@@ -1,0 +1,692 @@
+/// The service that stays for a while after a command.
+namespace pe
+
+/// Handles one framed JSON request inside the ephemeral `pe __resident` server.
+/// Opens SQLite per request and closes it immediately so `.engine/jobs.lock` is never
+/// held across calls, while reusing validated warm runs from `warm_cache`.
+fn handle_stay_resident_request(
+    program: |mut engine.EngineService, str, str| -> Result<str, engine.EngineFault>,
+    raw_line: str,
+    sock_path: str,
+    home: str,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    requests_served: u64,
+    mut warm_cache: StayWarmCache,
+) -> (str, bool)
+needs {
+    std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net,
+    std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
+    let trimmed = raw_line.trim()
+    let req = match engine.parse_json_obj(trimmed) {
+        .Ok(v) => move v
+        .Err(_) => return ("{\"error\":\"invalid envelope\"}", false)
+    }
+    let schema = engine.registry_schema_digest()
+    let id_json = engine.j_field_json(req, "id") ?? "null"
+    let req_actor = engine.j_opt_str(req, "actor") ?? "local"
+    let op_name = engine.j_opt_str(req, "op") ?? ""
+    let args_json = engine.j_field_json(req, "args") ?? "{}"
+
+    if engine.j_opt_str(req, "schema") is .Some(req_schema) {
+        if !req_schema.is_empty() && req_schema != schema {
+            let f = engine.EngineFault.new("schema_mismatch", "resident schema mismatch")
+            return (fault_envelope(req_actor, id_json, schema, op_name, f), false)
+        }
+    }
+
+    if op_name == engine.DAEMON_SHUTDOWN_OP || op_name == "shutdown" {
+        let jb = engine.JsonOut.with_capacity(192u64)
+        jb.push_raw("{\"api\":"); jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"id\":"); jb.push_raw(id_json)
+        jb.push_raw(",\"actor\":"); jb.push_str(req_actor)
+        jb.push_raw(",\"schema\":"); jb.push_str(schema)
+        jb.push_raw(",\"result\":{\"ok\":true,\"shuttingDown\":true,\"requestsServed\":")
+        jb.push_u64(requests_served)
+        jb.push_raw("}}")
+        return (jb.into_str(), true)
+    }
+
+    if op_name == engine.DAEMON_STATUS_OP || op_name == "status" {
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"api\":"); jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"id\":"); jb.push_raw(id_json)
+        jb.push_raw(",\"actor\":"); jb.push_str(req_actor)
+        jb.push_raw(",\"schema\":"); jb.push_str(schema)
+        jb.push_raw(",\"result\":{\"ok\":true,\"ready\":true,\"resident\":true,\"pid\":")
+        jb.push_u64(std.sys.Process.pid().to_u64())
+        jb.push_raw(",\"engine\":"); jb.push_str(engine.ENGINE_VERSION)
+        jb.push_raw(",\"api\":"); jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"schema\":"); jb.push_str(schema)
+        jb.push_raw(",\"socket\":"); jb.push_str(sock_path)
+        jb.push_raw(",\"activePlugins\":"); jb.push_u64(reg_summary.total_plugins)
+        jb.push_raw(",\"requestsServed\":"); jb.push_u64(requests_served)
+        jb.push_raw(",\"warmRuns\":"); jb.push_u64(warm_cache.entries.len())
+        jb.push_raw("}}")
+        return (jb.into_str(), false)
+    }
+
+    let req_grants = match req.get_view("grants") {
+        .Some(.List { .. }) => {
+            let names = engine.j_opt_str_list(req, "grants")
+            match engine.parse_grant_set(names.view_of()) {
+                .Ok(gs) => gs
+                .Err(f) => return (fault_envelope(req_actor, id_json, schema, op_name, f), false)
+            }
+        }
+        _ => pe_plugin.GrantSet.all()
+    }
+    let req_state = match engine.j_opt_str(req, "state") {
+        .Some(s) if !s.is_empty() => s
+        _ => user_state_folder(home)
+    }
+    let req_root = match engine.j_opt_str(req, "root") {
+        .Some(r) if !r.is_empty() => match engine.Errands.whole_path(r) { .Ok(p) => p, .Err(_) => r }
+        _ => ""
+    }
+
+    let is_cli_wrap = op_name == engine.DAEMON_CLI_OP
+    let eff_op = op_name.clone()
+    let eff_args = args_json.clone()
+    if is_cli_wrap {
+        let argv = match engine.parse_json_obj(args_json) {
+            .Ok(av) => engine.j_opt_str_list(av, "argv")
+            .Err(_) => Vec.new<str>()
+        }
+        if argv.is_empty() {
+            return (cli_envelope(req_actor, id_json, schema, 0u8, .None, .Some(CLI_HELP)), false)
+        }
+        eff_op = argv[0u64].clone()
+        if eff_op == "verify" {
+            if has_flag(argv.view_of(), "--echo") {
+                let (code, j_opt, t_opt): (u8, Option<str>, Option<str>) = match run_echo_verify_suite() {
+                    .Ok(rep) => (if rep.verdict == "pass" { 0u8 } else { 1u8 }, .Some(rep.to_json()), .None)
+                    .Err(f) => (1u8, .Some(f.to_envelope_json("verify")), .None)
+                }
+                return (cli_envelope(req_actor, id_json, schema, code, j_opt, t_opt), false)
+            }
+            let parsed = match engine.parse_cli(argv.view_of()) {
+                .Ok(.Run(run)) => move run
+                .Ok(.Help) => return (cli_envelope(req_actor, id_json, schema, 0u8, .None, .Some(CLI_HELP)), false)
+                .Ok(.Version) => return (cli_envelope(req_actor, id_json, schema, 0u8, .Some("{\"version\":\"${engine.ENGINE_VERSION}\"}"), .None), false)
+                .Err(f) => return (cli_envelope(req_actor, id_json, schema, 1u8, .Some(f.to_envelope_json("verify")), .None), false)
+            }
+            let scope_opt: Option<str> = match parsed.scope {
+                .Some(s) if !s.is_empty() => .Some(s)
+                _ => if req_root.is_empty() { .None } else { .Some(req_root.clone()) }
+            }
+            let (code, j_opt): (u8, Option<str>) = match execute_verify_json(parsed.data_json, scope_opt) {
+                .Ok(out) => (0u8, .Some(out))
+                .Err(f) => (1u8, .Some(f.to_envelope_json("verify")))
+            }
+            return (cli_envelope(req_actor, id_json, schema, code, j_opt, .None), false)
+        }
+        if eff_op == "--version" || eff_op == "-V" || eff_op == "version"
+            || eff_op == "plugins" || eff_op == "--plugins"
+            || eff_op == "api" || eff_op == "doctor" || eff_op == "cache"
+            || eff_op == "--help" || eff_op == "-h" || eff_op == "help"
+        {
+            let svc_meta = engine.EngineService.with_actor_and_grants(req_actor, req_grants, home, engine.Project.blank("pe-session", "PsychoEngine"))
+            svc_meta.library.home = req_state.clone()
+            svc_meta.scope = req_root.clone()
+            let _ = register_stock_plugins(mut svc_meta.plugins, bundle.filter)
+            let (code, j_opt, t_opt) = execute_resident_cli_op(program, mut svc_meta, bundle, reg_summary, argv.view_of())
+            return (cli_envelope(req_actor, id_json, schema, code, j_opt, t_opt), false)
+        }
+        match build_direct_args_json_checked(eff_op, argv.view_of()) {
+            .Ok(p) => { eff_args = p }
+            .Err(f) => return (cli_envelope(req_actor, id_json, schema, 1u8, .Some(f.to_envelope_json(eff_op)), .None), false)
+        }
+    }
+
+    // Blocking IPC `runtime.*` calls that talk back to `tools/live/host.mjs` must NOT run
+    // inside the single-threaded `pe __resident` reactor (otherwise re-entrant `host.mjs` ->
+    // `pe __resident` calls during a swap/input would deadlock!). Returning `invalid_request`
+    // tells `tools/live/engine.mjs` to run that single call in a standalone `pe` process
+    // while keeping `pe __resident` alive and responsive for fast engine ops (`scene.patch`,
+    // `runtime.draft`, `runtime.preflight`, `build.create`, `session.attach`, `run.*`).
+    if !is_cli_wrap && ((eff_op.starts_with("runtime.") && eff_op != "runtime.draft" && eff_op != "runtime.preflight") || eff_op == "models.swap" || eff_op == "ui.reload") {
+        let f = engine.EngineFault.new("invalid_request", "live IPC runtime operation runs directly")
+        return (fault_envelope(req_actor, id_json, schema, eff_op, f), false)
+    }
+
+    let svc = engine.EngineService.with_actor_and_grants(req_actor, req_grants, home, engine.Project.blank("pe-session", "PsychoEngine"))
+    svc.library.home = req_state
+    svc.scope = req_root
+    if register_stock_plugins(mut svc.plugins, bundle.filter) is .Err(f) {
+        if is_cli_wrap {
+            return (cli_envelope(req_actor, id_json, schema, 1u8, .Some(f.to_envelope_json(eff_op)), .None), false)
+        }
+        return (fault_envelope(req_actor, id_json, schema, eff_op, f), false)
+    }
+
+    match svc.plugins.prepare_arguments(eff_op, eff_args) {
+        .Ok(p) => { eff_args = move p }
+        .Err(f) => {
+            if is_cli_wrap {
+                return (cli_envelope(req_actor, id_json, schema, 1u8, .Some(f.to_envelope_json(eff_op)), .None), false)
+            }
+            return (fault_envelope(req_actor, id_json, schema, eff_op, f), false)
+        }
+    }
+
+    // Resolve and open project SQLite store for this request only.
+    let proj_dir = ""
+    let db_opt: Option<engine.SqliteProjectStore> = .None
+    let arg_session = ""
+    let arg_run = ""
+    if eff_op != "project.create" && engine.parse_json_obj(eff_args) is .Ok(pv) {
+        arg_session = engine.j_opt_str(pv, "session") ?? ""
+        arg_run = engine.j_opt_str(pv, "run") ?? ""
+        let open_dir_opt: Option<str> = match engine.j_opt_str(pv, "project") {
+            .Some(p) if !p.is_empty() => match engine.Errands.whole_path(p) { .Ok(full) => .Some(full), .Err(_) => .Some(p) }
+            _ => if !arg_session.is_empty() {
+                match engine.read_session_note(svc.library.home, arg_session) {
+                    .Ok(.Some(note)) => if note.actor == svc.actor { .Some(note.project) } else { .None }
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        if open_dir_opt is .Some(pdir) {
+            if svc.check_scope(pdir) is .Err(f) {
+                if is_cli_wrap {
+                    return (cli_envelope(req_actor, id_json, schema, 1u8, .Some(f.to_envelope_json(eff_op)), .None), false)
+                }
+                return (fault_envelope(req_actor, id_json, schema, eff_op, f), false)
+            }
+            let has_proj = engine.has_history(pdir) || (std.sys.Fs.exists("${pdir}/game.json") catch { std.sys.IoError { .. } => false })
+            if has_proj {
+                match open_project_database_for_resident(pdir, mut svc) {
+                    .Ok(db) => {
+                        svc.jobs.seed = match new_random_hex() { .Ok(s) => s, .Err(_) => "0000000000000000" }
+                        tell_time(mut svc)
+                        sync_svc_runner_next_id(mut svc)
+                        proj_dir = pdir
+                        db_opt = .Some(move db)
+                    }
+                    .Err(f) => {
+                        if is_cli_wrap {
+                            return (cli_envelope(req_actor, id_json, schema, 1u8, .Some(f.to_envelope_json(eff_op)), .None), false)
+                        }
+                        return (fault_envelope(req_actor, id_json, schema, eff_op, f), false)
+                    }
+                }
+            }
+        }
+    }
+
+    // Inject validated warm run from `warm_cache` ONLY when the freshly-read SQLite `runs`
+    // record has the exact same `(project, run_id, session, revision, data_json)` and `!stopped`.
+    if !proj_dir.is_empty() && !arg_run.is_empty() && !arg_session.is_empty() {
+        let match_info: Option<(str, str, str)> = match svc.store.runs.get_view(arg_run) {
+            .Some(rr) if !rr.stopped && rr.session == arg_session => .Some((rr.session.clone(), rr.revision.clone(), rr.data_json.clone()))
+            _ => .None
+        }
+        match match_info {
+            .Some((s_id, rev_id, d_json)) => {
+                if warm_cache.take_matching(proj_dir, arg_run, s_id, rev_id, d_json) is .Some((mr, cs_opt)) {
+                    let _ = svc.runner.runs.insert(arg_run.clone(), move mr)
+                    if move cs_opt is .Some(cs) {
+                        let _ = svc.runner.compiled.insert(arg_run.clone(), move cs)
+                    }
+                }
+            }
+            .None => {
+                warm_cache.evict(proj_dir, arg_run)
+            }
+        }
+    }
+
+    let has_db = db_opt is .Some(_)
+    let is_res_bg = false
+    if has_db && engine.JobKind.of_operation(eff_op) is .Some(_) {
+        if eff_op == "build.create" && !svc.jobs.has_worker {
+            is_res_bg = true
+        } else if engine.parse_json_obj(eff_args) is .Ok(pv) {
+            is_res_bg = engine.j_opt_bool(pv, "background", false)
+        }
+    }
+    if has_db && (is_res_bg || host_fluid_job(svc, eff_op) || eff_op == "job.status" || eff_op == "job.wait" || eff_op == "job.cancel" || eff_op == "job.list") {
+        reconcile_detached_cli_jobs(mut svc, db_opt)
+    }
+
+    // If `job.wait` asks to block on an active detached job inside single-threaded `pe __resident`,
+    // release `.engine/jobs.lock` and hand back `invalid_request` so `tools/live/engine.mjs`
+    // transparently runs standalone `pe job.wait` (which waits unlocked without blocking resident!).
+    if !is_cli_wrap && has_db && eff_op == "job.wait" {
+        if engine.parse_json_obj(eff_args) is .Ok(wv) {
+            let w_ms = match engine.j_opt_u64(wv, "timeoutMs", 30_000u64) { .Ok(n) => n, .Err(_) => 30_000u64 }
+            let w_sid = engine.j_opt_str(wv, "session") ?? ""
+            let w_jid = engine.j_opt_str(wv, "job") ?? ""
+            if w_ms > 0u64 && !w_sid.is_empty() && !w_jid.is_empty() {
+                if svc.jobs.job_of_session(w_sid, w_jid) is .Ok(jw) && !jw.has_ended() {
+                    let wd = "${proj_dir}/.engine/work/${w_jid}"
+                    if std.sys.Fs.exists("${wd}/detached") catch { _ => false } {
+                        close_svc_compiled_sessions(mut svc)
+                        if db_opt is .Some(db) { close_project_database(db, mut svc) }
+                        let f = engine.EngineFault.new("invalid_request", "active job.wait runs directly")
+                        return (fault_envelope(req_actor, id_json, schema, eff_op, f), false)
+                    }
+                }
+            }
+        }
+    }
+
+    let res: Result<str, engine.EngineFault> = if eff_op == "run.sweep" && has_db {
+        let sweep = program(mut svc, eff_op, eff_args)
+        submit_checked_sweep(proj_dir, mut svc, mut db_opt, home, move sweep)
+    } else if has_db && host_fluid_job(svc, eff_op) {
+        run_direct_fluid(proj_dir, mut svc, mut db_opt, home, bundle, eff_op, eff_args)
+    } else if is_res_bg {
+        execute_direct_cli_background_job_unlocked(proj_dir, mut svc, mut db_opt, home, eff_op, eff_args)
+    } else if eff_op == "job.cancel" && has_db {
+        execute_direct_cli_job_cancel_unlocked(proj_dir, mut svc, mut db_opt, eff_args)
+    } else if eff_op == "job.wait" && has_db {
+        execute_direct_cli_job_wait_unlocked(proj_dir, mut svc, mut db_opt, eff_args)
+    } else {
+        stay_resident_dispatch_op(program, mut svc, has_db, home, bundle, eff_op, eff_args)
+    }
+
+    if db_opt is .Some(db) {
+        if res is .Ok(_) {
+            if save_changes(db_opt, mut svc) is .Some(sf) {
+                res = .Err(sf)
+            } else {
+                let _ = svc.flush_workspace_on_commit()
+                let _ = save_changes(db_opt, mut svc)
+                let now_ns = std.perf.now_ns()
+                let cacheable_op = eff_op != "run.seek"
+                    && eff_op != "run.fork"
+                    && eff_op != "run.reload"
+                    && eff_op != "run.restore"
+                    && eff_op != "run.stop"
+                if !cacheable_op && !arg_run.is_empty() {
+                    warm_cache.evict(proj_dir, arg_run)
+                }
+                if cacheable_op && !proj_dir.is_empty() {
+                    let run_keys = svc.runner.runs.keys_cloned()
+                    for ri in 0u64..run_keys.len() {
+                        let rk = run_keys[ri]
+                        let rr_opt: Option<(str, str, str)> = match svc.store.runs.get_view(rk) {
+                            .Some(rr) if !rr.stopped => .Some((rr.session.clone(), rr.revision.clone(), rr.data_json.clone()))
+                            _ => .None
+                        }
+                        if rr_opt is .Some((rsess, rrev, rdata)) {
+                            if svc.runner.runs.remove(rk) is .Some(mr) {
+                                let cs_opt = svc.runner.compiled.remove(rk)
+                                // Only park runs whose tick == horizon so resumed steps match
+                                // cold SQLite hydration bit-for-bit on `horizon`, `events`, and `receipts`.
+                                if mr.run.state.tick == mr.run.horizon {
+                                    warm_cache.put(StayWarmEntry {
+                                        project: proj_dir.clone()
+                                        run_id: rk.clone()
+                                        session_id: rsess
+                                        revision: rrev
+                                        data_json: rdata
+                                        used_ns: now_ns
+                                        managed: move mr
+                                        compiled: move cs_opt
+                                        world_hooks: svc.plugins.world_hooks
+                                    })
+                                } else {
+                                    warm_cache.evict(proj_dir, rk)
+                                    if move cs_opt is .Some(cs) { cs.close() }
+                                    if mr.plugin_handle != 0u64 {
+                                        if svc.plugins.world_hooks is .Some(h) { h.call_close_session(mr.plugin_handle) }
+                                    }
+                                }
+                            }
+                        } else {
+                            warm_cache.evict(proj_dir, rk)
+                        }
+                    }
+                }
+            }
+        } else if !proj_dir.is_empty() && !arg_run.is_empty() {
+            warm_cache.evict(proj_dir, arg_run)
+        }
+        close_svc_compiled_sessions(mut svc)
+        close_project_database(db, mut svc)
+    } else {
+        close_svc_compiled_sessions(mut svc)
+    }
+
+    if is_cli_wrap {
+        let reply = match res {
+            .Ok(val) => cli_envelope(req_actor, id_json, schema, 0u8, .Some(val), .None)
+            .Err(f) => cli_envelope(req_actor, id_json, schema, 1u8, .Some(f.to_envelope_json(eff_op)), .None)
+        }
+        return (reply, false)
+    }
+
+    let reply = match res {
+        .Ok(r) => {
+            let jb = engine.JsonOut.with_capacity(r.len() + 192u64)
+            jb.push_raw("{\"api\":"); jb.push_u64(engine.ENGINE_API.to_u64())
+            jb.push_raw(",\"id\":"); jb.push_raw(id_json)
+            jb.push_raw(",\"actor\":"); jb.push_str(req_actor)
+            jb.push_raw(",\"schema\":"); jb.push_str(schema)
+            jb.push_raw(",\"result\":"); jb.push_raw(r)
+            jb.push_byte(125u8)
+            jb.into_str()
+        }
+        .Err(f) => fault_envelope(req_actor, id_json, schema, eff_op, f)
+    }
+    (reply, false)
+}
+
+/// Runs the ephemeral stay-alive resident process (`pe __resident <addr>`) matching
+/// `origin/main:crates/engine/src/transport/resident.rs::serve` 1:1.
+pub fn run_stay_resident_server(
+    program: |mut engine.EngineService, str, str| -> Result<str, engine.EngineFault>,
+    sock_path: str,
+    home: str,
+    once: bool,
+    stop_sig_fd: Option<std.os.BorrowedFd>,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+) -> Result<(), engine.EngineFault>
+needs {
+    std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix,
+    std.sys.Poll, std.sys.Random, std.sys.Clock,
+    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw,
+} {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return .Err(engine.EngineFault.new("poll_error", "failed to open kernel poller"))
+    }
+    let unix_raw: i32 = -1i32
+    let pipe_door: u64 = 0u64
+    let lock_raw: i32 = -1i32
+
+    if channel_is_pipe() {
+        pipe_door = match listen_at_pipe(sock_path) {
+            .Ok(d) => d
+            .Err(f) => {
+                let _ = try std.sys.Poll.close(mut poller)
+                if f.code == "socket_in_use" { return .Ok(()) }
+                return .Err(f)
+            }
+        }
+    } else {
+        let lock_res = claim_stay_lock(sock_path)
+        match move lock_res {
+            .Ok(.Some(lfd)) => { lock_raw = lfd }
+            .Ok(.None) => {
+                // Another resident process already claimed this address; exit cleanly.
+                let _ = try std.sys.Poll.close(mut poller)
+                return .Ok(())
+            }
+            .Err(f) => {
+                let _ = try std.sys.Poll.close(mut poller)
+                return .Err(engine.EngineFault.with_detail(f.code.clone(), f.message.clone(), f.detail_json.clone()))
+            }
+        }
+        // We hold the exclusive lock, so any existing socket file at `sock_path` is stale.
+        let _ = try std.sys.Fs.remove(sock_path)
+        let ufd = match (try std.sys.Unix.listen_with_mode(sock_path, 64i32, 0o600u32)) {
+            .Ok(f) => move f
+            .Err(_) => {
+                std.sys.Fs.close_quiet(std.os.from_raw(lock_raw))
+                let _ = try std.sys.Poll.close(mut poller)
+                return .Err(engine.EngineFault.new("socket_bind_failed", "could not bind resident Unix socket '${sock_path}'"))
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(ufd, true)
+        unix_raw = std.os.into_raw(move ufd)
+        if (try std.sys.Poll.register(mut poller, unix_raw, std.sys.Token { raw: POLL_TOKEN_UNIX_LISTENER }, std.sys.Interest.of(.Readable))).is_err() {
+            raw_fd_close_quiet(unix_raw)
+            let _ = try std.sys.Fs.remove(sock_path)
+            std.sys.Fs.close_quiet(std.os.from_raw(lock_raw))
+            let _ = try std.sys.Poll.close(mut poller)
+            return .Err(engine.EngineFault.new("poll_error", "failed registering resident Unix listener"))
+        }
+    }
+
+    if stop_sig_fd is .Some(sfd) {
+        let _ = try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: POLL_TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))
+    }
+
+    let slots = engine.ConnectionSlots.new(engine.TRANSPORT_MAX_CONNECTIONS)
+    let clients = Vec.new<DaemonClient>()
+    let next_token: u64 = POLL_TOKEN_CLIENT_BASE
+    let requests_served: u64 = 0u64
+    let shutdown_requested = false
+    let shutdown_drain_ticks: u64 = 0u64
+    let last_activity_ns = std.perf.now_ns()
+    let last_housekeep_ns = last_activity_ns
+    let warm_cache = StayWarmCache.new()
+    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+
+    loop {
+        if shutdown_requested {
+            let pending_tx = false
+            for i in 0u64..clients.len() {
+                if !clients[i].closed && clients[i].tx_off < clients[i].tx.len() {
+                    pending_tx = true
+                    break
+                }
+            }
+            if !pending_tx || shutdown_drain_ticks >= 40u64 {
+                break
+            }
+            shutdown_drain_ticks += 1u64
+        }
+
+        let timeout_ns: u64 = if shutdown_requested { 25_000_000u64 } else { 250_000_000u64 }
+        if pipe_door != 0u64 {
+            timeout_ns = sleep_at_pipes(clients.view_of(), timeout_ns, false)
+        }
+        let nev = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+
+        for ei in 0u64..nev {
+            let ev = events[ei]
+            let tok = ev.token.raw
+
+            if tok == POLL_TOKEN_SIGNAL {
+                shutdown_requested = true
+                continue
+            }
+
+            if tok == POLL_TOKEN_UNIX_LISTENER && unix_raw >= 0i32 && !shutdown_requested {
+                loop {
+                    let lfd = std.os.from_raw(unix_raw)
+                    let acc = try std.sys.Net.accept_nonblocking(lfd)
+                    let _ = std.os.into_raw(move lfd)
+                    match move acc {
+                        .Ok(cfd) => {
+                            if !slots.try_acquire() {
+                                std.sys.Net.close_quiet(move cfd)
+                                break
+                            }
+                            let c_raw = std.os.into_raw(move cfd)
+                            let c_tok = next_token
+                            next_token += 1u64
+                            if (try std.sys.Poll.register(mut poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
+                                clients.push(DaemonClient {
+                                    token: c_tok
+                                    fd_raw: c_raw
+                                    kind: .Unix
+                                    rx: std.bytes.Bytes.with_capacity(4096u64)
+                                    tx: std.bytes.Bytes.with_capacity(4096u64)
+                                    tx_off: 0u64
+                                    close_after_tx: false
+                                    closed: false
+                                })
+                            } else {
+                                raw_fd_close_quiet(c_raw)
+                                slots.release()
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                continue
+            }
+
+            let cidx_opt: Option<u64> = .None
+            for ci in 0u64..clients.len() {
+                if !clients[ci].closed && clients[ci].token == tok {
+                    cidx_opt = .Some(ci)
+                    break
+                }
+            }
+            let .Some(ci) = cidx_opt else { continue }
+
+            if ev.writable {
+                flush_client_tx(mut poller, mut clients[ci], mut slots)
+            }
+            if clients[ci].closed { continue }
+
+            if ev.readable || ev.hangup || ev.error {
+                let eof = false
+                loop {
+                    let got = raw_fd_recv(clients[ci].fd_raw, mut clients[ci].rx, 65536u64)
+                    match got {
+                        .Ok(0u64) => { eof = true; break }
+                        .Ok(_) => {
+                            if clients[ci].rx.len() > engine.TRANSPORT_REQUEST_LIMIT {
+                                close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+                                break
+                            }
+                        }
+                        .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+                        .Err(_) => {
+                            close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+                            break
+                        }
+                    }
+                }
+                if clients[ci].closed { continue }
+                if eof { clients[ci].gone = true }
+
+                loop {
+                    let line_opt = match engine.decode_framed_line(clients[ci].rx.view_of()) {
+                        .Ok(x) => x
+                        .Err(f) => {
+                            let err_env = f.to_envelope_json("transport")
+                            clients[ci].tx.push_str("${err_env}\n")
+                            clients[ci].rx.clear()
+                            break
+                        }
+                    }
+                    let .Some((line, consumed)) = line_opt else { break }
+                    clients[ci].drop_line(consumed)
+                    if line.trim().is_empty() { continue }
+                    last_activity_ns = std.perf.now_ns()
+                    requests_served += 1u64
+                    let (reply, stop) = handle_stay_resident_request(
+                        program,
+                        line, sock_path, home, bundle, reg_summary, requests_served, mut warm_cache,
+                    )
+                    last_activity_ns = std.perf.now_ns()
+                    clients[ci].tx.push_str(reply)
+                    clients[ci].tx.push_byte(10u8)
+                    if stop || once {
+                        shutdown_requested = true
+                        clients[ci].close_after_tx = true
+                    }
+                }
+                if clients[ci].tx_off < clients[ci].tx.len() {
+                    flush_client_tx(mut poller, mut clients[ci], mut slots)
+                }
+                if !clients[ci].closed && clients[ci].gone && clients[ci].tx_off >= clients[ci].tx.len() {
+                    close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+                }
+            }
+        }
+
+        if pipe_door != 0u64 {
+            if !shutdown_requested { welcome_pipe_callers(pipe_door, mut clients, mut slots, mut next_token) }
+            for ci in 0u64..clients.len() {
+                if clients[ci].closed || !(clients[ci].kind is .Pipe) { continue }
+                if clients[ci].tx_off < clients[ci].tx.len() { flush_client_tx(mut poller, mut clients[ci], mut slots) }
+                if clients[ci].closed || !hear_pipe_client(mut poller, mut clients[ci], mut slots) { continue }
+                loop {
+                    let line_opt = match engine.decode_framed_line(clients[ci].rx.view_of()) {
+                        .Ok(x) => x
+                        .Err(f) => {
+                            let err_env = f.to_envelope_json("transport")
+                            clients[ci].tx.push_str("${err_env}\n")
+                            clients[ci].rx.clear()
+                            break
+                        }
+                    }
+                    let .Some((line, consumed)) = line_opt else { break }
+                    clients[ci].drop_line(consumed)
+                    if line.trim().is_empty() { continue }
+                    last_activity_ns = std.perf.now_ns()
+                    requests_served += 1u64
+                    let (reply, stop) = handle_stay_resident_request(
+                        program,
+                        line, sock_path, home, bundle, reg_summary, requests_served, mut warm_cache,
+                    )
+                    last_activity_ns = std.perf.now_ns()
+                    clients[ci].tx.push_str(reply)
+                    clients[ci].tx.push_byte(10u8)
+                    if stop || once {
+                        shutdown_requested = true
+                        clients[ci].close_after_tx = true
+                    }
+                }
+                if clients[ci].tx_off < clients[ci].tx.len() {
+                    flush_client_tx(mut poller, mut clients[ci], mut slots)
+                }
+                if !clients[ci].closed && clients[ci].gone && clients[ci].tx_off >= clients[ci].tx.len() {
+                    close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+                }
+            }
+        }
+
+        // Periodic housekeeping: expire idle warm runs, exit after 5 min idle or if socket disappeared.
+        let now_ns = std.perf.now_ns()
+        if !shutdown_requested && now_ns >= last_housekeep_ns + 2_000_000_000u64 {
+            last_housekeep_ns = now_ns
+            warm_cache.evict_expired(now_ns)
+            let has_open_clients = false
+            for ci in 0u64..clients.len() {
+                if !clients[ci].closed {
+                    has_open_clients = true
+                    break
+                }
+            }
+            if !has_open_clients {
+                let idle_done = now_ns >= last_activity_ns + STAY_RESIDENT_IDLE_NS
+                let sock_missing = !channel_is_pipe() && !(std.sys.Fs.exists(sock_path) catch { std.sys.IoError { .. } => true })
+                if idle_done || sock_missing {
+                    shutdown_requested = true
+                }
+            }
+        }
+
+        if clients.len() > 32u64 {
+            let ci: u64 = 0u64
+            while ci < clients.len() {
+                if clients[ci].closed { let _ = try clients.swap_remove(ci) } else { ci += 1u64 }
+            }
+        }
+    }
+
+    warm_cache.close_all()
+    for ci in 0u64..clients.len() {
+        close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+    }
+    if unix_raw >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut poller, unix_raw)
+        raw_fd_close_quiet(unix_raw)
+    }
+    close_pipe(pipe_door)
+    let _ = try std.sys.Poll.close(mut poller)
+    if !channel_is_pipe() {
+        let _ = try std.sys.Fs.remove(sock_path)
+        let _ = try std.sys.Fs.remove(daemon_pid_path(sock_path))
+        if lock_raw >= 0i32 {
+            std.sys.Fs.close_quiet(std.os.from_raw(lock_raw))
+        }
+    }
+    .Ok(())
+}

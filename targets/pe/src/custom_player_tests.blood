@@ -28,6 +28,12 @@ priv fn player_text(output: str, path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text("${output}/${path}") catch { _ => "" }
 }
 
+priv fn player_parts(output: str, path: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for part in file_parts(path) { out.push(player_text(output, part)) }
+    move out
+}
+
 priv fn listed_after(text: str, start: str) -> Vec<str> {
     let parts = text.split(start)
     assert parts.len() > 1u64
@@ -123,7 +129,7 @@ test "custom desktop retains the fluid solver only in a player linked against fl
             assert (try std.sys.Fs.write("${game}/game.json", std.bytes.of_str(project))).is_ok()
             let out = if fluids { "${tmp}/with" } else { "${tmp}/without" }
             let .Ok(_) = execute_custom_build(player_request(out, game)) else { assert false; return }
-            let src = player_text(out, "program/src/desktop_effects.blood")
+            let src = player_parts(out, "program/src/desktop_effects.blood")
             assert src.contains("stage.draw_lens(")
             assert src.contains("painter.next(")
             assert src.contains("pe_fluids.") == fluids
@@ -146,7 +152,7 @@ test "custom desktop retains debris passes only in a player linked against destr
             assert (try std.sys.Fs.write("${game}/game.json", std.bytes.of_str(project))).is_ok()
             let out = if destruction { "${tmp}/with" } else { "${tmp}/without" }
             let .Ok(_) = execute_custom_build(player_request(out, game)) else { assert false; return }
-            let src = player_text(out, "program/src/desktop_effects.blood")
+            let src = player_parts(out, "program/src/desktop_effects.blood")
             assert src.contains("stage.draw_lens(")
             assert src.contains("painter.next(")
             assert src.contains("pe_destruction.") == destruction
@@ -198,7 +204,7 @@ test "Realtime sequence code is linked only in web players requesting cinema" {
             if include { selected.push(("cinema", "pe-cinema")) }
             let .Ok(player) = PlayerFiles.gather_web(".", selected, [], "") else { assert false; return }
             let manifest = text_of(player.files, "program/package.blood")
-            let session = text_of(player.files, "program/src/game_session.blood")
+            let session = text_of_parts(player.files, "program/src/game_session.blood")
             let exports = text_of(player.files, "program/src/exports.blood")
             assert !player.in_world.contains("pe-cinema")
             assert player.files.contains("plugins/cinema/src/realtime.blood") == include
@@ -231,15 +237,15 @@ test "custom runtime keeps surface simulation only for a selected cloth plugin" 
                 assert !player.files.contains("plugins/atmosphere/src/sky.blood")
                 match target {
                     .Desktop => {
-                        let fx = text_of(player.files,"program/src/desktop_effects.blood")
-                        let shown = text_of(player.files,"program/src/shown_scene.blood")
+                        let fx = text_of_parts(player.files,"program/src/desktop_effects.blood")
+                        let shown = text_of_parts(player.files,"program/src/shown_scene.blood")
                         assert fx.contains("pe_cloth.") == include
                         assert shown.contains("pe_cloth.") == include
                         assert !fx.contains("pe_atmosphere.")
                     }
                     .Web => {
-                        let fx = text_of(player.files,"program/src/web_effects.blood")
-                        let sr = text_of(player.files,"program/src/scene_render.blood")
+                        let fx = text_of_parts(player.files,"program/src/web_effects.blood")
+                        let sr = text_of_parts(player.files,"program/src/scene_render.blood")
                         assert fx.contains("pe_cloth.") == include
                         assert sr.contains("pe_cloth.") == include
                         assert !fx.contains("pe_atmosphere.")
@@ -262,7 +268,7 @@ test "custom desktop retains ocean passes only in a player linked against ocean"
             assert (try std.sys.Fs.write("${game}/game.json", std.bytes.of_str(project))).is_ok()
             let out = if ocean { "${tmp}/with" } else { "${tmp}/without" }
             let .Ok(_) = execute_custom_build(player_request(out, game)) else { assert false; return }
-            let src = player_text(out, "program/src/desktop_effects.blood")
+            let src = player_parts(out, "program/src/desktop_effects.blood")
             assert src.contains("stage.draw_lens(")
             assert src.contains("painter.next(")
             assert src.contains("pe_ocean.") == ocean
@@ -310,9 +316,13 @@ test "a player holds the plugin of a game and all that it needs" {
             assert !player_text(out, path).is_empty()
         }
         // Authoring GPU workers live strictly in `targets/author-worker/src/`, never in shipped players.
-        for file in ["author_main.blood","fluid_main.blood","gpu_fluid_host.blood","gpu_path_tracer_host.blood"] {
+        for file in ["author_main.blood","fluid_main.blood","gpu_fluid_host.blood","gpu_fluid_solver.blood","gpu_path_tracer_host.blood","gpu_bake_host.blood"] {
             assert !(std.sys.Fs.exists("${out}/program/src/${file}") catch { _ => true })
             assert !(std.sys.Fs.exists("targets/player-desktop/src/${file}") catch { _ => true })
+        }
+        // The proofs of the stock player stay in it.
+        for file in ["stock_slices.blood","stock_run.blood","stock_world.blood","stock_frames.blood"] {
+            assert !(std.sys.Fs.exists("${out}/program/src/${file}") catch { _ => true })
         }
         let members = player_text(out, "workspace.blood")
         assert members.contains("\"program\"") && members.contains("\"packages/world\"")
@@ -725,16 +735,16 @@ let tail = 1u64
         let cli_raw = std.sys.Fs.read_text("targets/pe/src/cli.blood") catch { _ => { assert false; return } }
         // The network servers are whole files, so that a build without the plugin can leave them out.
         assert !cli_raw.contains("pe_network.")
-        let cli_net_raw = ""
-        for name in CLI_NETWORK_MODULES {
-            assert is_cli_network_module(name)
-            let text = std.sys.Fs.read_text("targets/pe/src/${name}") catch { _ => { assert false; return } }
-            cli_net_raw = "${cli_net_raw}${text}"
-        }
+        for name in CLI_NETWORK_MODULES { assert is_cli_network_module(name) }
         assert !is_cli_network_module("cli.blood") && !is_cli_network_module("cli_net_worker.blood")
         let err_raw = std.sys.Fs.read_text("targets/pe/src/errands.blood") catch { _ => { assert false; return } }
-        let wrk_raw = std.sys.Fs.read_text("targets/pe/src/job_worker.blood") catch { _ => { assert false; return } }
-        let plg_raw = std.sys.Fs.read_text("targets/pe/src/plugins.blood") catch { _ => { assert false; return } }
+        // Each file that a build can go without is there, so that no list names an old one.
+        let present = |name: str| -> bool { std.sys.Fs.exists("targets/pe/src/${name}") catch { _ => false } }
+        for name in PE_REGISTRY_FILES { std.test.assert_eq(name, present(name), true) }
+        for name in PE_NETWORK_FILES { std.test.assert_eq(name, present(name), true) }
+        for name in PE_CINEMA_FILES { std.test.assert_eq(name, present(name), true) }
+        for name in PE_LIGHT_BAKER_FILES { std.test.assert_eq(name, present(name), true) }
+        for name in PE_MODELER_FILES { std.test.assert_eq(name, present(name), true) }
 
         let main_src = std.sys.Fs.read_text("targets/pe/src/main.blood") catch { _ => { assert false; return } }
         assert prune_author_cache(main_src, true).contains("std.sys.Threads.Live")
@@ -742,7 +752,7 @@ let tail = 1u64
         let cinema_only = prune_author_cache(err_raw, true)
         assert cinema_only.contains("std.sys.Threads, engine.Errands")
         assert !cinema_only.contains("ModelProgress") && !cinema_only.contains("AuthorCache")
-        let no_cinema = prune_author_cache(patch_errands_for_custom_pe(err_raw, false))
+        let no_cinema = prune_author_cache(err_raw)
         assert !no_cinema.contains("FilmWriter") && !no_cinema.contains("FilmBrowser")
         assert !no_cinema.contains("std.sys.Threads")
         assert !no_cinema.contains("pe_cinema.")
@@ -780,15 +790,26 @@ let tail = 1u64
             assert filter.has(IDX_LIGHT_BAKER) == has_lb
             assert filter.has(IDX_MODELER) == has_mod
 
-            let cli_out = if has_net { cli_net_raw.clone() } else { PRUNED_CLI_NETWORK_STUB.clone() }
-            let err_out = patch_errands_for_custom_pe(err_raw, has_cin)
-            let wrk_out = patch_job_worker_for_custom_pe(wrk_raw, has_lb)
-            let plg_out = compose_pruned_plugins_blood(
-                pe_pruned_plugins_blood(filter, []),
-                plg_raw,
-                has_imp,
-                has_net,
-            )
+            let .Ok(tool) = PlayerFiles.gather_pe(".", filter, [], "") else { assert false; return }
+            let all = ""
+            for path in tool.files.keys_view() {
+                if path.starts_with("program/src/") && !path.starts_with("program/src/custom_") { all.push(text_of(tool.files, path)) }
+            }
+            // No file of the tool names a plugin that it goes without. The builder of custom programs
+            // holds such names as text.
+            assert all.contains("pe_cinema.") == has_cin
+            assert all.contains("pe_light_baker.") == has_lb
+            assert all.contains("pe_importers.") == has_imp
+            assert all.contains("pe_network.") == has_net
+            let part = |names: [str]| -> str {
+                let out = ""
+                for name in names { out.push(text_of(tool.files, "program/src/${name}")) }
+                out
+            }
+            let cli_out = part(["cli_net_stub.blood", "cli_net_host.blood", "cli_net_host_run.blood", "cli_net_relay.blood", "cli_net_mesh.blood", "cli_net_proxy.blood"])
+            let err_out = part(["errands.blood", "cinema_stub.blood", "cinema_delivery.blood"])
+            let wrk_out = part(["job_worker.blood", "light_bake_stub.blood", "light_bake_job.blood"])
+            let plg_out = part(["plugins.blood", "importers_stub.blood", "plugins_importers.blood", "network_stub.blood", "network_listener.blood", "network_listener_pump.blood", "network_worker.blood"])
 
             assert plg_out.contains("model_merge_join") == has_mod
             assert !cli_out.contains("pe_modeler.")

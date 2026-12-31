@@ -1,0 +1,683 @@
+/// Renders the voices of the stream and reports on them.
+namespace sound
+
+@inline(never)
+priv fn BankStream.apply_pending(mut s: BankStream, b: GraphBank) {
+    let pop_count = 0u64
+    while pop_count < s.pending_at.len() && s.pending_at[pop_count] == s.cursor {
+        let cmd = std.mem.replace(mut s.pending_cmd[pop_count], StreamCmd.Stop { instance: "" })
+        pop_count += 1u64
+        match move cmd {
+            .Listener { key } => s.listener_key(key, .None)
+            .Rooms { poses, cut } => {
+                if cut {
+                    let to = s.head.to
+                    to.velocity = bv3_zero()
+                    s.head = StreamGlide { from: to, to, turn: s.cursor, span: 0u64 }
+                    s.shifted = .Some(s.cursor)
+                }
+                if !s.scene.is_empty() {
+                    let sc = s.scene.view_of_mut()
+                    sc[0u64].set_places(poses.view_of(), s.cursor)
+                }
+            }
+            .Move { instance, at, velocity } => {
+                let now = s.cursor
+                let vs = s.voices.view_of_mut()
+                for i in 0u64..vs.len() {
+                    if vs[i].start.instance == instance && !vs[i].replaced && vs[i].start.at is .Some(_) {
+                        vs[i].origin = at ?? vs[i].place(now)
+                        vs[i].start.velocity = velocity
+                        vs[i].moved = now
+                    }
+                }
+            }
+            .Obstruct { target, row, diff } => {
+                let now = s.cursor
+                let vs = s.voices.view_of_mut()
+                for i in 0u64..vs.len() {
+                    let meant = match target {
+                        .Voice { id } => match vs[i].start.voice { .Some(vn) => vn == id, .None => false }
+                        .Instance { id } => vs[i].start.instance == id && !vs[i].replaced
+                    }
+                    if meant && !vs[i].spatial.is_empty() {
+                        let sp = vs[i].spatial.view_of_mut()
+                        sp[0u64].obstruct(now, row)
+                        sp[0u64].diffract(now, diff)
+                    }
+                }
+            }
+            .Start { cmd: scmd } => s.admit(b, move scmd)
+            .Stop { instance } => {
+                let vs = s.voices.view_of_mut()
+                for i in 0u64..vs.len() {
+                    if vs[i].start.instance == instance && vs[i].release is .None {
+                        vs[i].release = .Some(s.cursor)
+                        s.stops += 1u64
+                    }
+                }
+            }
+            .Set { slot, target, elapsed } => {
+                let vs = s.voices.view_of_mut()
+                let ramps_v = s.ramps.view_of()
+                let pvals = s.pass_vals.view_of_mut()
+                for i in 0u64..vs.len() {
+                    if vs[i].hush.rest == .Asleep { vs[i].pass(s.cursor, ramps_v, mut pvals) }
+                }
+                let length = std.f32.round(b.parameters[slot].smooth_ms * 48.0f32).to_u32()
+                let el = if elapsed < length.to_u64() { elapsed.to_u32() } else { length }
+                s.ramps[slot] = StreamParamRamp { initial: s.ramps[slot].at(s.cursor), target, start: s.cursor, length: length - el }
+                s.targets[slot] = target
+                s.stirred = true
+                s.edits += 1u64
+            }
+        }
+    }
+    if pop_count > 0u64 {
+        let rem = s.pending_at.len() - pop_count
+        for i in pop_count..s.pending_at.len() {
+            s.pending_at[i - pop_count] = s.pending_at[i]
+            s.pending_cmd.swap(i - pop_count, i)
+        }
+        s.pending_at.truncate(rem)
+        s.pending_cmd.truncate(rem)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn BankStream.voice_sound(
+    mut v: StreamPlaying,
+    b: GraphBank,
+    sinc: SincTables,
+    sc: [BankScene],
+    at: u64,
+    gate: f32,
+    values: [f32],
+    mut rooms: [BankRooms],
+    mut ambi: [AmbisonicsBus],
+    mut frame: [[f32; 2]; 5],
+    mut placed: [[f32; 2]; 5],
+) -> Result<bool, str> {
+    let pos_idx = v.index(at)
+    let bi = v.start.binding.bus.index()
+    if v.has_shot && !v.spatial.is_empty() {
+        if sc.is_empty() { return .Ok(false) }
+        let sp = v.spatial.items.slice_mut(0u64, 1u64)
+        let ratio = sp[0u64].rate_now()
+        let dry = v.shot.read(sinc, b.cache[v.shot.clip_idx], v.shot.travelled, ratio)
+        v.shot.travelled += v.shot.step(ratio)
+        let g = v.start.binding.gain * gate
+        if !ambi.is_empty() && sp[0u64].source.panning.is_ambisonics() {
+            let _ = sp[0u64].frame_ambisonics(sc[0u64], [dry[0u64] * g, dry[1u64] * g], v.start.binding.bus, mut rooms, b.irs.view_of(), b.sin_tbl, mut ambi[bi])
+            return .Ok(true)
+        }
+        let out = sp[0u64].frame(sc[0u64], [dry[0u64] * g, dry[1u64] * g], v.start.binding.bus, mut rooms, b.irs.view_of(), b.sin_tbl)
+        placed[bi][0u64] += out[0u64]
+        placed[bi][1u64] += out[1u64]
+        return .Ok(true)
+    }
+    if v.dsp.is_empty() { return .Ok(false) }
+    let plan = b.plans[v.start.plan_idx]
+    let dsp = v.dsp.items.slice_mut(0u64, 1u64)
+    if !v.spatial.is_empty() {
+        if sc.is_empty() { return .Ok(false) }
+        let sp = v.spatial.items.slice_mut(0u64, 1u64)
+        let pitch = v.start.binding.pitch * sp[0u64].rate_now()
+        let dry = dsp[0u64].frame(plan, pos_idx, values, pitch, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+        let g = v.start.binding.gain
+        if !ambi.is_empty() && sp[0u64].source.panning.is_ambisonics() {
+            let _ = sp[0u64].frame_ambisonics(sc[0u64], [dry[0u64] * g, dry[1u64] * g], v.start.binding.bus, mut rooms, b.irs.view_of(), b.sin_tbl, mut ambi[bi])
+            return .Ok(true)
+        }
+        let out = sp[0u64].frame(sc[0u64], [dry[0u64] * g, dry[1u64] * g], v.start.binding.bus, mut rooms, b.irs.view_of(), b.sin_tbl)
+        placed[bi][0u64] += out[0u64]
+        placed[bi][1u64] += out[1u64]
+        return .Ok(true)
+    }
+    let out = dsp[0u64].frame(plan, pos_idx, values, v.start.binding.pitch, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+    if v.start.at is .Some(_) {
+        out = v.position(at).apply(out, mut v.filter, b.sin_tbl)
+    }
+    let g = v.start.binding.gain
+    frame[bi][0u64] += out[0u64] * g
+    frame[bi][1u64] += out[1u64] * g
+    .Ok(true)
+}
+
+@overflow(wrap)
+priv fn BankStream.voice_idle(
+    mut v: StreamPlaying,
+    b: GraphBank,
+    sinc: SincTables,
+    sc: [BankScene],
+    at: u64,
+    values: [f32],
+    gate: f32,
+    mut rooms: [BankRooms],
+) -> Result<(), str> {
+    let n = (if at > v.stands { at - v.stands } else { 0u64 }).to_u32()
+    let ratio = if !v.spatial.is_empty() { v.spatial[0u64].rate_ahead(n) } else { 1.0f32 }
+    let asleep = v.hush.rest == .Asleep
+    let pos_idx = v.index(at)
+    let dry: [f32; 2] = [0.0f32, 0.0f32]
+    let g = v.start.binding.gain
+    if v.has_shot {
+        if !asleep {
+            let d = v.shot.read(sinc, b.cache[v.shot.clip_idx], v.shot.travelled, ratio)
+            dry = [d[0u64] * (g * gate), d[1u64] * (g * gate)]
+        }
+        v.shot.travelled += v.shot.step(ratio)
+    } else if !asleep && !v.dsp.is_empty() {
+        let dsp_sl = v.dsp.view_of_mut()
+        let d = dsp_sl[0u64].frame(b.plans[v.start.plan_idx], pos_idx, values, v.start.binding.pitch * ratio, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+        dry = [d[0u64] * g, d[1u64] * g]
+    }
+    if asleep { return .Ok(()) }
+    if !v.spatial.is_empty() && !sc.is_empty() {
+        v.spatial[0u64].feed(sc[0u64], dry, v.start.binding.bus, mut rooms, n, b.irs.view_of())
+    }
+    if v.recent.len() >= 2u64 * QUIET_EARS.to_u64() {
+        let drop = QUIET_EARS.to_u64()
+        let rem = v.recent.len() - drop
+        for k in 0u64..rem { v.recent[k] = v.recent[k + drop] }
+        v.recent.truncate(rem)
+    }
+    v.recent.push(dry)
+    .Ok(())
+}
+
+priv fn BankStream.voice_look(
+    mut v: StreamPlaying,
+    b: GraphBank,
+    at: u64,
+    values: [f32],
+    targets: [f32],
+    level: f32,
+    floor: f32,
+    anew: bool,
+) -> Option<(f32, BankRest)> {
+    let was = v.hush.rest
+    let idx = v.index(at)
+    if anew {
+        if v.has_shot {
+            v.peak_amp = b.cache[v.shot.clip_idx].after(v.shot.travelled)
+        } else if !v.dsp.is_empty() {
+            let dsp_sl = v.dsp.view_of_mut()
+            let (pa, pr) = dsp_sl[0u64].estimate(b.plans[v.start.plan_idx], idx, values, targets)
+            v.peak_amp = pa
+            v.peak_ring = pr
+        } else {
+            return .None
+        }
+    }
+    let steady = v.has_shot || b.plans[v.start.plan_idx].steady
+    let rel_g = if v.release is .Some(_) { v.gate(v.age(at), at) ?? 0.0f32 } else { 1.0f32 }
+    let lvl = level * v.peak_amp * v.start.binding.gain * rel_g
+    let loudness = if !v.spatial.is_empty() {
+        v.spatial[0u64].loudness(lvl)
+    } else if v.start.at is .Some(_) {
+        BankLoudness { heard: lvl * std.f32.max(v.position(at).gain, v.to.gain) * 2.0f32, sent: 0.0f32 }
+    } else {
+        BankLoudness { heard: lvl, sent: 0.0f32 }
+    }
+    let rest = v.hush.look(at - v.since, loudness, floor, v.peak_ring, steady)
+    if rest_rank(rest) < rest_rank(was) {
+        v.hush.rest = was
+        return .Some((std.f32.max(loudness.heard, loudness.sent), rest))
+    }
+    v.late = false
+    if was == .Awake && rest != was {
+        v.stands = at
+        v.recent.clear()
+    }
+    .None
+}
+
+priv fn BankStream.voice_rise(
+    mut v: StreamPlaying,
+    b: GraphBank,
+    sinc: SincTables,
+    sc: [BankScene],
+    at: u64,
+    rest: BankRest,
+    before: [f32],
+) -> Result<(), str> {
+    let was = v.hush.rest
+    let n = v.behind(at)
+    v.hush.rest = rest
+    if was == .Asleep {
+        let age = v.age(at)
+        let ratio = if !v.spatial.is_empty() { v.spatial[0u64].rate_ahead(0u32) } else { 1.0f32 }
+        v.recent.clear()
+        let gain = v.start.binding.gain
+        if v.has_shot {
+            let cap = if QUIET_EARS < age { QUIET_EARS } else { age }
+            let k = cap
+            while k >= 1u32 {
+                let from = v.shot.travelled - v.shot.step(ratio) * k.to_f64()
+                let smp = if from >= 0.0f64 {
+                    let d = v.shot.read(sinc, b.cache[v.shot.clip_idx], from, ratio)
+                    [d[0u64] * gain, d[1u64] * gain]
+                } else {
+                    [0.0f32, 0.0f32]
+                }
+                v.recent.push(smp)
+                k -= 1u32
+            }
+        } else if !v.dsp.is_empty() {
+            let idx = v.index(at)
+            let plan = b.plans[v.start.plan_idx]
+            let pitch = v.start.binding.pitch * ratio
+            let fade = v.fade
+            let has_shot = v.has_shot
+            let release = v.release
+            let rec = Vec.with_capacity<[f32; 2]>(QUIET_EARS.to_u64())
+            let dsp_sl = v.dsp.view_of_mut()
+            let clocks = dsp_sl[0u64].save_clocks()
+            dsp_sl[0u64].rewind(idx, n, age, before, pitch)
+            for k in 0u32..n {
+                let x = dsp_sl[0u64].frame(plan, idx - n + k, before, pitch, 1.0f32, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+                if k + QUIET_EARS >= n {
+                    let sub_age = age - (n - k)
+                    let sub_at = at - (n - k).to_u64()
+                    let rise = if !has_shot && sub_age < fade { sub_age.to_f32() / fade.to_f32() } else { 1.0f32 }
+                    let g_opt: f32 = if release is .Some(stop) && stop <= sub_at {
+                        let elapsed = sub_at - stop
+                        if elapsed < fade.to_u64() { rise * (1.0f32 - elapsed.to_f32() / fade.to_f32()) } else { 0.0f32 }
+                    } else {
+                        rise
+                    }
+                    let g = gain * g_opt
+                    rec.push([x[0u64] * g, x[1u64] * g])
+                }
+            }
+            dsp_sl[0u64].restore_clocks(clocks.view_of())
+            v.recent = move rec
+        }
+    }
+    if rest == .Awake {
+        let first = if v.recent.len() > QUIET_EARS.to_u64() { v.recent.len() - QUIET_EARS.to_u64() } else { 0u64 }
+        let past = v.recent.view_of()[first..v.recent.len()]
+        if !v.spatial.is_empty() {
+            if !sc.is_empty() {
+                let sp_sl = v.spatial.view_of_mut()
+                sp_sl[0u64].warm(sc[0u64], past, b.sin_tbl)
+            }
+        } else if v.start.at is .Some(_) {
+            let here = v.position(at)
+            v.filter.clear()
+            for pi in 0u64..past.len() { let _ = here.apply(past[pi], mut v.filter, b.sin_tbl) }
+        }
+        if v.late {
+            v.late = false
+            if !v.spatial.is_empty() {
+                let sp_sl = v.spatial.view_of_mut()
+                sp_sl[0u64].fade_in()
+            } else {
+                let cur = v.position(at)
+                v.from = SpatialLocation { gain: 0.0f32, pan: cur.pan, hz: cur.hz }
+                v.turn = at
+            }
+        }
+    }
+    .Ok(())
+}
+
+@overflow(wrap)
+pub fn BankStream.frame_into(
+    mut s: BankStream,
+    b: GraphBank,
+    mut rooms: [BankRooms],
+    mut frame: [[f32; 2]; 5],
+    mut placed: [[f32; 2]; 5],
+) -> Result<(), str> {
+    if !s.pending_at.is_empty() && s.pending_at[0u64] == s.cursor {
+        s.apply_pending(b)
+    }
+    let at = s.cursor
+    let head = s.head
+    let edge = (at & (BANK_ACOUSTIC_BLOCK.to_u64() - 1u64)) == 0u64
+    let stirred = s.stirred
+    s.stirred = false
+    let np = s.values.len()
+    if np > 0u64 {
+        let ramps_v = s.ramps.view_of()
+        let vals = s.values.items.slice_mut(0u64, np)
+        let bef = s.before.items.slice_mut(0u64, np)
+        for p in 0u64..np {
+            bef[p] = vals[p]
+            vals[p] = ramps_v[p].at(at)
+        }
+    }
+    frame = [[0.0f32; 2]; 5]
+    if !s.back_idx.is_empty() {
+        s.back_lvl.clear()
+        s.back_idx.clear()
+        s.back_rest.clear()
+    }
+    let nv = s.voices.len()
+    let rm_mask = 0u64
+    let removed_any = false
+    if nv > 64u64 {
+        s.remove_scratch.clear()
+        for _ in 0u64..nv { s.remove_scratch.push(false) }
+    }
+
+    let sc_v = s.scene.view_of()
+    let vals_v = s.values.view_of()
+    let tgts_v = s.targets.view_of()
+    let ramps_v = s.ramps.view_of()
+    let pvals_mut = s.pass_vals.view_of_mut()
+    let ambi_mut = s.ambi_buses.view_of_mut()
+    let voices = s.voices.view_of_mut()
+    for i in 0u64..nv {
+        let due = voices[i].hush.due(at - voices[i].since)
+        let resting = voices[i].hush.rest != .Awake
+        let look = due || (resting && (edge || (stirred && !voices[i].has_shot)))
+        if resting {
+            if look {
+                voices[i].pass(at, ramps_v, mut pvals_mut)
+            } else if voices[i].hush.rest == .Asleep && voices[i].release is .None && !voices[i].has_shot {
+                continue
+            }
+        }
+        let age = voices[i].age(at)
+        if voices[i].has_shot && voices[i].shot.travelled >= b.cache[voices[i].shot.clip_idx].samples.len().to_f64() {
+            removed_any = true
+            if i < 64u64 { rm_mask = rm_mask | (1u64 << i) } else { s.remove_scratch[i] = true }
+            continue
+        }
+        let .Some(gate) = voices[i].gate(age, at) else {
+            removed_any = true
+            if i < 64u64 { rm_mask = rm_mask | (1u64 << i) } else { s.remove_scratch[i] = true }
+            continue
+        }
+        if !voices[i].spatial.is_empty() && (age == 0u32 || edge) {
+            if !sc_v.is_empty() {
+                let blk = BANK_ACOUSTIC_BLOCK.to_u64()
+                let next = (at / blk + 1u64) * blk
+                let here = voices[i].place(at)
+                let there = voices[i].place(next)
+                let vel = voices[i].start.velocity
+                let sp = voices[i].spatial.view_of_mut()
+                if age == 0u32 { sp[0u64].retarget(sc_v[0u64], head.at(at), here, vel, at, 0u32) }
+                sp[0u64].retarget(sc_v[0u64], head.at(next), there, vel, at, (next - at).to_u32())
+            }
+        }
+        if look && s.rests {
+            let lvl = s.gains.at(voices[i].start.binding.bus) * s.gains.master
+            let fl = quiet_floor(s.limit)
+            if BankStream.voice_look(mut voices[i], b, at, vals_v, tgts_v, lvl, fl, due || stirred) is .Some((bl, br)) {
+                s.back_lvl.push(bl); s.back_idx.push(i); s.back_rest.push(br)
+                continue
+            }
+        }
+        if (look || resting) && voices[i].hush.rest != .Awake {
+            BankStream.voice_idle(mut voices[i], b, s.sinc, sc_v, at, vals_v, gate, mut rooms)?
+            continue
+        }
+        let alive = BankStream.voice_sound(mut voices[i], b, s.sinc, sc_v, at, gate, vals_v, mut rooms, mut ambi_mut, mut frame, mut placed)?
+        if !alive {
+            removed_any = true
+            if i < 64u64 { rm_mask = rm_mask | (1u64 << i) } else { s.remove_scratch[i] = true }
+        }
+    }
+
+    // Bring back waking voices ordered loudest first.
+    if !s.back_idx.is_empty() {
+        if at >= s.refill {
+            s.spare = quiet_share(s.limit)
+            s.refill = at + BANK_ACOUSTIC_BLOCK.to_u64()
+        }
+        let nb = s.back_idx.len()
+        for a in 0u64..nb {
+            for c in (a + 1u64)..nb {
+                if s.back_lvl[c] > s.back_lvl[a] || (s.back_lvl[c] == s.back_lvl[a] && s.back_idx[c] < s.back_idx[a]) {
+                    s.back_lvl.swap(a, c); s.back_idx.swap(a, c); s.back_rest.swap(a, c)
+                }
+            }
+        }
+        let bef_v = s.before.view_of()
+        for bi in 0u64..nb {
+            let vi = s.back_idx[bi]
+            let rest = s.back_rest[bi]
+            let gate = voices[vi].gate(voices[vi].age(at), at) ?? 0.0f32
+            let n = voices[vi].behind(at)
+            if !voices[vi].has_shot && !(voices[vi].start.at is .None) && (n > s.spare || (voices[vi].late && !edge)) {
+                voices[vi].late = true
+            } else {
+                s.spare = if s.spare > n { s.spare - n } else { 0u32 }
+                BankStream.voice_rise(mut voices[vi], b, s.sinc, sc_v, at, rest, bef_v)?
+            }
+            if voices[vi].hush.rest == .Awake {
+                let _ = BankStream.voice_sound(mut voices[vi], b, s.sinc, sc_v, at, gate, vals_v, mut rooms, mut ambi_mut, mut frame, mut placed)?
+            } else {
+                BankStream.voice_idle(mut voices[vi], b, s.sinc, sc_v, at, vals_v, gate, mut rooms)?
+            }
+        }
+    }
+
+    if !ambi_mut.is_empty() {
+        let h_now = head.at(at)
+        let fwd = h_now.forward.to_arr()
+        let rgt = h_now.right.to_arr()
+        let up = h_now.up().to_arr()
+        for bi in 0u64..5u64 {
+            if ambi_mut[bi].active {
+                ambi_mut[bi].set_listener_basis(fwd, rgt, up)
+                let lr = ambi_mut[bi].rotate_and_decode_sample()
+                placed[bi][0u64] += lr[0u64]
+                placed[bi][1u64] += lr[1u64]
+            }
+        }
+    }
+
+    // Compact removed voices in place preserving order (zero allocation, skipped when none removed).
+    if removed_any {
+        let write = 0u64
+        for i in 0u64..nv {
+            let rm_i = if i < 64u64 { ((rm_mask >> i) & 1u64) != 0u64 } else { s.remove_scratch[i] }
+            if !rm_i {
+                if write != i { s.voices.swap(write, i) }
+                write += 1u64
+            }
+        }
+        if write != nv { s.voices.truncate(write) }
+    }
+
+    let st_x = 0.0f32
+    let st_y = 0.0f32
+    for bi in 0u64..5u64 {
+        let bg = s.gains.at_idx(bi)
+        st_x += (frame[bi][0u64] + placed[bi][0u64]) * bg
+        st_y += (frame[bi][1u64] + placed[bi][1u64]) * bg
+    }
+    st_x *= s.gains.master
+    st_y *= s.gains.master
+    let ax = std.f32.abs(st_x)
+    let ay = std.f32.abs(st_y)
+    let mx = if ax > ay { ax } else { ay }
+    if mx > s.peak { s.peak = mx }
+    if ax > 1.0f32 { s.clipped += 1u64 }
+    if ay > 1.0f32 { s.clipped += 1u64 }
+    s.cursor += 1u64
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn BankStream.frame_split_rooms(
+    mut s: BankStream,
+    b: GraphBank,
+    mut rm: [BankRooms],
+    mut frame: [[f32; 2]; 5],
+    mut placed: [[f32; 2]; 5],
+) -> Result<(), str> {
+    placed = [[0.0f32; 2]; 5]
+    if s.scene.is_empty() {
+        let no_rm: [BankRooms; 0] = []
+        return s.frame_into(b, mut no_rm, mut frame, mut placed)
+    }
+    if !s.pending_at.is_empty() && s.pending_at[0u64] == s.cursor {
+        s.apply_pending(b)
+    }
+    if (s.cursor & (BANK_ACOUSTIC_BLOCK.to_u64() - 1u64)) == 0u64 && !rm.is_empty() {
+        let sc = s.scene.view_of_mut()
+        if sc[0u64].places.any() { let _ = sc[0u64].places.settle(s.cursor + BANK_ACOUSTIC_BLOCK.to_u64()) }
+        rm[0u64].retarget(sc[0u64], s.head.at(s.cursor + BANK_ACOUSTIC_BLOCK.to_u64()), BANK_ACOUSTIC_BLOCK)
+    }
+    s.frame_into(b, mut rm, mut frame, mut placed)?
+    if !rm.is_empty() {
+        rm[0u64].frame(s.scene[0u64], mut placed, b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)
+    }
+    .Ok(())
+}
+
+@overflow(wrap)
+fn BankStream.frame_split(mut s: BankStream, b: GraphBank, mut frame: [[f32; 2]; 5], mut placed: [[f32; 2]; 5]) -> Result<(), str> {
+    let rm_vec = std.mem.replace(mut s.rooms, Vec.new<BankRooms>())
+    let rm_sl = rm_vec.view_of_mut()
+    let res = s.frame_split_rooms(b, mut rm_sl, mut frame, mut placed)
+    s.rooms = move rm_vec
+    res
+}
+
+@overflow(wrap)
+pub fn BankStream.render(mut s: BankStream, b: GraphBank, block: u64, separate: bool) -> Result<Vec<f32>, str> {
+    s.sync_zones(b)
+    if block < 1u64 || block > BANK_STREAM_MAX_BLOCK { return .Err("stream packet must contain 1–4096 frames") }
+    let has_sc = !s.scene.is_empty()
+    let wide = separate && has_sc
+    let merged = !separate && has_sc
+    let width = if separate { 2u64 * s.lanes() } else { 2u64 }
+    let out = Vec.filled<f32>(block * width, 0.0f32)
+    let dst = out.items.slice_mut(0u64, block * width)
+    let wpos = 0u64
+    let raw: [[f32; 2]; 5] = [[0.0f32; 2]; 5]
+    let placed: [[f32; 2]; 5] = [[0.0f32; 2]; 5]
+    let rm_vec = std.mem.replace(mut s.rooms, Vec.new<BankRooms>())
+    let rm_sl = rm_vec.view_of_mut()
+    for _ in 0u64..block {
+        let step = s.frame_split_rooms(b, mut rm_sl, mut raw, mut placed)
+        if step is .Err(e) {
+            s.rooms = move rm_vec
+            return .Err(e)
+        }
+        let master = s.gains.master
+        if !separate {
+            let st_x = 0.0f32
+            let st_y = 0.0f32
+            for bi in 0u64..5u64 {
+                let lx = if merged { raw[bi][0u64] + placed[bi][0u64] } else { raw[bi][0u64] }
+                let ly = if merged { raw[bi][1u64] + placed[bi][1u64] } else { raw[bi][1u64] }
+                let bg = s.gains.at_idx(bi)
+                st_x += lx * bg
+                st_y += ly * bg
+            }
+            dst[wpos] = st_x * master
+            dst[wpos + 1u64] = st_y * master
+            wpos += 2u64
+        } else {
+            for bi in 0u64..5u64 {
+                let bg = s.gains.at_idx(bi)
+                dst[wpos] = (raw[bi][0u64] * bg) * master
+                dst[wpos + 1u64] = (raw[bi][1u64] * bg) * master
+                wpos += 2u64
+            }
+            if wide {
+                for bi in 0u64..5u64 {
+                    let sc_g = s.gains.at_idx(bi) * master
+                    dst[wpos] = placed[bi][0u64] * sc_g
+                    dst[wpos + 1u64] = placed[bi][1u64] * sc_g
+                    wpos += 2u64
+                }
+            }
+        }
+    }
+    s.rooms = move rm_vec
+    .Ok(move out)
+}
+
+pub fn BankStream.report_json(s: BankStream, b: GraphBank) -> str {
+    let j = SoundJson.with_capacity(512u64)
+    j.raw("{\"rate\":48000,\"sample\":")
+    j.u64_val(s.cursor)
+    j.raw(",\"starts\":")
+    j.u64_val(s.starts)
+    j.raw(",\"stops\":")
+    j.u64_val(s.stops)
+    j.raw(",\"edits\":")
+    j.u64_val(s.edits)
+    j.raw(",\"pending\":")
+    j.u64_val(s.pending_at.len())
+    j.raw(",\"maxActive\":")
+    j.u64_val(s.high_water)
+    j.raw(",\"active\":[")
+    for i in 0u64..s.voices.len() {
+        if i > 0u64 { j.byte(44u8) }
+        let v = s.voices[i]
+        let (cost, _) = v.start.load()
+        j.raw("{\"instance\":")
+        j.str_val(v.start.instance)
+        j.raw(",\"graph\":")
+        j.str_val(v.start.binding.graph)
+        j.raw(",\"bus\":")
+        j.str_val(bank_bus_str(v.start.binding.bus))
+        j.raw(",\"start\":")
+        j.u64_val(v.since)
+        j.raw(",\"age\":")
+        j.u64_val(if s.cursor > v.since { s.cursor - v.since } else { 0u64 })
+        j.raw(",\"stop\":")
+        match v.release { .Some(st) => j.u64_val(st), .None => j.raw("null") }
+        j.raw(",\"cost\":")
+        j.u64_val(cost)
+        if v.has_shot { j.raw(",\"once\":true") }
+        if v.start.voice is .Some(vn) { j.raw(",\"voice\":"); j.str_val(vn) }
+        if !v.spatial.is_empty() {
+            let sp = v.spatial[0u64]
+            j.raw(",\"obstruction\":[")
+            j.f32_val(sp.heard[0u64]); j.byte(44u8)
+            j.f32_val(sp.heard[1u64]); j.byte(44u8)
+            j.f32_val(sp.heard[2u64]); j.byte(44u8)
+            j.f32_val(sp.heard[3u64]); j.byte(93u8)
+        }
+        if v.hush.rest == .Unplaced { j.raw(",\"quiet\":\"unplaced\"") }
+        else if v.hush.rest == .Asleep { j.raw(",\"quiet\":\"asleep\"") }
+        if !v.dsp.is_empty() {
+            if v.dsp[0u64].readers_json(b.plans[v.start.plan_idx]) is .Some(rj) {
+                j.raw(",\"readers\":")
+                j.raw(rj)
+            }
+        }
+        j.byte(125u8)
+    }
+    j.raw("],\"stolen\":")
+    j.u64_val(s.stolen)
+    j.raw(",\"dropped\":")
+    j.u64_val(s.dropped)
+    j.raw(",\"lastDrop\":")
+    match s.last_drop { .Some(ld) => j.str_val(ld), .None => j.raw("null") }
+    j.raw(",\"parameters\":{")
+    for i in 0u64..b.parameters.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.key(b.parameters[i].name)
+        let r = s.ramps[i]
+        j.raw("{\"value\":")
+        j.f32_val(r.at(s.cursor))
+        j.raw(",\"target\":")
+        j.f32_val(r.target)
+        j.raw(",\"endSample\":")
+        j.u64_val(r.start + r.length.to_u64())
+        j.byte(125u8)
+    }
+    j.raw("},\"peak\":")
+    j.f32_val(s.peak)
+    j.raw(",\"clipped\":")
+    j.u64_val(s.clipped)
+    j.raw(",\"limits\":{\"voices\":")
+    j.u64_val(s.limit)
+    j.raw(",\"cost\":9007199254740991,\"delayFrames\":2147483647,\"queue\":")
+    j.u64_val(BUDGET_SAFE_MAX_COUNT)
+    j.raw("}}")
+    j.into_str()
+}

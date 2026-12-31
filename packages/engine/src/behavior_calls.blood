@@ -1,0 +1,578 @@
+/// Evaluates expressions and calls of the frame in the tick of a behavior.
+namespace engine
+
+priv fn beh_eval_expr(
+    expr_raw: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<std.json.Value, str> {
+    if depth > 48u32 { return .Err("behavior expression depth exceeded") }
+    env.steps += 1u64
+    if env.steps > 100000u64 { return .Err("behavior step budget exceeded") }
+    let s = expr_raw.trim()
+    if s.is_empty() { return .Ok(std.json.Value.Null) }
+
+    // 0. Expression-level `if <cond> { ... } else { ... }`
+    if s.starts_with("if ") {
+        if beh_split_if_clause(s) is .Some((cond, then_body, after)) {
+            let cv = beh_eval_expr(cond, proj, mut env, mut play, depth + 1u32)?
+            if beh_is_truthy(cv) {
+                return beh_eval_block_expr(then_body, proj, mut env, mut play, depth + 1u32)
+            }
+            if after.starts_with("else") {
+                let tail = after[4u64..after.len()].trim()
+                if tail.starts_with("if ") {
+                    return beh_eval_expr(tail, proj, mut env, mut play, depth + 1u32)
+                }
+                let tb: [u8] = tail
+                if tb.len() >= 2u64 && tb[0u64] == 123u8 {
+                    if beh_match_delim(tb, 0u64, 123u8, 125u8) is .Some(end_b) {
+                        let else_body = std.text.from_utf8_lossy(tb[1u64..end_b])
+                        return beh_eval_block_expr(else_body, proj, mut env, mut play, depth + 1u32)
+                    }
+                }
+            }
+            return .Ok(std.json.Value.Null)
+        }
+    }
+
+    let b: [u8] = s
+
+    // 1. Null-coalescing `??`
+    if beh_find_top_pair(b, 63u8, 63u8) is .Some(qi) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..qi])
+        let rhs = std.text.from_utf8_lossy(b[(qi + 2u64)..b.len()])
+        let lv = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+        if !(lv is .Null) { return .Ok(move lv) }
+        return beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)
+    }
+
+    // 2. Logical OR `||`
+    if beh_find_top_pair(b, 124u8, 124u8) is .Some(oi) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..oi])
+        let rhs = std.text.from_utf8_lossy(b[(oi + 2u64)..b.len()])
+        if beh_is_truthy(beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?) {
+            return .Ok(std.json.Value.Bool { value: true })
+        }
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        return .Ok(std.json.Value.Bool { value: beh_is_truthy(rv) })
+    }
+
+    // 3. Logical AND `&&`
+    if beh_find_top_pair(b, 38u8, 38u8) is .Some(ai) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..ai])
+        let rhs = std.text.from_utf8_lossy(b[(ai + 2u64)..b.len()])
+        if !beh_is_truthy(beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?) {
+            return .Ok(std.json.Value.Bool { value: false })
+        }
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        return .Ok(std.json.Value.Bool { value: beh_is_truthy(rv) })
+    }
+
+    // 4. Comparisons (`==`, `!=`, `<=`, `>=`, `<`, `>`)
+    if beh_find_top_cmp(b) is .Some((ci, clen, cop)) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..ci])
+        let rhs = std.text.from_utf8_lossy(b[(ci + clen)..b.len()])
+        let lv = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        let res = if cop == "==" { beh_values_equal(lv, rv) }
+            else if cop == "!=" { !beh_values_equal(lv, rv) }
+            else if cop == "<" { beh_as_f64(lv) < beh_as_f64(rv) }
+            else if cop == "<=" { beh_as_f64(lv) <= beh_as_f64(rv) }
+            else if cop == ">" { beh_as_f64(lv) > beh_as_f64(rv) }
+            else { beh_as_f64(lv) >= beh_as_f64(rv) }
+        return .Ok(std.json.Value.Bool { value: res })
+    }
+
+    // 5. Additive `+`, `-`
+    if beh_find_top_add_sub(b) is .Some((ai, ach)) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..ai])
+        let rhs = std.text.from_utf8_lossy(b[(ai + 1u64)..b.len()])
+        let lv = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        return beh_binary_op(if ach == 43u8 { "+" } else { "-" }, lv, rv)
+    }
+
+    // 6. Multiplicative `*`, `/`, `%`
+    if beh_find_top_mul_div(b) is .Some((mi, mch)) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..mi])
+        let rhs = std.text.from_utf8_lossy(b[(mi + 1u64)..b.len()])
+        let lv = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        let op = if mch == 42u8 { "*" } else if mch == 47u8 { "/" } else { "%" }
+        return beh_binary_op(op, lv, rv)
+    }
+
+    // 7. Unary `!` and `-`
+    if b[0u64] == 33u8 {
+        let rv = beh_eval_expr(std.text.from_utf8_lossy(b[1u64..b.len()]), proj, mut env, mut play, depth + 1u32)?
+        return .Ok(std.json.Value.Bool { value: !beh_is_truthy(rv) })
+    }
+    if b[0u64] == 45u8 {
+        if beh_try_parse_number(s) is .Some(nv) { return .Ok(move nv) }
+        let rv = beh_eval_expr(std.text.from_utf8_lossy(b[1u64..b.len()]), proj, mut env, mut play, depth + 1u32)?
+        if rv.as_i64() is .Some(iv) { return .Ok(std.json.Value.from_i64(-iv)) }
+        return .Ok(std.json.Value.from_f64(-beh_as_f64(rv)))
+    }
+
+    // 8. Parenthesized `(expr)`
+    if b[0u64] == 40u8 && b[b.len() - 1u64] == 41u8 {
+        if beh_match_delim(b, 0u64, 40u8, 41u8) is .Some(end_p) && end_p == b.len() - 1u64 {
+            return beh_eval_expr(std.text.from_utf8_lossy(b[1u64..end_p]), proj, mut env, mut play, depth + 1u32)
+        }
+    }
+
+    // 9. Array literal `[e1, e2, ...]`
+    if b[0u64] == 91u8 && b[b.len() - 1u64] == 93u8 {
+        if beh_match_delim(b, 0u64, 91u8, 93u8) is .Some(end_k) && end_k == b.len() - 1u64 {
+            let inner = std.text.from_utf8_lossy(b[1u64..end_k])
+            let items_s = beh_split_top(inner, 44u8, false)
+            let items = Vec.with_capacity<std.json.Value>(items_s.len())
+            for i in 0u64..items_s.len() {
+                items.push(beh_eval_expr(items_s[i], proj, mut env, mut play, depth + 1u32)?)
+            }
+            return .Ok(list_value(move items))
+        }
+    }
+
+    // 10. Struct literal `TypeName { field: expr, ... }`
+    if b[b.len() - 1u64] == 125u8 {
+        if beh_match_delim_rev(b, b.len() - 1u64, 123u8, 125u8) is .Some(open_b) && open_b > 0u64 {
+            let prefix = std.text.from_utf8_lossy(b[0u64..open_b]).trim()
+            if beh_is_struct_name(prefix) {
+                let parts = prefix.split(".")
+                let short_name = parts[parts.len() - 1u64]
+                let obj = match env.structs.get_view(short_name) {
+                    .Some(def_o) => def_o.to_owned()
+                    .None => empty_object()
+                }
+                let inner = std.text.from_utf8_lossy(b[(open_b + 1u64)..(b.len() - 1u64)])
+                let fields = beh_split_top(inner, 44u8, true)
+                for fi in 0u64..fields.len() {
+                    let fb: [u8] = fields[fi]
+                    match beh_find_top_char(fb, 58u8) {
+                        .Some(ci) => {
+                            let fname = std.text.from_utf8_lossy(fb[0u64..ci]).trim()
+                            let fexpr = std.text.from_utf8_lossy(fb[(ci + 1u64)..fb.len()]).trim()
+                            let fv = beh_eval_expr(fexpr, proj, mut env, mut play, depth + 1u32)?
+                            set_member(mut obj, fname, move fv)
+                        }
+                        .None => {
+                            let fname = fields[fi].trim()
+                            if !fname.is_empty() {
+                                let fv = beh_eval_expr(fname, proj, mut env, mut play, depth + 1u32)?
+                                set_member(mut obj, fname, move fv)
+                            }
+                        }
+                    }
+                }
+                return .Ok(move obj)
+            }
+        }
+    }
+
+    // 11. Simple literals
+    if s == "true" { return .Ok(std.json.Value.Bool { value: true }) }
+    if s == "false" { return .Ok(std.json.Value.Bool { value: false }) }
+    if s == ".None" || s == "null" { return .Ok(std.json.Value.Null) }
+    if s.starts_with(".Some(") && s.ends_with(")") {
+        return beh_eval_expr(s[6u64..(s.len() - 1u64)], proj, mut env, mut play, depth + 1u32)
+    }
+    if b[0u64] == 34u8 && b[b.len() - 1u64] == 34u8 && b.len() >= 2u64 {
+        let close_q = 1u64
+        let qesc = false
+        while close_q < b.len() {
+            if qesc { qesc = false }
+            else if b[close_q] == 92u8 { qesc = true }
+            else if b[close_q] == 34u8 { break }
+            close_q += 1u64
+        }
+        if close_q == b.len() - 1u64 {
+            return beh_eval_string_literal(std.text.from_utf8_lossy(b[1u64..close_q]), proj, mut env, mut play, depth + 1u32)
+        }
+    }
+    if beh_try_parse_number(s) is .Some(nv) { return .Ok(move nv) }
+
+    // 12a. Postfix method call `recv.method<...>(args...)`
+    if b[b.len() - 1u64] == 41u8 {
+        if beh_match_delim_rev(b, b.len() - 1u64, 40u8, 41u8) is .Some(open_p) && open_p > 0u64 {
+            let callee = std.text.from_utf8_lossy(b[0u64..open_p]).trim()
+            let args_raw = std.text.from_utf8_lossy(b[(open_p + 1u64)..(b.len() - 1u64)])
+            let arg_exprs = beh_split_top(args_raw, 44u8, false)
+            // Strip optional generic `<...>` at end of callee
+            let type_arg_last = ""
+            let cb: [u8] = callee
+            let callee_no_gen = callee.clone()
+            if cb.len() > 2u64 && cb[cb.len() - 1u64] == 62u8 {
+                if beh_match_delim_rev(cb, cb.len() - 1u64, 60u8, 62u8) is .Some(open_g) {
+                    callee_no_gen = std.text.from_utf8_lossy(cb[0u64..open_g]).trim()
+                    let g_inner = std.text.from_utf8_lossy(cb[(open_g + 1u64)..(cb.len() - 1u64)])
+                    let g_parts = beh_split_top(g_inner, 44u8, false)
+                    if !g_parts.is_empty() {
+                        let last_t = g_parts[g_parts.len() - 1u64]
+                        let t_segs = last_t.split(".")
+                        type_arg_last = t_segs[t_segs.len() - 1u64].trim()
+                    }
+                }
+            }
+            let cngb: [u8] = callee_no_gen
+            if beh_find_last_top_dot(cngb) is .Some(di) {
+                let recv = std.text.from_utf8_lossy(cngb[0u64..di]).trim()
+                let method = std.text.from_utf8_lossy(cngb[(di + 1u64)..cngb.len()]).trim()
+                let arg_vals = Vec.with_capacity<std.json.Value>(arg_exprs.len())
+                for ai in 0u64..arg_exprs.len() {
+                    arg_vals.push(beh_eval_expr(arg_exprs[ai], proj, mut env, mut play, depth + 1u32)?)
+                }
+                if recv == env.frame_var {
+                    return beh_call_frame_method(method, type_arg_last, arg_vals.view_of(), proj, env, mut play)
+                }
+                let rv = beh_eval_expr(recv, proj, mut env, mut play, depth + 1u32)?
+                return beh_call_value_method(rv, method)
+            }
+        }
+    }
+
+    // 12b. Postfix indexing `recv[idx]`
+    if b[b.len() - 1u64] == 93u8 {
+        if beh_match_delim_rev(b, b.len() - 1u64, 91u8, 93u8) is .Some(open_k) && open_k > 0u64 {
+            let base = std.text.from_utf8_lossy(b[0u64..open_k]).trim()
+            let idx_s = std.text.from_utf8_lossy(b[(open_k + 1u64)..(b.len() - 1u64)]).trim()
+            let bv = beh_eval_expr(base, proj, mut env, mut play, depth + 1u32)?
+            let iv = beh_as_i64(beh_eval_expr(idx_s, proj, mut env, mut play, depth + 1u32)?)
+            if bv is .List { items } && iv >= 0i64 && iv.to_u64() < items.len() {
+                return .Ok(items[iv.to_u64()].clone())
+            }
+            return .Ok(std.json.Value.Null)
+        }
+    }
+
+    // 12c. Field access `recv.field`
+    if beh_find_last_top_dot(b) is .Some(di) {
+        let recv = std.text.from_utf8_lossy(b[0u64..di]).trim()
+        let field = std.text.from_utf8_lossy(b[(di + 1u64)..b.len()]).trim()
+        if recv == env.own_var {
+            if field == "state" { return .Ok(env.state.clone()) }
+            if field == "params" { return .Ok(env.params.clone()) }
+        }
+        if recv == env.frame_var {
+            if field == "tick" { return .Ok(std.json.Value.from_u64(env.tick.to_u64())) }
+            if field == "dt" { return .Ok(std.json.Value.from_f64(1.0 / 60.0)) }
+        }
+        let rv = beh_eval_expr(recv, proj, mut env, mut play, depth + 1u32)?
+        return .Ok(match rv.get_view(field) {
+            .Some(v) => v.to_owned()
+            .None => std.json.Value.Null
+        })
+    }
+
+    // 13. Local variable lookup
+    if env.vars.get_view(s) is .Some(v) {
+        return .Ok(v.to_owned())
+    }
+    .Ok(std.json.Value.Null)
+}
+
+priv fn beh_call_value_method(rv: std.json.Value, method: str) -> Result<std.json.Value, str> {
+    if method == "clone" { return .Ok(rv.clone()) }
+    if method == "to_u32" || method == "to_u64" || method == "to_i64" {
+        return .Ok(std.json.Value.from_i64(beh_as_i64(rv)))
+    }
+    if method == "to_f32" || method == "to_f64" {
+        return .Ok(std.json.Value.from_f64(beh_as_f64(rv)))
+    }
+    if method == "len" {
+        let n: u64 = match rv {
+            .List { items } => items.len()
+            .Str { value } => value.len()
+            .Object { keys, .. } => keys.len()
+            _ => 0u64
+        }
+        return .Ok(std.json.Value.from_u64(n))
+    }
+    if method == "is_empty" {
+        let empty: bool = match rv {
+            .List { items } => items.len() == 0u64
+            .Str { value } => value.is_empty()
+            .Object { keys, .. } => keys.len() == 0u64
+            .Null => true
+            _ => false
+        }
+        return .Ok(std.json.Value.Bool { value: empty })
+    }
+    .Ok(std.json.Value.Null)
+}
+
+priv fn beh_resolve_target_idx(arg: std.json.Value, env: BehEnv, play: world.Arcade) -> Option<u64> {
+    if arg is .Str { value } {
+        return play.sdk.find_actor(value)
+    }
+    .Some(env.actor_idx)
+}
+
+priv fn beh_as_f32_3(v: std.json.Value) -> Option<[f32; 3]> {
+    if v is .List { items } && items.len() >= 3u64 {
+        return .Some([beh_as_f64(items[0u64]).to_f32(), beh_as_f64(items[1u64]).to_f32(), beh_as_f64(items[2u64]).to_f32()])
+    }
+    .None
+}
+
+priv fn beh_as_f32_4(v: std.json.Value) -> Option<[f32; 4]> {
+    if v is .List { items } && items.len() >= 4u64 {
+        return .Some([
+            beh_as_f64(items[0u64]).to_f32(),
+            beh_as_f64(items[1u64]).to_f32(),
+            beh_as_f64(items[2u64]).to_f32(),
+            beh_as_f64(items[3u64]).to_f32(),
+        ])
+    }
+    .None
+}
+
+priv fn beh_call_frame_method(
+    method: str,
+    type_arg: str,
+    args: [std.json.Value],
+    proj: world.Project,
+    env: BehEnv,
+    mut play: world.Arcade,
+) -> Result<std.json.Value, str> {
+    if method == "me" || method == "id" || method == "owner" {
+        return .Ok(text_value(env.actor_id))
+    }
+    if method == "binding" {
+        return .Ok(text_value(env.binding_name))
+    }
+    if method == "valid" {
+        let ok = if args.len() >= 1u64 {
+            match beh_resolve_target_idx(args[0u64], env, play) {
+                .Some(ti) => play.sdk.actor(ti).active
+                .None => false
+            }
+        } else { false }
+        return .Ok(std.json.Value.Bool { value: ok })
+    }
+    if method == "pose" && args.len() >= 1u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let a = play.sdk.spot(ti)
+            let po = empty_object()
+            set_member(mut po, "translation", numbers_value([a.translation[0u64], a.translation[1u64], a.translation[2u64]]))
+            set_member(mut po, "rotation", numbers_value([a.rotation[0u64], a.rotation[1u64], a.rotation[2u64], a.rotation[3u64]]))
+            set_member(mut po, "scale", numbers_value([a.scale[0u64], a.scale[1u64], a.scale[2u64]]))
+            return .Ok(move po)
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "translation" && args.len() >= 1u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let t = play.sdk.spot(ti).translation
+            return .Ok(numbers_value([t[0u64], t[1u64], t[2u64]]))
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "has" && args.len() >= 2u64 {
+        let comp = args[1u64].as_str() ?? ""
+        let ok = match beh_resolve_target_idx(args[0u64], env, play) {
+            .Some(ti) => play.sdk.actor(ti).components.contains(comp)
+            .None => false
+        }
+        return .Ok(std.json.Value.Bool { value: ok })
+    }
+    if method == "read" && args.len() >= 2u64 {
+        let comp = args[1u64].as_str() ?? ""
+        let .Some(ti) = beh_resolve_target_idx(args[0u64], env, play) else { return .Ok(std.json.Value.Null) }
+        if play.sdk.actor(ti).components.get_view(comp) is .Some(raw) {
+            let parsed = std.json.Value.parse(raw.to_owned()) catch { _ => return .Ok(std.json.Value.Null) }
+            if !type_arg.is_empty() {
+                if env.structs.get_view(type_arg) is .Some(def_s) {
+                    return .Ok(beh_merge_objects(def_s.to_owned(), parsed))
+                }
+            }
+            return .Ok(move parsed)
+        }
+        if comp == "Emitter" {
+            let actor = play.sdk.actor(ti)
+            if play.poses.get_view(actor.id) is .Some(ep) && ep.look.emitter is .Some(em_b) {
+                let em = em_b.view()
+                let eo = empty_object()
+                set_member(mut eo, "rate", std.json.Value.from_f64(em.rate.to_f64()))
+                set_member(mut eo, "color", text_value(em.color))
+                return .Ok(move eo)
+            }
+            if proj.find_entity(actor.id) is .Some(ei) && proj.scene.entities[ei].emitter is .Some(em) {
+                let eo = empty_object()
+                set_member(mut eo, "rate", std.json.Value.from_f64(em.rate.to_f64()))
+                set_member(mut eo, "color", text_value(em.color))
+                return .Ok(move eo)
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "write" && args.len() >= 3u64 {
+        let comp = args[1u64].as_str() ?? ""
+        let val = args[2u64]
+        let .Some(ti) = beh_resolve_target_idx(args[0u64], env, play) else { return .Ok(std.json.Value.Null) }
+        if comp == "Light" {
+            let ch = world.ActorChange.none()
+            ch.light_json = .Some(std.json.encode<std.json.Value>(val))
+            play.wish_actor(ti, move ch)?
+        } else if comp == "Emitter" {
+            let ch = world.ActorChange.none()
+            ch.emitter_json = .Some(std.json.encode<std.json.Value>(val))
+            play.wish_actor(ti, move ch)?
+        } else if comp == "Visual" {
+            let ch = world.ActorChange.none()
+            if val.get_view("emission") is .Some(ev) { ch.emission = .Some(beh_as_f64(ev.to_owned()).to_f32()) }
+            if val.get_view("opacity") is .Some(ov) { ch.opacity = .Some(beh_as_f64(ov.to_owned()).to_f32()) }
+            if val.get_view("visible") is .Some(vv) { ch.visible = .Some(beh_is_truthy(vv.to_owned())) }
+            if val.get_view("tint") is .Some(tv) { if beh_as_f32_3(tv.to_owned()) is .Some(rgb) { ch.tint = .Some(rgb) } }
+            play.wish_actor(ti, move ch)?
+        } else if comp == "Transform" {
+            let ch = world.ActorChange.none()
+            if val.get_view("translation") is .Some(tv) { if beh_as_f32_3(tv.to_owned()) is .Some(v3) { ch.translation = .Some(v3) } }
+            if val.get_view("rotation") is .Some(rv) { if beh_as_f32_4(rv.to_owned()) is .Some(v4) { ch.rotation = .Some(v4) } }
+            if val.get_view("scale") is .Some(sv) { if beh_as_f32_3(sv.to_owned()) is .Some(v3) { ch.scale = .Some(v3) } }
+            play.wish_actor(ti, move ch)?
+        } else if !comp.is_empty() {
+            let own = play.sdk.edit_actor(ti)
+            let _ = own[0u64].components.insert(comp, std.json.encode<std.json.Value>(val))
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_emission" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let ch = world.ActorChange.none()
+            ch.emission = .Some(beh_as_f64(args[1u64]).to_f32())
+            play.wish_actor(ti, move ch)?
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_opacity" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let ch = world.ActorChange.none()
+            ch.opacity = .Some(beh_as_f64(args[1u64]).to_f32())
+            play.wish_actor(ti, move ch)?
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_visible" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let ch = world.ActorChange.none()
+            ch.visible = .Some(beh_is_truthy(args[1u64]))
+            play.wish_actor(ti, move ch)?
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_tint" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            if beh_as_f32_3(args[1u64]) is .Some(rgb) {
+                let ch = world.ActorChange.none()
+                ch.tint = .Some(rgb)
+                play.wish_actor(ti, move ch)?
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_translation" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            if beh_as_f32_3(args[1u64]) is .Some(v3) {
+                let ch = world.ActorChange.none()
+                ch.translation = .Some(v3)
+                play.wish_actor(ti, move ch)?
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_scale" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            if beh_as_f32_3(args[1u64]) is .Some(v3) {
+                let ch = world.ActorChange.none()
+                ch.scale = .Some(v3)
+                play.wish_actor(ti, move ch)?
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_rotation" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            if beh_as_f32_4(args[1u64]) is .Some(v4) {
+                let ch = world.ActorChange.none()
+                ch.rotation = .Some(v4)
+                play.wish_actor(ti, move ch)?
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "emit" && args.len() >= 2u64 {
+        let topic = args[0u64].as_str() ?? ""
+        if !topic.is_empty() {
+            let data_json = std.json.encode<std.json.Value>(args[1u64])
+            let from_gen = play.sdk.actor(env.actor_idx).generation
+            for ti in 0u64..play.sdk.actor_count() {
+                if !play.sdk.actor(ti).active { continue }
+                for bi in 0u64..play.sdk.actor(ti).bindings.len() {
+                    let msg_opt: Option<world.SdkMessage> = {
+                        let actor = play.sdk.actor(ti)
+                        if env.beh_subscribe.get_view(actor.bindings[bi].module) is .Some(subs) && subs.contains(topic) {
+                            .Some(world.SdkMessage {
+                                from_actor: env.actor_id.clone()
+                                from_gen
+                                to_actor: actor.id.clone()
+                                to_binding: actor.bindings[bi].name.clone()
+                                name: topic.clone()
+                                data_json: data_json.clone()
+                            })
+                        } else {
+                            .None
+                        }
+                    }
+                    if msg_opt is .Some(msg) {
+                        play.sdk.inbox.push(move msg)
+                    }
+                }
+            }
+            play.sdk.inbox.push(world.SdkMessage {
+                from_actor: env.actor_id.clone()
+                from_gen
+                to_actor: ""
+                to_binding: ""
+                name: move topic
+                data_json: move data_json
+            })
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "event" && args.len() >= 2u64 {
+        let kind = args[0u64].as_str() ?? ""
+        if !kind.is_empty() {
+            let detail_json = std.json.encode<std.json.Value>(args[1u64])
+            play.effects.signals.push(world.ScriptSignal { kind, detail_json })
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "sound" && args.len() >= 1u64 {
+        let cue = args[0u64].as_str() ?? ""
+        if !cue.is_empty() {
+            play.effects.sounds.push(world.SoundCall.new(cue))
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "schedule" && args.len() >= 3u64 {
+        let key = args[0u64].as_str() ?? ""
+        let delay = beh_as_i64(args[1u64])
+        if !key.is_empty() && delay >= 0i64 {
+            let data_json = std.json.encode<std.json.Value>(args[2u64])
+            play.sdk.schedule_timer(env.actor_id, env.binding_name, key, env.tick + delay.to_u32(), 0u32, data_json)
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "cancel" && args.len() >= 1u64 {
+        let key = args[0u64].as_str() ?? ""
+        if !key.is_empty() {
+            let _ = play.sdk.cancel_timer(env.actor_id, env.binding_name, key)
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    .Ok(std.json.Value.Null)
+}

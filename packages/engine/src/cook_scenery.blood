@@ -1,0 +1,673 @@
+/// Cooks models, surfaces, skies and the levels of a game.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Scenery, Model, Surface/Material & Sky Cooking (`packages/art` `art.cook_scene`)
+// ---------------------------------------------------------------------------
+
+pub struct CookedSceneryResult {
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    pub model_count: u64
+    pub material_layer_count: u64
+    pub page_count: u64
+    pub has_sky: bool
+    pub has_coarse_traced: bool = false
+    pub faults: Vec<str>
+    pub lacks: Vec<str>
+    pub is_native_target: bool
+    pub target_name: str
+}
+
+priv fn is_hgrm_payload(bytes: [u8]) -> bool {
+    bytes.len() >= 64u64
+        && bytes[0u64] == 72u8
+        && bytes[1u64] == 71u8
+        && bytes[2u64] == 82u8
+        && bytes[3u64] == 77u8
+}
+
+/// Packs every distributable `"format": "hair"` `HGRM` asset available in memory into `assets/hair/<id>.hgrm`.
+priv fn pack_hair_assets_mem(
+    p: Project,
+    asset_blobs: pe_codec.SortedMap<Vec<u8>>,
+    mut files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<(), EngineFault> {
+    for i in 0u64..p.assets.len() {
+        let .Some(aid_k) = p.assets.key_at(i) else { continue }
+        let .Some(asset) = p.assets.val_at_view(i) else { continue }
+        if asset.format != "hair" || !asset.distribute { continue }
+        let aid = aid_k.to_owned()
+        let dest = "assets/hair/${aid}.hgrm"
+        if files.contains(dest) { continue }
+        let found: Option<Vec<u8>> = match lookup_mem_asset(asset_blobs, aid, asset) {
+            .Some(raw) => .Some(move raw)
+            .None => if asset_blobs.get_view(dest) is .Some(v) {
+                let copy = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                .Some(move copy)
+            } else if asset_blobs.get_view("hair/${aid}.hgrm") is .Some(v) {
+                let copy = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                .Some(move copy)
+            } else { .None }
+        }
+        if move found is .Some(raw) {
+            if !is_hgrm_payload(raw.view_of()) {
+                return .Err(EngineFault.new("cook_failed", "hair asset '${aid}' is not a valid HGRM payload"))
+            }
+            if is_hex_64(asset.digest) && ((asset.bytes > 0u64 && raw.len() != asset.bytes) || pe_codec.digest(raw.view_of()) != asset.digest) {
+                return .Err(EngineFault.new("corrupt_asset", "hair asset '${aid}' does not match its BLAKE3 digest"))
+            }
+            let _ = files.insert(move dest, move raw)
+        }
+    }
+    .Ok(())
+}
+
+/// Packs every distributable `"format": "hair"` `HGRM` asset from disk (`.engine/blobs/<digest>` or
+/// `assets/data/<digest>.hair`) into `assets/hair/<id>.hgrm` with full BLAKE3 & `HGRM` verification.
+priv fn pack_hair_assets_disk(
+    p: Project,
+    project_dir: str,
+    mut files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    for i in 0u64..p.assets.len() {
+        let .Some(aid_k) = p.assets.key_at(i) else { continue }
+        let .Some(asset) = p.assets.val_at_view(i) else { continue }
+        if asset.format != "hair" || !asset.distribute { continue }
+        let aid = aid_k.to_owned()
+        let dest = "assets/hair/${aid}.hgrm"
+        if files.contains(dest) { continue }
+        let raw = read_verified_project_asset(project_dir, aid, asset)?
+        if !is_hgrm_payload(raw.view_of()) {
+            return .Err(EngineFault.new("cook_failed", "hair asset '${aid}' is not a valid HGRM payload"))
+        }
+        let _ = files.insert(move dest, move raw)
+    }
+    .Ok(())
+}
+
+priv fn finalize_cooked_scenery(
+    world_proj: world.Project,
+    move cooked: art_cook.CookedScene,
+    fail_on_faults: bool,
+) -> Result<CookedSceneryResult, EngineFault> {
+    let faults = Vec.new<str>()
+    for i in 0u64..cooked.faults.len() {
+        faults.push("${cooked.faults[i].path}: ${cooked.faults[i].message}")
+    }
+    let lacks = Vec.new<str>()
+    for i in 0u64..cooked.lacks.len() {
+        lacks.push("${cooked.lacks[i].path}: ${cooked.lacks[i].message}")
+    }
+    if fail_on_faults && !faults.is_empty() {
+        return .Err(EngineFault.new("cook_failed", "scene cooking failed: ${faults[0u64]}"))
+    }
+    let model_count: u64 = 0u64
+    let mat_count: u64 = 0u64
+    let page_count: u64 = 0u64
+    let has_coarse_traced = false
+    if cooked.files.get_view("scenery.json") is .Some(sc) {
+        if (try art.Catalogue.read(sc.view_of())) is .Ok(cat) {
+            model_count = cat.models.len()
+            mat_count = cat.scene.materials.len()
+            page_count = cat.scene.pages.len()
+            has_coarse_traced = !cat.traced.coarse.is_empty()
+        }
+    }
+    let has_sky = cooked.files.contains("world.sky")
+    let target = world_proj.budgets().target
+    let is_native = target == .Native
+    let target_name = match target {
+        .Web => "web"
+        .Native => "native"
+        .Any => "any"
+    }
+    .Ok(CookedSceneryResult {
+        files: move cooked.files
+        model_count
+        material_layer_count: mat_count
+        page_count
+        has_sky
+        has_coarse_traced
+        faults: move faults
+        lacks: move lacks
+        is_native_target: is_native
+        target_name
+    })
+}
+
+/// Computes the canonical export folder prefix for `level_name` matching
+/// `origin/main:crates/engine/src/levels.rs::prefix` and `web/levels.mjs`:
+/// - `""` for the opening level (or streamed cell worlds sharing one shell)
+/// - `"levels/<20-lower-hex-blake3>/"` for every other discrete level.
+pub fn level_export_prefix(initial: str, streamed: bool, level_name: str) -> str {
+    if level_name == initial || streamed {
+        ""
+    } else {
+        let digest = pe_codec.digest_str(level_name)
+        "levels/${digest[0u64..20u64]}/"
+    }
+}
+
+/// Whether `prefix` matches the exact `web/levels.mjs` non-initial level folder pattern
+/// `/^levels\/[0-9a-f]{20}\/$/`.
+pub fn is_valid_level_folder_prefix(prefix: str) -> bool {
+    let b: [u8] = prefix
+    if b.len() != 28u64 { return false }
+    if !prefix.starts_with("levels/") || b[27u64] != 47u8 { return false }
+    for i in 7u64..27u64 {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn find_level_opening_camera(p: Project, map: LevelMap, level: str) -> Result<str, EngineFault> {
+    let own = map.definition(level)?
+    let told = j_opt_str(own, "camera")
+    let shared_cam: Option<str> = .None
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if !e.components.contains("Camera") || !map.has(e.id, level) { continue }
+        if told is .Some(name) && name != e.id { continue }
+        if (map.owners.get_cloned(e.id) ?? "") != "" {
+            return .Ok(e.id.clone())
+        }
+        if shared_cam is .None {
+            shared_cam = .Some(e.id.clone())
+        }
+    }
+    match shared_cam {
+        .Some(id) => .Ok(id)
+        .None => .Err(EngineFault.new("validation_failed", "${level}: missing opening Camera in the level or shared roots"))
+    }
+}
+
+/// Scopes `p` to a single discrete level for scenery cooking, matching
+/// `origin/main:crates/world/src/levels/layout.rs::project_with_ground` (entities filtered to
+/// the level + shared roots, opening camera rotated to index 0 while preserving order of all
+/// other entities, level terrain & environment overrides applied).
+priv fn scope_level_for_cook(p: Project, map: LevelMap, level: str) -> Result<Project, EngineFault> {
+    let cam_id = find_level_opening_camera(p, map, level)?
+    let active = scope_project_for_level(p, .Some(level.clone()))?
+    let cam_pos: Option<u64> = .None
+    for i in 0u64..active.scene.entities.len() {
+        if active.scene.entities[i].id == cam_id {
+            cam_pos = .Some(i)
+            break
+        }
+    }
+    if cam_pos is .Some(idx) && idx > 0u64 {
+        let ordered = Vec.with_capacity<EntityDoc>(active.scene.entities.len())
+        ordered.push(active.scene.entities[idx].clone_doc())
+        for i in 0u64..active.scene.entities.len() {
+            if i != idx { ordered.push(active.scene.entities[i].clone_doc()) }
+        }
+        active.scene.entities = move ordered
+        let spath = scene_path(active.game.scene)
+        if file_value(active.files, spath) is .Ok(scene_v) {
+            if scene_v.get_view("entities") is .Some(.List { items }) {
+                let j_idx: Option<u64> = .None
+                for i in 0u64..items.len() {
+                    if id_of(items[i]) == cam_id {
+                        j_idx = .Some(i)
+                        break
+                    }
+                }
+                if j_idx is .Some(ji) && ji > 0u64 {
+                    let ordered_j = Vec.with_capacity<std.json.Value>(items.len())
+                    ordered_j.push(items[ji].clone())
+                    for i in 0u64..items.len() {
+                        if i != ji { ordered_j.push(items[i].clone()) }
+                    }
+                    set_member(mut scene_v, "entities", list_value(move ordered_j))
+                    let _ = active.files.set_json(spath, scene_v)
+                }
+            }
+        }
+    }
+    .Ok(move active)
+}
+
+priv fn build_level_cell_patch(p: Project, map: LevelMap, level: str) -> Option<art.CellTerrainPatch> {
+    let .Some(cells_v) = map.config.get_view("cells") else { return .None }
+    let .Some(tv) = cells_v.get_view("terrain") else { return .None }
+    if !tv.is_object() { return .None }
+    let tmp = p.clone_project()
+    if file_value(tmp.files, "game.json") is .Ok(game) {
+        if take_member(mut game, "play") is .Some(play_v) {
+            if take_member(mut play_v, "levels") is .Some(lv_v) {
+                set_member(mut lv_v, "initial", text_value(level))
+                set_member(mut play_v, "levels", move lv_v)
+            }
+            set_member(mut game, "play", move play_v)
+        }
+        let _ = tmp.files.set_json("game.json", game)
+    }
+    let reading = pe_project.game_project_playable(tmp.files)
+    art.scene_cell_patch(reading.project)
+}
+
+priv fn parse_cell_coord_val(v: std.json.Value) -> Option<world.CellCoord> {
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let x = items[0u64].as_i64()?
+    let y = items[1u64].as_i64()?
+    let z = items[2u64].as_i64()?
+    .Some(world.CellCoord.new(x.to_i32(), y.to_i32(), z.to_i32()))
+}
+
+/// Builds canonical `levels.json` matching `origin/main:crates/engine/src/levels.rs::catalog` +
+/// `cells.rs::index`, `web/runtime.mjs`, and `web/levels.mjs`.
+priv fn build_levels_catalog_json(
+    p: Project,
+    map: LevelMap,
+    scene_names: [str],
+    cooked_files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<str, EngineFault> {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"version\":1,\"initial\":")
+    jb.push_str(map.initial)
+    jb.push_raw(",\"scenes\":{")
+    for i in 0u64..scene_names.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let name = scene_names[i]
+        jb.push_str(name)
+        jb.push_byte(58u8)
+        jb.push_str(level_export_prefix(map.initial, false, name))
+    }
+    jb.push_raw("},\"cancelInput\":")
+    match j_opt_str(map.config, "cancelInput") {
+        .Some(act) => jb.push_str(act)
+        .None => jb.push_raw("null")
+    }
+
+    if map.config.get_view("cells") is .Some(cells_v) && cells_v.is_object() {
+        let size = j_opt_u64(cells_v, "size", 64u64)?
+        let max_bytes: u64 = match cells_v.get_view("prefetch") {
+            .Some(pv) if pv.is_object() => j_opt_u64(pv, "maxBytes", 16777216u64)?
+            _ => 0u64
+        }
+        let origins = pe_codec.SortedMap.new<world.CellCoord>()
+        if cells_v.get_view("origins") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                if parse_cell_coord_val(values[i]) is .Some(coord) {
+                    let _ = origins.insert(keys[i].clone(), coord)
+                }
+            }
+        }
+
+        jb.push_raw(",\"cells\":{\"size\":")
+        jb.push_u64(size)
+        jb.push_raw(",\"maxBytes\":")
+        jb.push_u64(max_bytes)
+        jb.push_raw(",\"packages\":{")
+        for i in 0u64..scene_names.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            let name = scene_names[i]
+            let folder = level_export_prefix(map.initial, false, name)
+            let manifest_file = "${folder}scenery.json"
+            let .Some(sc_raw) = cooked_files.get_view(manifest_file) else {
+                return .Err(EngineFault.new("cook_failed", "missing cooked '${manifest_file}' for level '${name}'"))
+            }
+            let cat = art.Catalogue.read(sc_raw.view_of()) catch {
+                e => return .Err(EngineFault.new("cook_failed", "invalid cooked '${manifest_file}': ${e}"))
+            }
+            let (foundation, detail) = cell_level_file_lists(cat.scene, folder, manifest_file)
+            if !cat.scene.materials.is_empty() {
+                foundation.push("${folder}materials/coarse.mat")
+                for li in 0u64..cat.scene.materials.len() {
+                    let l = cat.scene.materials[li]
+                    detail.push("${folder}materials/${l.slot}-256.mat")
+                    detail.push("${folder}materials/${l.slot}-512.mat")
+                    if l.detail_edge is .Some(de) {
+                        detail.push("${folder}materials/${l.slot}-${de}.mat")
+                    }
+                    if l.virtual_edge is .Some(ve) {
+                        let vps = art.vt_pages(ve)
+                        for vi in 0u64..vps.len() {
+                            let c = vps[vi]
+                            detail.push("${folder}${art.vt_page_file(l.slot, c.level, c.x, c.y)}")
+                        }
+                    }
+                }
+            }
+            if cooked_files.contains("${folder}world.sky") {
+                foundation.push("${folder}world.sky")
+                if cat.scene.background_width > 0u32 && cooked_files.contains("${folder}background.sky") {
+                    detail.push("${folder}background.sky")
+                }
+            }
+            let fbytes: u64 = 0u64
+            for fi in 0u64..foundation.len() {
+                if cooked_files.get_view(foundation[fi]) is .Some(fb) {
+                    fbytes += fb.len()
+                }
+            }
+            let orig = origins.get_cloned(name) ?? world.CellCoord.zero()
+            let neighbors = Vec.new<str>()
+            for oi in 0u64..scene_names.len() {
+                let other = scene_names[oi]
+                if other == name { continue }
+                if origins.get_cloned(other) is .Some(oo) {
+                    if world.cell_distance(orig, oo) == 1u32 {
+                        neighbors.push(other.clone())
+                    }
+                }
+            }
+            let tracks = Vec.new<str>()
+            if cells_v.get_view("tracks") is .Some(.Object { keys: tk, values: tv }) {
+                for ti in 0u64..tk.len() {
+                    if j_opt_str(tv[ti], "entity") is .Some(ent) {
+                        if map.owners.get_cloned(ent) == .Some(name.clone()) {
+                            tracks.push(tk[ti].clone())
+                        }
+                    }
+                }
+                pe_codec.sort_strings(mut tracks)
+            }
+
+            jb.push_str(name)
+            jb.push_raw(":{\"origin\":[")
+            jb.push_i64(orig.x.to_i64()); jb.push_byte(44u8)
+            jb.push_i64(orig.y.to_i64()); jb.push_byte(44u8)
+            jb.push_i64(orig.z.to_i64())
+            jb.push_raw("],\"neighbors\":"); jb.push_str_list(neighbors.view_of())
+            jb.push_raw(",\"foundation\":"); jb.push_str_list(foundation.view_of())
+            jb.push_raw(",\"foundationBytes\":"); jb.push_u64(fbytes)
+            jb.push_raw(",\"detail\":"); jb.push_str_list(detail.view_of())
+            jb.push_raw(",\"tracks\":"); jb.push_str_list(tracks.view_of())
+            jb.push_byte(125u8)
+        }
+        let audio_shared = Vec.new<str>()
+        let consumers = AssetUses.of(p)
+        audio_shared.push("world.json")
+        for ai in 0u64..p.assets.len() {
+            if p.assets.key_at(ai) is .Some(aid) && p.assets.val_at_view(ai) is .Some(asset) {
+                if asset.format == "wav" && consumers.count(aid) != 0u64 {
+                    audio_shared.push("audio/${aid.to_owned()}.wav")
+                }
+            }
+        }
+        jb.push_raw("},\"shared\":{\"terrain\":[\"world.json\"],\"collision\":[\"world.json\"],\"navigation\":[\"world.json\"],\"audio\":")
+        jb.push_str_list(audio_shared.view_of())
+        jb.push_raw(",\"gameplay\":[\"world.json\",\"orders.venom\"]}}")
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+priv fn accumulate_cooked_level_files(
+    level_name: str,
+    prefix: str,
+    move cooked: art_cook.CookedScene,
+    fail_on_faults: bool,
+    mut all_files: pe_codec.SortedMap<Vec<u8>>,
+    mut total_models: u64,
+    mut total_mats: u64,
+    mut total_pages: u64,
+    mut has_sky: bool,
+    mut all_faults: Vec<str>,
+    mut all_lacks: Vec<str>,
+) -> Result<(), EngineFault> {
+    for i in 0u64..cooked.faults.len() {
+        all_faults.push("level ${level_name}: ${cooked.faults[i].path}: ${cooked.faults[i].message}")
+    }
+    for i in 0u64..cooked.lacks.len() {
+        all_lacks.push("level ${level_name}: ${cooked.lacks[i].path}: ${cooked.lacks[i].message}")
+    }
+    if fail_on_faults && !cooked.faults.is_empty() {
+        return .Err(EngineFault.new("cook_failed", "scene cooking failed for level '${level_name}': ${cooked.faults[0u64].path}: ${cooked.faults[0u64].message}"))
+    }
+    if cooked.files.get_view("scenery.json") is .Some(sc) {
+        if (try art.Catalogue.read(sc.view_of())) is .Ok(cat) {
+            total_models += cat.models.len()
+            total_mats += cat.scene.materials.len()
+            total_pages += cat.scene.pages.len()
+        }
+    }
+    if cooked.files.contains("world.sky") { has_sky = true }
+    for fi in 0u64..cooked.files.len() {
+        if cooked.files.key_at(fi) is .Some(k) && cooked.files.val_at_view(fi) is .Some(v) {
+            let dest_key = "${prefix}${k.to_owned()}"
+            if all_files.contains(dest_key) {
+                return .Err(EngineFault.new("cook_failed", "duplicate level resource '${dest_key}'"))
+            }
+            let copy = Vec.with_capacity<u8>(v.len())
+            copy.push_bytes(v.view_of())
+            let _ = all_files.insert(move dest_key, move copy)
+        }
+    }
+    .Ok(())
+}
+
+priv fn cook_project_levels_scenery_mem(
+    p: Project,
+    map: LevelMap,
+    asset_blobs: pe_codec.SortedMap<Vec<u8>>,
+    fail_on_faults: bool,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<CookedSceneryResult, EngineFault> {
+    let base_reading = pe_project.game_project_playable(p.files)
+    let target = base_reading.project.budgets().target
+    let is_native = target == .Native
+    let target_name = match target {
+        .Web => "web"
+        .Native => "native"
+        .Any => "any"
+    }
+
+    let scene_names = match map.config.get_view("scenes") {
+        .Some(scenes) => member_names(scenes)
+        .None => Vec.new<str>()
+    }
+    pe_codec.sort_strings(mut scene_names)
+
+    let all_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let total_models: u64 = 0u64
+    let total_mats: u64 = 0u64
+    let total_pages: u64 = 0u64
+    let has_sky = false
+    let all_faults = Vec.new<str>()
+    let all_lacks = Vec.new<str>()
+
+    for si in 0u64..scene_names.len() {
+        let level_name = scene_names[si]
+        let prefix = level_export_prefix(map.initial, false, level_name)
+        let scoped = scope_level_for_cook(p, map, level_name)?
+        let cell_patch = build_level_cell_patch(p, map, level_name)
+        let reading = pe_project.game_project_playable(scoped.files)
+        let world_proj = move reading.project
+        scoped.select_bake(mut world_proj,.Some(level_name.clone()))
+        let wanted = art_cook.scene_assets(world_proj)
+        let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+        for i in 0u64..wanted.len() {
+            let aid = wanted[i]
+            if p.assets.get_view(aid) is .Some(asset) {
+                match lookup_mem_asset(asset_blobs, aid, asset) {
+                    .Some(raw) => {
+                    let model = if pe_plugin.model_exchange_format(asset.format) { model_source_bytes(reader, asset, move raw)? } else { move raw }
+                    let _ = sources.insert(aid.clone(), .Ok(move model))
+                }
+                    .None => { let _ = sources.insert(aid.clone(), .Err("asset bytes not loaded in memory")) }
+                }
+            }
+        }
+        let cooked = art_cook.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), cell_patch, .None, reading.library) catch {
+            e => return .Err(EngineFault.new("cook_failed", "cook level '${level_name}': art.cook_scene failed: ${e}"))
+        }
+        accumulate_cooked_level_files(
+            level_name, prefix, move cooked, fail_on_faults,
+            mut all_files, mut total_models, mut total_mats, mut total_pages, mut has_sky, mut all_faults, mut all_lacks,
+        )?
+    }
+
+    let levels_json = build_levels_catalog_json(p, map, scene_names.view_of(), all_files)?
+    let _ = all_files.insert("levels.json", std.bytes.of_str(levels_json))
+    pack_hair_assets_mem(p, asset_blobs, mut all_files)?
+
+    .Ok(CookedSceneryResult {
+        files: move all_files
+        model_count: total_models
+        material_layer_count: total_mats
+        page_count: total_pages
+        has_sky
+        faults: move all_faults
+        lacks: move all_lacks
+        is_native_target: is_native
+        target_name
+    })
+}
+
+priv fn cook_project_levels_scenery_disk(
+    p: Project,
+    map: LevelMap,
+    project_dir: str,
+    fail_on_faults: bool,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<CookedSceneryResult, EngineFault> needs { std.sys.Fs } {
+    let base_reading = pe_project.game_project_playable(p.files)
+    let target = base_reading.project.budgets().target
+    let is_native = target == .Native
+    let target_name = match target {
+        .Web => "web"
+        .Native => "native"
+        .Any => "any"
+    }
+
+    let scene_names = match map.config.get_view("scenes") {
+        .Some(scenes) => member_names(scenes)
+        .None => Vec.new<str>()
+    }
+    pe_codec.sort_strings(mut scene_names)
+
+    let all_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let disk_cache = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let disk_digests = pe_codec.SortedMap.new<Result<(u64, [u8; 32]), str>>()
+    let total_models: u64 = 0u64
+    let total_mats: u64 = 0u64
+    let total_pages: u64 = 0u64
+    let has_sky = false
+    let has_coarse_traced = false
+    let all_faults = Vec.new<str>()
+    let all_lacks = Vec.new<str>()
+
+    let shelf = CookPartsShelf.of(project_dir)
+    for si in 0u64..scene_names.len() {
+        let level_name = scene_names[si]
+        let prefix = level_export_prefix(map.initial, false, level_name)
+        let scoped = scope_level_for_cook(p, map, level_name)?
+        let cell_patch = build_level_cell_patch(p, map, level_name)
+        let reading = pe_project.game_project_playable(scoped.files)
+        let world_proj = move reading.project
+        scoped.select_bake(mut world_proj,.Some(level_name.clone()))
+        let wanted = art_cook.scene_assets(world_proj)
+        let to_load = Vec.new<str>()
+        for i in 0u64..wanted.len() {
+            if !disk_cache.contains(wanted[i]) { to_load.push(wanted[i].clone()) }
+        }
+        if !to_load.is_empty() {
+            let (loaded_src, loaded_dig) = load_renderer_assets_parallel(project_dir, p, to_load.view_of(), reader)
+            for li in 0u64..loaded_src.len() {
+                if loaded_src.key_at(li) is .Some(k) {
+                    let key = k.to_owned()
+                    let val = loaded_src.with_val_mut(li, |mut v: Result<Vec<u8>, str>| -> Result<Vec<u8>, str> {
+                        std.mem.replace(mut v, .Err(""))
+                    })
+                    let _ = disk_cache.insert(key.clone(), move val)
+                    if loaded_dig.get_view(key) is .Some(d) {
+                        let dcopy: Result<(u64, [u8; 32]), str> = match d {
+                            .Ok(pair) => .Ok(pair)
+                            .Err(why) => .Err(why.clone())
+                        }
+                        let _ = disk_digests.insert(move key, move dcopy)
+                    }
+                }
+            }
+        }
+        let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+        let source_digests = pe_codec.SortedMap.new<Result<(u64, [u8; 32]), str>>()
+        for i in 0u64..wanted.len() {
+            let aid = wanted[i]
+            match disk_cache.get_view(aid) {
+                .Some(.Ok(cached)) => {
+                    let copy = Vec.with_capacity<u8>(cached.len())
+                    copy.push_bytes(cached.view_of())
+                    let _ = sources.insert(aid.clone(), .Ok(move copy))
+                }
+                .Some(.Err(why)) => { let _ = sources.insert(aid.clone(), .Err(why.clone())) }
+                .None => {}
+            }
+            match disk_digests.get_view(aid) {
+                .Some(.Ok(pair)) => { let _ = source_digests.insert(aid.clone(), .Ok(pair)) }
+                .Some(.Err(why)) => { let _ = source_digests.insert(aid.clone(), .Err(why.clone())) }
+                .None => {}
+            }
+        }
+        let cache_key = cook_scenery_cache_key_with_digests("level", level_name, p, scoped, source_digests, fail_on_faults)
+        if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached_lvl) {
+            for fi in 0u64..cached_lvl.faults.len() { all_faults.push("level ${level_name}: ${cached_lvl.faults[fi]}") }
+            for li in 0u64..cached_lvl.lacks.len() { all_lacks.push("level ${level_name}: ${cached_lvl.lacks[li]}") }
+            total_models += cached_lvl.model_count
+            total_mats += cached_lvl.material_layer_count
+            total_pages += cached_lvl.page_count
+            if cached_lvl.has_sky { has_sky = true }
+            if cached_lvl.has_coarse_traced { has_coarse_traced = true }
+            for fi in 0u64..cached_lvl.files.len() {
+                if cached_lvl.files.key_at(fi) is .Some(k) && cached_lvl.files.val_at_view(fi) is .Some(v) {
+                    let dest_key = "${prefix}${k.to_owned()}"
+                    if all_files.contains(dest_key) {
+                        return .Err(EngineFault.new("cook_failed", "duplicate level resource '${dest_key}'"))
+                    }
+                    let copy = Vec.with_capacity<u8>(v.len())
+                    copy.push_bytes(v.view_of())
+                    let _ = all_files.insert(move dest_key, move copy)
+                }
+            }
+        } else {
+            let cooked = cook_shelved_scene(mut shelf, world_proj, sources, cell_patch, .None, reading.library) catch {
+                e => return .Err(EngineFault.new("cook_failed", "cook level '${level_name}': art.cook_scene failed: ${e}"))
+            }
+            let lvl_res = finalize_cooked_scenery(world_proj, move cooked, fail_on_faults)?
+            shelf_store_cooked_scenery(mut shelf, cache_key, lvl_res)
+            for fi in 0u64..lvl_res.faults.len() { all_faults.push("level ${level_name}: ${lvl_res.faults[fi]}") }
+            for li in 0u64..lvl_res.lacks.len() { all_lacks.push("level ${level_name}: ${lvl_res.lacks[li]}") }
+            total_models += lvl_res.model_count
+            total_mats += lvl_res.material_layer_count
+            total_pages += lvl_res.page_count
+            if lvl_res.has_sky { has_sky = true }
+            if lvl_res.has_coarse_traced { has_coarse_traced = true }
+            for fi in 0u64..lvl_res.files.len() {
+                if lvl_res.files.key_at(fi) is .Some(k) && lvl_res.files.val_at_view(fi) is .Some(v) {
+                    let dest_key = "${prefix}${k.to_owned()}"
+                    if all_files.contains(dest_key) {
+                        return .Err(EngineFault.new("cook_failed", "duplicate level resource '${dest_key}'"))
+                    }
+                    let copy = Vec.with_capacity<u8>(v.len())
+                    copy.push_bytes(v.view_of())
+                    let _ = all_files.insert(move dest_key, move copy)
+                }
+            }
+        }
+    }
+    shelf.finish()
+
+    let levels_json = build_levels_catalog_json(p, map, scene_names.view_of(), all_files)?
+    let _ = all_files.insert("levels.json", std.bytes.of_str(levels_json))
+    pack_hair_assets_disk(p, project_dir, mut all_files)?
+
+    .Ok(CookedSceneryResult {
+        files: move all_files
+        model_count: total_models
+        material_layer_count: total_mats
+        page_count: total_pages
+        has_sky
+        has_coarse_traced
+        faults: move all_faults
+        lacks: move all_lacks
+        is_native_target: is_native
+        target_name
+    })
+}

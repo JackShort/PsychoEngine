@@ -1,0 +1,344 @@
+/// One step of a script that drives a desktop player.
+namespace pe_player_desktop
+
+/// Window text arrives separately from a physical key. Send the same text
+/// event to a focused editor, while leaving type-ahead on a select as a key.
+priv fn script_key_event(ui: PlayerUi, step: std.json.Value, code: str, mods: world.Modifiers, repeated: bool) -> std.json.Value {
+    let key = script_event("key", mods)
+    key = interface.j_set(key, "key", interface.j_str(code))
+    key = interface.j_set(key, "repeat", interface.j_bool(repeated))
+    let .Some(text) = interface.j_get_str(step, "typed") else { return key }
+    let field = ui.focused_editable()
+    if field.is_empty() { return interface.j_set(key, "text", interface.j_str(text)) }
+    if text.is_empty() || mods.overlaps(world.Modifiers.flags(false, true, true, true))
+        || world.editor_key(code, false, false, false) is .Some(_) { return key }
+    for c in std.text.chars(text) {
+        if interface.is_unicode_control(c) { return key }
+    }
+    interface.j_obj_kv([("type", interface.j_str("text")), ("node", interface.j_str(field)), ("text", interface.j_str(text))])
+}
+
+/// Advances all ready `--script` steps for the current frame.
+/// Returns `.Ok(true)` to keep running, `.Ok(false)` on clean `{"exit": true}` or script end,
+/// or `.Err(reason)` on step timeout or error.
+pub fn step_desktop_script(
+    mut script: DesktopScript,
+    mut session: PlaySession,
+    mut closing: Closing,
+    mut window: GameWindow,
+    mode_keeper: WindowModeKeeper,
+    backend: NativeGpuBackend,
+    keeper: pe_render.Keeper,
+    scene: ShownScene,
+    mut pools: DesktopPoolControl,
+    gpu_rows: [f32],
+    page_resizing: bool,
+    mut devices: DeviceInput,
+    mut speaker: SoundOutput,
+    mut hold: MouseHold,
+    mut screen: DisplayScreen,
+    watched_now: bool,
+    mut times: FrameTimesTracker,
+    pictures: u32,
+    now_ns: u64,
+    tick_worker: Option<DesktopTickWorker>,
+) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, pe.ffi.sdl3.Sdl3Raw, pe.ffi.crash.CrashRaw } {
+    // Release any tapped keys from the previous frame.
+    let to_release = std.mem.replace(mut script.release_keys, Vec.new<str>())
+    for i in 0u64..to_release.len() {
+        let code = to_release[i]
+        devices.input.key_up(code)
+        if session.ui.script_rt.active {
+            let _=session.ui.listen_code(mut devices,code,false,false,script.modifiers)
+        }
+        if world.Modifiers.code(code) is .Some(m) {
+            script.modifiers = script.modifiers.without(m)
+        }
+    }
+
+    if script.pending_capture is .Some(_) {
+        return .Ok(true)
+    }
+
+    let guard: u64 = 0u64
+    while script.next < script.steps.len() && guard < 128u64 {
+        guard += 1u64
+        if now_ns > script.deadline_ns {
+            return .Err("Script step ${script.next} timed out at tick ${session.tick()} in ${session.mode}")
+        }
+        let step = script.steps[script.next]
+        let wait_val: std.json.Value = match step.get_view("wait") { .Some(w) => w.to_owned(), .None => std.json.Value.Null }
+        if wait_val.get_view("streamed") is .Some(.Bool { value: true }) {
+            script.streamed = if scene.streaming { 0u64 } else { script.streamed + 1u64 }
+            if script.streamed < 16u64 { return .Ok(true) }
+        }
+        // A list of the whole interface is much work for a step that may wait for many pictures.
+        let looks = wait_val.get_view("node") is .Some(_)
+        let semantics: Vec<std.json.Value> = if looks { session.ui.accessibility_semantics() } else { [] }
+        if !script_wait_ready(
+            wait_val,
+            script.frames,
+            script.since_ns,
+            now_ns,
+            session.mode,
+            session.tick(),
+            window.modes.mode.name(),
+            window.modes.pending() is .Some(_),
+            semantics.view_of(),
+        ) {
+            return .Ok(true)
+        }
+
+        if !looks { semantics = session.ui.accessibility_semantics() }
+        script.next += 1u64
+        script.since_ns = now_ns
+        let next_within: u64 = if script.next < script.steps.len() {
+            match script.steps[script.next].get_view("within") {
+                .Some(v) => v.as_u64() ?? 120u64
+                .None => 120u64
+            }
+        } else { 120u64 }
+        script.deadline_ns = now_ns + next_within * 1_000_000_000u64
+        script.frames = 0u64
+        script.streamed = 0u64
+
+        let game_model = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
+
+        // Script input uses the same logical coordinates, modifier bits,
+        // and command dispatch as a physical keyboard, mouse or touch.
+        for field in ["key","tap"] {
+            let .Some(code) = interface.j_get_str(step,field) else { continue }
+            let tap = field=="tap"
+            let down = tap || (interface.j_get_bool(step,"down") ?? true)
+            screen.used(now_ns,false)
+            if world.Modifiers.code(code) is .Some(m) {
+                script.modifiers = if down { script.modifiers.union(m) } else { script.modifiers.without(m) }
+            }
+            let mods = script.held(step)
+            let repeated = !tap && down && interface.j_get_flag(step,"repeat")
+            if tap { script.release_keys.push(code.clone()) }
+            if !down { devices.input.key_up(code) }
+            if session.ui.script_rt.active && session.ui.listen_code(mut devices,code,down,repeated,mods) { continue }
+            if !down { continue }
+            if code == "Escape" && session.ui.script_rt.active && session.escape_capture(0u64,mut devices,mut hold,now_ns) {
+                script.modifiers = world.Modifiers.none()
+                continue
+            }
+            devices.using_pad = false
+            if session.game_input() && devices.input.is_bound(code,mods) {
+                if !repeated { devices.key_press(code,mods,now_ns) }
+            } else {
+                let key = script_key_event(session.ui, step, code, mods, repeated)
+                let cmds = session.route_ui(key,game_model)
+                session.ui.sync_input(mut devices, mut hold, window.id)
+                for ci in 0u64..cmds.len() {
+                    dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+                }
+            }
+        }
+        let packets = script_pointers(step,semantics.view_of())?
+        let mods = script.held(step)
+        for p in packets {
+            screen.used(now_ns,false)
+            if p.kind=="pointerdown" && p.device=="mouse" && session.ui.script_rt.active
+                && session.ui.listen_button(mut devices,p.button,mods) { continue }
+            let playing = session.game_input()
+            if script.pointer(p,mut devices,mut hold,playing,mods,now_ns) is .Some(event) {
+                let (blocked,cmds) = session.route_ui_input(event,game_model)
+                session.ui.sync_input(mut devices, mut hold, window.id)
+                if !blocked && playing { devices.accept_pointer(p,mods,now_ns) }
+                for ci in 0u64..cmds.len() {
+                    dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+                }
+            }
+        }
+
+        // 4. Scripted controller (`pad` / `pads`)
+        if (step.get_view("pad") is .Some(_)) || (step.get_view("pads") is .Some(_)) {
+            let list = Vec.new<world.Pad>()
+            if step.get_view("pads") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let parsed = parse_scripted_pad(items[i], i.to_u32())
+                    let rumble_ok = match items[i].get_view("rumble") { .Some(.Bool { value }) => value, _ => false }
+                    devices.set_scripted_rumble(parsed.index, rumble_ok)
+                    list.push(move parsed)
+                }
+            } else if step.get_view("pad") is .Some(pv) && (pv is .Object { .. }) {
+                let parsed = parse_scripted_pad(pv.to_owned(), 0u32)
+                let rumble_ok = match pv.get_view("rumble") { .Some(.Bool { value }) => value, _ => false }
+                devices.set_scripted_rumble(parsed.index, rumble_ok)
+                list.push(move parsed)
+            }
+            devices.pads_scripted = true
+            if devices.focused && any_pad_held(list.view_of()) {
+                screen.used(now_ns, true)
+            }
+            let news = devices.take_pads(list.view_of(), !session.game_input())
+            if news.lost && session.mode == "playing" {
+                devices.menu.clear()
+                session.mode = "paused"
+                session.paused = true
+                session.carry = 0i64
+                devices.let_go()
+                devices.stop_rumble()
+            }
+            script.scripted_pads = move list
+            script.pads_overridden = true
+            if session.ui.script_rt.active {
+                for key in news.keys {
+                    let event = interface.j_obj_kv([("type",interface.j_str("gamepad")),("key",interface.j_str(key)),("source",interface.j_str("device"))])
+                    let cmds = session.route_ui(event,game_model)
+                    session.ui.sync_input(mut devices, mut hold, window.id)
+                    for cmd in cmds {
+                        dispatch_desktop_command(cmd,mut session,mut closing,mut window,mut devices,mut speaker,mut hold,mut pools,now_ns)
+                    }
+                }
+            }
+        }
+
+        // 5. Focus / Command / Sleep / Close
+        if step.get_view("focus") is .Some(.Bool { value }) {
+            devices.focused = value
+            if !value {
+                script.modifiers = world.Modifiers.none()
+                session.lose_focus(0u64,mut devices,mut hold)
+                let after = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
+                let cmds = session.route_ui(script_event("cancel",script.modifiers),after)
+                for ci in 0u64..cmds.len() {
+                    dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+                }
+            }
+        }
+        if step.get_view("visible") is .Some(.Bool { value }) {
+            script.hidden = !value
+            session.carry = 0i64
+            if value {
+                speaker.resume()
+            } else {
+                let _ = hold.sync(0u64,false)
+                script.modifiers = world.Modifiers.none()
+                devices.stop_rumble()
+                devices.let_go()
+                if session.mode=="playing" || session.mode=="replay" {
+                    session.mode = "paused"
+                    session.paused = true
+                }
+                speaker.pause()
+                closing.hidden()
+            }
+        }
+        if step.get_view("command") is .Some(cv) {
+            dispatch_desktop_command(cv.to_owned(), mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+        }
+        if step.get_view("sleep") is .Some(.Bool { value: true }) {
+            let sev = std.json.object()
+            sev.push("kind", interface.j_str("sleep"))
+            sev.push("owner", interface.j_str("platform"))
+            session.device_trace.push(sev.finish())
+            session.carry = 0i64
+            devices.stop_rumble()
+            devices.let_go()
+            if session.mode == "playing" || session.mode == "replay" {
+                devices.menu.clear()
+                session.mode = "paused"
+                session.paused = true
+            }
+        }
+        if step.get_view("close") is .Some(.Bool { value: true }) {
+            closing.request(now_ns, true)
+        }
+        if interface.j_get_str(step, "swap") is .Some(swap_rel) {
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
+            let swap_path = script.resolve_path(swap_rel)
+            if session.apply_script_swap_with(swap_path,step) is .Err(why) {
+                return .Err(why)
+            }
+        }
+        if step.get_view("rollback") is .Some(.Bool { value: true }) {
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
+            if session.apply_script_rollback() is .Err(why) {
+                return .Err(why)
+            }
+        }
+        if step.get_view("redo") is .Some(.Bool { value: true }) {
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
+            if session.apply_script_redo() is .Err(why) {
+                return .Err(why)
+            }
+        }
+        if step.get_view("import") is .Some(value) {
+            let .Str { value: rel } = value else { return .Err("import needs a recording path") }
+            if rel.is_empty() { return .Err("import needs a recording path") }
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
+            // Match an SDL file drop, including its one-shot replay flag.
+            // Only a trusted local script can supply this path.
+            let replay = session.import_replay
+            session.import_replay = false
+            session.ops.push(.Drop { path: script.resolve_path(rel.clone()), replay })
+        }
+
+        // A script may pause and inspect the run in one instruction.
+        if !session.is_playing() && session.ticks.active && tick_worker is .Some(worker) {
+            session.settle_ticks(worker, mut speaker)
+        }
+        // 6. Inspect / Record / Capture / Exit / Kill
+        if step.get_view("fixedStep") is .Some(v) {
+            let .Bool { value } = v else { return .Err("fixedStep must be a boolean") }
+            script.fixed_step = value
+        }
+        if step.get_view("traceFrames") is .Some(limit) {
+            times.trace_frames(std.json.encode<std.json.Value>(limit))?
+        }
+        if interface.j_get_str(step, "trace") is .Some(rel) {
+            let path = script.resolve_path(rel)
+            let encoded = times.trace_json()
+            std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
+                std.sys.IoError { kind, .. } => return .Err("${path}: ${kind.message()}")
+            }
+        }
+        if interface.j_get_str(step, "inspect") is .Some(rel) {
+            let path = script.resolve_path(rel)
+            session.finish_saves()
+            let state_val = build_inspect_json(session, window, mode_keeper, backend, keeper, scene.pool_report(keeper), pools, scene.presented_views.view_of(), scene.stage.view_of(), scene.graphics_extra(keeper, gpu_rows, page_resizing), devices, hold, speaker, true, screen, watched_now, times, pictures)
+            let encoded = std.json.encode<std.json.Value>(state_val)
+            std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
+                std.sys.IoError { kind, .. } => return .Err("${path}: ${kind.message()}")
+            }
+        }
+        if interface.j_get_str(step, "record") is .Some(rel) {
+            let path = script.resolve_path(rel)
+            let rec_text = match session.run { .Some(r) => r.recording_text(), .None => "{}" }
+            // Embed canonical `recording_text()` verbatim so whole-number inputs stay integers (never `.0`).
+            let jb = world.JsonBuf.with_capacity(rec_text.len() + 128u64)
+            jb.push_raw("{\"tick\":")
+            jb.push_u64(session.tick().to_u64())
+            jb.push_raw(",\"digest\":")
+            jb.push_str(session.digest())
+            jb.push_raw(",\"recording\":")
+            jb.push_raw(rec_text)
+            jb.push_byte(125u8)
+            let encoded = jb.into_str()
+            std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
+                std.sys.IoError { kind, .. } => return .Err("${path}: ${kind.message()}")
+            }
+        }
+        if interface.j_get_str(step, "capture") is .Some(rel) {
+            script.pending_passes = capture_pass_names(step)?
+            script.pending_capture = .Some(script.resolve_path(rel))
+            return .Ok(true)
+        }
+        if step.get_view("passes") is .Some(_) { return .Err("passes requires a capture filename in the same step") }
+        if step.get_view("exit") is .Some(.Bool { value: true }) {
+            return .Ok(false)
+        }
+        if step.get_view("kill") is .Some(.Bool { value: true }) {
+            pe.ffi.crash.CrashRaw.exit_now(9i32)
+        }
+        if closing.due(now_ns) {
+            return .Ok(false)
+        }
+        // A second edit or capture must observe the newly drawn scene.
+        if session.scene_reload_needed { return .Ok(true) }
+    }
+    .Ok(script.next < script.steps.len())
+}

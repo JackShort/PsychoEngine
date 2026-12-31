@@ -1,0 +1,415 @@
+/// Checks all kits together, and runs the generator of a kit.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// All kits together
+// ---------------------------------------------------------------------------
+
+/// Whether every kit has what it needs, and the data of the scene the form that they ask for.
+fn Edit.check_kits(mut e: Edit) -> Result<(), EngineFault> {
+    let schemas = empty_object()
+    let none = empty_object()
+    let done = Vec.new<str>()
+    let ids = e.kit_ids()
+    for i in 0u64..ids.len() {
+        let .Some(kit) = e.kit(ids[i])? else { continue }
+        e.check_kit_plugins(kit)?
+        e.check_content(kit)?
+        let above = Vec.new<str>()
+        e.order_kits(ids[i], none, mut above, mut done)?
+        let own = texts_of(kit, "components")?
+        for k in 0u64..own.len() {
+            if schemas.get_view(own[k]) is .Some(_) { return .Err(kit_fault("two kits have the component '${own[k]}'")) }
+            if kit.get_view("schemas") is .Some(all) && all.get_view(own[k]) is .Some(schema) { set_member(mut schemas, own[k], schema.to_owned()) }
+        }
+    }
+    for i in 0u64..e.entities.len() {
+        if e.entities[i].get_view("components") is .Some(components) { e.check_components(id_of(e.entities[i]), components, schemas)? }
+    }
+    let prefabs = e.take_table("prefabs")?
+    let names = member_names(prefabs)
+    for i in 0u64..names.len() {
+        let all = parts_of(prefabs, names[i])?
+        for k in 0u64..all.parts.len() { e.check_components(names[i], all.parts[k].components, schemas)? }
+    }
+    e.put_table("prefabs", move prefabs)
+    .Ok(())
+}
+
+/// The components with a point in their name come from kits, and so may the behaviors of a `Driver`.
+priv fn Edit.check_components(e: Edit, whose: str, components: std.json.Value, schemas: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = components else { return .Ok(()) }
+    for i in 0u64..keys.len() {
+        if keys[i] == "Driver" {
+            let bindings = match values[i].get_view("bindings") { .Some(found) => found.to_owned(), .None => empty_object() }
+            if bindings is .Object { keys: _, values: all } {
+                for k in 0u64..all.len() {
+                    let module = j_opt_str(all[k], "module") ?? ""
+                    if e.declared("behaviors", module) is .None { return .Err(kit_fault("'${whose}' still has the behavior '${module}', which nothing declares")) }
+                }
+            }
+            let own = match values[i].get_view("components") { .Some(found) => member_names(found), .None => Vec.new<str>() }
+            for k in 0u64..own.len() {
+                if e.declared("components", own[k]) is .None { return .Err(kit_fault("'${whose}' still has the component '${own[k]}', which nothing declares")) }
+            }
+        } else if keys[i] == "Custom" {
+            // The components of kits are in there, by names with a point
+            e.check_components(whose, values[i], schemas)?
+        } else if keys[i].contains(".") {
+            match schemas.get_view(keys[i]) {
+                .Some(schema) => check_data("${whose}.${keys[i]}", schema, values[i])?
+                .None => {
+                    if !keys[i].starts_with("optional.") { return .Err(kit_fault("'${whose}' still has the component '${keys[i]}', which nothing declares")) }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Whether a value has the form of its schema.
+priv fn check_data(name: str, schema: std.json.Value, v: std.json.Value) -> Result<(), EngineFault> {
+    let kind = j_req_str(schema, "type")?
+    let right = match v {
+        .Null => false
+        .Bool { .. } => kind == "boolean"
+        .Number { .. } => kind == "number" || (kind == "integer" && (v.as_i64() is .Some(_) || v.as_u64() is .Some(_)))
+        .Str { .. } => kind == "string"
+        .List { .. } => kind == "array"
+        .Object { .. } => kind == "object"
+    }
+    if !right { return .Err(kit_fault("${name} is no ${kind}")) }
+    if schema.get_view("enum") is .Some(.List { items }) {
+        let found = false
+        for i in 0u64..items.len() { if same_json(items[i], v) { found = true } }
+        if !found { return .Err(kit_fault("${name} is none of the allowed values")) }
+    }
+    if v.as_f64() is .Some(number) {
+        let low = match schema.get_view("minimum") { .Some(at) => (at.as_f64() ?? number) <= number, .None => true }
+        let high = match schema.get_view("maximum") { .Some(at) => (at.as_f64() ?? number) >= number, .None => true }
+        if !low || !high { return .Err(kit_fault("${name} is outside of its range")) }
+    }
+    if v.as_str() is .Some(text) && text.len() > j_opt_u64(schema, "maxLength", 65536u64)? { return .Err(kit_fault("${name} is too long")) }
+    if v is .Object { keys, values } {
+        let needed = texts_of(schema, "required")?
+        for i in 0u64..needed.len() { if v.get_view(needed[i]) is .None { return .Err(kit_fault("${name}.${needed[i]} is missing")) } }
+        let closed = !j_opt_bool(schema, "additionalProperties", true)
+        for i in 0u64..keys.len() {
+            let field = match schema.get_view("properties") { .Some(all) => all.get_view(keys[i]), .None => Option<view std.json.Value>.None }
+            match field {
+                .Some(own) => check_data("${name}.${keys[i]}", own, values[i])?
+                .None => { if closed { return .Err(kit_fault("${name} has no field '${keys[i]}'")) } }
+            }
+        }
+    }
+    if v is .List { items } {
+        if items.len() > j_opt_u64(schema, "maxItems", 4096u64)? { return .Err(kit_fault("${name} has too many values")) }
+        let .Some(own) = schema.get_view("items") else { return .Ok(()) }
+        for i in 0u64..items.len() { check_data(name, own, items[i])? }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A kit in a file & Pure-Venom `kit.generate` Execution (`kit/generator.rs`)
+// ---------------------------------------------------------------------------
+
+fn kit_json_str(s: str) -> str {
+    let jb = JsonOut.with_capacity(s.len() + 4u64)
+    jb.push_str(s)
+    jb.into_str()
+}
+
+/// Fills in missing object fields from `properties.<k>.default` in an SDK JSON schema.
+priv fn apply_schema_defaults(schema: std.json.Value, move v: std.json.Value) -> std.json.Value {
+    if !(v is .Object { .. }) { return move v }
+    let .Some(.Object { keys: pkeys, values: pvals }) = schema.get_view("properties") else { return move v }
+    for i in 0u64..pkeys.len() {
+        let prop_name = pkeys[i].clone()
+        let prop_schema = pvals[i]
+        match v.get_view(prop_name) {
+            .None => {
+                if prop_schema.get_view("default") is .Some(def) {
+                    set_member(mut v, prop_name, def.to_owned())
+                }
+            }
+            .Some(_) => {
+                if take_member(mut v, prop_name) is .Some(existing) {
+                    let updated = apply_schema_defaults(prop_schema.clone(), move existing)
+                    set_member(mut v, prop_name, move updated)
+                }
+            }
+        }
+    }
+    move v
+}
+
+priv const GENERATOR_ALLOWED_OPS: [str; 10] = [
+    "create",
+    "set",
+    "component.set",
+    "tags",
+    "reparent",
+    "prefab.instantiate",
+    "prefab.pool",
+    "geometry.generate",
+    "geometry.instance",
+    "scatter",
+]
+
+priv fn is_allowed_generator_op(op_name: str) -> bool {
+    for i in 0u64..GENERATOR_ALLOWED_OPS.len() {
+        if GENERATOR_ALLOWED_OPS[i] == op_name { return true }
+    }
+    false
+}
+
+/// Compiles and executes an installed kit's Pure-Venom generator (`generators.<name>.source`,
+/// exporting `pub fn step(state: str, input: str) -> Result<str, str>`) via `pe-script`,
+/// validates the returned `{ops:[...]}`, previews them on a cloned project without committing,
+/// and returns the canonical `kit.generate` proposal matching `crates/engine/src/kit/generator.rs`.
+pub fn propose_kit_generate(
+    p: Project,
+    kit_id: str,
+    args: std.json.Value,
+) -> Result<std.json.Value, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    let clean_kit = check_id(kit_id)?
+    let gen_name = check_id(j_req_str(args, "generator")?)?
+    let kit_path = "kits/${clean_kit}.json"
+    if !p.files.files.contains(kit_path) {
+        return .Err(EngineFault.new("not_found", "kit '${clean_kit}' is not installed"))
+    }
+    let kit = file_value(p.files, kit_path)?
+    let rights = texts_of(kit, "permissions")?
+    if !rights.contains("scene.stage") {
+        return .Err(kit_fault("kit '${clean_kit}' has no scene.stage capability"))
+    }
+    let .Some(all_gens) = kit.get_view("generators") else {
+        return .Err(EngineFault.new("not_found", "unknown kit generator '${gen_name}'"))
+    }
+    let .Some(spec_view) = all_gens.get_view(gen_name) else {
+        return .Err(EngineFault.new("not_found", "unknown kit generator '${gen_name}'"))
+    }
+    let spec = spec_view.to_owned()
+    let budget = j_opt_u64(spec, "budget", 100000u64)?
+    if budget < 64u64 || budget > 10000000u64 {
+        return .Err(kit_fault("kit generator '${gen_name}' needs a budget of 64 to 10000000"))
+    }
+    let params_schema = object_of(spec, "params")?
+    if (j_opt_str(params_schema, "type") ?? "") != "object" {
+        return .Err(kit_fault("generator params must be an SDK object schema"))
+    }
+    let source = j_req_str(spec, "source")?
+    if source.trim().is_empty() {
+        return .Err(kit_fault("generator '${gen_name}' has an empty source"))
+    }
+
+    // Resolve and validate params against the generator's SDK schema (applying defaults)
+    let raw_params = match args.get_view("params") {
+        .Some(v) => if v.is_null() { empty_object() } else { v.to_owned() }
+        .None => empty_object()
+    }
+    let params = apply_schema_defaults(params_schema.clone(), move raw_params)
+    check_data("params", params_schema, params)?
+
+    // Resolve selected input entities (requires `scene.read`)
+    let rows = Vec.new<std.json.Value>()
+    let entity_ids = texts_of(args, "entities")?
+    if !entity_ids.is_empty() {
+        if !rights.contains("scene.read") {
+            return .Err(kit_fault("kit has no scene.read capability"))
+        }
+        if entity_ids.len() > 4096u64 {
+            return .Err(kit_fault("select at most 4096 input entities"))
+        }
+        let scene_val = file_value(p.files, scene_path(p.game.scene))?
+        if scene_val.get_view("entities") is .Some(.List { items: scene_entities }) {
+            for i in 0u64..entity_ids.len() {
+                let wanted = entity_ids[i]
+                let found: Option<std.json.Value> = .None
+                for ei in 0u64..scene_entities.len() {
+                    if id_of(scene_entities[ei]) == wanted {
+                        found = .Some(scene_entities[ei].clone())
+                        break
+                    }
+                }
+                match move found {
+                    .Some(ent) => rows.push(move ent)
+                    .None => return .Err(EngineFault.new("not_found", "missing generator input '${wanted}'"))
+                }
+            }
+        } else {
+            return .Err(EngineFault.new("not_found", "missing generator input '${entity_ids[0u64]}'"))
+        }
+    }
+
+    let seed = j_opt_u64(args, "seed", p.game.seed.to_u64())?
+    let input = empty_object()
+    set_member(mut input, "params", move params)
+    set_member(mut input, "entities", list_value(move rows))
+    set_member(mut input, "seed", std.json.Value.from_u64(seed))
+    let input_json = std.json.encode<std.json.Value>(input)
+    if input_json.len() > MAX_KIT_BYTES {
+        return .Err(kit_fault("generator inputs exceed 16 MiB"))
+    }
+
+    // Compile (BLAKE3-cached) and execute confined Pure-Venom generator via `pe-script`
+    let opts = pe_script.CompileOptions.default(
+        pe_script.script_cache_folder(),
+        "kit_${clean_kit}_${gen_name}",
+        "kit.gen.v1",
+    )
+    opts.fuel_limit = budget
+    let artifact = match pe_script.compile_script(opts, source) {
+        .Ok(a) => move a
+        .Err(.Confined { err }) => {
+            return .Err(EngineFault.with_detail(
+                "confinement_denied",
+                err.reason,
+                "{\"forbidden\":${kit_json_str(err.forbidden_token)}}",
+            ))
+        }
+        .Err(.Io { msg }) => return .Err(EngineFault.new("script_io_error", msg))
+        .Err(.CompilerFailed { exit_code, stdout: _, stderr }) => {
+            return .Err(EngineFault.with_detail(
+                "script_compile_error",
+                "kit generator '${clean_kit}.${gen_name}' failed to compile (exit ${exit_code})",
+                "{\"stderr\":${kit_json_str(stderr)}}",
+            ))
+        }
+    }
+    let sess = match pe_script.ScriptSession.load(artifact.abi_tag, artifact.path, "{}") {
+        .Ok(s) => move s
+        .Err(_) => return .Err(EngineFault.new("script_load_error", "failed to load compiled kit generator '${clean_kit}.${gen_name}'"))
+    }
+    defer sess.close()
+    let run_out = match sess.invoke(input_json) {
+        .Ok(r) => move r
+        .Err(.ScriptError { status, message }) => {
+            return .Err(EngineFault.with_detail(
+                "script_error",
+                message,
+                "{\"status\":${status},\"generator\":${kit_json_str(gen_name)}}",
+            ))
+        }
+        .Err(_) => return .Err(EngineFault.new("script_error", "kit generator '${clean_kit}.${gen_name}' invocation failed"))
+    }
+
+    // Validate returned `{ops:[...]}` and enforce operation allowlist
+    let output = match parse_json_obj(run_out.next_state) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(kit_fault("generator must return {ops:[...]}"))
+    }
+    let ops_val = match output.get_view("ops") {
+        .Some(v) => v.to_owned()
+        .None => return .Err(kit_fault("generator must return {ops:[...]}"))
+    }
+    let ops_items = Vec.new<std.json.Value>()
+    match ops_val {
+        .List { items } => {
+            if items.len() == 0u64 || items.len() > 8192u64 {
+                return .Err(kit_fault("kit generator must return 1–8192 operations"))
+            }
+            for i in 0u64..items.len() {
+                let op_name = j_req_str(items[i], "op")?
+                if !is_allowed_generator_op(op_name) {
+                    return .Err(kit_fault("unsupported generator operation '${op_name}'"))
+                }
+                ops_items.push(items[i].clone())
+            }
+        }
+        _ => return .Err(kit_fault("generator must return {ops:[...]}"))
+    }
+
+    // Preview operations on a clone without mutating the source revision
+    let preview_files = p.files.clone()
+    let summary = if ops_items.len() <= 4096u64 {
+        let patch_args = empty_object()
+        set_member(mut patch_args, "ops", list_value(ops_items.clone()))
+        parse_json_obj(apply_ops(mut preview_files, patch_args)?)?
+    } else {
+        let results = Vec.new<std.json.Value>()
+        let offset = 0u64
+        while offset < ops_items.len() {
+            let chunk_end = std.num.min(offset + 4096u64, ops_items.len())
+            let chunk = Vec.with_capacity<std.json.Value>(chunk_end - offset)
+            for ci in offset..chunk_end { chunk.push(ops_items[ci].clone()) }
+            let patch_args = empty_object()
+            set_member(mut patch_args, "ops", list_value(move chunk))
+            let part = parse_json_obj(apply_ops(mut preview_files, patch_args)?)?
+            if results.len() < 16u64 {
+                if part.get_view("results") is .Some(.List { items: r_items }) {
+                    for ri in 0u64..r_items.len() {
+                        if results.len() >= 16u64 { break }
+                        results.push(r_items[ri].clone())
+                    }
+                }
+            }
+            offset = chunk_end
+        }
+        let s = empty_object()
+        set_member(mut s, "applied", std.json.Value.from_u64(ops_items.len()))
+        set_member(mut s, "results", list_value(move results))
+        set_member(mut s, "truncated", std.json.Value.Bool { value: ops_items.len() > 16u64 })
+        move s
+    }
+    let preview_project = Project.of_files(preview_files)?
+    preview_project.validate_since(p)?
+
+    let ops_list_val = list_value(move ops_items)
+    let res_obj = empty_object()
+    set_member(mut res_obj, "entities", std.json.Value.from_u64(preview_project.scene.entities.len()))
+
+    let out = empty_object()
+    set_member(mut out, "id", text_value(j_req_str(kit, "id")?))
+    set_member(mut out, "version", text_value(j_req_str(kit, "version")?))
+    set_member(mut out, "generator", text_value(gen_name))
+    set_member(mut out, "kitDigest", text_value(json_digest(kit)))
+    set_member(mut out, "inputDigest", text_value(json_digest(input)))
+    set_member(mut out, "digest", text_value(json_digest(ops_list_val)))
+    set_member(mut out, "budget", std.json.Value.from_u64(budget))
+    set_member(mut out, "fuelUsed", std.json.Value.from_u64(run_out.fuel_used))
+    set_member(mut out, "ops", move ops_list_val)
+    set_member(mut out, "summary", move summary)
+    set_member(mut out, "result", move res_obj)
+    set_member(mut out, "committed", std.json.Value.Bool { value: false })
+    .Ok(move out)
+}
+
+/// Host-enabled `kit.generate` service method authenticating the session (`.Execute`),
+/// resolving `revision` (or active branch head), and running `propose_kit_generate`.
+pub fn EngineService.kit_generate(
+    svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let p = svc.store.read_revision(rev)?
+    let kit_id = check_id(j_req_str(args, "id")?)?
+    let answer = propose_kit_generate(p, kit_id, args)?
+    .Ok(std.json.encode<std.json.Value>(answer))
+}
+
+/// `kit.apply` with `path`: a file of the project's folder that holds the kit.
+fn EngineService.apply_kit_file(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let .Some(path) = j_opt_str(args, "path") else { return svc.call_checked("kit.apply", args_json) }
+    if args.get_view("manifest") is .Some(_) { return .Err(kit_fault("give the manifest or its path")) }
+    let sess = svc.session_with(args, .Read)?
+    let text = match Errands.run(svc.store.root_label, pe_plugin.Ask.File { path: path.clone() }) {
+        .Text { text } => text.clone()
+        .Refused { code, message, details: _ } => return .Err(EngineFault.new(code, message))
+        _ => return .Err(EngineFault.new("missing_file", "there is no '${path}' in the project's folder"))
+    }
+    let kit = if path.ends_with(".venom") || path.ends_with(".blood") || text.trim().starts_with("// library ") {
+        let revision=j_req_str(args,"base")?
+        let project=svc.store.read_revision(revision)?
+        parse_json_obj(svc.library_kit(sess,revision,project,text,true)?)?
+    } else {
+        match parse_json_obj(text) { .Ok(v) => move v, .Err(_) => return .Err(kit_fault("${path} is no kit manifest")) }
+    }
+    let _ = drop_member(mut args, "path")
+    set_member(mut args, "manifest", move kit)
+    svc.call_checked("kit.apply", std.json.encode<std.json.Value>(args))
+}

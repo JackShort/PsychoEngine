@@ -1,0 +1,264 @@
+/// Reads fields of a plugin's settings, and says what is wrong with them.
+namespace engine
+
+pub struct PluginCheckIssue {
+    pub rule: str
+    pub path: str
+    pub message: str
+}
+
+pub struct AudioConfigSummary {
+    pub enabled: bool
+    pub has_music: bool
+    pub has_acoustics: bool
+    pub zones: u64
+    pub soundscapes: u64
+    pub graphs: u64
+    pub presets: u64
+}
+
+pub struct AnimConfigSummary {
+    pub enabled: bool
+    pub publish_poses: bool
+    pub write_presentation: bool
+    pub max_actors: u32
+    pub sample_rate_hz: u32
+}
+
+pub struct VfxConfigSummary {
+    pub enabled: bool
+    pub preset: Option<str>
+    pub instances: u64
+}
+
+// ============================================================================
+// Shared Strict JSON & Identifier Helpers
+// ============================================================================
+
+priv fn pc_fault(msg: str) -> EngineFault {
+    EngineFault.new("invalid_request", msg)
+}
+
+priv fn pc_deny_unknown(v: std.json.Value, allowed: [str], ctx: str) -> Result<(), EngineFault> {
+    let .Object { keys, .. } = v else {
+        return .Err(pc_fault("${ctx}: expected JSON object"))
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let ok = false
+        for j in 0u64..allowed.len() {
+            if allowed[j] == k { ok = true; break }
+        }
+        if !ok {
+            return .Err(pc_fault("${ctx}: unknown field '${k}'"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn pc_opt_bool(v: std.json.Value, key: str, def: bool, ctx: str) -> Result<bool, EngineFault> {
+    let .Some(fv) = v.get_view(key) else { return .Ok(def) }
+    if fv.is_null() { return .Ok(def) }
+    match fv {
+        .Bool { value } => .Ok(value)
+        _ => .Err(pc_fault("${ctx}.${key} must be boolean"))
+    }
+}
+
+priv fn pc_opt_u64(v: std.json.Value, key: str, def: u64, ctx: str) -> Result<u64, EngineFault> {
+    let .Some(fv) = v.get_view(key) else { return .Ok(def) }
+    if fv.is_null() { return .Ok(def) }
+    match fv.as_u64() {
+        .Some(u) => .Ok(u)
+        .None => .Err(pc_fault("${ctx}.${key} must be non-negative integer"))
+    }
+}
+
+priv fn pc_opt_i64(v: std.json.Value, key: str, def: i64, ctx: str) -> Result<i64, EngineFault> {
+    let .Some(fv) = v.get_view(key) else { return .Ok(def) }
+    if fv.is_null() { return .Ok(def) }
+    match fv.as_i64() {
+        .Some(n) => .Ok(n)
+        .None => .Err(pc_fault("${ctx}.${key} must be integer"))
+    }
+}
+
+priv fn pc_req_f64(v: std.json.Value, key: str, ctx: str) -> Result<f64, EngineFault> {
+    let .Some(fv) = v.get_view(key) else { return .Err(pc_fault("${ctx} requires ${key}")) }
+    match fv.as_f64() {
+        .Some(x) if std.f64.is_finite(x) => .Ok(x)
+        _ => .Err(pc_fault("${ctx}.${key} must be finite number"))
+    }
+}
+
+priv fn pc_opt_f64(v: std.json.Value, key: str, def: f64, ctx: str) -> Result<f64, EngineFault> {
+    let .Some(fv) = v.get_view(key) else { return .Ok(def) }
+    if fv.is_null() { return .Ok(def) }
+    match fv.as_f64() {
+        .Some(x) if std.f64.is_finite(x) => .Ok(x)
+        _ => .Err(pc_fault("${ctx}.${key} must be finite number"))
+    }
+}
+
+priv fn pc_req_str(v: std.json.Value, key: str, ctx: str) -> Result<str, EngineFault> {
+    let .Some(fv) = v.get_view(key) else { return .Err(pc_fault("${ctx} requires ${key}")) }
+    match fv.as_str() {
+        .Some(s) => .Ok(s.clone())
+        .None => .Err(pc_fault("${ctx}.${key} must be string"))
+    }
+}
+
+priv fn pc_opt_str(v: std.json.Value, key: str, def: str, ctx: str) -> Result<str, EngineFault> {
+    let .Some(fv) = v.get_view(key) else { return .Ok(def.clone()) }
+    if fv.is_null() { return .Ok(def.clone()) }
+    match fv.as_str() {
+        .Some(s) => .Ok(s.clone())
+        .None => .Err(pc_fault("${ctx}.${key} must be string"))
+    }
+}
+
+priv fn pc_opt_str_maybe(v: std.json.Value, key: str, ctx: str) -> Result<Option<str>, EngineFault> {
+    let .Some(fv) = v.get_view(key) else { return .Ok(.None) }
+    if fv.is_null() { return .Ok(.None) }
+    match fv.as_str() {
+        .Some(s) => .Ok(.Some(s.clone()))
+        .None => .Err(pc_fault("${ctx}.${key} must be string"))
+    }
+}
+
+priv fn pc_check_range(x: f64, lo: f64, hi: f64, label: str) -> Result<(), EngineFault> {
+    if !std.f64.is_finite(x) || x < lo || x > hi {
+        return .Err(pc_fault("${label} must be finite within ${lo}..=${hi}"))
+    }
+    .Ok(())
+}
+
+priv fn pc_parse_vec2(v: std.json.Value, label: str) -> Result<[f64; 2], EngineFault> {
+    let .List { items } = v else { return .Err(pc_fault("${label} must be a 2-element number array")) }
+    if items.len() != 2u64 { return .Err(pc_fault("${label} must be a 2-element number array")) }
+    let out: [f64; 2] = [0.0, 0.0]
+    for i in 0u64..2u64 {
+        let .Some(x) = items[i].as_f64() else { return .Err(pc_fault("${label}[${i}] must be a finite number")) }
+        if !std.f64.is_finite(x) { return .Err(pc_fault("${label}[${i}] must be a finite number")) }
+        out[i] = x
+    }
+    .Ok(out)
+}
+
+priv fn pc_parse_vec3(v: std.json.Value, label: str) -> Result<[f64; 3], EngineFault> {
+    let .List { items } = v else { return .Err(pc_fault("${label} must be a 3-element number array")) }
+    if items.len() != 3u64 { return .Err(pc_fault("${label} must be a 3-element number array")) }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3u64 {
+        let .Some(x) = items[i].as_f64() else { return .Err(pc_fault("${label}[${i}] must be a finite number")) }
+        if !std.f64.is_finite(x) { return .Err(pc_fault("${label}[${i}] must be a finite number")) }
+        out[i] = x
+    }
+    .Ok(out)
+}
+
+priv fn pc_parse_vec4(v: std.json.Value, label: str) -> Result<[f64; 4], EngineFault> {
+    let .List { items } = v else { return .Err(pc_fault("${label} must be a 4-element number array")) }
+    if items.len() != 4u64 { return .Err(pc_fault("${label} must be a 4-element number array")) }
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..4u64 {
+        let .Some(x) = items[i].as_f64() else { return .Err(pc_fault("${label}[${i}] must be a finite number")) }
+        if !std.f64.is_finite(x) { return .Err(pc_fault("${label}[${i}] must be a finite number")) }
+        out[i] = x
+    }
+    .Ok(out)
+}
+
+priv fn pc_valid_audio_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 64u64 { return false }
+    let first = b[0u64]
+    let start_ok = (first >= 97u8 && first <= 122u8) || (first >= 65u8 && first <= 90u8)
+        || (first >= 48u8 && first <= 57u8) || first == 95u8
+    if !start_ok { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8)
+            || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn pc_valid_cook_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 96u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8)
+            || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn pc_valid_bus(bus: str) -> bool {
+    bus == "music" || bus == "ambient" || bus == "effects" || bus == "dialogue" || bus == "ui"
+}
+
+priv fn pc_valid_ir(s: str) -> bool {
+    s == "room" || s == "chamber" || s == "hall" || s == "cathedral"
+        || s == "plate" || s == "vault" || s == "cavern"
+}
+
+priv fn pc_valid_point3(p: [f64; 3]) -> bool {
+    for i in 0u64..3u64 {
+        if !std.f64.is_finite(p[i]) || std.f64.abs(p[i]) > 100000.0 { return false }
+    }
+    true
+}
+
+/// Embedded v1 Audio DSP library node/control ranges (`plugins/audio/src/util.blood::DSP_LIBRARY_JSON`).
+priv fn pc_audio_dsp_control_range(node: str, ctrl: str) -> Option<(f64, f64)> {
+    if node == "reed" {
+        if ctrl == "hz" { return .Some((16.0, 12000.0)) }
+        if ctrl == "vibrato" { return .Some((0.0, 30.0)) }
+        if ctrl == "depth" { return .Some((0.0, 1200.0)) }
+        if ctrl == "cutoff" { return .Some((30.0, 18000.0)) }
+        if ctrl == "level" { return .Some((0.0, 1.0)) }
+        return .None
+    }
+    if node == "glass" {
+        if ctrl == "hz" { return .Some((0.0, 12000.0)) }
+        if ctrl == "overtone" { return .Some((0.0, 18000.0)) }
+        if ctrl == "depth" { return .Some((0.0, 3200.0)) }
+        if ctrl == "level" { return .Some((0.0, 1.0)) }
+        return .None
+    }
+    if node == "air" {
+        if ctrl == "center" { return .Some((50.0, 18000.0)) }
+        if ctrl == "level" { return .Some((0.0, 4.0)) }
+        return .None
+    }
+    if node == "echo" {
+        if ctrl == "tone" { return .Some((100.0, 18000.0)) }
+        if ctrl == "send" { return .Some((0.0, 1.0)) }
+        return .None
+    }
+    if node == "bloom" {
+        if ctrl == "drive" { return .Some((0.0, 12.0)) }
+        if ctrl == "cutoff" { return .Some((80.0, 18000.0)) }
+        if ctrl == "wet" { return .Some((0.0, 1.0)) }
+        return .None
+    }
+    if node == "tremolo" {
+        if ctrl == "speed" { return .Some((0.0, 80.0)) }
+        if ctrl == "depth" { return .Some((0.0, 1.0)) }
+        return .None
+    }
+    .None
+}
+
+priv fn pc_is_audio_dsp_node(node: str) -> bool {
+    node == "reed" || node == "glass" || node == "air"
+        || node == "echo" || node == "bloom" || node == "tremolo"
+}
+
+priv fn pc_audio_dsp_requires_dry(node: str) -> bool {
+    node == "echo" || node == "bloom" || node == "tremolo"
+}

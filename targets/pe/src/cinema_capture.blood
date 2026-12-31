@@ -1,0 +1,445 @@
+/// Reads the passes of a frame and writes its request.
+namespace pe
+
+priv fn cj_f64(v: std.json.Value, key: str, def: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_f64() ?? def
+        .None => def
+    }
+}
+
+priv fn cj_u32(v: std.json.Value, key: str, def: u32) -> u32 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_u64() { .Some(n) => n.to_u32(), .None => def }
+        .None => def
+    }
+}
+
+priv fn cj_vec3_f64(v: std.json.Value, key: str, def: [f64; 3]) -> [f64; 3] {
+    if v.get_view(key) is .Some(.List { items }) && items.len() >= 3u64 {
+        return [
+            items[0u64].as_f64() ?? def[0u64],
+            items[1u64].as_f64() ?? def[1u64],
+            items[2u64].as_f64() ?? def[2u64],
+        ]
+    }
+    def
+}
+
+priv fn cj_str_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { out.push(value.clone()) }
+        }
+    }
+    out
+}
+
+priv fn cj_val_list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            out.push(pe_cinema.jclone(items[i]))
+        }
+    }
+    out
+}
+
+priv fn cinema_push_f64_3(mut jb: engine.JsonOut, arr: [f64; 3]) {
+    jb.push_byte(91u8)
+    jb.push_f64(arr[0u64])
+    jb.push_byte(44u8)
+    jb.push_f64(arr[1u64])
+    jb.push_byte(44u8)
+    jb.push_f64(arr[2u64])
+    jb.push_byte(93u8)
+}
+
+priv fn cinema_read_budget_bytes(is_browser: bool) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("ENGINE_CINEMA_BROWSER_MIB") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            let mib = std.num.parse_u64(trimmed) catch { _ => 0u64 }
+            if mib > 0u64 {
+                return mib << 20u64
+            }
+        }
+    }
+    if is_browser { 2u64 << 30u64 } else { 18_446_744_073_709_551_615u64 }
+}
+
+priv fn cinema_map_pwe_pass_name(cinema_pass: str) -> str {
+    if cinema_pass == "normal" { return "normals" }
+    if cinema_pass == "roughness" || cinema_pass == "metallic" || cinema_pass == "ao" { return "material" }
+    if cinema_pass == "objectId" { return "ids" }
+    if cinema_pass == "materialId" { return "materialIds" }
+    if cinema_pass == "atmosphere" { return "fog" }
+    if cinema_pass == "motion" { return "velocity" }
+    cinema_pass.clone()
+}
+
+priv fn cinema_read_u32_le(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn cinema_read_pwe_pass_rgba32f(
+    out_dir: str,
+    cinema_pass: str,
+    width: u32,
+    height: u32,
+    far_meters: f32,
+    motion_pair: bool = true,
+) -> Result<Vec<[f32; 4]>, engine.EngineFault> needs { std.sys.Fs } {
+    let px = width.to_u64() * height.to_u64()
+    let expected_bytes = px * 16u64
+    let is_sight = cinema_pass == "depth" || cinema_pass == "objectId" || cinema_pass == "materialId"
+    let bin_name = if is_sight { "sight.bin" } else { "${cinema_map_pwe_pass_name(cinema_pass)}.bin" }
+    let full_path = "${out_dir}/${bin_name}"
+    let compressed = std.sys.Fs.read(full_path) catch {
+        _ => return .Err(engine.EngineFault.new("preview_failed", "GPU preview worker did not write pass buffer '${bin_name}'"))
+    }
+    let raw = std.compress.deflate.inflate_zlib(
+        compressed.view_of(),
+        std.compress.deflate.Options { max_out: expected_bytes, max_blocks: std.u64.MAX, size_hint: expected_bytes },
+    ) catch {
+        _ => return .Err(engine.EngineFault.new("preview_failed", "corrupt zlib pass buffer '${bin_name}'"))
+    }
+    if !is_sight {
+        // The raster observer returns HALF channels, traced views return FLOAT.
+        let decoded = Vec.with_capacity<[f32; 4]>(px)
+        if raw.len() == expected_bytes {
+            decoded = pe_cinema.decode_rgba32f_le(raw.view_of(), width, height) catch {
+                e => return .Err(engine.EngineFault.new("preview_failed", e.message))
+            }
+        } else if raw.len() == px * 8u64 {
+            for i in 0u64..px {
+                let v = [0.0f32; 4]
+                for c in 0u64..4u64 {
+                    let at = i * 8u64 + c * 2u64
+                    v[c] = pe_cinema.f16_bits_to_f32(raw[at].to_u16() | (raw[at + 1u64].to_u16() << 8u16))
+                }
+                decoded.push(v)
+            }
+        } else {
+            return .Err(engine.EngineFault.new("preview_failed", "unexpected pass buffer size for '${bin_name}' (${raw.len()})"))
+        }
+        // The first frame, a cut and a held shot have no previous image.
+        // The draw still has to succeed, but subpixel projection roundoff
+        // must not leak into a plane whose defined displacement is zero.
+        if cinema_pass == "motion" && !motion_pair {
+            for i in 0u64..px { decoded[i] = [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+        }
+        if cinema_pass == "metallic" || cinema_pass == "ao" {
+            let channel = if cinema_pass == "metallic" { 1u64 } else { 2u64 }
+            for i in 0u64..px { decoded[i][0u64] = decoded[i][channel] }
+        }
+        return .Ok(move decoded)
+    }
+    if raw.len() != expected_bytes {
+        return .Err(engine.EngineFault.new("preview_failed", "unexpected sight buffer size (${raw.len()} vs ${expected_bytes})"))
+    }
+    let out = Vec.with_capacity<[f32; 4]>(px)
+    let rv = raw.view_of()
+    for i in 0u64..px {
+        let off = i * 16u64
+        let tag = cinema_read_u32_le(rv, off)
+        let kind_plus_one = cinema_read_u32_le(rv, off + 4u64)
+        let axial = std.f32.from_bits(cinema_read_u32_le(rv, off + 8u64))
+        if cinema_pass == "depth" {
+            let z = if kind_plus_one == 0u32 { far_meters } else { axial }
+            out.push([z, z, z, 1.0f32])
+        } else if cinema_pass == "objectId" {
+            out.push([
+                (tag & 0xffu32).to_f32() / 255.0f32,
+                ((tag >> 8u32) & 0xffu32).to_f32() / 255.0f32,
+                ((tag >> 16u32) & 0xffu32).to_f32() / 255.0f32,
+                1.0f32,
+            ])
+        } else {
+            out.push([
+                (kind_plus_one & 0xffu32).to_f32() / 255.0f32,
+                ((kind_plus_one >> 8u32) & 0xffu32).to_f32() / 255.0f32,
+                ((kind_plus_one >> 16u32) & 0xffu32).to_f32() / 255.0f32,
+                1.0f32,
+            ])
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn cinema_grade_is_non_default(g: std.json.Value) -> bool {
+    if !g.is_object() { return false }
+    if (engine.j_opt_str(g, "curve") ?? "film") != "film" { return true }
+    if std.f64.abs(cj_f64(g, "stops", 0.0)) > 1e-5 { return true }
+    if std.f64.abs(cj_f64(g, "contrast", 1.0) - 1.0) > 1e-5 { return true }
+    if std.f64.abs(cj_f64(g, "saturation", 1.0) - 1.0) > 1e-5 { return true }
+    if std.f64.abs(cj_f64(g, "gamma", 1.0) - 1.0) > 1e-5 { return true }
+    if std.f64.abs(cj_f64(g, "vignette", 0.0)) > 1e-5 { return true }
+    if std.f64.abs(cj_f64(g, "bloom", 0.0)) > 1e-5 { return true }
+    if std.f64.abs(cj_f64(g, "sharpen", 0.0)) > 1e-5 { return true }
+    if std.f64.abs(cj_f64(g, "grain", 0.0)) > 1e-5 { return true }
+    let wb = cj_vec3_f64(g, "whiteBalance", [1.0, 1.0, 1.0])
+    if std.f64.abs(wb[0u64] - 1.0) > 1e-5 || std.f64.abs(wb[1u64] - 1.0) > 1e-5 || std.f64.abs(wb[2u64] - 1.0) > 1e-5 { return true }
+    let lift = cj_vec3_f64(g, "lift", [0.0, 0.0, 0.0])
+    if std.f64.abs(lift[0u64]) > 1e-5 || std.f64.abs(lift[1u64]) > 1e-5 || std.f64.abs(lift[2u64]) > 1e-5 { return true }
+    let gain = cj_vec3_f64(g, "gain", [1.0, 1.0, 1.0])
+    if std.f64.abs(gain[0u64] - 1.0) > 1e-5 || std.f64.abs(gain[1u64] - 1.0) > 1e-5 || std.f64.abs(gain[2u64] - 1.0) > 1e-5 { return true }
+    false
+}
+
+/// The staged project carries authored optics, grade, weather and level.
+/// Per-shutter film lamps and actors go to the renderer at linear precision.
+priv fn cinema_stage_frame_overrides(
+    stage_dir: str,
+    base_scene_id: str,
+    base_game_json: str,
+    base_rain: f64,
+    base_wind: f64,
+    has_recording_inputs: bool,
+    view_v: std.json.Value,
+    mut base_scenes: pe_codec.SortedMap<str>,
+    mut staged_dirty: bool,
+    mut staged_scene_id: str,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let v_level = engine.j_opt_str(view_v, "level") ?? ""
+    let target_scene = if !v_level.is_empty() && v_level != base_scene_id
+        && (std.sys.Fs.exists("${stage_dir}/scenes/${v_level}.scene.json") catch { _ => false }) {
+        v_level.clone()
+    } else {
+        base_scene_id.clone()
+    }
+    let need_level = target_scene != base_scene_id
+    let need_grade = match view_v.get_view("grade") {
+        .Some(gv) => cinema_grade_is_non_default(gv) || (gv.is_object() && base_game_json.contains("\"grade\""))
+        .None => false
+    }
+    let aperture = cj_f64(view_v, "aperture", 5.6)
+    let focus_m = cj_f64(view_v, "focusMeters", 8.0)
+    let need_optics = std.f64.abs(aperture - 5.6) > 1e-3 && aperture >= 0.5 && aperture <= 128.0 && focus_m >= 0.05
+    let near_m = cj_f64(view_v, "nearMeters", 0.1)
+    let far_m = cj_f64(view_v, "farMeters", 1000.0)
+    let need_planes = std.f64.abs(near_m - 0.1) > 1e-3 || std.f64.abs(far_m - 1000.0) > 1e-1
+    let rain = cj_f64(view_v, "rain", base_rain)
+    let wind = cj_f64(view_v, "wind", base_wind)
+    let need_weather = std.f64.abs(rain - base_rain) > 1e-4 || std.f64.abs(wind - base_wind) > 1e-4
+    let need_actors = has_recording_inputs && match view_v.get_view("actors") {
+        .Some(.Object { keys, .. }) => keys.len() > 0u64
+        _ => false
+    }
+
+    if !need_level && !need_grade && !need_optics && !need_planes && !need_weather && !need_actors {
+        if staged_dirty {
+            let _ = try std.sys.Fs.write("${stage_dir}/game.json", std.bytes.of_str(base_game_json))
+            if base_scenes.get_view(staged_scene_id) is .Some(orig_scene) {
+                let _ = try std.sys.Fs.write("${stage_dir}/scenes/${staged_scene_id}.scene.json", std.bytes.of_str(orig_scene.to_owned()))
+            }
+            staged_dirty = false
+            staged_scene_id = base_scene_id.clone()
+        }
+        return .Ok(())
+    }
+
+    // Restore any previously dirtied scene file if switching levels or dropping scene overrides
+    if staged_dirty && (staged_scene_id != target_scene || (!need_grade && !need_optics && !need_planes && !need_actors)) {
+        if base_scenes.get_view(staged_scene_id) is .Some(orig_scene) {
+            let _ = try std.sys.Fs.write("${stage_dir}/scenes/${staged_scene_id}.scene.json", std.bytes.of_str(orig_scene.to_owned()))
+        }
+    }
+
+    // Patch `game.json` if level, weather, or recording-inputs rules-bypass changed
+    if need_level || need_weather || (need_actors && has_recording_inputs) {
+        if engine.parse_json_obj(base_game_json) is .Ok(gv) {
+            let g2 = move gv
+            if need_level {
+                pe_cinema.jset(mut g2, "scene", std.json.Value.Str { value: target_scene.clone() })
+            }
+            if need_actors && has_recording_inputs {
+                pe_cinema.jset(mut g2, "rules", std.json.Value.Str { value: "" })
+            }
+            if need_weather {
+                let e2 = match g2.get_view("environment") {
+                    .Some(env_v) if env_v.is_object() => pe_cinema.jclone(env_v)
+                    _ => pe_cinema.jobj_empty()
+                }
+                if std.f64.abs(rain - base_rain) > 1e-4 {
+                    pe_cinema.jset(mut e2, "rain", std.json.Value.parse("${rain}") catch { _ => std.json.Value.Null })
+                }
+                if std.f64.abs(wind - base_wind) > 1e-4 {
+                    pe_cinema.jset(mut e2, "wind", std.json.Value.parse("${wind}") catch { _ => std.json.Value.Null })
+                }
+                pe_cinema.jset(mut g2, "environment", move e2)
+            }
+            let _ = try std.sys.Fs.write("${stage_dir}/game.json", std.bytes.of_str(std.json.encode<std.json.Value>(g2)))
+        }
+    } else if staged_dirty {
+        let _ = try std.sys.Fs.write("${stage_dir}/game.json", std.bytes.of_str(base_game_json))
+    }
+
+    // Patch `scenes/<target_scene>.scene.json` if camera optics, grade, planes or recorded actors changed
+    if need_grade || need_optics || need_planes || need_actors {
+        let scene_path = "${stage_dir}/scenes/${target_scene}.scene.json"
+        if !base_scenes.contains(target_scene) {
+            let orig_txt = std.sys.Fs.read_text(scene_path) catch { _ => "{\"id\":\"${target_scene}\",\"entities\":[]}" }
+            let _ = base_scenes.insert(target_scene.clone(), orig_txt)
+        }
+        let src_scene = match base_scenes.get_view(target_scene) {
+            .Some(s) => s.to_owned()
+            .None => "{\"id\":\"${target_scene}\",\"entities\":[]}"
+        }
+        if engine.parse_json_obj(src_scene) is .Ok(sv) {
+            let actors_opt = view_v.get_view("actors")
+            let ents_out = Vec.new<std.json.Value>()
+            let cam_patched = false
+            if sv.get_view("entities") is .Some(.List { items }) {
+                for ei in 0u64..items.len() {
+                    let ent = pe_cinema.jclone(items[ei])
+                    let eid = engine.j_opt_str(ent, "id") ?? ""
+                    if need_actors {
+                        if actors_opt is .Some(ao) {
+                            if ao.get_view(eid) is .Some(ap) && ap.is_object() {
+                                if ent.get_view("components") is .Some(comps) && comps.is_object() {
+                                    let tr = match comps.get_view("Transform") {
+                                        .Some(tv) if tv.is_object() => pe_cinema.jclone(tv)
+                                        _ => pe_cinema.jobj_empty()
+                                    }
+                                    if ap.get_view("translation") is .Some(tv) { pe_cinema.jset(mut tr, "translation", pe_cinema.jclone(tv)) }
+                                    if ap.get_view("rotation") is .Some(rv) { pe_cinema.jset(mut tr, "rotation", pe_cinema.jclone(rv)) }
+                                    if ap.get_view("scale") is .Some(sv2) { pe_cinema.jset(mut tr, "scale", pe_cinema.jclone(sv2)) }
+                                    let c2 = pe_cinema.jclone(comps)
+                                    pe_cinema.jset(mut c2, "Transform", move tr)
+                                    pe_cinema.jset(mut ent, "components", move c2)
+                                }
+                            }
+                        }
+                    }
+                    if !cam_patched && (need_grade || need_optics || need_planes) {
+                        if ent.get_view("components") is .Some(comps) && comps.is_object() {
+                            if comps.get_view("Camera") is .Some(cam_v) && cam_v.is_object() {
+                                let cm2 = pe_cinema.jclone(cam_v)
+                                if need_grade {
+                                    if view_v.get_view("grade") is .Some(gv) {
+                                        pe_cinema.jset(mut cm2, "grade", pe_cinema.jclone(gv))
+                                    }
+                                }
+                                if need_optics {
+                                    let opt_txt = "{\"focusMeters\":${focus_m},\"aperture\":${aperture},\"sensorHeightMm\":24.0,\"maxRadiusPx\":10.0,\"blades\":0,\"shutterAngle\":0.0}"
+                                    if engine.parse_json_obj(opt_txt) is .Ok(ov) {
+                                        pe_cinema.jset(mut cm2, "optics", move ov)
+                                    }
+                                }
+                                if need_planes {
+                                    if (try std.json.Value.parse("${near_m}")) is .Ok(nv) { pe_cinema.jset(mut cm2, "nearMeters", move nv) }
+                                    if (try std.json.Value.parse("${far_m}")) is .Ok(fv) { pe_cinema.jset(mut cm2, "farMeters", move fv) }
+                                }
+                                let c2 = pe_cinema.jclone(comps)
+                                pe_cinema.jset(mut c2, "Camera", move cm2)
+                                pe_cinema.jset(mut ent, "components", move c2)
+                                cam_patched = true
+                            }
+                        }
+                    }
+                    ents_out.push(move ent)
+                }
+            }
+            let s2 = move sv
+            pe_cinema.jset(mut s2, "entities", pe_cinema.jlist(move ents_out))
+            let _ = try std.sys.Fs.write(scene_path, std.bytes.of_str(std.json.encode<std.json.Value>(s2)))
+        }
+    }
+    staged_dirty = true
+    staged_scene_id = target_scene
+    .Ok(())
+}
+
+priv fn cinema_build_native_capture_req(
+    stage_dir: str,
+    out_dir: str,
+    out_png: str,
+    width: u32,
+    height: u32,
+    tick: u32,
+    seed: u32,
+    warmup: u32,
+    profile: str,
+    cam_v: std.json.Value,
+    iface_arg: Option<str>,
+    pwe_passes: [str],
+    path_trace_raw: Option<str>,
+    rays: u32, shadows: u32,
+) -> str {
+    let eye = cj_vec3_f64(cam_v, "eye", [0.0, 2.0, 8.0])
+    let target = cj_vec3_f64(cam_v, "target", [0.0, 1.0, 0.0])
+    let fov = cj_f64(cam_v, "fov", 48.0)
+    let sun = cj_vec3_f64(cam_v, "sun", [0.4, 0.8, 0.4])
+    let strength = cj_f64(cam_v, "strength", cj_f64(cam_v, "sunStrength", 2.0))
+    let exposure = cj_f64(cam_v, "exposure", 1.0)
+    let fog = cj_f64(cam_v, "fog", 0.0)
+
+    let jb = engine.JsonOut.with_capacity(768u64)
+    jb.push_raw("{\"op\":\"capture\",\"project\":")
+    jb.push_str(stage_dir)
+    jb.push_raw(",\"outDir\":")
+    jb.push_str(out_dir)
+    jb.push_raw(",\"outputPng\":")
+    jb.push_str(out_png)
+    jb.push_raw(",\"width\":")
+    jb.push_u64(width.to_u64())
+    jb.push_raw(",\"height\":")
+    jb.push_u64(height.to_u64())
+    jb.push_raw(",\"tick\":")
+    jb.push_u64(tick.to_u64())
+    jb.push_raw(",\"seed\":")
+    jb.push_u64(seed.to_u64())
+    jb.push_raw(",\"warmup\":")
+    jb.push_u64(warmup.to_u64())
+    jb.push_raw(",\"frames\":1,\"jitter\":false,\"filmLinear\":true,\"shadows\":")
+    jb.push_u64(shadows.to_u64())
+    jb.push_raw(",\"rays\":")
+    jb.push_u64(rays.to_u64())
+    jb.push_raw(",\"profile\":")
+    jb.push_str(profile)
+    jb.push_raw(",\"camera\":{\"eye\":")
+    cinema_push_f64_3(mut jb, eye)
+    jb.push_raw(",\"target\":")
+    cinema_push_f64_3(mut jb, target)
+    jb.push_raw(",\"fov\":")
+    jb.push_f64(fov)
+    jb.push_raw(",\"sun\":")
+    cinema_push_f64_3(mut jb, sun)
+    jb.push_raw(",\"strength\":")
+    jb.push_f64(strength)
+    jb.push_raw(",\"exposure\":")
+    jb.push_f64(exposure)
+    jb.push_raw(",\"fog\":")
+    jb.push_f64(fog)
+    // Keep the sub-tick camera and film optics together. A shutter can have
+    // several different poses within one simulation tick.
+    for name in ["alpha", "seconds", "up", "roll", "referenceAspect", "nearMeters", "farMeters", "probeTarget", "filmLights",
+                 "filmUp", "filmClip", "filmShift", "filmActors", "filmParams", "rain", "wind", "gains", "filmPrevious"] {
+        if cam_v.get_view(name) is .Some(value) && !(value is .Null) {
+            jb.push_byte(44u8)
+            jb.push_str(name)
+            jb.push_byte(58u8)
+            jb.push_raw(value.encode())
+        }
+    }
+    jb.push_byte(125u8)
+    if iface_arg is .Some(im) {
+        jb.push_raw(",\"interface\":")
+        jb.push_str(im)
+    }
+    if !pwe_passes.is_empty() {
+        jb.push_raw(",\"passes\":")
+        jb.push_str_list(pwe_passes)
+    }
+    if path_trace_raw is .Some(pt) {
+        jb.push_raw(",\"pathTrace\":")
+        jb.push_raw(pt)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}

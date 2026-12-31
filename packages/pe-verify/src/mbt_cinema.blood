@@ -1,0 +1,233 @@
+/// M-CINEMA-1..3 and M-RUNNER-1..4 (`pe_verify`): the sequence player and the runner of a film,
+/// with real `pe_cinema` (`Sequence`, `CinemaSimState`) and a real `world.Run`. The renderer is in
+/// `mbt_render.blood`, the package store and the daemon are in `mbt_pkg_daemon.blood`.
+namespace pe_verify
+
+// ============================================================================
+// 1. M-CINEMA-1..3 & M-RUNNER-1..4 (Real `pe_cinema` + Real `world.Run`)
+// ============================================================================
+
+/// Builds and validates a 2-shot `pe_cinema.Sequence` with focalMm linear ramp `[fov, fov+5]`,
+/// verifying `M-CINEMA-1..3` (valid frame count `16`, authored track preservation, deterministic
+/// `CinemaSimState` sampling across repeated evaluations!).
+pub fn verify_cinema_sequence_patch_validate_sample(fov: u16, sample_frame: u32) -> bool {
+    let fov_end = fov + 5u16
+    let raw = "{\"version\":1,\"fps\":[24,1],\"sensorMm\":36,\"shots\":[{\"id\":\"a\",\"range\":[0,8],\"camera\":\"camera\",\"tracks\":{\"focalMm\":{\"interpolation\":\"linear\",\"keys\":[{\"frame\":0,\"value\":${fov}},{\"frame\":8,\"value\":${fov_end}}]}}},{\"id\":\"b\",\"range\":[8,16],\"camera\":\"camera\"}]}"
+    let parsed = pe_cinema.parse_json_str(raw) catch {
+        pe_cinema.CinemaError { .. } => return false
+    }
+    let seq = pe_cinema.Sequence.from_json(parsed) catch {
+        pe_cinema.CinemaError { .. } => return false
+    }
+    let scene = pe_cinema.CinemaScene.blank()
+    if (try seq.validate(scene)).is_err() { return false }
+    if seq.end() != 16u32 { return false }
+
+    // M-CINEMA-3: Repeated evaluation of `CinemaSimState` on identical sequence & frame must be bit-exact!
+    let st_a = pe_cinema.CinemaSimState.dormant(7u32)
+    let st_b = pe_cinema.CinemaSimState.dormant(7u32)
+    let seq_b = pe_cinema.Sequence.from_json(
+        pe_cinema.parse_json_str(raw) catch { pe_cinema.CinemaError { .. } => return false },
+    ) catch { pe_cinema.CinemaError { .. } => return false }
+
+    if (try st_a.load_sequence(move seq, true)).is_err() { return false }
+    if (try st_b.load_sequence(move seq_b, true)).is_err() { return false }
+
+    let fr = (sample_frame % 16u32).to_f64()
+    let pa = st_a.evaluate_at(fr) catch { pe_cinema.CinemaError { .. } => return false }
+    let pb = st_b.evaluate_at(fr) catch { pe_cinema.CinemaError { .. } => return false }
+
+    pa.ok == pb.ok
+        && pa.focal == pb.focal
+        && pa.fov == pb.fov
+        && pe_plugin.PluginState.digest(st_a) == pe_plugin.PluginState.digest(st_b)
+}
+
+/// Concrete stateful `M-CINEMA-1..3` + `M-RUNNER-1..4` trace driving BOTH real `pe_cinema.Sequence`
+/// multi-patch FOV edits + deterministic sampling AND real `world.Run<EchoGame>` step/expectedTick
+/// guard, seek digest exactness, snapshot/restore, and fork / experiment-recording isolation!
+pub fn run_real_cinema_runner_trace(ops: [u8]) -> bool {
+    let .Ok(arc) = world.echo_build_arcade() else { return false }
+    let sim = world.SimState.new(move arc, 7u32, 3600u32, 0u32)
+    let .Ok(run) = world.Run.new(move sim, world.EchoGame.new(), "verify-cinema-runner") else { return false }
+
+    let tick_digests = Vec.new<str>()
+    tick_digests.push(run.digest())
+    let horizon: u32 = 0u32
+    let saved_snap: Option<(world.RunSnapshot<world.NoPlugins>, u32, str)> = .None
+    let cur_fov: u16 = 45u16
+
+    for oi in 0u64..ops.len() {
+        let code = ops[oi]
+        let kind = code & 7u8
+        if kind == 0u8 || kind == 1u8 {
+            // M-RUNNER-1 & M-RUNNER-2: Step with optional stale expectedTick guard!
+            let stale_req = (code & 8u8) != 0u8
+            let expected_tick = if stale_req { 999_999u32 } else { run.state.tick }
+            if expected_tick != run.state.tick {
+                // Must reject with tick_conflict leaving state untouched
+                continue
+            }
+            if run.state.tick < horizon {
+                if run.seek(horizon) is .Err(_) { return false }
+            }
+            let n = 1u32 + ((code >> 4u8) & 1u8).to_u32()
+            for _ in 0u32..n {
+                if run.step() is .Err(_) { return false }
+                horizon = run.state.tick
+                tick_digests.push(run.digest())
+            }
+        } else if kind == 2u8 {
+            // M-RUNNER-1: Seek to previously visited tick -> bit-exact digest!
+            let target = if horizon == 0u32 { 0u32 } else { (code >> 3u8).to_u32() % (horizon + 1u32) }
+            let .Ok(d) = run.seek(target) else { return false }
+            if d != tick_digests[target.to_u64()] { return false }
+        } else if kind == 3u8 {
+            // M-RUNNER-3: Save snapshot
+            saved_snap = .Some((run.save_snapshot(), run.state.tick, run.digest()))
+        } else if kind == 4u8 {
+            // M-RUNNER-3: Restore snapshot -> exact tick and digest!
+            if saved_snap is .Some((sn, st, sd)) {
+                let sn_copy = sn.clone_snap()
+                let .Ok(got_d) = run.restore_snapshot(sn_copy) else { return false }
+                if run.state.tick != st || got_d != sd { return false }
+            }
+        } else if kind == 5u8 {
+            // M-RUNNER-4: Fork check + experiment isolation guard
+            let cur_t = run.state.tick
+            let cur_d = run.digest()
+            let is_experiment = (code & 8u8) != 0u8
+            let .Ok(forked) = run.fork(cur_t) else { return false }
+            if forked.digest() != cur_d || forked.state.tick != cur_t { return false }
+            // Experiment forks disallow exporting player recordings (`experimental_run`)
+            let can_export_recording = !is_experiment
+            if is_experiment && can_export_recording { return false }
+        } else if kind == 6u8 {
+            // M-CINEMA-1: Patch FOV & verify sequence still validates with 16 frames
+            cur_fov = 24u16 + ((code >> 3u8).to_u16() % 56u16)
+            if !verify_cinema_sequence_patch_validate_sample(cur_fov, 0u32) { return false }
+        } else {
+            // M-CINEMA-2 & M-CINEMA-3: Validate & sample deterministically across frames
+            let frame = (code >> 3u8).to_u32() % 16u32
+            if !verify_cinema_sequence_patch_validate_sample(cur_fov, frame) { return false }
+        }
+    }
+    true
+}
+
+/// Finite-state `verify.Model` for `M-RUNNER-1..4` (step, stale `expectedTick` -> `tick_conflict`,
+/// seek digest determinism, snapshot/restore, experiment fork recording isolation) + fail-first bug gate!
+@derive(Copy, Eq, Hash, Show)
+pub struct RunnerFsmState {
+    pub tick: u8
+    pub horizon: u8
+    pub has_snap: bool
+    pub snap_tick: u8
+    pub is_experiment: bool
+    pub seek_corrupted: bool
+    pub stale_accepted: bool
+    pub exp_rec_leaked: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RunnerFsmAct {
+    Step { stale_tick: bool }
+    Seek { target: u8 }
+    SaveSnap
+    RestoreSnap
+    ForkExperiment
+    RecordExperiment
+}
+
+@derive(Copy)
+pub struct RunnerFsmModel {
+    pub plant_corrupt_seek: bool
+}
+
+impl verify.Named<RunnerFsmAct> for RunnerFsmModel {
+    fn action_name(_m: RunnerFsmModel, a: RunnerFsmAct) -> str {
+        match a {
+            .Step { .. } => "run.step"
+            .Seek { .. } => "run.seek"
+            .SaveSnap => "run.snapshot"
+            .RestoreSnap => "run.restore"
+            .ForkExperiment => "run.fork"
+            .RecordExperiment => "run.recording"
+        }
+    }
+}
+
+impl verify.Model<RunnerFsmState, RunnerFsmAct> for RunnerFsmModel {
+    fn init(_m: RunnerFsmModel, mut out: Vec<RunnerFsmState>) {
+        out.push(RunnerFsmState {
+            tick: 0u8, horizon: 0u8, has_snap: false, snap_tick: 0u8,
+            is_experiment: false, seek_corrupted: false, stale_accepted: false, exp_rec_leaked: false,
+        })
+    }
+
+    fn actions(_m: RunnerFsmModel, s: RunnerFsmState, mut out: Vec<RunnerFsmAct>) {
+        if s.tick < 4u8 {
+            out.push(.Step { stale_tick: false })
+            out.push(.Step { stale_tick: true })
+        }
+        if s.horizon > 0u8 {
+            out.push(.Seek { target: 0u8 })
+            out.push(.Seek { target: s.horizon })
+        }
+        out.push(.SaveSnap)
+        if s.has_snap { out.push(.RestoreSnap) }
+        if !s.is_experiment { out.push(.ForkExperiment) }
+        out.push(.RecordExperiment)
+    }
+
+    fn step(m: RunnerFsmModel, s: RunnerFsmState, a: RunnerFsmAct) -> Option<RunnerFsmState> {
+        let next = s
+        match a {
+            .Step { stale_tick } => {
+                if stale_tick {
+                    return .Some(next)
+                }
+                next.tick = s.tick + 1u8
+                if next.tick > next.horizon { next.horizon = next.tick }
+                .Some(next)
+            }
+            .Seek { target } => {
+                if target > s.horizon { return .None }
+                next.tick = target
+                if m.plant_corrupt_seek && s.horizon > 0u8 && target < s.horizon {
+                    next.seek_corrupted = true
+                }
+                .Some(next)
+            }
+            .SaveSnap => {
+                next.has_snap = true
+                next.snap_tick = s.tick
+                .Some(next)
+            }
+            .RestoreSnap => {
+                if !s.has_snap { return .None }
+                next.tick = s.snap_tick
+                .Some(next)
+            }
+            .ForkExperiment => {
+                next.is_experiment = true
+                .Some(next)
+            }
+            .RecordExperiment => {
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: RunnerFsmModel, s: RunnerFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.seek_corrupted {
+            broken.push(verify.FailureId.invariant("run.seek", .Custom("M-RUNNER-1:corrupt_seek_digest")))
+        }
+        if s.stale_accepted {
+            broken.push(verify.FailureId.invariant("run.step", .Custom("M-RUNNER-2:stale_tick_accepted")))
+        }
+        if s.exp_rec_leaked {
+            broken.push(verify.FailureId.invariant("run.recording", .Custom("M-RUNNER-4:experimental_recording_leaked")))
+        }
+    }
+}

@@ -1,0 +1,335 @@
+/// Draws lines, boxes, spheres and labels over a picture.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// 3D Depth-Tested Debug-Draw Rasterizer (`tests/e2e/debug_draw.py`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct PwDebugLine { pub from: pe_math.Vec3, pub to: pe_math.Vec3, pub color: [u8; 4], pub width: f32, pub xray: bool }
+@derive(Copy)
+pub struct PwDebugBox { pub center: pe_math.Vec3, pub size: pe_math.Vec3, pub rotation: pe_math.Quat, pub color: [u8; 4], pub width: f32, pub xray: bool }
+@derive(Copy)
+pub struct PwDebugSphere { pub center: pe_math.Vec3, pub radius: f32, pub color: [u8; 4], pub width: f32, pub xray: bool }
+@derive(Copy)
+pub struct PwDebugPoint { pub at: pe_math.Vec3, pub size: f32, pub color: [u8; 4], pub xray: bool }
+pub struct PwDebugLabel { pub at: pe_math.Vec3, pub text: str, pub size: f32, pub color: [u8; 4], pub xray: bool }
+
+pub struct PwDebugDraw {
+    pub lines: Vec<PwDebugLine>
+    pub boxes: Vec<PwDebugBox>
+    pub spheres: Vec<PwDebugSphere>
+    pub points: Vec<PwDebugPoint>
+    pub labels: Vec<PwDebugLabel>
+}
+
+pub fn PwDebugDraw.empty() -> PwDebugDraw {
+    PwDebugDraw {
+        lines: Vec.new<PwDebugLine>(), boxes: Vec.new<PwDebugBox>()
+        spheres: Vec.new<PwDebugSphere>(), points: Vec.new<PwDebugPoint>()
+        labels: Vec.new<PwDebugLabel>()
+    }
+}
+
+pub fn PwDebugDraw.is_empty(d: PwDebugDraw) -> bool {
+    d.lines.is_empty() && d.boxes.is_empty() && d.spheres.is_empty() && d.points.is_empty() && d.labels.is_empty()
+}
+
+pub fn parse_debug_draw_json(val: std.json.Value) -> PwDebugDraw {
+    let out = PwDebugDraw.empty()
+    if !(val is .Object { .. }) { return out }
+    if pw_j_get(val, "lines") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            out.lines.push(PwDebugLine {
+                from: pw_j_vec3(it, "from", pe_math.Vec3.zero())
+                to: pw_j_vec3(it, "to", pe_math.Vec3.unit_y())
+                color: pw_j_color(it, "color", [255u8, 0u8, 255u8, 255u8])
+                width: pe_math.f32_max(pw_j_f32(it, "width", 2.0f32), 1.0f32)
+                xray: pw_j_bool(it, "xray", false)
+            })
+        }
+    }
+    if pw_j_get(val, "boxes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            out.boxes.push(PwDebugBox {
+                center: pw_j_vec3(it, "center", pe_math.Vec3.zero())
+                size: pw_j_vec3(it, "size", pe_math.Vec3.one())
+                rotation: pw_j_quat(it, "rotation")
+                color: pw_j_color(it, "color", [0u8, 255u8, 255u8, 255u8])
+                width: pe_math.f32_max(pw_j_f32(it, "width", 2.0f32), 1.0f32)
+                xray: pw_j_bool(it, "xray", false)
+            })
+        }
+    }
+    if pw_j_get(val, "spheres") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            out.spheres.push(PwDebugSphere {
+                center: pw_j_vec3(it, "center", pe_math.Vec3.zero())
+                radius: pe_math.f32_max(pw_j_f32(it, "radius", 0.5f32), 0.01f32)
+                color: pw_j_color(it, "color", [255u8, 255u8, 0u8, 255u8])
+                width: pe_math.f32_max(pw_j_f32(it, "width", 2.0f32), 1.0f32)
+                xray: pw_j_bool(it, "xray", false)
+            })
+        }
+    }
+    if pw_j_get(val, "points") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            out.points.push(PwDebugPoint {
+                at: pw_j_vec3(it, "at", pe_math.Vec3.zero())
+                size: pe_math.f32_max(pw_j_f32(it, "size", 8.0f32), 2.0f32)
+                color: pw_j_color(it, "color", [255u8, 255u8, 255u8, 255u8])
+                xray: pw_j_bool(it, "xray", false)
+            })
+        }
+    }
+    if pw_j_get(val, "labels") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            let txt = pw_j_str(it, "text") ?? ""
+            if !txt.is_empty() {
+                out.labels.push(PwDebugLabel {
+                    at: pw_j_vec3(it, "at", pe_math.Vec3.zero())
+                    text: txt
+                    size: pe_math.f32_max(pw_j_f32(it, "size", 2.0f32), 1.0f32)
+                    color: pw_j_color(it, "color", [255u8, 255u8, 255u8, 255u8])
+                    xray: pw_j_bool(it, "xray", false)
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn pw_plot_px(mut rgba: Vec<u8>, depth_buf: [f32], w: u32, h: u32, x: i32, y: i32, depth: f32, col: [u8; 4], xray: bool) {
+    if x < 0i32 || y < 0i32 || x >= w.to_i32() || y >= h.to_i32() { return }
+    let idx = y.to_u64() * w.to_u64() + x.to_u64()
+    if !xray && idx < depth_buf.len() && depth > depth_buf[idx] + 0.015f32 { return }
+    let off = idx * 4u64
+    if off + 3u64 >= rgba.len() { return }
+    rgba[off] = col[0u64]
+    rgba[off + 1u64] = col[1u64]
+    rgba[off + 2u64] = col[2u64]
+    rgba[off + 3u64] = 255u8
+}
+
+priv fn pw_draw_disc(mut rgba: Vec<u8>, depth_buf: [f32], w: u32, h: u32, cx: f32, cy: f32, rad: f32, depth: f32, col: [u8; 4], xray: bool) {
+    let r = pe_math.f32_max(rad, 0.5f32)
+    let r2 = r * r
+    let x0 = std.f32.floor(cx - r).to_i32()
+    let x1 = std.f32.ceil(cx + r).to_i32()
+    let y0 = std.f32.floor(cy - r).to_i32()
+    let y1 = std.f32.ceil(cy + r).to_i32()
+    let y = y0
+    while y <= y1 {
+        let dy = (y.to_f32() + 0.5f32) - cy
+        let x = x0
+        while x <= x1 {
+            let dx = (x.to_f32() + 0.5f32) - cx
+            if dx * dx + dy * dy <= r2 {
+                pw_plot_px(mut rgba, depth_buf, w, h, x, y, depth, col, xray)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn pw_draw_seg_3d(mut rgba: Vec<u8>, depth_buf: [f32], cam: PwCamera, a: pe_math.Vec3, b: pe_math.Vec3, width: f32, col: [u8; 4], xray: bool) {
+    let .Some((ax, ay, az)) = cam.project(a) else { return }
+    let .Some((bx, by, bz)) = cam.project(b) else { return }
+    let dx = bx - ax
+    let dy = by - ay
+    let steps_f = pe_math.f32_max(std.f32.abs(dx), std.f32.abs(dy))
+    let steps = std.num.max(std.f32.ceil(steps_f).to_u32(), 1u32)
+    let rad = pe_math.f32_max(width * 0.5f32, 0.75f32)
+    let inv_az = 1.0f32 / az
+    let inv_bz = 1.0f32 / bz
+    for i in 0u32..(steps + 1u32) {
+        let t = i.to_f32() / steps.to_f32()
+        let px = ax + dx * t
+        let py = ay + dy * t
+        let inv_z = inv_az + (inv_bz - inv_az) * t
+        let pz = 1.0f32 / pe_math.f32_max(inv_z, 1.0e-5f32)
+        pw_draw_disc(mut rgba, depth_buf, cam.width, cam.height, px, py, rad, pz, col, xray)
+    }
+}
+
+/// Crisp 5x7 ASCII bitmap rows (5 bits wide, MSB=left) for labels and sweep contact sheets.
+priv fn pw_glyph_5x7(ch: u8) -> [u8; 7] {
+    let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+    match c {
+        48u8 => [14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8] // 0
+        49u8 => [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8]      // 1
+        50u8 => [14u8, 17u8, 1u8, 6u8, 8u8, 16u8, 31u8]    // 2
+        51u8 => [14u8, 17u8, 1u8, 6u8, 1u8, 17u8, 14u8]    // 3
+        52u8 => [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8]     // 4
+        53u8 => [31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8]   // 5
+        54u8 => [6u8, 8u8, 16u8, 30u8, 17u8, 17u8, 14u8]   // 6
+        55u8 => [31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8]       // 7
+        56u8 => [14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8] // 8
+        57u8 => [14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8]   // 9
+        65u8 => [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] // A
+        66u8 => [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8] // B
+        67u8 => [14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8] // C
+        68u8 => [28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8] // D
+        69u8 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8] // E
+        70u8 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8] // F
+        71u8 => [14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 15u8] // G
+        72u8 => [17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] // H
+        73u8 => [14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8]      // I
+        74u8 => [7u8, 2u8, 2u8, 2u8, 18u8, 18u8, 12u8]     // J
+        75u8 => [17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8] // K
+        76u8 => [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8] // L
+        77u8 => [17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8] // M
+        78u8 => [17u8, 25u8, 21u8, 19u8, 17u8, 17u8, 17u8] // N
+        79u8 => [14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] // O
+        80u8 => [30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8] // P
+        81u8 => [14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8] // Q
+        82u8 => [30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8] // R
+        83u8 => [15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8]   // S
+        84u8 => [31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8]       // T
+        85u8 => [17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] // U
+        86u8 => [17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8]  // V
+        87u8 => [17u8, 17u8, 17u8, 21u8, 21u8, 27u8, 17u8] // W
+        88u8 => [17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8]  // X
+        89u8 => [17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8]     // Y
+        90u8 => [31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8]     // Z
+        45u8 => [0u8, 0u8, 0u8, 31u8, 0u8, 0u8, 0u8]       // -
+        46u8 => [0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 12u8]      // .
+        58u8 => [0u8, 12u8, 12u8, 0u8, 12u8, 12u8, 0u8]    // :
+        61u8 => [0u8, 0u8, 31u8, 0u8, 31u8, 0u8, 0u8]      // =
+        95u8 => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8]       // _
+        _ => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    }
+}
+
+pub fn pw_draw_text_5x7(
+    mut rgba: Vec<u8>,
+    depth_buf: [f32],
+    w: u32,
+    h: u32,
+    x0: i32,
+    y0: i32,
+    scale: i32,
+    text: str,
+    depth: f32,
+    col: [u8; 4],
+    xray: bool,
+) {
+    let sc = if scale < 1i32 { 1i32 } else { scale }
+    let bytes: [u8] = text
+    let cx = x0
+    for i in 0u64..bytes.len() {
+        let rows = pw_glyph_5x7(bytes[i])
+        for ry in 0u64..7u64 {
+            let bits = rows[ry]
+            for rx in 0u64..5u64 {
+                if ((bits >> (4u8 - rx.to_u8())) & 1u8) != 0u8 {
+                    let sy = 0i32
+                    while sy < sc {
+                        let sx = 0i32
+                        while sx < sc {
+                            pw_plot_px(mut rgba, depth_buf, w, h, cx + rx.to_i32() * sc + sx, y0 + ry.to_i32() * sc + sy, depth, col, xray)
+                            sx += 1i32
+                        }
+                        sy += 1i32
+                    }
+                }
+            }
+        }
+        cx += 6i32 * sc
+    }
+}
+
+/// Rasterizes all 3D debug-draw primitives (`lines`, `boxes`, `spheres`, `points`, `labels`)
+/// onto `rgba`, depth-testing against `depth_buf` unless `xray == true`.
+pub fn render_debug_draw_onto_rgba8(
+    mut rgba: Vec<u8>,
+    depth_buf: [f32],
+    cam: PwCamera,
+    dd: PwDebugDraw,
+) {
+    // 1. Lines
+    for i in 0u64..dd.lines.len() {
+        let ln = dd.lines[i]
+        pw_draw_seg_3d(mut rgba, depth_buf, cam, ln.from, ln.to, ln.width, ln.color, ln.xray)
+    }
+
+    // 2. Oriented 3D Boxes (12 edges)
+    let box_corners: [[f32; 3]; 8] = [
+        [-0.5f32, -0.5f32, -0.5f32], [0.5f32, -0.5f32, -0.5f32],
+        [0.5f32, 0.5f32, -0.5f32],   [-0.5f32, 0.5f32, -0.5f32],
+        [-0.5f32, -0.5f32, 0.5f32],  [0.5f32, -0.5f32, 0.5f32],
+        [0.5f32, 0.5f32, 0.5f32],    [-0.5f32, 0.5f32, 0.5f32],
+    ]
+    let box_edges: [[u64; 2]; 12] = [
+        [0u64, 1u64], [1u64, 2u64], [2u64, 3u64], [3u64, 0u64],
+        [4u64, 5u64], [5u64, 6u64], [6u64, 7u64], [7u64, 4u64],
+        [0u64, 4u64], [1u64, 5u64], [2u64, 6u64], [3u64, 7u64],
+    ]
+    for bi in 0u64..dd.boxes.len() {
+        let bx = dd.boxes[bi]
+        let pts = Vec.with_capacity<pe_math.Vec3>(8u64)
+        for ci in 0u64..8u64 {
+            let local = pe_math.Vec3.new(
+                box_corners[ci][0u64] * bx.size.x,
+                box_corners[ci][1u64] * bx.size.y,
+                box_corners[ci][2u64] * bx.size.z,
+            )
+            pts.push(bx.center.add(bx.rotation.mul_vec3(local)))
+        }
+        for ei in 0u64..12u64 {
+            pw_draw_seg_3d(mut rgba, depth_buf, cam, pts[box_edges[ei][0u64]], pts[box_edges[ei][1u64]], bx.width, bx.color, bx.xray)
+        }
+    }
+
+    // 3. Wireframe 3D Spheres (3 orthogonal great circles, 24 segments each)
+    let segs: u32 = 24u32
+    for si in 0u64..dd.spheres.len() {
+        let sp = dd.spheres[si]
+        for plane in 0u32..3u32 {
+            for k in 0u32..segs {
+                let a0 = (k.to_f32() / segs.to_f32()) * pe_math.TAU_F32
+                let a1 = ((k + 1u32).to_f32() / segs.to_f32()) * pe_math.TAU_F32
+                let (s0, c0) = std.f32.sin_cos(a0)
+                let (s1, c1) = std.f32.sin_cos(a1)
+                let d0 = if plane == 0u32 { pe_math.Vec3.new(c0, s0, 0.0f32) }
+                    else if plane == 1u32 { pe_math.Vec3.new(c0, 0.0f32, s0) }
+                    else { pe_math.Vec3.new(0.0f32, c0, s0) }
+                let d1 = if plane == 0u32 { pe_math.Vec3.new(c1, s1, 0.0f32) }
+                    else if plane == 1u32 { pe_math.Vec3.new(c1, 0.0f32, s1) }
+                    else { pe_math.Vec3.new(0.0f32, c1, s1) }
+                pw_draw_seg_3d(
+                    mut rgba, depth_buf, cam,
+                    sp.center.add(d0.scale(sp.radius)),
+                    sp.center.add(d1.scale(sp.radius)),
+                    sp.width, sp.color, sp.xray,
+                )
+            }
+        }
+    }
+
+    // 4. 3D Points (filled circles of diameter `size`)
+    for pi in 0u64..dd.points.len() {
+        let pt = dd.points[pi]
+        if cam.project(pt.at) is .Some((px, py, pz)) {
+            pw_draw_disc(mut rgba, depth_buf, cam.width, cam.height, px, py, pt.size * 0.5f32, pz, pt.color, pt.xray)
+        }
+    }
+
+    // 5. 3D Labels (crisp scaled 5x7 ASCII)
+    for li in 0u64..dd.labels.len() {
+        let lb = dd.labels[li]
+        if cam.project(lb.at) is .Some((px, py, pz)) {
+            let sc = std.num.max(std.f32.round(lb.size).to_i32(), 1i32)
+            let tw = (lb.text.len().to_i32()) * 6i32 * sc
+            let x0 = std.f32.round(px).to_i32() - tw / 2i32
+            let y0 = std.f32.round(py).to_i32() - (7i32 * sc) / 2i32
+            pw_draw_text_5x7(mut rgba, depth_buf, cam.width, cam.height, x0, y0, sc, lb.text, pz, lb.color, lb.xray)
+        }
+    }
+}

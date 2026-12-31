@@ -1,0 +1,491 @@
+/// Actions, haptics, glyphs and key bindings of the devices.
+namespace pe_player_desktop
+
+/// The controls for the ticks of this frame, see `PlayerInput.offer`.
+/// When `step_enhanced` is false, callers pump `step_enhanced_from_offer` once per committed simulation tick.
+pub fn DeviceInput.offer(mut d: DeviceInput, playing: bool, menu: bool, locked: bool, step_enhanced: bool = true) -> world.InputOffer {
+    let offer = d.input.offer(world.InputMoment { playing, menu, focused: d.focused, locked })
+    if playing && !menu && d.focused {
+        let snap = pe_codec.SortedMap.new<f64>()
+        for i in 0u64..offer.held.len() {
+            if offer.held.key_at(i) is .Some(k) {
+                let v = offer.held.get_cloned(k) ?? 0.0
+                if std.f64.abs(v) >= 0.0005f64 {
+                    let _ = snap.insert(k.to_owned(), v)
+                }
+            }
+        }
+        d.last_levels = move snap
+        if step_enhanced && d.enhanced is .Some(_) {
+            let next_tick = d.enhanced_tick + 1u32
+            let _ = d.step_enhanced_from_offer(offer, next_tick, true)
+        }
+    }
+    offer
+}
+
+/// Binds authored `game.json` `"inputContexts"` directly from a loaded `world.Project`.
+pub fn DeviceInput.bind_project_enhanced_contexts(mut d: DeviceInput, project: world.Project) -> bool {
+    d.bind_enhanced_contexts(project.game.input_contexts.view_of())
+    !project.game.input_contexts.is_empty()
+}
+
+/// Binds authored `game.json` `"inputContexts"` onto this desktop input pump (`0` allocs when empty).
+pub fn DeviceInput.bind_enhanced_contexts(mut d: DeviceInput, specs: [world.InputContextSpec]) {
+    if specs.is_empty() {
+        d.enhanced = .None
+        d.enhanced_tick = 0u32
+        return
+    }
+    let seats_n = std.num.clamp(d.input.plan.players, 1u32, world.LOCAL_SEATS)
+    d.enhanced = .Some(world.input_contexts_to_seats(specs, seats_n))
+    d.enhanced_tick = 0u32
+}
+
+/// Feeds a physical `world.InputOffer` through `world.ControlsState.step_enhanced_seats`.
+/// No-op returning `false` when `d.enhanced` is `.None`.
+pub fn DeviceInput.step_enhanced_from_offer(mut d: DeviceInput, offer: world.InputOffer, tick: u32, first: bool = true) -> bool {
+    let .Some(seats) = d.enhanced.take() else { return false }
+    let controls = world.ControlsState.default()
+    let _ = controls.apply_full(offer.text(first))
+    let eff_tick = if tick > 0u32 { tick } else { d.enhanced_tick + 1u32 }
+    controls.step_enhanced_seats(mut seats, eff_tick)
+    d.enhanced_tick = eff_tick
+    d.enhanced = .Some(move seats)
+    true
+}
+
+/// Feeds an explicit control JSON frame (e.g. from scripted tests or replays) into `d.enhanced`.
+pub fn DeviceInput.step_enhanced_json(mut d: DeviceInput, input_json: str, tick: u32) -> Result<bool, str> {
+    let .Some(seats) = d.enhanced.take() else { return .Ok(false) }
+    let controls = world.ControlsState.default()
+    let res = controls.apply_full(input_json)
+    if res is .Err(why) {
+        d.enhanced = .Some(move seats)
+        return .Err(why)
+    }
+    let eff_tick = if tick > 0u32 { tick } else { d.enhanced_tick + 1u32 }
+    controls.step_enhanced_seats(mut seats, eff_tick)
+    d.enhanced_tick = eff_tick
+    d.enhanced = .Some(move seats)
+    .Ok(true)
+}
+
+/// Queries the latest Enhanced Input action value for `seat` on the desktop input pump.
+pub fn DeviceInput.action_value(d: DeviceInput, seat: u32, action_name: str) -> world.InputValue {
+    let .Some(seats) = d.enhanced else { return .Digital(false) }
+    match seats.get(seat) {
+        .Some(st) => st.value(action_name)
+        .None => .Digital(false)
+    }
+}
+
+/// Returns true iff Enhanced Input `action_name` fired `.Triggered` on the latest desktop tick.
+pub fn DeviceInput.action_triggered(d: DeviceInput, seat: u32, action_name: str) -> bool {
+    let .Some(seats) = d.enhanced else { return false }
+    match seats.get(seat) {
+        .Some(st) => st.triggered(action_name)
+        .None => false
+    }
+}
+
+test "w12_desktop_device_input_pumps_enhanced_input_seats" {
+    let ctx_json = r#"[{"id":"play","priority":0,"autoEnable":true,"actions":[{"name":"jump","valueKind":"digital","triggers":["pressed"]}],"mappings":[{"action":"jump","source":"jump"}]}]"#
+    let parsed = std.json.Value.parse(ctx_json) catch { _ => { assert false; return } }
+    let issues = Vec.new<world.Issue>()
+    let specs = world.read_input_contexts(parsed, "inputContexts", mut issues)
+    assert issues.is_empty() && specs.len() == 1u64
+
+    let plan = world.ControlPlan.none()
+    let chord = match world.Chord.parse("Space") { .Some(c) => move c, .None => { assert false; return } }
+    plan.bindings.push(world.Binding {
+        id: "jump", backwards: false, supplied_sign: .None, supplied_ref: .None,
+        label: "Jump", is_action: true, touch: false, keys: [move chord], mouse: .None, button: .None, stick: .None,
+    })
+    let dev = DeviceInput.new(move plan, true)
+    assert dev.enhanced is .None
+    dev.bind_enhanced_contexts(specs.view_of())
+    assert dev.enhanced is .Some(_)
+
+    dev.input.key_down("Space", world.Modifiers.none())
+    let _ = dev.offer(true, false, false)
+    assert dev.action_triggered(0u32, "jump")
+    assert dev.action_value(0u32, "jump").as_bool()
+
+    // Holding Space on the next tick does NOT re-trigger `.Pressed`!
+    let _ = dev.offer(true, false, false)
+    assert !dev.action_triggered(0u32, "jump")
+}
+
+/// Delivers one freshly emitted game rumble cue to matching local seat controllers, updating
+/// `d.haptics` (`delivered`, `muted`, `last.{seat,strong,weak,ticks,reached}`) and `d.pad_played`
+/// 1:1 with `origin/main:crates/render/src/input/{haptics,pads}.rs`.
+pub fn DeviceInput.deliver_haptic_cue(
+    mut d: DeviceInput,
+    tick: u32,
+    seat: Option<u32>,
+    strong: f64,
+    weak: f64,
+    ticks: u32,
+    live: bool,
+    hand: str = "",
+) -> u32 needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !live || !d.haptics.enabled || !d.rumble_enabled || d.rumble_scale <= 0.0f32 {
+        d.haptics.muted += 1u32
+        return 0u32
+    }
+    if seat is .Some(s) && s >= world.LOCAL_SEATS {
+        d.haptics.invalid += 1u32
+        return 0u32
+    }
+    let seats_n = std.num.clamp(d.input.plan.players, 1u32, world.LOCAL_SEATS)
+    let single = seats_n == 1u32
+    let low_f = pe_math.f32_clamp(strong.to_f32() * d.rumble_scale, 0.0f32, 1.0f32)
+    let high_f = pe_math.f32_clamp(weak.to_f32() * d.rumble_scale, 0.0f32, 1.0f32)
+    let duration_ms=rumble_time(ticks)
+
+    let reached: u32 = 0u32
+    for i in 0u64..d.pad_slots.len() {
+        let slot = d.pad_slots[i]
+        let .Some(slot_seat) = slot.seat else { continue }
+        if seat is .Some(want) && slot_seat != want { continue }
+        if single && !slot.used { continue }
+        if !slot.rumble {
+            d.pad_unsupported += 1u32
+            continue
+        }
+        if !d.pads_scripted && pe.ffi.sdl3.Sdl3Raw.rumble_gamepad(slot.index, rumble_u16(low_f), rumble_u16(high_f), duration_ms) != 0i32 {
+            d.pad_unsupported += 1u32
+            continue
+        }
+        d.keep_pulse(RumblePulse { instance_id:slot.index, low:low_f, high:high_f, duration_ms })
+        reached += 1u32
+        d.pad_played += 1u32
+    }
+    d.haptics.delivered += 1u32
+    d.haptics.last = .Some(HapticLast { tick, seat, strong, weak, ticks, reached, hand:hand.clone() })
+    reached
+}
+
+/// Builds `inspect()["input"]["pads"]` matching `origin/main:crates/render/src/input/pads.rs::inspect`.
+pub fn DeviceInput.pads_inspect_value(d: DeviceInput) -> std.json.Value {
+    let seats_n = std.num.clamp(d.input.plan.players, 1u32, world.LOCAL_SEATS)
+    let changes_list = Vec.with_capacity<std.json.Value>(d.pad_changes.len())
+    for i in 0u64..d.pad_changes.len() {
+        let c = d.pad_changes[i]
+        let co = std.json.object()
+        co.push("kind", interface.j_str(c.kind))
+        co.push("index", interface.j_u64(c.index.to_u64()))
+        co.push("id", interface.j_str(c.id))
+        co.push("seat", match c.seat { .Some(s) => interface.j_u64(s.to_u64()), .None => std.json.Value.Null })
+        changes_list.push(co.finish())
+    }
+    let res_obj = std.json.object()
+    for i in 0u64..d.pad_reserved.len() {
+        res_obj.push("${d.pad_reserved[i].0}", interface.j_str(d.pad_reserved[i].1))
+    }
+    let pads_list = Vec.with_capacity<std.json.Value>(d.pad_slots.len())
+    for i in 0u64..d.pad_slots.len() {
+        let s = d.pad_slots[i]
+        let po = std.json.object()
+        po.push("index", interface.j_u64(s.index.to_u64()))
+        po.push("id", interface.j_str(s.id))
+        po.push("seat", match s.seat { .Some(sv) => interface.j_u64(sv.to_u64()), .None => std.json.Value.Null })
+        po.push("used", interface.j_bool(s.used))
+        po.push("rumble", interface.j_bool(s.rumble))
+        po.push("family", interface.j_str(s.family.name()))
+        pads_list.push(po.finish())
+    }
+    let out = std.json.object()
+    out.push("seats", interface.j_u64(seats_n.to_u64()))
+    out.push("played", interface.j_u64(d.pad_played.to_u64()))
+    out.push("unsupported", interface.j_u64(d.pad_unsupported.to_u64()))
+    out.push("changes", interface.j_list(changes_list))
+    out.push("reserved", res_obj.finish())
+    out.push("pads", interface.j_list(pads_list))
+    out.finish()
+}
+
+/// Builds `inspect()["input"]["haptics"]` matching `origin/main:crates/render/src/input/haptics.rs::inspect`.
+pub fn DeviceInput.haptics_inspect_value(d: DeviceInput) -> std.json.Value {
+    let last_val: std.json.Value = match d.haptics.last {
+        .Some(l) => {
+            let lo = std.json.object()
+            lo.push("tick", interface.j_u64(l.tick.to_u64()))
+            if l.seat is .Some(s) { lo.push("seat", interface.j_u64(s.to_u64())) }
+            if !l.hand.is_empty() { lo.push("hand",interface.j_str(l.hand)) }
+            lo.push("strong", interface.j_f64(l.strong))
+            lo.push("weak", interface.j_f64(l.weak))
+            lo.push("ticks", interface.j_u64(l.ticks.to_u64()))
+            lo.push("reached", interface.j_u64(l.reached.to_u64()))
+            lo.finish()
+        }
+        .None => std.json.Value.Null
+    }
+    let out = std.json.object()
+    out.push("enabled", interface.j_bool(d.haptics.enabled))
+    out.push("delivered", interface.j_u64(d.haptics.delivered.to_u64()))
+    out.push("late", interface.j_u64(d.haptics.late.to_u64()))
+    out.push("muted", interface.j_u64(d.haptics.muted.to_u64()))
+    out.push("invalid", interface.j_u64(d.haptics.invalid.to_u64()))
+    out.push("last", last_val)
+    out.finish()
+}
+
+/// Builds `inspect()["input"]["levels"]` with portable numbers (`1.0` -> `1`).
+pub fn DeviceInput.levels_inspect_value(d: DeviceInput) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0u64..d.last_levels.len() {
+        let .Some(k) = d.last_levels.key_at(i) else { continue }
+        let v = d.last_levels.get_cloned(k) ?? 0.0
+        if std.f64.abs(v) < 0.0005f64 { continue }
+        let rounded = std.f64.round(v * 1000.0) / 1000.0
+        if std.f64.floor(rounded) == rounded && std.f64.abs(rounded) <= 1_000_000.0 {
+            out.push(k.to_owned(), interface.j_i64(rounded.to_i64()))
+        } else {
+            out.push(k.to_owned(), interface.j_f64(rounded))
+        }
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Controller Glyphs, Rumble / Haptics & Custom Keybindings
+// ---------------------------------------------------------------------------
+
+/// The controller family whose button glyphs should be shown on screen.
+pub fn DeviceInput.active_family(d: DeviceInput) -> world.PadFamily { d.last_family }
+
+/// The glyph label for standard gamepad button `button` (`0..15`) on the active controller make.
+pub fn DeviceInput.button_glyph(d: DeviceInput, button: u32) -> str {
+    let idx = button.to_u64()
+    if idx >= 16u64 { return "Button ${button}" }
+    let btns = d.last_family.buttons()
+    btns[idx].clone()
+}
+
+/// The primary on-screen prompt glyph for an action/axis reference (e.g. `"fire"`, `"fire+"`, `"moveY+"`),
+/// reflecting the active input device (controller make glyph vs custom/default keyboard/mouse glyph).
+pub fn DeviceInput.binding_glyph(d: DeviceInput, action_or_ref: str) -> str {
+    for i in 0u64..d.input.plan.bindings.len() {
+        let b = d.input.plan.bindings[i]
+        if b.reference() != action_or_ref && b.id != action_or_ref { continue }
+        if d.using_pad {
+            if b.button is .Some(btn) { return d.button_glyph(btn) }
+            if b.stick is .Some(st) {
+                return if st <= 1u32 { "Left Stick" } else { "Right Stick" }
+            }
+        }
+        if !b.keys.is_empty() { return key_glyph(b.keys[0u64].name()) }
+        if b.mouse is .Some(btn) { return key_glyph("Mouse${btn}") }
+        if b.button is .Some(btn) { return d.button_glyph(btn) }
+    }
+    ""
+}
+
+/// Queries platform controller rumble / haptics capability from SDL3.
+pub fn DeviceInput.rumble_capability() -> RumbleCapInfo needs { pe.ffi.sdl3.Sdl3Raw } {
+    let raw = pe.ffi.sdl3.PeSdlRumbleCap {
+        driver_supported: 0u32, game_controller_present: 0u32, core_haptics_present: 0u32, platform_id: 0u32
+    }
+    pe.ffi.sdl3.Sdl3Raw.rumble_capability(mut raw)
+    RumbleCapInfo {
+        driver_supported: raw.driver_supported != 0u32
+        game_controller_present: raw.game_controller_present != 0u32
+        core_haptics_present: raw.core_haptics_present != 0u32
+        platform_id: raw.platform_id
+    }
+}
+
+priv fn rumble_u16(level: f32) -> u16 {
+    let clamped = pe_math.f32_clamp(level, 0.0f32, 1.0f32)
+    std.f32.round(clamped * 65535.0f32).to_u16()
+}
+
+/// Dispatches active `world.RumbleState` haptic pulses to connected SDL3 controllers by seat.
+/// Returns the number of pulses dispatched. Stops motors cleanly when `states` empties or rumble is disabled.
+pub fn DeviceInput.apply_rumble(mut d: DeviceInput, states: [world.RumbleState]) -> u32 needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !d.rumble_enabled || d.rumble_scale <= 0.0f32 || states.is_empty() {
+        if !d.active_rumble.is_empty() { d.stop_rumble() }
+        return 0u32
+    }
+    let prior=std.mem.replace(mut d.active_rumble,Vec.new<RumblePulse>())
+    let dispatched=0u32
+    for state in states {
+        let seat:Option<u32> = if state.all_seats {.None} else {.Some(state.seat)}
+        dispatched+=d.deliver_haptic_cue(0u32,seat,state.low.to_f64(),state.high.to_f64(),state.remaining_ticks,true)
+    }
+    for old in prior {
+        let active=false
+        for pulse in d.active_rumble { if pulse.instance_id==old.instance_id {active=true;break} }
+        if !active && !d.pads_scripted { let _=pe.ffi.sdl3.Sdl3Raw.rumble_gamepad(old.instance_id,0u16,0u16,0u32) }
+    }
+    dispatched
+}
+
+/// Immediately silences all controller rumble motors (used on pause, focus loss, GPU recovery, and exit).
+pub fn DeviceInput.stop_rumble(mut d: DeviceInput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !d.pads_scripted {
+        for i in 0u64..d.active_rumble.len() {
+            let _ = pe.ffi.sdl3.Sdl3Raw.rumble_gamepad(d.active_rumble[i].instance_id, 0u16, 0u16, 0u32)
+        }
+    }
+    d.rumble_stops += 1u32
+    d.active_rumble.clear()
+}
+
+/// Rebinds a control by its `reference` (`"fire+"`, `"moveY-"`) or action `id` (`"fire"`) to `chord_text`
+/// (e.g. `"KeyF"`, `"Shift+KeyE"`, `"Mouse1"`). Rejects kept system keys (`Escape`, `Tab`, `F1`..`F12`)
+/// and clears conflicting bindings on the same chord before re-indexing `PlayerInput`.
+pub fn DeviceInput.rebind(mut d: DeviceInput, reference: str, chord_text: str) -> Result<(), str> {
+    if !d.layout.is_empty() {
+        let value=std.json.object()
+        value.push("ref",interface.j_str(reference))
+        value.push("key",interface.j_str(chord_text))
+        return d.change_controls(value.finish())
+    }
+    let .Some(chord) = world.Chord.parse(chord_text) else {
+        return .Err("cannot bind control to '${chord_text}'")
+    }
+    let target_ref = ""
+    for i in 0u64..d.base_plan.bindings.len() {
+        let b = d.base_plan.bindings[i]
+        if b.reference() == reference || (b.is_action && b.id == reference) {
+            target_ref = b.reference()
+            break
+        }
+    }
+    if target_ref.is_empty() { return .Err("unknown control '${reference}'") }
+    let canonical = chord.name()
+    let _ = d.overrides.insert(target_ref, move canonical)
+    d.rebuild_bindings()
+    .Ok(())
+}
+
+/// Restores all custom keybindings to the project's authored defaults.
+pub fn DeviceInput.reset_bindings(mut d: DeviceInput) {
+    if !d.layout.is_empty() {
+        let _=d.change_controls(interface.j_set(interface.j_empty_obj(),"reset",interface.j_bool(true)))
+        return
+    }
+    d.overrides.clear()
+    d.rebuild_bindings()
+}
+
+priv fn DeviceInput.rebuild_bindings(mut d: DeviceInput) {
+    let plan = d.base_plan.clone_plan()
+    // Apply custom overrides, evicting conflicting chords from other bindings.
+    for i in 0u64..d.overrides.len() {
+        let .Some(ref_key) = d.overrides.key_at(i) else { continue }
+        let .Some(code_str) = d.overrides.val_at_view(i) else { continue }
+        let .Some(chord) = world.Chord.parse(code_str.to_owned()) else { continue }
+        let canonical = chord.name()
+        for bi in 0u64..plan.bindings.len() {
+            if plan.bindings[bi].reference() == ref_key {
+                plan.bindings[bi].keys.clear()
+                plan.bindings[bi].keys.push(chord.clone_chord())
+                plan.bindings[bi].mouse = chord.mouse
+            } else {
+                // Evict exact duplicate chord from other controls so no two actions collide.
+                let kept = Vec.with_capacity<world.Chord>(plan.bindings[bi].keys.len())
+                for ki in 0u64..plan.bindings[bi].keys.len() {
+                    if plan.bindings[bi].keys[ki].name() != canonical {
+                        kept.push(plan.bindings[bi].keys[ki].clone_chord())
+                    }
+                }
+                plan.bindings[bi].keys = move kept
+                if chord.mouse is .Some(m) && plan.bindings[bi].mouse == .Some(m) {
+                    plan.bindings[bi].mouse = .None
+                }
+            }
+        }
+    }
+    d.input.bind(move plan)
+}
+
+/// Captures a physical key or chord during interactive rebinding (`origin/main:crates/render/src/input/keys.rs::capture_key`).
+/// Tapping a modifier alone binds that modifier on key-up; holding a modifier + pressing a key binds the chord.
+pub fn DeviceInput.capture_key(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent) -> Option<str> {
+    let down = ev.kind == pe.ffi.sdl3.EV_KEY_DOWN
+    let up = ev.kind == pe.ffi.sdl3.EV_KEY_UP
+    if !down && !up { return .None }
+    let .Some(code) = pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) else { return .None }
+    if down && ev.id_b != 0i64 { return .None }
+    let .Some(candidate) = d.capture.capture_code(code,down,event_flags(ev)) else { return .None }
+    match world.Chord.parse(candidate) {
+        .Some(c) => .Some(c.name())
+        .None => .None
+    }
+}
+
+/// Persists custom keybinding overrides to `SaveFolder` (`game.<game>.bindings-v1`).
+pub fn DeviceInput.save_bindings(d: DeviceInput, folder: SaveFolder, game: str) -> bool needs { std.sys.Fs } {
+    if !d.layout.is_empty() {
+        if !d.remap.is_object() { return true }
+        return folder.set("game.${game}.bindings-v1",d.remap.encode())
+    }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"format\":1,\"bindings\":{")
+    for i in 0u64..d.overrides.len() {
+        let .Some(k) = d.overrides.key_at(i) else { continue }
+        let .Some(v) = d.overrides.val_at_view(i) else { continue }
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(k)
+        jb.push_str(v)
+    }
+    jb.push_raw("}}")
+    folder.set("game.${game}.bindings-v1", jb.into_str())
+}
+
+/// Loads custom keybinding overrides from `SaveFolder` (`game.<game>.bindings-v1`). Returns count applied.
+pub fn DeviceInput.load_bindings(mut d: DeviceInput, folder: SaveFolder, game: str) -> u64 needs { std.sys.Fs } {
+    let .Some(text) = folder.get("game.${game}.bindings-v1") else { return 0u64 }
+    let parsed = std.json.Value.parse(text) catch { _ => return 0u64 }
+    if !d.layout.is_empty() {
+        let choices=if interface.j_get_u64(parsed,"format")==.Some(1u64) { interface.j_get(parsed,"bindings") } else {parsed.clone()}
+        let .Object {keys,values:_}=choices else {d.binding_error="Saved controls could not be read";return 0u64}
+        let request=interface.j_set(interface.j_empty_obj(),"remap",choices)
+        if d.change_controls(request) is .Err(_) {d.binding_error="Saved controls could not be read";return 0u64}
+        d.binding_dirty=false
+        d.binding_mode="persistent"
+        return keys.len()
+    }
+    let .Some(.Object { keys, values }) = parsed.get_view("bindings") else { return 0u64 }
+    let applied: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if values[i] is .Str { value } {
+            if d.rebind(keys[i], value) is .Ok(_) { applied += 1u64 }
+        }
+    }
+    applied
+}
+
+fn still_pad() -> pe.ffi.sdl3.PeSdlPad {
+    pe.ffi.sdl3.PeSdlPad {
+        instance_id: 0u32, connected: 0u32, rumble_supported: 0u32, name_len: 0u32,
+        buttons: [0.0f32; 16], axes: [0.0f32; 4], name: [0u8; 64],
+    }
+}
+
+fn pad_of(raw: pe.ffi.sdl3.PeSdlPad) -> world.Pad {
+    let buttons: [f64; 16] = [0.0; 16]
+    let axes: [f64; 4] = [0.0; 4]
+    for i in 0u64..16u64 { buttons[i] = raw.buttons[i].to_f64() }
+    for i in 0u64..4u64 { axes[i] = raw.axes[i].to_f64() }
+    let name = std.text.from_utf8_lossy(raw.name[0u64..std.num.min<u64>(raw.name_len.to_u64(), 64u64)])
+    world.Pad { index: raw.instance_id, name: move name, buttons, axes }
+}
+
+/// Consume a portable UI command in order. A start discards records from the
+/// previous run, while records sent afterwards survive device resets.
+fn DeviceInput.menu_command(mut d: DeviceInput, cmd: std.json.Value) {
+    let kind = interface.j_get_str(cmd, "kind") ?? ""
+    let name = interface.j_get_str(cmd, "name") ?? ""
+    if kind == "input" {
+        let _ = d.menu.input(name, interface.j_get(cmd, "value").encode())
+    } else if kind == "event" {
+        let _ = d.menu.event(interface.j_get(cmd, "event").encode())
+    } else if kind == "platform" && (name == "start" || name == "restart" || name == "menu") {
+        d.menu.clear()
+    }
+}

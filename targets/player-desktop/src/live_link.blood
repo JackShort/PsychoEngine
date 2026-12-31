@@ -1,0 +1,187 @@
+/// The line between a live player and the engine.
+namespace pe_player_desktop
+
+/// Where the service waits.
+struct LiveDoor {
+    port: u16
+    token: str
+    /// The packages of the game, as for `PE_DEV_GAME`
+    packages: Option<str> = .None
+}
+
+/// The connection to the service.
+struct LiveLink {
+    /// -1 once it has ended
+    raw: i32
+    rx: std.bytes.Bytes
+    /// How much of `rx` is known to hold no line end
+    looked: u64
+    tx: std.bytes.Bytes
+    sent: u64
+}
+
+/// The longest line that a player takes. The service has the same limit.
+priv const LONGEST_LINE: u64 = 67108864u64
+
+/// How soon a player tries again to send what the connection did not take at once.
+priv const SEND_AGAIN_NS: u64 = 2000000u64
+
+priv const LIVE_TICKS_PER_SEC: u64 = 60u64
+priv const LIVE_SECOND_NS: u64 = 1000000000u64
+priv const LIVE_MOST_PASSED_NS: u64 = 240000000u64
+
+fn LiveDoor.of_line(line: str) -> Option<LiveDoor> {
+    let v = std.json.Value.parse(line) catch { _ => return .None }
+    let .Some(.Number { value: port }) = v.get_view("port") else { return .None }
+    let .Some(.Str { value: token }) = v.get_view("token") else { return .None }
+    let n = std.num.parse_u64(port.text) catch { _ => 0u64 }
+    if n == 0u64 || n > 65535u64 || token.is_empty() { return .None }
+    let packages: Option<str> = match v.get_view("packages") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+    .Some(LiveDoor { port: n.to_u16(), token: token.clone(), packages: move packages })
+}
+
+/// Connects to the service and has the token ready to send.
+fn LiveLink.dial(door: LiveDoor) -> Option<LiveLink> needs { std.sys.Net } {
+    let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, door.port)
+    let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })) catch { _ => return .None }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_raw("{\"token\":")
+    jb.push_str(door.token)
+    jb.push_raw(",\"sources\":")
+    jb.push_str(world.player_sources())
+    jb.push_raw("}\n")
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+    tx.push_str(jb.into_str())
+    .Some(LiveLink {
+        raw: std.os.into_raw(move fd)
+        rx: std.bytes.Bytes.with_capacity(65536u64)
+        looked: 0u64
+        tx: move tx
+        sent: 0u64
+    })
+}
+
+fn LiveLink.is_open(l: LiveLink) -> bool { l.raw >= 0i32 }
+
+fn LiveLink.hang_up(mut l: LiveLink) needs { std.sys.Net } {
+    if l.raw < 0i32 { return }
+    let fd = std.os.from_raw(l.raw)
+    l.raw = -1i32
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Takes what has come, lets a `pe_project.LiveGame` answer it and sends what the connection takes.
+fn LiveLink.serve(mut l: LiveLink, mut g: pe_project.LiveGame) needs { std.sys.Net } {
+    l.hear()
+    while l.is_open() && l.next_line() is .Some(line) {
+        l.tx.push_str(g.answer(line))
+        l.tx.push_byte(10u8)
+    }
+    l.tell()
+}
+
+/// Takes what has come, lets a full `LiveSession` answer it and sends what the connection takes.
+pub fn LiveLink.serve_session(mut l: LiveLink, mut s: LiveSession)
+needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    l.hear()
+    while l.is_open() && l.next_line() is .Some(line) {
+        l.tx.push_str(s.answer(line))
+        l.tx.push_byte(10u8)
+    }
+    l.tell()
+}
+
+priv fn LiveLink.hear(mut l: LiveLink) needs { std.sys.Net } {
+    while l.is_open() {
+        let fd = std.os.from_raw(l.raw)
+        let got = try std.sys.Net.recv_upto(fd, mut l.rx, 65536u64)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(0u64) => l.hang_up()
+            .Ok(_) => { if l.rx.len() > LONGEST_LINE { l.hang_up() } }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => l.hang_up()
+        }
+    }
+}
+
+priv fn LiveLink.next_line(mut l: LiveLink) -> Option<str> {
+    let .Some(end) = line_end(l.rx.view_of(), l.looked) else {
+        l.looked = l.rx.len()
+        return .None
+    }
+    let bytes = l.rx.view_of()
+    let line = std.text.from_utf8_lossy(bytes[0u64..end])
+    l.rx.consume(end + 1u64)
+    l.looked = 0u64
+    .Some(move line)
+}
+
+/// Where the first line ends that does not end before `from`.
+priv fn line_end(bytes: [u8], from: u64) -> Option<u64> {
+    for i in from..bytes.len() { if bytes[i] == 10u8 { return .Some(i) } }
+    .None
+}
+
+priv fn LiveLink.tell(mut l: LiveLink) needs { std.sys.Net } {
+    while l.is_open() && l.sent < l.tx.len() {
+        let fd = std.os.from_raw(l.raw)
+        let gone = try std.sys.Net.send_from(fd, l.tx, l.sent)
+        let _ = std.os.into_raw(move fd)
+        match gone {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                l.sent += n
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => l.hang_up()
+        }
+    }
+    if l.sent >= l.tx.len() {
+        l.tx.clear()
+        l.sent = 0u64
+    }
+}
+
+/// The line that the service writes to the input of a player it starts.
+priv fn first_line() -> str needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.with_capacity(4096u64)
+    while got.len() < 4096u64 {
+        let n = std.sys.Stdio.read_in(mut got) catch { std.sys.IoError { .. } => break }
+        if n == 0u64 { break }
+        let bytes = got.view_of()
+        if line_end(bytes, 0u64) is .Some(end) { return std.text.from_utf8_lossy(bytes[0u64..end]) }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn hex_color_to_rgb(color: str) -> [f32; 3] {
+    let b: [u8] = color
+    let off: u64 = if b.len() > 0u64 && b[0u64] == 35u8 { 1u64 } else { 0u64 }
+    if b.len() - off < 6u64 { return [1.0f32, 1.0f32, 1.0f32] }
+    let r = hex_byte(b[off], b[off + 1u64]).to_f32() / 255.0f32
+    let g = hex_byte(b[off + 2u64], b[off + 3u64]).to_f32() / 255.0f32
+    let bl = hex_byte(b[off + 4u64], b[off + 5u64]).to_f32() / 255.0f32
+    [r, g, bl]
+}
+
+priv fn hex_nibble(c: u8) -> u32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_u32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_u32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_u32() }
+    15u32
+}
+
+priv fn hex_byte(hi: u8, lo: u8) -> u32 { hex_nibble(hi) * 16u32 + hex_nibble(lo) }
+
+priv fn index_entities_by_id(p: world.Project) -> std.Map<str, u64> {
+    let m = std.Map.new<str, u64>()
+    for i in 0u64..p.scene.entities.len() {
+        let _ = m.insert(p.scene.entities[i].id.clone(), i)
+    }
+    m
+}

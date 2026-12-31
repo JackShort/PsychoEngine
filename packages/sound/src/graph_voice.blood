@@ -1,0 +1,731 @@
+/// Runs the plan of a sound graph for one voice.
+namespace sound
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Runtime DSP Processors (`VoiceDsp`)
+// ---------------------------------------------------------------------------
+
+/// Runtime control lane evaluator (zero heap allocations during evaluation).
+priv struct DspLane {
+    kind: u8 // 0=Fixed, 1=Parameter, 2=Curve
+    fixed: f32
+    slot: u64
+    scale: f32
+    bias: f32
+    keys: Vec<(u32, f32)>
+    index: u64
+}
+
+priv fn DspLane.from_control(c: Control) -> DspLane {
+    match c {
+        .Fixed { value } => DspLane { kind: 0u8, fixed: value, slot: 0u64, scale: 1.0f32, bias: 0.0f32, keys: Vec.new<(u32, f32)>(), index: 0u64 }
+        .Parameter { slot, scale, bias, .. } => DspLane { kind: 1u8, fixed: 0.0f32, slot, scale, bias, keys: Vec.new<(u32, f32)>(), index: 0u64 }
+        .Curve { keys } => {
+            let copy = Vec.with_capacity<(u32, f32)>(keys.len())
+            for i in 0u64..keys.len() { copy.push(keys[i]) }
+            DspLane { kind: 2u8, fixed: 0.0f32, slot: 0u64, scale: 1.0f32, bias: 0.0f32, keys: move copy, index: 0u64 }
+        }
+    }
+}
+
+@inline
+priv fn DspLane.at(mut lane: DspLane, i: u32, params: [f32]) -> f32 {
+    if lane.kind == 0u8 { return lane.fixed }
+    if lane.kind == 1u8 {
+        let pv = if lane.slot < params.len() { params[lane.slot] } else { 0.0f32 }
+        return pv * lane.scale + lane.bias
+    }
+    let n = lane.keys.len()
+    if n == 0u64 { return lane.fixed }
+    if i < lane.keys[lane.index].0 { lane.index = 0u64 }
+    while lane.index + 1u64 < n && lane.keys[lane.index + 1u64].0 <= i { lane.index += 1u64 }
+    let (start, v0) = lane.keys[lane.index]
+    if lane.index + 1u64 >= n { return v0 }
+    let (end, v1) = lane.keys[lane.index + 1u64]
+    let span = if end > start { end - start } else { 1u32 }
+    let elapsed = if i > start { i - start } else { 0u32 }
+    v0 + (v1 - v0) * (elapsed.to_f32() / span.to_f32())
+}
+
+@inline
+priv fn poly_blep(t: f32, dt: f32) -> f32 {
+    if dt <= 0.0f32 { return 0.0f32 }
+    if t < dt {
+        let x = t / dt - 1.0f32
+        return -x * x
+    }
+    if t > 1.0f32 - dt {
+        let x = (t - 1.0f32) / dt + 1.0f32
+        return x * x
+    }
+    0.0f32
+}
+
+@inline
+priv fn poly_blamp(t: f32, dt: f32) -> f32 {
+    if dt <= 0.0f32 { return 0.0f32 }
+    let d = std.f32.min(t, 1.0f32 - t)
+    if d >= dt { return 0.0f32 }
+    let x = 1.0f32 - d / dt
+    dt * x * x * x / 3.0f32
+}
+
+@inline
+priv fn equal_power_balance(v: [f32; 2], pan: f32) -> [f32; 2] {
+    if pan == 0.0f32 { return v }
+    let p = std.f32.clamp(pan, -1.0f32, 1.0f32)
+    [v[0u64] * std.f32.sqrt(1.0f32 - p), v[1u64] * std.f32.sqrt(1.0f32 + p)]
+}
+
+/// Trapezoidal-integrator state-variable filter (`crates/world/src/audio/dsp.rs::Filter`).
+pub struct TptSvf {
+    mode: FilterMode
+    k: f32
+    hz: f32
+    c0: f32
+    c1: f32
+    c2: f32
+    s1: [f32; 2]
+    s2: [f32; 2]
+}
+
+pub fn TptSvf.new(mode: FilterMode, q: f32) -> TptSvf {
+    TptSvf { mode, k: 1.0f32 / std.f32.max(q, 0.15f32), hz: -1.0f32, c0: 0.0f32, c1: 0.0f32, c2: 0.0f32, s1: [0.0f32; 2], s2: [0.0f32; 2] }
+}
+
+@inline
+pub fn TptSvf.process(mut f: TptSvf, inp: [f32; 2], hz: f32) -> [f32; 2] {
+    let clamped = std.f32.clamp(hz, 20.0f32, 20000.0f32)
+    if f.hz != clamped {
+        f.hz = clamped
+        let u = 0.5f32 * clamped / GRAPH_HZ
+        let g = sin_turns(u) / std.f32.max(sin_turns(0.25f32 + u), 1e-6f32)
+        let a = 1.0f32 / (1.0f32 + g * (g + f.k))
+        f.c0 = a
+        f.c1 = g * a
+        f.c2 = g * g * a
+    }
+    let out: [f32; 2] = [0.0f32; 2]
+    for ch in 0u64..2u64 {
+        let x = inp[ch]
+        let diff = x - f.s2[ch]
+        let band = f.s1[ch] * f.c0 + diff * f.c1
+        let low = f.s2[ch] + f.s1[ch] * f.c1 + diff * f.c2
+        f.s1[ch] = 2.0f32 * band - f.s1[ch]
+        f.s2[ch] = 2.0f32 * low - f.s2[ch]
+        out[ch] = match f.mode {
+            .Lowpass => low
+            .Highpass => x - band * f.k - low
+            .Bandpass => band * f.k
+            .Notch => x - band * f.k
+        }
+    }
+    out
+}
+
+/// 4-line Hadamard FDN algorithmic reverb (`crates/world/src/audio/dsp.rs::Room`).
+pub struct FdnRoom {
+    l0: Vec<f32>
+    l1: Vec<f32>
+    l2: Vec<f32>
+    l3: Vec<f32>
+    c: [u64; 4]
+    loss: [f32; 4]
+    gain: f32
+    damp: f32
+}
+
+pub fn FdnRoom.new(room: f32, damping: f32) -> FdnRoom {
+    FdnRoom {
+        l0: Vec.filled<f32>(1499u64, 0.0f32)
+        l1: Vec.filled<f32>(1747u64, 0.0f32)
+        l2: Vec.filled<f32>(2003u64, 0.0f32)
+        l3: Vec.filled<f32>(2383u64, 0.0f32)
+        c: [0u64; 4], loss: [0.0f32; 4]
+        gain: 0.52f32 + 0.445f32 * std.f32.clamp(room, 0.0f32, 1.0f32)
+        damp: 0.04f32 + 0.91f32 * std.f32.clamp(damping, 0.0f32, 1.0f32)
+    }
+}
+
+pub fn FdnRoom.zone() -> FdnRoom { FdnRoom.new(ZONE_ROOM_DEFAULT, ZONE_DAMP_DEFAULT) }
+
+@inline
+pub fn FdnRoom.process_wet(mut r: FdnRoom, inp: [f32; 2]) -> [f32; 2] {
+    let rd: [f32; 4] = [r.l0[r.c[0u64]], r.l1[r.c[1u64]], r.l2[r.c[2u64]], r.l3[r.c[3u64]]]
+    let keep = 1.0f32 - r.damp
+    for j in 0u64..4u64 { r.loss[j] = r.loss[j] + (rd[j] - r.loss[j]) * keep }
+    let a = r.loss[0u64]
+    let b = r.loss[1u64]
+    let c = r.loss[2u64]
+    let d = r.loss[3u64]
+    let refl: [f32; 4] = [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
+    let early: [f32; 4] = [inp[0u64], inp[1u64], -inp[1u64], inp[0u64]]
+    r.l0[r.c[0u64]] = 0.5f32 * (early[0u64] + refl[0u64] * r.gain)
+    r.l1[r.c[1u64]] = 0.5f32 * (early[1u64] + refl[1u64] * r.gain)
+    r.l2[r.c[2u64]] = 0.5f32 * (early[2u64] + refl[2u64] * r.gain)
+    r.l3[r.c[3u64]] = 0.5f32 * (early[3u64] + refl[3u64] * r.gain)
+    r.c[0u64] = (r.c[0u64] + 1u64) % 1499u64
+    r.c[1u64] = (r.c[1u64] + 1u64) % 1747u64
+    r.c[2u64] = (r.c[2u64] + 1u64) % 2003u64
+    r.c[3u64] = (r.c[3u64] + 1u64) % 2383u64
+    [(a - c) * 0.61f32, (b + d) * 0.61f32]
+}
+
+/// Generates the 4-channel true-stereo zone impulse response (`L->L, L->R, R->L, R->R`) at 48 kHz
+/// matching `crates/world/src/audio/zone.rs::zone_impulse`.
+pub fn zone_impulse() -> Vec<f32> {
+    let left_room = FdnRoom.zone()
+    let right_room = FdnRoom.zone()
+    let out = Vec.with_capacity<f32>(ZONE_IMPULSE_FRAMES * 4u64)
+    for i in 0u64..ZONE_IMPULSE_FRAMES {
+        let a = left_room.process_wet(if i == 0u64 { [1.0f32, 0.0f32] } else { [0.0f32, 0.0f32] })
+        let b = right_room.process_wet(if i == 0u64 { [0.0f32, 1.0f32] } else { [0.0f32, 0.0f32] })
+        out.push(a[0u64])
+        out.push(a[1u64])
+        out.push(b[0u64])
+        out.push(b[1u64])
+    }
+    out
+}
+
+/// Synthesizes a deterministic stereo impulse response for any of the 7 named convolution IR presets
+/// (`room`, `chamber`, `hall`, `cathedral`, `plate`, `vault`, `cavern`).
+pub fn preset_ir_impulse(name: str) -> Vec<f32> {
+    let decay = 1.2f32
+    let damping = 0.45f32
+    let predelay = 0.012f32
+    let seed = 0x01010001u32
+    if name == "room" { decay = 0.55f32; damping = 0.55f32; predelay = 0.006f32; seed = 0x01010001u32 }
+    else if name == "chamber" { decay = 0.95f32; damping = 0.45f32; predelay = 0.012f32; seed = 0x02020002u32 }
+    else if name == "hall" { decay = 1.85f32; damping = 0.40f32; predelay = 0.022f32; seed = 0x03030003u32 }
+    else if name == "cathedral" { decay = 3.40f32; damping = 0.30f32; predelay = 0.035f32; seed = 0x04040004u32 }
+    else if name == "plate" { decay = 1.40f32; damping = 0.25f32; predelay = 0.002f32; seed = 0x05050005u32 }
+    else if name == "vault" { decay = 2.20f32; damping = 0.65f32; predelay = 0.018f32; seed = 0x06060006u32 }
+    else if name == "cavern" { decay = 2.80f32; damping = 0.50f32; predelay = 0.028f32; seed = 0x07070007u32 }
+    let frames = std.f32.clamp(decay * GRAPH_HZ, 2400.0f32, 192000.0f32).to_u64()
+    let pre = (predelay * GRAPH_HZ).to_u64()
+    let out = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    let st = if seed == 0u32 { 1u32 } else { seed }
+    let lp_l = 0.0f32
+    let lp_r = 0.0f32
+    let alpha = 1.0f32 - damping * 0.85f32
+    for i in pre..frames {
+        let age = (i - pre).to_f32() / std.f32.max((frames - pre).to_f32(), 1.0f32)
+        let env = std.f32.exp(-6.9f32 * age)
+        st = dsp_scramble(st)
+        let nl = ((st >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+        st = dsp_scramble(st)
+        let nr = ((st >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+        lp_l += (nl - lp_l) * alpha
+        lp_r += (nr - lp_r) * alpha
+        out[2u64 * i] = lp_l * env
+        out[2u64 * i + 1u64] = lp_r * env
+    }
+    out
+}
+
+/// Pre-allocated runtime DSP processor node (zero heap allocation inside `step`).
+priv enum DspNode {
+    Sample { clip_idx: u64, head: u64, start: u64, end: u64, looping: bool, pos: f64, done: bool, rate: DspLane }
+    Osc { wave: Wave, phase: f64, hz: DspLane, depth: DspLane }
+    Noise { state: u32, color: NoiseColor, mem: [f32; 3] }
+    Gain { gain: DspLane, pan: DspLane }
+    Multiply
+    Mix
+    Envelope { adsr: GraphAdsr }
+    Filter { svf: TptSvf, hz: DspLane }
+    Delay { buf_l: Vec<f32>, buf_r: Vec<f32>, cursor: u64, feedback: f32, ping_pong: bool, mix: DspLane }
+    Reverb { fdn: FdnRoom, conv: Option<Room>, scratch_l: Vec<f32>, scratch_r: Vec<f32>, mix: DspLane }
+    Drive { amount: DspLane, mix: DspLane }
+    Quartz { clock: QuartzClock, trigger_on_beats: bool, trigger_on_subdivisions: bool, events: Vec<QuartzEvent> }
+    Granular {
+        synth: GranularSynth, source: GranularSource, has_trigger: bool, prev_trig: f32
+        grain_duration: DspLane, density: DspLane, pitch_ratio: DspLane, time_stretch: DspLane, gain: DspLane
+    }
+    QuartzGranular {
+        node: QuartzGranularNode, source: GranularSource
+        grain_duration: DspLane, density: DspLane, pitch_ratio: DspLane, time_stretch: DspLane, gain: DspLane
+    }
+}
+
+/// Complete per-voice DSP execution graph. All memory is allocated once in `VoiceDsp.new`;
+/// `VoiceDsp.frame` performs ZERO heap allocations.
+pub struct VoiceDsp {
+    nodes: Vec<DspNode>
+    slots: Vec<[f32; 2]>
+    heads: Vec<StreamPlayhead>
+}
+
+/// Each sample node owns its own read position and two-block cache. Graph nodes
+/// can seek, loop or play at different pitches against the same compressed file.
+priv fn read_graph_frame(c: Clip, frame: u64, mut heads: Vec<StreamPlayhead>, index: u64) -> [f32; 2] {
+    if frame >= c.frames { return [0.0f32; 2] }
+    if c.stream is .Some(info) {
+        if index >= heads.len() { return [0.0f32; 2] }
+        return heads[index].at(info, frame)
+    }
+    let base = frame * c.channels
+    let l = c.data[base]
+    [l, if c.channels == 1u64 { l } else { c.data[base + 1u64] }]
+}
+
+priv fn find_sample_idx(names: [str], target: str) -> Option<u64> {
+    for i in 0u64..names.len() { if names[i] == target { return .Some(i) } }
+    .None
+}
+
+pub fn VoiceDsp.new(plan: GraphPlan, sample_names: [str], clips: [Clip]) -> Result<VoiceDsp, str> {
+    let count = plan.order.len()
+    let nodes = Vec.with_capacity<DspNode>(count)
+    let heads = Vec.new<StreamPlayhead>()
+    for s in 0u64..count {
+        let gnode = plan.nodes[plan.order[s]]
+        let proc = match gnode.op {
+            .Sample { file, start, end, looping, rate } => {
+                let .Some(idx) = find_sample_idx(sample_names, file) else {
+                    return .Err("graph ${plan.id}: sample '${file}' is not bound")
+                }
+                let clip_frames = if idx < clips.len() { clips[idx].frames } else { 0u64 }
+                let st = start.to_u64()
+                let en = match end { .Some(e) => if e.to_u64() < clip_frames { e.to_u64() } else { clip_frames }, .None => clip_frames }
+                let clamped_st = if st < en { st } else { en }
+                let head = heads.len()
+                if idx < clips.len() && clips[idx].stream is .Some(info) {
+                    heads.push(StreamPlayhead.new(idx, info))
+                }
+                DspNode.Sample { clip_idx: idx, head, start: clamped_st, end: en, looping, pos: clamped_st.to_f64(), done: clamped_st >= en, rate: DspLane.from_control(rate) }
+            }
+            .Oscillator { wave, hz, phase, depth, .. } => {
+                let p0 = phase.to_f64() - std.f64.floor(phase.to_f64())
+                DspNode.Osc { wave, phase: p0, hz: DspLane.from_control(hz), depth: DspLane.from_control(depth) }
+            }
+            .Noise { color, seed } => {
+                let h = match seed { .Some(sv) => audio_mix_u32(sv), .None => audio_mix_u32(hash_node_id(plan.seed, gnode.id)) }
+                let st = if h == 0u32 { 1u32 } else { h }
+                DspNode.Noise { state: st, color, mem: [0.0f32; 3] }
+            }
+            .Gain { gain, pan, .. } => DspNode.Gain { gain: DspLane.from_control(gain), pan: DspLane.from_control(pan) }
+            .Multiply { .. } => DspNode.Multiply
+            .Mix { .. } => DspNode.Mix
+            .Envelope { adsr, .. } => DspNode.Envelope { adsr }
+            .Filter { mode, hz, q, .. } => DspNode.Filter { svf: TptSvf.new(mode, q), hz: DspLane.from_control(hz) }
+            .Delay { seconds, feedback, mix, ping_pong, .. } => {
+                let n = graph_frames(seconds).to_u64()
+                let len = if n < 1u64 { 1u64 } else { n }
+                DspNode.Delay { buf_l: Vec.filled<f32>(len, 0.0f32), buf_r: Vec.filled<f32>(len, 0.0f32), cursor: 0u64, feedback, ping_pong, mix: DspLane.from_control(mix) }
+            }
+            .Reverb { room, damping, mix, ir_preset, ir_file, .. } => {
+                let conv: Option<Room> = .None
+                if !ir_file.is_empty() {
+                    let .Some(idx) = find_sample_idx(sample_names, ir_file) else {
+                        return .Err("graph ${plan.id}: IR file '${ir_file}' is not bound")
+                    }
+                    if idx < clips.len() {
+                        let c = clips[idx]
+                        let max_f = if c.frames < 192000u64 { c.frames } else { 192000u64 }
+                        let ir_stereo = Vec.with_capacity<f32>(max_f * 2u64)
+                        let ir_heads = Vec.new<StreamPlayhead>()
+                        if c.stream is .Some(info) { ir_heads.push(StreamPlayhead.new(idx, info)) }
+                        for f in 0u64..max_f {
+                            let frame = read_graph_frame(c, f, mut ir_heads, 0u64)
+                            ir_stereo.push(frame[0u64])
+                            ir_stereo.push(frame[1u64])
+                        }
+                        let sc = room_scale(ir_stereo.view_of(), 2u64, GRAPH_HZ)
+                        conv = .Some(Room.new(ir_stereo.view_of(), 2u64, sc))
+                    }
+                } else if !ir_preset.is_empty() {
+                    let ir = preset_ir_impulse(ir_preset)
+                    let sc = room_scale(ir.view_of(), 2u64, GRAPH_HZ)
+                    conv = .Some(Room.new(ir.view_of(), 2u64, sc))
+                }
+                DspNode.Reverb {
+                    fdn: FdnRoom.new(room, damping), conv: move conv
+                    scratch_l: Vec.filled<f32>(1u64, 0.0f32), scratch_r: Vec.filled<f32>(1u64, 0.0f32)
+                    mix: DspLane.from_control(mix)
+                }
+            }
+            .Drive { amount, mix, .. } => DspNode.Drive { amount: DspLane.from_control(amount), mix: DspLane.from_control(mix) }
+            .Quartz { bpm, beats_per_bar, subdivisions_per_beat, trigger_on_beats, trigger_on_subdivisions, triggers } => {
+                let clock = QuartzClock.new(bpm, beats_per_bar, subdivisions_per_beat, GRAPH_HZ.to_f64())
+                for ti in 0u64..triggers.len() {
+                    let t = triggers[ti]
+                    clock.schedule_at_beat((ti + 1u64).to_u32(), t.beat, t.payload, t.gain, t.pitch)
+                }
+                DspNode.Quartz {
+                    clock: move clock, trigger_on_beats, trigger_on_subdivisions
+                    events: Vec.with_capacity<QuartzEvent>(32u64)
+                }
+            }
+            .Granular { file, trigger, hz, grain_duration, density, pitch_ratio, time_stretch, pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread, gain, looping, auto_spawn, voices, seed } => {
+                let source = if !file.is_empty() {
+                    let .Some(idx) = find_sample_idx(sample_names, file) else {
+                        return .Err("graph ${plan.id}: granular sample '${file}' is not bound")
+                    }
+                    if idx < clips.len() { GranularSource.from_clip(clips[idx]) } else { GranularSource.default_tone(hz, 1.0f32, GRAPH_HZ.to_f64()) }
+                } else {
+                    GranularSource.default_tone(hz, 1.0f32, GRAPH_HZ.to_f64())
+                }
+                let g_seed = match seed { .Some(sv) => sv, .None => hash_node_id(plan.seed, gnode.id) }
+                let gp = GranularParams {
+                    grain_duration_s: 0.060f32, density_hz: 33.333333f32, pitch_ratio: 1.0f32, time_stretch: 1.0f32
+                    pos_jitter_s: pos_jitter, pitch_jitter_semitones: pitch_jitter, duration_jitter, timing_jitter
+                    pan_spread, gain: 1.0f32, loop_source: looping
+                }
+                let synth = GranularSynth.new(voices.to_u64(), GRAPH_HZ.to_f64(), g_seed, gp)
+                synth.auto_spawn = auto_spawn
+                DspNode.Granular {
+                    synth: move synth, source: move source, has_trigger: !trigger.is_empty(), prev_trig: 0.0f32
+                    grain_duration: DspLane.from_control(grain_duration), density: DspLane.from_control(density)
+                    pitch_ratio: DspLane.from_control(pitch_ratio), time_stretch: DspLane.from_control(time_stretch)
+                    gain: DspLane.from_control(gain)
+                }
+            }
+            .QuartzGranular { file, hz, bpm, beats_per_bar, subdivisions_per_beat, trigger_on_beats, triggers, grain_duration, density, pitch_ratio, time_stretch, pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread, gain, looping, voices, seed } => {
+                let source = if !file.is_empty() {
+                    let .Some(idx) = find_sample_idx(sample_names, file) else {
+                        return .Err("graph ${plan.id}: quartzGranular sample '${file}' is not bound")
+                    }
+                    if idx < clips.len() { GranularSource.from_clip(clips[idx]) } else { GranularSource.default_tone(hz, 1.0f32, GRAPH_HZ.to_f64()) }
+                } else {
+                    GranularSource.default_tone(hz, 1.0f32, GRAPH_HZ.to_f64())
+                }
+                let g_seed = match seed { .Some(sv) => sv, .None => hash_node_id(plan.seed, gnode.id) }
+                let gp = GranularParams {
+                    grain_duration_s: 0.060f32, density_hz: 33.333333f32, pitch_ratio: 1.0f32, time_stretch: 1.0f32
+                    pos_jitter_s: pos_jitter, pitch_jitter_semitones: pitch_jitter, duration_jitter, timing_jitter
+                    pan_spread, gain: 1.0f32, loop_source: looping
+                }
+                let qn = QuartzGranularNode.new(bpm, beats_per_bar, subdivisions_per_beat, voices.to_u64(), GRAPH_HZ.to_f64(), g_seed, gp, trigger_on_beats)
+                for ti in 0u64..triggers.len() {
+                    let t = triggers[ti]
+                    qn.clock.schedule_at_beat((ti + 1u64).to_u32(), t.beat, t.payload, t.gain, t.pitch)
+                }
+                DspNode.QuartzGranular {
+                    node: move qn, source: move source
+                    grain_duration: DspLane.from_control(grain_duration), density: DspLane.from_control(density)
+                    pitch_ratio: DspLane.from_control(pitch_ratio), time_stretch: DspLane.from_control(time_stretch)
+                    gain: DspLane.from_control(gain)
+                }
+            }
+        }
+        nodes.push(move proc)
+    }
+    .Ok(VoiceDsp { nodes: move nodes, heads: move heads, slots: Vec.filled<[f32; 2]>(count, [0.0f32; 2]) })
+}
+
+/// Evaluates one stereo 48 kHz sample through the compiled graph.
+/// Guaranteed ZERO heap allocations — safe for real-time audio threads.
+/// Returns `(stereo_sample, ok)` where `ok == false` signals numerical overflow.
+pub fn VoiceDsp.frame(
+    mut dsp: VoiceDsp,
+    plan: GraphPlan,
+    i: u32,
+    params: [f32],
+    pitch: f32,
+    gate: f32,
+    clips: [Clip],
+) -> ([f32; 2], bool) {
+    let count = dsp.nodes.len()
+    for s in 0u64..count {
+        let refs = plan.inputs[s].view_of()
+        let v: [f32; 2] = [0.0f32; 2]
+        let node = std.mem.replace(mut dsp.nodes[s], DspNode.Mix)
+        let next_node = match move node {
+            .Sample { clip_idx, head, start, end, looping, pos, done, rate } => {
+                let p_cur = pos
+                let is_done = done
+                let r_lane = move rate
+                if !is_done && clip_idx < clips.len() {
+                    let c = clips[clip_idx]
+                    let span = if end > start { (end - start).to_f64() } else { 0.0f64 }
+                    if span > 0.0f64 {
+                        if p_cur >= end.to_f64() {
+                            if !looping {
+                                is_done = true
+                            } else {
+                                while p_cur >= end.to_f64() { p_cur -= span }
+                            }
+                        }
+                        if !is_done {
+                            let j = p_cur.to_u64()
+                            let t = (p_cur - j.to_f64()).to_f32()
+                            let k = if j + 1u64 < end { j + 1u64 } else if looping { start } else { j }
+                            let a = read_graph_frame(c, j, mut dsp.heads, head)
+                            let b = read_graph_frame(c, k, mut dsp.heads, head)
+                            v = [a[0u64] + t * (b[0u64] - a[0u64]), a[1u64] + t * (b[1u64] - a[1u64])]
+                            let r_val = r_lane.at(i, params)
+                            p_cur += r_val.to_f64() * pitch.to_f64() * c.rate / GRAPH_HZ.to_f64()
+                        }
+                    }
+                }
+                DspNode.Sample { clip_idx, head, start, end, looping, pos: p_cur, done: is_done, rate: move r_lane }
+            }
+            .Osc { wave, phase, hz, depth } => {
+                let ph = phase
+                let hz_l = move hz
+                let d_l = move depth
+                let mod_sig = if refs.is_empty() { 0.0f32 } else { (dsp.slots[refs[0u64]][0u64] + dsp.slots[refs[0u64]][1u64]) * 0.5f32 }
+                let freq = std.f32.clamp((hz_l.at(i, params) + mod_sig * d_l.at(i, params)) * pitch, 0.0f32, 21600.0f32)
+                let dt = freq / GRAPH_HZ
+                let t = ph.to_f32()
+                let u = if t >= 0.5f32 { t - 0.5f32 } else { t + 0.5f32 }
+                let sample = match wave {
+                    .Sine => sin_turns(t)
+                    .Triangle => 1.0f32 - 4.0f32 * std.f32.abs(t - 0.5f32) + 4.0f32 * (poly_blamp(t, dt) - poly_blamp(u, dt))
+                    .Sawtooth => 2.0f32 * t - 1.0f32 - poly_blep(t, dt)
+                    .Square => (if t < 0.5f32 { 1.0f32 } else { -1.0f32 }) + poly_blep(t, dt) - poly_blep(u, dt)
+                    .Noise => 0.0f32
+                }
+                ph += freq.to_f64() / GRAPH_HZ.to_f64()
+                if ph >= 1.0f64 { ph -= std.f64.floor(ph) }
+                v = [sample, sample]
+                DspNode.Osc { wave, phase: ph, hz: move hz_l, depth: move d_l }
+            }
+            .Noise { state, color, mem } => {
+                let st = dsp_scramble(state)
+                let m = mem
+                let w = ((st >> 8u32).to_f32() * (1.0f32 / 8388608.0f32)) - 1.0f32
+                let sample = match color {
+                    .White => w
+                    .Pink => {
+                        m[0u64] = 0.99765f32 * m[0u64] + 0.099046f32 * w
+                        m[1u64] = 0.963f32 * m[1u64] + 0.296516f32 * w
+                        m[2u64] = 0.57f32 * m[2u64] + 1.05269f32 * w
+                        (m[0u64] + m[1u64] + m[2u64] + 0.1848f32 * w) * 0.22f32
+                    }
+                    .Brown => {
+                        m[0u64] = 0.998f32 * m[0u64] + 0.032f32 * w
+                        m[0u64]
+                    }
+                }
+                v = [sample, sample]
+                DspNode.Noise { state: st, color, mem: m }
+            }
+            .Gain { gain, pan } => {
+                let g_l = move gain
+                let p_l = move pan
+                let inp = dsp.slots[refs[0u64]]
+                let g = g_l.at(i, params)
+                v = equal_power_balance([inp[0u64] * g, inp[1u64] * g], p_l.at(i, params))
+                DspNode.Gain { gain: move g_l, pan: move p_l }
+            }
+            .Multiply => {
+                let a = dsp.slots[refs[0u64]]
+                let b = dsp.slots[refs[1u64]]
+                v = [a[0u64] * b[0u64], a[1u64] * b[1u64]]
+                DspNode.Multiply
+            }
+            .Mix => {
+                let l = 0.0f32
+                let r = 0.0f32
+                for k in 0u64..refs.len() {
+                    l += dsp.slots[refs[k]][0u64]
+                    r += dsp.slots[refs[k]][1u64]
+                }
+                v = [l, r]
+                DspNode.Mix
+            }
+            .Envelope { adsr } => {
+                let inp = dsp.slots[refs[0u64]]
+                let g = adsr.gain(i)
+                v = [inp[0u64] * g, inp[1u64] * g]
+                DspNode.Envelope { adsr }
+            }
+            .Filter { svf, hz } => {
+                let flt = move svf
+                let hz_l = move hz
+                let inp = dsp.slots[refs[0u64]]
+                v = flt.process(inp, hz_l.at(i, params))
+                DspNode.Filter { svf: move flt, hz: move hz_l }
+            }
+            .Delay { buf_l, buf_r, cursor, feedback, ping_pong, mix } => {
+                let bl = move buf_l
+                let br = move buf_r
+                let cur = cursor
+                let m_l = move mix
+                let inp = dsp.slots[refs[0u64]]
+                let dl = bl[cur]
+                let dr = br[cur]
+                let el = if ping_pong { dr } else { dl }
+                let er = if ping_pong { dl } else { dr }
+                bl[cur] = inp[0u64] + el * feedback
+                br[cur] = inp[1u64] + er * feedback
+                cur = (cur + 1u64) % bl.len()
+                let m = m_l.at(i, params)
+                v = [inp[0u64] + (dl - inp[0u64]) * m, inp[1u64] + (dr - inp[1u64]) * m]
+                DspNode.Delay { buf_l: move bl, buf_r: move br, cursor: cur, feedback, ping_pong, mix: move m_l }
+            }
+            .Reverb { fdn, conv, scratch_l, scratch_r, mix } => {
+                let rf = move fdn
+                let rc = move conv
+                let sl = move scratch_l
+                let sr = move scratch_r
+                let m_l = move mix
+                let inp = dsp.slots[refs[0u64]]
+                let wet: [f32; 2] = [0.0f32; 2]
+                let rc2: Option<Room> = match move rc {
+                    .Some(room) => {
+                        let rm = move room
+                        sl[0u64] = inp[0u64]
+                        sr[0u64] = inp[1u64]
+                        rm.run(mut sl.items.slice_mut(0u64, 1u64), mut sr.items.slice_mut(0u64, 1u64))
+                        wet = [sl[0u64], sr[0u64]]
+                        .Some(move rm)
+                    }
+                    .None => {
+                        wet = rf.process_wet(inp)
+                        .None
+                    }
+                }
+                let m = m_l.at(i, params)
+                v = [inp[0u64] + (wet[0u64] - inp[0u64]) * m, inp[1u64] + (wet[1u64] - inp[1u64]) * m]
+                DspNode.Reverb { fdn: move rf, conv: move rc2, scratch_l: move sl, scratch_r: move sr, mix: move m_l }
+            }
+            .Drive { amount, mix } => {
+                let a_l = move amount
+                let m_l = move mix
+                let inp = dsp.slots[refs[0u64]]
+                let k = a_l.at(i, params)
+                let m = m_l.at(i, params)
+                let sl = inp[0u64] * (1.0f32 + k) / (1.0f32 + std.f32.abs(inp[0u64]) * k)
+                let sr = inp[1u64] * (1.0f32 + k) / (1.0f32 + std.f32.abs(inp[1u64]) * k)
+                v = [inp[0u64] + (sl - inp[0u64]) * m, inp[1u64] + (sr - inp[1u64]) * m]
+                DspNode.Drive { amount: move a_l, mix: move m_l }
+            }
+            .Quartz { clock, trigger_on_beats, trigger_on_subdivisions, events } => {
+                let clk = move clock
+                let evs = move events
+                let n_evs = clk.advance_sample(mut evs)
+                let trig_gain = 0.0f32
+                let trig_pitch = 0.0f32
+                let fired = false
+                for ei in 0u64..n_evs {
+                    let ev = evs[ei]
+                    let is_hit = ev.kind == .Trigger
+                        || (trigger_on_beats && (ev.kind == .BarDownbeat || ev.kind == .Beat))
+                        || (trigger_on_subdivisions && ev.kind == .Subdivision)
+                    if is_hit && (!fired || ev.kind == .Trigger) {
+                        trig_gain = ev.gain
+                        trig_pitch = ev.pitch
+                        fired = true
+                    }
+                }
+                v = if fired { [trig_gain, trig_pitch] } else { [0.0f32, 0.0f32] }
+                DspNode.Quartz { clock: move clk, trigger_on_beats, trigger_on_subdivisions, events: move evs }
+            }
+            .Granular { synth, source, has_trigger, prev_trig, grain_duration, density, pitch_ratio, time_stretch, gain } => {
+                let sy = move synth
+                let src = move source
+                let gd_l = move grain_duration
+                let dn_l = move density
+                let pr_l = move pitch_ratio
+                let ts_l = move time_stretch
+                let gn_l = move gain
+                sy.params.grain_duration_s = gd_l.at(i, params)
+                sy.params.density_hz = dn_l.at(i, params)
+                sy.params.pitch_ratio = pr_l.at(i, params) * pitch
+                sy.params.time_stretch = ts_l.at(i, params)
+                sy.params.gain = gn_l.at(i, params)
+                let next_prev = prev_trig
+                if has_trigger && !refs.is_empty() {
+                    let tr = dsp.slots[refs[0u64]]
+                    let tg = tr[0u64]
+                    if tg > 0.0f32 && prev_trig <= 0.0f32 {
+                        let tp = if tr[1u64] > 0.05f32 { tr[1u64] } else { 1.0f32 }
+                        sy.spawn_grain(src, 0.0f32, tg, tp)
+                    }
+                    next_prev = tg
+                }
+                v = sy.render_sample(src)
+                DspNode.Granular {
+                    synth: move sy, source: move src, has_trigger, prev_trig: next_prev
+                    grain_duration: move gd_l, density: move dn_l, pitch_ratio: move pr_l, time_stretch: move ts_l, gain: move gn_l
+                }
+            }
+            .QuartzGranular { node, source, grain_duration, density, pitch_ratio, time_stretch, gain } => {
+                let qn = move node
+                let src = move source
+                let gd_l = move grain_duration
+                let dn_l = move density
+                let pr_l = move pitch_ratio
+                let ts_l = move time_stretch
+                let gn_l = move gain
+                qn.synth.params.grain_duration_s = gd_l.at(i, params)
+                qn.synth.params.density_hz = dn_l.at(i, params)
+                qn.synth.params.pitch_ratio = pr_l.at(i, params) * pitch
+                qn.synth.params.time_stretch = ts_l.at(i, params)
+                qn.synth.params.gain = gn_l.at(i, params)
+                v = qn.render_sample(src)
+                DspNode.QuartzGranular {
+                    node: move qn, source: move src
+                    grain_duration: move gd_l, density: move dn_l, pitch_ratio: move pr_l, time_stretch: move ts_l, gain: move gn_l
+                }
+            }
+        }
+        dsp.nodes[s] = move next_node
+        if !std.f32.is_finite(v[0u64]) || !std.f32.is_finite(v[1u64]) || std.f32.abs(v[0u64]) > 65536.0f32 || std.f32.abs(v[1u64]) > 65536.0f32 {
+            return ([0.0f32, 0.0f32], false)
+        }
+        dsp.slots[s] = v
+    }
+    let out = equal_power_balance(dsp.slots[count - 1u64], plan.pan)
+    let scale = plan.gain * gate
+    ([out[0u64] * scale, out[1u64] * scale], true)
+}
+
+/// Pre-rendered finite procedural sound graph clip with metering and BLAKE3 digest.
+pub struct BakedClip {
+    pub id: str
+    pub clip: Clip
+    pub peak: f32
+    pub rms: f32
+    pub clipped: u64
+    pub digest: str
+}
+
+pub fn BakedClip.clone_baked(b: BakedClip) -> BakedClip {
+    let data = Vec.with_capacity<f32>(b.clip.data.len())
+    for i in 0u64..b.clip.data.len() { data.push(b.clip.data[i]) }
+    BakedClip {
+        id: b.id.clone(), clip: Clip { channels: b.clip.channels, rate: b.clip.rate, frames: b.clip.frames, data: move data }
+        peak: b.peak, rms: b.rms, clipped: b.clipped, digest: b.digest.clone()
+    }
+}
+
+/// Renders a finite `GraphPlan` to an exact 48 kHz interleaved stereo `BakedClip`.
+pub fn bake_graph(plan: GraphPlan, sample_names: [str], clips: [Clip]) -> Result<BakedClip, str> {
+    if plan.continuous { return .Err("a continuous graph needs a sample-clock stream") }
+    let dsp = VoiceDsp.new(plan, sample_names, clips)?
+    let n = plan.samples.to_u64()
+    let data = Vec.with_capacity<f32>(n * 2u64)
+    let fade = graph_frames(plan.fade)
+    let peak = 0.0f32
+    let sum_sq = 0.0f64
+    let clipped = 0u64
+    let empty_params: [f32; 0] = []
+    for i in 0u32..plan.samples {
+        let rev = plan.samples - 1u32 - i
+        let edge = if i < rev { i } else { rev }
+        let gate = if fade > 0u32 && edge < fade { edge.to_f32() / fade.to_f32() } else { 1.0f32 }
+        let (frame, ok) = dsp.frame(plan, i, empty_params, 1.0f32, gate, clips)
+        if !ok { return .Err("graph ${plan.id}: signal overflow at sample ${i}") }
+        let l = frame[0u64]
+        let r = frame[1u64]
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        if al > peak { peak = al }
+        if ar > peak { peak = ar }
+        if al > 1.0f32 { clipped += 1u64 }
+        if ar > 1.0f32 { clipped += 1u64 }
+        sum_sq += l.to_f64() * l.to_f64() + r.to_f64() * r.to_f64()
+        data.push(l)
+        data.push(r)
+    }
+    let rms = if data.is_empty() { 0.0f32 } else { std.f64.sqrt(sum_sq / data.len().to_f64()).to_f32() }
+    let digest = pcm_digest(data.view_of())
+    .Ok(BakedClip {
+        id: plan.id.clone(), clip: Clip { channels: 2u64, rate: 48000.0f64, frames: n, data: move data }
+        peak, rms, clipped, digest
+    })
+}

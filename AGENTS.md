@@ -72,7 +72,7 @@ Many games run **1,000+ skinned units** on default LBS with optional features tu
 
 Before committing or claiming any engine/plugin change is done:
 
-- **Perf & static guards:** Run `python3 scripts/check-perf-guards.py --strict-plugins` (must pass all 13 guards with `rfl=0/0`, `tvc=0/0`, and **every new non-test `.blood` file `<= 800` LOC** — legacy >800-LOC files are frozen at their current ceilings and must never grow).
+- **Perf & static guards:** Run `python3 scripts/check-perf-guards.py --strict-plugins` (must pass all 13 guards with `rfl=0/0`, `tvc=0/0`, and **every non-test `.blood` file `<= 800` LOC**, also those that a script writes).
 - **Compiler & lint:** Run `./scripts/check.sh --changed` (runs `venom check --all-errors`, `venom lint` on modified files, static perf guards, and `venom test --all-reaching` only on affected targets) or `./scripts/with-env venom check <modified packages>` and `./scripts/with-env venom lint <modified files>` (0 warnings, 0 `temp_view_clone`, 0 new `large_copy_struct`).
 - **Generated sources:** Whenever `.wgsl` files or player assets change, run `python3 scripts/shader_texts.py --write` and verify `shader_texts.py --check`, `play_texts.py --check`, and `release_licenses.py --verify`.
 - **Real execution proofs:** Run `--release` tests covering your change (never debug-only); GPU/shader changes must pass real hardware Metal/Vulkan/D3D12 tests with validation enabled (`0` validation errors, `0` leaked GPU leases); rendering/stage performance changes must be measured in a **real browser** (not just headless unit tests), including a dormant LBS crowd check.

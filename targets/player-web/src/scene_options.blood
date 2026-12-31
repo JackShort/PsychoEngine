@@ -1,0 +1,436 @@
+/// Reads the options of a scene: surface format, grade, optics and levels.
+namespace pe_player_web
+
+pub const UI_LAYER_READBACK_ID: u32 = 0x5549_4c59u32
+pub const CLUSTER_SNAPSHOT_READBACK_ID: u32 = pe_render.CUT_AUDIT_READBACK
+pub const HDR_REGION_READBACK_ID: u32 = pe_render.HDR_REGION_READBACK_ID
+pub const WEB_HDR_HEADROOM: f32 = 3.0f32
+
+priv fn web_surface_format_pascal(fmt: str) -> str {
+    if fmt == "rgba16float" || fmt == "Rgba16Float" { return "Rgba16Float" }
+    if fmt == "bgra8unorm" || fmt == "Bgra8Unorm" { return "Bgra8Unorm" }
+    if fmt == "rgba8unorm" || fmt == "Rgba8Unorm" { return "Rgba8Unorm" }
+    if fmt == "bgra8unorm-srgb" || fmt == "Bgra8UnormSrgb" { return "Bgra8UnormSrgb" }
+    if fmt == "rgba8unorm-srgb" || fmt == "Rgba8UnormSrgb" { return "Rgba8UnormSrgb" }
+    "Bgra8Unorm"
+}
+
+/// Exact 1:1 port of `origin/main:crates/render/src/output.rs::choose`.
+priv fn web_choose_output(requested: str, extended: bool, display_range: str) -> (bool, str) {
+    if requested == "sdr" { return (false, "requested") }
+    if !extended { return (false, "the surface has no extended-range format") }
+    if requested == "hdr" { return (true, "requested") }
+    if display_range == "high" { return (true, "the display reports a high dynamic range") }
+    if display_range == "standard" { return (false, "the display reports a standard range") }
+    (false, "the display's range is unknown")
+}
+
+priv fn parse_json_f32_3(v: std.json.Value, key: str, fallback: [f32; 3]) -> [f32; 3] {
+    if v.get_view(key) is .Some(.List { items }) && items.len() >= 3u64 {
+        return [
+            (items[0u64].as_f64() ?? fallback[0u64].to_f64()).to_f32(),
+            (items[1u64].as_f64() ?? fallback[1u64].to_f64()).to_f32(),
+            (items[2u64].as_f64() ?? fallback[2u64].to_f64()).to_f32(),
+        ]
+    }
+    fallback
+}
+
+/// Parses a `world.Grade` JSON override matching `origin/main:crates/world/src/grading.rs` (`#[serde(default)]`).
+pub fn parse_web_grade_value(v: std.json.Value) -> Result<world.Grade, str> {
+    let g = world.Grade.default()
+    if !v.is_object() { return .Err("grade must be an object") }
+    if v.get_view("curve") is .Some(cv) {
+        if cv.as_str() is .Some(s) {
+            if s == "film" { g.curve = .Film }
+            else if s == "neutral" { g.curve = .Neutral }
+            else if s == "linear" { g.curve = .Linear }
+            else if s == "aces2" { g.curve = .Aces2 }
+            else if s == "agx" { g.curve = .Agx }
+            else if s == "agxPunchy" { g.curve = .AgxPunchy }
+            else { return .Err("unknown grade curve ${s}") }
+        }
+    }
+    if v.get_view("stops") is .Some(x) { if x.as_f64() is .Some(n) { g.stops = n.to_f32() } }
+    g.white_balance = parse_json_f32_3(v, "whiteBalance", g.white_balance)
+    if v.get_view("contrast") is .Some(x) { if x.as_f64() is .Some(n) { g.contrast = n.to_f32() } }
+    if v.get_view("saturation") is .Some(x) { if x.as_f64() is .Some(n) { g.saturation = n.to_f32() } }
+    g.lift = parse_json_f32_3(v, "lift", g.lift)
+    g.gain = parse_json_f32_3(v, "gain", g.gain)
+    if v.get_view("gamma") is .Some(x) { if x.as_f64() is .Some(n) { g.gamma = n.to_f32() } }
+    if v.get_view("vignette") is .Some(x) { if x.as_f64() is .Some(n) { g.vignette = n.to_f32() } }
+    if v.get_view("bloom") is .Some(x) { if x.as_f64() is .Some(n) { g.bloom = n.to_f32() } }
+    if v.get_view("bloomThreshold") is .Some(x) { if x.as_f64() is .Some(n) { g.bloom_threshold = n.to_f32() } }
+    if v.get_view("sharpen") is .Some(x) { if x.as_f64() is .Some(n) { g.sharpen = n.to_f32() } }
+    if v.get_view("grain") is .Some(x) { if x.as_f64() is .Some(n) { g.grain = n.to_f32() } }
+    if v.get_view("autoExposure") is .Some(av) && av.is_object() {
+        let ae = world.AutoExposure.default()
+        if av.get_view("key") is .Some(x) { if x.as_f64() is .Some(n) { ae.key = n.to_f32() } }
+        if av.get_view("minExposure") is .Some(x) { if x.as_f64() is .Some(n) { ae.min_exposure = n.to_f32() } }
+        if av.get_view("maxExposure") is .Some(x) { if x.as_f64() is .Some(n) { ae.max_exposure = n.to_f32() } }
+        if av.get_view("speed") is .Some(x) { if x.as_f64() is .Some(n) { ae.speed = n.to_f32() } }
+        ae.validate()?
+        g.auto_exposure = .Some(ae)
+    }
+    if v.get_view("motionBlur") is .Some(mv) && mv.is_object() {
+        let mb = world.MotionBlurConfig.default()
+        if mv.get_view("shutterAngle") is .Some(x) { if x.as_f64() is .Some(n) { mb.shutter_angle = n.to_f32() } }
+        if mv.get_view("maxRadiusPx") is .Some(x) { if x.as_f64() is .Some(n) { mb.max_radius_px = n.to_f32() } }
+        g.motion_blur = .Some(mb)
+    }
+    if v.get_view("lensOptics") is .Some(lv) && lv.is_object() {
+        let lo = world.LensOptics.default()
+        if lv.get_view("chromaticAberration") is .Some(x) { if x.as_f64() is .Some(n) { lo.chromatic_aberration = n.to_f32() } }
+        if lv.get_view("lensDistortion") is .Some(x) { if x.as_f64() is .Some(n) { lo.lens_distortion = n.to_f32() } }
+        if lv.get_view("bloomStreak") is .Some(x) { if x.as_f64() is .Some(n) { lo.bloom_streak = n.to_f32() } }
+        if lv.get_view("lutStrength") is .Some(x) { if x.as_f64() is .Some(n) { lo.lut_strength = n.to_f32() } }
+        lo.validate()?
+        g.lens_optics = .Some(lo)
+    }
+    if v.get_view("colorLut") is .Some(cv) && cv.is_object() {
+        let cl = world.ColorLutConfig.default()
+        if cv.get_view("contrast") is .Some(x) { if x.as_f64() is .Some(n) { cl.contrast = n.to_f32() } }
+        if cv.get_view("warmth") is .Some(x) { if x.as_f64() is .Some(n) { cl.warmth = n.to_f32() } }
+        if cv.get_view("tealShadows") is .Some(x) { if x.as_f64() is .Some(n) { cl.teal_shadows = n.to_f32() } }
+        if cv.get_view("saturation") is .Some(x) { if x.as_f64() is .Some(n) { cl.saturation = n.to_f32() } }
+        cl.validate()?
+        g.color_lut = .Some(cl)
+    }
+    .Ok(g)
+}
+
+/// Parses a `world.CameraOptics` JSON override matching `origin/main:crates/world/src/grading.rs::Optics`.
+pub fn parse_web_optics_value(v: std.json.Value) -> Result<world.CameraOptics, str> {
+    if !v.is_object() { return .Err("optics must be an object") }
+    let focus = match v.get_view("focusMeters") {
+        .Some(x) => match x.as_f64() { .Some(n) => n.to_f32(), .None => return .Err("optics.focusMeters required") }
+        .None => return .Err("optics.focusMeters required")
+    }
+    let aperture = match v.get_view("aperture") {
+        .Some(x) => match x.as_f64() { .Some(n) => n.to_f32(), .None => return .Err("optics.aperture required") }
+        .None => return .Err("optics.aperture required")
+    }
+    let sensor = match v.get_view("sensorHeightMm") {
+        .Some(x) => (x.as_f64() ?? 24.0).to_f32()
+        .None => 24.0f32
+    }
+    let max_r = match v.get_view("maxRadiusPx") {
+        .Some(x) => (x.as_f64() ?? 10.0).to_f32()
+        .None => 10.0f32
+    }
+    let blades = match v.get_view("blades") {
+        .Some(x) => (x.as_u64() ?? 0u64).to_u32()
+        .None => 0u32
+    }
+    let shutter = match v.get_view("shutterAngle") {
+        .Some(x) => (x.as_f64() ?? 0.0).to_f32()
+        .None => 0.0f32
+    }
+    .Ok(world.CameraOptics {
+        focus_meters: focus
+        aperture
+        sensor_height_mm: sensor
+        max_radius_px: max_r
+        blades
+        shutter_angle: shutter
+    })
+}
+
+pub fn write_web_grade_json(mut jw: std.json.Writer, g: world.Grade) {
+    let curve_s = g.curve.name()
+    jw.begin_object()
+    jw.field_str("curve", curve_s)
+    jw.field_f64("stops", g.stops.to_f64())
+    jw.key("whiteBalance"); jw.begin_array(); jw.f64(g.white_balance[0u64].to_f64()); jw.f64(g.white_balance[1u64].to_f64()); jw.f64(g.white_balance[2u64].to_f64()); jw.end_array()
+    jw.field_f64("contrast", g.contrast.to_f64())
+    jw.field_f64("saturation", g.saturation.to_f64())
+    jw.key("lift"); jw.begin_array(); jw.f64(g.lift[0u64].to_f64()); jw.f64(g.lift[1u64].to_f64()); jw.f64(g.lift[2u64].to_f64()); jw.end_array()
+    jw.key("gain"); jw.begin_array(); jw.f64(g.gain[0u64].to_f64()); jw.f64(g.gain[1u64].to_f64()); jw.f64(g.gain[2u64].to_f64()); jw.end_array()
+    jw.field_f64("gamma", g.gamma.to_f64())
+    jw.field_f64("vignette", g.vignette.to_f64())
+    jw.field_f64("bloom", g.bloom.to_f64())
+    jw.field_f64("bloomThreshold", g.bloom_threshold.to_f64())
+    jw.field_f64("sharpen", g.sharpen.to_f64())
+    jw.field_f64("grain", g.grain.to_f64())
+    if g.auto_exposure is .Some(ae) {
+        jw.key("autoExposure")
+        jw.begin_object()
+        jw.field_f64("key", ae.key.to_f64())
+        jw.field_f64("minExposure", ae.min_exposure.to_f64())
+        jw.field_f64("maxExposure", ae.max_exposure.to_f64())
+        jw.field_f64("speed", ae.speed.to_f64())
+        jw.end_object()
+    }
+    if g.motion_blur is .Some(mb) {
+        jw.key("motionBlur")
+        jw.begin_object()
+        jw.field_f64("shutterAngle", mb.shutter_angle.to_f64())
+        jw.field_f64("maxRadiusPx", mb.max_radius_px.to_f64())
+        jw.end_object()
+    }
+    if g.lens_optics is .Some(lo) {
+        jw.key("lensOptics")
+        jw.begin_object()
+        jw.field_f64("chromaticAberration", lo.chromatic_aberration.to_f64())
+        jw.field_f64("lensDistortion", lo.lens_distortion.to_f64())
+        jw.field_f64("bloomStreak", lo.bloom_streak.to_f64())
+        jw.field_f64("lutStrength", lo.lut_strength.to_f64())
+        jw.end_object()
+    }
+    if g.color_lut is .Some(cl) {
+        jw.key("colorLut")
+        jw.begin_object()
+        jw.field_f64("contrast", cl.contrast.to_f64())
+        jw.field_f64("warmth", cl.warmth.to_f64())
+        jw.field_f64("tealShadows", cl.teal_shadows.to_f64())
+        jw.field_f64("saturation", cl.saturation.to_f64())
+        jw.end_object()
+    }
+    jw.end_object()
+}
+
+pub fn write_web_optics_json(mut jw: std.json.Writer, o_opt: Option<world.CameraOptics>) {
+    match o_opt {
+        .Some(o) => {
+            jw.begin_object()
+            jw.field_f64("focusMeters", o.focus_meters.to_f64())
+            jw.field_f64("aperture", o.aperture.to_f64())
+            jw.field_f64("sensorHeightMm", o.sensor_height_mm.to_f64())
+            jw.field_f64("maxRadiusPx", o.max_radius_px.to_f64())
+            jw.field_u64("blades", o.blades.to_u64())
+            jw.field_f64("shutterAngle", o.shutter_angle.to_f64())
+            jw.end_object()
+        }
+        .None => jw.null()
+    }
+}
+
+/// Model-level cluster metadata for exact 1:1 `clusterAdvice` reporting
+/// (`origin/main:crates/render/src/refinement.rs::advice`).
+pub struct WebModelAdviceMeta {
+    pub slot: u32
+    pub source: str
+    pub placements: u64
+    pub source_triangles: u64
+    pub clustered: bool
+    pub conventional_reason: str
+}
+
+priv const PRESENT_BLIT_WGSL: str = "@group(0) @binding(0) var src_tex: texture_2d<f32>;\n@group(0) @binding(1) var src_samp: sampler;\nstruct BlitQuad { @builtin(position) pos: vec4f, @location(0) uv: vec2f }\n@vertex fn vs(@builtin(vertex_index) i: u32) -> BlitQuad {\n    let x = f32((i << 1u) & 2u);\n    let y = f32(i & 2u);\n    return BlitQuad(vec4f(x * 2. - 1., 1. - y * 2., 0., 1.), vec2f(x, y));\n}\n@fragment fn fs(q: BlitQuad) -> @location(0) vec4f {\n    return textureSampleLevel(src_tex, src_samp, q.uv, 0.);\n}\n"
+
+priv const UI_PREMUL_BLEND: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
+    color: pe_gpu_abi.BlendPart {
+        src: pe_gpu_abi.FACTOR_ONE
+        dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+        op: pe_gpu_abi.BLEND_ADD
+    }
+    alpha: pe_gpu_abi.BlendPart {
+        src: pe_gpu_abi.FACTOR_ONE
+        dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+        op: pe_gpu_abi.BLEND_ADD
+    }
+}
+
+priv fn block_format_from_code(code: u32) -> art.BlockFormat {
+    match code {
+        1u32 => .Bc7
+        2u32 => .Astc4x4
+        3u32 => .Etc2Rgba8
+        _ => .Rgba8
+    }
+}
+
+priv fn tier_from_options(compact: bool, tier_name: str) -> pe_render.QualityTier {
+    if !tier_name.is_empty() {
+        if pe_render.QualityTier.parse(tier_name) is .Some(t) { return t }
+    }
+    if compact { pe_render.QualityTier.Compact } else { pe_render.QualityTier.Standard }
+}
+
+priv fn aa_from_code(code: u32) -> pe_render.AntiAliasing {
+    match code {
+        0u32 => .Off
+        1u32 => .Fxaa
+        _ => .Tsr
+    }
+}
+
+priv fn aa_from_name(name: str) -> pe_render.AntiAliasing {
+    pe_render.AntiAliasing.parse(name) ?? pe_render.AntiAliasing.Tsr
+}
+
+priv fn make_web_pack_ticket() -> art.PackTicket {
+    let pf = art.PackFiles.new(art.PackManifest.of_files(pe_codec.SortedMap.new<Vec<u8>>()))
+    let t = pf.ask(.Maps, "", .Raw)
+    art.PackFiles.close(move pf)
+    t
+}
+
+priv fn build_textures_from_layers(
+    layers: [art.MaterialLayer],
+    coarse_bytes: [u8],
+    cooked_files: Option<pe_codec.SortedMap<Vec<u8>>>,
+    format: art.BlockFormat,
+) -> pe_render.Textures {
+    let t = pe_render.Textures { format, all: [] }
+    let spans: Vec<art.EncodedMaterialSpan> = if !coarse_bytes.is_empty() {
+        match try art.parse_material_stream(coarse_bytes) {
+            .Ok(v) => move v
+            .Err(_) => []
+        }
+    } else {
+        []
+    }
+
+    for i in 0u64..layers.len() {
+        let layer = layers[i].clone()
+        let packet: Option<Vec<u8>> = .None
+
+        // 1. Prefer matching tile inside caller-supplied `coarse_bytes`
+        let best_span: Option<art.EncodedMaterialSpan> = .None
+        for si in 0u64..spans.len() {
+            let sp = spans[si]
+            if sp.slot == layer.slot && sp.edge <= 512u32 {
+                let better = match best_span { .Some(b) => sp.edge > b.edge, .None => true }
+                if better { best_span = .Some(sp) }
+            }
+        }
+        if best_span is .Some(sp) {
+            if (try art.prepare_material(coarse_bytes[sp.packet_start..sp.packet_end], format, .None)) is .Ok(p) {
+                packet = .Some(move p)
+            }
+        }
+
+        // 2. Otherwise check cooked in-memory files (`materials/<slot>-512.mat` / `256.mat`)
+        if packet is .None {
+            if cooked_files is .Some(cf) {
+                let edges: [u32; 2] = [512u32, 256u32]
+                for edge in edges {
+                    if !(packet is .None) { break }
+                    let fname = art.material_file("", layer.slot, edge)
+                    if cf.get_view(fname) is .Some(raw) {
+                        if (try art.prepare_material(raw.view_of(), format, .None)) is .Ok(p) {
+                            packet = .Some(move p)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Browser startup allocates the surface arrays before the coarse
+        // packet arrives. A fabricated 64px level would prevent that same
+        // level from being uploaded and incorrectly colour the ray proxies.
+        let pending = packet is .None
+        let final_pkt: Vec<u8> = match move packet { .Some(p) => move p, .None => [] }
+        let mean = pe_math.Vec3.from_array(layer.average ?? [0.18f32, 0.18f32, 0.18f32])
+        t.all.push(pe_render.Texture { layer: move layer, shared: false, packet: move final_pkt, mean, pending })
+    }
+    move t
+}
+
+/// Applies per-level `terrain` and `environment` overrides from `game.play.levels.scenes[level_id]`
+/// (accepting either raw `world.json` or `game.json`), matching `desktop_apply_level_overrides` 1:1.
+@inline(never)
+priv fn web_apply_level_overrides(mut proj: world.Project, raw_game_or_world_json: str, level_id: str) {
+    if raw_game_or_world_json.is_empty() || level_id.is_empty() { return }
+    let gv = web_game_value(raw_game_or_world_json) catch { _ => return }
+    let .Some(pl) = gv.get_view("play") else { return }
+    let .Some(lv) = pl.get_view("levels") else { return }
+    let .Some(sc) = lv.get_view("scenes") else { return }
+    let .Some(lvl_v) = sc.get_view(level_id) else { return }
+    if !lvl_v.is_object() { return }
+    if lvl_v.get_view("terrain") is .Some(tv) && tv.is_object() {
+        if world.Terrain.from_text(tv.encode()) is .Ok(t_parsed) {
+            proj.game.terrain = .Some(move t_parsed)
+        }
+    }
+    if lvl_v.get_view("environment") is .Some(ev) && ev.is_object() {
+        let mini_game = "{\"schema\":1,\"id\":\"_\",\"scene\":\"_\",\"environment\":${ev.encode()}}"
+        let parsed = world.read_project_playable(world.ProjectTexts.new(mini_game))
+        proj.game.environment = move parsed.project.game.environment
+    }
+}
+
+/// Clones the authored project scoped strictly to the currently active level (or resident streamed cells)
+/// so `ScenePack` / `SceneCast.of` matches the active level's cooked `scenery.json` 1:1, applies
+/// per-level `terrain` and `environment` overrides, and never trips `"missing visual slot"` on
+/// entities belonging to other levels (`hall` vs `vault`).
+fn scoped_project_for_active_level(game: WebGameSession) -> Result<world.Project, str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
+    let proj = authored.clone_project()
+    if proj.game.play is .Some(play) && play.levels is .Some(plan) {
+        if plan.streamed {
+            // Streamed worlds cook `scenery.json` from the shared shell (shared roots + descendants,
+            // opening camera at index 0, void terrain; matching `stream_looks.blood::stream_build_shell`).
+            let places = std.Map.new<str, u64>()
+            for i in 0u64..proj.scene.entities.len() {
+                let _ = places.insert(proj.scene.entities[i].id.clone(), i)
+            }
+            let is_shared = Vec.filled<bool>(proj.scene.entities.len(), false)
+            for i in 0u64..plan.shared.len() {
+                if places.lookup(plan.shared[i]) is .Some(at) { is_shared[at] = true }
+            }
+            let kept = Vec.new<world.Entity>()
+            for i in 0u64..proj.scene.entities.len() {
+                let root = i
+                let steps: u64 = 0u64
+                while proj.scene.entities[root].parent is .Some(up) && steps <= proj.scene.entities.len() {
+                    let .Some(next) = places.lookup(up) else { break }
+                    root = next
+                    steps += 1u64
+                }
+                if is_shared[root] {
+                    kept.push(proj.scene.entities[i].clone_entity())
+                }
+            }
+            let wanted_cam: Option<str> = .None
+            for si in 0u64..plan.scenes.len() {
+                if plan.scenes[si].id == plan.initial {
+                    wanted_cam = match plan.scenes[si].camera { .Some(c) => .Some(c.clone()), .None => .None }
+                    break
+                }
+            }
+            let cam_idx: Option<u64> = .None
+            for i in 0u64..kept.len() {
+                if kept[i].camera is .None { continue }
+                if wanted_cam is .Some(cid) {
+                    if kept[i].id == cid { cam_idx = .Some(i); break }
+                } else {
+                    cam_idx = .Some(i)
+                    break
+                }
+            }
+            if cam_idx is .Some(ci) && ci > 0u64 {
+                let ordered = Vec.with_capacity<world.Entity>(kept.len())
+                ordered.push(kept[ci].clone_entity())
+                for i in 0u64..kept.len() {
+                    if i != ci { ordered.push(kept[i].clone_entity()) }
+                }
+                kept = move ordered
+            }
+            proj.scene.scene = plan.initial.clone()
+            proj.scene.entities = move kept
+            let terr = proj.game.terrain_or_default()
+            terr.form = .Void
+            terr.paths.clear()
+            terr.surfaces = .None
+            terr.water = .Dry
+            proj.game.terrain = .Some(move terr)
+        } else {
+            let active = match game.run.state.play.runtime.levels {
+                .Some(lv) => lv.active_level.clone()
+                .None => plan.initial.clone()
+            }
+            if proj.level_entities(plan, active) is .Ok(indices) {
+                let kept = Vec.with_capacity<world.Entity>(indices.len())
+                for i in 0u64..indices.len() {
+                    kept.push(proj.scene.entities[indices[i]].clone_entity())
+                }
+                proj.scene.entities = move kept
+                proj.scene.scene = active.clone()
+            }
+            web_apply_level_overrides(mut proj, game.world_text, active)
+        }
+    }
+    .Ok(move proj)
+}

@@ -1,0 +1,523 @@
+/// Evaluates statements and expressions.
+namespace pe_menu
+
+fn UiEvalCtx.call_fn_idx(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, args: [UiVal]) -> UiVal {
+    if idx >= env.script.funcs.len() || !ctx.in_budget() { return UiVal.Undefined }
+    ctx.depth += 1u32
+    let saved_ctrl = ctx.loop_ctrl
+    ctx.loop_ctrl = 0u8
+    defer { ctx.depth -= 1u32; ctx.loop_ctrl = saved_ctrl }
+    let n_params = env.script.funcs[idx].params.len()
+    let sc = UiScope.with_capacity(n_params + 8u64)
+    for i in 0u64..n_params {
+        let v: UiVal = if i < args.len() { args[i].clone_val() } else { UiVal.Undefined }
+        sc.set(env.script.funcs[idx].params[i].clone(), move v)
+    }
+    ctx.eval_stmt(env, env.script.funcs[idx].body, mut sc) ?? UiVal.Undefined
+}
+
+priv fn UiEvalCtx.call_method(mut ctx: UiEvalCtx, env: EvalEnv, recv: UiVal, method: str, args: [UiVal]) -> UiVal {
+    match recv {
+        .Undefined | .Null => .Undefined
+        .HostFn { name } if name == "Array" => ctx.call_array(env, method,args)
+        .HostFn { name } if name == "Object" => ctx.call_object(env, method,args)
+        .HostFn { name } if name == "JSON" => {
+            if args.is_empty() || (args[0u64] is .Undefined) { return .Undefined }
+            if method == "stringify" { return .Str { v: std.json.Value.encode(ctx.json_value(env, args[0u64])) } }
+            if method == "parse" {
+                let raw = uival_str(args[0u64])
+                let .Ok(data) = try std.json.Value.parse(raw) else {
+                    ctx.error = "Invalid JSON value"
+                    return .Undefined
+                }
+                return uival_from_json(data)
+            }
+            .Undefined
+        }
+        .Num { v } if method == "toFixed" => {
+            let digits = if args.is_empty() { 0.0 } else { uival_num(args[0u64]) }
+            if digits<0.0 || digits>100.0 {
+                ctx.error = "Invalid toFixed precision"
+                return .Undefined
+            }
+            .Str { v: std.text.fmt_f64_fixed_ties_even(v,digits.to_u64()) }
+        }
+        .MathObj => ctx.call_host(env, "Math.${method}", args)
+        .Array { items } => {
+            if method == "includes" && args.len() > 0u64 {
+                for i in 0u64..items.len() {
+                    if uival_strict_eq(items[i], args[0u64]) { return .Bool { v: true } }
+                }
+                return .Bool { v: false }
+            }
+            if method == "concat" {
+                let all = Vec.with_capacity<UiVal>(items.len()+args.len())
+                for item in items { all.push(item.clone_val()) }
+                for arg in args {
+                    if arg is .Array { items: more } {
+                        for value in more { all.push(value.clone_val()) }
+                    } else { all.push(arg.clone_val()) }
+                }
+                return .Array { items: move all }
+            }
+            if (method == "map" || method == "filter" || method == "some" || method == "find") && !args.is_empty() {
+                return ctx.eval_array_iter_method(env, items.view_of(), method, args[0u64])
+            }
+            if method == "join" {
+                let sep = if args.len() > 0u64 { uival_str(args[0u64]) } else { "," }
+                let parts = Vec.with_capacity<str>(items.len())
+                for i in 0u64..items.len() { parts.push(uival_str(items[i])) }
+                return .Str { v: std.text.join(parts, sep) }
+            }
+            .Undefined
+        }
+        .Str { v } => {
+            if method == "replace" && args.len() >= 2u64 {
+                return .Str { v: str_replace_first(v, uival_str(args[0u64]), uival_str(args[1u64])) }
+            }
+            if method == "includes" && args.len() >= 1u64 {
+                return .Bool { v: v.contains(uival_str(args[0u64])) }
+            }
+            if method == "startsWith" && args.len() >= 1u64 {
+                return .Bool { v: v.starts_with(uival_str(args[0u64])) }
+            }
+            if method == "endsWith" && args.len() >= 1u64 {
+                return .Bool { v: v.ends_with(uival_str(args[0u64])) }
+            }
+            if method == "toUpperCase" { return .Str { v: std.text.upper(v) } }
+            if method == "toLowerCase" { return .Str { v: std.text.lower(v) } }
+            if method == "slice" {
+                let n = v.len().to_i64()
+                let from = if args.is_empty() { 0i64 } else { uival_num(args[0u64]).to_i64() }
+                let to = if args.len()<2u64 { n } else { uival_num(args[1u64]).to_i64() }
+                if from<0i64 { from += n }
+                if to<0i64 { to += n }
+                from = std.num.max<i64>(0i64,std.num.min<i64>(from,n))
+                to = std.num.max<i64>(from,std.num.min<i64>(to,n))
+                return .Str { v: std.text.from_utf8_lossy(v[from.to_u64()..to.to_u64()]) }
+            }
+            if method == "trim" {
+                return .Str { v: std.text.trim(v) }
+            }
+            .Undefined
+        }
+        _ => {
+            let fn_v = ctx.get_prop(env, recv, method)
+            ctx.call_callable(env, fn_v, args)
+        }
+    }
+}
+
+fn UiEvalCtx.eval_stmt(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiScope) -> Option<UiVal> {
+    if !ctx.in_budget() || idx >= env.script.stmts.len() { return .None }
+    match env.script.stmts[idx] {
+        .VarDecl { names, inits } => {
+            for i in 0u64..names.len() {
+                let v: UiVal = match inits[i] {
+                    .Some(ei) => ctx.eval_expr(env, ei, mut sc)
+                    .None => UiVal.Undefined
+                }
+                sc.set(names[i].clone(), move v)
+            }
+            .None
+        }
+        .If { cond, then_s, else_s } => {
+            let cv = ctx.eval_expr(env, cond, mut sc)
+            if uival_truthy(cv) {
+                ctx.eval_stmt(env, then_s, mut sc)
+            } else if else_s is .Some(es) {
+                ctx.eval_stmt(env, es, mut sc)
+            } else {
+                .None
+            }
+        }
+        .Throw { val } => {
+            let err = ctx.eval_expr(env, val, mut sc)
+            let why = uival_str(err)
+            if ctx.error.is_empty() { ctx.error = if why.is_empty() { "Interface script exception" } else { move why } }
+            .Some(.Undefined)
+        }
+        .ForOf { name, source, body, keys } => {
+            let value = ctx.eval_expr(env, source, mut sc)
+            let iterable = if keys { ctx.enumerate(env, value,"keys") } else { move value }
+            let .Array { items } = iterable else {
+                ctx.error = "Interface script expected an iterable"
+                return .Some(.Undefined)
+            }
+            for i in 0u64..items.len() {
+                if !ctx.in_budget() { break }
+                sc.set(name.clone(), items[i].clone_val())
+                if ctx.eval_stmt(env, body, mut sc) is .Some(rv) {
+                    ctx.loop_ctrl = 0u8
+                    return .Some(move rv)
+                }
+                if ctx.loop_ctrl == 1u8 { ctx.loop_ctrl = 0u8; break }
+                if ctx.loop_ctrl == 2u8 { ctx.loop_ctrl = 0u8 }
+                if !ctx.error.is_empty() { break }
+            }
+            .None
+        }
+        .ForLoop { init, cond, step, body } => {
+            if init is .Some(si) {
+                if ctx.eval_stmt(env, si, mut sc) is .Some(rv) { return .Some(move rv) }
+                if !ctx.error.is_empty() { return .None }
+            }
+            loop {
+                if !ctx.in_budget() { break }
+                if cond is .Some(ci) {
+                    let cv = ctx.eval_expr(env, ci, mut sc)
+                    if !ctx.error.is_empty() || !uival_truthy(cv) { break }
+                }
+                if ctx.eval_stmt(env, body, mut sc) is .Some(rv) {
+                    ctx.loop_ctrl = 0u8
+                    return .Some(move rv)
+                }
+                if ctx.loop_ctrl == 1u8 { ctx.loop_ctrl = 0u8; break }
+                if ctx.loop_ctrl == 2u8 { ctx.loop_ctrl = 0u8 }
+                if !ctx.error.is_empty() { break }
+                if step is .Some(se) {
+                    let _ = ctx.eval_expr(env, se, mut sc)
+                    if !ctx.error.is_empty() { break }
+                }
+            }
+            .None
+        }
+        .While { cond, body } => {
+            loop {
+                if !ctx.in_budget() { break }
+                let cv = ctx.eval_expr(env, cond, mut sc)
+                if !ctx.error.is_empty() || !uival_truthy(cv) { break }
+                if ctx.eval_stmt(env, body, mut sc) is .Some(rv) {
+                    ctx.loop_ctrl = 0u8
+                    return .Some(move rv)
+                }
+                if ctx.loop_ctrl == 1u8 { ctx.loop_ctrl = 0u8; break }
+                if ctx.loop_ctrl == 2u8 { ctx.loop_ctrl = 0u8 }
+                if !ctx.error.is_empty() { break }
+            }
+            .None
+        }
+        .Break => {
+            ctx.loop_ctrl = 1u8
+            .None
+        }
+        .Continue => {
+            ctx.loop_ctrl = 2u8
+            .None
+        }
+        .Return { val } => {
+            let rv: UiVal = match val {
+                .Some(ei) => ctx.eval_expr(env, ei, mut sc)
+                .None => UiVal.Undefined
+            }
+            .Some(move rv)
+        }
+        .Block { stmts } => {
+            for i in 0u64..stmts.len() {
+                if ctx.eval_stmt(env, stmts[i], mut sc) is .Some(rv) {
+                    return .Some(move rv)
+                }
+                if ctx.loop_ctrl != 0u8 || !ctx.error.is_empty() { break }
+            }
+            .None
+        }
+        .ExprStmt { expr } => {
+            let _ = ctx.eval_expr(env, expr, mut sc)
+            .None
+        }
+    }
+}
+
+fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiScope) -> UiVal {
+    if !ctx.in_budget() || idx >= env.script.exprs.len() { return .Undefined }
+    match env.script.exprs[idx] {
+        .Null => .Null
+        .Undefined => .Undefined
+        .Bool { v } => .Bool { v }
+        .Num { v } => .Num { v }
+        .Str { v } => .Str { v: v.clone() }
+        .Ident { name } => ctx.lookup(env, sc, name)
+        .Array { items } => {
+            let out = Vec.with_capacity<UiVal>(items.len())
+            for i in 0u64..items.len() { out.push(ctx.eval_expr(env, items[i], mut sc)) }
+            .Array { items: move out }
+        }
+        .Object { keys, vals, spreads } => {
+            let ok = Vec.with_capacity<str>(keys.len())
+            let ov = Vec.with_capacity<UiVal>(keys.len())
+            for i in 0u64..keys.len() {
+                let v = ctx.eval_expr(env, vals[i], mut sc)
+                if spreads[i] {
+                    if (v is .FrameObj) || (v is .GameObj) || (v is .LiveStateObj) ||
+                        (v is .LocalObj { .. }) || (v is .StateObj) || (v is .EventObj { .. }) {
+                        v = uival_from_json(ctx.json_value(env, v))
+                    }
+                    if v is .Object { keys: sk, vals: sv } {
+                        for j in 0u64..sk.len() {
+                            ok.push(sk[j].clone())
+                            ov.push(sv[j].clone_val())
+                        }
+                    }
+                } else {
+                    ok.push(keys[i].clone())
+                    ov.push(move v)
+                }
+            }
+            .Object { keys: move ok, vals: move ov }
+        }
+        .Unary { op, arg } => {
+            if op == TK_DELETE { return ctx.delete_property(env, arg,mut sc) }
+            let av = ctx.eval_expr(env, arg, mut sc)
+            if op == TK_VOID { return .Undefined }
+            if op == TK_TYPEOF {
+                let kind = match av {
+                    .Undefined => "undefined"
+                    .Num { .. } => "number"
+                    .Str { .. } => "string"
+                    .Bool { .. } => "boolean"
+                    .Func { .. } | .Closure { .. } | .HostFn { .. } => "function"
+                    _ => "object"
+                }
+                return .Str { v:kind }
+            }
+            if op == TK_BANG { .Bool { v: !uival_truthy(av) } }
+            else if op == TK_MINUS { .Num { v: -uival_num(av) } }
+            else { .Num { v: uival_num(av) } }
+        }
+        .Binary { op, lhs, rhs } => {
+            if op == TK_AND {
+                let lv = ctx.eval_expr(env, lhs, mut sc)
+                return if !uival_truthy(lv) { move lv } else { ctx.eval_expr(env, rhs, mut sc) }
+            }
+            if op == TK_OR {
+                let lv = ctx.eval_expr(env, lhs, mut sc)
+                return if uival_truthy(lv) { move lv } else { ctx.eval_expr(env, rhs, mut sc) }
+            }
+            if op == TK_NULLISH {
+                let lv = ctx.eval_expr(env, lhs, mut sc)
+                return match lv { .Null | .Undefined => ctx.eval_expr(env, rhs, mut sc), _ => move lv }
+            }
+            if (op == TK_EQEQEQ || op == TK_NEQEQ) && lhs < env.script.exprs.len() && rhs < env.script.exprs.len() {
+                if env.script.exprs[lhs] is .Ident { name } && env.script.exprs[rhs] is .Str { v: rstr } {
+                    if sc.get_view(name) is .Some(lv) {
+                        let eq = match lv { .Str { v: lstr } => lstr == rstr, _ => false }
+                        return .Bool { v: if op == TK_EQEQEQ { eq } else { !eq } }
+                    }
+                }
+            }
+            let lv = ctx.eval_expr(env, lhs, mut sc)
+            let rv = ctx.eval_expr(env, rhs, mut sc)
+            if op == TK_COMMA { return move rv }
+            if op == TK_EQEQEQ { return .Bool { v: uival_strict_eq(lv, rv) } }
+            if op == TK_NEQEQ { return .Bool { v: !uival_strict_eq(lv, rv) } }
+            if op == TK_EQEQ { return .Bool { v: uival_loose_eq(lv, rv) } }
+            if op == TK_NEQ { return .Bool { v: !uival_loose_eq(lv, rv) } }
+            if op == TK_PLUS {
+                if (lv is .Str { .. }) || (rv is .Str { .. }) {
+                    let buf = std.bytes.Bytes.with_capacity(24u64)
+                    push_uival_str_bytes(mut buf, lv)
+                    push_uival_str_bytes(mut buf, rv)
+                    return .Str { v: buf.into_str_lossy() }
+                }
+                return .Num { v: uival_num(lv) + uival_num(rv) }
+            }
+            let a = uival_num(lv)
+            let b = uival_num(rv)
+            if op == TK_MINUS { return .Num { v: a - b } }
+            if op == TK_STAR { return .Num { v: a * b } }
+            if op == TK_SLASH { return .Num { v: if b != 0.0 { a / b } else { 0.0 } } }
+            if op == TK_PERCENT { return .Num { v: if b != 0.0 { a - std.f64.floor(a / b) * b } else { 0.0 } } }
+            if op == TK_LT { return .Bool { v: a < b } }
+            if op == TK_LE { return .Bool { v: a <= b } }
+            if op == TK_GT { return .Bool { v: a > b } }
+            if op == TK_GE { return .Bool { v: a >= b } }
+            .Undefined
+        }
+        .Ternary { cond, then_e, else_e } => {
+            let cv = ctx.eval_expr(env, cond, mut sc)
+            if uival_truthy(cv) { ctx.eval_expr(env, then_e, mut sc) } else { ctx.eval_expr(env, else_e, mut sc) }
+        }
+        .Member { obj, prop, optional: _ } => {
+            if obj < env.script.exprs.len() {
+                if env.script.exprs[obj] is .Ident { name } {
+                    if sc.get_view(name) is .Some(ov) {
+                        return ctx.get_prop(env, ov, prop)
+                    }
+                    if ctx.globals.index_of(name) is .Some(gi) {
+                        match ctx.globals.vals[gi] {
+                            .Array { items } => {
+                                if prop == "length" { return .Num { v: items.len().to_f64() } }
+                                let index = std.num.parse_u64(prop) catch { _ => return .Undefined }
+                                if index < items.len() { return items[index].clone_val() }
+                                return .Undefined
+                            }
+                            .Str { v } => {
+                                if prop == "length" { return .Num { v: interface.count_utf16_units(v).to_f64() } }
+                                return .Undefined
+                            }
+                            .Object { keys, vals } => {
+                                let i = keys.len()
+                                while i > 0u64 {
+                                    i -= 1u64
+                                    if keys[i] == prop { return vals[i].clone_val() }
+                                }
+                                return .Undefined
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let ov = ctx.eval_expr(env, obj, mut sc)
+            ctx.get_prop(env, ov, prop)
+        }
+        .Index { obj, idx: ie, optional: _ } => {
+            if obj < env.script.exprs.len() {
+                if env.script.exprs[obj] is .Ident { name } {
+                    let iv = ctx.eval_expr(env, ie, mut sc)
+                    if sc.get_view(name) is .Some(ov) {
+                        match ov {
+                            .Array { items } => {
+                                let k = uival_num(iv).to_i64()
+                                return if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
+                            }
+                            .Object { .. } | .StateObj | .LocalObj { .. } | .EventObj { .. } | .FrameObj | .GameObj | .LiveStateObj => {
+                                return ctx.get_prop(env, ov, uival_str(iv))
+                            }
+                            _ => return .Undefined
+                        }
+                    }
+                    if ctx.globals.index_of(name) is .Some(gi) {
+                        match ctx.globals.vals[gi] {
+                            .Array { items } => {
+                                let k = uival_num(iv).to_i64()
+                                return if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
+                            }
+                            .Object { keys, vals } => {
+                                let prop = uival_str(iv)
+                                let i = keys.len()
+                                while i > 0u64 {
+                                    i -= 1u64
+                                    if keys[i] == prop { return vals[i].clone_val() }
+                                }
+                                return .Undefined
+                            }
+                            _ => {}
+                        }
+                    }
+                    let ov = ctx.lookup(env, sc, name)
+                    return match ov {
+                        .Array { items } => {
+                            let k = uival_num(iv).to_i64()
+                            if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
+                        }
+                        .Object { .. } | .StateObj | .LocalObj { .. } | .EventObj { .. } | .FrameObj | .GameObj | .LiveStateObj => ctx.get_prop(env, ov, uival_str(iv))
+                        _ => .Undefined
+                    }
+                }
+            }
+            let ov = ctx.eval_expr(env, obj, mut sc)
+            let iv = ctx.eval_expr(env, ie, mut sc)
+            match ov {
+                .Array { items } => {
+                    let k = uival_num(iv).to_i64()
+                    if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
+                }
+                .Object { .. } | .StateObj | .LocalObj { .. } | .EventObj { .. } | .FrameObj | .GameObj | .LiveStateObj => ctx.get_prop(env, ov, uival_str(iv))
+                _ => .Undefined
+            }
+        }
+        .Call { callee, args, optional } => {
+            if callee < env.script.exprs.len() {
+                if env.script.exprs[callee] is .Ident { name } && name == "__jsx" {
+                    return ctx.eval_jsx_call(env, args.view_of(), mut sc)
+                }
+            }
+            if callee < env.script.exprs.len() {
+                if env.script.exprs[callee] is .Member { obj, prop, optional: mopt } {
+                    if (prop == "map" || prop == "filter" || prop == "some" || prop == "find")
+                        && args.len() == 1u64
+                        && obj < env.script.exprs.len()
+                        && args[0u64] < env.script.exprs.len()
+                        && env.script.exprs[obj] is .Ident { name }
+                        && env.script.exprs[args[0u64]] is .Arrow { .. }
+                    {
+                        if sc.get_view(name) is .None {
+                            if ctx.globals.index_of(name) is .Some(gi) {
+                                if ctx.globals.vals[gi] is .Array { .. } {
+                                    return ctx.eval_global_arrow_iter(env, gi, prop, args[0u64], sc)
+                                }
+                            }
+                        }
+                    }
+                    let eval_args = Vec.with_capacity<UiVal>(args.len())
+                    for i in 0u64..args.len() { eval_args.push(ctx.eval_expr(env, args[i], mut sc)) }
+                    if prop != "push" && obj < env.script.exprs.len() {
+                        if env.script.exprs[obj] is .Ident { name } {
+                            if sc.get_view(name) is .Some(rv) {
+                                if (mopt || optional) && ((rv is .Null) || (rv is .Undefined)) {
+                                    return .Undefined
+                                }
+                                return ctx.call_method(env, rv, prop, eval_args.view_of())
+                            }
+                        }
+                    }
+                    let recv = ctx.eval_expr(env, obj, mut sc)
+                    if (mopt || optional) && ((recv is .Null) || (recv is .Undefined)) {
+                        return .Undefined
+                    }
+                    if prop == "push" && recv is .Array { items } {
+                        let values = Vec.with_capacity<UiVal>(items.len()+eval_args.len())
+                        for item in items { values.push(item.clone_val()) }
+                        for item in eval_args { values.push(item.clone_val()) }
+                        let count = values.len()
+                        let assigned = UiVal.Array { items:move values }
+                        if env.script.exprs[obj] is .Ident { name } { ctx.assign_name(mut sc,name,move assigned) }
+                        else { ctx.assign_property(env, obj,assigned,mut sc) }
+                        return .Num { v:count.to_f64() }
+                    }
+                    return ctx.call_method(env, recv, prop, eval_args.view_of())
+                }
+            }
+            let eval_args = Vec.with_capacity<UiVal>(args.len())
+            for i in 0u64..args.len() { eval_args.push(ctx.eval_expr(env, args[i], mut sc)) }
+            let fv = ctx.eval_expr(env, callee, mut sc)
+            if optional && ((fv is .Null) || (fv is .Undefined)) { return .Undefined }
+            ctx.call_callable(env, fv, eval_args.view_of())
+        }
+        .Update { target, before, increment } => {
+            let prev = uival_num(ctx.eval_expr(env, target,mut sc))
+            let next = if increment { prev+1.0 } else { prev-1.0 }
+            if target < env.script.exprs.len() {
+                match env.script.exprs[target] {
+                    .Ident { name } => ctx.assign_name(mut sc,name,UiVal.Num { v: next })
+                    .Member { .. } | .Index { .. } => ctx.assign_property(env, target,UiVal.Num { v: next },mut sc)
+                    _ => { ctx.error = "Invalid increment target" }
+                }
+            }
+            .Num { v: if before { next } else { prev } }
+        }
+        .Assign { target, val } => {
+            let rv = ctx.eval_expr(env, val, mut sc)
+            if target < env.script.exprs.len() {
+                match env.script.exprs[target] {
+                    .Ident { name } => ctx.assign_name(mut sc,name,rv.clone_val())
+                    .Member { .. } | .Index { .. } => ctx.assign_property(env, target,rv,mut sc)
+                    _ => {}
+                }
+            }
+            rv
+        }
+        .Arrow { params, body_expr, body_stmt } => {
+            let ps = Vec.with_capacity<str>(params.len())
+            for i in 0u64..params.len() { ps.push(params[i].clone()) }
+            let eks = Vec.with_capacity<str>(sc.keys.len())
+            let evs = Vec.with_capacity<UiVal>(sc.vals.len())
+            for i in 0u64..sc.keys.len() {
+                eks.push(sc.keys[i].clone())
+                evs.push(sc.vals[i].clone_val())
+            }
+            .Closure { params: move ps, body_expr, body_stmt, env_keys: move eks, env_vals: move evs }
+        }
+    }
+}

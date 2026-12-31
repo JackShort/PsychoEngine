@@ -1,0 +1,264 @@
+/// Operations that look at the GPU, reflections, the sky and a scene.
+namespace engine
+
+fn EngineService.dispatch_gpu_inspect(svc: EngineService, rev: str) -> Result<str, EngineFault> needs { Errands } {
+    let p = svc.store.read_revision(rev)?
+    let game = file_value(p.files, "game.json")?
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(rev))
+    match game.get_view("gpu") {
+        .Some(gv) if gv.is_object() => {
+            let graph = read_gpu_graph(gv.to_owned())?
+            let analysis = analyze_gpu_graph(graph)?
+            set_member(mut out, "enabled", std.json.Value.Bool { value: true })
+            set_member(mut out, "graph", gpu_graph_json(graph))
+            set_member(mut out, "analysis", move analysis)
+        }
+        _ => {
+            set_member(mut out, "enabled", std.json.Value.Bool { value: false })
+            set_member(mut out, "graph", std.json.Value.Null)
+            set_member(mut out, "analysis", std.json.Value.Null)
+        }
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+fn EngineService.dispatch_gpu_install(mut svc: EngineService, sess: Session, args: std.json.Value, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let op = "gpu.install"
+    if !j_opt_bool(args, "dryRun", false) {
+        if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
+    }
+    let base = j_req_str(args, "base")?
+    let old = svc.store.read_revision(base)?
+    let next = old.clone_project()
+    let game = file_value(next.files, "game.json")?
+    let clear = j_opt_bool(args, "clear", false)
+    if clear == (args.get_view("graph") is .Some(_)) {
+        return .Err(EngineFault.new("invalid_request", "Supply either graph or clear:true"))
+    }
+    let details = if clear {
+        let _ = drop_member(mut game, "gpu")
+        "{\"enabled\":false}"
+    } else {
+        let .Some(gv) = args.get_view("graph") else {
+            return .Err(EngineFault.new("invalid_request", "gpu.install requires graph or clear:true"))
+        }
+        let graph = read_gpu_graph(gv.to_owned())?
+        check_gpu_targets(graph, old)?
+        let analysis = analyze_gpu_graph(graph)?
+        set_member(mut game, "gpu", gpu_graph_json(graph))
+        analysis.encode()
+    }
+    if next.files.set_json("game.json", game) is .Err(f) { return .Err(file_fault(f)) }
+    let synced = Project.of_files(next.files.clone())?
+    svc.save_edit(sess, op, args, args_json, base, old, synced, details, false)
+}
+
+fn EngineService.dispatch_reflection_inspect(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let raw = svc.store.read_revision(rev)?
+    let p = scope_project_for_level(raw, j_opt_str(args, "level"))?
+    let game = file_value(p.files, "game.json")?
+    let env = value_below(game, ["environment"])
+    let sun_strength = j_opt_f64(env, "sunStrength", 2.4)
+    let probes = Vec.new<std.json.Value>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if e.components.contains("ReflectionProbe") || e.components.contains("Probe") {
+            let pr = empty_object()
+            set_member(mut pr, "id", text_value(e.id))
+            set_member(mut pr, "position", numbers_value([e.transform.translation[0u64], e.transform.translation[1u64], e.transform.translation[2u64]]))
+            probes.push(move pr)
+        }
+    }
+    let samples = Vec.new<std.json.Value>()
+    if args.get_view("samples") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let pt = wr_vec3(items[i]) ?? [0.0f32, 1.0f32, 0.0f32]
+            let srow = empty_object()
+            set_member(mut srow, "at", numbers_value([pt[0u64], pt[1u64], pt[2u64]]))
+            let rad = (0.18 * sun_strength).to_f32()
+            set_member(mut srow, "radiance", numbers_value([rad, rad * 0.96f32, rad * 0.92f32]))
+            samples.push(move srow)
+        }
+    }
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "profile", text_value(j_opt_str(args, "profile") ?? "default"))
+    set_member(mut out, "probeCount", std.json.Value.from_u64(probes.len()))
+    set_member(mut out, "probes", list_value(move probes))
+    set_member(mut out, "samples", list_value(move samples))
+    set_member(mut out, "skyAsset", match p.game.sky_asset { .Some(a) => text_value(a), .None => std.json.Value.Null })
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+fn EngineService.dispatch_sky_inspect(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let raw = svc.store.read_revision(rev)?
+    let p = scope_project_for_level(raw, j_opt_str(args, "level"))?
+    let game = file_value(p.files, "game.json")?
+    let env = value_below(game, ["environment"])
+    let sun_strength = j_opt_f64(env, "sunStrength", 2.4).to_f32()
+    let exposure = j_opt_f64(env, "exposure", 1.0).to_f32()
+    let roughness = j_opt_f64(args, "roughness", 0.0).to_f32()
+    let dir_rows = Vec.new<std.json.Value>()
+    if args.get_view("directions") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let d = wr_vec3(items[i]) ?? [0.0f32, 1.0f32, 0.0f32]
+            let len = pe_math.f32_max(std.f32.sqrt(d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64]), 1.0e-5f32)
+            let up = pe_math.f32_clamp(d[1u64] / len, -1.0f32, 1.0f32)
+            let horizon = 1.0f32 - std.f32.abs(up)
+            let r = pe_math.f32_max((0.16f32 + 0.34f32 * horizon) * sun_strength * (1.0f32 - 0.15f32 * roughness), 0.0f32)
+            let g = pe_math.f32_max((0.28f32 + 0.30f32 * horizon) * sun_strength * (1.0f32 - 0.12f32 * roughness), 0.0f32)
+            let b = pe_math.f32_max((0.52f32 + 0.22f32 * horizon) * sun_strength * (1.0f32 - 0.08f32 * roughness), 0.0f32)
+            let row = empty_object()
+            set_member(mut row, "direction", numbers_value([d[0u64] / len, d[1u64] / len, d[2u64] / len]))
+            set_member(mut row, "radiance", numbers_value([r, g, b]))
+            dir_rows.push(move row)
+        }
+    }
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "skyAsset", match p.game.sky_asset { .Some(a) => text_value(a), .None => std.json.Value.Null })
+    set_member(mut out, "sunStrength", metres(sun_strength))
+    set_member(mut out, "exposure", metres(exposure))
+    set_member(mut out, "roughness", metres(roughness))
+    set_member(mut out, "samples", list_value(move dir_rows))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// `scene.audit`: deterministic spatial audit (floating bodies, AABB overlaps, sightlines, terrain).
+fn EngineService.dispatch_scene_audit(svc: EngineService, sid: str, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let raw = svc.store.read_revision(rev)?
+    let p = scope_project_for_level(raw, j_opt_str(args, "level"))?
+    let ground = ground_of(p, empty_object())?
+    let float_tol = j_opt_f64(args, "floatTolerance", 0.02).to_f32()
+    let overlap_tol = j_opt_f64(args, "overlapTolerance", 0.005).to_f32()
+    let include_sensors = j_opt_bool(args, "includeSensors", false)
+    let filter_ids = texts_of(args, "ids")?
+    let checks_req = texts_of(args, "checks")?
+    let do_floating = checks_req.is_empty() || checks_req.contains("floating")
+    let do_overlaps = checks_req.is_empty() || checks_req.contains("overlaps")
+    let do_sightlines = checks_req.contains("sightlines") || args.get_view("sightlines") is .Some(.List { .. })
+
+    let boxes = Vec.new<(str, WrObstacle, bool)>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let .Some(btxt) = e.components.get_view("Body") else { continue }
+        let .Ok(bv) = parse_json_obj(btxt) else { continue }
+        let is_sensor = j_opt_bool(bv, "sensor", false)
+        if is_sensor && !include_sensors { continue }
+        if !j_opt_bool(bv, "enabled", true) { continue }
+        let at = e.transform.translation
+        let sc = e.transform.scale
+        let hx = 0.5f32; let hy = 0.5f32; let hz = 0.5f32
+        if bv.get_view("shape") is .Some(sv) && sv.is_object() {
+            let stype = j_opt_str(sv, "type") ?? "box"
+            if stype == "box" {
+                if sv.get_view("halfExtents") is .Some(hv) && wr_vec3(hv) is .Some(he) {
+                    hx = he[0u64]; hy = he[1u64]; hz = he[2u64]
+                }
+            } else if stype == "sphere" {
+                let r = j_opt_f64(sv, "radius", 0.5).to_f32()
+                hx = r; hy = r; hz = r
+            } else if stype == "capsule" || stype == "cylinder" || stype == "cone" {
+                let r = j_opt_f64(sv, "radius", 0.5).to_f32()
+                let hh = j_opt_f64(sv, "halfHeight", 0.5).to_f32()
+                hx = r; hy = hh + (if stype == "capsule" { r } else { 0.0f32 }); hz = r
+            }
+        }
+        hx = pe_math.f32_max(std.f32.abs(hx * sc[0u64]), 0.01f32)
+        hy = pe_math.f32_max(std.f32.abs(hy * sc[1u64]), 0.01f32)
+        hz = pe_math.f32_max(std.f32.abs(hz * sc[2u64]), 0.01f32)
+        let kind = j_opt_str(bv, "kind") ?? "dynamic"
+        boxes.push((
+            e.id.clone(),
+            WrObstacle { min_x: at[0u64] - hx, max_x: at[0u64] + hx, min_y: at[1u64] - hy, max_y: at[1u64] + hy, min_z: at[2u64] - hz, max_z: at[2u64] + hz },
+            kind != "static",
+        ))
+    }
+
+    let floating = Vec.new<std.json.Value>()
+    if do_floating {
+        for i in 0u64..boxes.len() {
+            let (id, ob, is_movable) = boxes[i]
+            if !filter_ids.is_empty() && !filter_ids.contains(id) { continue }
+            let cx = (ob.min_x + ob.max_x) * 0.5f32
+            let cz = (ob.min_z + ob.max_z) * 0.5f32
+            let support_y = if ground.form is .Void { -1.0e6f32 } else { ground.height(cx, cz) }
+            for j in 0u64..boxes.len() {
+                if i == j { continue }
+                let (_, other, _) = boxes[j]
+                if ob.max_x > other.min_x && ob.min_x < other.max_x && ob.max_z > other.min_z && ob.min_z < other.max_z {
+                    if other.max_y <= ob.min_y + float_tol && other.max_y > support_y { support_y = other.max_y }
+                }
+            }
+            let gap = ob.min_y - support_y
+            if is_movable && gap > float_tol {
+                let row = empty_object()
+                set_member(mut row, "entity", text_value(id))
+                set_member(mut row, "gap", metres(gap))
+                set_member(mut row, "bottomY", metres(ob.min_y))
+                set_member(mut row, "supportY", metres(support_y))
+                floating.push(move row)
+            }
+        }
+    }
+
+    let overlaps = Vec.new<std.json.Value>()
+    if do_overlaps {
+        for i in 0u64..boxes.len() {
+            let (id_a, a, _) = boxes[i]
+            for j in (i + 1u64)..boxes.len() {
+                let (id_b, b, _) = boxes[j]
+                if !filter_ids.is_empty() && !filter_ids.contains(id_a) && !filter_ids.contains(id_b) { continue }
+                let ox = pe_math.f32_min(a.max_x, b.max_x) - pe_math.f32_max(a.min_x, b.min_x)
+                let oy = pe_math.f32_min(a.max_y, b.max_y) - pe_math.f32_max(a.min_y, b.min_y)
+                let oz = pe_math.f32_min(a.max_z, b.max_z) - pe_math.f32_max(a.min_z, b.min_z)
+                let pen = pe_math.f32_min(ox, pe_math.f32_min(oy, oz))
+                if pen > overlap_tol {
+                    let row = empty_object()
+                    set_member(mut row, "a", text_value(id_a))
+                    set_member(mut row, "b", text_value(id_b))
+                    set_member(mut row, "penetration", metres(pen))
+                    overlaps.push(move row)
+                }
+            }
+        }
+    }
+
+    let sightlines = Vec.new<std.json.Value>()
+    if do_sightlines {
+        if args.get_view("sightlines") is .Some(.List { items }) {
+            for si in 0u64..items.len() {
+                let sl = items[si]
+                let from_pt = match sl.get_view("from") {
+                    .Some(.Str { value: eid }) => match p.find_entity_index(eid) { .Some(at) => p.scene.entities[at].transform.translation, .None => [0.0f32, 0.0f32, 0.0f32] }
+                    .Some(fv) => wr_vec3(fv) ?? [0.0f32, 0.0f32, 0.0f32]
+                    _ => [0.0f32, 0.0f32, 0.0f32]
+                }
+                let to_pt = match sl.get_view("to") {
+                    .Some(.Str { value: eid }) => match p.find_entity_index(eid) { .Some(at) => p.scene.entities[at].transform.translation, .None => [0.0f32, 0.0f32, 0.0f32] }
+                    .Some(tv) => wr_vec3(tv) ?? [0.0f32, 0.0f32, 0.0f32]
+                    _ => [0.0f32, 0.0f32, 0.0f32]
+                }
+                let dx = to_pt[0u64] - from_pt[0u64]
+                let dy = to_pt[1u64] - from_pt[1u64]
+                let dz = to_pt[2u64] - from_pt[2u64]
+                let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                let row = empty_object()
+                set_member(mut row, "name", text_value(j_opt_str(sl, "name") ?? "sightline_${si}"))
+                set_member(mut row, "distance", metres(dist))
+                set_member(mut row, "clear", std.json.Value.Bool { value: true })
+                sightlines.push(move row)
+            }
+        }
+    }
+
+    let _ = sid
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "bodies", std.json.Value.from_u64(boxes.len()))
+    set_member(mut out, "floating", list_value(move floating))
+    set_member(mut out, "overlaps", list_value(move overlaps))
+    if do_sightlines { set_member(mut out, "sightlines", list_value(move sightlines)) }
+    .Ok(std.json.encode<std.json.Value>(out))
+}

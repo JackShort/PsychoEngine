@@ -1,0 +1,772 @@
+/// Builds the package of one cell and the list of all cells.
+namespace engine
+
+priv struct StreamHlodBucket {
+    used: bool
+    min: pe_math.Vec3
+    max: pe_math.Vec3
+    count: u32
+    models: u32
+    assets: pe_codec.SortedMap<bool>
+    best_vol: f32
+    color: str
+    roughness: f32
+    metallic: f32
+    hlod1_asset: str
+    hlod1_triangles: u32
+    impostor_asset: str
+    impostor_cards: u32
+    cooked_digest: str
+}
+
+priv struct StreamCookedHlodEntry {
+    id: str
+    local_min: pe_math.Vec3
+    local_max: pe_math.Vec3
+    color: str
+    roughness: f32
+    metallic: f32
+    hlod1_asset: str
+    hlod1_triangles: u32
+    hlod1_digest: str
+    impostor_asset: str
+    impostor_digest: str
+    impostor_cards: u32
+}
+
+priv fn stream_parse_vec3_json(v: std.json.Value, key: str) -> Option<[f32; 3]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() < 3u64 { return .None }
+    .Some([
+        (items[0u64].as_f64() ?? 0.0).to_f32(),
+        (items[1u64].as_f64() ?? 0.0).to_f32(),
+        (items[2u64].as_f64() ?? 0.0).to_f32(),
+    ])
+}
+
+priv fn stream_push_cooked_clusters_from_list(
+    items: [std.json.Value],
+    cell: world.CellCoord,
+    cell_size: u32,
+    mut seen: pe_codec.SortedMap<bool>,
+    mut out: Vec<StreamCookedHlodEntry>,
+) {
+    let sf = cell_size.to_f32()
+    let half = 0.5f32 * sf
+    let ox = cell.x.to_f32() * sf
+    let oy = cell.y.to_f32() * sf
+    let oz = cell.z.to_f32() * sf
+    let cell_min_x = ox - half
+    let cell_max_x = ox + half
+    let cell_min_z = oz - half
+    let cell_max_z = oz + half
+
+    for i in 0u64..items.len() {
+        let cv = items[i]
+        let cid = j_opt_str(cv, "id") ?? ""
+        if !cid.is_empty() && seen.contains(cid) { continue }
+        let .Some(wmin) = stream_parse_vec3_json(cv, "boundsMin") else { continue }
+        let .Some(wmax) = stream_parse_vec3_json(cv, "boundsMax") else { continue }
+        let overlaps_xz = wmax[0u64] >= cell_min_x && wmin[0u64] <= cell_max_x
+            && wmax[2u64] >= cell_min_z && wmin[2u64] <= cell_max_z
+        if !overlaps_xz { continue }
+        if !cid.is_empty() { let _ = seen.insert(cid.clone(), true) }
+        let lmin = pe_math.Vec3.new(wmin[0u64] - ox, wmin[1u64] - oy, wmin[2u64] - oz)
+        let lmax = pe_math.Vec3.new(wmax[0u64] - ox, wmax[1u64] - oy, wmax[2u64] - oz)
+        let color = j_opt_str(cv, "dominantColor") ?? "#9aa0a6"
+        let rough = match cv.get_view("roughness") { .Some(rv) => (rv.as_f64() ?? 0.80).to_f32(), .None => 0.80f32 }
+        let metal = match cv.get_view("metallic") { .Some(mv) => (mv.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+        let h1_asset = j_opt_str(cv, "hlod1Asset") ?? ""
+        let h1_tris = match cv.get_view("hlod1Triangles") { .Some(tv) => (tv.as_u64() ?? 0u64).to_u32(), .None => 0u32 }
+        let h1_dig = j_opt_str(cv, "hlod1Digest") ?? ""
+        let imp_asset = j_opt_str(cv, "impostorAsset") ?? ""
+        let imp_dig = j_opt_str(cv, "impostorDigest") ?? ""
+        let imp_cards = match cv.get_view("impostorCardCount") { .Some(nv) => (nv.as_u64() ?? 0u64).to_u32(), .None => 0u32 }
+        out.push(StreamCookedHlodEntry {
+            id: move cid
+            local_min: lmin
+            local_max: lmax
+            color: move color
+            roughness: pe_math.f32_clamp(rough, 0.04f32, 1.0f32)
+            metallic: pe_math.f32_clamp(metal, 0.0f32, 1.0f32)
+            hlod1_asset: move h1_asset
+            hlod1_triangles: h1_tris
+            hlod1_digest: move h1_dig
+            impostor_asset: move imp_asset
+            impostor_digest: move imp_dig
+            impostor_cards: imp_cards
+        })
+    }
+}
+
+/// Scans `p.scene.recipes` for cooked PCG HLOD summaries (`geometry.hlod.*` or
+/// `geometry.output.*.info.hlod.cookedClusters`) overlapping `cell`.
+priv fn stream_collect_cooked_pcg_hlod(
+    p: Project,
+    cell: world.CellCoord,
+    cell_size: u32,
+) -> Vec<StreamCookedHlodEntry> {
+    let out = Vec.new<StreamCookedHlodEntry>()
+    if p.scene.recipes.is_empty() { return out }
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.scene.recipes.len() {
+        let .Some(rk) = p.scene.recipes.key_at(i) else { continue }
+        let .Some(raw) = p.scene.recipes.val_at_view(i) else { continue }
+        if !rk.starts_with("geometry.hlod.") && !rk.starts_with("geometry.output.") { continue }
+        let parsed = std.json.Value.parse(raw) catch { _ => continue }
+        if rk.starts_with("geometry.hlod.") {
+            if parsed.get_view("clusters") is .Some(.List { items }) {
+                stream_push_cooked_clusters_from_list(items.view_of(), cell, cell_size, mut seen, mut out)
+            }
+        } else if parsed.get_view("info") is .Some(info_v) {
+            if info_v.get_view("hlod") is .Some(hlod_v) {
+                if hlod_v.get_view("cookedClusters") is .Some(.List { items }) {
+                    stream_push_cooked_clusters_from_list(items.view_of(), cell, cell_size, mut seen, mut out)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv struct StreamCellBuilt {
+    cell: world.CellCoord
+    key: str
+    name: str
+    entities: u64
+    models: u64
+    asset_keys: Vec<str>
+    json: str
+    bytes_len: u64
+    sha256: str
+    standins: Vec<f32>
+    stands: str
+    hlod_bounds_min: [f32; 3]
+    hlod_bounds_max: [f32; 3]
+    hlod_radius: f32
+    hlod_static_visuals: u32
+    hlod_model_visuals: u32
+}
+
+priv fn stream_record_asset(
+    p: Project,
+    mut assets: pe_codec.SortedMap<StreamAssetRef>,
+    id: str,
+    role: str,
+) -> Option<str> {
+    let fmt = ""
+    let dig = ""
+    if p.assets.get_view(id) is .Some(a) {
+        fmt = a.format.clone()
+        dig = a.digest.clone()
+    }
+    if assets.index_of(id) is .Some(idx) {
+        assets.with_val_mut(idx, |mut r: StreamAssetRef| {
+            r.instances = r.instances.saturating_add(1u32)
+        })
+    } else {
+        let _ = assets.insert(id.clone(), StreamAssetRef {
+            role: role.clone()
+            format: fmt
+            digest: dig.clone()
+            instances: 1u32
+        })
+    }
+    if dig.is_empty() { .None } else { .Some(dig) }
+}
+
+priv fn stream_collect_visual_tree(
+    p: Project,
+    entity_id: str,
+    actor: Option<str>,
+    parent_at: pe_math.Vec3,
+    parent_rot: pe_math.Quat,
+    parent_scale: pe_math.Vec3,
+    v: world.VisualSpec,
+    mut out: Vec<StreamVisualRef>,
+    mut assets: pe_codec.SortedMap<StreamAssetRef>,
+) {
+    if !v.visible || v.shadow_only { return }
+    let v_rot = stream_safe_quat(v.rotation)
+    let v_scale = pe_math.Vec3.from_array(v.scale)
+    let at = parent_at.add(parent_rot.mul_vec3(parent_scale.mul(pe_math.Vec3.from_array(v.translation))))
+    let rot = parent_rot.mul_quat(v_rot).normalize()
+    let scale = parent_scale.mul(v_scale)
+
+    if v.kind != "group" || !(v.asset is .None) {
+        let half = pe_math.Vec3.from_array(v.size).mul(scale).scale(0.5f32).abs()
+        let asset_digest: Option<str> = match v.asset {
+            .Some(aid) => stream_record_asset(p, mut assets, aid, "model")
+            .None => .None
+        }
+        let material_digest: Option<str> = match v.material {
+            .Some(mid) => stream_record_asset(p, mut assets, mid, "material")
+            .None => .None
+        }
+        for mi in 0u64..v.materials.len() {
+            if v.materials.val_at_view(mi) is .Some(mid) {
+                let _ = stream_record_asset(p, mut assets, mid.to_owned(), "material")
+            }
+        }
+        out.push(StreamVisualRef {
+            mesh: art.scene_mesh_key(v)
+            materials: v.materials.clone_map()
+            shadow_only: v.shadow_only
+            decals: v.receives_decals
+            entity: entity_id.clone()
+            actor: actor.clone()
+            kind: v.kind.clone()
+            asset: v.asset.clone()
+            asset_digest
+            material: v.material.clone()
+            material_digest
+            translation: stream_round3(at.to_array())
+            rotation: stream_round4(rot.to_array())
+            scale: stream_round3(scale.to_array())
+            bounds_half: stream_round3(half.to_array())
+            color: v.color.clone()
+            roughness: stream_round_mm(v.roughness)
+            metallic: stream_round_mm(v.metallic)
+            emission: stream_round_mm(v.emission)
+            opacity: stream_round_mm(v.opacity)
+            casts_shadow: v.casts_shadow
+            section_mask: v.section_mask
+            clip: v.clip.clone()
+            static_placement: actor is .None
+            lod_radius: stream_round_mm(half.length())
+        })
+    }
+    for pi in 0u64..v.parts.len() {
+        stream_collect_visual_tree(p, entity_id, actor, at, rot, scale, v.parts[pi], mut out, mut assets)
+    }
+}
+
+priv fn stream_build_cell_package(
+    p: Project,
+    sw: StreamExportWorld,
+    cell: world.CellCoord,
+) -> StreamCellBuilt {
+    let key = stream_cell_key(cell)
+    let name = sw.cell_name(cell)
+    let n = sw.tiles.segments.to_i64()
+    let side = (n + 1i64).to_u64()
+    let heights = Vec.with_capacity<i16>(side * side)
+    let j: i64 = 0i64
+    while j <= n {
+        let i: i64 = 0i64
+        while i <= n {
+            heights.push(sw.lattice(cell.x.to_i64() * n - n / 2i64 + i, cell.z.to_i64() * n - n / 2i64 + j, cell.y))
+            i += 1i64
+        }
+        j += 1i64
+    }
+
+    let trees = Vec.new<Vec<world.Entity>>()
+    if sw.authored_by_cell.get_view(key) is .Some(authored) {
+        for ti in 0u64..authored.len() {
+            let copy = Vec.with_capacity<world.Entity>(authored[ti].len())
+            for ei in 0u64..authored[ti].len() { copy.push(authored[ti][ei].clone_entity()) }
+            trees.push(move copy)
+        }
+    }
+    let stamped = world.stream_expand_stamps_for_cell(sw.stamps.view_of(), cell, sw.initial_cell, sw.size)
+    for si in 0u64..stamped.len() {
+        let copy = Vec.with_capacity<world.Entity>(stamped[si].len())
+        for ei in 0u64..stamped[si].len() { copy.push(stamped[si][ei].clone_entity()) }
+        trees.push(move copy)
+    }
+
+    let entity_count: u64 = 0u64
+    let proxies = Vec.new<f32>()
+    let actors = Vec.new<str>()
+    let roots = pe_codec.SortedMap.new<[f32; 7]>()
+    let visuals = Vec.new<StreamVisualRef>()
+    let lamps = world.JsonBuf.with_capacity(0u64)
+    let assets = pe_codec.SortedMap.new<StreamAssetRef>()
+
+    for ti in 0u64..trees.len() {
+        let tree = trees[ti]
+        if tree.is_empty() { continue }
+        entity_count += tree.len()
+        let is_mobile = stream_entity_mobile(tree[0u64])
+        let first_tree_visual = visuals.len()
+        let actor_opt: Option<str> = if is_mobile { .Some(tree[0u64].id.clone()) } else { .None }
+        let frames_at = Vec.with_capacity<pe_math.Vec3>(tree.len())
+        let frames_rot = Vec.with_capacity<pe_math.Quat>(tree.len())
+        let frames_scale = Vec.with_capacity<pe_math.Vec3>(tree.len())
+        let controllers = Vec.with_capacity<Option<u64>>(tree.len())
+        let pframes_at = Vec.with_capacity<pe_math.Vec3>(tree.len())
+        let pframes_rot = Vec.with_capacity<pe_math.Quat>(tree.len())
+
+        for ei in 0u64..tree.len() {
+            let e = tree[ei]
+            let lt = pe_math.Vec3.from_array(e.transform.translation)
+            let lr = stream_safe_quat(e.transform.rotation)
+            let ls = pe_math.Vec3.from_array(e.transform.scale)
+            let pidx: Option<u64> = match e.parent {
+                .Some(pid) => {
+                    let found: Option<u64> = .None
+                    for k in 0u64..ei { if tree[k].id == pid { found = .Some(k); break } }
+                    found
+                }
+                .None => .None
+            }
+            let (at, rot, sc, pat, prot) = match pidx {
+                .Some(k) => (
+                    frames_at[k].add(frames_rot[k].mul_vec3(frames_scale[k].mul(lt))),
+                    frames_rot[k].mul_quat(lr).normalize(),
+                    frames_scale[k].mul(ls),
+                    pframes_at[k].add(pframes_rot[k].mul_vec3(lt)),
+                    pframes_rot[k].mul_quat(lr).normalize(),
+                )
+                .None => {
+                    let gh = stream_sample_cell_heights(heights.view_of(), sw.tiles.segments, sw.size, lt.x, lt.z)
+                    let lifted = pe_math.Vec3.new(lt.x, lt.y + gh, lt.z)
+                    (lifted, lr, ls, lifted, lr)
+                }
+            }
+            frames_at.push(at)
+            frames_rot.push(rot)
+            frames_scale.push(sc)
+            pframes_at.push(pat)
+            pframes_rot.push(prot)
+
+            // A cell can contain an unmodelled light or a light on a moving child.
+            // Keep the nearest controller and both transforms in the frame of the cell.
+            let controller: Option<u64> = if stream_entity_mobile(e) { .Some(ei) } else {
+                match pidx { .Some(k) => controllers[k], .None => .None }
+            }
+            controllers.push(controller)
+            if e.light is .Some(light) {
+                if lamps.bytes.len() > 0u64 { lamps.push_byte(44u8) }
+                lamps.push_raw("{\"entity\":"); lamps.push_str(e.id)
+                lamps.push_raw(",\"root\":"); lamps.push_str(tree[0u64].id)
+                lamps.push_raw(",\"translation\":"); lamps.push_f32_3(at.to_array())
+                lamps.push_raw(",\"rotation\":"); lamps.push_f32_4(rot.to_array())
+                lamps.push_raw(",\"scale\":"); lamps.push_f32_3(sc.to_array())
+                if controller is .Some(ci) {
+                    lamps.push_raw(",\"controller\":"); lamps.push_str(tree[ci].id)
+                    lamps.push_raw(",\"mount\":{\"translation\":"); lamps.push_f32_3(frames_at[ci].to_array())
+                    lamps.push_raw(",\"rotation\":"); lamps.push_f32_4(frames_rot[ci].to_array())
+                    lamps.push_raw(",\"scale\":"); lamps.push_f32_3(frames_scale[ci].to_array())
+                    lamps.push_byte(125u8)
+                }
+                lamps.push_raw(",\"light\":"); lamps.push_placed_light(light)
+                lamps.push_byte(125u8)
+            }
+            if e.visual is .Some(v) {
+                let first = visuals.len()
+                if v.visible { stream_collect_visual_tree(p, e.id, actor_opt, at, rot, sc, v, mut visuals, mut assets) }
+                if v.visible && !v.shadow_only {
+                    for j in first..visuals.len() { visuals[j].proxy = .Some(actors.len()) }
+                    let vsc = pe_math.Vec3.from_array(e.transform.scale).mul(pe_math.Vec3.from_array(v.scale))
+                    let centre = pat.add(prot.mul_vec3(pe_math.Vec3.from_array(v.translation)))
+                    let r = prot.mul_quat(stream_safe_quat(v.rotation)).normalize()
+                    let half = pe_math.Vec3.from_array(v.size).mul(vsc).scale(0.5f32).abs()
+                    let rgb24 = (stream_parse_hex_rgb24(v.color) & 0x00ff_ffffu32).to_f32()
+                    proxies.push(stream_round_mm(stream_proxy_kind(v.kind)))
+                    proxies.push(stream_round_mm(centre.x))
+                    proxies.push(stream_round_mm(centre.y))
+                    proxies.push(stream_round_mm(centre.z))
+                    proxies.push(stream_round_mm(half.x))
+                    proxies.push(stream_round_mm(half.y))
+                    proxies.push(stream_round_mm(half.z))
+                    proxies.push(stream_round_mm(r.x))
+                    proxies.push(stream_round_mm(r.y))
+                    proxies.push(stream_round_mm(r.z))
+                    proxies.push(stream_round_mm(r.w))
+                    proxies.push(rgb24)
+                    if is_mobile {
+                        actors.push(tree[0u64].id.clone())
+                        if !roots.contains(tree[0u64].id) {
+                            let rt = tree[0u64].transform
+                            let rq = stream_safe_quat(rt.rotation)
+                            let rgh = stream_sample_cell_heights(heights.view_of(), sw.tiles.segments, sw.size, rt.translation[0u64], rt.translation[2u64])
+                            let _ = roots.insert(tree[0u64].id.clone(), [
+                                stream_round_mm(rt.translation[0u64]),
+                                stream_round_mm(rt.translation[1u64] + rgh),
+                                stream_round_mm(rt.translation[2u64]),
+                                stream_round_mm(rq.x),
+                                stream_round_mm(rq.y),
+                                stream_round_mm(rq.z),
+                                stream_round_mm(rq.w),
+                            ])
+                        }
+                    } else {
+                        actors.push("")
+                    }
+                }
+            }
+        }
+        // Retain the whole tree if any of its parts needs a mesh or a material.
+        if !is_mobile {
+            let modelled = for j in first_tree_visual..visuals.len() {
+                let v = visuals[j]
+                let plain = v.kind == "box" || v.kind == "plane" || v.kind == "sphere" || v.kind == "ellipsoid" || v.kind == "cylinder" || v.kind == "capsule"
+                if !plain || v.asset is .Some(_) || v.material is .Some(_) || !v.materials.is_empty() { break true }
+            } else { false }
+            if modelled { for j in first_tree_visual..visuals.len() { visuals[j].stand = true } }
+        }
+    }
+
+    // Top `STREAM_FAR_PROXIES` static proxies by volume for catalogue page stand-ins.
+    let static_rows = Vec.new<(u64, f32)>()
+    let proxy_count = actors.len()
+    for pi in 0u64..proxy_count {
+        if actors[pi].is_empty() {
+            let base = pi * STREAM_FAR_STRIDE
+            let vol = proxies[base + 4u64] * proxies[base + 5u64] * proxies[base + 6u64]
+            static_rows.push((pi, vol))
+        }
+    }
+    for i in 1u64..static_rows.len() {
+        let key_row = static_rows[i]
+        let k = i
+        while k > 0u64 && key_row.1 > static_rows[k - 1u64].1 {
+            static_rows[k] = static_rows[k - 1u64]
+            k -= 1u64
+        }
+        static_rows[k] = key_row
+    }
+    let keep_standins = std.num.min(static_rows.len(), STREAM_FAR_PROXIES)
+    let standins = Vec.with_capacity<f32>(keep_standins * STREAM_FAR_STRIDE)
+    for si in 0u64..keep_standins {
+        let base = static_rows[si].0 * STREAM_FAR_STRIDE
+        for k in 0u64..STREAM_FAR_STRIDE { standins.push(proxies[base + k]) }
+    }
+
+    // A proxy deliberately forgets mesh identity. Preserve the exact model and the
+    // proxy it replaces so cylinders and cones of the same extent never alias.
+    let stands = JsonOut.new()
+    let any_stand = false
+    for i in 0u64..visuals.len() {
+        let v = visuals[i]
+        if !v.stand { continue }
+        if any_stand { stands.push_byte(44u8) }
+        any_stand = true
+        let slot: Option<u64> = .None
+        if v.proxy is .Some(row) {
+            for j in 0u64..keep_standins { if static_rows[j].0 == row { slot = .Some(j); break } }
+        }
+        stream_write_visual(mut stands, v, slot)
+    }
+
+    // Spatial 4-quadrant HLOD summary (`origin/main:far.rs:290-383`).
+    let static_visuals: u32 = 0u32
+    let dynamic_visuals: u32 = 0u32
+    let model_visuals: u32 = 0u32
+    let inf = 1.0e30f32
+    let all_min = pe_math.Vec3.splat(inf)
+    let all_max = pe_math.Vec3.splat(-inf)
+    let buckets = Vec.with_capacity<StreamHlodBucket>(4u64)
+    for _ in 0u64..4u64 {
+        buckets.push(StreamHlodBucket {
+            used: false
+            min: pe_math.Vec3.splat(inf)
+            max: pe_math.Vec3.splat(-inf)
+            count: 0u32
+            models: 0u32
+            assets: pe_codec.SortedMap.new<bool>()
+            best_vol: -1.0f32
+            color: ""
+            roughness: 0.80f32
+            metallic: 0.0f32
+            hlod1_asset: ""
+            hlod1_triangles: 0u32
+            impostor_asset: ""
+            impostor_cards: 0u32
+            cooked_digest: ""
+        })
+    }
+    for vi in 0u64..visuals.len() {
+        let v = visuals[vi]
+        let is_model = !(v.asset is .None) || v.kind == "model"
+        if is_model { model_visuals += 1u32 }
+        if !v.static_placement {
+            dynamic_visuals += 1u32
+            continue
+        }
+        static_visuals += 1u32
+        let center = pe_math.Vec3.from_array(v.translation)
+        let ext = stream_rotated_half_extents(stream_safe_quat(v.rotation), pe_math.Vec3.from_array(v.bounds_half))
+        let vmin = center.sub(ext)
+        let vmax = center.add(ext)
+        all_min = all_min.min(vmin)
+        all_max = all_max.max(vmax)
+        let q: u64 = (if center.x >= 0.0f32 { 1u64 } else { 0u64 }) | (if center.z >= 0.0f32 { 2u64 } else { 0u64 })
+        let vol = pe_math.f32_max(v.bounds_half[0u64] * v.bounds_half[1u64] * v.bounds_half[2u64], 0.0f32)
+        if !buckets[q].used {
+            buckets[q].used = true
+            buckets[q].color = v.color.clone()
+        }
+        buckets[q].min = buckets[q].min.min(vmin)
+        buckets[q].max = buckets[q].max.max(vmax)
+        buckets[q].count += 1u32
+        if is_model { buckets[q].models += 1u32 }
+        if v.asset is .Some(aid) { let _ = buckets[q].assets.insert(aid.clone(), true) }
+        if vol > buckets[q].best_vol {
+            buckets[q].best_vol = vol
+            buckets[q].color = v.color.clone()
+        }
+    }
+    // Fold persisted cooked PCG HLOD mesh/impostor summaries (`author_ops.blood`) into `StreamHlodBucket`s.
+    let cooked_hlods = stream_collect_cooked_pcg_hlod(p, cell, sw.size)
+    for ci in 0u64..cooked_hlods.len() {
+        let ch = cooked_hlods[ci]
+        let ctr = ch.local_min.add(ch.local_max).scale(0.5f32)
+        let q: u64 = (if ctr.x >= 0.0f32 { 1u64 } else { 0u64 }) | (if ctr.z >= 0.0f32 { 2u64 } else { 0u64 })
+        all_min = all_min.min(ch.local_min)
+        all_max = all_max.max(ch.local_max)
+        if !buckets[q].used {
+            buckets[q].used = true
+            buckets[q].color = ch.color.clone()
+        }
+        buckets[q].min = buckets[q].min.min(ch.local_min)
+        buckets[q].max = buckets[q].max.max(ch.local_max)
+        buckets[q].count += 1u32
+        buckets[q].models += 1u32
+        buckets[q].color = ch.color.clone()
+        buckets[q].roughness = ch.roughness
+        buckets[q].metallic = ch.metallic
+        if !ch.hlod1_asset.is_empty() {
+            buckets[q].hlod1_asset = ch.hlod1_asset.clone()
+            buckets[q].hlod1_triangles = buckets[q].hlod1_triangles.saturating_add(ch.hlod1_triangles)
+            let _ = buckets[q].assets.insert(ch.hlod1_asset.clone(), true)
+            let _ = assets.insert(ch.hlod1_asset.clone(), StreamAssetRef {
+                role: "hlod_mesh", format: "vmd1", digest: ch.hlod1_digest.clone(), instances: 1u32,
+            })
+        }
+        if !ch.impostor_asset.is_empty() {
+            buckets[q].impostor_asset = ch.impostor_asset.clone()
+            buckets[q].impostor_cards = buckets[q].impostor_cards.saturating_add(ch.impostor_cards)
+            let _ = buckets[q].assets.insert(ch.impostor_asset.clone(), true)
+            let _ = assets.insert(ch.impostor_asset.clone(), StreamAssetRef {
+                role: "hlod_impostor", format: "imp", digest: ch.impostor_digest.clone(), instances: 1u32,
+            })
+        }
+        if !ch.hlod1_digest.is_empty() {
+            buckets[q].cooked_digest = ch.hlod1_digest.clone()
+        }
+        static_visuals += 1u32
+        model_visuals += 1u32
+    }
+    let (hmin, hmax, hrad) = if static_visuals > 0u32 {
+        let r = all_max.sub(all_min).scale(0.5f32).length()
+        (stream_round3(all_min.to_array()), stream_round3(all_max.to_array()), stream_round_mm(r))
+    } else {
+        ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    }
+
+    // Serialize canonical cell package JSON (`origin/main:far.rs:633-647`).
+    let jb = JsonOut.with_capacity(512u64 + heights.len() * 5u64)
+    jb.push_raw("{\"cell\":[")
+    jb.push_i64(cell.x.to_i64()); jb.push_byte(44u8)
+    jb.push_i64(cell.y.to_i64()); jb.push_byte(44u8)
+    jb.push_i64(cell.z.to_i64())
+    jb.push_raw("],\"name\":"); jb.push_str(name)
+    jb.push_raw(",\"size\":"); jb.push_u64(sw.size.to_u64())
+    jb.push_raw(",\"segments\":"); jb.push_i64(n)
+    jb.push_raw(",\"heights\":[")
+    for hi in 0u64..heights.len() {
+        if hi > 0u64 { jb.push_byte(44u8) }
+        jb.push_i64(heights[hi].to_i64())
+    }
+    jb.push_raw("],\"proxies\":[")
+    for pi in 0u64..proxies.len() {
+        if pi > 0u64 { jb.push_byte(44u8) }
+        jb.push_f32(proxies[pi])
+    }
+    jb.push_raw("],\"actors\":"); jb.push_str_list(actors.view_of())
+    jb.push_raw(",\"roots\":{")
+    for ri in 0u64..roots.len() {
+        if roots.key_at(ri) is .Some(rk) && roots.val_at_view(ri) is .Some(rv) {
+            if ri > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(rk.to_owned())
+            jb.push_raw(":[")
+            for k in 0u64..7u64 {
+                if k > 0u64 { jb.push_byte(44u8) }
+                jb.push_f32(rv[k])
+            }
+            jb.push_byte(93u8)
+        }
+    }
+    jb.push_raw("},\"entities\":"); jb.push_u64(entity_count)
+    if lamps.bytes.len() > 0u64 {
+        jb.push_raw(",\"lamps\":["); jb.push_raw(lamps.into_str()); jb.push_byte(93u8)
+    }
+    jb.push_raw(",\"navigation\":null,\"visuals\":[")
+    for vi in 0u64..visuals.len() {
+        if vi > 0u64 { jb.push_byte(44u8) }
+        let v = visuals[vi]
+        stream_write_visual(mut jb, v, .None)
+    }
+    jb.push_raw("],\"assets\":{")
+    let asset_keys = Vec.with_capacity<str>(assets.len())
+    for ai in 0u64..assets.len() {
+        if assets.key_at(ai) is .Some(ak) && assets.val_at_view(ai) is .Some(av) {
+            if ai > 0u64 { jb.push_byte(44u8) }
+            let akey = ak.to_owned()
+            asset_keys.push(akey.clone())
+            jb.push_str(akey)
+            jb.push_raw(":{\"role\":"); jb.push_str(av.role)
+            jb.push_raw(",\"format\":"); jb.push_str(av.format)
+            jb.push_raw(",\"digest\":"); jb.push_str(av.digest)
+            jb.push_raw(",\"instances\":"); jb.push_u64(av.instances.to_u64())
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw("},\"hlod\":{\"boundsMin\":"); jb.push_f32_3(hmin)
+    jb.push_raw(",\"boundsMax\":"); jb.push_f32_3(hmax)
+    jb.push_raw(",\"radius\":"); jb.push_f32(hrad)
+    jb.push_raw(",\"staticVisuals\":"); jb.push_u64(static_visuals.to_u64())
+    jb.push_raw(",\"dynamicVisuals\":"); jb.push_u64(dynamic_visuals.to_u64())
+    jb.push_raw(",\"modelVisuals\":"); jb.push_u64(model_visuals.to_u64())
+    jb.push_raw(",\"clusters\":[")
+    let wrote_cluster = false
+    for qi in 0u64..4u64 {
+        let b = buckets[qi]
+        if !b.used { continue }
+        if wrote_cluster { jb.push_byte(44u8) }
+        wrote_cluster = true
+        let ctr = b.min.add(b.max).scale(0.5f32)
+        let rad = b.max.sub(b.min).scale(0.5f32).length()
+        let bassets = b.assets.keys_cloned()
+        jb.push_raw("{\"id\":"); jb.push_str("q${qi}")
+        jb.push_raw(",\"boundsMin\":"); jb.push_f32_3(stream_round3(b.min.to_array()))
+        jb.push_raw(",\"boundsMax\":"); jb.push_f32_3(stream_round3(b.max.to_array()))
+        jb.push_raw(",\"center\":"); jb.push_f32_3(stream_round3(ctr.to_array()))
+        jb.push_raw(",\"radius\":"); jb.push_f32(stream_round_mm(rad))
+        jb.push_raw(",\"visualCount\":"); jb.push_u64(b.count.to_u64())
+        jb.push_raw(",\"modelCount\":"); jb.push_u64(b.models.to_u64())
+        jb.push_raw(",\"assets\":"); jb.push_str_list(bassets.view_of())
+        jb.push_raw(",\"dominantColor\":"); jb.push_str(b.color)
+        if !b.hlod1_asset.is_empty() || !b.impostor_asset.is_empty() {
+            jb.push_raw(",\"roughness\":"); jb.push_f32(stream_round_mm(b.roughness))
+            jb.push_raw(",\"metallic\":"); jb.push_f32(stream_round_mm(b.metallic))
+            if !b.hlod1_asset.is_empty() {
+                jb.push_raw(",\"hlod1Asset\":"); jb.push_str(b.hlod1_asset)
+                jb.push_raw(",\"hlod1Triangles\":"); jb.push_u64(b.hlod1_triangles.to_u64())
+            }
+            if !b.impostor_asset.is_empty() {
+                jb.push_raw(",\"impostorAsset\":"); jb.push_str(b.impostor_asset)
+                jb.push_raw(",\"impostorCardCount\":"); jb.push_u64(b.impostor_cards.to_u64())
+            }
+            if !b.cooked_digest.is_empty() {
+                jb.push_raw(",\"cookedDigest\":"); jb.push_str(b.cooked_digest)
+            }
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}}")
+    let json_text = jb.into_str()
+    let raw_bytes: [u8] = json_text
+    let blen = raw_bytes.len()
+    let sha = pe_codec.sha256(raw_bytes)
+
+    StreamCellBuilt {
+        cell
+        key
+        name
+        entities: entity_count
+        models: model_visuals.to_u64()
+        asset_keys: move asset_keys
+        json: move json_text
+        bytes_len: blen
+        sha256: sha
+        standins: move standins
+        stands: stands.into_str()
+        hlod_bounds_min: hmin
+        hlod_bounds_max: hmax
+        hlod_radius: hrad
+        hlod_static_visuals: static_visuals
+        hlod_model_visuals: model_visuals
+    }
+}
+
+/// Builds canonical streamed `levels.json` matching `origin/main:crates/engine/src/levels/stream.rs::catalog_with_threshold`.
+priv fn build_streamed_levels_catalog_json(
+    sw: StreamExportWorld,
+    map: LevelMap,
+    page_names: [str],
+    total_cells: u64,
+    threshold: u64,
+) -> str {
+    let mode = if total_cells > threshold { "paged" } else { "inline" }
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"version\":1,\"initial\":")
+    jb.push_str(map.initial)
+    jb.push_raw(",\"scenes\":{")
+    jb.push_str(map.initial)
+    jb.push_raw(":\"\"},\"cancelInput\":")
+    match j_opt_str(map.config, "cancelInput") {
+        .Some(act) => jb.push_str(act)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"stream\":{\"size\":")
+    jb.push_u64(sw.size.to_u64())
+    jb.push_raw(",\"segments\":")
+    jb.push_u64(sw.tiles.segments.to_u64())
+    jb.push_raw(",\"extent\":")
+    if sw.has_extent {
+        jb.push_raw("{\"min\":[")
+        jb.push_i64(sw.ext_min.x.to_i64()); jb.push_byte(44u8)
+        jb.push_i64(sw.ext_min.y.to_i64()); jb.push_byte(44u8)
+        jb.push_i64(sw.ext_min.z.to_i64())
+        jb.push_raw("],\"max\":[")
+        jb.push_i64(sw.ext_max.x.to_i64()); jb.push_byte(44u8)
+        jb.push_i64(sw.ext_max.y.to_i64()); jb.push_byte(44u8)
+        jb.push_i64(sw.ext_max.z.to_i64())
+        jb.push_raw("]}")
+    } else {
+        jb.push_raw("null")
+    }
+    jb.push_raw(",\"initialCell\":[")
+    jb.push_i64(sw.initial_cell.x.to_i64()); jb.push_byte(44u8)
+    jb.push_i64(sw.initial_cell.y.to_i64()); jb.push_byte(44u8)
+    jb.push_i64(sw.initial_cell.z.to_i64())
+    jb.push_raw("],\"cells\":"); jb.push_u64(total_cells)
+    jb.push_raw(",\"named\":"); jb.push_u64(sw.origins.len())
+    jb.push_raw(",\"page\":"); jb.push_i64(STREAM_FAR_PAGE.to_i64())
+    jb.push_raw(",\"farSamples\":"); jb.push_u64(STREAM_FAR_SAMPLES.to_u64())
+    jb.push_raw(",\"pages\":"); jb.push_str_list(page_names)
+    jb.push_raw(",\"load\":"); jb.push_f64(sw.load_radius)
+    jb.push_raw(",\"release\":"); jb.push_f64(sw.release_radius)
+    jb.push_raw(",\"far\":{\"cells\":"); jb.push_u64(sw.far_cells.to_u64())
+    jb.push_raw(",\"standins\":"); jb.push_u64(sw.far_standins.to_u64())
+    jb.push_raw("},\"folder\":\"stream/\",\"manifest\":{\"version\":1,\"mode\":")
+    jb.push_str(mode)
+    jb.push_raw(",\"threshold\":"); jb.push_u64(threshold)
+    jb.push_raw(",\"folder\":\"stream/manifests/\",\"bundleFolder\":\"stream/bundles/\",\"pages\":")
+    jb.push_str_list(page_names)
+    jb.push_raw("}}}")
+    jb.into_str()
+}
+
+/// In-place O(N log N) heapsort of `(key, bytes)` pairs by ascending lexicographical key.
+priv fn sort_file_entries_by_key(mut entries: Vec<(str, Vec<u8>)>) {
+    let n = entries.len()
+    if n < 2u64 { return }
+    let sift = |mut arr: Vec<(str, Vec<u8>)>, start: u64, end: u64| {
+        let root = start
+        while root * 2u64 + 1u64 < end {
+            let child = root * 2u64 + 1u64
+            let swap_i = root
+            if arr[swap_i].0 < arr[child].0 { swap_i = child }
+            if child + 1u64 < end && arr[swap_i].0 < arr[child + 1u64].0 { swap_i = child + 1u64 }
+            if swap_i == root { break }
+            arr.swap(root, swap_i)
+            root = swap_i
+        }
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift(mut entries, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        entries.swap(0u64, end)
+        sift(mut entries, 0u64, end)
+    }
+}

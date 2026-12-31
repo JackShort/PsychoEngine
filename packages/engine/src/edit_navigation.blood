@@ -1,0 +1,245 @@
+/// Edits of walking meshes and of the settings of a plugin.
+namespace engine
+
+priv fn validate_nav_config(cfg: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = cfg else {
+        return .Err(EngineFault.new("invalid_request", "invalid navigation configuration"))
+    }
+    let has_bounds = false
+    let bounds: [f64; 4] = [-8.0, -6.0, 8.0, 6.0]
+    let cell = 0.5
+    let expansions = 768u64
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "bounds" {
+            bounds = patch_req_f64_4(val, "navigation.bounds")?
+            has_bounds = true
+        } else if k == "cell" {
+            cell = patch_req_f64(val, "navigation.cell")?
+        } else if k == "expansionsPerTick" {
+            expansions = patch_req_u64(val, "navigation.expansionsPerTick")?
+        } else if k == "rebakePerTick" {
+            let _ = patch_req_u64(val, "navigation.rebakePerTick")?
+        } else if k == "avoidance" {
+            if !val.is_object() { return .Err(EngineFault.new("invalid_request", "navigation.avoidance expects an object")) }
+        } else if k == "profiles" {
+            let .Object { keys: pk, .. } = val else {
+                return .Err(EngineFault.new("invalid_request", "navigation.profiles expects an object"))
+            }
+            if pk.len() == 0u64 {
+                return .Err(EngineFault.new("invalid_request", "navigation requires at least 1 profile"))
+            }
+        } else if k == "blockers" {
+            if !(val is .List { .. }) { return .Err(EngineFault.new("invalid_request", "navigation.blockers expects an array")) }
+        } else if k == "links" {
+            if !(val is .List { .. }) { return .Err(EngineFault.new("invalid_request", "navigation.links expects an array")) }
+        } else {
+            return .Err(EngineFault.new("invalid_request", "unknown navigation config field '${k}'"))
+        }
+    }
+    if !has_bounds {
+        return .Err(EngineFault.new("invalid_request", "navigation config requires bounds"))
+    }
+    if cell < 0.05 || cell > 64.0 || expansions == 0u64
+        || (bounds[2u64] - bounds[0u64]) < cell || (bounds[3u64] - bounds[1u64]) < cell
+    {
+        return .Err(EngineFault.new("invalid_request", "navigation needs finite [minX,minZ,maxX,maxZ] bounds, cell 0.05-64 m, at least 1 profile, and expansionsPerTick >= 1"))
+    }
+    .Ok(())
+}
+
+/// Applies `navigation.configure` or `navigation.clear` to `game.play.navigation` (or
+/// `game.play.levels.scenes.<level>.navigation` when `level` is supplied), matching
+/// `origin/main:plugins/navigation/src/author.rs::edit`.
+fn Edit.change_navigation(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
+    if op is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let allowed = if what == "navigation.configure" {
+                k == "op" || k == "value" || k == "level"
+            } else {
+                k == "op" || k == "level"
+            }
+            if !allowed {
+                return .Err(EngineFault.new("invalid_request", "${what} does not take ${k}"))
+            }
+        }
+    }
+    let next_nav: Option<std.json.Value> = if what == "navigation.configure" {
+        let cfg = object_of(op, "value")?
+        validate_nav_config(cfg)?
+        .Some(move cfg)
+    } else {
+        .None
+    }
+    match e.game.get_view("play") {
+        .Some(p) if p.is_object() => {}
+        _ => return .Err(EngineFault.new("invalid_request", "navigation meshes require game.play"))
+    }
+    let level_opt: Option<str> = match op.get_view("level") {
+        .None | .Some(.Null) => .None
+        .Some(.Str { value }) => .Some(value.clone())
+        .Some(_) => return .Err(EngineFault.new("invalid_request", "level expects a string"))
+    }
+    let play = take_object(mut e.game, "play") ?? empty_object()
+    let prev_digest: std.json.Value = std.json.Value.Null
+    let cur_digest: std.json.Value = std.json.Value.Null
+    let configured = next_nav is .Some(_)
+    let level_out: std.json.Value = match level_opt {
+        .Some(lid) => {
+            match play.get_view("levels") {
+                .Some(lv) if lv.is_object() => {}
+                _ => return .Err(EngineFault.new("invalid_request", "no levels configured"))
+            }
+            let levels = take_object(mut play, "levels") ?? empty_object()
+            let .Some(scenes) = take_object(mut levels, "scenes") else {
+                return .Err(EngineFault.new("invalid_request", "no levels configured"))
+            }
+            let .Some(scene_entry) = take_member(mut scenes, lid) else {
+                return .Err(EngineFault.new("not_found", "unknown navigation level"))
+            }
+            if !scene_entry.is_object() {
+                return .Err(EngineFault.new("bad_json", "play.levels.scenes.${lid} needs an object"))
+            }
+            if take_member(mut scene_entry, "navigation") is .Some(prev) && !prev.is_null() {
+                prev_digest = text_value(json_digest(prev))
+            }
+            match move next_nav {
+                .Some(nv) => {
+                    cur_digest = text_value(json_digest(nv))
+                    set_member(mut scene_entry, "navigation", move nv)
+                }
+                .None => {
+                    let _ = drop_member(mut scene_entry, "navigation")
+                }
+            }
+            set_member(mut scenes, lid, move scene_entry)
+            set_member(mut levels, "scenes", move scenes)
+            set_member(mut play, "levels", move levels)
+            text_value(lid)
+        }
+        .None => {
+            if take_member(mut play, "navigation") is .Some(prev) && !prev.is_null() {
+                prev_digest = text_value(json_digest(prev))
+            }
+            match move next_nav {
+                .Some(nv) => {
+                    cur_digest = text_value(json_digest(nv))
+                    set_member(mut play, "navigation", move nv)
+                }
+                .None => {
+                    let _ = drop_member(mut play, "navigation")
+                }
+            }
+            std.json.Value.Null
+        }
+    }
+    set_member(mut e.game, "play", move play)
+    let out = op_answer(what)
+    set_member(mut out, "level", move level_out)
+    set_member(mut out, "configured", std.json.Value.Bool { value: configured })
+    set_member(mut out, "previous", move prev_digest)
+    set_member(mut out, "configuration", move cur_digest)
+    .Ok(move out)
+}
+
+/// Applies Tier-1 `<plugin>.configure` / `<plugin>.clear` ops to `game.pluginConfigs.<plugin_id>`
+/// inside `scene.patch` (`origin/main` `in_patch` parity across all compiled plugins).
+fn Edit.change_plugin_config(
+    mut e: Edit,
+    op: std.json.Value,
+    what: str,
+    plugin_id: str,
+    is_clear: bool,
+) -> Result<std.json.Value, EngineFault> {
+    if op is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let allowed = if is_clear {
+                k == "op" || k == "level"
+            } else {
+                k == "op" || k == "value" || k == "level"
+            }
+            if !allowed {
+                return .Err(EngineFault.new("invalid_request", "${what} does not take ${k}"))
+            }
+        }
+    }
+    let level_val = e.check_optional_level(op)?
+    let .Some(pcfgs) = take_object(mut e.game, "pluginConfigs") else {
+        return .Err(EngineFault.new("bad_json", "game.pluginConfigs needs an object"))
+    }
+    if !is_clear {
+        let cfg = object_of(op, "value")?
+        if plugin_id == "audio" {
+            let summary = validate_audio_plugin_config(cfg)?
+            set_member(mut pcfgs, plugin_id, move cfg)
+            set_member(mut e.game, "pluginConfigs", move pcfgs)
+            let out = op_answer(what)
+            set_member(mut out, "level", move level_val)
+            set_member(mut out, "plugin", text_value(plugin_id))
+            set_member(mut out, "configured", std.json.Value.Bool { value: true })
+            set_member(mut out, "enabled", std.json.Value.Bool { value: summary.enabled })
+            set_member(mut out, "music", std.json.Value.Bool { value: summary.has_music })
+            set_member(mut out, "acoustics", std.json.Value.Bool { value: summary.has_acoustics })
+            set_member(mut out, "zones", std.json.Value.from_u64(summary.zones))
+            set_member(mut out, "soundscapes", std.json.Value.from_u64(summary.soundscapes))
+            set_member(mut out, "graphs", std.json.Value.from_u64(summary.graphs))
+            set_member(mut out, "presets", std.json.Value.from_u64(summary.presets))
+            return .Ok(move out)
+        }
+        if plugin_id == "character-animation" {
+            let summary = validate_anim_plugin_config(cfg)?
+            set_member(mut pcfgs, plugin_id, move cfg)
+            set_member(mut e.game, "pluginConfigs", move pcfgs)
+            let out = op_answer(what)
+            set_member(mut out, "level", move level_val)
+            set_member(mut out, "plugin", text_value(plugin_id))
+            set_member(mut out, "configured", std.json.Value.Bool { value: true })
+            set_member(mut out, "enabled", std.json.Value.Bool { value: summary.enabled })
+            set_member(mut out, "publishPoses", std.json.Value.Bool { value: summary.publish_poses })
+            set_member(mut out, "writePresentation", std.json.Value.Bool { value: summary.write_presentation })
+            set_member(mut out, "maxActors", std.json.Value.from_u64(summary.max_actors.to_u64()))
+            set_member(mut out, "sampleRateHz", std.json.Value.from_u64(summary.sample_rate_hz.to_u64()))
+            return .Ok(move out)
+        }
+        if plugin_id == "vfx" {
+            let summary = validate_vfx_plugin_config(cfg)?
+            let has_effect = cfg.get_view("effect") is .Some(ev) && !ev.is_null()
+            let entity_instances = validate_vfx_edit_entities(e.entities.view_of(), summary.preset, has_effect)?
+            set_member(mut pcfgs, plugin_id, move cfg)
+            set_member(mut e.game, "pluginConfigs", move pcfgs)
+            let out = op_answer(what)
+            set_member(mut out, "level", move level_val)
+            set_member(mut out, "plugin", text_value(plugin_id))
+            set_member(mut out, "configured", std.json.Value.Bool { value: true })
+            set_member(mut out, "enabled", std.json.Value.Bool { value: summary.enabled })
+            set_member(mut out, "preset", match summary.preset { .Some(pr) => text_value(pr), .None => std.json.Value.Null })
+            set_member(mut out, "instances", std.json.Value.from_u64(summary.instances + entity_instances))
+            return .Ok(move out)
+        }
+        set_member(mut pcfgs, plugin_id, move cfg)
+        set_member(mut e.game, "pluginConfigs", move pcfgs)
+        let out = op_answer(what)
+        set_member(mut out, "level", move level_val)
+        set_member(mut out, "plugin", text_value(plugin_id))
+        set_member(mut out, "configured", std.json.Value.Bool { value: true })
+        return .Ok(move out)
+    }
+    let existed = drop_member(mut pcfgs, plugin_id)
+    if !existed && plugin_id != "cloth" {
+        return .Err(EngineFault.new("not_found", "game.pluginConfigs.${plugin_id} is not configured"))
+    }
+    if pcfgs.len() == 0u64 {
+        let _ = drop_member(mut e.game, "pluginConfigs")
+    } else {
+        set_member(mut e.game, "pluginConfigs", move pcfgs)
+    }
+    let out = op_answer(what)
+    set_member(mut out, "level", move level_val)
+    set_member(mut out, "plugin", text_value(plugin_id))
+    set_member(mut out, "cleared", std.json.Value.Bool { value: existed })
+    set_member(mut out, "configured", std.json.Value.Bool { value: false })
+    .Ok(move out)
+}

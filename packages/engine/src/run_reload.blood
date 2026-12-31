@@ -1,0 +1,531 @@
+/// Puts new programs into a run, and says why an input did what it did.
+namespace engine
+
+/// A candidate owns detached gameplay state. Neither a failed migration nor a
+/// stale expectedTick may modify the active run or any of its compiled owners.
+struct ProgramReplacement {
+    from: str
+    to: str
+    before: str
+    target: str
+    previous: world.Project
+    project: world.Project
+    code: Vec<u8>
+    play: world.Arcade
+    state: str
+}
+
+fn EngineService.program_replacement(
+    svc: EngineService, run: world.Run<world.StillModule, world.NoPlugins>, from: str, to: str,
+) -> Result<ProgramReplacement, EngineFault> {
+    if run.program_epochs.len() >= 4096u64 { return .Err(EngineFault.new("migration_rejected", "at most 4096 live epochs per run")) }
+    let next = svc.start_project(to, .Some(run.state.seed))?
+    let .Some(previous) = run.template() else { return .Err(EngineFault.new("restart_required", "missing current project")) }
+    let .Some(project) = next.template() else { return .Err(EngineFault.new("restart_required", "missing replacement project")) }
+    if previous.check_program_topology(project) is .Err(why) { return .Err(EngineFault.new("restart_required", why)) }
+    if project_uses_compiled_pe_frame(previous) != project_uses_compiled_pe_frame(project) {
+        return .Err(EngineFault.new("restart_required", "incompatible script runtimes"))
+    }
+    .Ok(ProgramReplacement {
+        from: from.clone(), to: to.clone(), before: run.digest(), target: next.simulation.clone()
+        previous: move previous, project: move project, code: move next.script_code,
+        play: run.state.play.clone(), state: run.module.snapshot_state_json()
+    })
+}
+
+fn ProgramReplacement.rejected(p: ProgramReplacement, source: str, why: str) -> EngineFault {
+    EngineFault.with_detail("migration_rejected", "migration_rejected: ${why}",
+        "{\"before\":\"${source}\",\"after\":\"${p.target}\",\"preserved\":\"${p.before}\"}")
+}
+
+fn ProgramReplacement.source_change(mut p: ProgramReplacement, source: str) -> Result<(), EngineFault> {
+    if project_uses_compiled_pe_frame(p.project) {
+        return .Err(EngineFault.new("script_runtime_required", "reload of a typed game requires a compiled script host"))
+    }
+    let old_text = p.previous.scripts.get_cloned(p.previous.game.rules) ?? ""
+    let next_text = p.project.scripts.get_cloned(p.project.game.rules) ?? ""
+    let old = world.VenomScriptModule.for_script(old_text, p.previous.game.rules)
+    old.load_behaviors(p.previous, old_text)
+    old.state_json = p.state.clone()
+    let next = world.VenomScriptModule.for_script(next_text, p.project.game.rules)
+    next.load_behaviors(p.project, next_text)
+    if next.migrate_from(old, mut p.play.sdk) is .Err(why) { return .Err(p.rejected(source, why)) }
+    if world.check_state_for_budgets("state", next.state_json, 64u64, p.project.budgets()) is .Err(why) {
+        return .Err(p.rejected(source, why))
+    }
+    p.state = move next.state_json
+    .Ok(())
+}
+
+fn ProgramReplacement.compiled_change(
+    mut p: ProgramReplacement, run: world.Run<world.StillModule, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>, handle: u64, place: pe_script.ProgramPlace,
+) -> Result<EngineCompiledSession, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    check_reload(p.previous, p.project, place)?
+    let provider = hooks ?? WorldPluginHooks.noop()
+    let copy = if handle != 0u64 { provider.call_clone_session(handle) } else { 0u64 }
+    defer { if copy != 0u64 { provider.call_close_session(copy) } }
+    let result = migrate_compiled_program(
+        p.previous, p.project, mut p.play, hooks, copy, run.state.tick, run.state.player, run.state.seed, place,
+    )
+    match move result {
+        .Err(why) => .Err(p.rejected(run.simulation, why))
+        .Ok((session, state)) => {
+            p.state = move state
+            .Ok(move session)
+        }
+    }
+}
+
+fn apply_program_replacement(
+    mut run: world.Run<world.StillModule, world.NoPlugins>, move edit: ProgramReplacement,
+) -> world.RecordingEpoch {
+    let source = run.simulation.clone()
+    let code = std.mem.replace(mut run.script_code, move edit.code)
+    run.simulation = move edit.target
+    run.module.state_json = move edit.state
+    run.template = .Some(move edit.project)
+    run.state.play = move edit.play
+    let stamp = world.RecordingEpoch {
+        tick: run.state.tick, from: move edit.from, to: move edit.to,
+        source: move source, target: run.simulation.clone(), before: move edit.before, after: run.digest(),
+        kind: .Some("program"), pose_mode: .None
+    }
+    run.remember_program(move edit.previous, move code, stamp.clone())
+    move stamp
+}
+
+fn EngineService.requested_replacement(
+    svc: EngineService, sid: str, args: std.json.Value, id: str,
+) -> Result<ProgramReplacement, EngineFault> {
+    let target = j_req_str(args, "revision")?
+    let .Some(mr) = svc.runner.run_of(sid, id) else { return .Err(no_such_run(id)) }
+    let now = mr.run.state.tick
+    let expected = tick_of(args, "expectedTick", now)?
+    if expected != now {
+        return .Err(EngineFault.with_detail("tick_conflict", "Read the current run tick before reloading",
+            "{\"tick\":${now},\"digest\":\"${mr.run.digest()}\"}"))
+    }
+    let prior = mr.run.program_revision(mr.revision)
+    svc.program_replacement(mr.run, prior, target)
+}
+
+fn EngineService.publish_replacement(
+    mut svc: EngineService, id: str, key: str, rhash: str, move edit: ProgramReplacement,
+) -> Result<str, EngineFault> {
+    let .Some(mr) = svc.runner.runs.remove(id) else { return .Err(no_such_run(id)) }
+    let stamp = apply_program_replacement(mut mr.run, move edit)
+    mr.revision = stamp.to.clone()
+    mr.version += 1u32
+    let info = mr.info()
+    let _ = svc.runner.runs.insert(id.clone(), move mr)
+    let out = parse_json_obj(info)?
+    let patch = parse_json_obj(stamp.text())?
+    set_member(mut out, "patches", list_value([move patch]))
+    set_member(mut out, "reloadedFrom", text_value(stamp.from))
+    set_member(mut out, "reloadedTo", text_value(stamp.to))
+    let encoded = std.json.encode<std.json.Value>(out)
+    encoded = svc.store.commit_receipt(svc.actor, "run.reload", key, rhash, encoded)?
+    .Ok(encoded)
+}
+
+fn EngineService.dispatch_run_reload(
+    mut svc: EngineService, sid: str, args: std.json.Value, args_json: str,
+) -> Result<str, EngineFault> {
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, "run.reload", key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let id = j_req_str(args, "run")?
+    let edit = svc.requested_replacement(sid, args, id)?
+    let .Some(mr) = svc.runner.run_of(sid, id) else { return .Err(no_such_run(id)) }
+    edit.source_change(mr.run.simulation)?
+    svc.publish_replacement(id, key, rhash, move edit)
+}
+
+fn EngineService.dispatch_compiled_reload(
+    mut svc: EngineService, sid: str, args: std.json.Value, args_json: str,
+) -> Result<str, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, "run.reload", key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let id = j_req_str(args, "run")?
+    let edit = svc.requested_replacement(sid, args, id)?
+    let .Some(mr) = svc.runner.run_of(sid, id) else { return .Err(no_such_run(id)) }
+    let index = mr.run.applied_programs
+    let next = edit.compiled_change(mr.run, svc.runner.world_hooks, mr.plugin_handle, svc.program_place())?
+    let .Some(current) = svc.runner.compiled.remove(id) else {
+        next.close()
+        return .Err(EngineFault.new("sim_error", "compiled guest is not open"))
+    }
+    if current.select_program(index) is .Err(why) {
+        next.close()
+        let _ = svc.runner.compiled.insert(id.clone(), move current)
+        return .Err(EngineFault.new("sim_error", why))
+    }
+    current.replace_program(move next)
+    let _ = svc.runner.compiled.insert(id.clone(), move current)
+    svc.publish_replacement(id, key, rhash, move edit)
+}
+
+
+/// `play.bindings`: inspect active actor SDK bindings in a run.
+fn EngineService.dispatch_play_bindings(svc: EngineService, sid: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let run_id = j_req_str(args, "run")?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let only_id = j_opt_str(args, "id")
+    let only_binding = j_opt_str(args, "binding")
+    let rows = Vec.new<str>()
+    let sdk = mr.run.state.play.sdk
+    for i in 0u64..sdk.actor_count() {
+        let a = sdk.actor(i)
+        if !a.active { continue }
+        if only_id is .Some(want) && want != a.id { continue }
+        for bi in 0u64..a.bindings.len() {
+            let b = a.bindings[bi]
+            if only_binding is .Some(wb) && wb != b.name { continue }
+            let row = empty_object()
+            set_member(mut row, "entity", text_value(a.id))
+            set_member(mut row, "binding", text_value(b.name))
+            set_member(mut row, "module", text_value(b.module))
+            set_member(mut row, "state", std.json.Value.parse(b.state_json) catch { _ => std.json.Value.Null })
+            rows.push(std.json.encode<std.json.Value>(row))
+        }
+    }
+    let page = paginate_rows(rows.view_of(), "${run_id}:bindings:${mr.version}", j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    .Ok(with_members(page.to_json(), ",\"tick\":${mr.run.state.tick}"))
+}
+
+/// `play.why`: causal actor diagnostic with real physics line-of-sight probes (`audit.rs::play_why`).
+fn EngineService.dispatch_play_why(svc: EngineService, sid: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let run_id = j_req_str(args, "run")?
+    let actor_id = j_req_str(args, "id")?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let play = mr.run.state.play
+    let .Some(pose) = play.poses.get_view(actor_id) else {
+        return .Err(EngineFault.new("not_found", "unknown actor '${actor_id}' in run '${run_id}'"))
+    }
+    let at = pose.at.translation
+    let out = empty_object()
+    set_member(mut out, "run", text_value(run_id))
+    set_member(mut out, "tick", std.json.Value.from_u64(mr.run.state.tick.to_u64()))
+    set_member(mut out, "id", text_value(actor_id))
+    set_member(mut out, "translation", numbers_value([at[0u64], at[1u64], at[2u64]]))
+
+    if play.physics.pose(actor_id) is .Some(bp) {
+        set_member(mut out, "velocity", numbers_value([bp.velocity[0u64], bp.velocity[1u64], bp.velocity[2u64]]))
+        set_member(mut out, "grounded", std.json.Value.Bool { value: bp.grounded })
+        set_member(mut out, "enabled", std.json.Value.Bool { value: bp.enabled })
+    }
+
+    // Probe line-of-sight against optional `target` or `targets` using real world.Physics.query
+    let targets = Vec.new<std.json.Value>()
+    if args.get_view("target") is .Some(tv) && !tv.is_null() { targets.push(tv.to_owned()) }
+    if args.get_view("targets") is .Some(.List { items }) {
+        for i in 0u64..std.num.min(items.len(), 256u64) { targets.push(items[i].clone()) }
+    }
+    if !targets.is_empty() {
+        let los_rows = Vec.new<std.json.Value>()
+        for ti in 0u64..targets.len() {
+            let tval = targets[ti]
+            let (tpos, tlabel) = if tval is .Str { value: tid } {
+                let .Some(tp) = play.poses.get_view(tid) else {
+                    return .Err(EngineFault.new("not_found", "unknown target entity '${tid}'"))
+                }
+                (tp.at.translation, tid.clone())
+            } else if wr_vec3(tval) is .Some(pt) {
+                (pt, "point")
+            } else {
+                return .Err(EngineFault.new("invalid_request", "target must be an entity ID or [x, y, z]"))
+            }
+            let origin: [f32; 3] = [at[0u64], at[1u64] + 1.4f32, at[2u64]]
+            let dest: [f32; 3] = [tpos[0u64], tpos[1u64] + 1.0f32, tpos[2u64]]
+            let dx = dest[0u64] - origin[0u64]
+            let dy = dest[1u64] - origin[1u64]
+            let dz = dest[2u64] - origin[2u64]
+            let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            let clear = true
+            let blocker = ""
+            if dist > 1.0e-4f32 {
+                let dir: [f32; 3] = [dx / dist, dy / dist, dz / dist]
+                let q_json = "{\"type\":\"ray\",\"origin\":[${pe_codec.fmt_f32_shortest(origin[0u64])},${pe_codec.fmt_f32_shortest(origin[1u64])},${pe_codec.fmt_f32_shortest(origin[2u64])}],\"direction\":[${pe_codec.fmt_f32_shortest(dir[0u64])},${pe_codec.fmt_f32_shortest(dir[1u64])},${pe_codec.fmt_f32_shortest(dir[2u64])}],\"distance\":${pe_codec.fmt_f32_shortest(dist)}}"
+                let issues = Vec.new<world.Issue>()
+                if parse_json_obj(q_json) is .Ok(qv) {
+                    if world.PhysicsQuery.from_json(qv, "query", mut issues) is .Some(pq) {
+                        if play.physics.query(play.terrain, pq) is .Ok(hits) {
+                            for hi in 0u64..hits.len() {
+                                let hid = hits[hi].id.clone()
+                                if hid != actor_id && hid != tlabel {
+                                    clear = false
+                                    blocker = hid
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let lrow = empty_object()
+            set_member(mut lrow, "target", text_value(tlabel))
+            set_member(mut lrow, "distance", metres(dist))
+            set_member(mut lrow, "clear", std.json.Value.Bool { value: clear })
+            set_member(mut lrow, "occludedBy", if blocker.is_empty() { std.json.Value.Null } else { text_value(blocker) })
+            los_rows.push(move lrow)
+        }
+        set_member(mut out, "sightlines", list_value(move los_rows))
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// `run.subscribe`, `run.wait`, `run.cancel` (stored in `svc.evidence` metadata store for zero extra fields on `EngineService`).
+fn EngineService.dispatch_run_subscription(
+    mut svc: EngineService,
+    sid: str,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    if op == "run.subscribe" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let run_id = j_req_str(args, "run")?
+        let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+        let filter = match args.get_view("filter") {
+            .Some(f) if f.is_object() => f.to_owned()
+            _ => return .Err(EngineFault.new("invalid_request", "filter must be a JSON object"))
+        }
+        let after = j_opt_u64(args, "after", mr.run.events.len())?
+        let from_tick = tick_of(args, "fromTick", mr.run.state.tick)?
+        let sub_id = svc.store.mint_token("sub")
+        let rec = empty_object()
+        set_member(mut rec, "subscription", text_value(sub_id))
+        set_member(mut rec, "session", text_value(sid))
+        set_member(mut rec, "run", text_value(run_id))
+        set_member(mut rec, "filter", move filter)
+        set_member(mut rec, "after", std.json.Value.from_u64(after))
+        set_member(mut rec, "fromTick", std.json.Value.from_u64(from_tick.to_u64()))
+        set_member(mut rec, "active", std.json.Value.Bool { value: true })
+        let _ = svc.evidence.retain(mr.revision, "application/x-pe-subscription", std.bytes.of_str(std.json.encode<std.json.Value>(rec)), "{\"subscription\":\"${sub_id}\"}")
+        let out = "{\"subscription\":\"${sub_id}\",\"run\":\"${run_id}\",\"after\":${after},\"fromTick\":${from_tick},\"active\":true}"
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    let sub_id = j_req_str(args, "subscription")?
+    // Locate subscription record in svc.evidence
+    let found_json = ""
+    for i in 0u64..svc.evidence.descriptors.len() {
+        if svc.evidence.descriptors.val_at_view(i) is .Some(desc) {
+            if desc.kind == "application/x-pe-subscription" && desc.metadata_json.contains("\"${sub_id}\"") {
+                if svc.evidence.blobs.get_view(desc.digest) is .Some(bytes) {
+                    found_json = std.text.from_utf8_lossy(bytes.view_of())
+                }
+            }
+        }
+    }
+    if found_json.is_empty() {
+        return .Err(EngineFault.new("not_found", "unknown subscription '${sub_id}'"))
+    }
+    let sub = parse_json_obj(found_json)?
+    if j_opt_str(sub, "session") != .Some(sid.clone()) {
+        return .Err(EngineFault.new("not_found", "unknown subscription '${sub_id}'"))
+    }
+    if op == "run.cancel" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let out = "{\"subscription\":\"${sub_id}\",\"cancelled\":true}"
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    // `run.wait`
+    let run_id = j_req_str(sub, "run")?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let after = j_opt_u64(args, "after", j_opt_u64(sub, "after", 0u64)?)?
+    let filter = match sub.get_view("filter") { .Some(f) => f.to_owned(), .None => empty_object() }
+    let hit = sw_check_filter(filter, mr.run, after)?
+    let out = empty_object()
+    set_member(mut out, "subscription", text_value(sub_id))
+    set_member(mut out, "run", text_value(run_id))
+    set_member(mut out, "tick", std.json.Value.from_u64(mr.run.state.tick.to_u64()))
+    set_member(mut out, "matched", std.json.Value.Bool { value: hit is .Some(_) })
+    set_member(mut out, "match", match move hit { .Some(m) => move m, .None => std.json.Value.Null })
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+test "sdk.py lifecycle: echo run.profile rows, run.reload preserve + migration_rejected, and rewind budget rollback" {
+    let echo_game_json = r##"{
+        "schema":1,"id":"echo-sdk","name":"Echo","scene":"main","seed":1,"tickLimit":3600,"rules":"game",
+        "terrain":{"form":"void","water":"dry"},"environment":{"waterY":-10},
+        "play":{
+            "physics":{"gravity":[0,0,0]},
+            "state":{"left":{},"right":{}},
+            "sdk":{
+                "version":1,
+                "components":{"Plate":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"Memory":{"type":"object","properties":{"path":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]}}}},
+                "events":{"weight":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"retrace":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]},"expired":{"type":"null"}},
+                "stateSchema":{"type":"object","properties":{"path":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]},"recording":{"type":"boolean","default":false},"previous":{"type":"ref","nullable":true},"stale":{"type":"boolean","default":false},"links":{"type":"integer","minimum":0,"default":0},"releases":{"type":"integer","minimum":0,"default":0},"x":{"type":"number","minimum":-5,"maximum":5,"default":-3},"left":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"right":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"open":{"type":"boolean","default":false},"ranOut":{"type":"boolean","default":false}}},
+                "behaviors":{
+                    "pads":{"script":"plate","batch":true,"read":["Plate"],"write":["Plate","Visual"],"publish":["weight"],"hooks":["onTrigger","onBatch"],"state":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false},"dirty":{"type":"boolean","default":false}}}},
+                    "rewind":{"script":"rewind","read":["Memory"],"write":["Transform","Animation","Visual"],"subscribe":["retrace"],"publish":["expired"],"hooks":["onSpawn","onMessage","onTimer","onTick","onDestroy"],"params":{"type":"object","properties":{"hold":{"type":"integer","minimum":16,"maximum":90,"default":48}}},"state":{"type":"object","properties":{"positions":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]},"started":{"type":"boolean","default":false},"done":{"type":"boolean","default":false}}}}
+                }
+            }
+        }
+    }"##
+    let echo_scene_json = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,8.4,8.7]},"Camera":{"target":[0,0,-0.8],"fov":41}}},
+            {"id":"gate","name":"Gate","components":{"Transform":{"translation":[0,1.1,-2.41]},"Driver":{}}},
+            {"id":"player","name":"Player","components":{"Transform":{"translation":[-3,0.39,0]},"Driver":{},"Body":{"kind":"kinematic","terrain":false,"shape":{"type":"sphere","radius":0.27},"layer":2,"mask":4}}},
+            {"id":"left","name":"Left","components":{"Transform":{"translation":[-3,0.06,0]},"Driver":{"components":{"Plate":{}},"bindings":{"switch":{"module":"pads"}}},"Body":{"kind":"static","sensor":true,"layer":4,"mask":2,"terrain":false,"shape":{"type":"box","halfExtents":[0.41,0.52,0.47]}}}},
+            {"id":"right","name":"Right","components":{"Transform":{"translation":[3,0.06,0]},"Driver":{"components":{"Plate":{}},"bindings":{"switch":{"module":"pads"}}},"Body":{"kind":"static","sensor":true,"layer":4,"mask":2,"terrain":false,"shape":{"type":"box","halfExtents":[0.41,0.52,0.47]}}}},
+            {"id":"afterimage_0","name":"Afterimage","components":{"Transform":{"translation":[-3,0.39,0]},"Driver":{"pool":"afterimage","components":{"Memory":{}},"bindings":{"walk":{"module":"rewind","params":{"hold":48}}}},"Body":{"kind":"kinematic","terrain":false,"shape":{"type":"sphere","radius":0.27},"layer":2,"mask":4}}}
+        ]
+    }"##
+    let (echo_v1, plate, rewind_ok) = provide { std.sys.SystemFs } {
+        let main = std.sys.Fs.read_text("tests/fixtures/echo.game.venom") catch { _ => "" }
+        let pads = std.sys.Fs.read_text("tests/fixtures/echo.modules/plate.venom") catch { _ => "" }
+        let rewind = std.sys.Fs.read_text("tests/fixtures/echo.modules/rewind.venom") catch { _ => "" }
+        (move main, move pads, move rewind)
+    }
+    assert !echo_v1.is_empty() && !plate.is_empty() && !rewind_ok.is_empty()
+    let proj = Project.blank("echo-sdk", "Echo")
+    assert proj.put_record("game.json", .Some(echo_game_json.clone())) is .Ok(_)
+    assert proj.put_record("scenes/main.scene.json", .Some(echo_scene_json.clone())) is .Ok(_)
+    assert proj.put_record("scripts/game.venom", .Some(echo_v1.clone())) is .Ok(_)
+    assert proj.put_record("scripts/plate.venom", .Some(plate.clone())) is .Ok(_)
+    assert proj.put_record("scripts/rewind.venom", .Some(rewind_ok.clone())) is .Ok(_)
+
+    let svc = EngineService.local("echo-sdk", proj)
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"open\"}") else { assert false; return }
+    let .Ok(open_v) = parse_json_obj(open_j) else { assert false; return }
+    let sid = j_opt_str(open_v, "session") ?? ""
+    let base_rev = j_opt_str(open_v, "revision") ?? ""
+
+    // 1. Start run -> send sdk.py nested command inputs -> step 88 ticks
+    let .Ok(st_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${base_rev}\",\"seat\":0,\"requestKey\":\"rs\"}") else { assert false; return }
+    let .Ok(st_v) = parse_json_obj(st_j) else { assert false; return }
+    let rid = j_opt_str(st_v, "run") ?? ""
+    assert svc.call("run.input", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"command\":{\"id\":\"move1\",\"tick\":1,\"action\":\"input\",\"input\":{\"record\":1,\"moveX\":1}},\"requestKey\":\"i1\"}") is .Ok(_)
+    assert svc.call("run.input", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"command\":{\"id\":\"move61\",\"tick\":61,\"action\":\"input\",\"input\":{}},\"requestKey\":\"i2\"}") is .Ok(_)
+    let .Ok(s88_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"ticks\":88,\"requestKey\":\"s88\"}") else { assert false; return }
+    assert s88_j.contains("\"tick\":88,") && s88_j.contains("\"error\":null")
+    let .Ok(s88_v) = parse_json_obj(s88_j) else { assert false; return }
+    let mid_digest = j_opt_str(s88_v, "digest") ?? ""
+
+    // 2. play.bindings lists active rewind & run.profile emits `rows` with rewind invocations > 0 and matching digest
+    let .Ok(bind_j) = svc.call("play.bindings", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") else { assert false; return }
+    assert bind_j.contains("\"rewind\"")
+    let .Ok(prof_j) = svc.call("run.profile", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") else { assert false; return }
+    let .Ok(prof_v) = parse_json_obj(prof_j) else { assert false; return }
+    std.test.assert_eq("profile digest == mid", j_opt_str(prof_v, "digest") ?? "", mid_digest)
+    let saw_rewind_row = false
+    if prof_v.get_view("rows") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "module") == .Some("rewind") {
+                if items[i].get_view("invocations") is .Some(iv) && (iv.as_u64() ?? 0u64) > 0u64 {
+                    saw_rewind_row = true
+                }
+            }
+        }
+    }
+    assert saw_rewind_row
+
+    // 3. Snapshot at 88, finish v1 (`links >= 7`), verify events (`message.sent` retrace, `timer.cancelled`, `audio`, `entity.spawn`), restore to 88
+    let .Ok(sn_j) = svc.call("run.snapshot", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"name\":\"moving\",\"expectedTick\":88,\"requestKey\":\"sn\"}") else { assert false; return }
+    let .Ok(sn_v) = parse_json_obj(sn_j) else { assert false; return }
+    let snap_id = j_opt_str(sn_v, "snapshot") ?? ""
+    let .Ok(fin_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":88,\"ticks\":72,\"requestKey\":\"fin\"}") else { assert false; return }
+    let .Ok(fin_v) = parse_json_obj(fin_j) else { assert false; return }
+    let v1_end = match fin_v.get_view("tick") { .Some(tv) => tv.as_u64() ?? 0u64, .None => 0u64 }
+    assert v1_end > 88u64 && v1_end < 160u64
+    let .Ok(ev_j) = svc.call("run.events", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"limit\":256}") else { assert false; return }
+    assert ev_j.contains("\"message.sent\"") && ev_j.contains("retrace") && ev_j.contains("/walk")
+    assert ev_j.contains("\"timer.cancelled\"") && ev_j.contains("\"audio\"") && ev_j.contains("\"entity.spawn\"")
+    let .Ok(rest_j) = svc.call("run.restore", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":${v1_end},\"snapshot\":\"${snap_id}\",\"requestKey\":\"rest\"}") else { assert false; return }
+    assert rest_j.contains(mid_digest)
+
+    // 4. Compatible reload (`s.links >= 16u64`) preserves digest, emits `patches`, and finishes at v1_end + 9!
+    let echo_v2 = echo_v1.replace("s.links >= 7u64", "s.links >= 16u64")
+    let .Ok(p2_j) = svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${base_rev}\",\"ops\":[{\"op\":\"script.set\",\"id\":\"game\",\"source\":${std.json.Value.encode(text_value(echo_v2))}}],\"requestKey\":\"p2\"}") else { assert false; return }
+    let .Ok(p2_v) = parse_json_obj(p2_j) else { assert false; return }
+    let rev2 = j_opt_str(p2_v, "revision") ?? ""
+    let .Ok(up_j) = svc.call("run.reload", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"revision\":\"${rev2}\",\"expectedTick\":88,\"requestKey\":\"up2\"}") else { assert false; return }
+    let .Ok(up_v) = parse_json_obj(up_j) else { assert false; return }
+    std.test.assert_eq("reload digest preserved", j_opt_str(up_v, "digest") ?? "", mid_digest)
+    assert up_j.contains("\"patches\":[{")
+
+    // 5. Invalid migration (`{"path":17}`) rejected with `migration_rejected` mentioning `path`, recording unchanged!
+    let bad_mig = r##"@deterministic
+pub fn migrate(_state: str, _from: u32) -> Result<str, str> {
+    .Ok("{\"path\":17}")
+}
+"##
+    let bad_src = "${bad_mig}${echo_v2}"
+    let .Ok(p3_j) = svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${rev2}\",\"ops\":[{\"op\":\"script.set\",\"id\":\"game\",\"source\":${std.json.Value.encode(text_value(bad_src))}}],\"requestKey\":\"p3\"}") else { assert false; return }
+    let .Ok(p3_v) = parse_json_obj(p3_j) else { assert false; return }
+    let rev_bad = j_opt_str(p3_v, "revision") ?? ""
+    let .Ok(rec_before) = svc.call("run.recording", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") else { assert false; return }
+    match svc.call("run.reload", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"revision\":\"${rev_bad}\",\"expectedTick\":88,\"requestKey\":\"upbad\"}") {
+        .Err(f) => {
+            assert f.code == "migration_rejected" && f.message.contains("path")
+        }
+        .Ok(_) => { assert false; return }
+    }
+    let .Ok(rec_after) = svc.call("run.recording", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") else { assert false; return }
+    std.test.assert_eq("recording unchanged after rejected migration", rec_after, rec_before)
+
+    // Stepping after compatible reload finishes at v1_end + 9!
+    let .Ok(late_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":88,\"ticks\":100,\"requestKey\":\"late\"}") else { assert false; return }
+    let .Ok(late_v) = parse_json_obj(late_j) else { assert false; return }
+    let v2_end = match late_v.get_view("tick") { .Some(tv) => tv.as_u64() ?? 0u64, .None => 0u64 }
+    std.test.assert_eq("v2 finishes +9 ticks later", v2_end, v1_end + 9u64)
+
+    // 6. Behavior budget fault (`budget: 3000`, 50,000-iter loop at tick 85) rolls back cleanly to tick 84!
+    let fault_rewind = rewind_ok.replace("    let schedule_dissolve = false", r##"    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    if tick == 85u64 {
+        let total = 0u64
+        for i in 0u64..50000u64 {
+            total += i
+        }
+        let _ = total
+    }
+    let schedule_dissolve = false"##)
+    assert fault_rewind != rewind_ok
+    let game_budget = echo_game_json.replace("\"script\":\"rewind\",", "\"script\":\"rewind\",\"budget\":3000,")
+    let proj_b = Project.blank("echo-budget", "EchoBudget")
+    assert proj_b.put_record("game.json", .Some(game_budget)) is .Ok(_)
+    assert proj_b.put_record("scenes/main.scene.json", .Some(echo_scene_json)) is .Ok(_)
+    assert proj_b.put_record("scripts/game.venom", .Some(echo_v2)) is .Ok(_)
+    assert proj_b.put_record("scripts/plate.venom", .Some(plate.clone())) is .Ok(_)
+    assert proj_b.put_record("scripts/rewind.venom", .Some(fault_rewind)) is .Ok(_)
+    let svcb = EngineService.local("echo-budget", proj_b)
+    let .Ok(ob_j) = svcb.call("session.open", "{\"requestKey\":\"ob\"}") else { assert false; return }
+    let .Ok(ob_v) = parse_json_obj(ob_j) else { assert false; return }
+    let sidb = j_opt_str(ob_v, "session") ?? ""
+    let revb = j_opt_str(ob_v, "revision") ?? ""
+    let .Ok(sb_j) = svcb.call("run.start", "{\"session\":\"${sidb}\",\"revision\":\"${revb}\",\"seat\":0,\"requestKey\":\"sb\"}") else { assert false; return }
+    let .Ok(sb_v) = parse_json_obj(sb_j) else { assert false; return }
+    let lab = j_opt_str(sb_v, "run") ?? ""
+    assert svcb.call("run.input", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"expectedTick\":0,\"command\":{\"id\":\"m1\",\"tick\":1,\"action\":\"input\",\"input\":{\"record\":1,\"moveX\":1}},\"requestKey\":\"bi1\"}") is .Ok(_)
+    assert svcb.call("run.input", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"expectedTick\":0,\"command\":{\"id\":\"m61\",\"tick\":61,\"action\":\"input\",\"input\":{}},\"requestKey\":\"bi2\"}") is .Ok(_)
+    let .Ok(ok84_j) = svcb.call("run.step", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"expectedTick\":0,\"ticks\":84,\"requestKey\":\"b84\"}") else { assert false; return }
+    let .Ok(ok84_v) = parse_json_obj(ok84_j) else { assert false; return }
+    assert ok84_j.contains("\"tick\":84,") && ok84_j.contains("\"error\":null")
+    let dig84 = j_opt_str(ok84_v, "digest") ?? ""
+    let .Ok(ev84) = svcb.call("run.events", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"limit\":256}") else { assert false; return }
+    let .Ok(ev84_v) = parse_json_obj(ev84) else { assert false; return }
+    let .Ok(rec84) = svcb.call("run.recording", "{\"session\":\"${sidb}\",\"run\":\"${lab}\"}") else { assert false; return }
+
+    let .Ok(fail85_j) = svcb.call("run.step", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"expectedTick\":84,\"ticks\":2,\"requestKey\":\"b85\"}") else { assert false; return }
+    let .Ok(fail85_v) = parse_json_obj(fail85_j) else { assert false; return }
+    assert fail85_j.contains("\"tick\":84,")
+    assert !(j_opt_str(fail85_v, "error") is .None)
+    std.test.assert_eq("rolled back digest == tick 84", j_opt_str(fail85_v, "digest") ?? "", dig84)
+    let .Ok(ev85) = svcb.call("run.events", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"limit\":256}") else { assert false; return }
+    let .Ok(ev85_v) = parse_json_obj(ev85) else { assert false; return }
+    let .Ok(rec85) = svcb.call("run.recording", "{\"session\":\"${sidb}\",\"run\":\"${lab}\"}") else { assert false; return }
+    std.test.assert_eq("event rows unchanged after tick 85 fault", j_field_json(ev85_v, "rows") ?? "", j_field_json(ev84_v, "rows") ?? "")
+    std.test.assert_eq("recording unchanged after tick 85 fault", rec85, rec84)
+}

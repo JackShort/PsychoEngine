@@ -1,0 +1,347 @@
+/// The resampler, and where the listener and a sound are over time.
+namespace sound
+
+pub const BANK_STREAM_MAX_BLOCK: u64 = 4096u64
+priv const SINC_PHASES: u64 = 128u64
+priv const SINC_TAPS: u64 = 12u64
+priv const SINC_RATES: [f32; 8] = [1.0f32, 1.125f32, 1.25f32, 1.5f32, 1.75f32, 2.0f32, 3.0f32, 4.0f32]
+priv const STREAM_SHOT_COST: u64 = 2u64
+priv const STREAM_LISTENER_SPEED: f32 = 60.0f32
+priv const STREAM_DELAY_LIMIT: u32 = 0x7fff_ffffu32
+
+// ---------------------------------------------------------------------------
+// Polyphase Windowed-Sinc Resampler (`mix/resample.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct SincTables {
+    /// Flattened `[bucket * PHASES * TAPS + phase * TAPS + tap]` (only built lazily per bucket).
+    built: [bool; 8]
+    data: Vec<f32> // 8 * 128 * 12 = 12288 floats
+}
+
+pub fn SincTables.new() -> SincTables {
+    SincTables { built: [false; 8], data: Vec.filled<f32>(8u64 * SINC_PHASES * SINC_TAPS, 0.0f32) }
+}
+
+pub fn SincTables.ensure(mut st: SincTables, bucket: u64) {
+    if st.built[bucket] { return }
+    let cutoff = 0.98f32 / SINC_RATES[bucket]
+    let base_b = bucket * SINC_PHASES * SINC_TAPS
+    for phase in 0u64..SINC_PHASES {
+        let shift = phase.to_f32() / SINC_PHASES.to_f32()
+        let row: [f32; 12] = [0.0f32; 12]
+        let sum = 0.0f32
+        for i in 0u64..SINC_TAPS {
+            let x = (i.to_f32() - 5.0f32 - shift) * pe_math.PI_F32
+            let sinc = if x == 0.0f32 { cutoff } else { bank_from_angle(x * cutoff)[1u64] / x }
+            let win = 0.5f32 + 0.5f32 * bank_from_angle(x / 6.0f32)[0u64]
+            row[i] = sinc * win
+            sum += row[i]
+        }
+        let off = base_b + phase * SINC_TAPS
+        for i in 0u64..SINC_TAPS { st.data[off + i] = row[i] / sum }
+    }
+    st.built[bucket] = true
+}
+
+@derive(Copy)
+pub struct SincReader {
+    pub bucket: Option<u64>
+    pub speed: f64
+    pub offset: f64
+    pub looping: bool
+}
+
+priv fn rate_bucket(r: f64) -> u64 {
+    for i in 0u64..8u64 {
+        if SINC_RATES[i].to_f64() >= r { return i }
+    }
+    7u64
+}
+
+pub fn SincReader.new(mut tbl: SincTables, speed: f64, looping: bool, offset: f64) -> SincReader {
+    let frac = offset - std.f64.trunc(offset)
+    let bucket: Option<u64> = if speed != 1.0f64 || frac != 0.0f64 {
+        let b = rate_bucket(speed)
+        tbl.ensure(b)
+        .Some(b)
+    } else {
+        .None
+    }
+    SincReader { bucket, speed, offset, looping }
+}
+
+pub fn SincReader.moving(mut tbl: SincTables, speed: f64, fastest: f64, looping: bool, offset: f64) -> SincReader {
+    let b = rate_bucket(fastest)
+    tbl.ensure(b)
+    SincReader { bucket: .Some(b), speed, offset, looping }
+}
+
+priv fn rem_euclid_f64(a: f64, m: f64) -> f64 {
+    let r = a - std.f64.floor(a / m) * m
+    if r >= m { 0.0f64 } else if r < 0.0f64 { 0.0f64 } else { r }
+}
+
+pub fn SincReader.reads(r: SincReader, travelled: f64) -> bool {
+    !(r.bucket is .None) || (travelled - std.f64.trunc(travelled)) == 0.0f64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SincReader.at(r: SincReader, tbl: SincTables, clip: BankClip, travelled: f64) -> [f32; 2] {
+    let .Some(b) = r.bucket else {
+        let idx = if travelled < 0.0f64 { return [0.0f32, 0.0f32] } else { travelled.to_u64() }
+        return if idx < clip.samples.len() { clip.samples[idx] } else { [0.0f32, 0.0f32] }
+    }
+    let samps = clip.samples.view_of()
+    let n = samps.len()
+    let n_f = n.to_f64()
+    let raw = travelled + r.offset
+    let x = if r.looping {
+        if raw >= 0.0f64 && raw < n_f { raw } else { rem_euclid_f64(raw, n_f) }
+    } else {
+        raw
+    }
+    let ix = std.f64.floor(x).to_i64()
+    let ph_raw = ((x - ix.to_f64()) * SINC_PHASES.to_f64()).to_u64()
+    let phase = if ph_raw >= SINC_PHASES { SINC_PHASES - 1u64 } else { ph_raw }
+    let off = (b * SINC_PHASES + phase) * SINC_TAPS
+    let tdata = tbl.data.view_of()
+    let n_i = n.to_i64()
+    let sx = 0.0f32
+    let sy = 0.0f32
+    if ix >= 5i64 && ix + 6i64 < n_i {
+        let base = (ix - 5i64).to_u64()
+        let w = tdata[off..(off + 12u64)]
+        let s = samps[base..(base + 12u64)]
+        sx += s[0u64][0u64] * w[0u64]; sy += s[0u64][1u64] * w[0u64]
+        sx += s[1u64][0u64] * w[1u64]; sy += s[1u64][1u64] * w[1u64]
+        sx += s[2u64][0u64] * w[2u64]; sy += s[2u64][1u64] * w[2u64]
+        sx += s[3u64][0u64] * w[3u64]; sy += s[3u64][1u64] * w[3u64]
+        sx += s[4u64][0u64] * w[4u64]; sy += s[4u64][1u64] * w[4u64]
+        sx += s[5u64][0u64] * w[5u64]; sy += s[5u64][1u64] * w[5u64]
+        sx += s[6u64][0u64] * w[6u64]; sy += s[6u64][1u64] * w[6u64]
+        sx += s[7u64][0u64] * w[7u64]; sy += s[7u64][1u64] * w[7u64]
+        sx += s[8u64][0u64] * w[8u64]; sy += s[8u64][1u64] * w[8u64]
+        sx += s[9u64][0u64] * w[9u64]; sy += s[9u64][1u64] * w[9u64]
+        sx += s[10u64][0u64] * w[10u64]; sy += s[10u64][1u64] * w[10u64]
+        sx += s[11u64][0u64] * w[11u64]; sy += s[11u64][1u64] * w[11u64]
+        return [sx, sy]
+    }
+    for j in 0u64..SINC_TAPS {
+        let w = tdata[off + j]
+        let idx = ix + j.to_i64() - 5i64
+        if r.looping {
+            let k = rem_euclid_i64(idx, n_i)
+            sx += samps[k][0u64] * w
+            sy += samps[k][1u64] * w
+        } else if idx >= 0i64 && idx < n_i {
+            let k = idx.to_u64()
+            sx += samps[k][0u64] * w
+            sy += samps[k][1u64] * w
+        }
+    }
+    [sx, sy]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SincReader.sample(r: SincReader, tbl: SincTables, clip: BankClip, frame: u64) -> [f32; 2] {
+    if r.bucket is .None {
+        let n = clip.samples.len()
+        if n == 0u64 { return [0.0f32, 0.0f32] }
+        let idx = (frame + r.offset.to_u64()) % n
+        return clip.samples[idx]
+    }
+    let pos = if r.looping {
+        let raw = frame.to_f64() * r.speed
+        let n_f = clip.samples.len().to_f64()
+        if raw >= 0.0f64 && raw < n_f { raw } else { rem_euclid_f64(raw, n_f) }
+    } else {
+        frame.to_f64() * r.speed
+    }
+    r.at(tbl, clip, pos)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SincReader.read(r: SincReader, tbl: SincTables, clip: BankClip, travelled: f64) -> [f32; 2] {
+    if !(r.bucket is .None) {
+        r.at(tbl, clip, travelled)
+    } else {
+        let idx = if travelled < 0.0f64 { return [0.0f32, 0.0f32] } else { travelled.to_u64() }
+        if idx < clip.samples.len() { clip.samples[idx] } else { [0.0f32, 0.0f32] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Listener Keyframe & Legacy Stereo Location (`mix/spatial.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct SpatialLocation {
+    pub gain: f32
+    pub pan: f32
+    pub hz: f32
+}
+
+pub fn SpatialLocation.default() -> SpatialLocation {
+    SpatialLocation { gain: 1.0f32, pan: 0.0f32, hz: BANK_OPEN_HZ }
+}
+
+pub fn SpatialLocation.lerp(a: SpatialLocation, b: SpatialLocation, t: f32) -> SpatialLocation {
+    SpatialLocation {
+        gain: a.gain + (b.gain - a.gain) * t
+        pan: a.pan + (b.pan - a.pan) * t
+        hz: a.hz + (b.hz - a.hz) * t
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SpatialLocation.apply(loc: SpatialLocation, x: [f32; 2], mut f: BankFilter, sin_tbl: BankSinTable) -> [f32; 2] {
+    let v = f.process_lowpass([x[0u64] * loc.gain, x[1u64] * loc.gain], loc.hz, sin_tbl)
+    if loc.pan == 0.0f32 { return v }
+    let turns = std.f32.abs(loc.pan) * 0.25f32
+    let rx = sin_tbl.sin(0.25f32 - turns)
+    let ry = sin_tbl.sin(turns)
+    if loc.pan < 0.0f32 { [v[0u64] + v[1u64] * ry, v[1u64] * rx] } else { [v[0u64] * rx, v[1u64] + v[0u64] * ry] }
+}
+
+@derive(Copy)
+pub struct SpatialKey {
+    pub sample: u64
+    pub cut: bool
+    pub gains: BankGains
+    pub tension: f32
+    pub send: f32
+    pub zone_sends: [f32; 128]
+    pub eye: Bv3
+    pub forward: Bv3
+    pub side: Bv3
+    pub velocity: Option<Bv3>
+}
+
+pub fn SpatialKey.default_key() -> SpatialKey {
+    SpatialKey {
+        sample: 0u64, cut: false, gains: BankGains.default(), tension: 0.0f32, send: 0.0f32
+        zone_sends: [0.0f32; 128], eye: bv3_zero(), forward: bv3(0.0f32, 0.0f32, -1.0f32)
+        side: bv3(1.0f32, 0.0f32, 0.0f32), velocity: .None
+    }
+}
+
+priv fn bank_when(v: std.json.Value) -> Result<u64, str> {
+    let sv = sound_part(v, "sample")
+    let tv = sound_part(v, "tick")
+    if !(sv is .Null) && !(tv is .Null) { return .Err("choose either tick or sample") }
+    if !(sv is .Null) {
+        let .Some(n) = sv.as_f64() else { return .Err("invalid sample") }
+        if !std.f64.is_finite(n) || n < 0.0f64 { return .Err("invalid sample") }
+        return .Ok(n.to_u64())
+    }
+    let tk = match tv.as_f64() { .Some(n) => n.to_u64(), .None => 0u64 }
+    .Ok(tk * BANK_TICK.to_u64())
+}
+
+priv fn point_valid(p: [f32; 3], lim: f32) -> bool {
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(p[i]) || std.f32.abs(p[i]) > lim { return false }
+    }
+    true
+}
+
+pub fn SpatialKey.parse(v: std.json.Value, zones: [BankZone]) -> Result<SpatialKey, str> {
+    let sample = bank_when(v)?
+    let eye64 = vec3_of(v, "eye") ?? [0.0f64; 3]
+    let tgt64 = vec3_of(v, "target") ?? [0.0f64, 0.0f64, -1.0f64]
+    let eye_a: [f32; 3] = [eye64[0u64].to_f32(), eye64[1u64].to_f32(), eye64[2u64].to_f32()]
+    let tgt_a: [f32; 3] = [tgt64[0u64].to_f32(), tgt64[1u64].to_f32(), tgt64[2u64].to_f32()]
+    let roll = (sound_number(v, "roll") ?? 0.0f64).to_f32()
+    let cut = match sound_part(v, "cut") { .Bool { value } => value, _ => false }
+    let tension = (sound_number(v, "tension") ?? 0.0f64).to_f32()
+    let gains = BankGains.parse(sound_part(v, "gains"))?
+    let vel: Option<Bv3> = match vec3_of(v, "velocity") {
+        .Some(v64) => {
+            let va: [f32; 3] = [v64[0u64].to_f32(), v64[1u64].to_f32(), v64[2u64].to_f32()]
+            if !point_valid(va, 1000.0f32) { return .Err("invalid listener velocity") }
+            .Some(bv3_arr(va))
+        }
+        .None => .None
+    }
+    if !point_valid(eye_a, BANK_REACH) || !point_valid(tgt_a, BANK_REACH)
+        || !std.f32.is_finite(roll) || std.f32.abs(roll) > 1000.0f32
+        || !std.f32.is_finite(tension) || tension < 0.0f32 || tension > 1.0f32
+    {
+        return .Err("invalid listener coordinates, roll, tension or gains")
+    }
+    let eye = bv3_arr(eye_a)
+    let .Some(forward) = bv3_arr(tgt_a).sub(eye).try_norm() else { return .Err("listener target coincides with eye") }
+    let pole = if vec3_of(v, "up") is .Some(u64) {
+        let up_v = bv3(u64[0u64].to_f32(), u64[1u64].to_f32(), u64[2u64].to_f32())
+        let .Some(un) = up_v.try_norm() else { return .Err("listener up must be nonzero") }
+        if forward.cross(un).len_sq() <= 1e-10f32 { return .Err("listener up parallel to view") }
+        un
+    } else if std.f32.abs(forward.y) > 0.99995f32 {
+        bv3(0.0f32, 0.0f32, -1.0f32)
+    } else {
+        bv3(0.0f32, 1.0f32, 0.0f32)
+    }
+    let right = forward.cross(pole).norm()
+    let up = right.cross(forward)
+    let rot = bank_from_angle(roll)
+    let side = right.mul(rot[0u64]).add(up.mul(rot[1u64]))
+    let (zs, send) = bank_zone_sends(zones, eye_a)
+    .Ok(SpatialKey { sample, cut, gains, tension, send, zone_sends: zs, eye, forward, side, velocity: vel })
+}
+
+pub fn SpatialKey.head(k: SpatialKey, vel: Bv3) -> BankHead {
+    BankHead { eye: k.eye, forward: k.forward, right: k.side, velocity: k.velocity ?? vel }
+}
+
+pub fn SpatialKey.still(k: SpatialKey) -> BankHead { k.head(bv3_zero()) }
+
+pub fn SpatialKey.drift(a: SpatialKey, b: SpatialKey) -> Bv3 {
+    if b.cut || b.sample <= a.sample {
+        bv3_zero()
+    } else {
+        b.eye.sub(a.eye).mul(BANK_HZ / (b.sample - a.sample).to_f32())
+    }
+}
+
+pub fn SpatialKey.span(a: SpatialKey, b: SpatialKey) -> (BankHead, BankHead) {
+    let dr = a.drift(b)
+    if b.cut { (a.head(dr), a.head(dr)) } else { (a.head(dr), b.head(dr)) }
+}
+
+pub fn SpatialKey.at(keys: [SpatialKey], sample: u64) -> BankHead {
+    let i = 0u64
+    while i + 1u64 < keys.len() && keys[i + 1u64].sample <= sample { i += 1u64 }
+    let left = keys[i]
+    if i + 1u64 >= keys.len() || sample < left.sample { return left.still() }
+    let right = keys[i + 1u64]
+    let dr = left.drift(right)
+    if right.cut { return left.head(dr) }
+    let t = (sample - left.sample).to_f32() / (right.sample - left.sample).to_f32()
+    left.head(dr).lerp(right.head(dr), t)
+}
+
+pub fn SpatialKey.speed(keys: [SpatialKey]) -> f32 {
+    let best = 0.0f32
+    for i in 0u64..keys.len() {
+        if keys[i].velocity is .Some(v) { best = std.f32.max(best, v.length()) }
+        if i + 1u64 < keys.len() { best = std.f32.max(best, keys[i].drift(keys[i + 1u64]).length()) }
+    }
+    best
+}
+
+pub fn SpatialKey.locate(k: SpatialKey, at: Option<[f32; 3]>, range: f32) -> SpatialLocation {
+    let .Some(p) = at else { return SpatialLocation.default() }
+    let v = bv3_arr(p).sub(k.eye)
+    let dist = v.length()
+    let n = v.div_s(std.f32.max(dist, 0.001f32))
+    let pan = std.f32.clamp(n.dot(k.side), -0.97f32, 0.97f32)
+    let behind = std.f32.clamp(-n.dot(k.forward), 0.0f32, 1.0f32)
+    let ratio = dist / range
+    let dry = 1.0f32 / (1.0f32 + ratio * ratio)
+    SpatialLocation { gain: dry * (1.0f32 - 0.14f32 * behind), pan, hz: 1300.0f32 + 17400.0f32 * std.f32.sqrt(dry) * (1.0f32 - 0.78f32 * behind) }
+}

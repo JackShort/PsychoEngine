@@ -1,0 +1,389 @@
+/// Warns of models that get no clusters, and checks the pins of models.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Clustered Geometry Build Warning (`origin/main:plugins/importers/src/model/clusters.rs` 1:1)
+// ---------------------------------------------------------------------------
+
+/// Models named in the summary sentence of `models_not_clustered`. Every refused model is still
+/// listed in `models`.
+priv const CLUSTER_WARNING_NAMED_LIMIT: u64 = 4u64
+
+priv struct ClusterWarningRow {
+    asset: str
+    reason: str
+    scenes: Vec<str>
+}
+
+/// Parses an asset's JSON `settings` string into a `std.json.Value` (empty object on blank/malformed).
+priv fn cluster_asset_settings_val(p: Project, world_proj: world.Project, name: str) -> Option<std.json.Value> {
+    let raw_opt: Option<str> = match p.assets.get_view(name) {
+        .Some(a) => .Some(a.settings_json.clone())
+        .None => match world_proj.assets.get_view(name) {
+            .Some(wa) => .Some(wa.settings.clone())
+            .None => .None
+        }
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Some(empty_object())
+    }
+    let parsed = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return .Some(empty_object())
+    }
+    .Some(move parsed)
+}
+
+/// Explains a cooker cluster-refusal reason in words plus an actionable hint
+/// (`origin/main:plugins/importers/src/model/clusters.rs::explain` 1:1).
+priv fn explain_cluster_refusal(budgets: world.ResolvedBudgets, why: str) -> (str, str) {
+    let unlimited = budgets.target != .Web
+    let limits = art.ClusterLimits.of(unlimited)
+    let off = "Set clustered to false to accept this."
+    if why == "page budget" {
+        let rest = "Otherwise raise pageKiB in the clustered setting of the largest models."
+        let hint = if unlimited {
+            rest
+        } else {
+            "For a desktop game, set game.budgets.target to \"native\", which raises this limit. ${rest}"
+        }
+        return ("With its clusters the scene would need more than ${limits.detail_pages} pages.", hint)
+    }
+    if why == "placed buffer budget" {
+        let rest = "Otherwise place fewer copies, or raise leafTriangles in its clustered setting."
+        let hint = if unlimited {
+            rest
+        } else {
+            "For a desktop game, set game.budgets.target to \"native\", which raises this limit. ${rest}"
+        }
+        return (
+            "Its placements would pass the scene's limit of ${limits.placed_nodes} placed cluster nodes, ${limits.placed_groups} placed parts or ${limits.cut_indices} drawn indices.",
+            hint,
+        )
+    }
+    if why == "stream budget" {
+        return (
+            "With its clusters the scene would pass its ${budgets.geometry.vertices} vertices or ${budgets.geometry.indices} indices.",
+            "Raise game.budgets.geometry, or leave it out in a project that is not for the browser.",
+        )
+    }
+    if why == "animated" {
+        return ("A deformation moves its vertices.", off)
+    }
+    if why == "deformed" {
+        return ("It has blend shapes, which move its vertices.", off)
+    }
+    if why == "transparent" {
+        return ("It is transparent.", "Make its material opaque or masked, or set clustered to false.")
+    }
+    if why == "no reducible cluster" {
+        return ("No part of it can be simplified.", off)
+    }
+    ("The cooker says: ${why}.", off)
+}
+
+priv fn cluster_warning_record(mut rows: Vec<ClusterWarningRow>, asset: str, why: str, level: str) {
+    for i in 0u64..rows.len() {
+        if rows[i].asset == asset && rows[i].reason == why {
+            let n = rows[i].scenes.len()
+            if n == 0u64 || rows[i].scenes[n - 1u64] != level {
+                rows[i].scenes.push(level.clone())
+            }
+            return
+        }
+    }
+    let sc = Vec.new<str>()
+    sc.push(level.clone())
+    rows.push(ClusterWarningRow { asset: asset.clone(), reason: why.clone(), scenes: move sc })
+}
+
+/// Builds the structured `models_not_clustered` build warning JSON object across every `scenery.json`
+/// in `files` (`scenery.json` and `levels/*/scenery.json`), or `.None` when every model/prototype
+/// that requested clusters received them (`origin/main:plugins/importers/src/model/clusters.rs::warning` 1:1).
+pub fn clusters_warning_json(
+    p: Project,
+    files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<Option<str>, EngineFault> {
+    let reading = pe_project.game_project_playable(p.files)
+    let world_proj = move reading.project
+    let budgets = world_proj.budgets()
+    let rows = Vec.new<ClusterWarningRow>()
+
+    // `files` is a `SortedMap` (lexicographical key order, matching Rust `BTreeMap`).
+    for fi in 0u64..files.len() {
+        let .Some(name) = files.key_at(fi) else { continue }
+        let .Some(bytes) = files.val_at_view(fi) else { continue }
+        let .Some(level) = browser_layers_scene_name(name) else { continue }
+        if !bytes_contains_ascii(bytes.view_of(), "\"conventional\"") && !bytes_contains_ascii(bytes.view_of(), "\"unclustered\"") {
+            continue
+        }
+        // Prefer parallel zero-DOM `art.Catalogue.read` for full cooked `scenery.json`, falling back
+        // to `std.json.Value.parse` for minimal partial fixtures.
+        if (try art.Catalogue.read(bytes.view_of())) is .Ok(cat) {
+            for ci in 0u64..cat.conventional.len() {
+                let (slot, why) = cat.conventional[ci]
+                if slot.to_u64() >= cat.models.len() { continue }
+                let source = cat.models[slot.to_u64()].source
+                if source.is_empty() { continue }
+                let .Some(settings_val) = cluster_asset_settings_val(p, world_proj, source) else { continue }
+                if art_cook.clusters_were_refused(settings_val, why) {
+                    cluster_warning_record(mut rows, source, why, level)
+                }
+            }
+            for ui in 0u64..cat.unclustered.len() {
+                let (proto_name, why) = cat.unclustered[ui]
+                cluster_warning_record(mut rows, proto_name, why, level)
+            }
+            continue
+        }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        let root = std.json.Value.parse(text) catch {
+            std.json.Bad { .. } => {
+                return .Err(EngineFault.new("cook_failed", "malformed ${name} while inspecting clustered models"))
+            }
+        }
+        // 1. Visual models: `visuals.conventional[slot] = why` joined against `visuals.models[slot].source`
+        if root.get_view("visuals") is .Some(vis) {
+            let model_sources = Vec.new<str>()
+            if vis.get_view("models") is .Some(.List { items }) {
+                for mi in 0u64..items.len() {
+                    let src = match items[mi].get_view("source") {
+                        .Some(.Str { value }) => value.clone()
+                        _ => ""
+                    }
+                    model_sources.push(move src)
+                }
+            }
+            if vis.get_view("conventional") is .Some(.Object { keys, values }) {
+                for ci in 0u64..keys.len() {
+                    let slot_opt: Option<u64> = try std.num.parse_u64(keys[ci])
+                    let .Some(slot) = slot_opt else { continue }
+                    if slot >= model_sources.len() { continue }
+                    let source = model_sources[slot]
+                    if source.is_empty() { continue }
+                    let why = match values[ci] {
+                        .Str { value } => value.clone()
+                        _ => continue
+                    }
+                    let .Some(settings_val) = cluster_asset_settings_val(p, world_proj, source) else { continue }
+                    if art_cook.clusters_were_refused(settings_val, why) {
+                        cluster_warning_record(mut rows, source, why, level)
+                    }
+                }
+            }
+        }
+        // 2. Scenery prototypes: top-level `unclustered[name] = why`
+        if root.get_view("unclustered") is .Some(.Object { keys, values }) {
+            for ui in 0u64..keys.len() {
+                let why = match values[ui] {
+                    .Str { value } => value.clone()
+                    _ => continue
+                }
+                cluster_warning_record(mut rows, keys[ui], why, level)
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        return .Ok(.None)
+    }
+
+    // Sort deterministically by `(asset, reason)` ascending (matches Rust `BTreeMap<(String, String), Vec<&str>>`).
+    let order = Vec.with_capacity<u64>(rows.len())
+    for i in 0u64..rows.len() { order.push(i) }
+    for i in 1u64..order.len() {
+        let cur = order[i]
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let a = rows[cur]
+            let b = rows[prev]
+            let before = a.asset < b.asset || (a.asset == b.asset && a.reason < b.reason)
+            if !before { break }
+            order[j] = prev
+            j -= 1u64
+        }
+        order[j] = cur
+    }
+
+    let named_buf = std.bytes.Bytes.with_capacity(64u64)
+    let named_cap = if order.len() < CLUSTER_WARNING_NAMED_LIMIT { order.len() } else { CLUSTER_WARNING_NAMED_LIMIT }
+    for i in 0u64..named_cap {
+        if i > 0u64 { named_buf.push_str(", ") }
+        named_buf.push_str(rows[order[i]].asset)
+    }
+    let named = named_buf.into_str_lossy()
+    let more = if order.len() > CLUSTER_WARNING_NAMED_LIMIT {
+        " and ${order.len() - CLUSTER_WARNING_NAMED_LIMIT} more"
+    } else {
+        ""
+    }
+    let summary = "${named}${more} asked for clusters and kept conventional levels. They stay in graphics memory whole and draw more triangles."
+
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"severity\":\"warning\",\"kind\":\"models_not_clustered\",\"target\":\"assets\",\"message\":")
+    jb.push_str(summary)
+    jb.push_raw(",\"count\":")
+    jb.push_u64(order.len())
+    jb.push_raw(",\"models\":[")
+    for i in 0u64..order.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let row = rows[order[i]]
+        let (reason_msg, hint_msg) = explain_cluster_refusal(budgets, row.reason)
+        jb.push_raw("{\"asset\":")
+        jb.push_str(row.asset)
+        jb.push_raw(",\"reason\":")
+        jb.push_str(row.reason)
+        jb.push_raw(",\"message\":")
+        jb.push_str(reason_msg)
+        jb.push_raw(",\"hint\":")
+        jb.push_str(hint_msg)
+        jb.push_raw(",\"scenes\":")
+        jb.push_str_list(row.scenes.view_of())
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    .Ok(.Some(jb.into_str()))
+}
+
+test "clusters_warning_json matches origin/main models_not_clustered parity" {
+    let p = Project.blank("cluster-warn", "Cluster Warn")
+    let _ = p.files.set_text("game.json", "{\"id\":\"cluster-warn\",\"name\":\"Cluster Warn\",\"budgets\":{\"target\":\"web\"}}")
+    let add_asset = |mut proj: Project, id: str, settings: str| {
+        let _ = proj.assets.insert(id.clone(), AssetRecord {
+            id: id.clone(), format: "model", digest: "", bytes: 0u64, source: "", author: "", license: "CC0-1.0", distribute: true, settings_json: settings.clone()
+        })
+    }
+    add_asset(mut p, "wall", "{\"clustered\":true}")
+    add_asset(mut p, "glass", "{\"clustered\":{}}")
+    add_asset(mut p, "rock", "{\"clustered\":\"auto\"}")
+    add_asset(mut p, "pane", "{\"clustered\":\"auto\"}")
+    add_asset(mut p, "quiet", "{\"clustered\":true}")
+
+    // Quiet scenes: not requested, disabled, auto below cluster threshold, auto transparent -> no warning
+    let quiet_scenery = "{\"visuals\":{\"models\":[{\"source\":\"shape\"},{\"source\":\"quiet\"},{\"source\":\"rock\"},{\"source\":\"pane\"}],\"conventional\":{\"0\":\"not requested\",\"1\":\"disabled\",\"2\":\"below cluster threshold\",\"3\":\"transparent\"}}}"
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = files.insert("scenery.json", std.bytes.of_str(quiet_scenery))
+    let _ = files.insert("world.json", std.bytes.of_str("-"))
+    let w_none = match clusters_warning_json(p, files) {
+        .Ok(opt) => opt
+        .Err(_) => { assert false; return }
+    }
+    assert w_none is .None
+
+    // Refused models across initial + levels/cave + unclustered prototype -> single structured warning
+    let init_scenery = "{\"visuals\":{\"models\":[{\"source\":\"wall\"},{\"source\":\"glass\"}],\"conventional\":{\"0\":\"stream budget\",\"1\":\"transparent\"}},\"unclustered\":{\"fern\":\"placed buffer budget\"}}"
+    let cave_scenery = "{\"visuals\":{\"models\":[{\"source\":\"wall\"},{\"source\":\"rock\"}],\"conventional\":{\"0\":\"stream budget\",\"1\":\"page budget\"}}}"
+    let _ = files.insert("scenery.json", std.bytes.of_str(init_scenery))
+    let _ = files.insert("levels/cave/scenery.json", std.bytes.of_str(cave_scenery))
+    let w_web_str = match clusters_warning_json(p, files) {
+        .Ok(.Some(s)) => s
+        _ => { assert false; return }
+    }
+    let w_web = parse_json_obj(w_web_str) catch { _ => { assert false; return } }
+    assert j_opt_str(w_web, "severity") == .Some("warning")
+    assert j_opt_str(w_web, "kind") == .Some("models_not_clustered")
+    assert j_opt_str(w_web, "target") == .Some("assets")
+    assert (match w_web.get_view("count") { .Some(c) => c.as_u64() == .Some(4u64), .None => false })
+    let found_rock = false
+    let found_wall = false
+    let found_fern = false
+    if w_web.get_view("models") is .Some(.List { items }) {
+        assert items.len() == 4u64
+        for i in 0u64..items.len() {
+            let row = items[i]
+            let asset = j_opt_str(row, "asset") ?? ""
+            let msg = j_opt_str(row, "message") ?? ""
+            let hint = j_opt_str(row, "hint") ?? ""
+            assert !msg.contains("cooker says")
+            if asset == "rock" {
+                found_rock = true
+                assert j_opt_str(row, "reason") == .Some("page budget")
+                assert msg.contains("1024 pages")
+                assert hint.contains("game.budgets.target to \"native\"")
+            } else if asset == "fern" {
+                found_fern = true
+                assert j_opt_str(row, "reason") == .Some("placed buffer budget")
+                assert hint.contains("game.budgets.target to \"native\"")
+            } else if asset == "wall" {
+                found_wall = true
+                assert msg.contains("2400000")
+                if row.get_view("scenes") is .Some(.List { items: sc }) {
+                    assert sc.len() == 2u64
+                    assert sc[0u64].as_str() == .Some("levels/cave")
+                    assert sc[1u64].as_str() == .Some("initial")
+                } else {
+                    assert false
+                }
+            }
+        }
+    } else {
+        assert false
+    }
+    assert found_rock && found_wall && found_fern
+
+    // With target == "native", page budget cites 1048576 pages and omits the native target hint
+    let _ = p.files.set_text("game.json", "{\"id\":\"cluster-warn\",\"name\":\"Cluster Warn\",\"budgets\":{\"target\":\"native\"}}")
+    let w_nat_str = match clusters_warning_json(p, files) {
+        .Ok(.Some(s)) => s
+        _ => { assert false; return }
+    }
+    let w_nat = parse_json_obj(w_nat_str) catch { _ => { assert false; return } }
+    if w_nat.get_view("models") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let row = items[i]
+            if j_opt_str(row, "asset") == .Some("rock") {
+                let msg = j_opt_str(row, "message") ?? ""
+                let hint = j_opt_str(row, "hint") ?? ""
+                assert msg.contains("1048576 pages")
+                assert !hint.contains("game.budgets.target")
+            }
+        }
+    } else {
+        assert false
+    }
+}
+
+/// A pose pin commits the original asset, its exact imported geometry and its
+/// rig. Check all three before exporting any simulation that consumes it.
+priv fn packed_model_pin(a: AssetRecord) -> Option<std.json.Value> {
+    if !a.settings_json.contains(world.POSE_BINDING_FIELD) { return .None }
+    let settings = object_value(a.settings_json)
+    let .Some(pin) = settings.get_view(world.POSE_BINDING_FIELD) else { return .None }
+    .Some(pin.to_owned())
+}
+
+fn verify_model_pin(pin: std.json.Value, a: AssetRecord, bytes: [u8]) -> Result<(), EngineFault> {
+    let model = art.ModelFile.read(bytes) catch {
+        e => return .Err(EngineFault.new("invalid_request", "cannot read the model of an animation pin: ${e}"))
+    }
+    let (mesh, rig) = art.model_mesh_ids(model)
+    if j_opt_str(pin, "sourceDigest") != .Some(a.digest.clone()) ||
+        j_opt_str(pin, "meshId") != .Some(mesh) || j_opt_str(pin, "rigId") != .Some(rig) {
+        return .Err(EngineFault.new("invalid_request", "stale animation pin on model asset"))
+    }
+    .Ok(())
+}
+
+fn check_model_pins_mem(
+    p: Project, blobs: pe_codec.SortedMap<Vec<u8>>, reader: Option<pe_plugin.ModelReader>,
+) -> Result<(), EngineFault> {
+    let uses: Option<AssetUses> = .None
+    for i in 0u64..p.assets.len() {
+        let a = p.assets.val(i)
+        let .Some(pin) = packed_model_pin(a) else { continue }
+        if uses is .None { uses = .Some(AssetUses.of(p)) }
+        let id = p.assets.keys_view()[i]
+        if uses is .Some(index) && index.count(id) == 0u64 { continue }
+        let .Some(raw) = lookup_mem_asset(blobs, id, a) else {
+            return .Err(EngineFault.new("missing_asset", "cannot read asset '${id}' at '${a.source}'"))
+        }
+        if pe_codec.digest(raw.view_of()) != a.digest {
+            return .Err(EngineFault.new("digest_mismatch", "digest mismatch for asset '${id}'"))
+        }
+        let model = if pe_plugin.model_exchange_format(a.format) { model_source_bytes(reader, a, move raw)? } else { move raw }
+        verify_model_pin(pin, a, model.view_of())?
+    }
+    .Ok(())
+}

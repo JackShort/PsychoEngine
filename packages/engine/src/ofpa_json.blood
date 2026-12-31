@@ -1,0 +1,501 @@
+/// Writes JSON in one fixed form, and reads where an actor is.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Deterministic Canonical & Pretty JSON Formatting (Zero Float Rounding Drift)
+// ---------------------------------------------------------------------------
+
+priv struct KeySlot {
+    key: str
+    idx: u64
+}
+
+priv fn sorted_unique_key_indices(keys: [str]) -> Vec<u64> {
+    let n = keys.len()
+    if n == 0u64 { return Vec.new<u64>() }
+    let slots = Vec.with_capacity<KeySlot>(n)
+    for i in 0u64..n {
+        slots.push(KeySlot { key: keys[i].clone(), idx: i })
+    }
+    slots.sort_by(|a: KeySlot, b: KeySlot| -> Ordering {
+        match pe_codec.cmp_str_bytes(a.key, b.key) {
+            .Equal => if a.idx < b.idx { .Less } else if a.idx > b.idx { .Greater } else { .Equal }
+            other => other
+        }
+    })
+    // Deduplicate duplicate keys using last-key-wins semantics
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        if i + 1u64 < n && slots[i].key == slots[i + 1u64].key {
+            continue
+        }
+        out.push(slots[i].idx)
+    }
+    move out
+}
+
+priv fn push_json_str_escaped(mut out: std.bytes.Bytes, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opt)
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0u64..depth {
+        out.push_str("  ")
+    }
+}
+
+priv fn is_short_scalar_list(items: [std.json.Value]) -> bool {
+    if items.len() == 0u64 || items.len() > 4u64 { return false }
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Null | .Bool { .. } | .Number { .. } => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn push_value_compact(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => push_json_str_escaped(mut out, value)
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_value_compact(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            let order = sorted_unique_key_indices(keys.view_of())
+            out.push_byte(123u8)
+            for k in 0u64..order.len() {
+                if k > 0u64 { out.push_byte(44u8) }
+                let idx = order[k]
+                push_json_str_escaped(mut out, keys[idx])
+                out.push_byte(58u8)
+                push_value_compact(mut out, values[idx])
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+priv fn push_value_pretty(mut out: std.bytes.Bytes, v: std.json.Value, depth: u64) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => push_json_str_escaped(mut out, value)
+        .List { items } => {
+            let n = items.len()
+            if n == 0u64 {
+                out.push_str("[]")
+                return
+            }
+            if is_short_scalar_list(items.view_of()) {
+                out.push_byte(91u8)
+                for i in 0u64..n {
+                    if i > 0u64 { out.push_str(", ") }
+                    push_value_compact(mut out, items[i])
+                }
+                out.push_byte(93u8)
+                return
+            }
+            out.push_str("[\n")
+            for i in 0u64..n {
+                push_indent(mut out, depth + 1u64)
+                push_value_pretty(mut out, items[i], depth + 1u64)
+                if i + 1u64 < n { out.push_byte(44u8) }
+                out.push_byte(10u8)
+            }
+            push_indent(mut out, depth)
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            let order = sorted_unique_key_indices(keys.view_of())
+            let n = order.len()
+            if n == 0u64 {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{\n")
+            for k in 0u64..n {
+                let idx = order[k]
+                push_indent(mut out, depth + 1u64)
+                push_json_str_escaped(mut out, keys[idx])
+                out.push_str(": ")
+                push_value_pretty(mut out, values[idx], depth + 1u64)
+                if k + 1u64 < n { out.push_byte(44u8) }
+                out.push_byte(10u8)
+            }
+            push_indent(mut out, depth)
+            out.push_byte(125u8)
+        }
+    }
+}
+
+priv fn is_json_int_text(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 46u8 || c == 101u8 || c == 69u8 { // '.', 'e', 'E'
+            return false
+        }
+    }
+    true
+}
+
+priv fn ofpa_json_number_eq(a_text: str, b_text: str) -> bool {
+    if a_text == b_text { return true }
+    let a_int = is_json_int_text(a_text)
+    let b_int = is_json_int_text(b_text)
+    if a_int && b_int {
+        let ia_opt: Option<i64> = try std.num.parse_i64(a_text)
+        let ib_opt: Option<i64> = try std.num.parse_i64(b_text)
+        if ia_opt is .Some(ia) && ib_opt is .Some(ib) {
+            return ia == ib
+        }
+        let ua_opt: Option<u64> = try std.num.parse_u64(a_text)
+        let ub_opt: Option<u64> = try std.num.parse_u64(b_text)
+        if ua_opt is .Some(ua) && ub_opt is .Some(ub) {
+            return ua == ub
+        }
+        return false
+    }
+    if a_int != b_int {
+        return false
+    }
+    let fa = std.num.parse_f64(a_text) catch { _ => return false }
+    let fb = std.num.parse_f64(b_text) catch { _ => return false }
+    std.f64.is_finite(fa) && std.f64.is_finite(fb) && fa == fb
+}
+
+/// Strict exact JSON value equality:
+/// - Compares integer tokens (`i64` / `u64`) losslessly (never rounds integers > 2^53 via `f64`).
+/// - Compares finite floats (`f64`) strictly without aliasing `Int` to `Float`.
+/// - Compares objects after deduplicating (last-key-wins) and sorting keys so duplicate-key
+///   objects such as `{"x":1,"x":1}` and `{"x":1,"y":2}` are never falsely equal.
+pub fn ofpa_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: av } => {
+            let .Bool { value: bv } = b else { return false }
+            av == bv
+        }
+        .Number { value: av } => {
+            let .Number { value: bv } = b else { return false }
+            ofpa_json_number_eq(av.text, bv.text)
+        }
+        .Str { value: av } => {
+            let .Str { value: bv } = b else { return false }
+            av == bv
+        }
+        .List { items: ai } => {
+            let .List { items: bi } = b else { return false }
+            if ai.len() != bi.len() { return false }
+            for i in 0u64..ai.len() {
+                if !ofpa_json_eq(ai[i], bi[i]) { return false }
+            }
+            true
+        }
+        .Object { keys: ak, values: av } => {
+            let .Object { keys: bk, values: bv } = b else { return false }
+            let a_ord = sorted_unique_key_indices(ak.view_of())
+            let b_ord = sorted_unique_key_indices(bk.view_of())
+            if a_ord.len() != b_ord.len() { return false }
+            for i in 0u64..a_ord.len() {
+                let ai = a_ord[i]
+                let bi = b_ord[i]
+                if ak[ai] != bk[bi] { return false }
+                if !ofpa_json_eq(av[ai], bv[bi]) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn encode_value_compact(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_value_compact(mut out, v)
+    out.into_str_lossy()
+}
+
+priv fn encode_value_pretty(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    push_value_pretty(mut out, v, 0u64)
+    out.push_byte(10u8)
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Spatial Grid & Actor Geometry / Data-Layer Extraction
+// ---------------------------------------------------------------------------
+
+priv fn clamp_cell_coord(v: f64) -> i32 {
+    if !std.f64.is_finite(v) { return 0i32 }
+    if v < -2147483640.0 { return -2147483640i32 }
+    if v > 2147483640.0 { return 2147483640i32 }
+    v.to_i32()
+}
+
+/// Maps world XZ coordinates `(x, z)` into a World Partition cell coordinate using `grid_cell_size`.
+pub fn world_to_cell_coord(x: f64, z: f64, grid_cell_size: f64) -> GridCellCoord {
+    let s = if std.f64.is_finite(grid_cell_size) && grid_cell_size > 0.0 { grid_cell_size } else { OFPA_DEFAULT_CELL_SIZE }
+    GridCellCoord {
+        x: clamp_cell_coord(std.f64.floor(x / s))
+        z: clamp_cell_coord(std.f64.floor(z / s))
+    }
+}
+
+priv fn axis_overlaps_cell(bmin: f64, bmax: f64, cell_coord: i32, cell_size: f64) -> bool {
+    let cmin = cell_coord.to_f64() * cell_size
+    let cmax = (cell_coord.to_i64() + 1i64).to_f64() * cell_size
+    if bmax <= bmin {
+        bmin >= cmin && bmin < cmax
+    } else {
+        bmin < cmax && bmax > cmin
+    }
+}
+
+/// Returns `true` if `entry`'s primary cell or world-space XZ AABB overlaps `cell`.
+pub fn actor_overlaps_cell(entry: ActorSpatialEntry, cell: GridCellCoord, grid_cell_size: f64) -> bool {
+    if entry.cell_x == cell.x && entry.cell_z == cell.z {
+        return true
+    }
+    axis_overlaps_cell(entry.bounds_min[0u64].to_f64(), entry.bounds_max[0u64].to_f64(), cell.x, grid_cell_size)
+        && axis_overlaps_cell(entry.bounds_min[2u64].to_f64(), entry.bounds_max[2u64].to_f64(), cell.z, grid_cell_size)
+}
+
+priv fn extract_finite_f32_3(v: std.json.Value) -> Option<[f32; 3]> {
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..3u64 {
+        let .Number { value } = items[i] else { return .None }
+        let x = std.num.parse_f64(value.text) catch { _ => return .None }
+        if !std.f64.is_finite(x) { return .None }
+        let xf = x.to_f32()
+        if !std.f32.is_finite(xf) { return .None }
+        out[i] = xf
+    }
+    .Some(out)
+}
+
+priv fn extract_finite_f64_opt(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(.Number { value }) => {
+            let x = std.num.parse_f64(value.text) catch { _ => return .None }
+            if std.f64.is_finite(x) { .Some(x) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn extract_actor_bounds_and_cell(
+    actor_val: std.json.Value,
+    grid_cell_size: f64,
+) -> (GridCellCoord, [f32; 3], [f32; 3]) {
+    let has_translation = false
+    let tx: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let sc: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+
+    // Prefer `components.Transform`, fall back to top-level `transform` (`SceneDoc.to_json`)
+    if actor_val.get_view("components") is .Some(comps) {
+        if comps.get_view("Transform") is .Some(tf) {
+            if tf.get_view("translation") is .Some(tv) {
+                if extract_finite_f32_3(tv) is .Some(p) {
+                    tx = p
+                    has_translation = true
+                }
+            }
+            if tf.get_view("scale") is .Some(sv) {
+                if extract_finite_f32_3(sv) is .Some(s) {
+                    sc = s
+                }
+            }
+        }
+    }
+    if !has_translation {
+        if actor_val.get_view("transform") is .Some(tf) {
+            if tf.get_view("translation") is .Some(tv) {
+                if extract_finite_f32_3(tv) is .Some(p) {
+                    tx = p
+                    has_translation = true
+                }
+            }
+            if tf.get_view("scale") is .Some(sv) {
+                if extract_finite_f32_3(sv) is .Some(s) {
+                    sc = s
+                }
+            }
+        }
+    }
+
+    // 1. Explicit bounds (`actor.bounds` or `actor.components.Bounds`)
+    let explicit_bounds: Option<([f32; 3], [f32; 3])> = .None
+    if actor_val.get_view("bounds") is .Some(bv) {
+        if bv.get_view("min") is .Some(mnv) && bv.get_view("max") is .Some(mxv) {
+            if extract_finite_f32_3(mnv) is .Some(mn) && extract_finite_f32_3(mxv) is .Some(mx) {
+                if mn[0u64] <= mx[0u64] && mn[1u64] <= mx[1u64] && mn[2u64] <= mx[2u64] {
+                    explicit_bounds = .Some((mn, mx))
+                }
+            }
+        }
+    }
+    if explicit_bounds is .None {
+        if actor_val.get_view("components") is .Some(comps) {
+            if comps.get_view("Bounds") is .Some(bv) {
+                if bv.get_view("min") is .Some(mnv) && bv.get_view("max") is .Some(mxv) {
+                    if extract_finite_f32_3(mnv) is .Some(mn) && extract_finite_f32_3(mxv) is .Some(mx) {
+                        if mn[0u64] <= mx[0u64] && mn[1u64] <= mx[1u64] && mn[2u64] <= mx[2u64] {
+                            explicit_bounds = .Some((mn, mx))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if explicit_bounds is .Some((bmin, bmax)) {
+        let cx_world = if has_translation { tx[0u64].to_f64() } else { 0.5 * (bmin[0u64].to_f64() + bmax[0u64].to_f64()) }
+        let cz_world = if has_translation { tx[2u64].to_f64() } else { 0.5 * (bmin[2u64].to_f64() + bmax[2u64].to_f64()) }
+        return (world_to_cell_coord(cx_world, cz_world, grid_cell_size), bmin, bmax)
+    }
+
+    // 2. Derived half-extents from Body / Visual / Light components
+    let half: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let sx = std.f32.abs(sc[0u64])
+    let sy = std.f32.abs(sc[1u64])
+    let sz = std.f32.abs(sc[2u64])
+    let found_ext = false
+    if actor_val.get_view("components") is .Some(comps) {
+        if comps.get_view("Body") is .Some(body) {
+            if body.get_view("shape") is .Some(shape) {
+                if shape.get_view("halfExtents") is .Some(hev) {
+                    if extract_finite_f32_3(hev) is .Some(he) {
+                        let hx = std.f32.abs(he[0u64]) * sx
+                        let hy = std.f32.abs(he[1u64]) * sy
+                        let hz = std.f32.abs(he[2u64]) * sz
+                        if std.f32.is_finite(hx) && std.f32.is_finite(hy) && std.f32.is_finite(hz) {
+                            half = [hx, hy, hz]
+                            found_ext = true
+                        }
+                    }
+                } else if extract_finite_f64_opt(shape, "radius") is .Some(r) {
+                    let rf = std.f32.abs(r.to_f32())
+                    let hx = rf * sx
+                    let hy = rf * sy
+                    let hz = rf * sz
+                    if std.f32.is_finite(rf) && std.f32.is_finite(hx) && std.f32.is_finite(hy) && std.f32.is_finite(hz) {
+                        half = [hx, hy, hz]
+                        found_ext = true
+                    }
+                }
+            }
+        }
+        if !found_ext {
+            if comps.get_view("Visual") is .Some(vis) {
+                if vis.get_view("size") is .Some(szv) {
+                    if extract_finite_f32_3(szv) is .Some(vs) {
+                        let hx = 0.5f32 * std.f32.abs(vs[0u64]) * sx
+                        let hy = 0.5f32 * std.f32.abs(vs[1u64]) * sy
+                        let hz = 0.5f32 * std.f32.abs(vs[2u64]) * sz
+                        if std.f32.is_finite(hx) && std.f32.is_finite(hy) && std.f32.is_finite(hz) {
+                            half = [hx, hy, hz]
+                            found_ext = true
+                        }
+                    }
+                }
+            }
+        }
+        if !found_ext {
+            if comps.get_view("Light") is .Some(lt) {
+                if extract_finite_f64_opt(lt, "radius") is .Some(r) {
+                    let rf = std.f32.abs(r.to_f32())
+                    if std.f32.is_finite(rf) {
+                        half = [rf, rf, rf]
+                    }
+                }
+            }
+        }
+    }
+
+    let bmin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let bmax: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for k in 0u64..3u64 {
+        let lo = tx[k] - half[k]
+        let hi = tx[k] + half[k]
+        if std.f32.is_finite(lo) && std.f32.is_finite(hi) && lo <= hi {
+            bmin[k] = lo
+            bmax[k] = hi
+        } else {
+            bmin[k] = tx[k]
+            bmax[k] = tx[k]
+        }
+    }
+    let cell = world_to_cell_coord(tx[0u64].to_f64(), tx[2u64].to_f64(), grid_cell_size)
+    (cell, bmin, bmax)
+}
+
+priv fn sort_and_dedup_strings(move xs: Vec<str>) -> Vec<str> {
+    if xs.len() <= 1u64 { return move xs }
+    pe_codec.sort_strings(mut xs)
+    let out = Vec.with_capacity<str>(xs.len())
+    for i in 0u64..xs.len() {
+        if i > 0u64 && xs[i] == xs[i - 1u64] { continue }
+        out.push(xs[i].clone())
+    }
+    move out
+}
+
+priv fn extract_actor_data_layers(actor_val: std.json.Value) -> Result<Vec<str>, EngineFault> {
+    let raw = Vec.new<str>()
+    let found = false
+    if actor_val.get_view("dataLayers") is .Some(dlv) {
+        if dlv is .List { items } {
+            found = true
+            for i in 0u64..items.len() {
+                let .Str { value } = items[i] else {
+                    return .Err(EngineFault.new("ofpa_malformed_actor", "actor dataLayers entries must be strings"))
+                }
+                validate_data_layer_name(value)?
+                raw.push(value.clone())
+            }
+        } else if !dlv.is_null() {
+            return .Err(EngineFault.new("ofpa_malformed_actor", "actor dataLayers must be an array of strings"))
+        }
+    }
+    if !found {
+        if actor_val.get_view("components") is .Some(comps) {
+            if comps.get_view("DataLayers") is .Some(dl_comp) {
+                if dl_comp.get_view("layers") is .Some(.List { items }) {
+                    for i in 0u64..items.len() {
+                        let .Str { value } = items[i] else {
+                            return .Err(EngineFault.new("ofpa_malformed_actor", "DataLayers.layers entries must be strings"))
+                        }
+                        validate_data_layer_name(value)?
+                        raw.push(value.clone())
+                    }
+                }
+            }
+        }
+    }
+    .Ok(sort_and_dedup_strings(move raw))
+}
+
+priv fn require_actor_id(actor_val: std.json.Value) -> Result<str, EngineFault> {
+    if !actor_val.is_object() {
+        return .Err(EngineFault.new("ofpa_invalid_scene", "each actor/entity must be a JSON object"))
+    }
+    let .Some(.Str { value }) = actor_val.get_view("id") else {
+        return .Err(EngineFault.new("ofpa_invalid_scene", "actor is missing required string 'id'"))
+    }
+    validate_actor_id(value)?
+    .Ok(value.clone())
+}

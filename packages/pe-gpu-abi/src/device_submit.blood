@@ -1,0 +1,485 @@
+/// Lifetimes of resources, uploads, submission and frames of the device.
+namespace pe_gpu_abi
+
+/// Tag future allocations without changing the wire protocol. Group zero
+/// belongs to the window. Resource ids carry their original generations.
+pub fn GpuDevice.set_allocation_group(mut d: GpuDevice, group: u32) -> u32 {
+    let prior = d.allocation_group
+    d.allocation_group = group
+    prior
+}
+
+pub fn GpuDevice.current_group(d: GpuDevice) -> u32 { d.allocation_group }
+
+/// Enumerate only non-displayed, non-shared resources for fence retirement.
+/// A wire slot recycled into a different group is never selected.
+pub fn GpuDevice.inactive_resources(d: GpuDevice, group: u32) -> Vec<(u32, gpu.ResourceId)> {
+    let ids = Vec.new<(u32, gpu.ResourceId)>()
+    if group==0u32 || group==d.allocation_group { return move ids }
+    for entry in d.slot_kinds {
+        if entry.group==group && d.leases.is_live(entry.lease) {
+            ids.push((entry.id,entry.lease))
+        }
+    }
+    move ids
+}
+
+/// Snapshot before a plugin prepares its resources.
+pub fn GpuDevice.live_resources(d: GpuDevice) -> ResourceSet {
+    let set = ResourceSet {}
+    for entry in d.slot_kinds {
+        if d.leases.is_live(entry.lease) { set.add(entry.id, entry.lease) }
+    }
+    move set
+}
+
+/// Include the plugin's newly allocated resources, even if it released and
+/// replaced an older allocation in the same slot.
+pub fn ResourceSet.include_new(mut set: ResourceSet, d: GpuDevice, before: ResourceSet) {
+    for entry in d.slot_kinds {
+        if !before.contains(entry.id, entry.lease) && d.leases.is_live(entry.lease) { set.add(entry.id, entry.lease) }
+    }
+}
+
+/// Release all other resources through the ordinary submission-fence-aware
+/// retirement path. The retained leases can serve the next picture directly.
+pub fn GpuDevice.retire_except(mut d: GpuDevice, keep: ResourceSet) {
+    let out = Vec.with_capacity<gpu.ResourceId>(d.slot_kinds.len())
+    for entry in d.slot_kinds {
+        if !keep.contains(entry.id, entry.lease) { out.push(entry.lease) }
+    }
+    for id in out { let _ = d.retire_resource(id) }
+}
+
+/// Retires a resource lease in `pkg/gpu`'s `LeaseTracker`. If no in-flight fence holds it,
+/// immediately reclaims the ID and emits `OP_DESTROY_RESOURCE`; otherwise destruction is deferred
+/// until `complete_fence()` releases all outstanding flights.
+pub fn GpuDevice.retire_resource(mut d: GpuDevice, lease: gpu.ResourceId) -> bool {
+    let ok = d.leases.retire(lease)
+    if ok {
+        d.flush_reclaimed()
+    }
+    ok
+}
+
+priv fn GpuDevice.remove_slot_at(mut d: GpuDevice, idx: u64) {
+    let entry = d.slot_kinds[idx]
+    let last = d.slot_kinds.len() - 1u64
+    if idx < last {
+        let moved = d.slot_kinds[last]
+        d.slot_kinds[idx] = moved
+        let moved_id = moved.id.to_u64()
+        if moved_id < d.slot_pos.len() {
+            d.slot_pos[moved_id] = idx.to_u32()
+        }
+    }
+    let _ = d.slot_kinds.pop() catch { NotFound => entry }
+    let entry_id = entry.id.to_u64()
+    if entry_id < d.slot_pos.len() {
+        d.slot_pos[entry_id] = SLOT_NONE
+    }
+    if entry.kind == RES_SHADER_TEXT {
+        d.drop_text(entry.id) // the card never had it
+    } else if entry.kind == RES_UPSCALER {
+        d.stream.push_hdr(OP_DESTROY_UPSCALER, 1u32)
+        d.stream.push_word(entry.id)
+    } else {
+        d.stream.push_hdr(OP_DESTROY_RESOURCE, 2u32)
+        d.stream.push_word(entry.kind)
+        d.stream.push_word(entry.id)
+    }
+    d.free_ids.push(entry.id)
+}
+
+priv fn GpuDevice.flush_reclaimed(mut d: GpuDevice) {
+    loop {
+        let .Some(rid) = d.leases.reclaim() else { break }
+        let found = false
+        if resource_slot(rid, mut d.slot_scratch) is .Some(slot_id) {
+            let sid = slot_id.to_u64()
+            if sid < d.slot_pos.len() {
+                let pos = d.slot_pos[sid]
+                if pos != SLOT_NONE {
+                    let idx = pos.to_u64()
+                    if idx < d.slot_kinds.len() && d.slot_kinds[idx].lease == rid {
+                        d.remove_slot_at(idx)
+                        found = true
+                    }
+                }
+            }
+        }
+        if !found {
+            let n = d.slot_kinds.len()
+            let i: u64 = 0u64
+            while i < n {
+                if d.slot_kinds[i].lease == rid {
+                    d.remove_slot_at(i)
+                    break
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// Queue operation: writes `bytes` into `buf` at `dst_off` (enforcing `WEBGPU_COPY_ALIGN`).
+pub fn GpuDevice.queue_write_buffer(mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8]) fails { AbiError } {
+    d.write_upload(buf,dst_off,bytes,false)?
+}
+
+/// Writes used by the passes closing a picture are staged separately on
+/// native cards. WebGPU consumes the same payload at its ordinary queue.
+pub fn GpuDevice.queue_write_late(mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8]) fails { AbiError } {
+    d.write_upload(buf,dst_off,bytes,true)?
+}
+
+priv fn GpuDevice.write_upload(mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8], late: bool) fails { AbiError } {
+    if (dst_off.to_u64() % gpu.WEBGPU_COPY_ALIGN) != 0u64 || (bytes.len() % gpu.WEBGPU_COPY_ALIGN) != 0u64 {
+        fail AbiError.Gpu { inner: .Unaligned }
+    }
+    if dst_off.to_u64() + bytes.len() > buf.size {
+        fail AbiError.Gpu { inner: .OutOfBounds }
+    }
+    let (pay_off, pay_len) = d.stream.push_payload_bytes(bytes)
+    d.write_op(buf, dst_off, pay_off, pay_len, late)
+}
+
+/// Pack little-endian light indices directly into the command stream, without
+/// building a temporary byte vector or changing the wire format.
+pub fn GpuDevice.queue_write_words_late(mut d: GpuDevice, buf: Buffer, dst_off: u32, words: [u32]) fails { AbiError } {
+    if dst_off.to_u64() % gpu.WEBGPU_COPY_ALIGN != 0u64 { fail AbiError.Gpu { inner: .Unaligned } }
+    let size = words.len() * 4u64
+    if dst_off.to_u64() + size > buf.size || size > std.u32.MAX.to_u64() { fail AbiError.Gpu { inner: .OutOfBounds } }
+    d.stream.payload_room(size)
+    let start = d.stream.payload_start()
+    d.stream.payload.reserve(size)
+    for word in words { d.stream.payload.push_u32_le(word) }
+    d.write_op(buf, dst_off, start, size.to_u32(), true)
+}
+
+/// Writes `size` bytes that `fill` makes where they are sent from, so that they are in memory
+/// only once. `fill` finds zeros there.
+pub fn GpuDevice.queue_write_made(mut d: GpuDevice, buf: Buffer, dst_off: u32, size: u64, fill: |mut [u8]|) fails { AbiError } {
+    if dst_off.to_u64() % gpu.WEBGPU_COPY_ALIGN != 0u64 || size % gpu.WEBGPU_COPY_ALIGN != 0u64 { fail AbiError.Gpu { inner: .Unaligned } }
+    if dst_off.to_u64() + size > buf.size || size > std.u32.MAX.to_u64() { fail AbiError.Gpu { inner: .OutOfBounds } }
+    d.stream.payload_room(size)
+    let start = d.stream.payload_start()
+    let _ = d.stream.payload.write_zeroed_u8(size, |mut to: [u8]| -> u64 { fill(mut to); size })
+    d.write_op(buf, dst_off, start, size.to_u32(), false)
+}
+
+priv fn GpuDevice.write_op(mut d: GpuDevice, buf: Buffer, dst_off: u32, pay_off: u32, pay_len: u32, late: bool) {
+    // Preserve the four original operands and the payload relocation index.
+    d.stream.push_hdr(OP_WRITE_BUFFER, if late { 5u32 } else { 4u32 })
+    d.stream.push_word(buf.id)
+    d.stream.push_word(dst_off)
+    d.stream.push_word(pay_off)
+    d.stream.push_word(pay_len)
+    if late { d.stream.push_word(1u32) }
+}
+
+/// Queue operation: uploads tight RGBA/texel bytes into `tex` using `pkg/gpu`'s `RowLayout`
+/// (padding rows to `WEBGPU_ROW_ALIGN = 256` bytes automatically via `gpu.copy_rows`).
+pub fn GpuDevice.queue_write_texture(
+    mut d: GpuDevice,
+    tex: Texture,
+    mip: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    tight_src: [u8],
+) fails { AbiError } {
+    let bpp = tex.desc.format.bytes_per_pixel()
+    let .Some(layout) = gpu.RowLayout.new(width, height, bpp, gpu.WEBGPU_ROW_ALIGN) else { fail .InvalidLayout }
+    let .Some(bpr) = layout.aligned_bpr_u32() else { fail .InvalidLayout }
+    let total = layout.total_bytes()
+    if total > std.u32.MAX.to_u64() { fail .InvalidLayout }
+    let prev_len = d.stream.payload.len()
+    d.stream.payload_room(total)
+    let pay_off = d.stream.payload_start()
+    let copied = false
+    let wrote = d.stream.payload.write_zeroed_u8(total, |mut dst| -> u64 {
+        copied = gpu.copy_rows(mut dst, layout.aligned_bpr(), tight_src, layout.tight_bpr(), layout.tight_bpr(), height)
+        if copied { total } else { 0u64 }
+    })
+    if !copied {
+        d.stream.payload.truncate(prev_len)
+        fail .InvalidLayout
+    }
+    let pay_len = wrote.to_u32()
+    d.stream.push_hdr(OP_WRITE_TEXTURE, 9u32)
+    d.stream.push_word(tex.id)
+    d.stream.push_word(mip)
+    d.stream.push_word(x)
+    d.stream.push_word(y)
+    d.stream.push_word(width)
+    d.stream.push_word(height)
+    d.stream.push_word(bpr)
+    d.stream.push_word(pay_off)
+    d.stream.push_word(pay_len)
+}
+
+/// Lets the tracker take one more submission that names `named` leases. It takes at most one use for each.
+priv fn GpuDevice.make_room(mut d: GpuDevice, named: u64) {
+    let (resources, flights, uses) = d.leases.capacity()
+    let full = d.leases.in_flight() >= flights
+    let wanted = d.leases.held() + named
+    if full || wanted > uses {
+        d.leases.grow(resources, if full { 2u64 * flights } else { flights }, if wanted > uses { 2u64 * wanted } else { uses })
+    }
+}
+
+/// Appends a recorded `CommandEncoder`, advances `FrameRing`, and emits `OP_SUBMIT`.
+pub fn GpuDevice.queue_submit(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
+    let fence = d.splice(enc)?
+    d.emit_submit(fence)
+}
+
+/// Submits a reusable `CommandEncoder` and resets it in place for the next frame.
+/// When `d.stream` is currently empty, swaps buffers in O(1) with zero command/payload copy
+/// and zero payload-offset relocation.
+pub fn GpuDevice.queue_submit_reusing(mut d: GpuDevice, mut enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
+    if enc.active_pass != 0u32 { fail .InvalidPassState }
+    let fence = if d.stream.cmds.is_empty() && d.stream.payload.is_empty() {
+        d.make_room(enc.used_leases.len())
+        let f = d.leases.submit(d.device_gen, enc.used_leases.view_of()) catch {
+            gpu.LeaseError.StaleResource => fail .StaleResource
+            gpu.LeaseError.Capacity => fail .LeaseCapacity
+        }
+        std.mem.swap(mut d.stream, mut enc.stream)
+        f
+    } else {
+        d.splice(enc)?
+    }
+    enc.reset()
+    d.emit_submit(fence)
+}
+
+/// Begins a direct-to-stream `CommandEncoder` backed by `d.stream` itself so pass and draw
+/// commands record directly onto the device stream with zero allocation, zero copy, and zero
+/// payload-offset relocation. Must be paired with `GpuDevice.submit_direct` without writing
+/// to `d.stream` in between.
+pub fn GpuDevice.begin_direct(mut d: GpuDevice) -> CommandEncoder {
+    d.direct_snap = DirectSnapshot {
+        cmds_len: d.stream.cmds.len()
+        payload_len: d.stream.payload.len()
+        cmd_count: d.stream.cmd_count
+        draw_calls: d.stream.draw_calls
+        compute_dispatches: d.stream.compute_dispatches
+        readback_count: d.stream.readback_count
+        error_scope_count: d.stream.error_scope_count
+        active: true
+    }
+    let stream = CommandStream {
+        cmds: []
+        payload: []
+        cmd_count: 0u32
+        draw_calls: 0u32
+        compute_dispatches: 0u32
+        readback_count: 0u32
+        error_scope_count: 0u32
+    }
+    std.mem.swap(mut d.stream, mut stream)
+    let leases = std.mem.replace(mut d.direct_leases, [])
+    if leases.cap() > ENCODER_STEADY_LEASE_CAP {
+        leases = Vec.with_capacity<gpu.ResourceId>(256u64)
+    } else {
+        leases.clear()
+    }
+    CommandEncoder { stream: move stream, used_leases: move leases, active_pass: 0u32 }
+}
+
+/// Completes a `begin_direct` encoder by swapping the stream back in O(1) and emitting `OP_SUBMIT`.
+/// On error, restores `d.stream` atomically to its pre-`begin_direct` state.
+pub fn GpuDevice.submit_direct(mut d: GpuDevice, move enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
+    let snap = d.direct_snap
+    d.direct_snap = DirectSnapshot {}
+    let stream_untouched = d.stream.cmds.is_empty() && d.stream.payload.is_empty()
+    let CommandEncoder { stream, used_leases, active_pass } = move enc
+    if snap.active && stream_untouched {
+        d.stream = move stream
+    }
+    let restore = |mut dev: GpuDevice, s: DirectSnapshot| {
+        dev.stream.cmds.truncate(s.cmds_len)
+        dev.stream.payload.truncate(s.payload_len)
+        dev.stream.cmd_count = s.cmd_count
+        dev.stream.draw_calls = s.draw_calls
+        dev.stream.compute_dispatches = s.compute_dispatches
+        dev.stream.readback_count = s.readback_count
+        dev.stream.error_scope_count = s.error_scope_count
+    }
+    if !snap.active || !stream_untouched || active_pass != 0u32 {
+        if snap.active && stream_untouched { restore(mut d, snap) }
+        used_leases.clear()
+        d.direct_leases = move used_leases
+        fail .InvalidPassState
+    }
+    d.make_room(used_leases.len())
+    let fence = d.leases.submit(d.device_gen, used_leases.view_of()) catch {
+        gpu.LeaseError.StaleResource => {
+            restore(mut d, snap)
+            used_leases.clear()
+            d.direct_leases = move used_leases
+            fail .StaleResource
+        }
+        gpu.LeaseError.Capacity => {
+            restore(mut d, snap)
+            used_leases.clear()
+            d.direct_leases = move used_leases
+            fail .LeaseCapacity
+        }
+    }
+    used_leases.clear()
+    d.direct_leases = move used_leases
+    d.emit_submit(fence)
+}
+
+priv fn GpuDevice.emit_submit(mut d: GpuDevice, fence: gpu.Fence) -> gpu.Fence {
+    d.submit_serial += 1u32
+    d.stream.push_hdr(OP_SUBMIT, 1u32)
+    d.stream.push_word(d.submit_serial)
+    let _ = d.upload_ring.finish_frame(fence)
+    fence
+}
+
+/// Appends a recorded `CommandEncoder` onto `d.stream` (relocating payload offsets) and
+/// tracks all referenced resource leases in `LeaseTracker`. A submit has to follow.
+fn GpuDevice.splice(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
+    if enc.active_pass != 0u32 { fail .InvalidPassState }
+    d.make_room(enc.used_leases.len())
+    let fence = d.leases.submit(d.device_gen, enc.used_leases.view_of()) catch {
+        gpu.LeaseError.StaleResource => fail .StaleResource
+        gpu.LeaseError.Capacity => fail .LeaseCapacity
+    }
+    if enc.stream.cmds.is_empty() && enc.stream.payload.is_empty() {
+        return fence
+    }
+    // Pad device payload to 16-byte boundary before splicing encoder payload
+    while (d.stream.payload.len() & 15u64) != 0u64 {
+        d.stream.payload.push(0u8)
+    }
+    let pay_delta: u32 = d.stream.payload.len().to_u32()
+    if !enc.stream.payload.is_empty() {
+        d.stream.payload.push_bytes(enc.stream.payload.view_of())
+    }
+    // Splice the commands, then move the payload offsets of those that carry one
+    let base: u64 = d.stream.cmds.len()
+    d.stream.cmds.append_copy(enc.stream.cmds)
+    if pay_delta != 0u32 {
+        let n: u64 = d.stream.cmds.len()
+        let dst = d.stream.cmds.items.slice_mut(base, n)
+        let len = n - base
+        let ip: u64 = 0u64
+        while ip < len {
+            let hdr = dst[ip]
+            let op = hdr & 0xffffu32
+            let at: u64 = if op == OP_BEGIN_RENDER_PASS { 10u64 }
+                else if op == OP_BEGIN_COMPUTE_PASS || op == OP_WIDE_RENDER_PASS || op == OP_WIDE_COMPUTE_PASS { 1u64 }
+                else if op == OP_WRITE_BUFFER { 3u64 }
+                else if op == OP_WRITE_TEXTURE { 8u64 }
+                else { 0u64 }
+            if at != 0u64 { dst[ip + at] += pay_delta }
+            ip += (hdr >> 16u32).to_u64()
+        }
+    }
+    d.stream.cmd_count += enc.stream.cmd_count
+    d.stream.draw_calls += enc.stream.draw_calls
+    d.stream.compute_dispatches += enc.stream.compute_dispatches
+    d.stream.readback_count += enc.stream.readback_count
+    d.stream.error_scope_count += enc.stream.error_scope_count
+    fence
+}
+
+/// Marks `fence` completed on both `LeaseTracker` and `FrameRing`, emitting deferred
+/// `OP_DESTROY_RESOURCE` commands for any retired resources whose last flight just finished.
+pub fn GpuDevice.complete_fence(mut d: GpuDevice, fence: gpu.Fence) -> bool {
+    let ok = d.leases.complete(fence)
+    let _ = d.upload_ring.complete(fence)
+    if ok {
+        d.flush_reclaimed()
+    }
+    ok
+}
+
+/// Finalizes the current frame and produces its 48-byte `FrameHeader`.
+pub fn GpuDevice.finish_frame(mut d: GpuDevice) -> FrameHeader {
+    d.frame_num += 1u32
+    FrameHeader {
+        abi_version: ABI_VERSION
+        cmd_words: d.stream.cmds.len().to_u32()
+        payload_bytes: d.stream.payload.len().to_u32()
+        cmd_count: d.stream.cmd_count
+        frame_num: d.frame_num
+        draw_calls: d.stream.draw_calls
+        compute_dispatches: d.stream.compute_dispatches
+        live_resources: d.leases.live_count().to_u32()
+        readback_count: d.stream.readback_count
+        error_scope_count: d.stream.error_scope_count
+        flags: 0u32
+        checksum: d.stream.checksum()
+    }
+}
+
+/// Lightweight Queue handle borrowing operations against a `GpuDevice`.
+@derive(Copy, Eq, Show)
+pub struct Queue {
+    pub device_gen: u64
+}
+
+@inline
+pub fn GpuDevice.queue(d: GpuDevice) -> Queue {
+    Queue { device_gen: d.device_gen }
+}
+
+@inline
+pub fn Queue.write_buffer(_q: Queue, mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8]) fails { AbiError } {
+    d.queue_write_buffer(buf, dst_off, bytes)?
+}
+
+@inline
+pub fn Queue.write_late(_q: Queue, mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8]) fails { AbiError } {
+    d.queue_write_late(buf,dst_off,bytes)?
+}
+
+@inline
+pub fn Queue.write_texture(
+    _q: Queue,
+    mut d: GpuDevice,
+    tex: Texture,
+    mip: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    tight_src: [u8],
+) fails { AbiError } {
+    d.queue_write_texture(tex, mip, x, y, width, height, tight_src)?
+}
+
+@inline
+pub fn Queue.submit(_q: Queue, mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
+    d.queue_submit(enc)?
+}
+
+test "device capability bits default to portable and track FEAT_SUBGROUPS and FEAT_MULTI_DRAW_INDIRECT" {
+    let dev = GpuDevice.new(1280u32, 720u32, 1u64)
+    assert dev.features == 0u32
+    assert !dev.has_subgroups()
+    assert !dev.has_multi_draw_indirect()
+    assert !dev.has_upscale_dlss()
+    assert !dev.has_upscale_fsr3()
+    assert !dev.has_upscale_xess()
+    dev.set_features(FEAT_SUBGROUPS)
+    assert dev.has_subgroups()
+    assert !dev.has_multi_draw_indirect()
+    dev.set_features(FEAT_SUBGROUPS | FEAT_MULTI_DRAW_INDIRECT)
+    assert dev.has_subgroups()
+    assert dev.has_multi_draw_indirect()
+    dev.set_features(FEAT_UPSCALE_SPATIAL | FEAT_UPSCALE_TEMPORAL | FEAT_UPSCALE_DLSS | FEAT_UPSCALE_FSR3 | FEAT_UPSCALE_XESS)
+    assert dev.has_upscale_spatial()
+    assert dev.has_upscale_temporal()
+    assert dev.has_upscale_dlss()
+    assert dev.has_upscale_fsr3()
+    assert dev.has_upscale_xess()
+}

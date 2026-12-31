@@ -1,0 +1,440 @@
+/// Compiles the scatter recipes of a project and keeps them in step with it.
+namespace pe_player_desktop
+
+// #if pe-pcg
+priv fn pcg_j_f32(v: std.json.Value, key: str) -> Option<f32> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    match x.as_f64() {
+        .Some(f) if std.f64.is_finite(f) => .Some(f.to_f32())
+        _ => .None
+    }
+}
+
+priv fn pcg_j_u32(v: std.json.Value, key: str) -> Option<u32> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    match x.as_f64() {
+        .Some(f) if std.f64.is_finite(f) && f >= 0.0 => .Some(f.to_u32())
+        _ => .None
+    }
+}
+
+priv fn pcg_j_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_bool()
+}
+
+priv fn pcg_j_bounds4(v: std.json.Value, key: str) -> Option<[f32; 4]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() < 4u64 { return .None }
+    let x0 = (items[0u64].as_f64() ?? return .None).to_f32()
+    let z0 = (items[1u64].as_f64() ?? return .None).to_f32()
+    let x1 = (items[2u64].as_f64() ?? return .None).to_f32()
+    let z1 = (items[3u64].as_f64() ?? return .None).to_f32()
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(z0) || !std.f32.is_finite(x1) || !std.f32.is_finite(z1) {
+        return .None
+    }
+    if x0 < x1 && z0 < z1 { .Some([x0, z0, x1, z1]) } else { .None }
+}
+
+priv fn pcg_j_range2(v: std.json.Value, key: str) -> Option<[f32; 2]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() < 2u64 { return .None }
+    let a = (items[0u64].as_f64() ?? return .None).to_f32()
+    let b = (items[1u64].as_f64() ?? return .None).to_f32()
+    if std.f32.is_finite(a) && std.f32.is_finite(b) && a <= b { .Some([a, b]) } else { .None }
+}
+
+priv struct DesktopPcgTerrainStamp {
+    form: u8 = 0u8
+    seed: u32 = 83u32
+    elevation_bits: u32 = 0u32
+    relief_bits: u32 = 0u32
+    wavelength_bits: u32 = 0u32
+    center0_bits: u32 = 0u32
+    center1_bits: u32 = 0u32
+    radius0_bits: u32 = 0u32
+    radius1_bits: u32 = 0u32
+    water_y_bits: u32 = 0u32
+    paths_len: u64 = 0u64
+    brushes_len: u64 = 0u64
+    field_cols: u64 = 0u64
+    field_rows: u64 = 0u64
+}
+
+priv fn desktop_pcg_landform_tag(f: world.Landform) -> u8 {
+    match f {
+        .Flat => 0u8
+        .Hills => 1u8
+        .Island => 2u8
+        .Valley => 3u8
+        .Void => 4u8
+    }
+}
+
+priv fn desktop_pcg_stamp_of_terrain(t: view world.Terrain, water_y: f32) -> DesktopPcgTerrainStamp {
+    let (fc, fr) = match t.field {
+        .Some(hf) => (hf.columns, hf.rows)
+        .None => (0u64, 0u64)
+    }
+    DesktopPcgTerrainStamp {
+        form: desktop_pcg_landform_tag(t.form)
+        seed: t.seed
+        elevation_bits: std.f32.to_bits(t.elevation)
+        relief_bits: std.f32.to_bits(t.relief)
+        wavelength_bits: std.f32.to_bits(t.wavelength)
+        center0_bits: std.f32.to_bits(t.center[0u64])
+        center1_bits: std.f32.to_bits(t.center[1u64])
+        radius0_bits: std.f32.to_bits(t.radius[0u64])
+        radius1_bits: std.f32.to_bits(t.radius[1u64])
+        water_y_bits: std.f32.to_bits(water_y)
+        paths_len: t.paths.len()
+        brushes_len: t.brushes.len()
+        field_cols: fc
+        field_rows: fr
+    }
+}
+
+priv fn desktop_pcg_terrain_stamp(
+    terrain_override: Option<view world.Terrain>,
+    game_terrain: Option<world.Terrain>,
+    water_y: f32,
+) -> DesktopPcgTerrainStamp {
+    if terrain_override is .Some(t) { return desktop_pcg_stamp_of_terrain(t, water_y) }
+    if game_terrain is .Some(t) { return desktop_pcg_stamp_of_terrain(t, water_y) }
+    DesktopPcgTerrainStamp {
+        form: 0u8
+        seed: 83u32
+        elevation_bits: std.f32.to_bits(0.0f32)
+        relief_bits: std.f32.to_bits(1.65f32)
+        wavelength_bits: std.f32.to_bits(19.0f32)
+        center0_bits: std.f32.to_bits(0.0f32)
+        center1_bits: std.f32.to_bits(0.0f32)
+        radius0_bits: std.f32.to_bits(32.0f32)
+        radius1_bits: std.f32.to_bits(32.0f32)
+        water_y_bits: std.f32.to_bits(water_y)
+        paths_len: 0u64
+        brushes_len: 0u64
+        field_cols: 0u64
+        field_rows: 0u64
+    }
+}
+
+priv fn desktop_pcg_stamp_eq(a: DesktopPcgTerrainStamp, b: DesktopPcgTerrainStamp) -> bool {
+    a.form == b.form
+        && a.seed == b.seed
+        && a.elevation_bits == b.elevation_bits
+        && a.relief_bits == b.relief_bits
+        && a.wavelength_bits == b.wavelength_bits
+        && a.center0_bits == b.center0_bits
+        && a.center1_bits == b.center1_bits
+        && a.radius0_bits == b.radius0_bits
+        && a.radius1_bits == b.radius1_bits
+        && a.water_y_bits == b.water_y_bits
+        && a.paths_len == b.paths_len
+        && a.brushes_len == b.brushes_len
+        && a.field_cols == b.field_cols
+        && a.field_rows == b.field_rows
+}
+
+priv struct DesktopPcgSyncCache {
+    valid: bool = false
+    stamp: DesktopPcgTerrainStamp = DesktopPcgTerrainStamp {}
+    recipes_total_len: u64 = 0u64
+    matched_keys: Vec<str> = []
+    matched_raws: Vec<str> = []
+}
+
+fn DesktopPcgSyncCache.invalidate(mut c: DesktopPcgSyncCache) {
+    c.valid = false
+    c.recipes_total_len = 0u64
+    c.matched_keys.clear()
+    c.matched_raws.clear()
+}
+
+fn DesktopPcgSyncCache.matches(
+    c: DesktopPcgSyncCache,
+    stamp: DesktopPcgTerrainStamp,
+    recipes: pe_codec.SortedMap<str>,
+) -> bool {
+    if !c.valid || c.recipes_total_len != recipes.len() || !desktop_pcg_stamp_eq(c.stamp, stamp) {
+        return false
+    }
+    let matched_i: u64 = 0u64
+    for i in 0u64..recipes.len() {
+        let .Some(k) = recipes.key_at(i) else { continue }
+        let .Some(r) = recipes.val_at_view(i) else { continue }
+        if !pcg_recipe_is_scatter_candidate(k, r) { continue }
+        if matched_i >= c.matched_keys.len()
+            || c.matched_keys[matched_i] != k
+            || c.matched_raws[matched_i] != r
+        {
+            return false
+        }
+        matched_i += 1u64
+    }
+    matched_i == c.matched_keys.len()
+}
+
+priv fn pcg_str_has_non_ws(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return true }
+    }
+    false
+}
+
+priv fn pcg_recipe_is_scatter_candidate(key: str, raw: str) -> bool {
+    if key.starts_with("pcg.") || key.starts_with("geometry.scatter.") {
+        return pcg_str_has_non_ws(raw)
+    }
+    if key.starts_with("geometry.output.") {
+        return raw.contains("\"kind\":\"pcg\"") || raw.contains("\"kind\": \"pcg\"")
+            || raw.contains("\"kind\":\"scatter\"") || raw.contains("\"kind\": \"scatter\"")
+            || raw.contains("\"gpuPlan\"")
+    }
+    false
+}
+
+priv fn pcg_apply_node_filters(node: std.json.Value, mut g: pe_pcg.GpuPcgGraph, mut has_bounds: bool) -> bool {
+    let ntype = match node.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if ntype == "sample" || ntype == "scatter" || ntype == "grid" {
+        if pcg_j_bounds4(node, "bounds") is .Some(b) { g.bounds = b; has_bounds = true }
+        if pcg_j_u32(node, "seed") is .Some(s) { g.seed = s }
+        if pcg_j_u32(node, "gridNx") is .Some(nx) && nx > 0u32 { g.grid_nx = std.num.clamp(nx, 1u32, 512u32) }
+        if pcg_j_u32(node, "gridNz") is .Some(nz) && nz > 0u32 { g.grid_nz = std.num.clamp(nz, 1u32, 512u32) }
+        if pcg_j_u32(node, "count") is .Some(cnt) && cnt > 0u32 {
+            let side = std.num.clamp(std.f64.ceil(std.f64.sqrt(cnt.to_f64())).to_u32(), 4u32, 256u32)
+            if pcg_j_u32(node, "gridNx") is .None { g.grid_nx = side }
+            if pcg_j_u32(node, "gridNz") is .None { g.grid_nz = side }
+        }
+        if pcg_j_f32(node, "spacing") is .Some(sp) && sp > 0.05f32 && has_bounds && pcg_j_u32(node, "gridNx") is .None && pcg_j_u32(node, "count") is .None {
+            let nx = std.num.clamp(std.f32.ceil((g.bounds[2u64] - g.bounds[0u64]) / sp).to_u32(), 4u32, 256u32)
+            let nz = std.num.clamp(std.f32.ceil((g.bounds[3u64] - g.bounds[1u64]) / sp).to_u32(), 4u32, 256u32)
+            g.grid_nx = nx
+            g.grid_nz = nz
+        }
+        if pcg_j_f32(node, "density") is .Some(dn) { g.density = pe_math.f32_clamp(dn, 0.0f32, 1.0f32) }
+        if pcg_j_f32(node, "jitter") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+        if pcg_j_f32(node, "jitterFraction") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+    }
+    if pcg_j_range2(node, "heightRange") is .Some(hr) { g.height_range = .Some(hr) }
+    if pcg_j_f32(node, "minSlopeDegrees") is .Some(mn) { g.min_slope_degrees = .Some(pe_math.f32_clamp(mn, 0.0f32, 90.0f32)) }
+    if pcg_j_f32(node, "maxSlopeDegrees") is .Some(mx) { g.max_slope_degrees = .Some(pe_math.f32_clamp(mx, 0.0f32, 90.0f32)) }
+    if pcg_j_f32(node, "maxWaterDepth") is .Some(wd) && wd >= 0.0f32 { g.max_water_depth = .Some(wd) }
+    if pcg_j_bool(node, "alignNormal") is .Some(an) { g.align_normal = an }
+    if pcg_j_range2(node, "scaleRange") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if pcg_j_range2(node, "scale") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if pcg_j_range2(node, "yawDegrees") is .Some(yr) { g.yaw_degrees = yr }
+    if pcg_j_f32(node, "maxTiltDegrees") is .Some(mt) && mt >= 0.0f32 { g.max_tilt_degrees = mt }
+    if pcg_j_f32(node, "yOffset") is .Some(yo) { g.y_offset = yo }
+    if pcg_j_f32(node, "offset") is .Some(yo) { g.y_offset = yo }
+    if pcg_j_u32(node, "maxInstances") is .Some(mi) && mi > 0u32 { g.max_instances = mi }
+    if pcg_j_u32(node, "meshId") is .Some(mid) { g.mesh_id = mid }
+    if pcg_j_u32(node, "materialId") is .Some(mat) { g.material_id = mat }
+    has_bounds
+}
+
+priv fn pcg_compile_recipe_plan(
+    key: str,
+    raw: str,
+    terrain: world.Terrain,
+    water_y: f32,
+) -> Option<pe_pcg.GpuPcgPlan> {
+    let v = std.json.Value.parse(raw) catch { _ => return .None }
+    if !v.is_object() { return .None }
+    // Unwrap nested `gpuPlan`, `recipe`, or `spec` envelopes when present.
+    let spec_v: std.json.Value = match v.get_view("gpuPlan") {
+        .Some(sub) if sub.is_object() => sub.to_owned()
+        _ => match v.get_view("recipe") {
+            .Some(sub) if sub.is_object() => sub.to_owned()
+            _ => match v.get_view("spec") {
+                .Some(sub) if sub.is_object() => sub.to_owned()
+                _ => v
+            }
+        }
+    }
+    let g = pe_pcg.GpuPcgGraph.default(1u32, [-32.0f32, -32.0f32, 32.0f32, 32.0f32], 16u32, 16u32)
+    g.water_y = water_y
+    let has_bounds = false
+    if pcg_j_bounds4(spec_v, "bounds") is .Some(b) { g.bounds = b; has_bounds = true }
+    if pcg_j_u32(spec_v, "seed") is .Some(s) { g.seed = s }
+    if pcg_j_u32(spec_v, "gridNx") is .Some(nx) && nx > 0u32 { g.grid_nx = std.num.clamp(nx, 1u32, 512u32) }
+    if pcg_j_u32(spec_v, "gridNz") is .Some(nz) && nz > 0u32 { g.grid_nz = std.num.clamp(nz, 1u32, 512u32) }
+    if pcg_j_u32(spec_v, "count") is .Some(cnt) && cnt > 0u32 && pcg_j_u32(spec_v, "gridNx") is .None {
+        let side = std.num.clamp(std.f64.ceil(std.f64.sqrt(cnt.to_f64())).to_u32(), 4u32, 256u32)
+        g.grid_nx = side
+        g.grid_nz = side
+    }
+    if pcg_j_f32(spec_v, "density") is .Some(dn) { g.density = pe_math.f32_clamp(dn, 0.0f32, 1.0f32) }
+    if pcg_j_f32(spec_v, "jitter") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+    if pcg_j_f32(spec_v, "jitterFraction") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+    if pcg_j_bool(spec_v, "alignNormal") is .Some(an) { g.align_normal = an }
+    if pcg_j_range2(spec_v, "heightRange") is .Some(hr) { g.height_range = .Some(hr) }
+    if pcg_j_f32(spec_v, "minSlopeDegrees") is .Some(mn) { g.min_slope_degrees = .Some(pe_math.f32_clamp(mn, 0.0f32, 90.0f32)) }
+    if pcg_j_f32(spec_v, "maxSlopeDegrees") is .Some(mx) { g.max_slope_degrees = .Some(pe_math.f32_clamp(mx, 0.0f32, 90.0f32)) }
+    if pcg_j_f32(spec_v, "maxWaterDepth") is .Some(wd) && wd >= 0.0f32 { g.max_water_depth = .Some(wd) }
+    if pcg_j_range2(spec_v, "scaleRange") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if pcg_j_range2(spec_v, "scale") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if pcg_j_range2(spec_v, "yawDegrees") is .Some(yr) { g.yaw_degrees = yr }
+    if pcg_j_f32(spec_v, "maxTiltDegrees") is .Some(mt) && mt >= 0.0f32 { g.max_tilt_degrees = mt }
+    if pcg_j_f32(spec_v, "yOffset") is .Some(yo) { g.y_offset = yo }
+    if pcg_j_f32(spec_v, "offset") is .Some(yo) { g.y_offset = yo }
+    if pcg_j_u32(spec_v, "maxInstances") is .Some(mi) && mi > 0u32 { g.max_instances = mi }
+    if pcg_j_u32(spec_v, "meshId") is .Some(mid) { g.mesh_id = mid }
+    if pcg_j_u32(spec_v, "materialId") is .Some(mat) { g.material_id = mat }
+    if pcg_j_u32(spec_v, "meshIndexCount") is .Some(mic) && mic > 0u32 { g.mesh_index_count = mic }
+    if pcg_j_u32(spec_v, "firstIndex") is .Some(fi) { g.first_index = fi }
+
+    if spec_v.get_view("nodes") is .Some(.List { items }) {
+        for ni in 0u64..items.len() {
+            has_bounds = pcg_apply_node_filters(items[ni], mut g, mut has_bounds)
+        }
+    }
+    if g.max_instances == 0u32 { g.max_instances = g.grid_nx * g.grid_nz }
+
+    let exclusions = Vec.new<[f32; 4]>()
+    if spec_v.get_view("exclusions") is .Some(.List { items }) {
+        for ei in 0u64..items.len() {
+            if items[ei] is .List { items: row } && row.len() >= 3u64 {
+                let ex = (row[0u64].as_f64() ?? 0.0).to_f32()
+                let ez = (row[1u64].as_f64() ?? 0.0).to_f32()
+                let er = (row[2u64].as_f64() ?? 0.0).to_f32()
+                let ew = if row.len() >= 4u64 { (row[3u64].as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
+                if er > 0.0f32 && std.f32.is_finite(ex) && std.f32.is_finite(ez) && std.f32.is_finite(er) {
+                    exclusions.push([ex, ez, er, ew])
+                }
+            }
+        }
+    }
+
+    let hf_res = std.num.clamp(pcg_j_u32(spec_v, "heightfieldRes") ?? 33u32, 2u32, 129u32)
+    let hf_opt: Option<pe_pcg.GpuPcgFieldGrid> = if terrain.form != .Void {
+        match try pe_pcg.bake_terrain_heightfield(pe_pcg.Terrain.from_world(terrain), g.bounds, hf_res, hf_res) {
+            .Ok(hf) => .Some(move hf)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let _ = key
+    match try g.compile(hf_opt, .None, exclusions.view_of()) {
+        .Ok(plan) => .Some(move plan)
+        .Err(_) => .None
+    }
+}
+
+priv fn desktop_sync_recipes_pcg(
+    mut pcg: pe_pcg.PcgScatterPresentation,
+    mut last_digest: str,
+    mut auto_queued_count: u64,
+    mut cache: DesktopPcgSyncCache,
+    move stamp: DesktopPcgTerrainStamp,
+    recipes: pe_codec.SortedMap<str>,
+    terrain: world.Terrain,
+    water_y: f32,
+) -> Result<u64, str> {
+    if recipes.is_empty() {
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
+        cache.invalidate()
+        return .Ok(0u64)
+    }
+    let matched_indices = Vec.new<u64>()
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe.pcg.auto_queue.v1")
+    h.update_u32_le(terrain.seed)
+    h.update_f32_le(terrain.elevation)
+    h.update_f32_le(terrain.relief)
+    h.update_f32_le(water_y)
+    for i in 0u64..recipes.len() {
+        let .Some(k) = recipes.key_at(i) else { continue }
+        let .Some(r) = recipes.val_at_view(i) else { continue }
+        if !pcg_recipe_is_scatter_candidate(k, r) { continue }
+        h.update_str(k)
+        h.update_str(r)
+        matched_indices.push(i)
+    }
+    if matched_indices.is_empty() {
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
+        cache.stamp = move stamp
+        cache.recipes_total_len = recipes.len()
+        cache.matched_keys.clear()
+        cache.matched_raws.clear()
+        cache.valid = true
+        return .Ok(0u64)
+    }
+    let digest = h.finish_hex()
+    let queued: u64 = 0u64
+    if digest != last_digest {
+        for m in 0u64..matched_indices.len() {
+            let idx = matched_indices[m]
+            let .Some(k) = recipes.key_at(idx) else { continue }
+            let .Some(r) = recipes.val_at_view(idx) else { continue }
+            if pcg_compile_recipe_plan(k, r, terrain, water_y) is .Some(plan) {
+                pcg.queue_plan(k.to_owned(), move plan)
+                queued += 1u64
+            }
+        }
+        last_digest = move digest
+        auto_queued_count += queued
+    }
+    cache.stamp = move stamp
+    cache.recipes_total_len = recipes.len()
+    cache.matched_keys.clear()
+    cache.matched_raws.clear()
+    for m in 0u64..matched_indices.len() {
+        let idx = matched_indices[m]
+        if recipes.key_at(idx) is .Some(k) && recipes.val_at_view(idx) is .Some(r) {
+            cache.matched_keys.push(k.to_owned())
+            cache.matched_raws.push(r.to_owned())
+        }
+    }
+    cache.valid = true
+    .Ok(queued)
+}
+
+test "B0-2 P1-5a: DesktopEffects.sync_project_pcg performs 0 heap allocations on steady-state frames" {
+    let game = world.Game.default("b02_desktop_pcg_gate", "B0-2 Desktop PCG Gate")
+    let ground = world.Terrain.default()
+    ground.form = .Flat; ground.water = .Dry
+    game.terrain = .Some(move ground)
+    let proj = world.Project.new(move game, world.SceneData.new("main"))
+    let fx = DesktopEffects {}
+
+    // 1. Empty recipes: 0 allocs on steady-state calls (even with terrain_override).
+    let override_t = world.Terrain.default()
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    let a_empty = std.perf.heap_allocs()
+    for _ in 0u32..5u32 {
+        assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    }
+    std.test.assert_eq("DesktopEffects empty-recipe sync allocs", std.perf.heap_allocs() - a_empty, 0u64)
+
+    // 2. Active PCG recipes: first sync queues plans; steady-state syncs allocate 0 bytes!
+    let _ = proj.scene.recipes.insert("pcg.forest",
+        r##"{"seed":101,"bounds":[-16,-16,16,16],"gridNx":8,"gridNz":8,"density":0.8}"##)
+    let _ = proj.scene.recipes.insert("model.unrelated", r##"{"box":true}"##)
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(1u64)
+    let a_steady = std.perf.heap_allocs()
+    for _ in 0u32..10u32 {
+        assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    }
+    std.test.assert_eq("DesktopEffects steady-state PCG sync allocs", std.perf.heap_allocs() - a_steady, 0u64)
+
+    // 3. Recipe edit or terrain seed change invalidates cache immediately and re-queues!
+    let _ = proj.scene.recipes.insert("pcg.forest",
+        r##"{"seed":202,"bounds":[-16,-16,16,16],"gridNx":8,"gridNz":8,"density":0.8}"##)
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(1u64)
+    override_t.seed = 999u32
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(1u64)
+    let a_steady2 = std.perf.heap_allocs()
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    std.test.assert_eq("DesktopEffects post-edit steady-state allocs", std.perf.heap_allocs() - a_steady2, 0u64)
+}
+// #endif pe-pcg

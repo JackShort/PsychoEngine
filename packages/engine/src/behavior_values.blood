@@ -1,0 +1,442 @@
+/// Values in the tick of a behavior, and where an expression is cut.
+namespace engine
+
+priv fn beh_set_nested(obj: std.json.Value, path: [str], move val: std.json.Value) -> std.json.Value {
+    if path.len() == 0u64 { return move val }
+    let cur = if obj is .Object { .. } { obj.clone() } else { empty_object() }
+    if path.len() == 1u64 {
+        set_member(mut cur, path[0u64], move val)
+        return cur
+    }
+    let child = match cur.get_view(path[0u64]) {
+        .Some(c) => c.to_owned()
+        .None => empty_object()
+    }
+    let updated = beh_set_nested(child, path[1u64..path.len()], move val)
+    set_member(mut cur, path[0u64], move updated)
+    cur
+}
+
+priv fn beh_assign_path(lhs: str, move val: std.json.Value, mut env: BehEnv) {
+    let state_root = "${env.own_var}.state"
+    let state_prefix = "${state_root}."
+    if lhs == state_root {
+        env.state = move val
+        return
+    }
+    if lhs.starts_with(state_prefix) {
+        let sub = lhs[state_prefix.len()..lhs.len()].clone()
+        let parts = sub.split(".")
+        env.state = beh_set_nested(env.state, parts.view_of(), move val)
+        return
+    }
+    if !lhs.contains(".") {
+        let _ = env.vars.insert(lhs.clone(), move val)
+        return
+    }
+    let parts = lhs.split(".")
+    let root = parts[0u64]
+    let cur = match env.vars.get_view(root) { .Some(v) => v.to_owned(), .None => empty_object() }
+    let updated = beh_set_nested(cur, parts.view_of()[1u64..parts.len()], move val)
+    let _ = env.vars.insert(root.clone(), move updated)
+}
+
+priv fn beh_is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value
+        .Null => false
+        .Number { .. } => (v.as_f64() ?? 0.0) != 0.0
+        .Str { value } => !value.is_empty() && value != "false" && value != "0"
+        _ => true
+    }
+}
+
+priv fn beh_as_i64(v: std.json.Value) -> i64 {
+    if v.as_i64() is .Some(n) { return n }
+    if v.as_u64() is .Some(u) { return u.to_i64() }
+    if v.as_f64() is .Some(f) { return f.to_i64() }
+    if v is .Bool { value } { return if value { 1i64 } else { 0i64 } }
+    0i64
+}
+
+priv fn beh_as_f64(v: std.json.Value) -> f64 {
+    if v.as_f64() is .Some(f) { return f }
+    if v.as_i64() is .Some(n) { return n.to_f64() }
+    if v.as_u64() is .Some(u) { return u.to_f64() }
+    if v is .Bool { value } { return if value { 1.0 } else { 0.0 } }
+    0.0
+}
+
+priv fn beh_val_to_display_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+        .Null => "null"
+        .Number { value } => value.text.clone()
+        _ => std.json.encode<std.json.Value>(v)
+    }
+}
+
+priv fn beh_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Null && b is .Null { return true }
+    if a is .Bool { value: av } && b is .Bool { value: bv } { return av == bv }
+    if a is .Str { value: av } && b is .Str { value: bv } { return av == bv }
+    if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) { return ai == bi }
+    if a.as_f64() is .Some(af) && b.as_f64() is .Some(bf) { return std.f64.abs(af - bf) <= 1.0e-9 }
+    std.json.encode<std.json.Value>(a) == std.json.encode<std.json.Value>(b)
+}
+
+priv fn beh_binary_op(op: str, a: std.json.Value, b: std.json.Value) -> Result<std.json.Value, str> {
+    if op == "+" {
+        if a is .Str { value: as_ } && b is .Str { value: bs } {
+            return .Ok(text_value("${as_}${bs}"))
+        }
+        if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) {
+            return .Ok(std.json.Value.from_i64(ai + bi))
+        }
+        return .Ok(std.json.Value.from_f64(beh_as_f64(a) + beh_as_f64(b)))
+    }
+    if op == "-" {
+        if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) {
+            return .Ok(std.json.Value.from_i64(ai - bi))
+        }
+        return .Ok(std.json.Value.from_f64(beh_as_f64(a) - beh_as_f64(b)))
+    }
+    if op == "*" {
+        if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) {
+            return .Ok(std.json.Value.from_i64(ai * bi))
+        }
+        return .Ok(std.json.Value.from_f64(beh_as_f64(a) * beh_as_f64(b)))
+    }
+    if op == "/" {
+        if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) {
+            if bi == 0i64 { return .Err("behavior integer division by zero") }
+            return .Ok(std.json.Value.from_i64(ai / bi))
+        }
+        let bf = beh_as_f64(b)
+        if bf == 0.0 { return .Err("behavior division by zero") }
+        return .Ok(std.json.Value.from_f64(beh_as_f64(a) / bf))
+    }
+    if op == "%" {
+        let bi = beh_as_i64(b)
+        if bi == 0i64 { return .Err("behavior modulo by zero") }
+        return .Ok(std.json.Value.from_i64(beh_as_i64(a) % bi))
+    }
+    .Err("unsupported behavior operator '${op}'")
+}
+
+priv fn beh_is_generic_lt(b: [u8], lt_idx: u64) -> Option<u64> {
+    if lt_idx == 0u64 || !beh_is_ident_char(b[lt_idx - 1u64]) { return .None }
+    let depth = 0u64
+    let i = lt_idx
+    while i < b.len() {
+        let c = b[i]
+        if c == 60u8 { depth += 1u64 }
+        else if c == 62u8 {
+            if depth == 0u64 { return .None }
+            depth -= 1u64
+            if depth == 0u64 {
+                let k = i + 1u64
+                while k < b.len() && b[k] == 32u8 { k += 1u64 }
+                if k < b.len() && b[k] == 40u8 { return .Some(i) }
+                return .None
+            }
+        } else if !(beh_is_ident_char(c) || c == 44u8 || c == 32u8 || c == 46u8 || c == 91u8 || c == 93u8 || c == 59u8) {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn beh_find_top_pair(b: [u8], c0: u8, c1: u8) -> Option<u64> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i + 1u64 < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && c == c0 && b[i + 1u64] == c1 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn beh_find_top_cmp(b: [u8]) -> Option<(u64, u64, str)> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 {
+                if c == 60u8 {
+                    if beh_is_generic_lt(b, i) is .Some(end_g) {
+                        i = end_g + 1u64
+                        continue
+                    }
+                }
+                let next = if i + 1u64 < b.len() { b[i + 1u64] } else { 0u8 }
+                if c == 61u8 && next == 61u8 { return .Some((i, 2u64, "==")) }
+                if c == 33u8 && next == 61u8 { return .Some((i, 2u64, "!=")) }
+                if c == 60u8 && next == 61u8 { return .Some((i, 2u64, "<=")) }
+                if c == 62u8 && next == 61u8 { return .Some((i, 2u64, ">=")) }
+                if c == 60u8 { return .Some((i, 1u64, "<")) }
+                if c == 62u8 && (i == 0u64 || b[i - 1u64] != 61u8) { return .Some((i, 1u64, ">")) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn beh_prev_non_ws(b: [u8], before: u64) -> u8 {
+    let i = before
+    while i > 0u64 {
+        i -= 1u64
+        let c = b[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return c }
+    }
+    0u8
+}
+
+priv fn beh_find_top_add_sub(b: [u8]) -> Option<(u64, u8)> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let found: Option<(u64, u8)> = .None
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && (c == 43u8 || c == 45u8) {
+                let p = beh_prev_non_ws(b, i)
+                let is_unary = p == 0u8 || p == 40u8 || p == 91u8 || p == 123u8 || p == 44u8 || p == 58u8 || p == 61u8 || p == 43u8 || p == 45u8 || p == 42u8 || p == 47u8 || p == 37u8 || p == 33u8 || p == 38u8 || p == 124u8 || p == 60u8 || p == 62u8 || p == 63u8
+                let is_sci = i > 1u64 && (b[i - 1u64] == 101u8 || b[i - 1u64] == 69u8) && (b[i - 2u64] >= 48u8 && b[i - 2u64] <= 57u8)
+                if !is_unary && !is_sci {
+                    found = .Some((i, c))
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn beh_find_top_mul_div(b: [u8]) -> Option<(u64, u8)> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let found: Option<(u64, u8)> = .None
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && (c == 42u8 || c == 47u8 || c == 37u8) {
+                found = .Some((i, c))
+            }
+        }
+    }
+    found
+}
+
+priv fn beh_find_last_top_dot(b: [u8]) -> Option<u64> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && c == 46u8 {
+                if i > 0u64 && i + 1u64 < b.len() && !(b[i - 1u64] >= 48u8 && b[i - 1u64] <= 57u8 && b[i + 1u64] >= 48u8 && b[i + 1u64] <= 57u8) {
+                    found = .Some(i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn beh_try_parse_number(s_raw: str) -> Option<std.json.Value> {
+    let s = s_raw.trim()
+    let b: [u8] = s
+    if b.is_empty() { return .None }
+    let start = if b[0u64] == 45u8 && b.len() > 1u64 { 1u64 } else { 0u64 }
+    if !(b[start] >= 48u8 && b[start] <= 57u8) { return .None }
+
+    let is_float = false
+    let end = b.len()
+    for suf in ["u64", "u32", "u16", "u8", "i64", "i32", "i16", "i8"] {
+        if s.ends_with(suf) && s.len() > suf.len() {
+            end = s.len() - suf.len()
+            break
+        }
+    }
+    if end == b.len() {
+        for suf in ["f64", "f32"] {
+            if s.ends_with(suf) && s.len() > suf.len() {
+                end = s.len() - suf.len()
+                is_float = true
+                break
+            }
+        }
+    }
+    let clean = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        let c = b[i]
+        if c == 95u8 { continue }
+        if c == 46u8 || c == 101u8 || c == 69u8 { is_float = true }
+        else if !(c >= 48u8 && c <= 57u8) && !(i == 0u64 && c == 45u8) && !(c == 45u8 || c == 43u8) {
+            return .None
+        }
+        clean.push_byte(c)
+    }
+    let num_s = clean.into_str_lossy()
+    if is_float {
+        let fv = std.num.parse_f64(num_s) catch { _ => return .None }
+        return .Some(std.json.Value.from_f64(fv))
+    }
+    let iv = std.num.parse_i64(num_s) catch { _ => return .None }
+    .Some(std.json.Value.from_i64(iv))
+}
+
+priv fn beh_unescape_str(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 92u8 && i + 1u64 < b.len() {
+            let n = b[i + 1u64]
+            if n == 110u8 { out.push_byte(10u8) }
+            else if n == 116u8 { out.push_byte(9u8) }
+            else if n == 114u8 { out.push_byte(13u8) }
+            else { out.push_byte(n) }
+            i += 2u64
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn beh_eval_string_literal(
+    inner: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<std.json.Value, str> {
+    let b: [u8] = inner
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 92u8 && i + 1u64 < b.len() {
+            let n = b[i + 1u64]
+            if n == 110u8 { out.push_byte(10u8) }
+            else if n == 116u8 { out.push_byte(9u8) }
+            else if n == 114u8 { out.push_byte(13u8) }
+            else { out.push_byte(n) }
+            i += 2u64
+        } else if b[i] == 36u8 && i + 1u64 < b.len() && b[i + 1u64] == 123u8 {
+            if beh_match_delim(b, i + 1u64, 123u8, 125u8) is .Some(end_b) {
+                let sub = std.text.from_utf8_lossy(b[(i + 2u64)..end_b])
+                let v = beh_eval_expr(sub, proj, mut env, mut play, depth + 1u32)?
+                out.push_str(beh_val_to_display_str(v))
+                i = end_b + 1u64
+            } else {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    .Ok(text_value(out.into_str_lossy()))
+}
+
+priv fn beh_is_struct_name(prefix: str) -> bool {
+    let s = prefix.trim()
+    if s.is_empty() || s == "if" || s == "else" || s == "match" || s == "for" || s == "while" { return false }
+    let parts = s.split(".")
+    let last = parts[parts.len() - 1u64]
+    let lb: [u8] = last
+    if lb.is_empty() || !(lb[0u64] >= 65u8 && lb[0u64] <= 90u8) { return false }
+    for i in 0u64..lb.len() {
+        if !beh_is_ident_char(lb[i]) { return false }
+    }
+    true
+}

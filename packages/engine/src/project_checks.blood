@@ -1,0 +1,531 @@
+/// What is wrong with a project, its files one by one, and its folder on disk.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// What is wrong with a project, and its files one by one
+// ---------------------------------------------------------------------------
+
+/// Everything that is wrong with the project, each with the place where it is. What only this version
+/// cannot do yet is left out.
+pub fn Project.validate_issues(p: Project) -> Vec<str> {
+    let issues = Vec.new<str>()
+    let read = pe_project.game_project(p.files)
+    for i in 0u64..read.issues.len() {
+        if !read.issues[i].is_later() { issues.push("${read.issues[i].path} ${read.issues[i].message}") }
+    }
+    let more = p.own_issues()
+    for i in 0u64..more.len() { issues.push(more[i].clone()) }
+    issues
+}
+
+/// What the engine itself asks of scripts, assets, materials, animations, emitters and levels, beyond what a game needs to be played.
+priv fn Project.core_own_issues(p: Project) -> Vec<str> {
+    let issues = Vec.new<str>()
+    let linked = match linked_binding(p.game.rules, p.scripts) {
+        .Ok(binding) => binding is .Some(_)
+        .Err(fault) => { issues.push("game.rules ${fault.message}"); false }
+    }
+    let together = linked || p.scripts_together(value_or_empty(p.files, "game.json"))
+    for i in 0u64..p.scripts.len() {
+        let .Some(id) = p.scripts.key_at(i) else { continue }
+        let .Some(source) = p.scripts.val_at_view(i) else { continue }
+        if script_out_of_bounds(source, together) is .Some(why) { issues.push("script '${id}' failed confinement: ${why}") }
+    }
+    for part in ["levels", "animation", "emitters", "materials", "assets"] {
+        let more = p.issues_of(part)
+        for i in 0u64..more.len() { issues.push(more[i].clone()) }
+    }
+    issues
+}
+
+priv fn Project.own_issues(p: Project) -> Vec<str> {
+    let issues = p.core_own_issues()
+    let plug_issues = plugin_config_issues(p)
+    for i in 0u64..plug_issues.len() {
+        issues.push("${plug_issues[i].path} ${plug_issues[i].message}")
+    }
+    issues
+}
+
+/// What is wrong with one part of the project, which is not among its scripts.
+fn Project.issues_of(p: Project, part: str) -> Vec<str> {
+    if part == "levels" { return level_issues(p) }
+    if part == "animation" { return animation_issues(p) }
+    if part == "emitters" { return emitter_issues(p) }
+    if part == "materials" { return material_issues(p) }
+    validate_assets_list(p)
+}
+
+pub fn Project.validate(p: Project) -> Result<(), EngineFault> { refuse_issues(p.validate_issues()) }
+
+/// Whether nothing is wrong that was not wrong in `before`. So a project with faults can be repaired
+/// step by step.
+pub fn Project.validate_since(p: Project, before: Project) -> Result<(), EngineFault> {
+    if p.can_validate_without_scene_reparse(before) {
+        let stub_scene = "{\"schema\":1,\"scene\":\"${p.game.scene}\",\"entities\":[]}"
+        let now = validate_issues_with_stub_scene(p, stub_scene)
+        if now.is_empty() { return .Ok(()) }
+        let prev = validate_issues_with_stub_scene(before, stub_scene)
+        return refuse_issues(new_lines(now, prev))
+    }
+    let now = p.validate_issues()
+    if now.is_empty() { return .Ok(()) }
+    refuse_issues(new_lines(now, before.validate_issues()))
+}
+
+/// Validates `p` against `before` including host-registered `WorldPlugin.validate_project` hooks
+/// (preserving step-by-step repair by only refusing issues introduced since `before`).
+pub fn Project.validate_since_with_host(p: Project, before: Project, host: EnginePluginHost) -> Result<(), EngineFault> {
+    p.validate_since(before)?
+    let host_now = host.validate_world_plugins(p)
+    if host_now.is_empty() { return .Ok(()) }
+    let now_lines = Vec.with_capacity<str>(host_now.len())
+    for i in 0u64..host_now.len() {
+        now_lines.push("${host_now[i].path} ${host_now[i].message}")
+    }
+    let host_prev = host.validate_world_plugins(before)
+    let prev_lines = Vec.with_capacity<str>(host_prev.len())
+    for i in 0u64..host_prev.len() {
+        prev_lines.push("${host_prev[i].path} ${host_prev[i].message}")
+    }
+    refuse_issues(new_lines(now_lines, prev_lines))
+}
+
+priv fn Project.can_validate_without_scene_reparse(p: Project, before: Project) -> bool {
+    if p.game.scene != before.game.scene { return false }
+    let spath = scene_path(p.game.scene)
+    let scene_len = match p.files.files.get_view(spath) { .Some(f) => f.text.len(), .None => 0u64 }
+    if scene_len < 65536u64 { return false }
+    // Verify every non-asset played file (game.json, primary scene, scripts, ui, materials) is byte-identical.
+    let changed_assets = Vec.new<str>()
+    let paths = all_paths(p, before, before)
+    for i in 0u64..paths.len() {
+        let path = paths[i]
+        if same_file_text(p, before, path) { continue }
+        if path.starts_with("assets/") && path.ends_with(".asset.json") {
+            let .Some(aid) = pe_project.id_in(path) else { return false }
+            changed_assets.push(move aid)
+        } else if is_played(path) {
+            return false
+        }
+    }
+    // Check if any scene entity component (`Gas`, `Visual`, `Light`) mentions a changed asset ID.
+    if !changed_assets.is_empty() {
+        for ei in 0u64..p.scene.entities.len() {
+            let comps = p.scene.entities[ei].components
+            for cname in ["Gas", "Visual", "Light"] {
+                if comps.get_view(cname) is .Some(raw) {
+                    for ai in 0u64..changed_assets.len() {
+                        if raw.contains(changed_assets[ai]) { return false }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn validate_issues_with_stub_scene(p: Project, stub_scene: str) -> Vec<str> {
+    let spath = scene_path(p.game.scene)
+    let stub_files = pe_codec.SortedMap.with_capacity<pe_project.ProjectFile>(p.files.files.len())
+    for i in 0u64..p.files.files.len() {
+        let .Some(k) = p.files.files.key_at(i) else { continue }
+        let .Some(f) = p.files.files.val_at_view(i) else { continue }
+        if k == spath {
+            let _ = stub_files.insert(k.to_owned(), pe_project.ProjectFile { text: stub_scene.clone(), read: .None })
+        } else if is_played(k) {
+            let _ = stub_files.insert(k.to_owned(), pe_project.ProjectFile { text: f.text.clone(), read: .None })
+        }
+    }
+    let pf = pe_project.ProjectFiles { files: move stub_files, removed: pe_codec.SortedMap.new<str>() }
+    let issues = Vec.new<str>()
+    let read = pe_project.game_project(pf)
+    for i in 0u64..read.issues.len() {
+        if !read.issues[i].is_later() { issues.push("${read.issues[i].path} ${read.issues[i].message}") }
+    }
+    let more = p.own_issues()
+    for i in 0u64..more.len() { issues.push(more[i].clone()) }
+    issues
+}
+
+priv fn new_lines(now: Vec<str>, before: Vec<str>) -> Vec<str> {
+    let known = std.Set.new<str>()
+    for i in 0u64..before.len() { let _ = known.insert(before[i].clone()) }
+    let out = Vec.new<str>()
+    for i in 0u64..now.len() { if !known.contains(now[i]) { out.push(now[i].clone()) } }
+    out
+}
+
+priv fn refuse_issues(issues: Vec<str>) -> Result<(), EngineFault> {
+    if issues.is_empty() { return .Ok(()) }
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"issues\":")
+    jb.push_str_list(issues.view_of())
+    jb.push_byte(125u8)
+    .Err(EngineFault.with_detail("validation_failed", "Fix the source records and retry", jb.into_str()))
+}
+
+/// Changes the project as `scene.patch` says, or not at all.
+pub fn apply_patch_batch(mut p: Project, args: std.json.Value) -> Result<str, EngineFault> {
+    let files = p.files.clone()
+    let answer = apply_ops(mut files, args)?
+    p.take_files(move files)?
+    .Ok(answer)
+}
+
+/// The same for one operation, with its own answer.
+pub fn apply_patch_step(mut p: Project, op: std.json.Value) -> Result<str, EngineFault> {
+    let files = p.files.clone()
+    let answer = apply_step(mut files, op)?
+    p.take_files(move files)?
+    .Ok(answer)
+}
+
+priv fn Project.take_files(mut p: Project, move files: pe_project.ProjectFiles) -> Result<(), EngineFault> {
+    let next = Project.of_files(move files)?
+    let wrong = next.own_issues()
+    if !wrong.is_empty() { refuse_issues(new_lines(wrong, p.own_issues()))? }
+    p = move next
+    .Ok(())
+}
+
+/// The text of a file, JSON without spaces. `game.lock` is none that anybody could change.
+pub fn Project.record(p: Project, path: str) -> Option<str> {
+    if path == "game.lock" { return .None }
+    let .Some(file) = p.files.files.get_view(path) else { return .None }
+    if !path.ends_with(".json") { return .Some(file.text.clone()) }
+    .Some(compact_json_fast(file.text))
+}
+
+/// Gives a file a new text, makes it or takes it away. In a JSON file only what differs is written
+/// anew. After an error everything is as before.
+pub fn Project.put_record(mut p: Project, path: str, text: Option<str>) -> Result<(), EngineFault> {
+    let nowhere = || EngineFault.new("invalid_record", "A project has no record `$path` that a command could change.")
+    if path == "game.lock" || pe_project.id_in(path) is .None { return .Err(nowhere()) }
+    let .Some(t) = text else {
+        if path == "game.json" || path == scene_path(p.game.scene) { return .Err(nowhere()) }
+        if !p.files.files.contains(path) { return .Ok(()) }
+        // The interface is there with all three of its files or not at all
+        let gone: Vec<str> = if path.starts_with("ui/") { ["ui/config.json", "ui/game.css", "ui/game.jsx"] } else { [path.clone()] }
+        for i in 0u64..gone.len() {
+            if p.files.files.contains(gone[i]) && p.files.remove(gone[i]) is .Err(f) { return .Err(file_fault(f)) }
+        }
+        p.look_at(path)
+        return .Ok(())
+    }
+    if path.ends_with(".json") {
+        let v = parse_json_obj(t)?
+        if path == "game.json" { let _ = file_value(p.files, scene_path(check_id(j_req_str(v, "scene")?)?))? }
+        if p.files.set_json(path, v) is .Err(f) { return .Err(file_fault(f)) }
+    } else if p.files.set_text(path, t.clone()) is .Err(f) {
+        return .Err(file_fault(f))
+    }
+    if path.starts_with("ui/") {
+        for part in [("ui/config.json", "{}\n"), ("ui/game.css", ""), ("ui/game.jsx", "")] {
+            if !p.files.files.contains(part.0) && p.files.set_text(part.0, part.1.clone()) is .Err(f) { return .Err(file_fault(f)) }
+        }
+    }
+    p.look_at(path)
+    .Ok(())
+}
+
+/// The text of every file, and a `game.lock` that fits them.
+pub fn Project.source_records(p: Project) -> pe_codec.SortedMap<str> {
+    let files = p.files.clone()
+    // The lock follows from the texts, not from what the disk holds
+    files.replaces(pe_codec.SortedMap.new<str>())
+    let _ = files.renew_lock(ENGINE_VERSION, pe_script.VENOM_TOOLCHAIN)
+    let out = pe_codec.SortedMap.with_capacity<str>(files.files.len())
+    for i in 0u64..files.files.len() {
+        let .Some(path) = files.files.key_at(i) else { continue }
+        let .Some(file) = files.files.val_at_view(i) else { continue }
+        let _ = out.insert(path.to_owned(), file.text.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Path Confinement & Scoped `std.sys.Fs` Disk Persistence
+// ---------------------------------------------------------------------------
+
+/// Normalizes slashes to `/` and rejects absolute paths, `..` traversal, and control chars.
+pub fn sanitize_rel_path(rel: str) -> Result<str, EngineFault> {
+    if rel.len() == 0u64 || has_control_char(rel) {
+        return .Err(EngineFault.new("invalid_request", "relative project path required"))
+    }
+    let norm = rel.replace("\\", "/")
+    let b: [u8] = norm
+    if b[0u64] == 47u8 {
+        return .Err(EngineFault.new("invalid_request", "relative project path required"))
+    }
+    // Split on '/' and check every segment
+    let seg_start: u64 = 0u64
+    let n = b.len()
+    for i in 0u64..(n + 1u64) {
+        if i == n || b[i] == 47u8 {
+            let seg = std.text.from_utf8_lossy(b[seg_start..i])
+            if seg.len() == 0u64 || seg == "." || seg == ".." {
+                return .Err(EngineFault.new("invalid_request", "unsafe path segment in '${rel}'"))
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(norm)
+}
+
+pub fn resolve_project_path(root: str, rel: str) -> Result<str, EngineFault> {
+    let clean = sanitize_rel_path(rel)?
+    if root.ends_with("/") {
+        .Ok("${root}${clean}")
+    } else {
+        .Ok("${root}/${clean}")
+    }
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    match rsplit_once_byte(path, 47u8) {
+        .Some((p, _)) => if p.len() > 0u64 { .Some(p) } else { .None }
+        .None => .None
+    }
+}
+
+/// Writes the project into `root`, except for files that hold the same already. Gives the digest of
+/// each file. Files that the project does not have stay. A project that is open is saved with
+/// `ProjectFiles.write_files`, which looks after the work of others.
+pub fn write_project_dir(root: str, p: Project) -> Result<pe_codec.SortedMap<str>, EngineFault> needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(root)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed to create project directory '${root}'"))
+    }
+    let records = p.source_records()
+    let hashes = pe_codec.SortedMap.with_capacity<str>(records.len())
+    for i in 0u64..records.len() {
+        if records.key_at(i) is .Some(rel) && records.val_at_view(i) is .Some(body) {
+            let _ = hashes.insert(rel.to_owned(), pe_codec.digest_str(body))
+            let full = resolve_project_path(root, rel)?
+            let there: Option<str> = try std.sys.Fs.read_text(full)
+            let same = there is .Some(old) && old == body
+            if same { continue }
+            if parent_dir(full) is .Some(par) {
+                if (try std.sys.Fs.make_dir_all(par)).is_err() {
+                    return .Err(EngineFault.new("io_error", "failed to create directory '${par}'"))
+                }
+            }
+            let bytes = std.bytes.of_str(body)
+            if (try std.sys.Fs.write(full, bytes)).is_err() {
+                return .Err(EngineFault.new("io_error", "failed to write '${full}'"))
+            }
+        }
+    }
+    .Ok(move hashes)
+}
+
+/// The project in the folder `root`. An error names every file that cannot be read.
+pub fn read_project_dir(root: str) -> Result<Project, EngineFault> needs { std.sys.Fs } {
+    match move pe_project.ProjectFiles.read(root) {
+        .Ok(files) => Project.of_files(move files)
+        .Err(faults) => .Err(files_fault(faults))
+    }
+}
+
+/// One error for all of them, with the code of the first. The message names five files, the details
+/// all of them.
+fn files_fault(faults: Vec<pe_project.Fault>) -> EngineFault {
+    let text = ""
+    let paths = Vec.new<str>()
+    for i in 0u64..faults.len() {
+        paths.push(faults[i].path.clone())
+        if i > 0u64 && i < 5u64 { text = "${text}; " }
+        if i < 5u64 { text = "${text}${faults[i].path} ${faults[i].message}" }
+    }
+    if faults.len() > 5u64 { text = "${text}; and ${faults.len() - 5u64} more" }
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_raw("{\"paths\":")
+    jb.push_str_list(paths.view_of())
+    jb.push_raw("}")
+    EngineFault.with_detail(if faults.is_empty() { "bad_files" } else { faults[0u64].code }, text, jb.into_str())
+}
+
+/// Collects every cooked geometry page AND every per-model foundation part file into deduplicated
+/// `("scenery/<name>.mesh", bytes)` pairs (`crates/engine/src/project.rs::cook_scope_with`, `0bb59db6d`).
+pub fn collect_cooked_scenery_pages(pkg: art.ScenePackage) -> Vec<(str, Vec<u8>)> {
+    let seen = pe_codec.SortedMap.new<bool>()
+    let out = Vec.new<(str, Vec<u8>)>()
+    let n_pages = if pkg.index.pages.len() < pkg.pages.len() { pkg.index.pages.len() } else { pkg.pages.len() }
+    for i in 0u64..n_pages {
+        let path = "scenery/${pkg.index.pages[i].name}.mesh"
+        if !seen.contains(path) {
+            let _ = seen.insert(path.clone(), true)
+            let copy = Vec.with_capacity<u8>(pkg.pages[i].len())
+            copy.push_bytes(pkg.pages[i].view_of())
+            out.push((path, move copy))
+        }
+    }
+    if !pkg.index.pages.is_empty() {
+        let p0 = pkg.index.pages[0u64]
+        let n_parts = if p0.parts.len() < pkg.parts.len() { p0.parts.len() } else { pkg.parts.len() }
+        for i in 0u64..n_parts {
+            let path = "scenery/${p0.parts[i].name}.mesh"
+            if !seen.contains(path) {
+                let _ = seen.insert(path.clone(), true)
+                let copy = Vec.with_capacity<u8>(pkg.parts[i].len())
+                copy.push_bytes(pkg.parts[i].view_of())
+                out.push((path, move copy))
+            }
+        }
+    }
+    out
+}
+
+test "project: played_json includes custom materials, material-instances, and material-functions" {
+    let p = Project.blank("custom-mats", "Custom Mats")
+    let mat_fn = "{\"params\":[{\"name\":\"uv\",\"type\":\"vec2f\"}],\"returns\":\"vec3f\",\"body\":\"return vec3f(1.0, 0.2, 0.1);\"}"
+    let master = "{\"blend\":\"opaque\",\"unlit\":true,\"roughness\":0.05,\"metallic\":0,\"params\":{\"tint\":{\"kind\":\"color\",\"default\":[0.1,0.9,1]}},\"surface\":\"var o = oe_surface(p);\\no.base = params.tint;\\nreturn o;\"}"
+    let inst = "{\"parent\":\"browser_unlit\",\"params\":{\"tint\":[0,0,0]}}"
+    assert p.put_record("material-functions/fn_tint.json", .Some(mat_fn)) is .Ok(_)
+    assert p.put_record("materials/browser_unlit.json", .Some(master)) is .Ok(_)
+    assert p.put_record("material-instances/browser_unlit_black.json", .Some(inst)) is .Ok(_)
+
+    let played = p.played_json()
+    assert played.contains("\"materials/browser_unlit.json\":")
+    assert played.contains("\"material-instances/browser_unlit_black.json\":")
+    assert played.contains("\"material-functions/fn_tint.json\":")
+    assert played.contains("\"materials\":{")
+    assert played.contains("\"materialInstances\":{")
+    assert played.contains("\"materialFunctions\":{")
+
+    // Verify `world.read_world` (via `read_world_files`) loads all three custom material maps cleanly!
+    let reading = world.read_world(played)
+    assert reading.library.masters.contains("browser_unlit")
+    assert reading.library.instances.contains("browser_unlit_black")
+    assert reading.library.functions.contains("fn_tint")
+}
+
+test "project: played_json stores the primary scene once, keeps secondary scenes and accepts old bundles" {
+    let p = Project.blank("fresh", "Fresh")
+    let secondary = "{\"schema\":1,\"scene\":\"secondary\",\"entities\":[]}"
+    assert p.put_record("scenes/secondary.scene.json", .Some(secondary)) is .Ok(_)
+    let text = p.played_json()
+    assert !text.contains("\"scenes/main.scene.json\":")
+    assert text.contains("\"scenes/secondary.scene.json\":")
+    let .Ok(restored) = Project.from_json(text) else { assert false; return }
+    assert restored.record("scenes/main.scene.json") == p.record("scenes/main.scene.json")
+    assert restored.record("scenes/secondary.scene.json") == p.record("scenes/secondary.scene.json")
+    let old = world.read_world(p.to_json())
+    let fresh = world.read_world(text)
+    assert old.issues == fresh.issues
+    assert old.project.scene.entities.len() == 1u64 && fresh.project.scene.entities.len() == 1u64
+    assert old.project.scene.entities[0u64].id == fresh.project.scene.entities[0u64].id
+    assert old.project.scripts.get_cloned("game") == fresh.project.scripts.get_cloned("game")
+}
+
+/// Report the canonical rule, path, and message of each failed check (matching Rust
+/// `service.rs::"project.validate"` + `world::schema::Issue` + `WorldPlugin::validate_project`).
+/// A shader warning remains actionable on a valid project and never turns into a failed edit by itself.
+fn project_validation(p: Project, rev: str) -> Result<str, EngineFault> needs { Errands } {
+    project_validation_with_hooks(p, rev, .None, .None)
+}
+
+fn project_validation_with_hooks(
+    p: Project,
+    rev: str,
+    validate_hook: Option<PluginValidateHook>,
+    world_hooks: Option<WorldPluginHooks>,
+) -> Result<str, EngineFault> needs { Errands } {
+    let issues = Vec.new<std.json.Value>()
+    let seen_plugin = std.Set.new<str>()
+    let read = pe_project.game_project_playable(p.files)
+    for issue in read.issues {
+        if issue.is_later() { continue }
+        let row = empty_object()
+        set_member(mut row, "rule", text_value(rule_for_issue(issue.path, issue.message)))
+        set_member(mut row, "path", text_value(issue.path))
+        set_member(mut row, "message", text_value(issue.message))
+        issues.push(move row)
+    }
+    for pi in plugin_config_issues(p) {
+        let key = "${pi.path}|${pi.message}"
+        if !seen_plugin.contains(key) {
+            let _ = seen_plugin.insert(move key)
+            let row = empty_object()
+            set_member(mut row, "rule", text_value(pi.rule))
+            set_member(mut row, "path", text_value(pi.path))
+            set_member(mut row, "message", text_value(pi.message))
+            issues.push(move row)
+        }
+    }
+    for wi in validate_world_plugins_with_hooks(p, validate_hook, world_hooks) {
+        let key = "${wi.path}|${wi.message}"
+        if !seen_plugin.contains(key) {
+            let _ = seen_plugin.insert(move key)
+            let row = empty_object()
+            set_member(mut row, "rule", text_value(wi.rule))
+            set_member(mut row, "path", text_value(wi.path))
+            set_member(mut row, "message", text_value(wi.message))
+            issues.push(move row)
+        }
+    }
+    for msg in p.core_own_issues() {
+        let row = empty_object()
+        set_member(mut row, "rule", text_value("project.compile"))
+        set_member(mut row, "message", text_value(msg))
+        issues.push(move row)
+    }
+    let warnings = Vec.new<std.json.Value>()
+    if project_shaders(p, mut warnings) is .Err(f) {
+        let row = empty_object()
+        set_member(mut row, "rule", text_value(if f.code == "material_shader_error" { "material.shader" } else { "project.compile" }))
+        set_member(mut row, "message", text_value(f.message))
+        issues.push(move row)
+    }
+    let out = empty_object()
+    set_member(mut out, "verdict", text_value(if issues.is_empty() { "pass" } else { "fail" }))
+    set_member(mut out, "issues", list_value(move issues))
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "entities", std.json.Value.from_u64(p.scene.entities.len()))
+    if !warnings.is_empty() { set_member(mut out, "warnings", list_value(move warnings)) }
+    .Ok(out.encode())
+}
+
+test "project_validation emits canonical rule 'play.invalid' for playable game.play issues" {
+    provide { Errands.Folderless } {
+        let p = Project.blank("play-rule", "Play Rule")
+        let .Ok(pass_raw) = project_validation(p, "rev_ok") else { assert false; return }
+        let .Ok(pass_obj) = parse_json_obj(pass_raw) else { assert false; return }
+        assert j_opt_str(pass_obj, "verdict") == .Some("pass")
+
+        // Inject an invalid `play.audio.cues.air` graph alias with unknown field `loop`
+        let bad_game = r#"{"schema":1,"id":"play-rule","name":"Play Rule","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{},"play":{"sdk":{"version":1},"state":{},"controls":{"move":false},"audio":{"cues":{"air":{"graph":"air","bus":"ambient","loop":true}}}}}"#
+        let files = p.files.clone()
+        assert files.set_text("game.json", bad_game) is .Ok(_)
+        let .Ok(bad_proj) = Project.of_files(move files) else { assert false; return }
+        let .Ok(fail_raw) = project_validation(bad_proj, "rev_bad") else { assert false; return }
+        let .Ok(fail_obj) = parse_json_obj(fail_raw) else { assert false; return }
+        assert j_opt_str(fail_obj, "verdict") == .Some("fail")
+        let .Some(.List { items }) = fail_obj.get_view("issues") else { assert false; return }
+        assert items.len() > 0u64
+        let found_play_invalid = false
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "rule") == .Some("play.invalid")
+                && j_opt_str(items[i], "path") == .Some("game.play")
+                && (j_opt_str(items[i], "message") ?? "").contains("audio.cues.air: unknown field 'loop'")
+            {
+                found_play_invalid = true
+            }
+        }
+        assert found_play_invalid
+    }
+}
+
+test "canonicalize_json_fast matches pe_codec.canonicalize_json across nested objects, escapes, and float arrays" {
+    let cases: [str; 5] = [
+        r#"{"z": 1, "a": {"d": true, "b": [3, 2, 1]}}"#,
+        r#"{"shape":{"vertices":[0.0,-1.5,2.25e-5,100],"indices":[0,1,2],"type":"mesh"},"kind":"static"}"#,
+        r#"{"msg":"hello\n\"world\"\u0041","empty":{},"arr":[]}"#,
+        r#"{"b":null,"a":false,"c":-0.0}"#,
+        r#"{"outer":{"k2":"plain","k1":{"z":9,"a":1}}}"#,
+    ]
+    for i in 0u64..cases.len() {
+        let expected = pe_codec.canonicalize_json(cases[i]) catch { _ => "" }
+        assert canonicalize_json_fast(cases[i]) == expected
+    }
+}

@@ -1,0 +1,375 @@
+/// Checks the shader text of a material.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Real WGSL Shader Validation (`material.shader` rule)
+// ---------------------------------------------------------------------------
+
+struct WgslFnReport {
+    ops: u64
+    vertex_safe: bool
+    fingerprint: str
+}
+
+struct WgslMatReport {
+    ops_pixel: u64
+    ops_vertex: u64
+    vertex_safe: bool
+    fingerprint: str
+}
+
+priv const WGSL_DISALLOWED_DECLS: [str; 8] = [
+    "fn", "struct", "alias", "override", "enable", "diagnostic", "requires", "const_assert",
+]
+
+priv const WGSL_BARRIER_CALLS: [str; 4] = [
+    "workgroupBarrier", "storageBarrier", "textureBarrier", "workgroupUniformLoad",
+]
+
+priv const WGSL_FRAGMENT_ONLY_CALLS: [str; 17] = [
+    "dpdx", "dpdy", "fwidth", "dpdxCoarse", "dpdyCoarse", "fwidthCoarse",
+    "dpdxFine", "dpdyFine", "fwidthFine",
+    "oe_bump_height", "oe_sample", "oe_triplanar",
+    "textureSample", "textureSampleBias", "textureSampleCompare",
+    "textureSampleGrad", "textureSampleOffset",
+]
+
+priv fn mat_wgsl_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn mat_wgsl_is_ident_cont(b: u8) -> bool {
+    mat_wgsl_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn mat_wgsl_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Strips `//` line comments and nested `/* ... */` block comments from WGSL, failing on
+/// unclosed block comments.
+priv fn mat_wgsl_strip_comments(whose: str, src: str) -> Result<str, EngineFault> {
+    let b: [u8] = src
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    let block_depth = 0u64
+    while i < n {
+        if block_depth > 0u64 {
+            if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 42u8 {
+                block_depth += 1u64
+                i += 2u64
+            } else if i + 1u64 < n && b[i] == 42u8 && b[i + 1u64] == 47u8 {
+                block_depth -= 1u64
+                out.push_byte(32u8)
+                i += 2u64
+            } else {
+                if b[i] == 10u8 { out.push_byte(10u8) }
+                i += 1u64
+            }
+            continue
+        }
+        if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 47u8 {
+            i += 2u64
+            while i < n && b[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 42u8 {
+            block_depth = 1u64
+            i += 2u64
+            continue
+        }
+        if i + 1u64 < n && b[i] == 42u8 && b[i + 1u64] == 47u8 {
+            return .Err(EngineFault.with_detail("material_shader_error", "${whose}: unexpected '*/' without matching '/*'", "{\"rule\":\"material.shader\"}"))
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    if block_depth > 0u64 {
+        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: unclosed '/*' block comment in WGSL", "{\"rule\":\"material.shader\"}"))
+    }
+    .Ok(out.into_str_lossy())
+}
+
+/// Scans WGSL tokens, validates balanced delimiters, disallowed global/stage constructs,
+/// bounded loops, and collects function call identifiers + estimated op count.
+priv struct WgslScanResult {
+    calls: Vec<str>
+    ops: u64
+    has_return: bool
+    has_discard: bool
+    uses_fragment_only: bool
+}
+
+priv fn mat_wgsl_scan_body(whose: str, raw_src: str, is_vertex: bool, is_function: bool) -> Result<WgslScanResult, EngineFault> {
+    let expanded = world.expand_repeats(raw_src) catch {
+        e => return .Err(EngineFault.with_detail("material_shader_error", "${whose}: ${e.message()}", "{\"rule\":\"material.shader\"}"))
+    }
+    let clean = mat_wgsl_strip_comments(whose, expanded)?
+    let b: [u8] = clean
+    let n = b.len()
+
+    let paren_depth: i64 = 0i64
+    let brace_depth: i64 = 0i64
+    let bracket_depth: i64 = 0i64
+    let calls = Vec.new<str>()
+    let ops = 0u64
+    let has_return = false
+    let has_discard = false
+    let uses_fragment_only = false
+    let token_count = 0u64
+    let prev_non_ws: u8 = 0u8
+    let last_token = ""
+
+    let i = 0u64
+    while i < n {
+        let ch = b[i]
+        if mat_wgsl_is_ws(ch) { i += 1u64; continue }
+        if ch == 64u8 {
+            return .Err(EngineFault.with_detail("material_shader_error", "${whose}: WGSL attributes ('@') are not allowed inside material shader hooks", "{\"rule\":\"material.shader\"}"))
+        }
+        if ch == 40u8 { paren_depth += 1i64; prev_non_ws = ch; i += 1u64; continue }
+        if ch == 41u8 {
+            paren_depth -= 1i64
+            if paren_depth < 0i64 { return .Err(EngineFault.with_detail("material_shader_error", "${whose}: unmatched ')' in WGSL", "{\"rule\":\"material.shader\"}")) }
+            prev_non_ws = ch; i += 1u64; continue
+        }
+        if ch == 123u8 { brace_depth += 1i64; prev_non_ws = ch; i += 1u64; continue }
+        if ch == 125u8 {
+            brace_depth -= 1i64
+            if brace_depth < 0i64 { return .Err(EngineFault.with_detail("material_shader_error", "${whose}: unmatched '}' in WGSL", "{\"rule\":\"material.shader\"}")) }
+            prev_non_ws = ch; i += 1u64; continue
+        }
+        if ch == 91u8 { bracket_depth += 1i64; prev_non_ws = ch; i += 1u64; continue }
+        if ch == 93u8 {
+            bracket_depth -= 1i64
+            if bracket_depth < 0i64 { return .Err(EngineFault.with_detail("material_shader_error", "${whose}: unmatched ']' in WGSL", "{\"rule\":\"material.shader\"}")) }
+            prev_non_ws = ch; i += 1u64; continue
+        }
+
+        if mat_wgsl_is_ident_start(ch) {
+            let start = i
+            i += 1u64
+            while i < n && mat_wgsl_is_ident_cont(b[i]) { i += 1u64 }
+            let tok = std.text.from_utf8_lossy(b[start..i])
+            token_count += 1u64
+
+            if prev_non_ws != 46u8 {
+                for di in 0u64..WGSL_DISALLOWED_DECLS.len() {
+                    if tok == WGSL_DISALLOWED_DECLS[di] {
+                        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: WGSL keyword '${tok}' is not allowed inside a material body", "{\"rule\":\"material.shader\"}"))
+                    }
+                }
+                if tok == "var" {
+                    let look = i
+                    while look < n && mat_wgsl_is_ws(b[look]) { look += 1u64 }
+                    if look < n && b[look] == 60u8 {
+                        // Address-space qualified var<uniform/storage/private/workgroup> is forbidden
+                        let end_ang = look + 1u64
+                        while end_ang < n && b[end_ang] != 62u8 && b[end_ang] != 59u8 { end_ang += 1u64 }
+                        let space = std.text.from_utf8_lossy(b[(look + 1u64)..end_ang]).trim()
+                        if space != "function" {
+                            return .Err(EngineFault.with_detail("material_shader_error", "${whose}: global address space 'var<${space}>' is disallowed in material WGSL", "{\"rule\":\"material.shader\"}"))
+                        }
+                    }
+                }
+                if tok == "discard" {
+                    has_discard = true
+                    if is_vertex || is_function {
+                        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: 'discard' is not allowed in vertex hooks or reusable material functions", "{\"rule\":\"material.shader\"}"))
+                    }
+                }
+                if tok == "return" { has_return = true }
+                if tok == "loop" || tok == "while" {
+                    return .Err(EngineFault.with_detail("material_shader_error", "${whose}: unbounded '${tok}' loop is disallowed; use a bounded 'for' loop or '// oe:repeat N i'", "{\"rule\":\"material.shader\"}"))
+                }
+                if tok == "for" {
+                    // Verify bounded for-loop syntax has a semicolon structure
+                    let look = i
+                    while look < n && mat_wgsl_is_ws(b[look]) { look += 1u64 }
+                    if look >= n || b[look] != 40u8 {
+                        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: malformed 'for' loop header in WGSL", "{\"rule\":\"material.shader\"}"))
+                    }
+                    ops += 8u64
+                }
+                // Check function calls: ident(...)
+                let look = i
+                while look < n && mat_wgsl_is_ws(b[look]) { look += 1u64 }
+                if look < n && b[look] == 40u8 {
+                    for bi in 0u64..WGSL_BARRIER_CALLS.len() {
+                        if tok == WGSL_BARRIER_CALLS[bi] {
+                            return .Err(EngineFault.with_detail("material_shader_error", "${whose}: barrier intrinsic '${tok}' is disallowed in material WGSL", "{\"rule\":\"material.shader\"}"))
+                        }
+                    }
+                    for fi in 0u64..WGSL_FRAGMENT_ONLY_CALLS.len() {
+                        if tok == WGSL_FRAGMENT_ONLY_CALLS[fi] {
+                            uses_fragment_only = true
+                            if is_vertex {
+                                return .Err(EngineFault.with_detail("material_shader_error", "${whose}: fragment-only builtin '${tok}' cannot be used in a vertex displacement hook", "{\"rule\":\"material.shader\"}"))
+                            }
+                        }
+                    }
+                    if !calls.contains(tok) { calls.push(tok.clone()) }
+                    ops += 2u64
+                }
+            }
+            if tok == "let" || tok == "var" || tok == "const" {
+                let look = i
+                while look < n && mat_wgsl_is_ws(b[look]) { look += 1u64 }
+                if look >= n || b[look] == 61u8 || b[look] == 59u8 {
+                    return .Err(EngineFault.with_detail("material_shader_error", "${whose}: '${tok}' declaration is missing an identifier", "{\"rule\":\"material.shader\"}"))
+                }
+            }
+            last_token = tok
+            prev_non_ws = 97u8
+            continue
+        }
+
+        if ch >= 48u8 && ch <= 57u8 {
+            token_count += 1u64
+            while i < n && (mat_wgsl_is_ident_cont(b[i]) || b[i] == 46u8) { i += 1u64 }
+            last_token = "0"
+            prev_non_ws = 48u8
+            continue
+        }
+
+        // Count arithmetic / logical operators toward cost estimate
+        if ch == 43u8 || ch == 45u8 || ch == 42u8 || ch == 47u8 || ch == 37u8 || ch == 60u8 || ch == 62u8 || ch == 38u8 || ch == 124u8 || ch == 94u8 {
+            ops += 1u64
+        }
+        if ch == 59u8 { ops += 1u64 }
+        // Reject invalid characters in WGSL body (quotes, backticks, dollar, backslash)
+        if ch == 34u8 || ch == 39u8 || ch == 96u8 || ch == 36u8 || ch == 92u8 {
+            return .Err(EngineFault.with_detail("material_shader_error", "${whose}: invalid character in WGSL code", "{\"rule\":\"material.shader\"}"))
+        }
+        token_count += 1u64
+        prev_non_ws = ch
+        i += 1u64
+    }
+
+    if paren_depth != 0i64 {
+        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: unclosed '(' in WGSL", "{\"rule\":\"material.shader\"}"))
+    }
+    if brace_depth != 0i64 {
+        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: unclosed '{' in WGSL", "{\"rule\":\"material.shader\"}"))
+    }
+    if bracket_depth != 0i64 {
+        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: unclosed '[' in WGSL", "{\"rule\":\"material.shader\"}"))
+    }
+    if token_count == 0u64 {
+        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: WGSL shader body contains no statements", "{\"rule\":\"material.shader\"}"))
+    }
+    if prev_non_ws != 59u8 && prev_non_ws != 125u8 {
+        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: WGSL body must end with ';' or '}'", "{\"rule\":\"material.shader\"}"))
+    }
+    if is_function && !has_return {
+        return .Err(EngineFault.with_detail("material_shader_error", "${whose}: material function must contain a 'return' statement", "{\"rule\":\"material.shader\"}"))
+    }
+    let _ = last_token
+    if ops == 0u64 { ops = 1u64 }
+    .Ok(WgslScanResult { calls: move calls, ops, has_return, has_discard, uses_fragment_only })
+}
+
+priv fn mat_wgsl_check_recursion(
+    fn_name: str,
+    functions: pe_codec.SortedMap<str>,
+    mut visiting: Vec<str>,
+    mut visited: std.Set<str>,
+) -> Result<(u64, bool), EngineFault> {
+    if visiting.contains(fn_name) {
+        return .Err(EngineFault.with_detail("material_shader_error", "the function '${fn_name}': recursion is disallowed in WGSL material functions", "{\"rule\":\"material.shader\"}"))
+    }
+    let .Some(raw_json) = functions.get_cloned(fn_name) else { return .Ok((0u64, true)) }
+    let fn_obj = parse_json_obj(raw_json)?
+    let body = j_opt_str(fn_obj, "body") ?? ""
+    let scan = mat_wgsl_scan_body("the function '${fn_name}'", body, false, true)?
+    let total_ops = scan.ops
+    let v_safe = !scan.uses_fragment_only && !scan.has_discard
+    visiting.push(fn_name.clone())
+    for i in 0u64..scan.calls.len() {
+        let callee = scan.calls[i]
+        if functions.contains(callee) {
+            let (sub_ops, sub_safe) = mat_wgsl_check_recursion(callee, functions, mut visiting, mut visited)?
+            total_ops += sub_ops
+            if !sub_safe { v_safe = false }
+        }
+    }
+    let _ = (try visiting.pop()).ok()
+    let _ = visited.insert(fn_name.clone())
+    .Ok((total_ops, v_safe))
+}
+
+fn validate_wgsl_function(id: str, own: std.json.Value, functions: pe_codec.SortedMap<str>) -> Result<WgslFnReport, EngineFault> {
+    let body = j_opt_str(own, "body") ?? ""
+    let _ = mat_wgsl_scan_body("the function '${id}'", body, false, true)?
+    let visiting = Vec.new<str>()
+    let visited = std.Set.new<str>()
+    let (ops, v_safe) = mat_wgsl_check_recursion(id, functions, mut visiting, mut visited)?
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("wgsl-fn:v1:")
+    h.update_str(id)
+    h.update_str(":")
+    h.update_str(std.json.encode<std.json.Value>(own))
+    .Ok(WgslFnReport { ops, vertex_safe: v_safe, fingerprint: h.finish_hex() })
+}
+
+fn validate_material_shaders(id: str, master: std.json.Value, functions: pe_codec.SortedMap<str>) -> Result<WgslMatReport, EngineFault> {
+    let ops_pixel = 0u64
+    let ops_vertex = 0u64
+    let vertex_safe = true
+
+
+    let declared_fns = texts_of(master, "functions")?
+    let fn_ops = pe_codec.SortedMap.new<u64>()
+    let fn_vsafe = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..declared_fns.len() {
+        let fname = declared_fns[i]
+        let visiting = Vec.new<str>()
+        let visited = std.Set.new<str>()
+        let (fops, fsafe) = mat_wgsl_check_recursion(fname, functions, mut visiting, mut visited)?
+        let _ = fn_ops.insert(fname.clone(), fops)
+        let _ = fn_vsafe.insert(fname.clone(), fsafe)
+    }
+
+    if j_opt_str(master, "surface") is .Some(surf) {
+        let scan = mat_wgsl_scan_body("the material '${id}': surface", surf, false, false)?
+        ops_pixel += scan.ops
+        for i in 0u64..scan.calls.len() {
+            if fn_ops.get_cloned(scan.calls[i]) is .Some(fo) { ops_pixel += fo }
+        }
+    }
+    if j_opt_str(master, "mask") is .Some(mask) {
+        let scan = mat_wgsl_scan_body("the material '${id}': mask", mask, false, false)?
+        ops_pixel += scan.ops
+        for i in 0u64..scan.calls.len() {
+            if fn_ops.get_cloned(scan.calls[i]) is .Some(fo) { ops_pixel += fo }
+        }
+    }
+    if j_opt_str(master, "vertex") is .Some(vert) {
+        let scan = mat_wgsl_scan_body("the material '${id}': vertex", vert, true, false)?
+        ops_vertex += scan.ops
+        for i in 0u64..scan.calls.len() {
+            let cname = scan.calls[i]
+            if fn_vsafe.get_cloned(cname) == .Some(false) {
+                return .Err(EngineFault.with_detail("material_shader_error", "the material '${id}': vertex hook calls fragment-only function '${cname}'", "{\"rule\":\"material.shader\"}"))
+            }
+            if fn_ops.get_cloned(cname) is .Some(fo) { ops_vertex += fo }
+        }
+    }
+
+    // A shader's cost depends on lowered loops and its call graph. Expensive
+    // but bounded shaders receive a warning from the compiled module.
+    // Use the renderer's key so material.validate can predict cache hits.
+    // Uniform values and the name of the master do not change the program.
+    let hex = std.bytes.Bytes.new()
+    if is_programmable(master) {
+        let sources = pe_codec.SortedMap.new<str>()
+        let _ = sources.insert(id.clone(), master.encode())
+        let issues = Vec.new<world.Issue>()
+        let lib = world.MaterialLibrary.from_texts(functions, sources, pe_codec.SortedMap.new<str>(), mut issues)
+        if lib.masters.get_view(id) is .Some(material) && lib.fingerprint(material) is .Some(digest) {
+            for byte in digest { hex.push_hex(byte.to_u64(), 2u64, .Lower) }
+        }
+    }
+    .Ok(WgslMatReport { ops_pixel, ops_vertex, vertex_safe, fingerprint: hex.into_str_lossy() })
+}

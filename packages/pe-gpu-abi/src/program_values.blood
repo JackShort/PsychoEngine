@@ -1,0 +1,404 @@
+/// Tokens of a shader text and what is known of its values.
+namespace pe_gpu_abi
+
+// ---------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------
+
+/// How many characters of a sign belong together.
+priv fn sign_length(a: u8, b: u8, c: u8) -> u64 {
+    let twice = a == b
+    if twice && (a == 60u8 || a == 62u8) { return if c == 61u8 { 3u64 } else { 2u64 } }
+    if twice && (a == 38u8 || a == 124u8 || a == 43u8 || a == 45u8) { return 2u64 }
+    if a == 45u8 && b == 62u8 { return 2u64 }
+    let before_set = a == 60u8 || a == 62u8 || a == 61u8 || a == 33u8 || a == 43u8 || a == 45u8 || a == 42u8
+        || a == 47u8 || a == 37u8 || a == 38u8 || a == 124u8 || a == 94u8
+    if b == 61u8 && before_set { 2u64 } else { 1u64 }
+}
+
+fn Programs.lex(mut p: Programs, piece: u32) -> Span {
+    let had = p.pieces[piece.to_u64()].toks
+    if had.at != NONE { return had }
+    let from = p.toks.len().to_u32()
+    let span = p.texts[piece.to_u64()]
+    let i = span.at.to_u64()
+    let end = span.end.to_u64()
+    let point = false
+    while i < end {
+        let c = p.pool[i]
+        if c <= 32u8 {
+            i += 1u64
+            continue
+        }
+        let at = i
+        let kind = T_SIGN
+        let what = 0u32
+        if starts_word(c) {
+            while i < end && in_word(p.pool[i]) { i += 1u64 }
+            kind = if point { T_MEMBER } else { T_WORD }
+            what = p.name(at, i)
+        } else if is_digit(c) || (c == 46u8 && i + 1u64 < end && is_digit(p.pool[i + 1u64])) {
+            while i < end && (in_word(p.pool[i]) || p.pool[i] == 46u8) { i += 1u64 }
+            kind = T_NUMBER
+        } else {
+            let b = if i + 1u64 < end { p.pool[i + 1u64] } else { 0u8 }
+            let d = if i + 2u64 < end { p.pool[i + 2u64] } else { 0u8 }
+            let n = sign_length(c, b, d)
+            what = c.to_u32()
+            if n > 1u64 { what = what | (b.to_u32() << 8u32) }
+            if n > 2u64 { what = what | (d.to_u32() << 16u32) }
+            i += n
+        }
+        point = kind == T_SIGN && what == 46u32
+        p.toks.push(Tok { at: at.to_u32(), end: i.to_u32(), what, kind })
+    }
+    let toks = Span { at: from, end: p.toks.len().to_u32() }
+    p.pieces[piece.to_u64()].toks = toks
+    toks
+}
+
+@inline
+fn Programs.sign(p: Programs, i: u64, what: u32) -> bool {
+    p.toks[i].kind == T_SIGN && p.toks[i].what == what
+}
+
+@inline
+fn Programs.word(p: Programs, i: u64, what: u32) -> bool {
+    p.toks[i].kind == T_WORD && p.toks[i].what == what
+}
+
+@inline
+fn Programs.opens(p: Programs, i: u64) -> bool {
+    let t = p.toks[i]
+    t.kind == T_SIGN && (t.what == S_OPEN || t.what == 91u32 || t.what == S_BLOCK)
+}
+
+@inline
+priv fn Programs.closes(p: Programs, i: u64) -> bool {
+    let t = p.toks[i]
+    t.kind == T_SIGN && (t.what == S_CLOSE || t.what == 93u32 || t.what == 125u32)
+}
+
+/// The token that closes the bracket at `i`, or `end`.
+fn Programs.close(p: Programs, i: u64, end: u64) -> u64 {
+    let depth = 0u64
+    let k = i
+    while k < end {
+        if p.opens(k) { depth += 1u64 }
+        if p.closes(k) {
+            if depth <= 1u64 { return k }
+            depth -= 1u64
+        }
+        k += 1u64
+    }
+    end
+}
+
+/// The first such sign from `i` on that stands in no bracket, or `end`.
+fn Programs.next(p: Programs, i: u64, end: u64, what: u32) -> u64 {
+    let k = i
+    while k < end {
+        if p.sign(k, what) { return k }
+        k = if p.opens(k) { p.close(k, end) + 1u64 } else { k + 1u64 }
+    }
+    end
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+@inline
+fn Programs.seat(p: Programs, name: u32) -> u32 {
+    let n = p.seats[name.to_u64()]
+    if n.turn == p.turn { n.v } else { NONE }
+}
+
+/// The declaration of a name in the text at hand, or NONE.
+@inline
+fn Programs.declared(p: Programs, s: u64, name: u32) -> u32 {
+    let seat = p.seat(name)
+    if seat == NONE { NONE } else { p.sources[s].list[seat.to_u64()] }
+}
+
+@inline
+fn Programs.decider(p: Programs, name: u32) -> bool { p.decides[name.to_u64()].turn == p.turn }
+
+/// The innermost local of this name.
+fn Programs.local(p: Programs, name: u32) -> Option<Fact> {
+    let i = p.locals.len()
+    while i > p.base {
+        i -= 1u64
+        if p.locals[i].name == name { return .Some(p.locals[i].fact) }
+    }
+    .None
+}
+
+priv fn as_type(f: Fact, what: u32) -> Fact {
+    if what == W_BOOL { return if f.kind == F_BOOL { f } else { UNKNOWN } }
+    let kind = if what == W_U32 { F_U32 } else if what == W_I32 { F_I32 } else { return UNKNOWN }
+    if f.kind != F_NUMBER && f.kind != kind { return UNKNOWN }
+    in_range(Fact { kind, v: f.v })
+}
+
+priv fn in_range(f: Fact) -> Fact {
+    if f.kind == F_U32 && (f.v < 0i64 || f.v > 0xffff_ffffi64) { return UNKNOWN }
+    if (f.kind == F_I32 || f.kind == F_NUMBER) && (f.v < -0x8000_0000i64 || f.v > 0x7fff_ffffi64) { return UNKNOWN }
+    f
+}
+
+/// The value of a whole number as it is written.
+priv fn number(text: [u8]) -> Fact {
+    let n = text.len()
+    let kind = F_NUMBER
+    if text[n - 1u64] == 117u8 { kind = F_U32 }
+    if text[n - 1u64] == 105u8 { kind = F_I32 }
+    if kind != F_NUMBER { n -= 1u64 }
+    let hex = n > 2u64 && text[0u64] == 48u8 && (text[1u64] | 32u8) == 120u8
+    let v = 0i64
+    let i = if hex { 2u64 } else { 0u64 }
+    if i >= n { return UNKNOWN }
+    while i < n {
+        let c = text[i]
+        let digit = if is_digit(c) { c - 48u8 }
+            else if hex && (c | 32u8) >= 97u8 && (c | 32u8) <= 102u8 { (c | 32u8) - 87u8 }
+            else { return UNKNOWN }
+        v = v * (if hex { 16i64 } else { 10i64 }) + digit.to_i64()
+        if v > 0xffff_ffffi64 { return UNKNOWN }
+        i += 1u64
+    }
+    // A larger one only fits where a u32 is asked for, and this does not know.
+    if kind == F_NUMBER && v > 0x7fff_ffffi64 { return UNKNOWN }
+    in_range(Fact { kind, v })
+}
+
+/// How strongly a sign binds what stands around it. 0 for one that is no such sign.
+priv fn power(what: u32) -> u32 {
+    match what {
+        S_OR => 1u32
+        S_AND => 2u32
+        124u32 => 3u32
+        94u32 => 4u32
+        38u32 => 5u32
+        0x3d3du32 => 6u32
+        0x3d21u32 => 6u32
+        S_LESS => 7u32
+        S_MORE => 7u32
+        0x3d3cu32 => 7u32
+        0x3d3eu32 => 7u32
+        0x3c3cu32 => 8u32
+        0x3e3eu32 => 8u32
+        43u32 => 9u32
+        45u32 => 9u32
+        42u32 => 10u32
+        47u32 => 10u32
+        37u32 => 10u32
+        _ => 0u32
+    }
+}
+
+priv fn truth(v: bool) -> Fact { Fact { kind: F_BOOL, v: if v { 1i64 } else { 0i64 } } }
+
+priv fn combine(what: u32, a: Fact, b: Fact) -> Fact {
+    if a.kind == F_BOOL || b.kind == F_BOOL {
+        if a.kind != b.kind { return UNKNOWN }
+        return match what {
+            S_OR => truth(a.v != 0i64 || b.v != 0i64)
+            124u32 => truth(a.v != 0i64 || b.v != 0i64)
+            S_AND => truth(a.v != 0i64 && b.v != 0i64)
+            38u32 => truth(a.v != 0i64 && b.v != 0i64)
+            0x3d3du32 => truth(a.v == b.v)
+            0x3d21u32 => truth(a.v != b.v)
+            _ => UNKNOWN
+        }
+    }
+    let shift = what == 0x3c3cu32 || what == 0x3e3eu32
+    let kind = if a.kind == F_NUMBER && !shift { b.kind } else { a.kind }
+    if !shift && b.kind != F_NUMBER && b.kind != kind { return UNKNOWN }
+    if shift && (b.v < 0i64 || b.v > 31i64 || a.v < 0i64) { return UNKNOWN }
+    if (what == 47u32 || what == 37u32) && b.v == 0i64 { return UNKNOWN }
+    match what {
+        0x3d3du32 => truth(a.v == b.v)
+        0x3d21u32 => truth(a.v != b.v)
+        S_LESS => truth(a.v < b.v)
+        S_MORE => truth(a.v > b.v)
+        0x3d3cu32 => truth(a.v <= b.v)
+        0x3d3eu32 => truth(a.v >= b.v)
+        124u32 => in_range(Fact { kind, v: a.v | b.v })
+        94u32 => in_range(Fact { kind, v: a.v ^ b.v })
+        38u32 => in_range(Fact { kind, v: a.v & b.v })
+        0x3c3cu32 => in_range(Fact { kind, v: a.v << b.v })
+        0x3e3eu32 => in_range(Fact { kind, v: a.v >> b.v })
+        43u32 => in_range(Fact { kind, v: a.v + b.v })
+        45u32 => in_range(Fact { kind, v: a.v - b.v })
+        42u32 => in_range(Fact { kind, v: a.v * b.v })
+        47u32 => in_range(Fact { kind, v: a.v / b.v })
+        37u32 => in_range(Fact { kind, v: a.v % b.v })
+        _ => UNKNOWN
+    }
+}
+
+/// The value of `NAME: TYPE = VALUE;`, with `given` in place of what stands there.
+fn Programs.value(mut p: Programs, s: u64, piece: u32, given: Option<f64>) -> Fact {
+    let toks = p.lex(piece)
+    let a = toks.at.to_u64()
+    let end = toks.end.to_u64()
+    let set = p.next(a, end, S_SET)
+    let colon = p.next(a, set, S_COLON)
+    let typed = colon + 1u64 < set
+    if typed && (colon + 2u64 != set || p.toks[colon + 1u64].kind != T_WORD) { return UNKNOWN }
+    let what = if typed { p.toks[colon + 1u64].what } else { NONE }
+    if given is .Some(v) {
+        if v != v || v < -2147483648.0 || v > 4294967295.0 || std.f64.floor(v) != v { return UNKNOWN }
+        let whole = v.to_i64()
+        if what == W_BOOL { return truth(whole != 0i64) }
+        return as_type(Fact { kind: F_NUMBER, v: whole }, what)
+    }
+    if set + 1u64 >= end { return UNKNOWN }
+    // Nothing of the function at hand is seen from here.
+    let base = p.base
+    p.base = p.locals.len()
+    let f = p.eval(s, set + 1u64, end - 1u64)
+    p.base = base
+    if typed { as_type(f, what) } else if f.kind == F_NUMBER || f.kind == F_BOOL || f.kind == F_U32 || f.kind == F_I32 { f } else { UNKNOWN }
+}
+
+fn Programs.fact(mut p: Programs, s: u64, name: u32) -> Fact {
+    if p.local(name) is .Some(f) { return f }
+    let known = p.facts[name.to_u64()]
+    if known.turn == p.turn { return known.fact }
+    // One that asks for itself finds nothing.
+    p.facts[name.to_u64()] = FactNote { turn: p.turn, fact: UNKNOWN }
+    let piece = p.declared(s, name)
+    if piece == NONE || p.pieces[piece.to_u64()].kind != IS_CONST { return UNKNOWN }
+    let fact = p.value(s, piece, .None)
+    p.facts[name.to_u64()] = FactNote { turn: p.turn, fact }
+    fact
+}
+
+/// The value of the tokens from `a` to `b`, if it hangs on nothing but constants.
+fn Programs.eval(mut p: Programs, s: u64, a: u64, b: u64) -> Fact {
+    if a >= b || p.deep > 32u32 { return UNKNOWN }
+    p.deep += 1u32
+    let i = a
+    let f = p.eval_from(s, mut i, b, 1u32)
+    p.deep -= 1u32
+    if i == b { f } else { UNKNOWN }
+}
+
+priv fn Programs.eval_from(mut p: Programs, s: u64, mut i: u64, end: u64, least: u32) -> Fact {
+    let left = p.eval_one(s, mut i, end)
+    while left.kind != F_OPEN && i < end && p.toks[i].kind == T_SIGN {
+        let what = p.toks[i].what
+        let strength = power(what)
+        if strength < least { break }
+        i += 1u64
+        if left.kind == F_BOOL && ((what == S_OR && left.v != 0i64) || (what == S_AND && left.v == 0i64)) {
+            // The other side does not run.
+            while i < end {
+                if p.toks[i].kind == T_SIGN && power(p.toks[i].what) != 0u32 && power(p.toks[i].what) <= strength { break }
+                i = if p.opens(i) { p.close(i, end) + 1u64 } else { i + 1u64 }
+            }
+            continue
+        }
+        let right = p.eval_from(s, mut i, end, strength + 1u32)
+        if right.kind == F_OPEN { return UNKNOWN }
+        left = combine(what, left, right)
+    }
+    left
+}
+
+priv fn Programs.eval_one(mut p: Programs, s: u64, mut i: u64, end: u64) -> Fact {
+    if i >= end { return UNKNOWN }
+    let t = p.toks[i]
+    if t.kind == T_NUMBER {
+        i += 1u64
+        return number(p.pool.view_of()[t.at.to_u64()..t.end.to_u64()])
+    }
+    if t.kind == T_SIGN {
+        if t.what == S_OPEN {
+            let c = p.close(i, end)
+            let f = p.eval(s, i + 1u64, c)
+            i = c + 1u64
+            return f
+        }
+        if t.what != S_NOT && t.what != S_MINUS { return UNKNOWN }
+        i += 1u64
+        let f = p.eval_one(s, mut i, end)
+        if t.what == S_NOT { return if f.kind == F_BOOL { truth(f.v == 0i64) } else { UNKNOWN } }
+        return if f.kind == F_NUMBER || f.kind == F_I32 { in_range(Fact { kind: f.kind, v: -f.v }) } else { UNKNOWN }
+    }
+    if t.kind != T_WORD { return UNKNOWN }
+    i += 1u64
+    if t.what == W_TRUE { return truth(true) }
+    if t.what == W_FALSE { return truth(false) }
+    if i < end && p.sign(i, S_OPEN) {
+        let c = p.close(i, end)
+        let f = if t.what == W_BOOL || t.what == W_U32 || t.what == W_I32 {
+            let inner = p.eval(s, i + 1u64, c)
+            if t.what != W_BOOL && (inner.kind == F_U32 || inner.kind == F_I32) {
+                as_type(Fact { kind: F_NUMBER, v: inner.v }, t.what)
+            } else {
+                as_type(inner, t.what)
+            }
+        } else {
+            p.call(s, t.what, i + 1u64, c)
+        }
+        i = c + 1u64
+        return f
+    }
+    p.fact(s, t.what)
+}
+
+/// What a function that only returns a value gives for these arguments.
+priv fn Programs.call(mut p: Programs, s: u64, name: u32, a: u64, b: u64) -> Fact {
+    if p.local(name) is .Some(_) { return UNKNOWN }
+    let piece = p.declared(s, name)
+    if piece == NONE || !p.pieces[piece.to_u64()].short { return UNKNOWN }
+    let given = Vec.new<Fact>()
+    let i = a
+    while i < b {
+        let to = p.next(i, b, S_COMMA)
+        let f = p.eval(s, i, to)
+        if f.kind == F_OPEN { return UNKNOWN }
+        given.push(f)
+        i = to + 1u64
+    }
+    let toks = p.lex(piece)
+    let end = toks.end.to_u64()
+    let open = p.parameters(toks.at.to_u64(), end)
+    if open >= end { return UNKNOWN }
+    let close = p.close(open, end)
+    let names = Vec.new<Local>()
+    let k = open + 1u64
+    while k < close {
+        let to = p.next(k, close, S_COMMA)
+        let colon = p.next(k, to, S_COLON)
+        if colon + 2u64 != to || p.toks[k].kind != T_WORD || p.toks[colon + 1u64].kind != T_WORD { return UNKNOWN }
+        let n = names.len()
+        if n >= given.len() { return UNKNOWN }
+        let fact = as_type(given[n], p.toks[colon + 1u64].what)
+        if fact.kind == F_OPEN { return UNKNOWN }
+        names.push(Local { name: p.toks[k].what, fact })
+        k = to + 1u64
+    }
+    if names.len() != given.len() { return UNKNOWN }
+    let body = p.next(close + 1u64, end, S_BLOCK)
+    // `{ return VALUE ; }`
+    if body + 4u64 >= end || !p.word(body + 1u64, W_RETURN) { return UNKNOWN }
+    let base = p.base
+    let had = p.locals.len()
+    p.base = had
+    for n in names { p.locals.push(n) }
+    let f = p.eval(s, body + 2u64, end - 2u64)
+    p.locals.truncate(had)
+    p.base = base
+    f
+}
+
+/// The bracket that opens the parameters of a function, or `end`.
+fn Programs.parameters(p: Programs, from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && !p.word(i, W_FN) { i = if p.opens(i) { p.close(i, end) + 1u64 } else { i + 1u64 } }
+    p.next(i, end, S_OPEN)
+}

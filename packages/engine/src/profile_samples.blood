@@ -1,0 +1,475 @@
+/// Times that a profile takes, with their marks and windows.
+namespace engine
+
+struct ProfileReplay {
+    run: world.Run<world.StillModule,world.NoPlugins>
+    hooks: Option<WorldPluginHooks>
+    plugin_handle: u64
+    compiled: Vec<EngineCompiledSession>
+}
+
+fn ProfileReplay.make(
+    svc: EngineService, mr: ManagedRun<world.StillModule>,
+) -> Result<ProfileReplay,EngineFault> {
+    let run = match mr.run.fork_empty() {
+        .Ok(r) => move r
+        .Err(why) => return .Err(EngineFault.new("sim_error",why))
+    }
+    run.inputs = mr.run.inputs.clone_tape()
+    if run.cross_program() is .Err(why) { return .Err(EngineFault.new("sim_error",why)) }
+    let compiled = Vec.new<EngineCompiledSession>()
+    if svc.runner.compiled.get_view(mr.id) is .Some(session) {
+        match session.worker_session(run,run.state.seed) {
+            .Ok(scene) => compiled.push(move scene)
+            .Err(why) => return .Err(EngineFault.new("sim_error",why))
+        }
+    }
+    .Ok(ProfileReplay {
+        run:move run, hooks:if svc.runner.world_hooks is .Some(_) { svc.runner.world_hooks } else { svc.plugins.world_hooks },
+        plugin_handle:0u64, compiled:move compiled
+    })
+}
+
+fn ProfileReplay.advance(mut r: ProfileReplay,n: u32) -> Result<u32,EngineFault> {
+    match step_project_run_n_live(mut r.run,n,r.hooks,mut r.plugin_handle,mut r.compiled) {
+        .Ok(end) => .Ok(end)
+        .Err(why) => .Err(EngineFault.new("sim_error",why))
+    }
+}
+
+fn ProfileReplay.close(mut r: ProfileReplay) {
+    if r.plugin_handle != 0u64 && r.hooks is .Some(h) {
+        h.call_close_session(r.plugin_handle)
+        r.plugin_handle = 0u64
+    }
+    if !r.compiled.is_empty() { r.compiled[0u64].close() }
+}
+
+priv fn profile_value(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+priv fn profile_count(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn profile_bool(v: bool) -> std.json.Value { std.json.Value.Bool { value:v } }
+priv fn profile_field(o: std.json.Value,k: str) -> std.json.Value {
+    match o.get_view(k) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+}
+
+priv fn profile_sort(mut values: Vec<f64>) {
+    values.sort_by(|a: f64,b: f64| -> Ordering { if a<b { .Less } else if b<a { .Greater } else { .Equal } })
+}
+
+priv fn profile_rank(sorted: [f64],percent: u64) -> f64 {
+    sorted[(sorted.len()*percent+99u64)/100u64-1u64]
+}
+
+/// Nearest-rank percentiles and population variance. Keep input order until
+/// the successive differences have been measured.
+priv fn profile_stats(samples: [f64],unit: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("unit",text_value(unit))
+    let ordered = Vec.with_capacity<f64>(samples.len())
+    let sum = 0.0
+    for i in 0u64..samples.len() {
+        if std.f64.is_finite(samples[i]) {
+            ordered.push(samples[i])
+            sum += samples[i]
+        }
+    }
+    let n = ordered.len()
+    out.push("count",profile_count(n))
+    if n == 0u64 {
+        out.push("unavailable",text_value("No measured samples in this window"))
+        return out.finish()
+    }
+    let mean = sum/n.to_f64()
+    let changes = Vec.with_capacity<f64>(n-1u64)
+    let variance = 0.0
+    for i in 0u64..n {
+        let d = ordered[i]-mean
+        variance += d*d
+        if i>0u64 { changes.push(std.f64.abs(ordered[i]-ordered[i-1u64])) }
+    }
+    variance /= n.to_f64()
+    profile_sort(mut ordered)
+    profile_sort(mut changes)
+    let median = profile_rank(ordered.view_of(),50u64)
+    let deviations = Vec.with_capacity<f64>(n)
+    for i in 0u64..n { deviations.push(std.f64.abs(ordered[i]-median)) }
+    profile_sort(mut deviations)
+    out.push("min",profile_value(ordered[0u64]))
+    out.push("mean",profile_value(mean))
+    out.push("p50",profile_value(median))
+    out.push("p95",profile_value(profile_rank(ordered.view_of(),95u64)))
+    out.push("p99",profile_value(profile_rank(ordered.view_of(),99u64)))
+    out.push("max",profile_value(ordered[n-1u64]))
+    out.push("variance",profile_value(variance))
+    out.push("stddev",profile_value(std.f64.sqrt(variance)))
+    out.push("mad",profile_value(profile_rank(deviations.view_of(),50u64)))
+    if changes.is_empty() { out.push("p95AbsoluteStep",.Null) }
+    else { out.push("p95AbsoluteStep",profile_value(profile_rank(changes.view_of(),95u64))) }
+    out.finish()
+}
+
+priv fn profile_modules(p: world.RuntimeProfile) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..p.modules.len() {
+        let .Some(name) = p.modules.key_at(i) else { continue }
+        let module = p.modules.val(i)
+        let n = module.window.len()
+        let window = Vec.with_capacity<f64>(n)
+        for j in 0u64..n { window.push(module.window[(module.start+j)%n]) }
+        let distribution = profile_stats(window.view_of(),"ms")
+        let max = profile_field(distribution,"max")
+        set_member(mut distribution,"windowMax",move max)
+        set_member(mut distribution,"max",profile_value(module.max_ms))
+        set_member(mut distribution,"total",profile_value(module.total_ms))
+        let row = std.json.object()
+        row.push("module",text_value(name.to_owned()))
+        row.push("invocations",profile_count(module.invocations))
+        row.push("rows",profile_count(module.rows))
+        row.push("samples",profile_count(n))
+        row.push("scriptMs",distribution)
+        let fields = ["inputBytes","outputBytes","heapGrowthBytes","commands","queryVisits","queryMatches","instructionBudget","instructions"]
+        for j in 0u64..fields.len() {
+            if module.totals.get_view(fields[j]) is .Some(n) {
+                row.push(fields[j],profile_count(n.to_u64()))
+            } else { row.push(fields[j],.Null) }
+        }
+        if module.totals.get_view("hostPrepareMs") is .Some(ms) { row.push("hostMs",profile_value(ms)) }
+        else { row.push("hostMs",.Null) }
+        row.push("allocations",.Null)
+        row.push("scene",.Null)
+        row.push("rejected",profile_count(0u64))
+        if module.vm.len() == 0u64 { row.push("vmTotals",.Null) }
+        else {
+            let vm = std.json.object()
+            for j in 0u64..module.vm.len() {
+                if module.vm.key_at(j) is .Some(k) { vm.push(k.to_owned(),profile_value(module.vm.val(j).to_owned())) }
+            }
+            row.push("vmTotals",vm.finish())
+        }
+        rows.push(row.finish())
+    }
+    list_value(move rows)
+}
+
+priv struct ProfileSeries {
+    unit: str
+    values: Vec<f64>
+}
+
+priv struct ProfileWindow {
+    tracked: std.json.Value = empty_object()
+    first: u32
+    last: u32
+    center: u32
+    owner: Option<str>
+    spike: Option<str>
+    best: Option<f64> = .None
+    record: std.json.Value = std.json.Value.Null
+    data: pe_codec.SortedMap<ProfileSeries> = pe_codec.SortedMap.new<ProfileSeries>()
+}
+
+priv fn ProfileWindow.put(
+    mut win: ProfileWindow, label: str, unit: str, value: f64, tick: u32, row: Option<view world.RuntimeCall>,
+) {
+    if win.spike is .Some(key) {
+        if key != label { return }
+        if win.best is .Some(best) && (value<best || (value==best && tick>=win.center)) { return }
+        win.center = tick
+        win.best = .Some(value)
+        let item = std.json.object()
+        item.push("name",text_value(label))
+        item.push("tick",profile_count(tick.to_u64()))
+        item.push("value",profile_value(value))
+        item.push("unit",text_value(unit))
+        if row is .Some(call) {
+            item.push("owner",text_value(call.owner))
+            item.push("call",profile_count(call.call))
+        } else {
+            item.push("owner",.Null)
+            item.push("call",.Null)
+        }
+        win.record = item.finish()
+        return
+    }
+    let series = win.data.remove(label) ?? ProfileSeries { unit:unit.clone(), values:Vec.new<f64>() }
+    series.values.push(value)
+    let _ = win.data.insert(label.clone(),move series)
+}
+
+fn ProfileWindow.call(mut win: ProfileWindow,row: world.RuntimeCall) {
+    if row.kind!="module" {
+        let module = row.module.replace(".","%2E")
+        let name = "${row.kind}.${module}.${row.name}"
+        win.put(name,row.unit,row.value,row.tick,.Some(row))
+        if row.kind=="span" { win.put("self.${module}.${row.name}",row.unit,row.self_value,row.tick,.Some(row)) }
+        if row.kind=="track" && win.spike is .None {
+            let last = std.json.object()
+            last.push("owner",text_value(row.owner))
+            last.push("tick",profile_count(row.tick.to_u64()))
+            last.push("unit",text_value(row.unit))
+            last.push("value",profile_value(row.value))
+            set_member(mut win.tracked,name,last.finish())
+        }
+        return
+    }
+    let module = row.module
+    let ms = row.duration_ms()
+    win.put("module.${module}","ms",ms,row.tick,.Some(row))
+    win.put("selfModule.${module}","ms",ms,row.tick,.Some(row))
+    win.put("observer.telemetry.${module}","ms",row.callback_ns.to_f64()/1000000.0,row.tick,.Some(row))
+    if row.costs_json.is_empty() { return }
+    let .Ok(costs) = parse_json_obj(row.costs_json) else { return }
+    let labels = [
+        ("hostPrepareMs","host","ms"), ("heapGrowthBytes","heapGrowth","bytes"),
+        ("inputBytes","input","bytes"), ("outputBytes","output","bytes"),
+        ("queryVisits","visits","entities"), ("queryMatches","matches","entities"),
+        ("commands","commands","commands"), ("instructions","instructions","steps")
+    ]
+    for i in 0u64..labels.len() {
+        let (field,key,unit) = labels[i]
+        if costs.get_view(field) is .Some(item) && item.as_f64() is .Some(v) {
+            win.put("${key}.${module}",unit,v,row.tick,.Some(row))
+        }
+    }
+    if costs.get_view("vm") is .Some(.Object { keys,values }) {
+        for i in 0u64..keys.len() {
+            if values[i].as_f64() is .Some(v) { win.put("vm.${module}.${keys[i]}","ms",v,row.tick,.Some(row)) }
+        }
+    }
+}
+
+priv fn ProfileWindow.phase(mut win: ProfileWindow, name: str, start: u64, end: u64, tick: u32,mut values: std.json.Value) {
+    let duration = (std.num.max(end,start)-start).to_f64()/1000000.0
+    win.put(name,"ms",duration,tick,.None)
+    if win.spike is .None { set_member(mut values,name,profile_value(duration)) }
+}
+
+fn ProfileWindow.tick(mut win: ProfileWindow,sample: world.RuntimeTick) -> std.json.Value {
+    let values = empty_object()
+    win.phase("cpu.tick",sample.moments[0u64],sample.moments[6u64],sample.tick,mut values)
+    for i in 0u64..sample.phases.len() {
+        let phase = sample.phases[i]
+        win.phase(phase.name,phase.start_ns,phase.end_ns,sample.tick,mut values)
+    }
+    if win.spike is .Some(_) { return .Null }
+    let out = std.json.object()
+    out.push("tick",profile_count(sample.tick.to_u64()))
+    out.push("at",profile_value(sample.moments[0u64].to_f64()/1000000.0))
+    out.push("values",values)
+    out.finish()
+}
+
+priv fn ProfileWindow.includes(win: ProfileWindow,row: world.RuntimeCall) -> bool {
+    if row.tick < win.first || row.tick > win.last { return false }
+    if win.owner is .Some(owner) { return row.owner == owner }
+    true
+}
+
+priv fn profile_window(
+    p: world.RuntimeProfile,args: std.json.Value,
+) -> Result<ProfileWindow,EngineFault> {
+    if p.ticks.is_empty() { return .Err(EngineFault.new("invalid_request","Step the run before selecting a profile window")) }
+    let oldest = p.tick_at(0u64).tick
+    let newest = p.tick_at(p.ticks.len()-1u64).tick
+    if args.get_view("center") is .Some(_) && args.get_view("spike") is .Some(_) {
+        return .Err(EngineFault.new("invalid_request","Select center or spike"))
+    }
+    let radius = tick_of(args,"radius",12u32)?
+    if radius > 120u32 { return .Err(EngineFault.new("invalid_request","Use a radius from 0 to 120")) }
+    let window = ProfileWindow {
+        first:oldest, last:newest, center:tick_of(args,"center",newest)?,
+        owner:j_opt_str(args,"owner"), spike:j_opt_str(args,"spike")
+    }
+    if window.spike is .Some(name) {
+        let metric = name.clone()
+        for i in 0u64..p.ticks.len() { let _ = window.tick(p.tick_at(i)) }
+        for i in 0u64..p.row_count() {
+            let row = p.row(i)
+            if window.includes(row) { window.call(row) }
+        }
+        if window.best is .None {
+            return .Err(EngineFault.new("invalid_request","No retained numeric samples for ${metric}. Use center and radius to inspect available metrics"))
+        }
+        window.spike = .None
+    }
+    let center = window.center
+    if center < oldest || center > newest {
+        return .Err(EngineFault.new("invalid_request","Use a retained center tick ${oldest}..${newest}"))
+    }
+    window.first = center-std.num.min(center-oldest,radius)
+    window.last = center+std.num.min(newest-center,radius)
+    .Ok(move window)
+}
+
+priv fn profile_marks(p: world.RuntimeProfile,win: ProfileWindow) -> Vec<u64> {
+    let indices = Vec.new<u64>()
+    for i in 0u64..p.row_count() {
+        if win.includes(p.row(i)) { indices.push(i) }
+    }
+    indices.sort_by(|a: u64,b: u64| -> Ordering {
+        let x = p.row(a)
+        let y = p.row(b)
+        if x.start_ns != y.start_ns { x.start_ns.cmp(y.start_ns) }
+        else if x.call!=y.call { x.call.cmp(y.call) }
+        else { x.id.cmp(y.id) }
+    })
+    move indices
+}
+
+priv fn profile_info(
+    p: world.RuntimeProfile,win: ProfileWindow,radius: u32,count: u64,
+) -> std.json.Value {
+    let info = std.json.object()
+    info.push("oldest",profile_count(p.tick_at(0u64).tick.to_u64()))
+    info.push("newest",profile_count(p.tick_at(p.ticks.len()-1u64).tick.to_u64()))
+    info.push("center",profile_count(win.center.to_u64()))
+    info.push("radius",profile_count(radius.to_u64()))
+    info.push("first",profile_count(win.first.to_u64()))
+    info.push("last",profile_count(win.last.to_u64()))
+    info.push("ticks",profile_count(count))
+    info.push("clipped",profile_bool(win.center-win.first<radius || win.last-win.center<radius))
+    info.push("spike",win.record.clone())
+    info.push("owner",match win.owner { .Some(name) => text_value(name), .None => std.json.Value.Null })
+    if p.row_count()>0u64 { info.push("oldestMarkerTick",profile_count(p.row(0u64).tick.to_u64())) }
+    else { info.push("oldestMarkerTick",.Null) }
+    info.finish()
+}
+
+priv fn profile_micros(t: u64,origin: u64) -> i64 {
+    std.f64.round((t.to_f64()-origin.to_f64())/1000.0).to_i64()
+}
+
+priv fn profile_interval(
+    name: str,origin: u64,start: u64,end: u64,tick: u32,call: Option<view world.RuntimeCall>,context: bool,
+) -> std.json.Value {
+    let row = std.json.object()
+    let ts = profile_micros(start,origin)
+    row.push("ph",text_value("X"))
+    row.push("pid",profile_count(1u64))
+    row.push("name",text_value(name))
+    row.push("ts",std.json.Value.from_i64(ts))
+    row.push("dur",std.json.Value.from_i64(profile_micros(end,origin)-ts))
+    if call is .Some(r) {
+        row.push("tid",profile_count(2u64))
+        row.push("cat",text_value("script"))
+        let args = object_value(r.to_json())
+        set_member(mut args,"contextOnly",profile_bool(context))
+        row.push("args",args)
+    } else {
+        row.push("tid",profile_count(1u64))
+        row.push("cat",text_value("cpu"))
+        let args = std.json.object()
+        args.push("tick",profile_count(tick.to_u64()))
+        args.push("shared",profile_bool(true))
+        row.push("args",args.finish())
+    }
+    row.finish()
+}
+
+priv fn profile_trace(
+    p: world.RuntimeProfile,win: ProfileWindow,marks: [u64],result: std.json.Value,
+) -> std.json.Value {
+    let events = Vec.new<std.json.Value>()
+    let lanes = ["Simulation","Psychoscript","Counters and gauges","Portable extensions"]
+    for i in 0u64..lanes.len() {
+        let event = std.json.object()
+        event.push("ph",text_value("M"))
+        event.push("pid",profile_count(1u64))
+        event.push("tid",profile_count(i+1u64))
+        event.push("ts",profile_count(0u64))
+        event.push("name",text_value("thread_name"))
+        let args = std.json.object()
+        args.push("name",text_value(lanes[i]))
+        event.push("args",args.finish())
+        events.push(event.finish())
+    }
+    let origin = 0u64
+    for i in 0u64..p.ticks.len() {
+        let sample = p.tick_at(i)
+        if sample.tick < win.first || sample.tick > win.last { continue }
+        let t = sample.moments
+        if sample.tick == win.first { origin = t[0u64] }
+        events.push(profile_interval("cpu.tick",origin,t[0u64],t[6u64],sample.tick,.None,false))
+        for j in 0u64..sample.phases.len() {
+            let phase = sample.phases[j]
+            events.push(profile_interval(phase.name,origin,phase.start_ns,phase.end_ns,sample.tick,.None,false))
+        }
+    }
+    // A per-owner trace keeps enclosing batch and span rows for context.
+    let included = pe_codec.SortedMap.new<bool>()
+    let all = Vec.new<u64>()
+    let unfiltered = ProfileWindow { first:win.first,last:win.last,center:win.center,owner:.None,spike:.None }
+    let sorted = profile_marks(p,unfiltered)
+    for i in 0u64..marks.len() {
+        let row = p.row(marks[i])
+        let _ = included.insert("${row.call}/${row.id}",true)
+    }
+    for i in 0u64..sorted.len() {
+        let index = sorted[sorted.len()-1u64-i]
+        let row = p.row(index)
+        if !included.contains("${row.call}/${row.id}") { continue }
+        all.push(index)
+        if row.id!=0u64 { let _ = included.insert("${row.call}/${row.parent}",true) }
+    }
+    let totals = pe_codec.SortedMap.new<f64>()
+    for i in 0u64..all.len() {
+        let row = p.row(all[all.len()-1u64-i])
+        let context = !win.includes(row)
+        if row.kind=="module" {
+            events.push(profile_interval("module.${row.module}",origin,row.start_ns,row.end_ns,row.tick,.Some(row),context))
+            continue
+        }
+        let item = std.json.object()
+        let args = object_value(row.to_json())
+        let module = row.module.replace(".","%2E")
+        let name = "${row.kind}.${module}.${row.name}"
+        item.push("pid",profile_count(1u64))
+        item.push("name",text_value(name))
+        item.push("ts",std.json.Value.from_i64(profile_micros(row.start_ns,origin)))
+        if row.kind=="counter" || row.kind=="gauge" {
+            let value = row.value
+            if row.kind=="counter" {
+                let old = totals.remove(name) ?? 0.0
+                value += old
+                let _ = totals.insert(name.clone(),value)
+            }
+            item.push("ph",text_value("C"))
+            item.push("tid",profile_count(3u64))
+            let point = std.json.object()
+            point.push("value",profile_value(value))
+            item.push("args",point.finish())
+        } else {
+            // Span fuel counts are not wall durations. Preserve both the
+            // observed step count and its enclosing invocation's timestamp.
+            item.push("ph",text_value("i"))
+            item.push("s",text_value("t"))
+            item.push("tid",profile_count(2u64))
+            set_member(mut args,"contextOnly",profile_bool(context))
+            item.push("args",args)
+        }
+        events.push(item.finish())
+    }
+    let metadata = std.json.object()
+    let keys = ["selection","recording","build","revision","device","digest","inputDigest","profile"]
+    for i in 0u64..keys.len() { metadata.push(keys[i],profile_field(result,keys[i])) }
+    metadata.push("cpuOrigin",profile_value(origin.to_f64()/1000000.0))
+    metadata.push("timeUnit",text_value("us"))
+    metadata.push("dropped",profile_count(p.dropped))
+    metadata.push("expired",profile_count(p.expired))
+    let out = std.json.object()
+    out.push("traceEvents",list_value(move events))
+    out.push("displayTimeUnit",text_value("ms"))
+    out.push("metadata",metadata.finish())
+    out.finish()
+}
+
+priv fn profile_input_digest(recording: world.Recording) -> str {
+    let json = world.JsonBuf.with_capacity(128u64)
+    json.push_byte(91u8)
+    for i in 0u64..recording.inputs.len() {
+        if i>0u64 { json.push_byte(44u8) }
+        world.push_command(mut json,recording.inputs[i])
+    }
+    json.push_byte(93u8)
+    pe_codec.digest_str(json.into_str())
+}

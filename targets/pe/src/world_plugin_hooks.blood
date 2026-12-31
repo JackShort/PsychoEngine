@@ -1,0 +1,484 @@
+/// The calls from the engine into the plugins of a run.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Zero-Plugin-Dep `engine.WorldPluginHooks` Implementation (All 14 Plugins!)
+// ---------------------------------------------------------------------------
+
+priv fn issues_text(issues: Vec<world.Issue>) -> str {
+    let parts = Vec.with_capacity<str>(issues.len())
+    for i in 0u64..issues.len() {
+        parts.push("${issues[i].path}: ${issues[i].message}")
+    }
+    std.text.join(parts, "; ")
+}
+
+priv fn pe_plugin_tick(tick: u32, seed: u32, play: world.Arcade) -> world.PluginTick {
+    let at = world.PluginTick.at(tick, seed, play.water_y)
+    at.weather = play.weather
+    at
+}
+
+priv fn hydrate_pe_set(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    seed: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+) -> Result<PeWorldPluginSet, str> {
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        let store = pe_plugin.PluginStateStore.from_base64_json(trimmed) catch {
+            e => return .Err("corrupt plugin state store: ${e}")
+        }
+        set.restore_store(store)?
+    }
+    world.PluginSet.refresh(mut set, terrain, physics, poses)?
+    .Ok(move set)
+}
+
+priv fn hook_active_plugins(filter_bits: u64, proj: world.Project) -> Vec<str> {
+    let issues = Vec.new<world.Issue>()
+    let order = compute_filtered_order(PluginFilter { bits: filter_bits }, proj, mut issues)
+    let out = Vec.with_capacity<str>(order.len())
+    for i in 0u64..order.len() {
+        let nm = slot_name(order[i])
+        if !nm.is_empty() { out.push(nm) }
+    }
+    out
+}
+
+priv fn hook_start_project(
+    filter_bits: u64,
+    proj: world.Project,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<str, str> {
+    let set = hydrate_pe_set(filter_bits, proj, "", seed, play.terrain, play.physics, play.poses)?
+    .Ok(set.states_json())
+}
+
+priv fn hook_pre_script(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<(str, str), str> {
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+    if set.slots.is_empty() {
+        return .Ok(("", ""))
+    }
+    let at = world.PluginTick.at(tick, seed, play.water_y)
+    at.weather = play.weather
+    let frame_json = world.PluginSet.sense_npc(mut set, at, play)?
+    .Ok((set.states_json(), frame_json))
+}
+
+priv fn hook_pre_physics(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<engine.WorldPluginStepOut, str> {
+    let out_play = play.clone()
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, out_play.terrain, out_play.physics, out_play.poses)?
+    if set.slots.is_empty() {
+        return .Ok(engine.WorldPluginStepOut { states_json: "", play: move out_play, extra_json: "" })
+    }
+    let at = pe_plugin_tick(tick, seed, out_play)
+    world.PluginSet.run(mut set, .PrePhysics, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+    .Ok(engine.WorldPluginStepOut {
+        states_json: set.states_json()
+        play: move out_play
+        extra_json: ""
+    })
+}
+
+priv fn evaluate_npc_spots_queries(
+    set: PeWorldPluginSet,
+    queries_json: str,
+    at: world.PluginTick,
+    play: world.Arcade,
+) -> Result<str, str> {
+    let trimmed_q = queries_json.trim()
+    if trimmed_q.is_empty() || trimmed_q == "{}" || trimmed_q == "null" {
+        return .Ok("{}")
+    }
+    let qobj = std.json.Value.parse(trimmed_q) catch {
+        _ => return .Err("malformed queries JSON")
+    }
+    let .Object { keys, values } = qobj else { return .Ok("{}") }
+    let hb = engine.JsonOut.with_capacity(512u64)
+    hb.push_byte(123u8)
+    let emitted = 0u64
+    for i in 0u64..keys.len() {
+        let qk = keys[i]
+        let qv = values[i]
+        if qv.get_view("type") is .Some(.Str { value: "spots" }) {
+            let qv_json = std.json.encode<std.json.Value>(qv)
+            let rep_json = match world.PluginSet.query(
+                set, "npc", "spots", qv_json, at, play.terrain, play.physics, play.poses,
+            ) {
+                .Ok(r) => move r
+                .Err(e) => return .Err("requests.${qk}: ${e}")
+            }
+            if emitted > 0u64 { hb.push_byte(44u8) }
+            hb.push_str(qk)
+            hb.push_byte(58u8)
+            hb.push_raw(rep_json)
+            emitted += 1u64
+        }
+    }
+    hb.push_byte(125u8)
+    if emitted > 0u64 { .Ok(hb.into_str()) } else { .Ok("{}") }
+}
+
+priv fn hook_post_physics(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    tick: u32,
+    seed: u32,
+    npc_changes_json: str,
+    queries_json: str,
+    pre_sensed_npc: bool,
+    play: world.Arcade,
+) -> Result<engine.WorldPluginStepOut, str> {
+    let out_play = play.clone()
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, out_play.terrain, out_play.physics, out_play.poses)?
+    if set.slots.is_empty() {
+        return .Ok(engine.WorldPluginStepOut { states_json: "", play: move out_play, extra_json: "{}" })
+    }
+    let at = pe_plugin_tick(tick, seed, out_play)
+    // 1. Animation phase across all active plugins in topological order.
+    set.run_filtered_phase(.Animation, false, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+    // 2. PostPhysics across all non-NPC active plugins (and NPC too when pre_script did not sense it).
+    set.run_filtered_phase(.PostPhysics, pre_sensed_npc, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+
+    // 3. When NPC was already sensed in `pre_script`, commit script intents & evaluate spatial queries
+    //    using the REAL `PeWorldPluginSet` (`navigation` + `atmosphere` services active!) without double-sensing!
+    let hits_json = "{}"
+    if set.slots[0u64].npc is .Some(_) {
+        if pre_sensed_npc {
+            let trimmed_ch = npc_changes_json.trim()
+            let batch_json = if !trimmed_ch.is_empty() && trimmed_ch != "null" { trimmed_ch } else { "{}" }
+            let has_plan = match set.slots[0u64].npc {
+                .Some(st) => {
+                    let sv = st.view()
+                    let tv = sv.tables.view()
+                    tv.plan is .Some(_)
+                }
+                .None => false
+            }
+            if has_plan {
+                let _ = world.PluginSet.command(
+                    mut set, "npc", "commit", batch_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+                )?
+            }
+        }
+        hits_json = evaluate_npc_spots_queries(set, queries_json, at, out_play)?
+    }
+    .Ok(engine.WorldPluginStepOut {
+        states_json: set.states_json()
+        play: move out_play
+        extra_json: move hits_json
+    })
+}
+
+priv fn hook_ask_query(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<str, str> {
+    if plugin_id == "__pe_internal__" {
+        if method == "has_dispatch" { return .Ok("true") }
+        if method == "has_own_water" {
+            let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+            return .Ok(if world.PluginSet.has_own_water(set) { "true" } else { "false" })
+        }
+        return .Err("unknown internal plugin query ${method}")
+    }
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+    let at = pe_plugin_tick(tick, seed, play)
+    world.PluginSet.query(set, plugin_id, method, args_json, at, play.terrain, play.physics, play.poses)
+}
+
+priv fn hook_ask_query_rows(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<(u32, Vec<u8>), str> {
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+    let at = pe_plugin_tick(tick, seed, play)
+    let rows = world.PluginSet.query_rows(set, plugin_id, method, args_json, at, play.terrain, play.physics, play.poses)?
+    let raw = rows.bytes_view()
+    if raw.len() < 4u64 { return .Err("plugin_rows: malformed row buffer") }
+    let stride: u32 = raw[0u64].to_u32()
+        | (raw[1u64].to_u32() << 8u32)
+        | (raw[2u64].to_u32() << 16u32)
+        | (raw[3u64].to_u32() << 24u32)
+    let payload = Vec.with_capacity<u8>(raw.len() - 4u64)
+    for i in 4u64..raw.len() { payload.push(raw[i]) }
+    .Ok((stride, move payload))
+}
+
+priv fn hook_tell_command(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<engine.WorldPluginStepOut, str> {
+    let out_play = play.clone()
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, out_play.terrain, out_play.physics, out_play.poses)?
+    if plugin_id == "__pe_internal__" {
+        if method == "step_physics" {
+            world.PluginSet.step_physics(set, mut out_play.physics, out_play.terrain, out_play.water_y, tick)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        let at = pe_plugin_tick(tick, seed, out_play)
+        if method == "navigate" {
+            let active = world.PluginServices.current_walk(set) is .Some(_)
+            if active { world.PluginSet.follow_navigation(mut set, at, mut out_play)? }
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: if active { "" } else { "no_mesh" }
+            })
+        }
+        if method == "phase_animation" {
+            set.run_filtered_phase(.Animation, false, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "phase_post_physics" {
+            let skip_npc = args_json == "skip_npc"
+            set.run_filtered_phase(.PostPhysics, skip_npc, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "npc_finish" {
+            let hits_json = "{}"
+            if !set.slots.is_empty() && set.slots[0u64].npc is .Some(_) {
+                let npc_changes = ""
+                let queries_j = ""
+                let pre_sensed = false
+                if (try std.json.Value.parse(args_json)) is .Ok(av) {
+                    if av.get_view("preSensed") is .Some(.Bool { value }) { pre_sensed = value }
+                    if av.get_view("npcChanges") is .Some(.Str { value }) { npc_changes = value.clone() }
+                    if av.get_view("queries") is .Some(.Str { value }) { queries_j = value.clone() }
+                }
+                if pre_sensed {
+                    let trimmed_ch = npc_changes.trim()
+                    let batch_json = if !trimmed_ch.is_empty() && trimmed_ch != "null" { trimmed_ch } else { "{}" }
+                    let has_plan = match set.slots[0u64].npc {
+                        .Some(st) => {
+                            let sv = st.view()
+                            let tv = sv.tables.view()
+                            tv.plan is .Some(_)
+                        }
+                        .None => false
+                    }
+                    if has_plan {
+                        let _ = world.PluginSet.command(
+                            mut set, "npc", "commit", batch_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+                        )?
+                    }
+                }
+                hits_json = evaluate_npc_spots_queries(set, queries_j, at, out_play)?
+            }
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: move hits_json
+            })
+        }
+        return .Err("unknown internal plugin command ${method}")
+    }
+    let at = pe_plugin_tick(tick, seed, out_play)
+    let reply = world.PluginSet.command(
+        mut set, plugin_id, method, args_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+    )?
+    .Ok(engine.WorldPluginStepOut {
+        states_json: set.states_json()
+        play: move out_play
+        extra_json: move reply
+    })
+}
+
+priv fn hook_catalog_methods(filter_bits: u64) -> Vec<world.PluginMethods> {
+    let filter = PluginFilter { bits: filter_bits }
+    let s = PeWorldPluginSet.with_filter(filter)
+    let slots: [u64; 16] = [
+        IDX_OCEAN, IDX_DESTRUCTION, IDX_ATMOSPHERE, IDX_VEGETATION, IDX_FLUIDS, IDX_VFX,
+        IDX_VEHICLES, IDX_CLOTH, IDX_NAVIGATION, IDX_NPC, IDX_CROWDS, IDX_ANIMATION, IDX_AUDIO, IDX_UI,
+        IDX_TERRAIN, IDX_CINEMA,
+    ]
+    for i in 0u64..slots.len() {
+        if filter.has(slots[i]) { s.order.push(i) }
+    }
+    world.PluginSet.methods(s)
+}
+
+priv fn hook_plugin_methods(filter_bits: u64, proj: world.Project) -> Vec<world.PluginMethods> {
+    let issues = Vec.new<world.Issue>()
+    let s = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    s.order = compute_filtered_order(s.filter, proj, mut issues)
+    world.PluginSet.methods(s)
+}
+
+priv fn hook_inspect_actor(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    actor_id: str,
+) -> Option<str> {
+    let filter = PluginFilter { bits: filter_bits }
+    if !filter.has(IDX_NPC) || !pe_npc.npc_project_is_active(proj) {
+        return .None
+    }
+    let npc_b64 = ""
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        if (try pe_plugin.PluginStateStore.from_base64_json(trimmed)) is .Ok(store) {
+            if store.get_bytes("npc") is .Some(b) {
+                npc_b64 = pe_codec.base64_encode(b.view_of())
+            }
+        }
+    }
+    pe_npc.npc_headless_inspect_actor(proj, npc_b64, actor_id)
+}
+
+priv fn hook_live_spots(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+    query_json: str,
+    run_id: str,
+    revision: str,
+) -> Result<str, str> {
+    let filter = PluginFilter { bits: filter_bits }
+    if !filter.has(IDX_NPC) {
+        return .Err("npc plugin is pruned by --plugins filter")
+    }
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+    if set.slots.is_empty() || (set.slots[0u64].npc is .None) {
+        return .Err("npc plugin is inactive for this project")
+    }
+    let at = pe_plugin_tick(tick, seed, play)
+    let rep_json = world.PluginSet.query(
+        set, "npc", "spots", query_json, at, play.terrain, play.physics, play.poses,
+    )?
+    let inner_slice: [u8] = rep_json
+    let inner_body = if inner_slice.len() >= 2u64 {
+        std.text.from_utf8_lossy(inner_slice[1u64..(inner_slice.len() - 1u64)])
+    } else { "" }
+    let rev_enc = std.json.Value.encode(std.json.Value.Str { value: revision.clone() })
+    let run_enc = std.json.Value.encode(std.json.Value.Str { value: run_id.clone() })
+    .Ok("{\"revision\":${rev_enc},\"source\":\"live\",\"run\":${run_enc},\"tick\":${tick},${inner_body}}")
+}
+
+priv fn hook_shift_all(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    seed: u32,
+    delta: [f32; 3],
+) -> Result<str, str> {
+    let terrain = proj.game.terrain_or_default()
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    if set.slots.is_empty() { return .Ok("") }
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        let store = pe_plugin.PluginStateStore.from_base64_json(trimmed) catch {
+            e => return .Err("corrupt plugin state store: ${e}")
+        }
+        set.restore_store(store)?
+    }
+    set.shift_all(delta)?
+    .Ok(set.states_json())
+}
+
+priv fn hook_snapshot_bytes(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    seed: u32,
+) -> Result<Vec<u8>, str> {
+    let terrain = proj.game.terrain_or_default()
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    if set.slots.is_empty() { return .Ok(Vec.new<u8>()) }
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        let store = pe_plugin.PluginStateStore.from_base64_json(trimmed) catch {
+            e => return .Err("corrupt plugin state store: ${e}")
+        }
+        set.restore_store(store)?
+    }
+    .Ok(set.snapshot_bytes())
+}
+
+priv fn hook_restore_bytes(
+    filter_bits: u64,
+    proj: world.Project,
+    bytes: Vec<u8>,
+    seed: u32,
+) -> Result<str, str> {
+    let terrain = proj.game.terrain_or_default()
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    if set.slots.is_empty() { return .Ok("") }
+    set.restore_bytes(bytes.view_of())?
+    .Ok(set.states_json())
+}

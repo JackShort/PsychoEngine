@@ -1,0 +1,588 @@
+/// Exports a game for the browser.
+namespace engine
+
+/// The export with the player in the folder `client_dir`.
+priv fn export_web_files(
+    p: Project,
+    req: WebExportRequest,
+    reader: Option<pe_plugin.ModelReader>,
+    client_dir: str,
+) -> Result<WebExportReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    check_distribution_rights(p)?
+    let opts = req.options
+    opts.validate()?
+    check_project_asset_sources(req.project_dir, p, reader)?
+
+    let home = discover_engine_home(req.engine_home)
+    let warnings = Vec.new<str>()
+
+    // 1. Cook real scenery, models, materials, skies from disk assets
+    let scenery = cook_project_scenery_disk(p, req.project_dir, true, reader)?
+    for i in 0u64..scenery.lacks.len() { warnings.push(scenery.lacks[i].clone()) }
+    if clusters_warning_json(p, scenery.files)? is .Some(cw) {
+        warnings.push(move cw)
+    }
+    if !scenery.is_native_target && scenery.material_layer_count > 0u64 {
+        if cooked_layers_warning(req.project_dir, p, scenery.files, reader)? is .Some(warning) {
+            warnings.push(move warning)
+        }
+    }
+    if scenery.is_native_target && !opts.active() {
+        opts.originals_only = true
+    }
+
+    // 2. Cook real WAV audio assets & budgets from disk
+    let audio = cook_project_audio_disk(p, req.project_dir)?
+
+    // 3. Cook real portable UI (`interface.pui` with CSS, JSX, real fonts & images)
+    let ui_opt = cook_project_interface_pui_disk(p, req.project_dir, .Some(home.clone()), scenery.is_native_target)?
+    let has_interface = ui_opt is .Some(_)
+    let is_planar = match ui_opt { .Some(u) => u.is_planar, .None => false }
+    let presentation_json: Option<str> = match ui_opt { .Some(u) => u.presentation_json, .None => .None }
+
+    // 4. Cook real pure-Venom scripts (`scripts/*.venom`, `scripts/manifest.json`, `orders.venom`,
+    //    and for typed `pe.Frame` games: `scripts/game_entry.venom` + compiled 0-import `scripts/game.wasm`)
+    let scripts = cook_project_scripts_disk(p, "")?
+    let has_game_wasm = scripts.game_wasm_path is .Some(_)
+
+    // 5. Assemble logical input map by moving payloads (avoiding ~70+ MiB redundant copies & O(N^2) shifts)
+    let scenery_model_count = scenery.model_count
+    let scenery_material_count = scenery.material_layer_count
+    let scenery_target_name = scenery.target_name.clone()
+    let scenery_has_coarse = scenery.has_coarse_traced
+    let inputs = move scenery.files
+    let template = pack_default_template(p)
+    let has_player_wasm = false
+    let transfer = PlayerTransfer {}
+
+    if req.include_frontend {
+        let threaded = web_threads_enabled()
+        let fe = load_target_frontend(home.clone(), client_dir, threaded, p, audio.has_graphs, audio.has_continuous_or_spatial, scenery.is_native_target)?
+        template = with_loading_page(fe.template, req.project_dir, p, mut inputs)?
+        has_player_wasm = fe.wasm_bytes > 0u64
+        if has_player_wasm && !opts.originals_only && opts.enable_brotli {
+            transfer = PlayerTransfer { home: home.clone(), client: client_dir.clone(), state: user_state_folder(home) }
+        }
+        move_map_into_if_absent(mut fe.files, mut inputs)
+    } else if !inputs.contains(NOTICES_FILENAME) {
+        let _ = inputs.insert(
+            NOTICES_FILENAME.clone(),
+            std.bytes.of_str("PsychoEngine Pure-Venom Runtime\nLicense: Project & third-party notices bundled per release.\n"),
+        )
+    }
+
+    let world_inputs = pe_codec.SortedMap.new<Vec<u8>>()
+    pack_played_world(p, "", mut world_inputs, has_interface)?
+    move_map_into_if_absent(mut world_inputs, mut inputs)
+    let credits = generate_credit_text(p)
+    if !credits.is_empty() && !inputs.contains("credits.txt") {
+        let _ = inputs.insert("credits.txt", std.bytes.of_str(credits))
+    }
+
+    move_map_into_overwrite(mut scripts.files, mut inputs)
+    move_map_into_overwrite(mut audio.files, mut inputs)
+    if move ui_opt is .Some(u) {
+        let _ = inputs.insert("interface.pui", move u.pui_bytes)
+        for li in 0u64..u.license_files.len() {
+            let (lname, lbytes) = u.license_files[li]
+            let copy = Vec.with_capacity<u8>(lbytes.len())
+            copy.push_bytes(lbytes.view_of())
+            let _ = inputs.insert(lname.clone(), move copy)
+        }
+    }
+
+    if req.include_frontend && !scenery.is_native_target && !is_planar {
+        if add_program_lists(p, client_dir, mut inputs) is .Some(why) { warnings.push(why) }
+    }
+
+    // 6. Compute deterministic build ID, BLAKE3/SHA-256 digests (once per file in parallel),
+    //    and zero-copy content deduplication statistics (`pack.rs::identity`).
+    //    Large files (>= 512 KiB, e.g. 25 MiB `player_bg.wasm`) are scheduled FIRST and have
+    //    BLAKE3 & SHA-256 split across separate worker tasks to eliminate tail straggler latency.
+    let n_inputs = inputs.len()
+    let hashes = Vec.with_capacity<InputFileHash>(n_inputs)
+    for _ in 0u64..n_inputs {
+        hashes.push(InputFileHash { b3_bytes: [0u8; 32], b3_hex: "", sha256: "" })
+    }
+    if n_inputs >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let work_idx = Vec.with_capacity<u64>(n_inputs + 8u64)
+        let work_kind = Vec.with_capacity<u8>(n_inputs + 8u64)
+        for idx in 0u64..n_inputs {
+            if inputs.val_at_view(idx) is .Some(v) && v.len() >= 524288u64 {
+                work_idx.push(idx); work_kind.push(2u8) // SHA-256 first (slower than BLAKE3)
+                work_idx.push(idx); work_kind.push(1u8) // BLAKE3 in parallel on another core
+            }
+        }
+        for idx in 0u64..n_inputs {
+            if inputs.val_at_view(idx) is .Some(v) && v.len() < 524288u64 {
+                work_idx.push(idx); work_kind.push(0u8)
+            }
+        }
+        let nw = work_idx.len()
+        let work_out = Vec.with_capacity<InputFileHash>(nw)
+        for _ in 0u64..nw {
+            work_out.push(InputFileHash { b3_bytes: [0u8; 32], b3_hex: "", sha256: "" })
+        }
+        std.sync.SimPool.par_chunks_mut<InputFileHash>(mut work_out.items.slice_mut(0u64, nw), 1u64, |wi: u64, mut slot: [InputFileHash]| {
+            let idx = work_idx[wi]
+            let kind = work_kind[wi]
+            if inputs.val_at_view(idx) is .Some(v) {
+                let raw = v.view_of()
+                if kind == 1u8 {
+                    let b3_bytes = pe_codec.digest_bytes(raw)
+                    slot[0u64].b3_bytes = b3_bytes
+                    slot[0u64].b3_hex = pe_codec.hex_encode(b3_bytes)
+                } else if kind == 2u8 {
+                    slot[0u64].sha256 = pe_codec.sha256(raw)
+                } else {
+                    let b3_bytes = pe_codec.digest_bytes(raw)
+                    slot[0u64] = InputFileHash {
+                        b3_bytes
+                        b3_hex: pe_codec.hex_encode(b3_bytes)
+                        sha256: pe_codec.sha256(raw)
+                    }
+                }
+            }
+        })
+        for wi in 0u64..nw {
+            let idx = work_idx[wi]
+            let kind = work_kind[wi]
+            if kind == 1u8 {
+                hashes[idx].b3_bytes = work_out[wi].b3_bytes
+                hashes[idx].b3_hex = std.mem.take(mut work_out[wi].b3_hex)
+            } else if kind == 2u8 {
+                hashes[idx].sha256 = std.mem.take(mut work_out[wi].sha256)
+            } else {
+                hashes[idx] = std.mem.replace(mut work_out[wi], InputFileHash { b3_bytes: [0u8; 32], b3_hex: "", sha256: "" })
+            }
+        }
+    } else {
+        for idx in 0u64..n_inputs {
+            if inputs.val_at_view(idx) is .Some(v) {
+                let raw = v.view_of()
+                let b3_bytes = pe_codec.digest_bytes(raw)
+                hashes[idx] = InputFileHash {
+                    b3_bytes
+                    b3_hex: pe_codec.hex_encode(b3_bytes)
+                    sha256: pe_codec.sha256(raw)
+                }
+            }
+        }
+    }
+
+    let seen_blobs = std.Set.new<str>()
+    let dedup_total_bytes: u64 = 0u64
+    let dedup_unique_bytes: u64 = 0u64
+    let part_names = Vec.with_capacity<str>(n_inputs)
+    let part_digests = Vec.with_capacity<[u8; 32]>(n_inputs)
+    let has_coarse = scenery_has_coarse
+    for i in 0u64..n_inputs {
+        if inputs.key_at(i) is .Some(k) && inputs.val_at_view(i) is .Some(v) {
+            let name = k.to_owned()
+            let blen = v.len()
+            dedup_total_bytes += blen
+            if !seen_blobs.contains(hashes[i].b3_hex) {
+                let _ = seen_blobs.insert(hashes[i].b3_hex.clone())
+                dedup_unique_bytes += blen
+            }
+            if !has_coarse && (name == "scenery.json" || (name.starts_with("levels/") && name.ends_with("/scenery.json"))) && scenery_has_coarse_traced(v.view_of()) {
+                has_coarse = true
+            }
+            part_names.push(name)
+            part_digests.push(hashes[i].b3_bytes)
+        }
+    }
+    let dedup_logical_count = n_inputs
+    let dedup_unique_count = seen_blobs.len()
+    let dedup_saved_bytes = if dedup_total_bytes >= dedup_unique_bytes { dedup_total_bytes - dedup_unique_bytes } else { 0u64 }
+    let build_id = compute_build_identity(template, opts.originals_only, part_names.view_of(), part_digests.view_of())
+    let parts = BuildParts { coarse: has_coarse, digests: move part_digests }
+    let app_dir = "app-${build_id}"
+
+    // 7. Check existing destination safety (`pack.rs:458-462`) and load incremental PreviousBuild
+    let prev_manifest_for_cache: Option<str> = .None
+    let prev_build: Option<PreviousBuild> = .None
+    if req.previous_dir is .Some(pdir) {
+        let pm = std.sys.Fs.read_text("${pdir}/manifest.json") catch { _ => "" }
+        if !pm.is_empty() {
+            prev_build = match PreviousBuild.from_manifest_json(pdir, pm, req.reuse_mode) {
+                .Ok(pb) => .Some(move pb)
+                .Err(_) => .None
+            }
+            prev_manifest_for_cache = .Some(move pm)
+        } else {
+            prev_build = PreviousBuild.load_dir(pdir, req.reuse_mode)?
+        }
+    }
+    let dest_fresh_empty = true
+    let dest_exists = std.sys.Fs.exists(req.output_dir) catch { _ => false }
+    if dest_exists {
+        if (try std.sys.Fs.list(req.output_dir)) is .Ok(existing) {
+            if !existing.is_empty() {
+                dest_fresh_empty = false
+                let old_text = std.sys.Fs.read_text("${req.output_dir}/manifest.json") catch {
+                    _ => return .Err(EngineFault.new("invalid_target", "target '${req.output_dir}' is not an engine export"))
+                }
+                let old_mv = parse_json_obj(old_text)?
+                if j_opt_str(old_mv, "kind") != .Some("local-webgpu") || j_opt_str(old_mv, "project") != .Some(p.game.id.clone()) {
+                    return .Err(EngineFault.new("invalid_target", "unrelated output directory '${req.output_dir}'"))
+                }
+                if (try std.sys.Fs.read("${req.output_dir}/index.html")) is .Ok(idx_bytes) {
+                    let expected_idx: Option<str> = match old_mv.get_view("entry") {
+                        .Some(ev) => j_opt_str(ev, "sha256")
+                        .None => Option.None<str>
+                    }
+                    if expected_idx != .Some(pe_codec.sha256(idx_bytes.view_of())) {
+                        return .Err(EngineFault.new("invalid_target", "index.html changed outside the build, export to a fresh path"))
+                    }
+                }
+                if prev_manifest_for_cache is .None { prev_manifest_for_cache = .Some(old_text.clone()) }
+                if prev_build is .None {
+                    if PreviousBuild.from_manifest_json(req.output_dir, old_text, req.reuse_mode) is .Ok(pb) {
+                        prev_build = .Some(move pb)
+                    }
+                }
+            }
+        }
+    } else {
+        std.sys.Fs.make_dir_all(req.output_dir) catch {
+            _ => return .Err(EngineFault.new("io_error", "failed to create output directory '${req.output_dir}'"))
+        }
+    }
+
+    let reuse = ReuseState.new(move prev_build, opts.originals_only)
+    let made_dirs = std.Set.new<str>()
+
+    // 8. Emit all immutable files under `app-<build>/`:
+    //    (a) Fast O(1) hardlink reuse (`DevImmutable`) or verified copy (`Isolated`) for unchanged files
+    //    (b) Parallel `SimPool` Gzip + SHA-256 compression for all fresh files
+    //    (c) Fast write of fresh files (+ Brotli sidecars for large startup files)
+    let entries_opt = Vec.with_capacity<Option<PackedFileEntry>>(n_inputs)
+    for _ in 0u64..n_inputs { entries_opt.push(.None) }
+    let reused_dev_keys = std.Set.new<str>()
+    let fresh_indices = Vec.new<u64>()
+    let fresh_gz_large = Vec.new<u64>()
+    let fresh_gz_small = Vec.new<u64>()
+    let fresh_br_large = Vec.new<u64>()
+    let fresh_br_small = Vec.new<u64>()
+
+    for i in 0u64..n_inputs {
+        let .Some(logical) = inputs.key_at(i) else { continue }
+        let .Some(data) = inputs.val_at_view(i) else { continue }
+        let lpath = logical.to_owned()
+        let dpath = "${app_dir}/${lpath}"
+        let startup = is_startup_bundle_file(lpath, is_planar)
+        if !opts.active() {
+            if reuse.try_install_from_disk(
+                req.output_dir, dpath, lpath, data.len(), hashes[i].sha256, startup, dest_fresh_empty, mut made_dirs,
+            ) is .Some((meta, hardlinked)) {
+                if hardlinked && req.reuse_mode == .DevImmutable {
+                    let _ = reused_dev_keys.insert(lpath.clone())
+                }
+                entries_opt[i] = .Some(PackedFileEntry {
+                    logical_path: lpath
+                    delivery_path: dpath
+                    sha256: meta.sha256
+                    blake3: hashes[i].b3_hex.clone()
+                    raw_bytes: data.len()
+                    transfer_bytes: meta.transfer_bytes
+                    gzip_sha256: move meta.gzip_sha256
+                    brotli_bytes: meta.brotli_bytes
+                    brotli_sha256: move meta.brotli_sha256
+                    brotli_direct: meta.brotli_direct
+                    brotli_only: false
+                    startup
+                    mime: mime_for_path(logical.to_owned())
+                })
+                continue
+            }
+        }
+        fresh_indices.push(i)
+        let large = match opts.max_file_bytes { .Some(limit) => data.len() > limit, .None => false }
+        let only = may_go_packed(lpath, data.len(), opts)
+        let needs_gz = !opts.originals_only && !only && !large
+        if needs_gz {
+            if data.len() >= 524288u64 { fresh_gz_large.push(i) } else { fresh_gz_small.push(i) }
+        }
+        let needs_br = !opts.originals_only && opts.enable_brotli && (only || startup && data.len() >= 32768u64)
+        if needs_br {
+            if data.len() >= 524288u64 { fresh_br_large.push(i) } else { fresh_br_small.push(i) }
+        }
+    }
+
+    // An export with limits packs files that others leave as they are. It asks the last export for each
+    // stream before it makes one.
+    // The slowest first: Brotli of large files, Gzip of large files, then everything small. One
+    // core working through the Brotli streams used to take longer than the rest of an export.
+    let slots = Vec.with_capacity<FreshSlot>(fresh_br_large.len() + fresh_gz_large.len() + fresh_gz_small.len() + fresh_br_small.len())
+    let none = std.u64.MAX
+    let gz_slot_for_input = Vec.filled<u64>(n_inputs, none)
+    let br_slot_for_input = Vec.filled<u64>(n_inputs, none)
+    for idx in fresh_br_large { br_slot_for_input[idx] = slots.len(); slots.push(FreshSlot { input_idx: idx, brotli: true }) }
+    for idx in fresh_gz_large { gz_slot_for_input[idx] = slots.len(); slots.push(FreshSlot { input_idx: idx, brotli: false }) }
+    for idx in fresh_br_small { br_slot_for_input[idx] = slots.len(); slots.push(FreshSlot { input_idx: idx, brotli: true }) }
+    for idx in fresh_gz_small { gz_slot_for_input[idx] = slots.len(); slots.push(FreshSlot { input_idx: idx, brotli: false }) }
+    let n_slots = slots.len()
+    if n_slots > 0u64 {
+        std.sync.SimPool.par_chunks_mut<FreshSlot>(mut slots.items.slice_mut(0u64, n_slots), 1u64, |_: u64, mut slot: [FreshSlot]| {
+            let idx = slot[0u64].input_idx
+            let (.Some(name), .Some(v)) = (inputs.key_at(idx), inputs.val_at_view(idx)) else { return }
+            if slot[0u64].brotli {
+                slot[0u64].stream = if reuse.lend_stream(name.to_owned(), v.len(), hashes[idx].sha256) is .Some(br) {
+                    .Some(move br)
+                } else if transfer.compress(name.to_owned(), v.view_of(), hashes[idx].sha256) is .Ok(br) {
+                    .Some(move br)
+                } else { .None }
+            } else {
+                let g = gzip_compress_bytes(v.view_of())
+                slot[0u64].gz_sha = pe_codec.sha256(g.view_of())
+                slot[0u64].stream = .Some(move g)
+            }
+        })
+    }
+
+    // The digests of the streams, and a Gzip copy after all for each file that Brotli saves too little on.
+    let packings = Vec.with_capacity<PackSlot>(fresh_indices.len())
+    for i in fresh_indices {
+        let slot = PackSlot { input_idx: i }
+        let sidx = gz_slot_for_input[i]
+        if sidx != none {
+            if std.mem.take(mut slots[sidx].stream) is .Some(g) { slot.gzip = .Some((move g, slots[sidx].gz_sha.clone())) }
+        }
+        let bidx = br_slot_for_input[i]
+        if bidx != none { slot.brotli = std.mem.take(mut slots[bidx].stream) }
+        packings.push(move slot)
+    }
+    if !packings.is_empty() {
+        std.sync.SimPool.par_chunks_mut<PackSlot>(mut packings.items.slice_mut(0u64, packings.len()), 1u64, |_: u64, mut slot: [PackSlot]| {
+            let i = slot[0u64].input_idx
+            let (.Some(name), .Some(v)) = (inputs.key_at(i), inputs.val_at_view(i)) else { return }
+            let lpath = name.to_owned()
+            slot[0u64].made = .Some(pack_file(
+                lpath, "${app_dir}/${lpath}", v.view_of(), hashes[i].sha256, hashes[i].b3_hex,
+                std.mem.take(mut slot[0u64].gzip), std.mem.take(mut slot[0u64].brotli), is_startup_bundle_file(lpath, is_planar), opts,
+            ))
+        })
+    }
+
+    for k in 0u64..packings.len() {
+        let i = packings[k].input_idx
+        let .Some(data) = inputs.val_at_view(i) else { continue }
+        let .Some(made) = std.mem.take(mut packings[k].made) else { continue }
+        let packing = (move made)?
+        let raw = data.view_of()
+        packing.each(raw, |name: str, bytes: [u8]| -> Result<(), EngineFault> {
+            write_pack_member_fast(req.output_dir, name, bytes, dest_fresh_empty, mut made_dirs)
+        })?
+        if !dest_fresh_empty { packing.drop_old(req.output_dir) }
+        entries_opt[i] = .Some(move packing.entry)
+    }
+
+    let entries = Vec.with_capacity<PackedFileEntry>(n_inputs)
+    let initial_bytes: u64 = 0u64
+    let deferred_bytes: u64 = 0u64
+    let savings: u64 = 0u64
+    let direct_savings: u64 = 0u64
+    let comp_only_count: u64 = 0u64
+    for i in 0u64..n_inputs {
+        if std.mem.take(mut entries_opt[i]) is .Some(entry) {
+            if entry.brotli_only { comp_only_count += 1u64 }
+            if entry.startup {
+                initial_bytes += entry.transfer_bytes
+                if entry.brotli_bytes is .Some(br_b) {
+                    let saved = if entry.transfer_bytes > br_b { entry.transfer_bytes - br_b } else { 0u64 }
+                    savings += saved
+                    if entry.brotli_direct { direct_savings += saved }
+                }
+            } else {
+                deferred_bytes += entry.transfer_bytes
+            }
+            entries.push(move entry)
+        }
+    }
+
+    // 9. Emit discovery documents last (`app-<build>/manifest.json`, `manifest.json`, `index.html`, `parts.b3`)
+    let html = page_for_files(pack_html_page(template, build_id, p), world_lies_whole(entries.view_of()))
+    let html_bytes = std.bytes.of_str(html)
+    let html_gz = gzip_compress_bytes(html_bytes.view_of())
+    initial_bytes += html_gz.len()
+    let html_sha = pe_codec.sha256(html_bytes.view_of())
+    let html_gz_sha = pe_codec.sha256(html_gz.view_of())
+
+    let target_name = if opts.originals_only { "native" } else { scenery_target_name }
+    let renderer_name = if is_planar { "planar" } else { "spatial" }
+    let scene_fp = pe_codec.digest_str(p.scene.to_json())
+
+    let mj = JsonOut.with_capacity(4096u64)
+    mj.push_raw("{\"kind\":\"local-webgpu\",\"schema\":1,\"wire\":")
+    mj.push_str(WIRE_FORMAT)
+    mj.push_raw(",\"build\":"); mj.push_str(build_id)
+    mj.push_raw(",\"project\":"); mj.push_str(p.game.id)
+    mj.push_raw(",\"version\":"); mj.push_str(ENGINE_VERSION)
+    mj.push_raw(",\"engine\":"); mj.push_str(ENGINE_VERSION)
+    mj.push_raw(",\"target\":"); mj.push_str(target_name)
+    mj.push_raw(",\"renderer\":"); mj.push_str(renderer_name)
+    mj.push_raw(",\"entities\":"); mj.push_u64(p.scene.entities.len())
+    mj.push_raw(",\"gameplay\":"); mj.push_str(scripts.module_digest)
+    if scripts.typed_pe {
+        mj.push_raw(",\"typedScripts\":true")
+        if scripts.game_entry_path is .Some(ep) {
+            mj.push_raw(",\"gameEntry\":"); mj.push_str(ep)
+        }
+        if scripts.game_wasm_path is .Some(wp) {
+            mj.push_raw(",\"gameWasm\":"); mj.push_str(wp)
+        }
+    }
+    mj.push_raw(",\"scene\":"); mj.push_str(scene_fp)
+    if req.debug_draw { mj.push_raw(",\"debugDraw\":true") }
+    if presentation_json is .Some(pj) {
+        mj.push_raw(",\"presentation\":"); mj.push_raw(pj)
+    }
+    if audio.audio_limits_json is .Some(al) {
+        mj.push_raw(",\"audioLimits\":"); mj.push_raw(al)
+    }
+    mj.push_raw(",\"dedup\":{\"logicalFiles\":"); mj.push_u64(dedup_logical_count)
+    mj.push_raw(",\"uniqueBlobs\":"); mj.push_u64(dedup_unique_count)
+    mj.push_raw(",\"savedBytes\":"); mj.push_u64(dedup_saved_bytes)
+    mj.push_raw("},\"entry\":{\"path\":\"index.html\",\"bytes\":"); mj.push_u64(html_bytes.len())
+    mj.push_raw(",\"transfer\":"); mj.push_u64(html_gz.len())
+    mj.push_raw(",\"gzipSha256\":"); mj.push_str(html_gz_sha)
+    mj.push_raw(",\"sha256\":"); mj.push_str(html_sha)
+    mj.push_raw(",\"type\":\"text/html; charset=utf-8\",\"startup\":true},\"files\":{")
+    for i in 0u64..entries.len() {
+        if i > 0u64 { mj.push_byte(44u8) }
+        mj.push_str(entries[i].logical_path)
+        mj.push_byte(58u8)
+        mj.push_raw(entries[i].to_json())
+    }
+    mj.push_raw("}}")
+    let manifest_json = mj.into_str()
+    let manifest_bytes = std.bytes.of_str(manifest_json)
+    let manifest_sha256 = pe_codec.sha256(manifest_bytes.view_of())
+    let manifest_gz = gzip_compress_bytes(manifest_bytes.view_of())
+    initial_bytes += manifest_gz.len()
+
+    check_file_size_limit("${app_dir}/manifest.json", manifest_bytes.len(), opts.max_file_bytes)?
+    check_file_size_limit("manifest.json.gz", manifest_gz.len(), opts.max_file_bytes)?
+    check_file_size_limit("index.html", html_bytes.len(), opts.max_file_bytes)?
+    check_file_size_limit("index.html.gz", html_gz.len(), opts.max_file_bytes)?
+
+    write_export_file_disk(req.output_dir, "${app_dir}/manifest.json", manifest_bytes.view_of())?
+    write_export_file_disk(req.output_dir, "${app_dir}/manifest.json.gz", manifest_gz.view_of())?
+    write_export_file_disk(req.output_dir, "manifest.json", manifest_bytes.view_of())?
+    write_export_file_disk(req.output_dir, "manifest.json.gz", manifest_gz.view_of())?
+    write_export_file_disk(req.output_dir, "index.html", html_bytes.view_of())?
+    write_export_file_disk(req.output_dir, "index.html.gz", html_gz.view_of())?
+    parts.write_dir(req.output_dir)?
+
+    // 10. Verify the sealed export on disk:
+    //     - Every fresh/re-encoded file, manifest, index.html, and Isolated copy gets full parallel
+    //       read-back + SHA-256 + Gzip/Brotli decompression verification.
+    //     - Immutable files genuinely hardlinked from an already-sealed DevImmutable build are
+    //       lstat-verified (raw + .gz + .br existence & exact byte lengths) without re-decompressing
+    //       25+ MiB of unchanged payloads on every incremental edit.
+    let skip_linked: Option<std.Set<str>> = if req.reuse_mode == .DevImmutable && !reused_dev_keys.is_empty() {
+        .Some(move reused_dev_keys)
+    } else {
+        .None
+    }
+    let _ = verify_web_export_dir_inner(req.output_dir, .None, true, .None, skip_linked)?
+
+    // 11. Browser Cache Storage continuity report (commit 498759fe2)
+    let cache_cont: Option<str> = match prev_manifest_for_cache {
+        .Some(pm) => match analyze_browser_cache_continuity(pm, manifest_json) {
+            .Ok(rep) => .Some(rep.to_json())
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+
+    if req.read_ahead {
+        match name_opening_files(req.output_dir, home, opts.max_file_bytes) {
+            .Ok(sha) => manifest_sha256 = sha
+            .Err(f) => warnings.push("Nothing is read ahead for the first picture. ${f.message}")
+        }
+    }
+
+    // 12. Optional deterministic PKZIP packaging
+    let zip_bytes_len: u64 = 0u64
+    let zip_sha_opt: Option<str> = .None
+    if req.zip_output is .Some(zpath) {
+        let all_files = pe_codec.SortedMap.new<Vec<u8>>()
+        collect_dir_files_recursive(req.output_dir, "", mut all_files)?
+        let zdata = write_zip_archive(all_files)
+        zip_bytes_len = zdata.len()
+        zip_sha_opt = .Some(pe_codec.sha256(zdata.view_of()))
+        if rsplit_once_byte(zpath, 47u8) is .Some((zp, _)) {
+            let _ = try std.sys.Fs.make_dir_all(zp)
+        }
+        std.sys.Fs.write(zpath, zdata) catch {
+            _ => return .Err(EngineFault.new("io_error", "failed to write zip archive '${zpath}'"))
+        }
+    }
+
+    let preferred = if initial_bytes > savings { initial_bytes - savings } else { 0u64 }
+    let direct_bytes = if initial_bytes > direct_savings { initial_bytes - direct_savings } else { 0u64 }
+
+    .Ok(WebExportReport {
+        build_id
+        project_id: p.game.id.clone()
+        output_dir: req.output_dir.clone()
+        manifest_sha256
+        file_count: entries.len() + 3u64
+        initial_gzip_bytes: initial_bytes
+        deferred_gzip_bytes: deferred_bytes
+        initial_transfer_bytes: preferred
+        initial_direct_bytes: direct_bytes
+        compressed_only_files: comp_only_count
+        cooked_models: scenery_model_count
+        cooked_materials: scenery_material_count
+        cooked_audio: audio.file_count
+        cooked_scripts: scripts.script_count
+        has_interface
+        has_player_wasm
+        has_game_wasm
+        reuse_summary_json: reuse.summary_json()
+        cache_continuity_json: move cache_cont
+        warnings: move warnings
+        zip_path: match req.zip_output { .Some(zp) => .Some(zp.clone()), .None => .None }
+        zip_bytes: zip_bytes_len
+        zip_sha256: move zip_sha_opt
+    })
+}
+
+priv fn verify_gzip_copy_disk(
+    dest: str,
+    rel: str,
+    source: [u8],
+    expected_gz_sha: Option<str>,
+    allow_missing: bool,
+    limit: Option<u64>,
+    mut verified_files: u64,
+    mut largest: u64,
+    mut omitted_gzip: u64,
+) -> Result<Option<u64>, EngineFault> needs { std.sys.Fs } {
+    let gz_rel = "${rel}.gz"
+    let gz_full = resolve_project_path(dest, gz_rel)?
+    let exists = std.sys.Fs.exists(gz_full) catch { _ => false }
+    if allow_missing && !exists {
+        omitted_gzip += 1u64
+        return .Ok(.None)
+    }
+    let zipped = std.sys.Fs.read(gz_full) catch {
+        _ => return .Err(EngineFault.new("verify_failed", "cannot verify '${gz_rel}': file missing"))
+    }
+    if expected_gz_sha is .Some(gs) {
+        if pe_codec.sha256(zipped.view_of()) != gs {
+            return .Err(EngineFault.new("verify_failed", "gzip digest mismatch: '${rel}'"))
+        }
+    }
+    let extracted = gzip_decompress_bytes(zipped.view_of(), source.len() + 64u64)?
+    if extracted.len() != source.len() || !std.slice.eq<u8>(extracted.view_of(), source) {
+        return .Err(EngineFault.new("verify_failed", "compressed digest mismatch: '${rel}'"))
+    }
+    check_file_size_limit(gz_rel, zipped.len(), limit)?
+    verified_files += 1u64
+    if zipped.len() > largest { largest = zipped.len() }
+    .Ok(.Some(zipped.len()))
+}

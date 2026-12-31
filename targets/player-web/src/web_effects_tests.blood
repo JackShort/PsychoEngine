@@ -1,0 +1,242 @@
+/// Tests of ground, scatter and particles in a page.
+namespace pe_player_web
+
+// #if pe-pcg
+// #if pe-terrain
+test "w12c5 WebEffects mounts TerrainPresentation live crater sync and PCG auto-queue with 0 leaked leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    let fx = WebEffects {}
+    // 1. Dormant WebEffects allocates 0 terrain & 0 PCG GPU resources!
+    assert !fx.terrain.has_gpu() && !fx.pcg.has_gpu() && !fx.pcg.has_pending()
+
+    // 2. Active TerrainPresentation syncs initial chunks, skips unchanged frame, syncs dirty crater chunks!
+    let spec = match try pe_terrain.terrain_preset("flat_plain") {
+        .Ok(s) => move s
+        .Err(_) => { assert false; return }
+    }
+    let t_inner = match try pe_terrain.TerrainSimState.from_spec(spec, false) {
+        .Ok(s) => move s
+        .Err(_) => { assert false; return }
+    }
+    let n_chunks = t_inner.chunks.view().len()
+    let sim = pe_terrain.SimState {
+        terrain: move t_inner
+        base_ground: std.Cow.new(world.Terrain.default())
+        authored_ids: std.Cow.new(Vec.new<str>())
+        synced_collider_revisions: std.Cow.new(Vec.filled<u64>(n_chunks, std.u64.MAX))
+        collider_sync_count: 0u64
+    }
+    let frame = pe_plugin.FrameView.default()
+    dev.begin_frame()
+    assert fx.terrain.prepare(mut dev, sim, frame) is .Ok(_)
+    assert fx.terrain.active && fx.terrain.has_gpu() && fx.terrain.last_synced_chunks == n_chunks.to_u32()
+    assert fx.terrain.prepare(mut dev, sim, frame) is .Ok(_)
+    assert fx.terrain.last_synced_chunks == 0u32
+    let crater = pe_terrain.DeformStamp.crater(0.0f32, 0.0f32, 10.0f32, 4.0f32, 1.5f32, 2.0f32, 1u16, 0.9f32)
+    assert (try sim.terrain.apply_deform_stamp(crater)) is .Ok(_)
+    assert fx.terrain.prepare(mut dev, sim, frame) is .Ok(_)
+    assert fx.terrain.last_synced_chunks >= 1u32 && fx.terrain.incremental_uploads >= 1u32
+
+    // 3. Auto-queue PCG GPU scatter from project.scene.recipes once per edit!
+    let game = world.Game.default("w12c5_web_pcg", "Web PCG")
+    let proj = world.Project.new(move game, world.SceneData.new("main"))
+    assert fx.sync_project_pcg(proj) == .Ok(0u64)
+    assert !fx.pcg.has_pending()
+    let _ = proj.scene.recipes.insert("pcg.trees", r##"{"seed":77,"bounds":[-16,-16,16,16],"gridNx":8,"gridNz":8,"density":0.8}"##)
+    assert fx.sync_project_pcg(proj) == .Ok(1u64)
+    assert fx.pcg.has_pending()
+    assert fx.pcg.prepare(mut dev) is .Ok(_)
+    assert fx.pcg.active && fx.pcg.has_gpu()
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    fx.pcg.encode(.PreCompute, mut enc)
+    let fence = dev.queue_submit(enc) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(fence)
+    let _ = dev.finish_frame()
+    assert fx.pcg.dispatched_count == 1u64
+    // Unchanged recipe digest -> 0 re-queues!
+    assert fx.sync_project_pcg(proj) == .Ok(0u64)
+
+    // 4. Clean teardown -> 0 leaked leases!
+    fx.retire_all(mut dev)
+    let f2 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f2)
+    assert dev.leases.live_count() == 0u64
+}
+// #endif pe-terrain
+// #endif pe-pcg
+
+// #if pe-pcg
+test "w12d2 WebEffects encodes PCG .PreCompute + .Opaque indirect draw with 0 leaked GPU leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    let frame_bgl = pe_render.plugin_frame_layout(mut dev) catch { _ => { assert false; return } }
+    let frame_buf = dev.create_buffer("web_pcg_frame", gpu.BufferDesc {
+        size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST),
+    }) catch { _ => { assert false; return } }
+    let dummy_bg = dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: 512u32 },
+    ]) catch { _ => { assert false; return } }
+
+    let base_leases = dev.leases.live_count()
+    let fx = WebEffects {}
+    let game = world.Game.default("w12d2_web_pcg", "W12D2 Web PCG")
+    let proj = world.Project.new(move game, world.SceneData.new("main"))
+    let _ = proj.scene.recipes.insert("geometry.scatter.rocks", r##"{"seed":55,"bounds":[-12,-12,12,12],"gridNx":6,"gridNz":6,"density":0.9}"##)
+    assert fx.sync_project_pcg(proj) == .Ok(1u64)
+    assert fx.pcg.prepare(mut dev, .Some(frame_bgl)) is .Ok(())
+    assert fx.pcg.has_gpu() && fx.pcg.has_draw_gpu()
+
+    let pctx = pe_plugin.RenderPassCtx {
+        color_view_id: 21u32, depth_view_id: 22u32, width: 128u32, height: 72u32, origin: pe_math.Vec3.zero(),
+    }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    fx.pcg.encode(.PreCompute, mut enc, .Some(pctx), .Some(dummy_bg), false)
+    fx.pcg.encode(.Opaque, mut enc, .Some(pctx), .Some(dummy_bg), false)
+    assert fx.pcg.dispatched_count == 1u64 && fx.pcg.draws_encoded == 1u64
+    assert enc.stream.compute_dispatches == 3u32 && enc.stream.draw_calls == 1u32
+    let f1 = dev.queue_submit(enc) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f1)
+
+    fx.retire_all(mut dev)
+    let f2 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f2)
+    assert dev.leases.live_count() == base_leases
+
+    let _ = dev.retire_resource(dummy_bg.lease)
+    let _ = dev.retire_resource(frame_buf.lease)
+    let _ = dev.retire_resource(frame_bgl.lease)
+    let f3 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f3)
+    assert dev.leases.live_count() == 0u64
+}
+// #endif pe-pcg
+
+// #if pe-vfx
+test "w13b5 WebEffects mounts live VfxPresentation for authored gpuSim vfx.Source with depth_view, multi-emitter .Opaque/.Translucent, and 0 leaked GPU leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    let frame_bgl = pe_render.plugin_frame_layout(mut dev) catch { _ => { assert false; return } }
+    let frame_buf = dev.create_buffer("web_vfx_frame", gpu.BufferDesc {
+        size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST),
+    }) catch { _ => { assert false; return } }
+    let dummy_bg = dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: 512u32 },
+    ]) catch { _ => { assert false; return } }
+    let color_img = dev.create_image("web_vfx_color", pe_gpu_abi.ImageDesc {
+        width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+    }) catch { _ => { assert false; return } }
+    let color_view = dev.create_image_view(color_img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_RGBA16FLOAT, dimension: pe_gpu_abi.VIEW_2D,
+    }) catch { _ => { assert false; return } }
+    let depth_img = dev.create_image("web_vfx_depth", pe_gpu_abi.ImageDesc {
+        width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+    }) catch { _ => { assert false; return } }
+    let depth_view = dev.create_image_view(depth_img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT, dimension: pe_gpu_abi.VIEW_2D, aspect: pe_gpu_abi.ASPECT_DEPTH,
+    }) catch { _ => { assert false; return } }
+
+    let base_leases = dev.leases.live_count()
+    let fx = WebEffects {}
+    // 1. Dormant WebEffects allocates 0 VFX GPU resources!
+    assert !fx.vfx.has_gpu() && !fx.vfx.active
+    let empty_plugins = WebPluginSet.new()
+    assert web_visible_vfx(empty_plugins) is .None
+    assert dev.leases.live_count() == base_leases
+
+    // 2. Author a multi-emitter GPU Niagara state (gpuSim:true sprite < 4096 + gpuSim:true 3D mesh < 4096).
+    let doc = pe_vfx.parse_json_str(r#"{"schema":1,"id":"web_multi_niagara","seed":9,"emitters":[{"id":"sparks_small","gpuSim":true,"capacity":512,"spawn":{"rate":600,"bursts":[{"time":0,"count":256}]},"shape":{"type":"sphere","radius":0.4},"init":{"life":1.5,"width":0.12,"velocity":[0,-4.0,0],"tint":[2.0,0.6,0.1,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-9.8,0]}],"render":[{"type":"sprite","blend":"add"}]},{"id":"shards_small","gpuSim":true,"capacity":256,"spawn":{"rate":200,"bursts":[{"time":0,"count":128}]},"shape":{"type":"sphere","radius":0.5},"init":{"life":1.5,"width":0.18,"velocity":[0,2.0,0],"tint":[0.8,0.7,0.6,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-9.8,0]}],"render":[{"type":"mesh","blend":"alpha"}]}]}"#) catch {
+        _ => { assert false; return }
+    }
+    let (clean_doc, gpu_mask) = pe_vfx.extract_and_strip_gpu_sim_mask(doc)
+    assert gpu_mask == 3u32
+    let compiled = pe_vfx.compile_doc(clean_doc, pe_vfx.cook_files_new()) catch {
+        _ => { assert false; return }
+    }
+    let bundle = pe_vfx.ProjectVfxBundle {
+        config: pe_vfx.VfxConfig.default()
+        compiled: move compiled
+        config_hash: [9u8; 32]
+        auto_instances: Vec.new<pe_vfx.VfxInstanceSpec>()
+        gpu_sim_mask: gpu_mask
+    }
+    let no_ids: [str; 0] = []
+    let vfx_state = pe_vfx.VfxState.from_bundle(move bundle, 9u32, no_ids)
+    assert vfx_state.runtime.particles.len() <= 2u64
+    let slots = WebPluginSlots.empty()
+    slots.vfx = .Some(std.Cow.new(pe_vfx.SimState {
+        vfx: move vfx_state
+        air_volumes: std.Cow.new(Vec.new<world.AirVolume>())
+    }))
+    let plugins = WebPluginSet.new()
+    plugins.order.push(5u64)
+    plugins.slots.push(move slots)
+
+    // 3. Extract via web_visible_vfx -> prepare -> encode (.PreCompute, .Opaque, .Translucent) -> check!
+    let .Some(sim_view) = web_visible_vfx(plugins) else { assert false; return }
+    let eye = pe_math.Vec3.new(4.0f32, 3.0f32, 5.0f32)
+    let target = pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+    let proj = pe_math.Mat4.perspective_infinite_reverse_rh(1.0f32, 128.0f32 / 72.0f32, 0.1f32)
+    let view_m = pe_math.Mat4.look_at_rh(eye, target, pe_math.Vec3.unit_y())
+    let vframe = pe_plugin.FrameView.default()
+    vframe.clip = proj.mul_mat4(view_m)
+    vframe.eye = eye
+    vframe.screen = pe_math.Vec4.new(128.0f32, 72.0f32, 128.0f32, 72.0f32)
+    vframe.dt = pe_vfx.VFX_DT
+    vframe.tick = 1u32
+    vframe.gpu_frame = 1u32
+    assert fx.vfx.prepare(mut dev, frame_bgl, sim_view, vframe, fx.vfx.last_depth_view_id) is .Ok(())
+    assert fx.vfx.has_gpu() && fx.vfx.active && fx.vfx.niagara_count() == 2u64
+
+    let sctx = pe_render.PainterStageCtx {
+        stage: .PreCompute
+        frame_layout: frame_bgl
+        frame_group: dummy_bg
+        frame_buf
+        color_image: color_img
+        color_view
+        motion_view: color_view
+        depth_view
+        width: 128u32
+        height: 72u32
+        turn: 0u64
+        pass_ctx: pe_plugin.RenderPassCtx {
+            color_view_id: color_view.id
+            depth_view_id: depth_view.id
+            width: 128u32
+            height: 72u32
+            origin: pe_math.Vec3.zero()
+        }
+        path_shown: false
+    }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    fx.encode(.PreCompute, sctx, mut enc, mut dev)
+    fx.encode(.Opaque, sctx, mut enc, mut dev)
+    fx.encode(.Translucent, sctx, mut enc, mut dev)
+    assert fx.check() is .Ok(())
+    assert fx.vfx.last_depth_view_id == depth_view.id
+    assert fx.vfx.niagara_stages[0u64].stage.active_depth_view_id == depth_view.id
+    assert fx.vfx.niagara_stages[1u64].stage.active_depth_view_id == depth_view.id
+    assert (fx.vfx.niagara_stages[0u64].stage.last_flags & pe_vfx.NIAGARA_FLAG_DEPTH_COLLIDE) != 0u32
+    assert fx.vfx.draws_encoded == 2u64
+    let f1 = dev.queue_submit(enc) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f1)
+
+    // 4. Clean teardown -> 0 leaked GPU leases!
+    fx.retire_all(mut dev)
+    assert !fx.vfx.has_gpu() && !fx.vfx.active
+    let f2 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f2)
+    assert dev.leases.live_count() == base_leases
+
+    let _ = dev.retire_resource(depth_view.lease)
+    let _ = dev.retire_resource(depth_img.lease)
+    let _ = dev.retire_resource(color_view.lease)
+    let _ = dev.retire_resource(color_img.lease)
+    let _ = dev.retire_resource(dummy_bg.lease)
+    let _ = dev.retire_resource(frame_buf.lease)
+    let _ = dev.retire_resource(frame_bgl.lease)
+    let f3 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f3)
+    assert dev.leases.live_count() == 0u64
+}
+// #endif pe-vfx

@@ -1,0 +1,732 @@
+/// Plays a route in the engine, a desktop player or a browser.
+namespace engine
+
+fn EngineService.svc_route_execute_native(
+    svc: EngineService,
+    target_rev: str,
+    p: Project,
+    route_obj: std.json.Value,
+    args: std.json.Value,
+) -> Result<std.json.Value, EngineFault> {
+    let seed_opt: Option<u32> = match route_obj.get_view("seed") {
+        .Some(sv) if !sv.is_null() => match sv.as_u64() { .Some(n) => .Some(n.to_u32()), .None => .None }
+        _ => .None
+    }
+    let route_seat = j_seat(route_obj, world.PLAYER_NONE)?
+
+    let run = svc.start_venom_project(target_rev, seed_opt)?
+    if run.template() is .Some(full_proj) {
+        hydrate_project_sdk(full_proj, mut run.state.play)
+        hydrate_project_sdk(full_proj, mut run.initial.play)
+    }
+    run.state.player = route_seat
+    run.initial.player = route_seat
+
+    let max_step_tick = 0u32
+    let step_count = 0u64
+    let items_list = if route_obj.get_view("commands") is .Some(.List { .. }) {
+        route_obj.get_view("commands")
+    } else {
+        route_obj.get_view("steps")
+    }
+    if items_list is .Some(.List { items }) {
+        step_count = items.len()
+        for i in 0u64..items.len() {
+            let cmd = svc_route_parse_command(items[i], (i + 1u64).to_u32(), route_seat, i)?
+            if cmd.tick > max_step_tick { max_step_tick = cmd.tick }
+            if run.issue(move cmd) is .Err(why) {
+                return .Err(EngineFault.new("invalid_request", "route command rejected: ${why}"))
+            }
+        }
+    }
+
+    let has_recording = match route_obj.get_view("recording") {
+        .Some(rv) => rv.is_object()
+        .None => false
+    }
+    if has_recording {
+        let .Some(rv) = route_obj.get_view("recording") else {
+            return .Err(EngineFault.new("invalid_request", "route recording must be an object"))
+        }
+        let rec_raw = std.json.encode<std.json.Value>(rv.to_owned())
+        let rec = match world.read_recording(rec_raw) {
+            .Ok(r) => r.as_written()
+            .Err(why) => return .Err(EngineFault.new("invalid_request", "invalid route recording: ${why}"))
+        }
+        step_count = rec.inputs.len()
+        if !run_has_active_behaviors(run) {
+            if run.restore(rec) is .Err(why) {
+                return .Err(EngineFault.new("sim_error", "route recording restore failed: ${why}"))
+            }
+        } else {
+            if run.reset(rec.seed, rec.seat) is .Err(why) {
+                return .Err(EngineFault.new("sim_error", "route recording reset failed: ${why}"))
+            }
+            if run.template() is .Some(full_proj) {
+                hydrate_project_sdk(full_proj, mut run.state.play)
+                hydrate_project_sdk(full_proj, mut run.initial.play)
+            }
+            for i in 0u64..rec.inputs.len() {
+                if run.enqueue(rec.inputs[i].clone_cmd()) is .Err(why) {
+                    return .Err(EngineFault.new("sim_error", "route recording input failed: ${why}"))
+                }
+            }
+            if step_venom_run_n(mut run, rec.ticks) is .Err(why) {
+                return .Err(EngineFault.new("sim_error", "route recording replay aborted: ${why}"))
+            }
+            if !run.recorded(rec) {
+                return .Err(EngineFault.new("sim_error", "route recording restore failed: recording_mismatch"))
+            }
+        }
+    } else {
+        let default_ticks = if p.game.tick_limit > 0u32 {
+            p.game.tick_limit
+        } else if max_step_tick > 0u32 {
+            max_step_tick + 10u32
+        } else {
+            60u32
+        }
+        let route_ticks = match route_obj.get_view("ticks") {
+            .Some(tv) => match tv.as_u64() {
+                .Some(n) if n > 0u64 => n.to_u32()
+                _ => default_ticks
+            }
+            .None => default_ticks
+        }
+        let ticks = tick_of(args, "ticks", route_ticks)?
+        if step_venom_run_n(mut run, ticks) is .Err(why) {
+            return .Err(EngineFault.new("sim_error", "route playback aborted: ${why}"))
+        }
+    }
+
+    .Ok(svc_route_build_report(run, target_rev, p, route_obj, step_count))
+}
+
+/// Host-enabled native route executor: compiles and steps typed `pe.Frame` games natively via
+/// `pe_script.compile_game` + `EngineCompiledSession` (matching `run.start`/`run.step` bit-for-bit),
+/// delegating legacy scripts directly to `svc_route_execute_native`.
+fn EngineService.svc_route_execute_native_host(
+    svc: EngineService,
+    target_rev: str,
+    p: Project,
+    route_obj: std.json.Value,
+    args: std.json.Value,
+) -> Result<std.json.Value, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let played = svc.played_at(target_rev)?
+    if !project_uses_compiled_pe_frame(played.reading.project) {
+        return svc.svc_route_execute_native(target_rev, p, route_obj, args)
+    }
+
+    let seed_opt: Option<u32> = match route_obj.get_view("seed") {
+        .Some(sv) if !sv.is_null() => match sv.as_u64() { .Some(n) => .Some(n.to_u32()), .None => .None }
+        _ => .None
+    }
+    let route_seat = j_seat(route_obj, world.PLAYER_NONE)?
+
+    let run = svc.start_project(target_rev, seed_opt)?
+    run.state.player = route_seat
+    run.initial.player = route_seat
+
+    let max_step_tick = 0u32
+    let step_count = 0u64
+    let items_list = if route_obj.get_view("commands") is .Some(.List { .. }) {
+        route_obj.get_view("commands")
+    } else {
+        route_obj.get_view("steps")
+    }
+    if items_list is .Some(.List { items }) {
+        step_count = items.len()
+        for i in 0u64..items.len() {
+            let cmd = svc_route_parse_command(items[i], (i + 1u64).to_u32(), route_seat, i)?
+            if cmd.tick > max_step_tick { max_step_tick = cmd.tick }
+            if run.issue(move cmd) is .Err(why) {
+                return .Err(EngineFault.new("invalid_request", "route command rejected: ${why}"))
+            }
+        }
+    }
+
+    let full_proj = match run.template() {
+        .Some(fp) => move fp
+        .None => return svc.svc_route_execute_native(target_rev, p, route_obj, args)
+    }
+    let has_recording = match route_obj.get_view("recording") {
+        .Some(rv) => rv.is_object()
+        .None => false
+    }
+
+    if has_recording {
+        let .Some(rv) = route_obj.get_view("recording") else {
+            return .Err(EngineFault.new("invalid_request", "route recording must be an object"))
+        }
+        let rec_raw = std.json.encode<std.json.Value>(rv.to_owned())
+        let rec = match world.read_recording(rec_raw) {
+            .Ok(r) => r.as_written()
+            .Err(why) => return .Err(EngineFault.new("invalid_request", "invalid route recording: ${why}"))
+        }
+        step_count = rec.inputs.len()
+        if run.reset(rec.seed, rec.seat) is .Err(why) {
+            return .Err(EngineFault.new("sim_error", "route recording reset failed: ${why}"))
+        }
+        hydrate_project_sdk(full_proj, mut run.state.play)
+        hydrate_project_sdk(full_proj, mut run.initial.play)
+        let sess = match EngineCompiledSession.open(full_proj, rec.seed, svc.plugins.world_hooks, svc.program_place()) {
+            .Ok(s) => move s
+            .Err(why) => return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+        }
+        svc_sync_compiled_initial_state(mut run, mut sess)
+        let cvec = Vec.new<EngineCompiledSession>()
+        cvec.push(move sess)
+        for i in 0u64..rec.inputs.len() {
+            if run.enqueue(rec.inputs[i].clone_cmd()) is .Err(why) {
+                cvec[0u64].close()
+                return .Err(EngineFault.new("sim_error", "route recording input failed: ${why}"))
+            }
+        }
+        let step_res = step_project_run_n_with_session(mut run, rec.ticks, svc.plugins.world_hooks, mut cvec)
+        cvec[0u64].close()
+        if step_res is .Err(why) {
+            return .Err(EngineFault.new("sim_error", "route recording replay aborted: ${why}"))
+        }
+        if !run.recorded(rec) {
+            return .Err(EngineFault.new("sim_error", "route recording restore failed: recording_mismatch"))
+        }
+    } else {
+        let default_ticks = if p.game.tick_limit > 0u32 {
+            p.game.tick_limit
+        } else if max_step_tick > 0u32 {
+            max_step_tick + 10u32
+        } else {
+            60u32
+        }
+        let route_ticks = match route_obj.get_view("ticks") {
+            .Some(tv) => match tv.as_u64() {
+                .Some(n) if n > 0u64 => n.to_u32()
+                _ => default_ticks
+            }
+            .None => default_ticks
+        }
+        let ticks = tick_of(args, "ticks", route_ticks)?
+        let sess = match EngineCompiledSession.open(full_proj, run.state.seed, svc.plugins.world_hooks, svc.program_place()) {
+            .Ok(s) => move s
+            .Err(why) => return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+        }
+        svc_sync_compiled_initial_state(mut run, mut sess)
+        let cvec = Vec.new<EngineCompiledSession>()
+        cvec.push(move sess)
+        let step_res = step_project_run_n_with_session(mut run, ticks, svc.plugins.world_hooks, mut cvec)
+        cvec[0u64].close()
+        if step_res is .Err(why) {
+            return .Err(EngineFault.new("sim_error", "route playback aborted: ${why}"))
+        }
+    }
+
+    .Ok(svc_route_build_report(run, target_rev, p, route_obj, step_count))
+}
+
+priv fn EngineService.svc_route_finalize_and_save(
+    mut svc: EngineService,
+    target_rev: str,
+    route_id: str,
+    runner_name: str,
+    key: str,
+    rhash: str,
+    mut out: std.json.Value,
+) -> Result<str, EngineFault> {
+    let report_json = std.json.encode<std.json.Value>(out)
+    let ev_meta = "{\"op\":\"route.play\",\"route\":${json_str_literal(route_id)},\"runner\":${json_str_literal(runner_name)}}"
+    if svc.retain_evidence(target_rev, "application/json", std.bytes.of_str(report_json), ev_meta) is .Ok(desc) {
+        set_member(mut out, "evidence", text_value(desc.id))
+    }
+    let encoded = std.json.encode<std.json.Value>(out)
+    encoded = svc.store.commit_receipt(svc.actor, "route.play", key, rhash, encoded)?
+    .Ok(encoded)
+}
+
+/// `route.play`: replays a named or inline QA route on a fresh headless run with hydrated Pure-Venom
+/// SDK behaviors and standalone rules scripts, validates `expect` assertions, and retains evidence.
+fn EngineService.svc_dispatch_route_play(
+    mut svc: EngineService,
+    selected_rev: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let op = "route.play"
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    let runner_name = svc_route_validate_runner(args)?
+    if runner_name != "native" {
+        return .Err(EngineFault.new(
+            "host_required",
+            "route.play with runner '${runner_name}' requires a host service with filesystem and process access",
+        ))
+    }
+
+    let target_rev = svc_route_resolve_revision(svc, selected_rev, args)
+    let p = svc.store.read_revision(target_rev)?
+    let route_obj = svc_route_prepare(p, args)?
+    let out = svc.svc_route_execute_native(target_rev, p, route_obj, args)?
+    if j_opt_str(args, "build") is .Some(bid) && !bid.is_empty() {
+        set_member(mut out, "build", text_value(bid))
+    }
+    let route_id = j_opt_str(route_obj, "id") ?? "inline"
+    svc.svc_route_finalize_and_save(target_rev, route_id, runner_name, key, rhash, mut out)
+}
+
+priv fn svc_route_is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is std.sys.FileKind.File
+}
+
+fn svc_route_locate_sealed_build(root: str, build_id: str) -> Result<(str, str), EngineFault> needs { std.sys.Fs } {
+    if root.is_empty() {
+        return .Err(EngineFault.new("no_folder", "route.play with desktop or browser runner requires a project folder with a sealed build"))
+    }
+    let bid = check_id(build_id)?
+    let bdir = "${root}/.engine/builds/${bid}"
+    let mpath = "${bdir}/manifest.json"
+    let mbytes = std.sys.Fs.read(mpath) catch {
+        _ => return .Err(EngineFault.new("build_not_found", "sealed build '${bid}' not found at '${mpath}'; run build.create first"))
+    }
+    let mtxt = std.text.from_utf8_lossy(mbytes.view_of())
+    let mv = parse_json_obj(mtxt)?
+    if j_opt_str(mv, "build") != .Some(bid.clone()) {
+        return .Err(EngineFault.new("seal_mismatch", "manifest in '${bdir}' does not match build '${bid}'"))
+    }
+    let seal = pe_codec.sha256(mbytes.view_of())
+    .Ok((bdir, seal))
+}
+
+priv fn svc_route_find_desktop_player(engine_home: str, root: str) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ENGINE_NATIVE_PLAYER") is .Some(env_p) {
+        let trimmed = env_p.trim()
+        if !trimmed.is_empty() {
+            if svc_route_is_file(trimmed) { return .Ok(trimmed) }
+            return .Err(EngineFault.new("missing_player", "cannot find desktop player in ENGINE_NATIVE_PLAYER '${trimmed}'"))
+        }
+    }
+    let target = DesktopTarget.host()
+    let fname = target.player_filename()
+    let cands: [str; 5] = [
+        "${target.player_folder(engine_home)}/${fname}",
+        "${engine_home}/target/native/${fname}",
+        "target/native/${fname}",
+        "${engine_home}/target/native/authoring/${fname}",
+        "target/native/authoring/${fname}",
+    ]
+    for i in 0u64..5u64 {
+        if !cands[i].starts_with("/target/") && svc_route_is_file(cands[i]) {
+            return .Ok(cands[i].clone())
+        }
+    }
+    if discover_native_player_bin(engine_home) is .Some(p) { return .Ok(p) }
+    if discover_native_player_bin(root) is .Some(p) { return .Ok(p) }
+    .Err(EngineFault.new("missing_player", "the desktop runner needs the native player, run scripts/native.sh"))
+}
+
+priv fn svc_route_find_measure_mjs(engine_home: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if !engine_home.is_empty() {
+        let p1 = "${engine_home}/tests/runtime/measure.mjs"
+        if svc_route_is_file(p1) { return .Some((p1, engine_home.clone())) }
+    }
+    let p2 = "tests/runtime/measure.mjs"
+    if svc_route_is_file(p2) { return .Some((p2, ".")) }
+    .None
+}
+
+priv fn svc_route_harness_fault(log: str) -> str {
+    let raw_lines = log.split("\n")
+    let lines = Vec.new<str>()
+    for i in 0u64..raw_lines.len() {
+        let t = raw_lines[i].trim()
+        if !t.is_empty() { lines.push(t) }
+    }
+    if lines.is_empty() { return "it gave no message" }
+    let err_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if lines[i].contains("Error:") {
+            err_idx = .Some(i)
+            break
+        }
+    }
+    let msg = match err_idx {
+        .Some(start) => {
+            let picked = Vec.new<str>()
+            let i = start
+            while i < lines.len() && picked.len() < 4u64 {
+                if lines[i].starts_with("at ") { break }
+                picked.push(lines[i].clone())
+                i += 1u64
+            }
+            std.text.join(picked, " ")
+        }
+        .None => lines[lines.len() - 1u64].clone()
+    }
+    let lim = std.text.floor_char_boundary(msg, 600u64)
+    msg[0u64..lim].clone()
+}
+
+/// The silence of a player or a browser that plays a route or measures.
+priv const ROUTE_SILENCE_NS: u64 = 180_000_000_000u64
+
+priv fn svc_route_run_desktop(
+    root: str,
+    engine_home: str,
+    build_dir: str,
+    seal: str,
+    token: str,
+    route_obj: std.json.Value,
+) -> Result<std.json.Value, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let player_bin = svc_route_find_desktop_player(engine_home, root)?
+    let work_dir = "${root}/.engine/work/route-${token}"
+    if (try std.sys.Fs.make_dir_all(work_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating desktop route work directory '${work_dir}'"))
+    }
+    let route_path = "${work_dir}/route.json"
+    let report_path = "${work_dir}/report.json"
+    let route_bytes = std.bytes.of_str(std.json.encode<std.json.Value>(route_obj))
+    if (try std.sys.Fs.write(route_path, route_bytes)).is_err() {
+        let _ = try std.sys.Fs.remove_tree(work_dir)
+        return .Err(EngineFault.new("io_error", "failed writing '${route_path}'"))
+    }
+
+    let cmd = std.sys.command(player_bin)
+    std.sys.arg(mut cmd, build_dir)
+    std.sys.arg(mut cmd, "--route")
+    std.sys.arg(mut cmd, route_path)
+    std.sys.arg(mut cmd, "--report")
+    std.sys.arg(mut cmd, report_path)
+
+    let out_res = match run_worker(cmd, PreviewWorkerPatience.once(ROUTE_SILENCE_NS)) {
+        .Ok(out) => move out
+        .Err(lost) => {
+            let _ = try std.sys.Fs.remove_tree(work_dir)
+            return .Err(match lost {
+                .NotStarted => EngineFault.new("missing_player", "the desktop runner needs the native player, run scripts/native.sh")
+                .Ended { fault } => EngineFault.new("route_timeout", "The desktop player was ended while it played the route. ${fault.message}")
+            })
+        }
+    }
+    match out_res.status {
+        std.sys.Exit.Code { code: 0u8 } => {}
+        _ => {
+            let err_txt = out_res.stderr.trim()
+            let _ = try std.sys.Fs.remove_tree(work_dir)
+            let suffix = if err_txt.is_empty() { "" } else { ": ${svc_route_harness_fault(err_txt)}" }
+            let fault = EngineFault.new("route_failed", "the desktop player could not play the route${suffix}")
+            return .Err(failed_player(player_bin, said_player_sources(out_res.stdout), fault))
+        }
+    }
+    if other_player(player_bin, said_player_sources(out_res.stdout)) is .Some(fault) {
+        let _ = try std.sys.Fs.remove_tree(work_dir)
+        return .Err(fault)
+    }
+    let report_raw = std.sys.Fs.read_text(report_path) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove_tree(work_dir)
+            return .Err(EngineFault.new("route_failed", "the desktop player did not write report.json"))
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(work_dir)
+    let out = parse_json_obj(report_raw)?
+    let verdict = j_opt_str(out, "verdict") ?? ""
+    if verdict != "pass" && verdict != "fail" {
+        return .Err(EngineFault.new("route_failed", "invalid desktop report (verdict='${verdict}')"))
+    }
+    set_member(mut out, "seal", text_value(seal))
+    .Ok(move out)
+}
+
+priv fn svc_route_run_browser(
+    root: str,
+    engine_home: str,
+    build_dir: str,
+    seal: str,
+    token: str,
+    clean_args: std.json.Value,
+    route_obj: std.json.Value,
+) -> Result<std.json.Value, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let work_dir = "${root}/.engine/work/route-${check_id(token)?}"
+    defer { let _ = try std.sys.Fs.remove_tree(work_dir) }
+    let route_with_text = route_obj.clone()
+    if route_obj.get_view("recording") is .Some(rv) && rv.is_object() {
+        let raw_rec = std.json.encode<std.json.Value>(rv.to_owned())
+        let rec_txt = match world.read_recording(raw_rec) {
+            .Ok(r) => r.as_written().text()
+            .Err(_) => raw_rec
+        }
+        set_member(mut route_with_text, "recordingText", text_value(rec_txt))
+    }
+    let input_obj = empty_object()
+    set_member(mut input_obj, "operation", text_value("route.play"))
+    set_member(mut input_obj, "args", clean_args.clone())
+    set_member(mut input_obj, "route", move route_with_text)
+    run_browser_harness(engine_home, build_dir, seal, work_dir, input_obj)
+}
+
+/// The same pinned player runs routes, image captures, visibility and performance probes.
+/// The caller retains any output files before releasing its private work folder.
+fn run_browser_harness(
+    engine_home: str, build_dir: str, seal: str, work_dir: str, input_obj: std.json.Value,
+) -> Result<std.json.Value, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if outdated_build(build_dir) is .Some(fault) { return .Err(fault) }
+    let .Some((measure_mjs, measure_cwd)) = svc_route_find_measure_mjs(engine_home) else {
+        return .Err(EngineFault.new(
+            "browser_unavailable",
+            "tests/runtime/measure.mjs is missing, so nothing can be measured in the browser. It comes with a released engine and with a full checkout.",
+        ))
+    }
+    let rt_opt: Option<BrowserPreviewRuntime> = match discover_browser_preview_runtime(engine_home) {
+        .Some(rt) => .Some(move rt)
+        .None => discover_browser_preview_runtime("")
+    }
+    let .Some(rt) = rt_opt else {
+        return .Err(EngineFault.new(
+            "browser_unavailable",
+            "No browser to measure with. Browser diagnostics require Node.js, Playwright, and Chromium.",
+        ))
+    }
+
+    if (try std.sys.Fs.make_dir_all(work_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating browser route work directory '${work_dir}'"))
+    }
+    let input_json = std.json.encode<std.json.Value>(input_obj)
+
+    let cmd = std.sys.command(rt.node_bin)
+    std.sys.arg(mut cmd, measure_mjs)
+    std.sys.arg(mut cmd, build_dir)
+    std.sys.arg(mut cmd, work_dir)
+    std.sys.in_dir(mut cmd, measure_cwd)
+    cmd.env = .Some(rt.child_env.clone())
+    let seconds = j_opt_u64(picture_field(input_obj, "args"), "seconds", 0u64)?
+    // It may do nothing but measure for that long
+    let patience = PreviewWorkerPatience.once(ROUTE_SILENCE_NS)
+    patience.stall_ns += std.num.min(seconds, 4294967295u64) * 1_000_000_000u64
+    let out_res = match run_worker(cmd, patience, input_json) {
+        .Ok(out) => move out
+        .Err(.NotStarted) => return .Err(EngineFault.new("browser_unavailable", "browser diagnostics require Node.js and Playwright"))
+        .Err(.Ended { fault }) => return .Err(EngineFault.new("route_timeout", "The browser was ended while it measured. ${fault.message}"))
+    }
+
+    let report_path = "${work_dir}/report.json"
+    let has_report = svc_route_is_file(report_path)
+    if !has_report {
+        let err_txt = out_res.stderr.trim()
+        return .Err(EngineFault.new("route_failed", "The browser harness stopped: ${svc_route_harness_fault(err_txt)}"))
+    }
+    let report_raw = std.sys.Fs.read_text(report_path) catch {
+        _ => {
+            return .Err(EngineFault.new("route_failed", "failed reading browser route report.json"))
+        }
+    }
+    let out = parse_json_obj(report_raw)?
+    let verdict = j_opt_str(out, "verdict") ?? ""
+    if verdict != "pass" && verdict != "fail" && verdict != "unavailable" && verdict != "error" {
+        return .Err(EngineFault.new("route_failed", "invalid browser report (verdict='${verdict}')"))
+    }
+    set_member(mut out, "seal", text_value(seal))
+    .Ok(move out)
+}
+
+
+fn svc_route_clean_args(args: std.json.Value) -> std.json.Value {
+    let clean = empty_object()
+    if args is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let k = keys[i]
+            if k == "session" || k == "requestKey" { continue }
+            set_member(mut clean, k.clone(), values[i].clone())
+        }
+    }
+    clean
+}
+
+/// Host helper called by `Errands.Folder` (`engine.route_host`) or `route_play_with_host` to execute
+/// a desktop or browser route on a sealed build and return its raw JSON report.
+pub fn execute_route_host_errand(
+    root: str,
+    runner: str,
+    req_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let req = parse_json_obj(req_json)?
+    let build_id = j_req_str(req, "build")?
+    let token = j_opt_str(req, "token") ?? "probe"
+    let engine_home = match j_opt_str(req, "engineHome") {
+        .Some(h) if !h.is_empty() => h
+        _ => discover_engine_home(.None)
+    }
+    let .Some(route_v) = req.get_view("route") else {
+        return .Err(EngineFault.new("invalid_request", "route host errand missing route"))
+    }
+    let clean_args = match req.get_view("args") {
+        .Some(av) if av.is_object() => av.to_owned()
+        _ => empty_object()
+    }
+    let (build_dir, seal) = svc_route_locate_sealed_build(root, build_id)?
+    let out = if runner == "desktop" {
+        svc_route_run_desktop(root, engine_home, build_dir, seal, token, route_v.to_owned())?
+    } else if runner == "browser" {
+        svc_route_run_browser(root, engine_home, build_dir, seal, token, clean_args, route_v.to_owned())?
+    } else {
+        return .Err(EngineFault.new("invalid_request", "runner must be native, browser or desktop"))
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// Host-enabled `route.play` supporting `"native"`, `"desktop"`, and `"browser"` runners with
+/// 1:1 `origin/main` cross-runner `native.{status,receipts,recording}` parity assertions.
+pub fn EngineService.route_play_with_host(
+    mut svc: EngineService,
+    engine_home: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let op = "route.play"
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    let runner_name = svc_route_validate_runner(args)?
+    let selected_rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let target_rev = svc_route_resolve_revision(svc, selected_rev, args)
+    let p = svc.store.read_revision(target_rev)?
+    let route_obj = svc_route_prepare(p, args)?
+    let route_id = j_opt_str(route_obj, "id") ?? "inline"
+
+    let native_out = svc.svc_route_execute_native(target_rev, p, route_obj, args)?
+    if runner_name == "native" {
+        if j_opt_str(args, "build") is .Some(bid) && !bid.is_empty() {
+            set_member(mut native_out, "build", text_value(bid))
+        }
+        return svc.svc_route_finalize_and_save(target_rev, route_id, runner_name, key, rhash, mut native_out)
+    }
+
+    let build_id = j_req_str(args, "build")?
+    let root = svc.project_root_dir()
+    let (build_dir, seal) = svc_route_locate_sealed_build(root, build_id)?
+    let token = svc.store.mint_token("probe")
+    let clean_args = svc_route_clean_args(args)
+    let raw_out = if runner_name == "desktop" {
+        svc_route_run_desktop(root, engine_home, build_dir, seal, token, route_obj)?
+    } else {
+        svc_route_run_browser(root, engine_home, build_dir, seal, token, clean_args, route_obj)?
+    }
+    let checked = route_apply_parity_checks(native_out, move raw_out, route_obj)
+    set_member(mut checked, "operation", text_value(op))
+    set_member(mut checked, "revision", text_value(target_rev))
+    set_member(mut checked, "build", text_value(build_id))
+    set_member(mut checked, "runner", text_value(runner_name))
+    set_member(mut checked, "request", move clean_args)
+    svc.svc_route_finalize_and_save(target_rev, route_id, runner_name, key, rhash, mut checked)
+}
+
+/// Host-enabled `route.play` supporting real compiled native `pe.Frame` `GameLibrary` execution
+/// across `"native"`, `"desktop"`, and `"browser"` runners with cross-runner parity assertions.
+pub fn EngineService.route_play_compiled_with_host(
+    mut svc: EngineService,
+    engine_home: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let op = "route.play"
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    let runner_name = svc_route_validate_runner(args)?
+    let selected_rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let target_rev = svc_route_resolve_revision(svc, selected_rev, args)
+    let p = svc.store.read_revision(target_rev)?
+    let route_obj = svc_route_prepare(p, args)?
+    let route_id = j_opt_str(route_obj, "id") ?? "inline"
+
+    let native_out = svc.svc_route_execute_native_host(target_rev, p, route_obj, args)?
+    if runner_name == "native" {
+        if j_opt_str(args, "build") is .Some(bid) && !bid.is_empty() {
+            set_member(mut native_out, "build", text_value(bid))
+        }
+        return svc.svc_route_finalize_and_save(target_rev, route_id, runner_name, key, rhash, mut native_out)
+    }
+
+    let build_id = j_req_str(args, "build")?
+    let root = svc.project_root_dir()
+    let (build_dir, seal) = svc_route_locate_sealed_build(root, build_id)?
+    let token = svc.store.mint_token("probe")
+    let clean_args = svc_route_clean_args(args)
+    let raw_out = if runner_name == "desktop" {
+        svc_route_run_desktop(root, engine_home, build_dir, seal, token, route_obj)?
+    } else {
+        svc_route_run_browser(root, engine_home, build_dir, seal, token, clean_args, route_obj)?
+    }
+    let checked = route_apply_parity_checks(native_out, move raw_out, route_obj)
+    set_member(mut checked, "operation", text_value(op))
+    set_member(mut checked, "revision", text_value(target_rev))
+    set_member(mut checked, "build", text_value(build_id))
+    set_member(mut checked, "runner", text_value(runner_name))
+    set_member(mut checked, "request", move clean_args)
+    svc.svc_route_finalize_and_save(target_rev, route_id, runner_name, key, rhash, mut checked)
+}
+
+/// `Errands`-dispatched `route.play` supporting `"native"`, `"desktop"`, and `"browser"` runners
+/// through `EngineService.run` (zero plugin dependencies, clean `Errands` boundary).
+pub fn EngineService.route_play_with_errands(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { Errands } {
+    let op = "route.play"
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    let runner_name = svc_route_validate_runner(args)?
+    let selected_rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let target_rev = svc_route_resolve_revision(svc, selected_rev, args)
+    let p = svc.store.read_revision(target_rev)?
+    let route_obj = svc_route_prepare(p, args)?
+    let route_id = j_opt_str(route_obj, "id") ?? "inline"
+
+    let native_out = svc.svc_route_execute_native(target_rev, p, route_obj, args)?
+    if runner_name == "native" {
+        if j_opt_str(args, "build") is .Some(bid) && !bid.is_empty() {
+            set_member(mut native_out, "build", text_value(bid))
+        }
+        return svc.svc_route_finalize_and_save(target_rev, route_id, runner_name, key, rhash, mut native_out)
+    }
+
+    let build_id = j_req_str(args, "build")?
+    let root = svc.project_root_dir()
+    let token = svc.store.mint_token("probe")
+    let clean_args = svc_route_clean_args(args)
+    let req_obj = empty_object()
+    set_member(mut req_obj, "build", text_value(build_id))
+    set_member(mut req_obj, "token", text_value(token))
+    set_member(mut req_obj, "route", route_obj.clone())
+    set_member(mut req_obj, "args", clean_args.clone())
+    let req_json = std.json.encode<std.json.Value>(req_obj)
+
+    let ans = Errands.run(root, pe_plugin.Ask.Script {
+        library: "engine.route_host"
+        source: runner_name.clone()
+        input: req_json
+    })
+    let report_json = match ans {
+        .Text { text } => text
+        .Refused { code, message, details } => return .Err(EngineFault.with_detail(code, message, details))
+        _ => return .Err(EngineFault.new("host_required", "this host cannot run route.play with runner '${runner_name}'"))
+    }
+    let raw_out = parse_json_obj(report_json)?
+    let checked = route_apply_parity_checks(native_out, move raw_out, route_obj)
+    set_member(mut checked, "operation", text_value(op))
+    set_member(mut checked, "revision", text_value(target_rev))
+    set_member(mut checked, "build", text_value(build_id))
+    set_member(mut checked, "runner", text_value(runner_name))
+    set_member(mut checked, "request", move clean_args)
+    svc.svc_route_finalize_and_save(target_rev, route_id, runner_name, key, rhash, mut checked)
+}

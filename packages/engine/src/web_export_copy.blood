@@ -1,0 +1,299 @@
+/// Copies a web export, marks it and answers the operation.
+namespace engine
+
+priv struct CopySlot { made: Option<Result<(str, bool), EngineFault>> = .None }
+
+/// Copies one file of an export, and packs it anew where the options ask for that. Gives its row for
+/// the manifest and whether only its Brotli stream lies on the host.
+priv fn copy_export_file(
+    src_dir: str, dest_dir: str, lpath: str, item: std.json.Value, options: ExportOptions,
+) -> Result<(str, bool), EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let dpath = j_req_str(item, "path")?
+    let raw_len = j_opt_u64(item, "bytes", 0u64)?
+    let sha = j_req_str(item, "sha256")?
+    let piece = piece_in(item, raw_len)?
+    let gz_sha = j_opt_str(item, "gzipSha256")
+    let gz_len = if gz_sha is .Some(_) { j_opt_u64(item, "transfer", 0u64)? } else { 0u64 }
+    let (br_len, br_piece, only, direct) = match item.get_view("brotli") {
+        .Some(bv) => {
+            let n = j_opt_u64(bv, "bytes", 0u64)?
+            (n, piece_in(bv, n)?, j_opt_u64(bv, "only", 0u64)? == 1u64, j_opt_u64(bv, "direct", 0u64)? == 1u64)
+        }
+        .None => (0u64, 0u64, false, false)
+    }
+    let largest = |bytes: u64, piece: u64| -> u64 { if piece == 0u64 { bytes } else { std.num.min(bytes, piece) } }
+    let most = std.num.max(std.num.max(if only { 0u64 } else { largest(raw_len, piece) }, largest(br_len, br_piece)), gz_len)
+    let too_large = match options.max_file_bytes { .Some(limit) => most > limit, .None => false }
+    // What lies there in pieces has been tried before.
+    let pack = !only && piece == 0u64 && may_go_packed(lpath, raw_len, options)
+
+    if !too_large && !pack {
+        let names = Vec.new<str>()
+        if !only { for i in 0u64..stream_files(raw_len, piece) { names.push(stream_file(dpath, piece, i)) } }
+        if gz_len > 0u64 { names.push("${dpath}.gz") }
+        if br_len > 0u64 { for i in 0u64..stream_files(br_len, br_piece) { names.push(stream_file("${dpath}.br", br_piece, i)) } }
+        for name in names {
+            let bytes = read_stream(src_dir, name, 0u64, 0u64)?
+            write_pack_member_disk(dest_dir, name, bytes.view_of())?
+        }
+        drop_old_copies(
+            dest_dir, dpath, raw_len, if only { .None } else { .Some(piece) }, gz_len > 0u64,
+            br_len, if br_len > 0u64 { .Some(br_piece) } else { .None },
+        )
+        return .Ok((std.json.encode<std.json.Value>(item), only))
+    }
+
+    let raw = read_logical_export_file(src_dir, dpath, .Some(item.clone()))?
+    if pe_codec.sha256(raw.view_of()) != sha {
+        return .Err(EngineFault.new("verify_failed", "digest mismatch: '${dpath}'"))
+    }
+    let gzip: Option<(Vec<u8>, str)> = match gz_sha {
+        .Some(seal) => .Some((read_stream(src_dir, "${dpath}.gz", gz_len, 0u64)?, seal.clone()))
+        .None => .None
+    }
+    let brotli: Option<Vec<u8>> = if direct { .Some(read_stream(src_dir, "${dpath}.br", br_len, br_piece)?) } else { .None }
+    let b3 = pe_codec.digest(raw.view_of())
+    let packing = pack_file(
+        lpath, dpath, raw.view_of(), sha, b3, move gzip, move brotli, j_opt_bool(item, "startup", false), options,
+    )?
+    packing.each(raw.view_of(), |name: str, bytes: [u8]| -> Result<(), EngineFault> {
+        write_pack_member_disk(dest_dir, name, bytes)
+    })?
+    packing.drop_old(dest_dir)
+    .Ok((packing.entry.to_json(), packing.entry.brotli_only))
+}
+
+/// Copies a sealed web export from `src_dir` into `dest_dir`, applying `ExportOptions`
+/// (`compressed_only` and/or `max_file_bytes` automatic `.br`-only fallback) and verifying the
+/// resulting export (`pack.rs::copy_export_with_options` 1:1).
+pub fn copy_web_export_dir(
+    src_dir: str,
+    dest_dir: str,
+    options: ExportOptions,
+) -> Result<(WebVerifyReport, u64), EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    options.validate()?
+    let m_txt = std.sys.Fs.read_text("${src_dir}/manifest.json") catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot read '${src_dir}/manifest.json'"))
+    }
+    let mv = parse_json_obj(m_txt)?
+    if j_opt_str(mv, "kind") != .Some("local-webgpu") {
+        return .Err(EngineFault.new("verify_failed", "unrecognized export"))
+    }
+    if j_opt_str(mv, "target") == .Some("native") {
+        return .Err(EngineFault.new(
+            "invalid_request",
+            "build targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"",
+        ))
+    }
+    let build = j_req_str(mv, "build")?
+    let folder = "app-${build}"
+    std.sys.Fs.make_dir_all(dest_dir) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot create '${dest_dir}'"))
+    }
+
+    let updated_files = pe_codec.SortedMap.new<str>()
+    let comp_only_count: u64 = 0u64
+    let world_whole = true
+
+    match mv.get_view("files") {
+        .Some(.Object { keys, values }) => {
+            let slots = Vec.with_capacity<CopySlot>(keys.len())
+            for _ in 0u64..keys.len() { slots.push(CopySlot {}) }
+            if keys.len() > 0u64 {
+                std.sync.SimPool.par_chunks_mut<CopySlot>(mut slots.items.slice_mut(0u64, slots.len()), 1u64, |i: u64, mut slot: [CopySlot]| {
+                    slot[0u64].made = .Some(copy_export_file(src_dir, dest_dir, keys[i], values[i], options))
+                })
+            }
+            for i in 0u64..keys.len() {
+                let .Some(made) = std.mem.take(mut slots[i].made) else { continue }
+                let (row, only) = (move made)?
+                if only { comp_only_count += 1u64 }
+                if keys[i] == "world.json" && (only || row.contains("\"piece\":")) { world_whole = false }
+                let _ = updated_files.insert(keys[i].clone(), move row)
+            }
+        }
+        _ => return .Err(EngineFault.new("verify_failed", "missing asset list"))
+    }
+
+    // Copy entry index.html + index.html.gz
+    let idx_bytes = std.sys.Fs.read("${src_dir}/index.html") catch {
+        _ => return .Err(EngineFault.new("io_error", "missing index.html"))
+    }
+    let page = page_for_files(std.text.from_utf8_lossy(idx_bytes.view_of()), world_whole)
+    let marked = page.len() != idx_bytes.len()
+    if marked { idx_bytes = std.bytes.of_str(page) }
+    check_file_size_limit("index.html", idx_bytes.len(), options.max_file_bytes)?
+    write_export_file_disk(dest_dir, "index.html", idx_bytes.view_of())?
+    let kept_gz: Option<Vec<u8>> = if marked { .None } else { try std.sys.Fs.read("${src_dir}/index.html.gz") }
+    let idx_gz = match move kept_gz { .Some(there) => move there, .None => gzip_compress_bytes(idx_bytes.view_of()) }
+    check_file_size_limit("index.html.gz", idx_gz.len(), options.max_file_bytes)?
+    write_export_file_disk(dest_dir, "index.html.gz", idx_gz.view_of())?
+
+    // Rewrite both manifests with updated files map
+    let mj = JsonOut.with_capacity(m_txt.len() + 256u64)
+    mj.push_byte(123u8)
+    let first_k = true
+    if mv is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "files" { continue }
+            if !first_k { mj.push_byte(44u8) }
+            first_k = false
+            mj.push_str(keys[i])
+            mj.push_byte(58u8)
+            if marked && keys[i] == "entry" {
+                let entry = values[i].clone()
+                set_member(mut entry, "bytes", count_value(idx_bytes.len()))
+                set_member(mut entry, "transfer", count_value(idx_gz.len()))
+                set_member(mut entry, "gzipSha256", text_value(pe_codec.sha256(idx_gz.view_of())))
+                set_member(mut entry, "sha256", text_value(pe_codec.sha256(idx_bytes.view_of())))
+                mj.push_raw(std.json.encode<std.json.Value>(entry))
+                continue
+            }
+            mj.push_raw(std.json.encode<std.json.Value>(values[i]))
+        }
+    }
+    if !first_k { mj.push_byte(44u8) }
+    mj.push_raw("\"files\":{")
+    for i in 0u64..updated_files.len() {
+        if i > 0u64 { mj.push_byte(44u8) }
+        if updated_files.key_at(i) is .Some(uk) && updated_files.val_at_view(i) is .Some(uv) {
+            mj.push_str(uk.to_owned())
+            mj.push_byte(58u8)
+            mj.push_raw(uv.to_owned())
+        }
+    }
+    mj.push_raw("}}")
+    let out_manifest = std.bytes.of_str(mj.into_str())
+    let out_gz = gzip_compress_bytes(out_manifest.view_of())
+    check_file_size_limit("manifest.json", out_manifest.len(), options.max_file_bytes)?
+    check_file_size_limit("manifest.json.gz", out_gz.len(), options.max_file_bytes)?
+    write_export_file_disk(dest_dir, "${folder}/manifest.json", out_manifest.view_of())?
+    write_export_file_disk(dest_dir, "${folder}/manifest.json.gz", out_gz.view_of())?
+    write_export_file_disk(dest_dir, "manifest.json", out_manifest.view_of())?
+    write_export_file_disk(dest_dir, "manifest.json.gz", out_gz.view_of())?
+
+    let proof = verify_web_export_dir(dest_dir, .None, true, .None)?
+    .Ok((move proof, comp_only_count))
+}
+
+/// Marks a finished web export so its player enables the debug draw pass (`pack.rs::mark_debug_draw`).
+pub fn mark_debug_draw_dir(dir: str, max_file_bytes: Option<u64>) -> Result<WebVerifyReport, EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } { mark_export_dir(dir, "debugDraw", "true", max_file_bytes) }
+
+/// Sets one field of the manifest of a finished web export.
+/// Only the two manifest copies (and their `.gz` sidecars) change; game files and build ID stay identical.
+fn mark_export_dir(dir: str, key: str, value: str, max_file_bytes: Option<u64>) -> Result<WebVerifyReport, EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let m_txt = std.sys.Fs.read_text("${dir}/manifest.json") catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot read '${dir}/manifest.json'"))
+    }
+    let mv = parse_json_obj(m_txt)?
+    if j_opt_str(mv, "kind") != .Some("local-webgpu") {
+        return .Err(EngineFault.new("verify_failed", "unrecognized export"))
+    }
+    let build = j_req_str(mv, "build")?
+    let folder = "app-${build}"
+    let mj = JsonOut.with_capacity(m_txt.len() + value.len() + 32u64)
+    mj.push_byte(123u8)
+    let first_k = true
+    if mv is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key { continue }
+            if !first_k { mj.push_byte(44u8) }
+            first_k = false
+            mj.push_str(keys[i])
+            mj.push_byte(58u8)
+            mj.push_raw(std.json.encode<std.json.Value>(values[i]))
+        }
+    }
+    if !first_k { mj.push_byte(44u8) }
+    mj.push_str(key)
+    mj.push_byte(58u8)
+    mj.push_raw(value)
+    mj.push_byte(125u8)
+    let out_manifest = std.bytes.of_str(mj.into_str())
+    let out_gz = gzip_compress_bytes(out_manifest.view_of())
+    check_file_size_limit("manifest.json", out_manifest.len(), max_file_bytes)?
+    check_file_size_limit("manifest.json.gz", out_gz.len(), max_file_bytes)?
+    write_export_file_disk(dir, "${folder}/manifest.json", out_manifest.view_of())?
+    write_export_file_disk(dir, "${folder}/manifest.json.gz", out_gz.view_of())?
+    write_export_file_disk(dir, "manifest.json", out_manifest.view_of())?
+    write_export_file_disk(dir, "manifest.json.gz", out_gz.view_of())?
+    verify_web_export_dir(dir, .None, true, .None)
+}
+
+/// Ready-to-wire `export.web` operation handler for `service.blood` and `targets/pe/src/cli.blood`.
+/// Enforces `dist/` output containment unless `allowOutsideDist` is set, supports `deliveryProfile`,
+/// `compressedOnly`, `maxFileBytes`, `debugDraw`, `previous`, and `zip`.
+pub fn handle_export_web_op(
+    project_root: str,
+    p: Project,
+    args: std.json.Value,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    if j_opt_str(args, "build") is .Some(build_id) && !build_id.is_empty() {
+        if !is_valid_build_id(build_id) {
+            return .Err(EngineFault.new("invalid_request", "invalid build id '${build_id}'"))
+        }
+        let m_path = "${build_place(project_root, build_id)}/manifest.json"
+        let m_txt_opt: Option<str> = try std.sys.Fs.read_text(m_path)
+        if m_txt_opt is .Some(m_txt) {
+            if parse_json_obj(m_txt) is .Ok(mv) {
+                if j_opt_str(mv, "target") == .Some("native") {
+                    return .Err(EngineFault.new(
+                        "invalid_request",
+                        "build targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"",
+                    ))
+                }
+            }
+        }
+    }
+    let reading = pe_project.game_project(p.files)
+    if reading.project.budgets().target == .Native {
+        return .Err(EngineFault.new(
+            "invalid_request",
+            "project targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"",
+        ))
+    }
+    let opts = ExportOptions.from_args(args)?
+    let debug_draw = debug_draw_requested(args)?
+    let rel_out = match j_opt_str(args, "path") {
+        .Some(s) => s
+        .None => match j_opt_str(args, "output") {
+            .Some(s) => s
+            .None => "dist/web"
+        }
+    }
+    let clean_out = sanitize_rel_path(rel_out)?
+    if !clean_out.starts_with("dist/") && clean_out != "dist" {
+        return .Err(EngineFault.new("invalid_request", "export.web output path '${clean_out}' must stay inside dist/"))
+    }
+    let out_dir = resolve_project_path(project_root, clean_out)?
+    let prev_dir: Option<str> = match j_opt_str(args, "previous") {
+        .Some(pr) => .Some(resolve_project_path(project_root, sanitize_rel_path(pr)?)?)
+        .None => .None
+    }
+    let zip_out: Option<str> = match j_opt_str(args, "zip") {
+        .Some(zr) => {
+            let cz = sanitize_rel_path(zr)?
+            if !cz.starts_with("dist/") {
+                return .Err(EngineFault.new("invalid_request", "zip output path '${cz}' must stay inside dist/"))
+            }
+            .Some(resolve_project_path(project_root, cz)?)
+        }
+        .None => .None
+    }
+    let req = WebExportRequest {
+        project_dir: project_root.clone()
+        output_dir: out_dir
+        engine_home: j_opt_str(args, "engineHome")
+        options: opts
+        previous_dir: move prev_dir
+        reuse_mode: .DevImmutable
+        debug_draw
+        zip_output: move zip_out
+        include_frontend: j_opt_bool(args, "includeFrontend", true)
+    }
+    let rep = export_web_project(p, req, reader)?
+    .Ok(rep.to_json())
+}

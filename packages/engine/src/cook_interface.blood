@@ -1,0 +1,773 @@
+/// The font of the player, and the interface of a game as it is exported.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Built-in Self-Contained TrueType SFNT Font Builder (ASCII 32..126)
+// ---------------------------------------------------------------------------
+
+priv fn sfnt_put_u16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn sfnt_put_i16(mut out: Vec<u8>, v: i16) {
+    sfnt_put_u16(mut out, v.to_u16())
+}
+
+priv fn sfnt_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn sfnt_set_u16_be(mut buf: Vec<u8>, pos: u64, v: u16) {
+    buf[pos] = ((v >> 8u16) & 0xffu16).to_u8()
+    buf[pos + 1u64] = (v & 0xffu16).to_u8()
+}
+
+priv fn sfnt_set_i16_be(mut buf: Vec<u8>, pos: u64, v: i16) {
+    sfnt_set_u16_be(mut buf, pos, v.to_u16())
+}
+
+priv fn sfnt_set_u32_be(mut buf: Vec<u8>, pos: u64, v: u32) {
+    buf[pos] = ((v >> 24u32) & 0xffu32).to_u8()
+    buf[pos + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[pos + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[pos + 3u64] = (v & 0xffu32).to_u8()
+}
+
+priv fn sfnt_checksum(data: [u8]) -> u32 {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        let b0 = data[i].to_u32()
+        let b1 = if i + 1u64 < n { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < n { data[i + 2u64].to_u32() } else { 0u32 }
+        let b3 = if i + 3u64 < n { data[i + 3u64].to_u32() } else { 0u32 }
+        let word = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+        sum = sum.wrapping_add(word)
+        i += 4u64
+    }
+    sum
+}
+
+priv fn sfnt_rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+    let g = Vec.with_capacity<u8>(32u64)
+    sfnt_put_i16(mut g, 1i16)   // numberOfContours
+    sfnt_put_i16(mut g, x0)     // xMin
+    sfnt_put_i16(mut g, y0)     // yMin
+    sfnt_put_i16(mut g, x1)     // xMax
+    sfnt_put_i16(mut g, y1)     // yMax
+    sfnt_put_u16(mut g, 3u16)   // endPtsOfContours[0] = 3
+    sfnt_put_u16(mut g, 0u16)   // instructionLength = 0
+    // 4 on-curve flags (16-bit delta x/y)
+    g.push(1u8); g.push(1u8); g.push(1u8); g.push(1u8)
+    // X deltas: (x0, y0) -> (x0, y1) -> (x1, y1) -> (x1, y0)
+    sfnt_put_i16(mut g, x0)
+    sfnt_put_i16(mut g, 0i16)
+    sfnt_put_i16(mut g, x1 - x0)
+    sfnt_put_i16(mut g, 0i16)
+    // Y deltas
+    sfnt_put_i16(mut g, y0)
+    sfnt_put_i16(mut g, y1 - y0)
+    sfnt_put_i16(mut g, 0i16)
+    sfnt_put_i16(mut g, y0 - y1)
+    while (g.len() % 4u64) != 0u64 { g.push(0u8) }
+    g
+}
+
+/// Builds a valid, deterministic, self-contained TrueType SFNT font covering printable ASCII
+/// (U+0020..=U+007E plus `.notdef`) so `interface.Package.from_project_assets` and `open_pui`
+/// always have a real, rasterizable TrueType face even without external font files on disk.
+pub fn build_builtin_system_ttf() -> Vec<u8> {
+    // Glyph 0 = .notdef, glyph 1 = space (0x20), glyphs 2..=95 = ASCII 33..=126
+    let num_glyphs: u16 = 96u16
+    let glyf = Vec.with_capacity<u8>(4096u64)
+    let loca = Vec.with_capacity<u8>((num_glyphs.to_u64() + 1u64) * 4u64)
+
+    // Glyph 0: .notdef box
+    sfnt_put_u32(mut loca, glyf.len().to_u32())
+    let notdef = sfnt_rect_glyph(80i16, 0i16, 480i16, 680i16)
+    glyf.push_bytes(notdef.view_of())
+
+    // Glyph 1: space (empty outline)
+    sfnt_put_u32(mut loca, glyf.len().to_u32())
+
+    // Glyphs 2..96: printable ASCII 33..=126
+    for code in 33i16..127i16 {
+        sfnt_put_u32(mut loca, glyf.len().to_u32())
+        let is_lower = code >= 97i16 && code <= 122i16
+        let is_punct = code < 48i16 || (code > 57i16 && code < 65i16) || (code > 90i16 && code < 97i16) || code > 122i16
+        let y0: i16 = if code == 103i16 || code == 106i16 || code == 112i16 || code == 113i16 || code == 121i16 { -180i16 } else { 0i16 }
+        let y1: i16 = if is_punct { 560i16 } else if is_lower { 520i16 } else { 700i16 }
+        let x1: i16 = if is_punct { 320i16 } else if is_lower { 480i16 } else { 540i16 }
+        let g = sfnt_rect_glyph(60i16, y0, x1, y1)
+        glyf.push_bytes(g.view_of())
+    }
+    sfnt_put_u32(mut loca, glyf.len().to_u32())
+
+    let head = Vec.filled<u8>(54u64, 0u8)
+    sfnt_set_u32_be(mut head, 0u64, 0x00010000u32)
+    sfnt_set_u32_be(mut head, 12u64, 0x5F0F3CF5u32)
+    sfnt_set_u16_be(mut head, 18u64, 1000u16) // unitsPerEm
+    sfnt_set_i16_be(mut head, 36u64, 60i16)   // xMin
+    sfnt_set_i16_be(mut head, 38u64, -180i16) // yMin
+    sfnt_set_i16_be(mut head, 40u64, 540i16)  // xMax
+    sfnt_set_i16_be(mut head, 42u64, 700i16)  // yMax
+    sfnt_set_i16_be(mut head, 50u64, 1i16)    // indexToLocFormat = 32-bit
+
+    let hhea = Vec.filled<u8>(36u64, 0u8)
+    sfnt_set_u32_be(mut hhea, 0u64, 0x00010000u32)
+    sfnt_set_i16_be(mut hhea, 4u64, 800i16)   // ascent
+    sfnt_set_i16_be(mut hhea, 6u64, -200i16)  // descent
+    sfnt_set_i16_be(mut hhea, 8u64, 100i16)   // lineGap
+    sfnt_set_u16_be(mut hhea, 10u64, 600u16)  // advanceWidthMax
+    sfnt_set_u16_be(mut hhea, 34u64, num_glyphs)
+
+    let maxp = Vec.filled<u8>(32u64, 0u8)
+    sfnt_set_u32_be(mut maxp, 0u64, 0x00010000u32)
+    sfnt_set_u16_be(mut maxp, 4u64, num_glyphs)
+
+    let hmtx = Vec.with_capacity<u8>(num_glyphs.to_u64() * 4u64)
+    sfnt_put_u16(mut hmtx, 560u16); sfnt_put_i16(mut hmtx, 80i16) // .notdef
+    sfnt_put_u16(mut hmtx, 300u16); sfnt_put_i16(mut hmtx, 0i16)  // space
+    for code in 33i16..127i16 {
+        let adv: u16 = if code < 48i16 || (code > 57i16 && code < 65i16) { 380u16 }
+            else if code >= 97i16 && code <= 122i16 { 540u16 }
+            else { 600u16 }
+        sfnt_put_u16(mut hmtx, adv)
+        sfnt_put_i16(mut hmtx, 60i16)
+    }
+
+    // cmap format 4: 2 segments: [32..=126] -> delta = 1 - 32 = -31, plus sentinel [0xFFFF..=0xFFFF]
+    let sub = Vec.with_capacity<u8>(32u64)
+    sfnt_put_u16(mut sub, 4u16)    // format
+    sfnt_put_u16(mut sub, 32u16)   // length
+    sfnt_put_u16(mut sub, 0u16)    // language
+    sfnt_put_u16(mut sub, 4u16)    // segCountX2 = 2 * 2
+    sfnt_put_u16(mut sub, 4u16)    // searchRange
+    sfnt_put_u16(mut sub, 1u16)    // entrySelector
+    sfnt_put_u16(mut sub, 0u16)    // rangeShift
+    sfnt_put_u16(mut sub, 126u16)  // endCode[0]
+    sfnt_put_u16(mut sub, 0xFFFFu16)
+    sfnt_put_u16(mut sub, 0u16)    // reservedPad
+    sfnt_put_u16(mut sub, 32u16)   // startCode[0]
+    sfnt_put_u16(mut sub, 0xFFFFu16)
+    sfnt_put_i16(mut sub, -31i16)  // idDelta[0]: 32 + (-31) = 1
+    sfnt_put_i16(mut sub, 1i16)    // idDelta[1]: 0xFFFF + 1 = 0
+    sfnt_put_u16(mut sub, 0u16)    // idRangeOffset[0]
+    sfnt_put_u16(mut sub, 0u16)    // idRangeOffset[1]
+
+    let cmap = Vec.with_capacity<u8>(44u64)
+    sfnt_put_u16(mut cmap, 0u16)
+    sfnt_put_u16(mut cmap, 1u16)
+    sfnt_put_u16(mut cmap, 3u16)
+    sfnt_put_u16(mut cmap, 1u16)
+    sfnt_put_u32(mut cmap, 12u32)
+    cmap.push_bytes(sub.view_of())
+
+    // Alphabetically sorted SFNT tags: cmap, glyf, head, hhea, hmtx, loca, maxp (7 tables)
+    let tags: [[u8; 4]; 7] = [
+        [99u8, 109u8, 97u8, 112u8],  // cmap
+        [103u8, 108u8, 121u8, 102u8], // glyf
+        [104u8, 101u8, 97u8, 100u8],  // head
+        [104u8, 104u8, 101u8, 97u8],  // hhea
+        [104u8, 109u8, 116u8, 120u8], // hmtx
+        [108u8, 111u8, 99u8, 97u8],   // loca
+        [109u8, 97u8, 120u8, 112u8],  // maxp
+    ]
+    let datas = Vec.new<Vec<u8>>()
+    datas.push(move cmap)
+    datas.push(move glyf)
+    datas.push(move head)
+    datas.push(move hhea)
+    datas.push(move hmtx)
+    datas.push(move loca)
+    datas.push(move maxp)
+
+    let out = Vec.with_capacity<u8>(4096u64)
+    sfnt_put_u32(mut out, 0x00010000u32)
+    sfnt_put_u16(mut out, 7u16)
+    sfnt_put_u16(mut out, 64u16)
+    sfnt_put_u16(mut out, 2u16)
+    sfnt_put_u16(mut out, 48u16)
+
+    let offset: u32 = 12u32 + 16u32 * 7u32
+    let head_offset: u64 = 0u64
+    for i in 0u64..7u64 {
+        let len = datas[i].len().to_u32()
+        let csum = sfnt_checksum(datas[i].view_of())
+        out.push_bytes(tags[i])
+        sfnt_put_u32(mut out, csum)
+        sfnt_put_u32(mut out, offset)
+        sfnt_put_u32(mut out, len)
+        if i == 2u64 { head_offset = offset.to_u64() }
+        offset += (len + 3u32) & 0xFFFF_FFFCu32
+    }
+    for i in 0u64..7u64 {
+        out.push_bytes(datas[i].view_of())
+        while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+    }
+    let whole_sum = sfnt_checksum(out.view_of())
+    let adj = (0xB1B0AFBAu32).wrapping_sub(whole_sum)
+    sfnt_set_u32_be(mut out, head_offset + 8u64, adj)
+    out
+}
+
+priv fn load_disk_builtin_font(engine_home: Option<str>, mono: bool) -> Vec<u8> needs { std.sys.Fs } {
+    if engine_home is .Some(home) {
+        let candidates: [str; 4] = if mono {
+            ["${home}/fonts/Hack-Regular.ttf", "${home}/tests/fixtures/folio.ui/Hack-Regular.ttf", "${home}/assets/fonts/Hack-Regular.ttf", "${home}/assets/fonts/Ubuntu-Light.ttf"]
+        } else {
+            ["${home}/fonts/Ubuntu-Light.ttf", "${home}/assets/fonts/Ubuntu-Light.ttf", "${home}/tests/fixtures/folio.ui/Hack-Regular.ttf", "${home}/assets/fonts/Hack-Regular.ttf"]
+        }
+        for i in 0u64..candidates.len() {
+            if (try std.sys.Fs.read(candidates[i])) is .Ok(raw) {
+                if raw.len() > 64u64 { return move raw }
+            }
+        }
+    }
+    build_builtin_system_ttf()
+}
+
+// ---------------------------------------------------------------------------
+// Portable UI Validation & Cooking (`crates/engine/src/ui.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct CookedUiResult {
+    pub pui_bytes: Vec<u8>
+    pub style_rules: u64
+    pub font_count: u64
+    pub image_count: u64
+    pub code_bytes: u64
+    pub is_planar: bool
+    pub presentation_json: Option<str>
+    pub license_files: Vec<(str, Vec<u8>)>
+}
+
+priv fn validate_ui_startup_options(v: std.json.Value) -> Result<(), EngineFault> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "waitForEarlyMaterials" || k == "prewarmSimulation" {
+                    if !(val is .Bool { .. }) {
+                        return .Err(EngineFault.new("validation_failed", "presentation.startup.${k} must be a boolean"))
+                    }
+                } else if k == "desktopWebQuality" {
+                    if world.RenderTier.parse(val.as_str() ?? "") is .Err(_) {
+                        return .Err(EngineFault.new("validation_failed", "presentation.startup.desktopWebQuality needs a rendering tier"))
+                    }
+                } else if k == "timeoutMs" {
+                    let ok = match val.as_u64() {
+                        .Some(ms) => ms >= 100u64 && ms <= 60000u64
+                        .None => false
+                    }
+                    if !ok {
+                        return .Err(EngineFault.new("validation_failed", "presentation.startup.timeoutMs must be an integer from 100 to 60000"))
+                    }
+                } else if k == "viewTimeoutMs" {
+                    let ok = match val.as_u64() {
+                        .Some(ms) => ms <= 60000u64
+                        .None => false
+                    }
+                    if !ok {
+                        return .Err(EngineFault.new("validation_failed", "presentation.startup.viewTimeoutMs must be an integer from 0 to 60000"))
+                    }
+                } else {
+                    return .Err(EngineFault.new("validation_failed", "presentation.startup accepts waitForEarlyMaterials, prewarmSimulation, desktopWebQuality, timeoutMs and viewTimeoutMs"))
+                }
+            }
+            .Ok(())
+        }
+        _ => .Err(EngineFault.new("validation_failed", "presentation.startup must be an object"))
+    }
+}
+
+/// The settings that a game opens with, until its player chooses others. They have the names and values of
+/// `runtime.graphics`.
+priv fn validate_ui_display_options(v: std.json.Value) -> Result<(), EngineFault> {
+    let refused = |why: str| EngineFault.new("validation_failed", "presentation.display: ${why}")
+    let .Object { keys, values } = v else { return .Err(refused("expected an object")) }
+    let choices: Vec<str> = [one.clone() for one in DISPLAY_CHOICES]
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if values[i] is .Bool { .. } { return .Err(refused("write on or off for ${key}")) }
+        if !choices.contains(key) { return .Err(refused("${key} is not one of ${std.text.join(choices, ", ")}")) }
+    }
+    match validate_live_graphics_args(v) { .Ok(_) => .Ok(()), .Err(why) => .Err(refused(why.message)) }
+}
+
+priv const DISPLAY_CHOICES: [str; 21] = [
+    "quality", "resolution", "outputResolution", "antiAliasing", "frameLimit", "output", "shadowCacheMiB", "vsync",
+    "shadows", "reflections", "geometry", "surfaceDetail", "postProcess", "ambientOcclusion",
+    "bloom", "motionBlur", "depthOfField", "outerSunCascade", "distantCasterLod", "extendedLightGrid", "tsrSharpening",
+]
+
+/// What `presentation.display` of this project says, as text. Without one it is an empty object.
+pub fn opening_display(p: Project) -> str {
+    let .Ok(ui) = parse_json_obj(p.ui_json) else { return "{}" }
+    let .Some(look) = ui.get_view("presentation") else { return "{}" }
+    let .Some(display) = look.get_view("display") else { return "{}" }
+    if display is .Object { .. } { std.json.encode<std.json.Value>(display) } else { "{}" }
+}
+
+test "Portable startup accepts a desktop Web quality tier only by name" {
+    let .Ok(yes) = parse_json_obj(r#"{"desktopWebQuality":"high","prewarmSimulation":true}"#) else { assert false; return }
+    let .Ok(no) = parse_json_obj(r#"{"desktopWebQuality":"max"}"#) else { assert false; return }
+    let .Ok(number) = parse_json_obj(r#"{"desktopWebQuality":4}"#) else { assert false; return }
+    assert validate_ui_startup_options(yes) is .Ok(_)
+    assert validate_ui_startup_options(no) is .Err(_)
+    assert validate_ui_startup_options(number) is .Err(_)
+}
+
+test "Portable startup opts in to isolated simulation warmup only with a boolean" {
+    let .Ok(yes) = parse_json_obj(r#"{"prewarmSimulation":true,"waitForEarlyMaterials":false,"timeoutMs":2000}"#) else { assert false; return }
+    let .Ok(no) = parse_json_obj(r#"{"prewarmSimulation":false}"#) else { assert false; return }
+    let .Ok(number) = parse_json_obj(r#"{"prewarmSimulation":1}"#) else { assert false; return }
+    let .Ok(text) = parse_json_obj(r#"{"prewarmSimulation":"true"}"#) else { assert false; return }
+    let .Ok(other) = parse_json_obj(r#"{"prewarmSimulation":true,"fast":true}"#) else { assert false; return }
+    assert validate_ui_startup_options(yes) is .Ok(_)
+    assert validate_ui_startup_options(no) is .Ok(_)
+    assert validate_ui_startup_options(number) is .Err(_)
+    assert validate_ui_startup_options(text) is .Err(_)
+    assert validate_ui_startup_options(other) is .Err(_)
+}
+
+priv fn validate_ui_window_options(v: std.json.Value) -> Result<(), EngineFault> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != 1u64 || keys[0u64] != "mode" {
+                return .Err(EngineFault.new("validation_failed", "presentation.window needs a mode: windowed, borderless or fullscreen"))
+            }
+            let ok = match values[0u64].as_str() {
+                .Some(m) => m == "windowed" || m == "borderless" || m == "fullscreen"
+                .None => false
+            }
+            if !ok {
+                return .Err(EngineFault.new("validation_failed", "presentation.window needs a mode: windowed, borderless or fullscreen"))
+            }
+            .Ok(())
+        }
+        _ => .Err(EngineFault.new("validation_failed", "presentation.window needs a mode: windowed, borderless or fullscreen"))
+    }
+}
+
+priv fn has_camera_entity(p: Project, id: str) -> bool {
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if e.id == id && e.components.contains("Camera") { return true }
+    }
+    false
+}
+
+/// An entry points only to code already linked by the player builder.
+/// Keep this checked by preflight, native and browser exports alike.
+fn linked_menu(p: Project, uv: std.json.Value) -> Result<bool, EngineFault> {
+    let entry = j_opt_str(uv,"entry") ?? ""
+    if !entry.starts_with("venom:") { return .Ok(false) }
+    if !(j_opt_str(uv,"jsx") ?? "").trim().is_empty() {
+        return .Err(EngineFault.new("validation_failed","A linked Venom menu cannot also contain interface script code"))
+    }
+    if linked_binding(p.game.rules,p.scripts)? is .Some(binding) {
+        let lines = binding.split("\n")
+        if lines.len()>1u64 && lines[1u64] == "// @menu ${entry}" { return .Ok(true) }
+    }
+    .Err(EngineFault.new("invalid_project","Regenerate the rules binding with menu ${entry} before exporting"))
+}
+
+/// Validates a project's portable UI config, presentation settings, CSS, JSX, and asset references
+/// matching `origin/main:crates/engine/src/ui.rs::validate`.
+pub fn validate_project_ui_spec(p: Project) -> Result<(), EngineFault> {
+    if p.ui_json == "null" || p.ui_json.trim().is_empty() { return .Ok(()) }
+    let uv = parse_json_obj(p.ui_json)?
+    let _ = linked_menu(p,uv)?
+    if uv.get_view("version") is .Some(vv) {
+        if vv.as_u64() != .Some(1u64) {
+            return .Err(EngineFault.new("validation_failed", "ui.version must be 1"))
+        }
+    }
+    if uv.get_view("presentation") is .Some(pres) {
+        if !(pres is .Null) {
+            let enc = std.json.encode<std.json.Value>(pres)
+            if enc.len() >= 262144u64 {
+                return .Err(EngineFault.new("validation_failed", "presentation exceeds 256 KiB limit"))
+            }
+            match pres {
+                .Object { keys, values } => {
+                    for i in 0u64..keys.len() {
+                        let k = keys[i]
+                        let val = values[i]
+                        if k == "startup" {
+                            validate_ui_startup_options(val)?
+                        } else if k == "display" {
+                            validate_ui_display_options(val)?
+                        } else if k == "window" {
+                            validate_ui_window_options(val)?
+                        } else if k == "loading" {
+                            check_loading_folder(val)?
+                        } else if k == "openingCamera" || k == "camera" {
+                            let cam_id = match val.as_str() {
+                                .Some(s) => s
+                                .None => return .Err(EngineFault.new("validation_failed", "no ${k} entity named non-string"))
+                            }
+                            if !has_camera_entity(p, cam_id) {
+                                return .Err(EngineFault.new("validation_failed", "no ${k} entity named ${cam_id}"))
+                            }
+                        } else if k == "workload" {
+                            match val {
+                                .Object { keys: wk, values: wv } => {
+                                    for wi in 0u64..wk.len() {
+                                        let fk = wk[wi]
+                                        if fk != "name" && fk != "expect" && fk != "start" && fk != "actions" {
+                                            return .Err(EngineFault.new("validation_failed", "expected name, expect, start or actions in presentation.workload"))
+                                        }
+                                        if fk == "expect" && !(wv[wi] is .Object { .. }) {
+                                            return .Err(EngineFault.new("validation_failed", "workload.expect needs count expectations"))
+                                        }
+                                    }
+                                }
+                                _ => return .Err(EngineFault.new("validation_failed", "presentation.workload needs a profile schedule"))
+                            }
+                        } else if k == "audio" || k == "controls" {
+                            if !(val is .Object { .. }) {
+                                return .Err(EngineFault.new("validation_failed", "presentation.${k} must be an object"))
+                            }
+                        } else {
+                            return .Err(EngineFault.new("validation_failed", "presentation accepts openingCamera, camera, audio, controls, workload, startup, display, window, loading and up to 256 KiB"))
+                        }
+                    }
+                }
+                _ => return .Err(EngineFault.new("validation_failed", "presentation must be an object"))
+            }
+        }
+    }
+    if uv.get_view("fonts") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() {
+            let aid = values[i].as_str() ?? ""
+            if aid == "builtin:mono" { continue }
+            let ok = match p.assets.get_view(aid) {
+                .Some(a) => a.format == "ttf" || a.format == "otf" || a.format == "glyphs"
+                .None => false
+            }
+            if !ok {
+                return .Err(EngineFault.new("validation_failed", "missing UI font ${aid}"))
+            }
+        }
+    }
+    if uv.get_view("images") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() {
+            let aid = values[i].as_str() ?? ""
+            let ok = match p.assets.get_view(aid) {
+                .Some(a) => a.format == "png" || a.format == "svg"
+                .None => false
+            }
+            if !ok {
+                return .Err(EngineFault.new("validation_failed", "missing UI image ${aid}"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_ui_package_core(
+    p: Project,
+    uv: std.json.Value,
+    move font_files: Vec<(str, Vec<u8>)>,
+    image_files: [(str, str, Vec<u8>)],
+    move license_files: Vec<(str, Vec<u8>)>,
+    native: bool,
+) -> Result<CookedUiResult, EngineFault> {
+    let _ = linked_menu(p,uv)?
+    let css = j_opt_str(uv, "css") ?? ""
+    let jsx = j_opt_str(uv, "jsx") ?? ""
+    let js_code = if jsx.trim().is_empty() {
+        ""
+    } else {
+        interface.jsx_transform(jsx) catch {
+            e => return .Err(EngineFault.new("validation_failed", "UI JSX compile error: ${e.message()}"))
+        }
+    }
+    let code_bytes = std.bytes.of_str(js_code)
+    let code_len = code_bytes.len()
+    let pkg = interface.Package.from_project_assets(uv, css, move code_bytes, move font_files, image_files, native) catch {
+        e => return .Err(EngineFault.new("validation_failed", "UI package build failed: ${e.message()}"))
+    }
+    if pkg.config.plane is .Some(plane) {
+        let game = PlayedProject.of_playable(p)
+        if pe_menu.validate_plane(plane,game.reading.project) is .Err(reason) {
+            return .Err(EngineFault.new("validation_failed",reason))
+        }
+    }
+    let style_rules = pkg.sheet.view().len()
+    let font_count = pkg.fonts.faces.view().len()
+    let image_count = pkg.images.view().len()
+    let pui = pkg.encode_pui_for(css, native) catch {
+        e => return .Err(EngineFault.new("validation_failed", "failed to encode interface.pui: ${e.message()}"))
+    }
+    // Roundtrip check to prove the emitted PUI0001 binary envelope is 100% valid & loadable!
+    let _ = interface.Package.open_pui(pui.view_of()) catch {
+        e => return .Err(EngineFault.new("validation_failed", "interface.pui failed roundtrip verification: ${e.message()}"))
+    }
+    let is_planar = match uv.get_view("plane") {
+        .Some(.Object { .. }) => true
+        _ => false
+    }
+    let presentation_json: Option<str> = match uv.get_view("presentation") {
+        .Some(pv) => {
+            if pv is .Null { .None } else { .Some(std.json.encode<std.json.Value>(pv)) }
+        }
+        .None => .None
+    }
+    .Ok(CookedUiResult {
+        pui_bytes: move pui
+        style_rules
+        font_count
+        image_count
+        code_bytes: code_len
+        is_planar
+        presentation_json
+        license_files: move license_files
+    })
+}
+
+priv fn lookup_mem_asset(asset_blobs: pe_codec.SortedMap<Vec<u8>>, aid: str, a: AssetRecord) -> Option<Vec<u8>> {
+    if asset_blobs.get_view(aid) is .Some(v) {
+        let out = Vec.with_capacity<u8>(v.len())
+        out.push_bytes(v.view_of())
+        return .Some(move out)
+    }
+    if is_hex_64(a.digest) {
+        if asset_blobs.get_view(".engine/blobs/${a.digest}") is .Some(v) {
+            let out = Vec.with_capacity<u8>(v.len())
+            out.push_bytes(v.view_of())
+            return .Some(move out)
+        }
+    }
+    if asset_blobs.get_view(a.source) is .Some(v) {
+        let out = Vec.with_capacity<u8>(v.len())
+        out.push_bytes(v.view_of())
+        return .Some(move out)
+    }
+    if is_hex_64(a.digest) {
+        if asset_blobs.get_view(a.digest) is .Some(v) {
+            let out = Vec.with_capacity<u8>(v.len())
+            out.push_bytes(v.view_of())
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+/// Pure-in-memory UI cooking (zero `std.sys.Fs` capability; used by `pack_project_bundle`).
+pub fn cook_project_interface_pui_mem(
+    p: Project,
+    asset_blobs: pe_codec.SortedMap<Vec<u8>>,
+    native: bool,
+) -> Result<Option<CookedUiResult>, EngineFault> {
+    if p.ui_json == "null" || p.ui_json.trim().is_empty() { return .Ok(.None) }
+    validate_project_ui_spec(p)?
+    let uv = parse_json_obj(p.ui_json)?
+    let font_files = Vec.new<(str, Vec<u8>)>()
+    let has_system = false
+    let uses_mono = false
+    let builtin_ttf = build_builtin_system_ttf()
+
+    if uv.get_view("fonts") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let slot = keys[i]
+            let aid = values[i].as_str() ?? ""
+            if slot == "system" { has_system = true }
+            if aid == "builtin:mono" {
+                uses_mono = true
+                let copy = Vec.with_capacity<u8>(builtin_ttf.len())
+                copy.push_bytes(builtin_ttf.view_of())
+                font_files.push((slot.clone(), move copy))
+            } else if p.assets.get_view(aid) is .Some(asset) {
+                match lookup_mem_asset(asset_blobs, aid, asset) {
+                    .Some(raw) => font_files.push((slot.clone(), move raw))
+                    .None => {
+                        let copy = Vec.with_capacity<u8>(builtin_ttf.len())
+                        copy.push_bytes(builtin_ttf.view_of())
+                        font_files.push((slot.clone(), move copy))
+                    }
+                }
+            }
+        }
+    }
+    if !has_system {
+        let sys_copy = Vec.with_capacity<u8>(builtin_ttf.len())
+        sys_copy.push_bytes(builtin_ttf.view_of())
+        font_files.push(("system", move sys_copy))
+    }
+
+    let image_files = Vec.new<(str, str, Vec<u8>)>()
+    if uv.get_view("images") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let slot = keys[i]
+            let aid = values[i].as_str() ?? ""
+            if p.assets.get_view(aid) is .Some(asset) {
+                if lookup_mem_asset(asset_blobs, aid, asset) is .Some(raw) {
+                    image_files.push((slot.clone(), asset.format.clone(), move raw))
+                }
+            }
+        }
+    }
+
+    let licenses = Vec.new<(str, Vec<u8>)>()
+    if !has_system {
+        licenses.push(("ubuntu-font-license.txt", std.bytes.of_str("Ubuntu Font Licence 1.0 (https://ubuntu.com/legal/font-licence)\n")))
+    }
+    if uses_mono {
+        licenses.push(("hack-font-license.txt", std.bytes.of_str("Hack Font License (MIT / Bitstream Vera)\n")))
+    }
+    .Ok(.Some(compile_ui_package_core(p, uv, move font_files, image_files.view_of(), move licenses, native)?))
+}
+
+/// Resolves a project asset's backing file on disk, preferring the private content-addressed store
+/// `.engine/blobs/<digest>` and falling back to `asset.source` (`assets/data/<digest>.<format>`),
+/// matching `origin/main:crates/engine/src/assets.rs::path`.
+pub fn project_asset_path_on_disk(project_dir: str, asset: AssetRecord) -> Result<Option<str>, EngineFault> needs { std.sys.Fs } {
+    if is_hex_64(asset.digest) {
+        let blob_full = resolve_project_path(project_dir, ".engine/blobs/${asset.digest}")?
+        if (try std.sys.Fs.stat(blob_full)) is .Ok(st) {
+            if st.kind is std.sys.FileKind.File {
+                return .Ok(.Some(blob_full))
+            }
+        }
+    }
+    let src_full = resolve_project_path(project_dir, asset.source)?
+    if (try std.sys.Fs.stat(src_full)) is .Ok(st) {
+        if st.kind is std.sys.FileKind.File {
+            return .Ok(.Some(src_full))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Checks that every runtime-used asset has its immutable payload present in `.engine/blobs/<digest>`
+/// or `assets/data/<digest>.<format>`, matching `origin/main:crates/engine/src/assets.rs::check_sources`.
+pub fn check_project_asset_sources(
+    project_dir: str, p: Project, reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let gone = Vec.new<str>()
+    let consumers = AssetUses.of(p)
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(asset) {
+            if consumers.count(k) == 0u64 { continue }
+            if project_asset_path_on_disk(project_dir, asset)? is .None {
+                gone.push("${k} (${asset.source})")
+            } else if packed_model_pin(asset) is .Some(pin) {
+                let model = renderer_asset_bytes(project_dir, k, asset, reader)?
+                verify_model_pin(pin, asset, model.view_of())?
+            }
+        }
+    }
+    if !gone.is_empty() {
+        let named = if gone.len() > 5u64 { 5u64 } else { gone.len() }
+        let more = gone.len() - named
+        let jb = std.bytes.Bytes.with_capacity(128u64)
+        jb.push_str("the source files of these assets are missing from the project folder: ")
+        for i in 0u64..named {
+            if i > 0u64 { jb.push_str(", ") }
+            jb.push_str(gone[i])
+        }
+        if more > 0u64 { jb.push_str(" and ${more} more") }
+        return .Err(EngineFault.new("missing_asset", jb.into_str_lossy()))
+    }
+    .Ok(())
+}
+
+/// Reads and BLAKE3-verifies a project asset from disk, preferring `.engine/blobs/<digest>` and
+/// falling back to `asset.source` (`assets/data/<digest>.<format>`), matching
+/// `origin/main:crates/engine/src/assets.rs::bytes`.
+pub fn read_verified_project_asset(project_dir: str, aid: str, asset: AssetRecord) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    let .Some(full) = project_asset_path_on_disk(project_dir, asset)? else {
+        return .Err(EngineFault.new("missing_asset", "cannot read asset '${aid}' at '${asset.source}'"))
+    }
+    let raw = std.sys.Fs.read(full) catch {
+        _ => return .Err(EngineFault.new("missing_asset", "cannot read asset '${aid}' at '${asset.source}'"))
+    }
+    let actual = pe_codec.digest(raw.view_of())
+    if (asset.bytes > 0u64 && raw.len() != asset.bytes) || actual != asset.digest {
+        return .Err(EngineFault.new("corrupt_asset", "asset '${aid}' at '${asset.source}' does not match its BLAKE3 digest"))
+    }
+    .Ok(move raw)
+}
+
+priv fn read_license_or_fallback(engine_home: Option<str>, rel: str, fallback: str) -> Vec<u8> needs { std.sys.Fs } {
+    if engine_home is .Some(home) {
+        if (try std.sys.Fs.read("${home}/${rel}")) is .Ok(raw) {
+            if raw.len() > 0u64 { return move raw }
+        }
+    }
+    std.bytes.of_str(fallback)
+}
+
+/// Disk-backed UI cooking loading real project TTF/OTF/UIRG fonts, real PNG/SVG images,
+/// and real license texts from `project_dir` and `engine_home`.
+pub fn cook_project_interface_pui_disk(
+    p: Project,
+    project_dir: str,
+    engine_home: Option<str>,
+    native: bool,
+) -> Result<Option<CookedUiResult>, EngineFault> needs { std.sys.Fs } {
+    if p.ui_json == "null" || p.ui_json.trim().is_empty() { return .Ok(.None) }
+    validate_project_ui_spec(p)?
+    let uv = parse_json_obj(p.ui_json)?
+    let font_files = Vec.new<(str, Vec<u8>)>()
+    let has_system = false
+    let uses_mono = false
+
+    if uv.get_view("fonts") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let slot = keys[i]
+            let aid = values[i].as_str() ?? ""
+            if slot == "system" { has_system = true }
+            if aid == "builtin:mono" {
+                uses_mono = true
+                font_files.push((slot.clone(), load_disk_builtin_font(engine_home, true)))
+            } else {
+                let .Some(asset) = p.assets.get_view(aid) else {
+                    return .Err(EngineFault.new("validation_failed", "missing UI font ${aid}"))
+                }
+                let raw = read_verified_project_asset(project_dir, aid, asset)?
+                font_files.push((slot.clone(), move raw))
+            }
+        }
+    }
+    if !has_system {
+        font_files.push(("system", load_disk_builtin_font(engine_home, false)))
+    }
+
+    let image_files = Vec.new<(str, str, Vec<u8>)>()
+    if uv.get_view("images") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let slot = keys[i]
+            let aid = values[i].as_str() ?? ""
+            let .Some(asset) = p.assets.get_view(aid) else {
+                return .Err(EngineFault.new("validation_failed", "missing UI image ${aid}"))
+            }
+            let raw = read_verified_project_asset(project_dir, aid, asset)?
+            image_files.push((slot.clone(), asset.format.clone(), move raw))
+        }
+    }
+
+    let licenses = Vec.new<(str, Vec<u8>)>()
+    if !has_system {
+        licenses.push((
+            "ubuntu-font-license.txt",
+            read_license_or_fallback(engine_home, "licenses/ubuntu-font.txt", "Ubuntu Font Licence 1.0 (https://ubuntu.com/legal/font-licence)\n"),
+        ))
+    }
+    if uses_mono {
+        licenses.push((
+            "hack-font-license.txt",
+            read_license_or_fallback(engine_home, "licenses/hack-font.txt", "Hack Font License (MIT / Bitstream Vera)\n"),
+        ))
+    }
+    .Ok(.Some(compile_ui_package_core(p, uv, move font_files, image_files.view_of(), move licenses, native)?))
+}

@@ -1,0 +1,300 @@
+/// The calls from the engine into the plugins of a session.
+namespace pe
+
+priv fn hook_open_session(
+    filter_bits: u64,
+    proj: world.Project,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<(u64, str), str> {
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, play.terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    if set.slots.is_empty() {
+        return .Ok((0u64, ""))
+    }
+    world.PluginSet.refresh(mut set, play.terrain, play.physics, play.poses)?
+    let states = set.states_json()
+    let handle = std.hot.box_new<PeWorldPluginSet>(move set)
+    .Ok((handle, move states))
+}
+
+priv fn hook_clone_session(handle: u64) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else { return 0u64 }
+    let copy = world.PluginSet.duplicate(set)
+    std.hot.box_put<PeWorldPluginSet>(handle, move set)
+    std.hot.box_new<PeWorldPluginSet>(move copy)
+}
+
+priv fn hook_close_session(handle: u64) {
+    if handle == 0u64 { return }
+    let _ = std.hot.try_box_drop<PeWorldPluginSet>(handle)
+}
+
+priv fn hook_refresh_session(handle: u64, play: world.Arcade) -> Result<str, str> {
+    if handle == 0u64 { return .Ok("") }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    world.PluginSet.refresh(mut set, play.terrain, play.physics, play.poses)?
+    .Ok(set.states_json())
+}
+
+priv fn hook_restore_session(handle: u64, states_json: str, play: world.Arcade) -> Result<(), str> {
+    if handle == 0u64 { return .Ok(()) }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        let store = pe_plugin.PluginStateStore.from_base64_json(trimmed) catch {
+            e => return .Err("corrupt plugin state store: ${e}")
+        }
+        set.restore_store(store)?
+    }
+    world.PluginSet.refresh(mut set, play.terrain, play.physics, play.poses)?
+    .Ok(())
+}
+
+priv fn hook_session_meta(handle: u64, key: str) -> Result<str, str> {
+    if handle == 0u64 { return .Ok("") }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    if key == "states_json" {
+        return .Ok(set.states_json())
+    }
+    if key == "has_own_water" {
+        return .Ok(if world.PluginSet.has_own_water(set) { "true" } else { "false" })
+    }
+    if key == "has_npc" {
+        return .Ok(if !set.slots.is_empty() && set.slots[0u64].npc is .Some(_) { "true" } else { "false" })
+    }
+    .Err("unknown world plugin session meta key ${key}")
+}
+
+priv fn hook_session_pre_script(
+    handle: u64,
+    _proj: world.Project,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<str, str> {
+    if handle == 0u64 { return .Ok("") }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    if set.slots.is_empty() { return .Ok("") }
+    let at = world.PluginTick.at(tick, seed, play.water_y)
+    at.weather = play.weather
+    let frame_json = world.PluginSet.sense_npc(mut set, at, play)?
+    .Ok(move frame_json)
+}
+
+priv fn hook_session_command(
+    handle: u64,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<engine.WorldPluginStepOut, str> {
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    let out_play = play.clone()
+    if plugin_id == "__pe_internal__" {
+        if method == "pre_physics" {
+            let at = pe_plugin_tick(tick, seed, out_play)
+            world.PluginSet.run(mut set, .PrePhysics, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "step_physics" {
+            world.PluginSet.step_physics(set, mut out_play.physics, out_play.terrain, out_play.water_y, tick)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        let at = pe_plugin_tick(tick, seed, out_play)
+        if method == "navigate" {
+            let active = world.PluginServices.current_walk(set) is .Some(_)
+            if active { world.PluginSet.follow_navigation(mut set, at, mut out_play)? }
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: if active { "" } else { "no_mesh" }
+            })
+        }
+        if method == "phase_animation" {
+            set.run_filtered_phase(.Animation, false, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "phase_post_physics" {
+            let skip_npc = args_json == "skip_npc"
+            set.run_filtered_phase(.PostPhysics, skip_npc, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "npc_finish" {
+            let hits_json = "{}"
+            if !set.slots.is_empty() && set.slots[0u64].npc is .Some(_) {
+                let npc_changes = ""
+                let queries_j = ""
+                let pre_sensed = false
+                if (try std.json.Value.parse(args_json)) is .Ok(av) {
+                    if av.get_view("preSensed") is .Some(.Bool { value }) { pre_sensed = value }
+                    if av.get_view("npcChanges") is .Some(.Str { value }) { npc_changes = value.clone() }
+                    if av.get_view("queries") is .Some(.Str { value }) { queries_j = value.clone() }
+                }
+                if pre_sensed {
+                    let trimmed_ch = npc_changes.trim()
+                    let batch_json = if !trimmed_ch.is_empty() && trimmed_ch != "null" { trimmed_ch } else { "{}" }
+                    let has_plan = match set.slots[0u64].npc {
+                        .Some(st) => {
+                            let sv = st.view()
+                            let tv = sv.tables.view()
+                            tv.plan is .Some(_)
+                        }
+                        .None => false
+                    }
+                    if has_plan {
+                        let _ = world.PluginSet.command(
+                            mut set, "npc", "commit", batch_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+                        )?
+                    }
+                }
+                hits_json = evaluate_npc_spots_queries(set, queries_j, at, out_play)?
+            }
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: move hits_json
+            })
+        }
+        return .Err("unknown internal plugin command ${method}")
+    }
+    let at = pe_plugin_tick(tick, seed, out_play)
+    let reply = world.PluginSet.command(
+        mut set, plugin_id, method, args_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+    )?
+    .Ok(engine.WorldPluginStepOut {
+        states_json: ""
+        play: move out_play
+        extra_json: move reply
+    })
+}
+
+priv fn hook_session_query(
+    handle: u64,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<str, str> {
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    let at = pe_plugin_tick(tick, seed, play)
+    world.PluginSet.query(set, plugin_id, method, args_json, at, play.terrain, play.physics, play.poses)
+}
+
+priv fn hook_session_script_step(
+    filter: u64, handle: u64, proj: world.Project, mut states: str, mut session: engine.EngineCompiledSession,
+    save: str, tick: u32, seat: u32, seed: u32, mut play: world.Arcade, mut events: Vec<world.SimEvent>,
+    mut finish: Option<world.MatchEnd>,
+) -> Result<(str, str), str> {
+    if handle != 0u64 {
+        let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+            return .Err("stale world plugin session handle")
+        }
+        defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+        return session.step_tick<PeWorldPluginSet>(save, tick, seat, seed, mut play, mut set, mut events, mut finish)
+    }
+    let set = hydrate_pe_set(filter, proj, states, seed, play.terrain, play.physics, play.poses)?
+    let result = session.step_tick<PeWorldPluginSet>(save, tick, seat, seed, mut play, mut set, mut events, mut finish)?
+    states = set.states_json()
+    .Ok(move result)
+}
+
+priv fn hook_session_query_rows(
+    handle: u64, plugin_id: str, method: str, args_json: str, tick: u32, seed: u32, play: world.Arcade,
+) -> Result<world.PluginRows, str> {
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    let at = pe_plugin_tick(tick, seed, play)
+    world.PluginSet.query_rows(set, plugin_id, method, args_json, at, play.terrain, play.physics, play.poses)
+}
+
+priv fn hook_session_shift(handle: u64, delta: [f32; 3]) -> Result<(), str> {
+    if handle == 0u64 { return .Ok(()) }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    set.shift_all(delta)
+}
+
+/// Builds the full 14-plugin headless `engine.WorldPluginHooks` gated by `filter` (`--plugins=...`),
+/// keeping `packages/engine` 100% free of direct `plugins/*` dependencies.
+pub fn pe_world_plugin_hooks(filter: PluginFilter) -> engine.WorldPluginHooks {
+    engine.WorldPluginHooks {
+        filter_bits: filter.bits
+        // #if pe-vegetation
+        plant_fitter: if filter.has(IDX_VEGETATION) { .Some(pe_vegetation.contact_fitter()) } else { .None }
+        // #endif pe-vegetation
+        active_plugins: hook_active_plugins
+        start_project: hook_start_project
+        pre_script: hook_pre_script
+        pre_physics: hook_pre_physics
+        post_physics: hook_post_physics
+        ask_query: hook_ask_query
+        ask_query_rows: hook_ask_query_rows
+        tell_command: hook_tell_command
+        plugin_methods: hook_plugin_methods
+        catalog_methods: hook_catalog_methods
+        inspect_actor: hook_inspect_actor
+        live_spots: hook_live_spots
+        shift_all: hook_shift_all
+        snapshot_bytes: hook_snapshot_bytes
+        restore_bytes: hook_restore_bytes
+        open_session: hook_open_session
+        clone_session: hook_clone_session
+        close_session: hook_close_session
+        refresh_session: hook_refresh_session
+        restore_session: hook_restore_session
+        session_meta: hook_session_meta
+        session_pre_script: hook_session_pre_script
+        session_command: hook_session_command
+        session_query: hook_session_query
+        session_query_rows: hook_session_query_rows
+        session_script_step: hook_session_script_step
+        session_shift: hook_session_shift
+    }
+}

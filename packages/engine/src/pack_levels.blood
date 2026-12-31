@@ -1,0 +1,529 @@
+/// The files of a packed game, and the checks of its levels.
+namespace engine
+
+pub struct PackedBundle {
+    pub build_id: str
+    pub project_id: str
+    pub wire_format: str
+    pub manifest_json: str
+    pub manifest_sha256: str
+    pub entries: Vec<PackedFileEntry>
+    /// All emitted files in deterministic sorted path order (path -> raw bytes).
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    pub dedup: ContentDedupStore
+    /// Per-file BLAKE3 digests & coarse flag persisted to `parts.b3` for `runtime.draft`.
+    pub parts: BuildParts
+    pub template: str
+    pub originals_only: bool
+    pub target: str
+}
+
+/// Whether `name` belongs to the startup set (`crates/engine/src/pack.rs`, `0bb59db6d`).
+/// Includes both `scenery/foundation.mesh` and every per-model `scenery/foundation-*.mesh` part file.
+pub fn is_startup_bundle_file(name: str, planar: bool) -> bool {
+    if name == NOTICES_FILENAME || name == "credits.txt" || name == "background.sky" {
+        return false
+    }
+    if planar && (name == "scenery.json" || name == "world.sky" || name.starts_with("scenery/") || name.starts_with("materials/")) {
+        return false
+    }
+    if name.starts_with("scenery/") && !name.starts_with("scenery/foundation") {
+        return false
+    }
+    if name.starts_with("materials/") && name != "materials/coarse.mat" {
+        return false
+    }
+    if name.starts_with("audio/") || name.starts_with("levels/") || name.starts_with("stream/") || name.starts_with(LOADING_FILES) {
+        return false
+    }
+    true
+}
+
+/// Verifies every foundation part file listed in `scenery.json` is present in `present`
+/// (`crates/engine/src/pack.rs::verify_layout`, `0bb59db6d`).
+pub fn verify_scenery_foundation_parts(scenery_json: str, present: pe_codec.SortedMap<bool>) -> Result<u64, EngineFault> {
+    verify_scenery_foundation_parts_at("", scenery_json, present)
+}
+
+priv fn verify_scenery_foundation_parts_at(prefix: str, scenery_json: str, present: pe_codec.SortedMap<bool>) -> Result<u64, EngineFault> {
+    let parts = match art.SceneManifest.parts_from_json(scenery_json) {
+        .Some(ps) => move ps
+        .None => return .Ok(0u64)
+    }
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        let file = "${prefix}scenery/${part.name}.mesh"
+        if !present.contains(file) {
+            let jb = std.bytes.Bytes.with_capacity(64u64)
+            for mi in 0u64..part.models.len() {
+                if mi > 0u64 { jb.push_str(", ") }
+                jb.push_str(part.models[mi])
+            }
+            let models_str = std.text.from_utf8_lossy(jb.view_of())
+            return .Err(EngineFault.new(
+                "verify_failed",
+                "build is missing ${file} with the geometry of ${models_str}",
+            ))
+        }
+    }
+    .Ok(parts.len())
+}
+
+/// Validates a parsed `levels.json` index structure matching `web/levels.mjs` and
+/// `origin/main:crates/engine/src/levels.rs::verify`. Returns `(is_streamed, sorted (name, prefix) pairs)`.
+priv fn validate_levels_index_doc(levels_json: str) -> Result<(bool, Vec<(str, str)>), EngineFault> {
+    let lv = parse_json_obj(levels_json)?
+    if j_opt_u64(lv, "version", 0u64)? != 1u64 {
+        return .Err(EngineFault.new("verify_failed", "invalid level index version"))
+    }
+    let initial = j_req_str(lv, "initial")?
+    let streamed = match lv.get_view("stream") {
+        .Some(sv) => !sv.is_null()
+        .None => false
+    }
+    let .Some(.Object { keys, values }) = lv.get_view("scenes") else {
+        return .Err(EngineFault.new("verify_failed", "level index missing scenes map"))
+    }
+    if keys.len() == 0u64 || keys.len() > 4096u64 {
+        return .Err(EngineFault.new("verify_failed", "level index scenes count out of bounds"))
+    }
+    let has_initial = false
+    let seen_folders = pe_codec.SortedMap.new<bool>()
+    let out = Vec.with_capacity<(str, str)>(keys.len())
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        let .Some(folder) = values[i].as_str() else {
+            return .Err(EngineFault.new("verify_failed", "level '${name}' has non-string folder"))
+        }
+        if name == initial {
+            has_initial = true
+            if !folder.is_empty() {
+                return .Err(EngineFault.new("verify_failed", "initial level '${initial}' must have empty folder prefix"))
+            }
+        } else if !streamed {
+            if !is_valid_level_folder_prefix(folder) {
+                return .Err(EngineFault.new("verify_failed", "invalid level folder '${folder}' for '${name}'"))
+            }
+            if seen_folders.contains(folder) {
+                return .Err(EngineFault.new("verify_failed", "duplicate level folder '${folder}'"))
+            }
+            let _ = seen_folders.insert(folder.clone(), true)
+        }
+        out.push((name.clone(), folder.clone()))
+    }
+    if !has_initial {
+        return .Err(EngineFault.new("verify_failed", "level index missing initial scene '${initial}'"))
+    }
+    if streamed && keys.len() != 1u64 {
+        return .Err(EngineFault.new("verify_failed", "streamed level index must list only the initial scene"))
+    }
+    .Ok((streamed, move out))
+}
+
+priv fn bundle_skip_ws(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn bundle_read_json_str(bytes: [u8], start: u64) -> Option<(str, u64)> {
+    if start >= bytes.len() || bytes[start] != 34u8 { return .None }
+    let i = start + 1u64
+    while i < bytes.len() {
+        if bytes[i] == 92u8 {
+            i += 2u64
+            continue
+        }
+        if bytes[i] == 34u8 {
+            let raw = std.text.from_utf8_lossy(bytes[start..(i + 1u64)])
+            let parsed = std.json.Value.parse(raw) catch { _ => return .None }
+            let .Some(s) = parsed.as_str() else { return .None }
+            return .Some((s.clone(), i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bundle_skip_json_val(bytes: [u8], start: u64) -> Option<u64> {
+    let i = bundle_skip_ws(bytes, start)
+    if i >= bytes.len() { return .None }
+    let b = bytes[i]
+    if b == 123u8 || b == 91u8 {
+        let depth: i32 = 0i32
+        let in_str = false
+        while i < bytes.len() {
+            let ch = bytes[i]
+            if in_str {
+                if ch == 92u8 { i += 2u64; continue }
+                if ch == 34u8 { in_str = false }
+            } else if ch == 34u8 {
+                in_str = true
+            } else if ch == 123u8 || ch == 91u8 {
+                depth += 1i32
+            } else if ch == 125u8 || ch == 93u8 {
+                depth -= 1i32
+                if depth == 0i32 { return .Some(i + 1u64) }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    if b == 34u8 {
+        let .Some((_, next)) = bundle_read_json_str(bytes, i) else { return .None }
+        return .Some(next)
+    }
+    while i < bytes.len()
+        && bytes[i] != 44u8 && bytes[i] != 125u8 && bytes[i] != 93u8
+        && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 10u8 && bytes[i] != 13u8
+    {
+        i += 1u64
+    }
+    .Some(i)
+}
+
+/// Extracts exact UTF-8 byte ranges `(start, end)` of every direct member inside a top-level
+/// `"cells"` object in a paged bundle (`stream/bundles/p*.json`), matching
+/// the compiled StreamArchive 1:1 with zero JSON float reformatting drift.
+pub fn extract_bundle_cell_slices(bytes: [u8]) -> Option<pe_codec.SortedMap<(u64, u64)>> {
+    let i = bundle_skip_ws(bytes, 0u64)
+    if i >= bytes.len() || bytes[i] != 123u8 { return .None }
+    i = bundle_skip_ws(bytes, i + 1u64)
+    while i < bytes.len() && bytes[i] != 125u8 {
+        let .Some((key, after_k)) = bundle_read_json_str(bytes, i) else { return .None }
+        i = bundle_skip_ws(bytes, after_k)
+        if i >= bytes.len() || bytes[i] != 58u8 { return .None }
+        i = bundle_skip_ws(bytes, i + 1u64)
+        if key == "cells" {
+            if i >= bytes.len() || bytes[i] != 123u8 { return .None }
+            i = bundle_skip_ws(bytes, i + 1u64)
+            let slices = pe_codec.SortedMap.new<(u64, u64)>()
+            while i < bytes.len() && bytes[i] != 125u8 {
+                let .Some((ckey, after_ck)) = bundle_read_json_str(bytes, i) else { return .None }
+                i = bundle_skip_ws(bytes, after_ck)
+                if i >= bytes.len() || bytes[i] != 58u8 { return .None }
+                let vs = bundle_skip_ws(bytes, i + 1u64)
+                let .Some(ve) = bundle_skip_json_val(bytes, vs) else { return .None }
+                let _ = slices.insert(ckey, (vs, ve))
+                i = bundle_skip_ws(bytes, ve)
+                if i < bytes.len() && bytes[i] == 44u8 {
+                    i = bundle_skip_ws(bytes, i + 1u64)
+                } else {
+                    break
+                }
+            }
+            return .Some(move slices)
+        }
+        let .Some(end_v) = bundle_skip_json_val(bytes, i) else { return .None }
+        i = bundle_skip_ws(bytes, end_v)
+        if i < bytes.len() && bytes[i] == 44u8 {
+            i = bundle_skip_ws(bytes, i + 1u64)
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+/// Validates the top-level `levels.json` streamed catalog schema and deferred startup flags,
+/// returning `(paged, page_names)` matching `origin/main:crates/engine/src/levels/stream.rs::verify`.
+priv fn validate_streamed_levels_catalog(
+    levels_json: str,
+    present: pe_codec.SortedMap<bool>,
+    startup_map: pe_codec.SortedMap<bool>,
+) -> Result<(bool, Vec<str>), EngineFault> {
+    let lv = parse_json_obj(levels_json)?
+    let .Some(sv) = lv.get_view("stream") else {
+        return .Err(EngineFault.new("verify_failed", "streamed levels.json missing stream metadata"))
+    }
+    if !sv.is_object() {
+        return .Err(EngineFault.new("verify_failed", "streamed levels.json stream field must be an object"))
+    }
+    let size = j_opt_u64(sv, "size", 0u64)?
+    if size < 8u64 || size > 2048u64 {
+        return .Err(EngineFault.new("verify_failed", "invalid stream.size in levels.json"))
+    }
+    let segs = j_opt_u64(sv, "segments", 0u64)?
+    if segs < 8u64 || segs > 128u64 {
+        return .Err(EngineFault.new("verify_failed", "invalid stream.segments in levels.json"))
+    }
+    let cells_total = j_opt_u64(sv, "cells", 0u64)?
+    let named = j_opt_u64(sv, "named", 0u64)?
+    if named == 0u64 || cells_total < named {
+        return .Err(EngineFault.new("verify_failed", "invalid stream.cells or stream.named in levels.json"))
+    }
+    if j_opt_u64(sv, "page", 0u64)? != STREAM_FAR_PAGE.to_u64()
+        || j_opt_u64(sv, "farSamples", 0u64)? != STREAM_FAR_SAMPLES.to_u64()
+        || j_opt_str(sv, "folder") != .Some("stream/")
+    {
+        return .Err(EngineFault.new("verify_failed", "invalid stream page parameters in levels.json"))
+    }
+    match sv.get_view("initialCell") {
+        .Some(.List { items }) if items.len() == 3u64 => {}
+        _ => return .Err(EngineFault.new("verify_failed", "stream.initialCell must be [x,y,z]"))
+    }
+    let page_names = texts_of(sv, "pages")?
+    let .Some(man) = sv.get_view("manifest") else {
+        return .Err(EngineFault.new("verify_failed", "streamed levels.json missing stream.manifest"))
+    }
+    if !man.is_object()
+        || j_opt_u64(man, "version", 0u64)? != 1u64
+        || j_opt_u64(man, "threshold", 0u64)? == 0u64
+        || j_opt_str(man, "folder") != .Some("stream/manifests/")
+        || j_opt_str(man, "bundleFolder") != .Some("stream/bundles/")
+    {
+        return .Err(EngineFault.new("verify_failed", "invalid stream.manifest header in levels.json"))
+    }
+    let mode = j_req_str(man, "mode")?
+    if mode != "inline" && mode != "paged" {
+        return .Err(EngineFault.new("verify_failed", "invalid stream.manifest.mode '${mode}'"))
+    }
+    let paged = mode == "paged"
+    let man_pages = texts_of(man, "pages")?
+    if man_pages.len() != page_names.len() {
+        return .Err(EngineFault.new("verify_failed", "stream.pages and stream.manifest.pages disagree"))
+    }
+    for i in 0u64..page_names.len() {
+        if man_pages[i] != page_names[i] {
+            return .Err(EngineFault.new("verify_failed", "stream.pages and stream.manifest.pages disagree"))
+        }
+    }
+
+    for pi in 0u64..present.len() {
+        if present.key_at(pi) is .Some(pk) {
+            if pk.starts_with("stream/") {
+                if startup_map.get_cloned(pk) != .Some(false) {
+                    return .Err(EngineFault.new("verify_failed", "streamed resource '${pk}' in startup budget"))
+                }
+                if paged && pk.starts_with("stream/cells/") {
+                    return .Err(EngineFault.new("verify_failed", "paged streamed world must not inline individual stream/cells/* packages in startup manifest"))
+                }
+            }
+        }
+    }
+    .Ok((paged, move page_names))
+}
+
+priv fn verify_streamed_page_manifest_and_cells(
+    pname: str,
+    paged: bool,
+    m_bytes: [u8],
+    files_meta: pe_codec.SortedMap<(u64, str)>,
+    bundle_bytes_opt: Option<[u8]>,
+) -> Result<(), EngineFault> {
+    let mfile = "stream/manifests/${pname}.json"
+    let pfile = "stream/pages/${pname}.json"
+    let expected_mode = if paged { "paged" } else { "inline" }
+    let mv = parse_json_obj(std.text.from_utf8_lossy(m_bytes))?
+    if j_opt_u64(mv, "version", 0u64)? != 1u64
+        || j_opt_str(mv, "mode") != .Some(expected_mode)
+        || j_opt_str(mv, "name") != .Some(pname.clone())
+    {
+        return .Err(EngineFault.new("verify_failed", "invalid page manifest header in ${mfile}"))
+    }
+    let .Some(pf) = mv.get_view("pageFile") else {
+        return .Err(EngineFault.new("verify_failed", "page manifest ${mfile} missing pageFile"))
+    }
+    let .Some((actual_p_bytes, actual_p_sha)) = files_meta.get_cloned(pfile) else {
+        return .Err(EngineFault.new("verify_failed", "streamed world is missing ${pfile}"))
+    }
+    if j_opt_str(pf, "path") != .Some(pfile.clone())
+        || j_opt_u64(pf, "bytes", 0u64)? != actual_p_bytes
+        || j_opt_str(pf, "sha256") != .Some(actual_p_sha)
+    {
+        return .Err(EngineFault.new("verify_failed", "page manifest ${mfile} does not match ${pfile}"))
+    }
+    let .Some(.Object { keys: ckeys, values: cvals }) = mv.get_view("cells") else {
+        return .Err(EngineFault.new("verify_failed", "missing cells table in ${mfile}"))
+    }
+    if j_opt_u64(mv, "cellCount", 0u64)? != ckeys.len() {
+        return .Err(EngineFault.new("verify_failed", "page manifest ${mfile} cell count mismatch"))
+    }
+
+    if paged {
+        let bfile = "stream/bundles/${pname}.json"
+        let .Some(bbytes) = bundle_bytes_opt else {
+            return .Err(EngineFault.new("verify_failed", "streamed world is missing ${bfile}"))
+        }
+        let .Some(bm) = mv.get_view("bundle") else {
+            return .Err(EngineFault.new("verify_failed", "page manifest ${mfile} missing bundle metadata"))
+        }
+        if j_opt_str(bm, "path") != .Some(bfile.clone())
+            || j_opt_u64(bm, "bytes", 0u64)? != bbytes.len()
+            || j_opt_str(bm, "sha256") != .Some(pe_codec.sha256(bbytes))
+        {
+            return .Err(EngineFault.new("verify_failed", "page manifest ${mfile} bundle digest does not match ${bfile}"))
+        }
+        let .Some(slices) = extract_bundle_cell_slices(bbytes) else {
+            return .Err(EngineFault.new("verify_failed", "invalid cells table in bundle ${bfile}"))
+        }
+        if slices.len() != ckeys.len() {
+            return .Err(EngineFault.new("verify_failed", "bundle ${bfile} cell table mismatch"))
+        }
+        for ci in 0u64..ckeys.len() {
+            let ck = ckeys[ci]
+            let meta = cvals[ci]
+            let .Some((s_start, s_end)) = slices.get_cloned(ck) else {
+                return .Err(EngineFault.new("verify_failed", "bundle ${bfile} missing cell ${ck}"))
+            }
+            let slice = bbytes[s_start..s_end]
+            if j_opt_u64(meta, "bytes", 0u64)? != slice.len()
+                || j_opt_str(meta, "sha256") != .Some(pe_codec.sha256(slice))
+            {
+                return .Err(EngineFault.new("verify_failed", "bundled cell ${ck} in ${bfile} failed digest verification against ${mfile}"))
+            }
+        }
+    } else {
+        for ci in 0u64..ckeys.len() {
+            let ck = ckeys[ci]
+            let meta = cvals[ci]
+            let cfile = "stream/cells/${ck}.json"
+            if j_opt_str(meta, "path") != .Some(cfile.clone()) {
+                return .Err(EngineFault.new("verify_failed", "page manifest ${mfile} cell ${ck} path mismatch"))
+            }
+            let .Some((actual_c_bytes, actual_c_sha)) = files_meta.get_cloned(cfile) else {
+                return .Err(EngineFault.new("verify_failed", "streamed world is missing ${cfile}"))
+            }
+            if j_opt_u64(meta, "bytes", 0u64)? != actual_c_bytes
+                || j_opt_str(meta, "sha256") != .Some(actual_c_sha)
+            {
+                return .Err(EngineFault.new("verify_failed", "inline cell ${cfile} failed digest verification against ${mfile}"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn verify_streamed_levels_mem(
+    levels_json: str,
+    present: pe_codec.SortedMap<bool>,
+    startup_map: pe_codec.SortedMap<bool>,
+    files_meta: pe_codec.SortedMap<(u64, str)>,
+    logical_stream: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<(), EngineFault> {
+    let (paged, page_names) = validate_streamed_levels_catalog(levels_json, present, startup_map)?
+    for i in 0u64..page_names.len() {
+        let pname = page_names[i]
+        let mfile = "stream/manifests/${pname}.json"
+        let .Some(mbytes) = logical_stream.get_view(mfile) else {
+            return .Err(EngineFault.new("verify_failed", "streamed world is missing ${mfile}"))
+        }
+        if paged {
+            let bfile = "stream/bundles/${pname}.json"
+            let .Some(bbytes) = logical_stream.get_view(bfile) else {
+                return .Err(EngineFault.new("verify_failed", "streamed world is missing ${bfile}"))
+            }
+            verify_streamed_page_manifest_and_cells(pname, true, mbytes.view_of(), files_meta, .Some(bbytes.view_of()))?
+        } else {
+            verify_streamed_page_manifest_and_cells(pname, false, mbytes.view_of(), files_meta, .None)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn verify_streamed_levels_disk(
+    dir: str,
+    folder: str,
+    levels_json: str,
+    files_obj: std.json.Value,
+    present: pe_codec.SortedMap<bool>,
+    startup_map: pe_codec.SortedMap<bool>,
+    files_meta: pe_codec.SortedMap<(u64, str)>,
+) -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let (paged, page_names) = validate_streamed_levels_catalog(levels_json, present, startup_map)?
+    for i in 0u64..page_names.len() {
+        let pname = page_names[i]
+        let mfile = "stream/manifests/${pname}.json"
+        if !present.contains(mfile) {
+            return .Err(EngineFault.new("verify_failed", "streamed world is missing ${mfile}"))
+        }
+        let m_item: Option<std.json.Value> = match files_obj.get_view(mfile) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+        let mbytes = read_logical_export_file("${dir}/${folder}", mfile, m_item)?
+        if paged {
+            let bfile = "stream/bundles/${pname}.json"
+            if !present.contains(bfile) {
+                return .Err(EngineFault.new("verify_failed", "streamed world is missing ${bfile}"))
+            }
+            let b_item: Option<std.json.Value> = match files_obj.get_view(bfile) {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+            let bbytes = read_logical_export_file("${dir}/${folder}", bfile, b_item)?
+            verify_streamed_page_manifest_and_cells(pname, true, mbytes.view_of(), files_meta, .Some(bbytes.view_of()))?
+        } else {
+            verify_streamed_page_manifest_and_cells(pname, false, mbytes.view_of(), files_meta, .None)?
+        }
+    }
+    .Ok(())
+}
+
+/// Verifies every required scenery page, foundation part, material layer (coarse, 256, 512,
+/// `detailEdge`, `virtualEdge` pages), sky background pairing, and inactive-level deferred
+/// startup flag for one level (`origin/main:crates/engine/src/levels.rs::verify`).
+priv fn verify_level_scenery_entries(
+    level_name: str,
+    base: str,
+    scenery_bytes: [u8],
+    present: pe_codec.SortedMap<bool>,
+    startup_map: pe_codec.SortedMap<bool>,
+) -> Result<(), EngineFault> {
+    let cat = art.Catalogue.read(scenery_bytes) catch {
+        e => return .Err(EngineFault.new("verify_failed", "invalid ${base}scenery.json for level '${level_name}': ${e}"))
+    }
+    let required = Vec.new<str>()
+    required.push("${base}scenery.json")
+    required.push("${base}scenery/foundation.mesh")
+    let pnames = cat.scene.page_names()
+    for i in 0u64..pnames.len() {
+        required.push("${base}scenery/${pnames[i]}.mesh")
+    }
+    if !cat.scene.materials.is_empty() {
+        required.push("${base}materials/coarse.mat")
+        for li in 0u64..cat.scene.materials.len() {
+            let l = cat.scene.materials[li]
+            required.push("${base}materials/${l.slot}-256.mat")
+            required.push("${base}materials/${l.slot}-512.mat")
+            if l.detail_edge is .Some(de) {
+                required.push("${base}materials/${l.slot}-${de}.mat")
+            }
+            if l.virtual_edge is .Some(ve) {
+                let vps = art.vt_pages(ve)
+                for vi in 0u64..vps.len() {
+                    let c = vps[vi]
+                    required.push("${base}${art.vt_page_file(l.slot, c.level, c.x, c.y)}")
+                }
+            }
+        }
+    }
+    if cat.scene.background_width > 0u32 {
+        required.push("${base}world.sky")
+        required.push("${base}background.sky")
+        if startup_map.get_cloned("${base}background.sky") != .Some(false) {
+            return .Err(EngineFault.new("verify_failed", "expected deferred background paired with ${base}world.sky"))
+        }
+    }
+    for i in 0u64..required.len() {
+        let key = required[i]
+        if !present.contains(key) {
+            return .Err(EngineFault.new("verify_failed", "level '${level_name}' is missing '${key}'"))
+        }
+        if !base.is_empty() && startup_map.get_cloned(key) != .Some(false) {
+            return .Err(EngineFault.new("verify_failed", "inactive level '${level_name}' file '${key}' in startup budget"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn check_file_size_limit(name: str, bytes: u64, limit: Option<u64>) -> Result<(), EngineFault> {
+    if limit is .Some(max) {
+        if bytes > max {
+            return .Err(EngineFault.new("size_limit", "export file '${name}' (${bytes} bytes) exceeds maxFileBytes (${max})"))
+        }
+    }
+    .Ok(())
+}

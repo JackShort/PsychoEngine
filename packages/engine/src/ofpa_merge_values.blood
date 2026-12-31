@@ -1,0 +1,425 @@
+/// Merges values, components and actors from two sides.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Three-Way Git-Style OFPA Semantic Merge (`three_way_merge_ofpa`)
+// ---------------------------------------------------------------------------
+
+priv fn merge_string_set_3way(
+    base: std.json.Value,
+    ours: std.json.Value,
+    theirs: std.json.Value,
+) -> Option<std.json.Value> {
+    let .List { items: bi } = base else { return .None }
+    let .List { items: oi } = ours else { return .None }
+    let .List { items: ti } = theirs else { return .None }
+
+    let b_set = pe_codec.SortedMap.new<bool>()
+    let o_set = pe_codec.SortedMap.new<bool>()
+    let t_set = pe_codec.SortedMap.new<bool>()
+    let all = pe_codec.SortedMap.new<bool>()
+
+    for i in 0u64..bi.len() {
+        let .Str { value } = bi[i] else { return .None }
+        let _ = b_set.insert(value.clone(), true)
+        let _ = all.insert(value.clone(), true)
+    }
+    for i in 0u64..oi.len() {
+        let .Str { value } = oi[i] else { return .None }
+        let _ = o_set.insert(value.clone(), true)
+        let _ = all.insert(value.clone(), true)
+    }
+    for i in 0u64..ti.len() {
+        let .Str { value } = ti[i] else { return .None }
+        let _ = t_set.insert(value.clone(), true)
+        let _ = all.insert(value.clone(), true)
+    }
+
+    let merged = Vec.new<str>()
+    for i in 0u64..all.len() {
+        let .Some(s) = all.key_at(i) else { continue }
+        let in_b = b_set.contains(s)
+        let in_o = o_set.contains(s)
+        let in_t = t_set.contains(s)
+        // Standard 3-way set merge: keep if both have it, or one added it, or neither deleted it
+        let keep = if in_o && in_t {
+            true
+        } else if in_o && !in_t {
+            !in_b // ours added it; if in_b, theirs removed it
+        } else if !in_o && in_t {
+            !in_b // theirs added it; if in_b, ours removed it
+        } else {
+            false
+        }
+        if keep {
+            merged.push(s.to_owned())
+        }
+    }
+    .Some(texts_value(merged.view_of()))
+}
+
+priv fn merge_json_value_3way(
+    base: std.json.Value,
+    ours: std.json.Value,
+    theirs: std.json.Value,
+    actor_id: str,
+    component: str,
+    field_path: str,
+    conflict_kind: ActorConflictKind,
+    mut conflicts: Vec<ActorMergeConflict>,
+) -> std.json.Value {
+    if ofpa_json_eq(ours, theirs) || ofpa_json_eq(base, theirs) {
+        return ours.clone()
+    }
+    if ofpa_json_eq(base, ours) {
+        return theirs.clone()
+    }
+    if base is .Object { keys: bk, values: bv }
+        && ours is .Object { keys: ok, values: ov }
+        && theirs is .Object { keys: tk, values: tv }
+    {
+        let b_map = pe_codec.SortedMap.with_capacity<u64>(bk.len())
+        let o_map = pe_codec.SortedMap.with_capacity<u64>(ok.len())
+        let t_map = pe_codec.SortedMap.with_capacity<u64>(tk.len())
+        let all = pe_codec.SortedMap.with_capacity<bool>(bk.len() + ok.len() + tk.len())
+        for i in 0u64..bk.len() {
+            let _ = b_map.insert(bk[i].clone(), i)
+            let _ = all.insert(bk[i].clone(), true)
+        }
+        for i in 0u64..ok.len() {
+            let _ = o_map.insert(ok[i].clone(), i)
+            let _ = all.insert(ok[i].clone(), true)
+        }
+        for i in 0u64..tk.len() {
+            let _ = t_map.insert(tk[i].clone(), i)
+            let _ = all.insert(tk[i].clone(), true)
+        }
+
+        let out = empty_object()
+        for i in 0u64..all.len() {
+            let .Some(k_view) = all.key_at(i) else { continue }
+            let k = k_view.to_owned()
+            let bv_opt: Option<std.json.Value> = match b_map.get_cloned(k) { .Some(idx) => .Some(bv[idx].clone()), .None => .None }
+            let ov_opt: Option<std.json.Value> = match o_map.get_cloned(k) { .Some(idx) => .Some(ov[idx].clone()), .None => .None }
+            let tv_opt: Option<std.json.Value> = match t_map.get_cloned(k) { .Some(idx) => .Some(tv[idx].clone()), .None => .None }
+            let next_path = join_field_path(field_path, k)
+            if merge_json_slot_3way(
+                bv_opt,
+                ov_opt,
+                tv_opt,
+                actor_id,
+                component,
+                next_path,
+                conflict_kind,
+                mut conflicts,
+            ) is .Some(val) {
+                add_member(mut out, k, move val)
+            }
+        }
+        return move out
+    }
+
+    conflicts.push(ActorMergeConflict {
+        actor_id: actor_id.clone()
+        component: component.clone()
+        field_path: field_path.clone()
+        kind: conflict_kind
+        base_json: .Some(encode_value_compact(base))
+        ours_json: .Some(encode_value_compact(ours))
+        theirs_json: .Some(encode_value_compact(theirs))
+    })
+    ours.clone()
+}
+
+priv fn merge_json_slot_3way(
+    base: Option<std.json.Value>,
+    ours: Option<std.json.Value>,
+    theirs: Option<std.json.Value>,
+    actor_id: str,
+    component: str,
+    field_path: str,
+    value_conflict_kind: ActorConflictKind,
+    mut conflicts: Vec<ActorMergeConflict>,
+) -> Option<std.json.Value> {
+    if base is .Some(b) && ours is .Some(o) && theirs is .Some(t) {
+        return .Some(merge_json_value_3way(b, o, t, actor_id, component, field_path, value_conflict_kind, mut conflicts))
+    }
+    match (base, ours, theirs) {
+        (.None, .Some(o), .Some(t)) => {
+            if ofpa_json_eq(o, t) {
+                .Some(o.clone())
+            } else if o.is_object() && t.is_object() {
+                // Both branches added the same nested object (e.g. `PluginData`):
+                // auto-merge disjoint keys and report `AddAddConflict` on any colliding field.
+                .Some(merge_json_value_3way(empty_object(), o, t, actor_id, component, field_path, .AddAddConflict, mut conflicts))
+            } else {
+                conflicts.push(ActorMergeConflict {
+                    actor_id: actor_id.clone()
+                    component: component.clone()
+                    field_path: field_path.clone()
+                    kind: .AddAddConflict
+                    base_json: .None
+                    ours_json: .Some(encode_value_compact(o))
+                    theirs_json: .Some(encode_value_compact(t))
+                })
+                .Some(o.clone())
+            }
+        }
+        (.None, .Some(o), .None) => .Some(o.clone())
+        (.None, .None, .Some(t)) => .Some(t.clone())
+        (.None, .None, .None) => .None
+        (.Some(b), .Some(o), .None) => {
+            if ofpa_json_eq(b, o) {
+                .None
+            } else {
+                conflicts.push(ActorMergeConflict {
+                    actor_id: actor_id.clone()
+                    component: component.clone()
+                    field_path: field_path.clone()
+                    kind: .ModifyDeleteConflict
+                    base_json: .Some(encode_value_compact(b))
+                    ours_json: .Some(encode_value_compact(o))
+                    theirs_json: .None
+                })
+                .Some(o.clone())
+            }
+        }
+        (.Some(b), .None, .Some(t)) => {
+            if ofpa_json_eq(b, t) {
+                .None
+            } else {
+                conflicts.push(ActorMergeConflict {
+                    actor_id: actor_id.clone()
+                    component: component.clone()
+                    field_path: field_path.clone()
+                    kind: .ModifyDeleteConflict
+                    base_json: .Some(encode_value_compact(b))
+                    ours_json: .None
+                    theirs_json: .Some(encode_value_compact(t))
+                })
+                .None
+            }
+        }
+        (.Some(_), .None, .None) => .None
+        _ => .None
+    }
+}
+
+/// Merges `components.DataLayers`, cleanly set-merging `layers` alongside any other fields.
+priv fn merge_data_layers_component_3way(
+    base: Option<std.json.Value>,
+    ours: Option<std.json.Value>,
+    theirs: Option<std.json.Value>,
+    actor_id: str,
+    mut conflicts: Vec<ActorMergeConflict>,
+) -> Option<std.json.Value> {
+    if ours is .Some(.Object { keys: ok, values: ov }) && theirs is .Some(.Object { keys: tk, values: tv }) {
+        let base_is_obj = match base {
+            .Some(b) => b.is_object()
+            .None => true
+        }
+        if base_is_obj {
+            let base_present = base is .Some(_)
+            let b_map = pe_codec.SortedMap.new<u64>()
+            let o_map = pe_codec.SortedMap.with_capacity<u64>(ok.len())
+            let t_map = pe_codec.SortedMap.with_capacity<u64>(tk.len())
+            let all = pe_codec.SortedMap.with_capacity<bool>(ok.len() + tk.len() + 2u64)
+
+            if base is .Some(.Object { keys: bk, .. }) {
+                for i in 0u64..bk.len() {
+                    let _ = b_map.insert(bk[i].clone(), i)
+                    let _ = all.insert(bk[i].clone(), true)
+                }
+            }
+            for i in 0u64..ok.len() {
+                let _ = o_map.insert(ok[i].clone(), i)
+                let _ = all.insert(ok[i].clone(), true)
+            }
+            for i in 0u64..tk.len() {
+                let _ = t_map.insert(tk[i].clone(), i)
+                let _ = all.insert(tk[i].clone(), true)
+            }
+
+            let out = empty_object()
+            let conflict_kind = if base_present { ActorConflictKind.FieldConflict } else { ActorConflictKind.AddAddConflict }
+            for i in 0u64..all.len() {
+                let .Some(fk_view) = all.key_at(i) else { continue }
+                let fk = fk_view.to_owned()
+                let bv_opt: Option<std.json.Value> = match (base, b_map.get_cloned(fk)) {
+                    (.Some(.Object { values: bv, .. }), .Some(idx)) => .Some(bv[idx].clone())
+                    _ => .None
+                }
+                let ov_opt: Option<std.json.Value> = match o_map.get_cloned(fk) {
+                    .Some(idx) => .Some(ov[idx].clone())
+                    .None => .None
+                }
+                let tv_opt: Option<std.json.Value> = match t_map.get_cloned(fk) {
+                    .Some(idx) => .Some(tv[idx].clone())
+                    .None => .None
+                }
+                if fk == "layers" {
+                    if ov_opt is .Some(o_l) && tv_opt is .Some(t_l) {
+                        let b_list = match bv_opt {
+                            .Some(b_l) => b_l.clone()
+                            .None => list_value(Vec.new<std.json.Value>())
+                        }
+                        if merge_string_set_3way(b_list, o_l, t_l) is .Some(merged_list) {
+                            add_member(mut out, "layers", move merged_list)
+                            continue
+                        }
+                    }
+                }
+                if merge_json_slot_3way(
+                    bv_opt,
+                    ov_opt,
+                    tv_opt,
+                    actor_id,
+                    "DataLayers",
+                    fk,
+                    conflict_kind,
+                    mut conflicts,
+                ) is .Some(val) {
+                    add_member(mut out, fk, move val)
+                }
+            }
+            return .Some(move out)
+        }
+    }
+    merge_json_slot_3way(
+        base,
+        ours,
+        theirs,
+        actor_id,
+        "DataLayers",
+        "",
+        .FieldConflict,
+        mut conflicts,
+    )
+}
+
+/// Performs component-level & field-level 3-way merge of a single actor object (`base`, `ours`, `theirs`).
+priv fn merge_actor_object_3way(
+    actor_id: str,
+    base: std.json.Value,
+    ours: std.json.Value,
+    theirs: std.json.Value,
+    mut conflicts: Vec<ActorMergeConflict>,
+) -> std.json.Value {
+    if ofpa_json_eq(ours, theirs) || ofpa_json_eq(base, theirs) {
+        return ours.clone()
+    }
+    if ofpa_json_eq(base, ours) {
+        return theirs.clone()
+    }
+    let .Object { keys: bk, values: bv } = base else {
+        return merge_json_value_3way(base, ours, theirs, actor_id, "", "", .FieldConflict, mut conflicts)
+    }
+    let .Object { keys: ok, values: ov } = ours else {
+        return merge_json_value_3way(base, ours, theirs, actor_id, "", "", .FieldConflict, mut conflicts)
+    }
+    let .Object { keys: tk, values: tv } = theirs else {
+        return merge_json_value_3way(base, ours, theirs, actor_id, "", "", .FieldConflict, mut conflicts)
+    }
+
+    let b_map = pe_codec.SortedMap.with_capacity<u64>(bk.len())
+    let o_map = pe_codec.SortedMap.with_capacity<u64>(ok.len())
+    let t_map = pe_codec.SortedMap.with_capacity<u64>(tk.len())
+    let all = pe_codec.SortedMap.with_capacity<bool>(bk.len() + ok.len() + tk.len())
+    for i in 0u64..bk.len() {
+        let _ = b_map.insert(bk[i].clone(), i)
+        let _ = all.insert(bk[i].clone(), true)
+    }
+    for i in 0u64..ok.len() {
+        let _ = o_map.insert(ok[i].clone(), i)
+        let _ = all.insert(ok[i].clone(), true)
+    }
+    for i in 0u64..tk.len() {
+        let _ = t_map.insert(tk[i].clone(), i)
+        let _ = all.insert(tk[i].clone(), true)
+    }
+
+    let out = empty_object()
+    for i in 0u64..all.len() {
+        let .Some(k_view) = all.key_at(i) else { continue }
+        let k = k_view.to_owned()
+        let bv_opt: Option<std.json.Value> = match b_map.get_cloned(k) { .Some(idx) => .Some(bv[idx].clone()), .None => .None }
+        let ov_opt: Option<std.json.Value> = match o_map.get_cloned(k) { .Some(idx) => .Some(ov[idx].clone()), .None => .None }
+        let tv_opt: Option<std.json.Value> = match t_map.get_cloned(k) { .Some(idx) => .Some(tv[idx].clone()), .None => .None }
+
+        if k == "components" {
+            if bv_opt is .Some(.Object { keys: cbk, values: cbv })
+                && ov_opt is .Some(.Object { keys: cok, values: cov })
+                && tv_opt is .Some(.Object { keys: ctk, values: ctv })
+            {
+                let cb_map = pe_codec.SortedMap.with_capacity<u64>(cbk.len())
+                let co_map = pe_codec.SortedMap.with_capacity<u64>(cok.len())
+                let ct_map = pe_codec.SortedMap.with_capacity<u64>(ctk.len())
+                let comp_all = pe_codec.SortedMap.with_capacity<bool>(cbk.len() + cok.len() + ctk.len())
+                for j in 0u64..cbk.len() {
+                    let _ = cb_map.insert(cbk[j].clone(), j)
+                    let _ = comp_all.insert(cbk[j].clone(), true)
+                }
+                for j in 0u64..cok.len() {
+                    let _ = co_map.insert(cok[j].clone(), j)
+                    let _ = comp_all.insert(cok[j].clone(), true)
+                }
+                for j in 0u64..ctk.len() {
+                    let _ = ct_map.insert(ctk[j].clone(), j)
+                    let _ = comp_all.insert(ctk[j].clone(), true)
+                }
+                let merged_comps = empty_object()
+                for j in 0u64..comp_all.len() {
+                    let .Some(cname_view) = comp_all.key_at(j) else { continue }
+                    let cname = cname_view.to_owned()
+                    let c_b: Option<std.json.Value> = match cb_map.get_cloned(cname) { .Some(idx) => .Some(cbv[idx].clone()), .None => .None }
+                    let c_o: Option<std.json.Value> = match co_map.get_cloned(cname) { .Some(idx) => .Some(cov[idx].clone()), .None => .None }
+                    let c_t: Option<std.json.Value> = match ct_map.get_cloned(cname) { .Some(idx) => .Some(ctv[idx].clone()), .None => .None }
+                    let merged_c = if cname == "DataLayers" {
+                        merge_data_layers_component_3way(c_b, c_o, c_t, actor_id, mut conflicts)
+                    } else {
+                        merge_json_slot_3way(
+                            c_b,
+                            c_o,
+                            c_t,
+                            actor_id,
+                            cname,
+                            "",
+                            .FieldConflict,
+                            mut conflicts,
+                        )
+                    }
+                    if merged_c is .Some(cval) {
+                        add_member(mut merged_comps, cname, move cval)
+                    }
+                }
+                add_member(mut out, "components", move merged_comps)
+                continue
+            }
+        } else if k == "dataLayers" || k == "tags" {
+            if ov_opt is .Some(o_l) && tv_opt is .Some(t_l) {
+                let b_list = match bv_opt {
+                    .Some(b_l) => b_l.clone()
+                    .None => list_value(Vec.new<std.json.Value>())
+                }
+                if merge_string_set_3way(b_list, o_l, t_l) is .Some(merged_list) {
+                    add_member(mut out, k, move merged_list)
+                    continue
+                }
+            }
+        }
+
+        if merge_json_slot_3way(
+            bv_opt,
+            ov_opt,
+            tv_opt,
+            actor_id,
+            "",
+            k,
+            .FieldConflict,
+            mut conflicts,
+        ) is .Some(v) {
+            add_member(mut out, k, move v)
+        }
+    }
+    move out
+}

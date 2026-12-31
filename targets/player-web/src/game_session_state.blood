@@ -1,0 +1,487 @@
+/// What a game tells its page: status, HUD, events and camera.
+namespace pe_player_web
+
+pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
+    let digest = g.run.digest()
+    let active_plugins = g.run.plugins.active_names()
+    let state_raw = g.run.module.snapshot_state_json()
+    let state_json = if state_raw.is_empty() { "{}" } else { state_raw }
+    let ui_raw = if g.run.state.play.ui_json.is_empty() { "{}" } else { g.run.state.play.ui_json }
+    let outcome_raw = g.run.state.outcome_json()
+    let jb = world.JsonBuf.with_capacity(512u64 + state_json.len() + ui_raw.len())
+    jb.push_raw("{\"simulation\":")
+    jb.push_str(g.run.simulation)
+    jb.push_raw(",\"seed\":")
+    jb.push_u32(g.run.state.seed)
+    jb.push_raw(",\"seat\":")
+    jb.push_seat(g.run.state.player)
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(g.run.state.tick)
+    jb.push_raw(",\"horizon\":")
+    jb.push_u32(g.run.horizon)
+    jb.push_raw(",\"ended\":")
+    jb.push_bool(!(g.run.state.result is .None))
+    jb.push_raw(",\"result\":")
+    jb.push_raw(outcome_raw)
+    jb.push_raw(",\"outcome\":")
+    jb.push_raw(outcome_raw)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(digest)
+    jb.push_raw(",\"orders\":")
+    jb.push_u32(g.run.state.orders)
+    jb.push_raw(",\"limit\":")
+    jb.push_u32(g.run.state.limit)
+    jb.push_raw(",\"error\":")
+    if g.run.paused_error is .Some(why) { jb.push_str(why) } else { jb.push_raw("null") }
+    if !g.run.program_epochs.is_empty() {
+        jb.push_raw(",\"epochs\":[")
+        for i in 0u64..g.run.program_epochs.len() {
+            if i != 0u64 { jb.push_byte(44u8) }
+            jb.push_raw(g.run.program_epochs[i].stamp.text())
+        }
+        jb.push_raw("],\"epoch\":")
+        jb.push_u64(g.run.applied_programs)
+    }
+    if g.started_as_game { g.write_play_status(mut jb, state_json, ui_raw) }
+    jb.push_raw(",\"events\":")
+    jb.push_u64(g.run.events.len())
+    jb.push_raw(",\"receipts\":")
+    jb.push_u64(g.run.receipts.len())
+    jb.push_raw(",\"entities\":")
+    jb.push_u64(if g.run.template is .Some(authored) { authored.scene.entities.len() } else { 0u64 })
+    jb.push_raw(",\"activePlugins\":[")
+    for i in 0u64..active_plugins.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(active_plugins[i])
+    }
+    jb.push_raw("],\"issues\":")
+    jb.push_u64(g.read_issues.len())
+    let calls = g.script_calls()
+    jb.push_raw(",\"script\":{\"calls\":")
+    jb.push_u64(calls)
+    jb.push_raw(",\"requests\":")
+    jb.push_u64(calls)
+    jb.push_raw(",\"heap\":")
+    jb.push_u64(g.script_bytes())
+    jb.push_raw("},\"scriptHeapScope\":\"hostPayloadBytes\"")
+    jb.push_raw(",\"scriptRuntime\":")
+    jb.push_str(g.script_runtime())
+    jb.push_raw(",\"runtime\":\"venom-wasm32\"}")
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    out
+}
+
+priv fn WebGameSession.write_play_status(g: WebGameSession, mut jb: world.JsonBuf, state_json: str, ui_raw: str) {
+    jb.push_raw(",\"play\":{\"actors\":")
+    jb.push_u64(g.run.state.play.poses.len())
+    jb.push_raw(",\"bodies\":")
+    jb.push_u64(g.run.state.play.physics.entries.len())
+    jb.push_raw(",\"state\":")
+    jb.push_raw(state_json)
+    jb.push_raw(",\"camera\":")
+    jb.push_raw(g.run.state.play.camera_json())
+    jb.push_raw(",\"ui\":")
+    jb.push_raw(ui_raw)
+    if g.run.state.play.runtime.levels is .Some(_) {
+        jb.push_raw(",\"level\":")
+        jb.push_raw(g.run.state.play.level_view_json())
+    }
+    jb.push_byte(125u8)
+}
+
+/// Existing voices and the listener count metres from where the level
+/// opened. A cursor is also visible to gameplay, in the local frame, so
+/// convert only its presentation copy. Event packets already use this frame.
+priv fn write_mixer_cursors(mut jb: world.JsonBuf, cursors: world.SoundTransport, by: [f64;3]) {
+    let raw = cursors.view_json()
+    if by == [0.0f64;3] { jb.push_raw(raw); return }
+    let .Ok(.Object { keys, values }) = (try std.json.Value.parse(raw)) else { jb.push_raw(raw); return }
+    jb.push_byte(123u8)
+    for i in 0u64..keys.len() {
+        if i != 0u64 { jb.push_byte(44u8) }
+        jb.push_key(keys[i])
+        jb.push_raw(world.carry_sound(values[i],by).encode())
+    }
+    jb.push_byte(125u8)
+}
+
+/// Only the committed fields consumed by interface scripts. A UI frame does
+/// not need a replay digest, receipts, controls or a full ledger.
+pub fn WebGameSession.ui_model_json(mut g: WebGameSession) -> str {
+    let ui = if g.run.state.play.ui_json.is_empty() { "{}" } else { g.run.state.play.ui_json }
+    let out = world.JsonBuf.with_capacity(256u64 + ui.len())
+    out.push_raw("{\"tick\":")
+    out.push_u32(g.run.state.tick)
+    out.push_raw(",\"outcome\":")
+    out.push_raw(g.run.state.outcome_json())
+    out.push_raw(",\"ui\":")
+    out.push_raw(ui)
+    out.push_raw(",\"play\":{\"camera\":")
+    out.push_raw(g.run.state.play.camera_json())
+    if g.run.state.play.runtime.levels is .Some(level) {
+        out.push_raw(",\"level\":")
+        out.push_raw(level.summary_json())
+    }
+    out.push_raw("}}")
+    let text = out.into_str()
+    g.last_out = text.clone()
+    text
+}
+
+pub fn WebGameSession.hud_json(mut g: WebGameSession) -> str {
+    g.build_hud(true)
+}
+
+/// Per-frame presentation has no need to serialize and hash the simulation.
+/// Explicit HUD snapshots, status, saves and network verification keep their digest.
+pub fn WebGameSession.frame_hud_json(mut g: WebGameSession) -> str {
+    g.build_hud(false)
+}
+
+priv fn WebGameSession.build_hud(mut g: WebGameSession, include_digest: bool) -> str {
+    let ui_raw = if g.run.state.play.ui_json.is_empty() { "{}" } else { g.run.state.play.ui_json }
+    let jb = world.JsonBuf.with_capacity(768u64 + ui_raw.len())
+    g.write_hud(mut jb, include_digest, ui_raw)
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    out
+}
+
+/// Presentation does not pay for a simulation digest or extra copies of
+/// the individual HUD and event strings. Explicit readers remain independent.
+fn WebGameSession.picture_feedback(mut g: WebGameSession, all: bool, first: u64) -> str {
+    let pending = g.run.events.len() - first
+    let jb = world.JsonBuf.with_capacity(1024u64 + 2u64 * g.run.state.play.ui_json.len() + pending * 96u64)
+    jb.push_raw("{\"hud\":")
+    g.write_hud(mut jb, false, if g.run.state.play.ui_json.is_empty() { "{}" } else { g.run.state.play.ui_json })
+    jb.push_raw(",\"events\":")
+    g.write_events(mut jb, first)
+    jb.push_raw(",\"all\":")
+    jb.push_bool(all)
+    if g.take_progress_json() is .Some(write) {
+        jb.push_raw(",\"progress\":")
+        jb.push_raw(write)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn WebGameSession.write_hud(g: WebGameSession, mut jb: world.JsonBuf, include_digest: bool, ui_raw: str) {
+    jb.push_raw("{\"tick\":")
+    jb.push_u32(g.run.state.tick)
+    jb.push_raw(",\"seed\":")
+    jb.push_u32(g.run.state.seed)
+    jb.push_raw(",\"seat\":")
+    jb.push_u8(0u8)
+    jb.push_raw(",\"horizon\":")
+    jb.push_u32(g.run.horizon)
+    jb.push_raw(",\"ended\":")
+    jb.push_bool(!(g.run.state.result is .None))
+    if include_digest {
+        jb.push_raw(",\"digest\":")
+        jb.push_str(g.run.digest())
+    }
+    jb.push_raw(",\"outcome\":")
+    jb.push_raw(g.run.state.outcome_json())
+    jb.push_raw(",\"receipt\":")
+    if g.run.receipts.is_empty() {
+        jb.push_raw("null")
+    } else {
+        let last_r = g.run.receipts[g.run.receipts.len() - 1u64]
+        jb.push_raw("{\"tick\":")
+        jb.push_u32(last_r.tick)
+        jb.push_raw(",\"id\":")
+        jb.push_str(last_r.id)
+        jb.push_raw(",\"accepted\":")
+        jb.push_bool(last_r.accepted)
+        jb.push_raw(",\"reason\":")
+        jb.push_str(last_r.reason)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw(",\"groups\":[],\"ui\":")
+    jb.push_raw(ui_raw)
+    jb.push_raw(",\"play\":")
+    if g.started_as_game { g.write_play_hud(mut jb, ui_raw) } else { jb.push_raw("null") }
+    jb.push_byte(125u8)
+}
+
+priv fn WebGameSession.write_play_hud(g: WebGameSession, mut jb: world.JsonBuf, ui_raw: str) {
+    let by = g.run.state.play.effect_frame()
+    let tick = g.run.state.tick
+    let carried = g.run.state.play.listener_carried(tick)
+    let has_frame = by != [0.0f64;3] || carried || tick == 1u32
+    let has_level = g.run.state.play.runtime.levels is .Some(_)
+    // The game owns its UI keys, including "controls". Only replace the
+    // engine fields actually emitted on this tick. Cursors always expire.
+    jb.push_byte(123u8)
+    let first_play = true
+    let line = g.run.state.play.runtime.sequences.subtitle()
+    if line is .Some(text) {
+        jb.push_key("subtitle")
+        jb.push_raw(text.encode())
+        first_play = false
+    }
+    if (try std.json.Value.parse(ui_raw)) is .Ok(.Object { keys, values }) {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let k = keys[i]
+            if k == "camera" || k == "soundCursors" || (k == "subtitle" && line is .Some(_)) || (has_frame && k == "soundFrame") || (has_level && k == "level") { continue }
+            if !first_play { jb.push_byte(44u8) }
+            first_play = false
+            jb.push_key(k)
+            jb.push_raw(std.json.Value.encode(values[i]))
+        }
+    }
+    if has_frame {
+        if !first_play { jb.push_byte(44u8) }
+        first_play = false
+        jb.push_raw("\"soundFrame\":{\"offset\":[")
+        for i in 0u64..3u64 {
+            if i != 0u64 { jb.push_byte(44u8) }
+            jb.push_f64(by[i].to_f32().to_f64())
+        }
+        jb.push_raw("],\"carried\":")
+        jb.push_bool(carried)
+        if tick == 1u32 {
+            jb.push_raw(",\"cut\":")
+            jb.push_bool(g.run.state.play.listener_jumps(tick))
+        }
+        jb.push_byte(125u8)
+    }
+    if !g.run.state.play.named_sounds.is_empty() {
+        if !first_play { jb.push_byte(44u8) }
+        first_play = false
+        jb.push_raw("\"soundCursors\":")
+        write_mixer_cursors(mut jb,g.run.state.play.named_sounds,by)
+    } else if has_frame {
+        jb.push_raw(",\"soundCursors\":null")
+    }
+    if g.run.state.play.runtime.levels is .Some(lv) {
+        if !first_play { jb.push_byte(44u8) }
+        first_play = false
+        jb.push_raw("\"level\":")
+        jb.push_raw(lv.summary_json())
+    }
+    if !first_play { jb.push_byte(44u8) }
+    jb.push_raw("\"camera\":")
+    jb.push_raw(g.run.state.play.camera_json())
+    jb.push_byte(125u8)
+}
+
+pub fn WebGameSession.events_json(mut g: WebGameSession, from: u64) -> str {
+    let evs = g.run.events
+    let start = if from < evs.len() { from } else { evs.len() }
+    let jb = world.JsonBuf.with_capacity(64u64 + (evs.len() - start) * 96u64)
+    g.write_events(mut jb, start)
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    out
+}
+
+priv fn WebGameSession.write_events(g: WebGameSession, mut jb: world.JsonBuf, start: u64) {
+    let evs = g.run.events
+    jb.push_byte(91u8)
+    for i in start..evs.len() {
+        if i > start { jb.push_byte(44u8) }
+        jb.push_raw("{\"tick\":")
+        jb.push_u32(evs[i].tick)
+        jb.push_raw(",\"kind\":")
+        jb.push_str(evs[i].kind)
+        jb.push_raw(",\"detail\":")
+        jb.push_str(evs[i].detail)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+}
+
+pub fn WebGameSession.receipts_json(mut g: WebGameSession) -> str {
+    let rcs = g.run.receipts
+    let jb = world.JsonBuf.with_capacity(64u64 + rcs.len() * 96u64)
+    jb.push_byte(91u8)
+    for i in 0u64..rcs.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"tick\":")
+        jb.push_u32(rcs[i].tick)
+        jb.push_raw(",\"id\":")
+        jb.push_str(rcs[i].id)
+        jb.push_raw(",\"accepted\":")
+        jb.push_bool(rcs[i].accepted)
+        jb.push_raw(",\"reason\":")
+        jb.push_str(rcs[i].reason)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    out
+}
+
+pub fn WebGameSession.ledger_json(mut g: WebGameSession) -> str {
+    let out = g.run.snapshot_json()
+    g.last_out = out.clone()
+    out
+}
+
+pub fn WebGameSession.play_state_json(mut g: WebGameSession) -> str {
+    let raw = g.run.module.snapshot_state_json()
+    let out = if raw.is_empty() { "{}" } else { raw }
+    g.last_out = out.clone()
+    out
+}
+
+pub fn WebGameSession.budget_telemetry_json(mut g: WebGameSession) -> str {
+    let .Some(authored) = g.run.template else { return "{}" }
+    let out = g.run.state.play.telemetry.to_json(authored.budgets(), .Some(g.script_bytes()))
+    g.last_out = out.clone()
+    out
+}
+
+pub fn WebGameSession.camera_json(mut g: WebGameSession, alpha: f32) -> str {
+    let lens = interpolate_lens(g.run.state.play.previous_camera, g.run.state.play.camera, alpha)
+    let jb = world.JsonBuf.with_capacity(256u64)
+    push_lens_json_web(mut jb, lens)
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    out
+}
+
+/// Computes the exact 257x257 height grid (`row in -128..=128`, `col in -128..=128`, 0.5 m spacing)
+/// matching `origin/main:crates/render/src/lib.rs::Game::terrain`.
+pub fn WebGameSession.build_terrain_grid(mut g: WebGameSession) -> u64 {
+    let terr = g.run.state.play.terrain
+    let n: u64 = 257u64 * 257u64
+    let out = Vec.with_capacity<f32>(n)
+    for row in -128i32..=128i32 {
+        let z = row.to_f32() * 0.5f32
+        for col in -128i32..=128i32 {
+            let x = col.to_f32() * 0.5f32
+            out.push(terr.height(x, z))
+        }
+    }
+    g.last_terrain = move out
+    n
+}
+
+pub fn WebGameSession.motion_sample_json(mut g: WebGameSession, ids_json: str, alpha: f32) -> Result<str, str> {
+    let ids = Vec.new<str>()
+    match try std.json.Value.parse(ids_json) {
+        .Ok(.List { items }) => {
+            if items.len() > 16u64 {
+                g.last_err = "at most 16 selected actors"
+                return .Err("at most 16 selected actors")
+            }
+            for i in 0u64..items.len() {
+                if items[i].as_str() is .Some(s) { ids.push(move s) }
+            }
+        }
+        _ => {}
+    }
+    let a = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let lens = interpolate_lens(g.run.state.play.previous_camera, g.run.state.play.camera, a)
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"tick\":")
+    jb.push_u32(g.run.state.tick)
+    jb.push_raw(",\"input\":")
+    jb.push_raw(g.run.state.play.controls_json())
+    jb.push_raw(",\"camera\":")
+    push_lens_json_web(mut jb, lens)
+    jb.push_raw(",\"actors\":{")
+    let first = true
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(pose) = g.run.state.play.presentation(id, a) else { continue }
+        if !first { jb.push_byte(44u8) }
+        first = false
+        jb.push_key(id)
+        jb.push_raw("{\"translation\":")
+        jb.push_f32_3(pose.at.translation)
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(pose.at.rotation)
+        jb.push_raw(",\"visible\":")
+        jb.push_bool(pose.look.visible)
+        jb.push_raw(",\"clip\":")
+        match pose.look.clip { .Some(c) => jb.push_str(c), .None => jb.push_raw("null") }
+        jb.push_raw(",\"seconds\":")
+        jb.push_f32(g.run.state.play.shown_seconds(id, a))
+        if g.run.state.play.physics.pose(id) is .Some(bp) {
+            jb.push_raw(",\"bodyVelocity\":")
+            jb.push_f32_3(bp.velocity)
+            jb.push_raw(",\"grounded\":")
+            jb.push_bool(bp.grounded)
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("}}")
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    .Ok(move out)
+}
+
+/// A checked proposal is independent of the simulation's current controls. The caller may preview
+/// any layout, including a null layout with no bindings.
+pub fn WebGameSession.bindings_json(mut g: WebGameSession, layout_json: str, remap_json: str) -> Result<str, str> {
+    let plan = match world.ControlPlan.resolve(layout_json, remap_json) {
+        .Ok(p) => move p
+        .Err(why) => { g.last_err = why.clone(); return .Err(why) }
+    }
+    if g.run.template is .Some(authored) && !authored.game.input_contexts.is_empty() {
+        plan = plan.with_input_context_sources(authored.game.input_contexts.view_of())
+    }
+    let out = plan.mapping_json()
+    g.last_out = out.clone()
+    .Ok(move out)
+}
+
+pub fn WebGameSession.offer_progress(mut g: WebGameSession, doc_json: str) -> Result<(), str> {
+    let doc = match world.check_progress(doc_json) {
+        .Ok(d) => move d
+        .Err(why) => { g.last_err = why.clone(); return .Err(why) }
+    }
+    match g.run.offer_progress(doc) {
+        .Ok(()) => .Ok(())
+        .Err(why) => { g.last_err = why.clone(); .Err(why) }
+    }
+}
+
+pub fn WebGameSession.take_progress_json(mut g: WebGameSession) -> Option<str> {
+    let .Some(pw) = g.run.take_progress() else { return .None }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"read\":")
+    jb.push_u64(pw.read)
+    jb.push_raw(",\"sections\":")
+    world.push_progress_sections(mut jb, pw.sections.view_of())
+    jb.push_byte(125u8)
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    .Some(move out)
+}
+
+@inline(never)
+priv fn extract_level_environment_json(raw_world_json: str, level_id: str, fallback_water_y: f32) -> str {
+    if !raw_world_json.is_empty() {
+        if (try web_game_value(raw_world_json)) is .Ok(gv) {
+            if !level_id.is_empty() {
+                if gv.get_view("play") is .Some(pl) {
+                    if pl.get_view("levels") is .Some(lv) {
+                        if lv.get_view("scenes") is .Some(sc) {
+                            if sc.get_view(level_id) is .Some(lvl_v) && lvl_v.is_object() {
+                                if lvl_v.get_view("environment") is .Some(ev) && ev.is_object() {
+                                    return ev.encode()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if gv.get_view("environment") is .Some(ev) && ev.is_object() {
+                return ev.encode()
+            }
+        }
+    }
+    let jb = world.JsonBuf.with_capacity(32u64)
+    jb.push_raw("{\"waterY\":")
+    jb.push_f32(fallback_water_y)
+    jb.push_byte(125u8)
+    jb.into_str()
+}

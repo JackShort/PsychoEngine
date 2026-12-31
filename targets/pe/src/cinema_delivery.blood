@@ -1,0 +1,174 @@
+/// Hands a finished film to the encoder of the system.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Cinema FFmpeg / AVFoundation Host Delivery Handoff (`film.encode` & `film.direct`)
+// ---------------------------------------------------------------------------
+
+priv fn materialize_cinema_masters_for_plan(
+    root: str,
+    proj: engine.Project,
+    plan_id: str,
+) -> Result<(str, u32, u32), engine.EngineFault> needs { engine.Errands, std.sys.Fs } {
+    let man_path = "documents/${plan_id}.manifest.json"
+    let .Some(man_txt) = proj.record(man_path) else {
+        return .Err(engine.EngineFault.new("missing_manifest", "no committed manifest found for film plan '${plan_id}'"))
+    }
+    let mv = engine.parse_json_obj(man_txt)?
+    let src_w = match engine.j_opt_u64(mv, "width", 0u64) { .Ok(v) => v.to_u32(), .Err(_) => 0u32 }
+    let src_h = match engine.j_opt_u64(mv, "height", 0u64) { .Ok(v) => v.to_u32(), .Err(_) => 0u32 }
+
+    let film_dir = safe_join_under(root, ".engine/films/${plan_id}")?
+    if (try std.sys.Fs.make_dir_all(film_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed creating film master dir '${film_dir}'"))
+    }
+    if mv.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let rel_item = keys[i]
+            let dest = safe_join_under(root, ".engine/films/${plan_id}/${rel_item}")?
+            if (std.sys.Fs.exists(dest) catch { _ => false }) { continue }
+            let dig = engine.j_opt_str(values[i], "blake3") ?? ""
+            let fmt = engine.j_opt_str(values[i], "format") ?? (
+                if rel_item.ends_with(".png") { "png" }
+                else if rel_item.ends_with(".wav") { "wav" }
+                else if rel_item.ends_with(".exr") { "exr" }
+                else { "json" }
+            )
+            if dig.is_empty() { continue }
+            match engine.Errands.run(root, pe_plugin.Ask.Stored { digest: dig.clone(), format: fmt.clone() }) {
+                .Bytes { bytes } => write_file_atomic(dest, bytes)?
+                _ => {
+                    if engine.read_stored(root, dig, fmt)? is .Some(bytes) {
+                        write_file_atomic(dest, bytes)?
+                    }
+                }
+            }
+        }
+    }
+    .Ok((film_dir, src_w, src_h))
+}
+
+/// Host delivery handoff for `film.encode` / `film.direct` (`mp4` / `webm`) when
+/// `CinemaAuthorPlugin` returns `host_encoder_required` with a verified `DeliverySpec`.
+/// Invokes `pe_cinema.encode_delivery_ffmpeg` (with automatic fallback to `engine.encode_clip_delivery`
+/// AVFoundation on macOS when FFmpeg is absent and format is `mp4`).
+pub fn host_encode_cinema_delivery(
+    svc: engine.EngineService,
+    at_rev: str,
+    args: std.json.Value,
+    details_json: str,
+    job_folder: str = "",
+) -> Result<str, engine.EngineFault> needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = host_project_root(svc)
+    if !has_disk_project_root(root) {
+        return .Err(engine.EngineFault.with_detail(
+            "host_encoder_required",
+            "FFmpeg movie encoding requires a project folder on disk; master files are intact.",
+            details_json,
+        ))
+    }
+    let det = engine.parse_json_obj(details_json)?
+    let plan_id = engine.j_req_str(det, "plan")?
+    let fmt = engine.j_req_str(det, "format")?
+    let width = (engine.j_opt_u64(det, "width", 0u64)?).to_u32()
+    let height = (engine.j_opt_u64(det, "height", 0u64)?).to_u32()
+    let start_frame = (engine.j_opt_u64(det, "startFrame", 0u64)?).to_u32()
+    let frame_count = (engine.j_opt_u64(det, "frameCount", 0u64)?).to_u32()
+    let fps_p: u32 = 24u32
+    let fps_q: u32 = 1u32
+    if det.get_view("fps") is .Some(.List { items }) && items.len() >= 2u64 {
+        fps_p = (items[0u64].as_u64() ?? 24u64).to_u32()
+        fps_q = (items[1u64].as_u64() ?? 1u64).to_u32()
+    }
+    let audio_samples: Option<u64> = match det.get_view("audioSamples") {
+        .Some(.Null) | .None => .None
+        .Some(v) => v.as_u64()
+    }
+
+    let proj = svc.store.read_revision(at_rev)?
+    let (input_dir, src_w, src_h) = materialize_cinema_masters_for_plan(root, proj, plan_id)?
+    let source_width = if src_w > 0u32 { src_w } else { width }
+    let source_height = if src_h > 0u32 { src_h } else { height }
+
+    let out_rel_dir = engine.j_opt_str(args, "outputDir") ?? "dist/films/${plan_id}"
+    let dest_dir = safe_join_under(root, out_rel_dir)?
+    let spec = pe_cinema.DeliverySpec {
+        plan_id: plan_id.clone()
+        format: fmt.clone()
+        width
+        height
+        source_width
+        source_height
+        start_frame
+        frame_count
+        fps: [fps_p, fps_q]
+        audio_samples
+    }
+    let ffmpeg_ovr = engine.j_opt_str(args, "ffmpeg")
+    let ffprobe_ovr = engine.j_opt_str(args, "ffprobe")
+
+    let watch = pe_codec.EncoderWatch {
+        folder: job_folder.clone(), plan: plan_id.clone(), frames: frame_count.to_u64(),
+        work: "${root}/.engine/work/encode-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    }
+    let preferred = engine.j_opt_str(args, "adapter") ?? (engine.j_opt_str(det, "adapter") ?? "")
+    if preferred != "avfoundation" {
+        match try pe_cinema.encode_delivery_ffmpeg(input_dir, dest_dir, spec, ffmpeg_ovr, ffprobe_ovr, watch) {
+            .Ok(report) => return .Ok(std.json.encode<std.json.Value>(report))
+            .Err(err) => {
+                if err.message == "film delivery cancelled" {
+                    return .Err(engine.EngineFault.new("cancelled", err.message))
+                }
+                let can_avf = fmt == "mp4" && preferred != "ffmpeg" && (std.os.target() is .MacOs)
+                    && ffmpeg_ovr is .None && std.sys.Env.var("ENGINE_FFMPEG") is .None
+                    && err.message.contains("unavailable")
+                if !can_avf {
+                    return .Err(engine.EngineFault.with_detail("film_encode_failed", err.message, details_json))
+                }
+            }
+        }
+    }
+    let stem = pe_cinema.delivery_output_stem(spec)
+    let dest_movie = "${dest_dir}/${stem}.${fmt}"
+    let clip_spec = engine.ClipSpec {
+        format: fmt.clone(), input_dir: input_dir.clone(), width, height,
+        source_width, source_height, start: start_frame, frames: frame_count.to_u64(),
+        fps: [fps_p, fps_q], audio_samples, adapter: .Some("avfoundation"), work_dir: .Some(watch.work.clone())
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(watch.work) }
+    let delivery = engine.encode_clip_delivery(clip_spec, dest_movie, watch)?
+    .Ok(delivery.to_json())
+}
+
+/// Use the timeline's own inverse speed map and shutter bounds. A linear
+/// frame-rate estimate leaves retimed takes at a different final tick.
+priv fn cinema_sequence_take_end(source_proj: engine.Project, args: std.json.Value) -> Option<u32> {
+    if engine.j_opt_str(args, "fromPreview") is .Some(_) { return .None }
+    let direct = false
+    let sequence = match args.get_view("sequence") {
+        .Some(.Str { value }) => {
+            if !pe_plugin.valid_id(value) { return .None }
+            let .Some(raw) = source_proj.record("routes/film.${value}.json") else { return .None }
+            let .Ok(doc) = engine.parse_json_obj(raw) else { return .None }
+            match doc.get_view("timeline") {
+                .Some(tl) => tl.to_owned()
+                .None => doc.clone()
+            }
+        }
+        .Some(v) if v.is_object() => v.to_owned()
+        .None if args.get_view("camera") is .Some(_) || args.get_view("shots") is .Some(_) => {
+            direct = true
+            let action = engine.j_opt_str(args, "action") ?? "render"
+            let quality = engine.j_opt_str(args, "quality") ?? (if action == "preview" { "preview" } else { "review" })
+            let size = pe_cinema.direct_resolution(args, quality) catch { _ => return .None }
+            pe_cinema.direct_compile_sequence(args, action == "still", size) catch { _ => return .None }
+        }
+        _ => return .None
+    }
+    let seq = pe_cinema.Sequence.from_json(sequence) catch { _ => return .None }
+    if !direct && args.get_view("fps") is .Some(_) {
+        seq.fps = pe_cinema.jread_u32_pair(args, "fps", seq.fps, "args") catch { _ => return .None }
+    }
+    if seq.fps[0u64] == 0u32 || seq.fps[1u64] == 0u32 { return .None }
+    .Some(seq.take_end())
+}

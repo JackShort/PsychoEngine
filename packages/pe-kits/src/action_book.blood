@@ -1,0 +1,533 @@
+/// Actions, rules, dialogues and items of the action kit, and the check of a book.
+namespace pe_kits
+
+pub const ACT_VERSION: u32 = 1u32
+pub const ACT_MAX_ENTRIES: u64 = 4096u64
+pub const ACT_MAX_STEPS: u64 = 1024u64
+pub const ACT_MAX_HOLDS: u64 = 1024u64
+pub const ACT_MAX_HISTORY: u64 = 1024u64
+
+/// Venom `@component` + `@world_coord` spatial anchor for an interactable action target.
+/// Automatically rebases `position: std.WorldPos` on floating-origin `shift_frame(delta)`.
+@component
+@world_coord
+@derive(Copy, Eq, Show)
+pub struct ActionAnchor {
+    pub position: std.WorldPos
+    pub radius: f32
+    pub min_dot: f32
+    pub require_sight: bool
+}
+
+/// Venom `@state` canonical header summarizing an `ActionState` (binary snapshot + BLAKE3 hash).
+@state
+@derive(Copy, Eq, Show)
+pub struct ActionStateHeader {
+    pub version: u32
+    pub serial: u32
+    pub turn: u32
+    pub active_holds: u32
+    pub stamina: i64
+    pub max_stamina: i64
+    pub combo_step: u32
+}
+
+/// Active combat/action timing phase for interrupt & cancel windows.
+@derive(Copy, Eq, Show)
+pub enum ActionPhase {
+    Idle
+    Startup
+    Active
+    Recovery
+}
+
+/// Predicate condition matching `actions/rules.psy` (`all`, `none`, `items`).
+pub struct ActionCondition {
+    pub all_flags: Vec<str>
+    pub none_flags: Vec<str>
+    pub items: pe_codec.SortedMap<i64>
+    /// Optional required/forbidden gameplay state tags (e.g. require `"grounded"`, forbid `"stunned"`).
+    pub require_tags: Vec<str>
+    pub forbid_tags: Vec<str>
+}
+
+pub fn ActionCondition.empty() -> ActionCondition {
+    ActionCondition {
+        all_flags: Vec.new<str>()
+        none_flags: Vec.new<str>()
+        items: pe_codec.SortedMap.new<i64>()
+        require_tags: Vec.new<str>()
+        forbid_tags: Vec.new<str>()
+    }
+}
+
+pub fn ActionCondition.clone_cond(c: ActionCondition) -> ActionCondition {
+    ActionCondition {
+        all_flags: vec_str_clone(c.all_flags.view_of())
+        none_flags: vec_str_clone(c.none_flags.view_of())
+        items: map_clone_i64(c.items)
+        require_tags: vec_str_clone(c.require_tags.view_of())
+        forbid_tags: vec_str_clone(c.forbid_tags.view_of())
+    }
+}
+
+/// Spatial interaction rule (`radius`, optional `minDot` cone, `sight` check).
+@derive(Copy, Eq, Show)
+pub struct InteractionRule {
+    pub radius: f32
+    pub has_min_dot: bool
+    pub min_dot: f32
+    pub sight: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionItemDef {
+    pub limit: i64
+    pub start: i64
+}
+
+/// Action definition combining `actions/rules.psy` fields with stamina, frame timings, and combos.
+pub struct ActionDef {
+    pub when: ActionCondition
+    pub cost: pe_codec.SortedMap<i64>
+    pub give: pe_codec.SortedMap<i64>
+    pub set_flags: pe_codec.SortedMap<bool>
+    pub interaction: Option<InteractionRule>
+    pub permission: str
+    pub once: bool
+    pub cooldown: u32
+    pub ttl: u32
+    // Extended gameplay combat/action mechanics (zero by default so rules.psy catalogs stay untouched)
+    pub stamina_cost: i64
+    pub startup_ticks: u32
+    pub active_ticks: u32
+    pub recovery_ticks: u32
+    pub cancel_in_active: bool
+    pub cancel_in_recovery: bool
+    pub combo_next: Vec<str>
+    pub combo_window_ticks: u32
+    pub add_tags: Vec<str>
+    pub remove_tags: Vec<str>
+}
+
+pub fn ActionDef.new() -> ActionDef {
+    ActionDef {
+        when: ActionCondition.empty()
+        cost: pe_codec.SortedMap.new<i64>()
+        give: pe_codec.SortedMap.new<i64>()
+        set_flags: pe_codec.SortedMap.new<bool>()
+        interaction: .None
+        permission: ""
+        once: false
+        cooldown: 0u32
+        ttl: 90u32
+        stamina_cost: 0i64
+        startup_ticks: 0u32
+        active_ticks: 0u32
+        recovery_ticks: 0u32
+        cancel_in_active: false
+        cancel_in_recovery: true
+        combo_next: Vec.new<str>()
+        combo_window_ticks: 0u32
+        add_tags: Vec.new<str>()
+        remove_tags: Vec.new<str>()
+    }
+}
+
+pub struct ActionQuestDef {
+    pub steps: Vec<ActionCondition>
+    pub reward: str
+}
+
+pub struct ActionDlgChoice {
+    pub id: str
+    pub label: str
+    pub when: ActionCondition
+    pub action: str
+    pub next: str
+}
+
+pub struct ActionDlgLine {
+    pub text: str
+    pub choices: Vec<ActionDlgChoice>
+}
+
+pub struct ActionDlgDef {
+    pub entry: str
+    pub lines: pe_codec.SortedMap<ActionDlgLine>
+}
+
+pub struct ActionBook {
+    pub version: u32
+    pub items: pe_codec.SortedMap<ActionItemDef>
+    pub flags: pe_codec.SortedMap<bool>
+    pub actions: pe_codec.SortedMap<ActionDef>
+    pub quests: pe_codec.SortedMap<ActionQuestDef>
+    pub dialogues: pe_codec.SortedMap<ActionDlgDef>
+    pub locales: pe_codec.SortedMap<pe_codec.SortedMap<str>>
+}
+
+pub fn ActionBook.new() -> ActionBook {
+    ActionBook {
+        version: ACT_VERSION
+        items: pe_codec.SortedMap.new<ActionItemDef>()
+        flags: pe_codec.SortedMap.new<bool>()
+        actions: pe_codec.SortedMap.new<ActionDef>()
+        quests: pe_codec.SortedMap.new<ActionQuestDef>()
+        dialogues: pe_codec.SortedMap.new<ActionDlgDef>()
+        locales: pe_codec.SortedMap.new<pe_codec.SortedMap<str>>()
+    }
+}
+
+/// Active item/cooldown reservation hold (`token`, `id`, `target`, `until`).
+@derive(Eq, Show)
+pub struct ActionHold {
+    pub token: u32
+    pub id: str
+    pub target: str
+    pub until: u32
+}
+
+pub fn ActionHold.clone_hold(h: ActionHold) -> ActionHold {
+    ActionHold { token: h.token, id: h.id.clone(), target: h.target.clone(), until: h.until }
+}
+
+@derive(Eq, Show)
+pub struct ActionHistoryRow {
+    pub tick: u32
+    pub talk: str
+    pub line: str
+    pub choice: str
+    pub next: str
+}
+
+pub fn ActionHistoryRow.clone_row(r: ActionHistoryRow) -> ActionHistoryRow {
+    ActionHistoryRow { tick: r.tick, talk: r.talk.clone(), line: r.line.clone(), choice: r.choice.clone(), next: r.next.clone() }
+}
+
+/// Buffered action input queued during startup/active/recovery for deterministic consumption.
+@derive(Eq, Show)
+pub struct BufferedInput {
+    pub action: str
+    pub target: str
+    pub queued_tick: u32
+    pub expires_tick: u32
+}
+
+pub fn BufferedInput.clone_buf(b: BufferedInput) -> BufferedInput {
+    BufferedInput { action: b.action.clone(), target: b.target.clone(), queued_tick: b.queued_tick, expires_tick: b.expires_tick }
+}
+
+/// Caller-owned runtime state for the `actions` kit.
+pub struct ActionState {
+    pub version: u32
+    pub stock: pe_codec.SortedMap<i64>
+    pub flags: pe_codec.SortedMap<bool>
+    pub ready: pe_codec.SortedMap<u32>
+    pub uses: pe_codec.SortedMap<u32>
+    pub quests: pe_codec.SortedMap<u32>
+    pub holds: Vec<ActionHold>
+    pub serial: u32
+    pub talk: str
+    pub line: str
+    pub turn: u32
+    pub history: Vec<ActionHistoryRow>
+    // Extended combat/gameplay state
+    pub stamina: i64
+    pub max_stamina: i64
+    pub stamina_regen: i64
+    pub active_action: str
+    pub action_start_tick: u32
+    pub combo_last_action: str
+    pub combo_expires_tick: u32
+    pub combo_step: u32
+    pub buffer: Vec<BufferedInput>
+    pub tags: pe_codec.SortedMap<bool>
+}
+
+pub fn ActionState.clone_state(s: ActionState) -> ActionState {
+    let holds = Vec.with_capacity<ActionHold>(s.holds.len())
+    for i in 0u64..s.holds.len() { holds.push(s.holds[i].clone_hold()) }
+    let hist = Vec.with_capacity<ActionHistoryRow>(s.history.len())
+    for i in 0u64..s.history.len() { hist.push(s.history[i].clone_row()) }
+    let buf = Vec.with_capacity<BufferedInput>(s.buffer.len())
+    for i in 0u64..s.buffer.len() { buf.push(s.buffer[i].clone_buf()) }
+    ActionState {
+        version: s.version
+        stock: map_clone_i64(s.stock)
+        flags: map_clone_bool(s.flags)
+        ready: map_clone_u32(s.ready)
+        uses: map_clone_u32(s.uses)
+        quests: map_clone_u32(s.quests)
+        holds: move holds
+        serial: s.serial
+        talk: s.talk.clone()
+        line: s.line.clone()
+        turn: s.turn
+        history: move hist
+        stamina: s.stamina
+        max_stamina: s.max_stamina
+        stamina_regen: s.stamina_regen
+        active_action: s.active_action.clone()
+        action_start_tick: s.action_start_tick
+        combo_last_action: s.combo_last_action.clone()
+        combo_expires_tick: s.combo_expires_tick
+        combo_step: s.combo_step
+        buffer: move buf
+        tags: map_clone_bool(s.tags)
+    }
+}
+
+/// Spatial interaction candidate using first-class Venom v4 `Vec3`.
+pub struct ActionTarget {
+    pub id: str
+    pub action: str
+    pub priority: i64
+    pub position: Vec3
+    pub has_observed: bool
+    pub observed_tick: u32
+    pub visible: bool
+}
+
+pub fn ActionTarget.clone_target(t: ActionTarget) -> ActionTarget {
+    ActionTarget {
+        id: t.id.clone(), action: t.action.clone(), priority: t.priority,
+        position: t.position, has_observed: t.has_observed, observed_tick: t.observed_tick, visible: t.visible,
+    }
+}
+
+/// Evaluation context carrying tick, permissions, origin/forward `Vec3`, and optional target.
+pub struct ActionCtx {
+    pub tick: u32
+    pub permissions: Vec<str>
+    pub origin: Option<Vec3>
+    pub forward: Option<Vec3>
+    pub target: Option<ActionTarget>
+}
+
+pub fn ActionCtx.at(tick: u32) -> ActionCtx {
+    ActionCtx { tick, permissions: Vec.new<str>(), origin: .None, forward: .None, target: .None }
+}
+
+pub struct ActionRankRow {
+    pub ok: bool
+    pub reason: str
+    pub detail: str
+    pub id: str
+    pub priority: i64
+    pub action: str
+    pub distance: f32
+    pub planar_distance: f32
+}
+
+pub fn ActionRankRow.clone_row(r: ActionRankRow) -> ActionRankRow {
+    ActionRankRow {
+        ok: r.ok, reason: r.reason.clone(), detail: r.detail.clone(),
+        id: r.id.clone(), priority: r.priority, action: r.action.clone(),
+        distance: r.distance, planar_distance: r.planar_distance,
+    }
+}
+
+pub struct ActionRankResult {
+    pub selected: Option<str>
+    pub rows: Vec<ActionRankRow>
+}
+
+pub struct ActionSettleReply {
+    pub token: u32
+    pub action: str
+    pub cancelled: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionAdvanceReply {
+    pub index: u32
+    pub completed: bool
+}
+
+pub struct ActionDlgChoiceView {
+    pub id: str
+    pub label: str
+    pub enabled: bool
+    pub reason: str
+}
+
+pub struct ActionDlgView {
+    pub turn: u32
+    pub id: str
+    pub text: str
+    pub choices: Vec<ActionDlgChoiceView>
+}
+
+// ---------------------------------------------------------------------------
+// Inspection (`act_inspect`)
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn act_check_names(xs: [str], mut issues: Vec<KitIssue>) {
+    for i in 0u64..xs.len() {
+        if !is_valid_actions_id(xs[i]) { issues.push(KitIssue.new("identifier", xs[i])) }
+    }
+    if xs.len() > ACT_MAX_ENTRIES {
+        issues.push(KitIssue.new("count", xs[ACT_MAX_ENTRIES]))
+    }
+}
+
+@deterministic
+priv fn act_check_quantities(book: ActionBook, table: pe_codec.SortedMap<i64>, path: str, mut issues: Vec<KitIssue>) {
+    for i in 0u64..table.len() {
+        let id = match table.key_at(i) { .Some(k) => k.to_owned(), .None => "" }
+        let qty = match table.val_at_view(i) { .Some(v) => v, .None => 0i64 }
+        match book.items.get_view(id) {
+            .None => issues.push(KitIssue.new("item", "${path}.${id}"))
+            .Some(it) => {
+                if !is_whole(qty) || qty <= 0i64 || qty > it.limit {
+                    issues.push(KitIssue.new("quantity", "${path}.${id}"))
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn act_check_condition(book: ActionBook, q: ActionCondition, path: str, mut issues: Vec<KitIssue>) {
+    for i in 0u64..q.all_flags.len() {
+        let name = q.all_flags[i]
+        if !book.flags.contains(name) { issues.push(KitIssue.new("flag", "${path}.${name}")) }
+        if vec_str_contains(q.none_flags.view_of(), name) {
+            issues.push(KitIssue.new("contradiction", "${path}.${name}"))
+        }
+    }
+    for i in 0u64..q.none_flags.len() {
+        let name = q.none_flags[i]
+        if !book.flags.contains(name) { issues.push(KitIssue.new("flag", "${path}.${name}")) }
+    }
+    act_check_quantities(book, q.items, "${path}.items", mut issues)
+}
+
+@deterministic
+priv fn act_check_locale(book: ActionBook, key: str, path: str, mut issues: Vec<KitIssue>) {
+    for li in 0u64..book.locales.len() {
+        let loc_id = match book.locales.key_at(li) { .Some(k) => k.to_owned(), .None => "" }
+        let ok = match book.locales.val_at_view(li) {
+            .Some(tbl) => match tbl.get_view(key) { .Some(t) => is_non_blank(t), .None => false }
+            .None => false
+        }
+        if !ok { issues.push(KitIssue.new("locale", "${path}.${loc_id}")) }
+    }
+}
+
+@deterministic
+pub fn act_inspect(book: ActionBook) -> InspectReport {
+    kit_charge_fuel(5u64)
+    let issues = Vec.new<KitIssue>()
+    if book.version != ACT_VERSION {
+        issues.push(KitIssue.new("version", "version"))
+        return InspectReport.from_issues(move issues)
+    }
+    act_check_names(book.locales.keys_cloned().view_of(), mut issues)
+    act_check_names(book.items.keys_cloned().view_of(), mut issues)
+    act_check_names(book.actions.keys_cloned().view_of(), mut issues)
+    act_check_names(book.flags.keys_cloned().view_of(), mut issues)
+    act_check_names(book.quests.keys_cloned().view_of(), mut issues)
+    act_check_names(book.dialogues.keys_cloned().view_of(), mut issues)
+    if book.locales.len() == 0u64 && book.dialogues.len() > 0u64 {
+        issues.push(KitIssue.new("locale", "locales"))
+    }
+    for ii in 0u64..book.items.len() {
+        let id = match book.items.key_at(ii) { .Some(k) => k.to_owned(), .None => "" }
+        if book.items.val_at_view(ii) is .Some(it) {
+            if !is_whole(it.limit) || it.limit <= 0i64 || !is_whole(it.start) || it.start > it.limit {
+                issues.push(KitIssue.new("item_bounds", id))
+            }
+        }
+    }
+    for ai in 0u64..book.actions.len() {
+        let id = match book.actions.key_at(ai) { .Some(k) => k.to_owned(), .None => "" }
+        let .Some(a) = book.actions.val_at_view(ai) else { continue }
+        act_check_condition(book, a.when, id, mut issues)
+        act_check_quantities(book, a.cost, "${id}.cost", mut issues)
+        act_check_quantities(book, a.give, "${id}.give", mut issues)
+        for fi in 0u64..a.set_flags.len() {
+            let fl = match a.set_flags.key_at(fi) { .Some(k) => k.to_owned(), .None => "" }
+            if !book.flags.contains(fl) { issues.push(KitIssue.new("flag", "${id}.${fl}")) }
+        }
+        if a.interaction is .Some(rule) {
+            let bad_r = !std.f32.is_finite(rule.radius) || rule.radius <= 0.0f32
+            let bad_d = rule.has_min_dot && !(rule.min_dot >= -1.0f32 && rule.min_dot <= 1.0f32)
+            if bad_r || bad_d { issues.push(KitIssue.new("range", id)) }
+        }
+        if !is_whole(a.cooldown.to_i64()) || !is_whole(a.ttl.to_i64()) || a.ttl == 0u32 {
+            issues.push(KitIssue.new("timing", id))
+        }
+    }
+    for qi in 0u64..book.quests.len() {
+        let id = match book.quests.key_at(qi) { .Some(k) => k.to_owned(), .None => "" }
+        let .Some(q) = book.quests.val_at_view(qi) else { continue }
+        if q.steps.len() == 0u64 || q.steps.len() > ACT_MAX_STEPS {
+            issues.push(KitIssue.new("quest", id))
+        }
+        for si in 0u64..q.steps.len() {
+            act_check_condition(book, q.steps[si], id, mut issues)
+        }
+        if q.reward.len() > 0u64 && !book.actions.contains(q.reward) {
+            issues.push(KitIssue.new("reward", id))
+        }
+    }
+    for di in 0u64..book.dialogues.len() {
+        let id = match book.dialogues.key_at(di) { .Some(k) => k.to_owned(), .None => "" }
+        let .Some(talk) = book.dialogues.val_at_view(di) else { continue }
+        let all = talk.lines.keys_cloned()
+        act_check_names(all.view_of(), mut issues)
+        if !talk.lines.contains(talk.entry) { issues.push(KitIssue.new("entry", id)) }
+        let next_edges = pe_codec.SortedMap.new<Vec<str>>()
+        let prev_edges = pe_codec.SortedMap.new<Vec<str>>()
+        let ends = Vec.new<str>()
+        for li in 0u64..all.len() {
+            let _ = next_edges.insert(all[li].clone(), Vec.new<str>())
+            let _ = prev_edges.insert(all[li].clone(), Vec.new<str>())
+        }
+        for li in 0u64..all.len() {
+            let l_id = all[li]
+            let path = "${id}.${l_id}"
+            let .Some(entry) = talk.lines.get_view(l_id) else { continue }
+            act_check_locale(book, entry.text, path, mut issues)
+            let seen = Vec.new<str>()
+            for ci in 0u64..entry.choices.len() {
+                let ch = entry.choices[ci]
+                if vec_str_contains(seen.view_of(), ch.id) {
+                    issues.push(KitIssue.new("duplicate_choice", "${path}.${ch.id}"))
+                }
+                seen.push(ch.id.clone())
+                act_check_locale(book, ch.label, "${path}.${ch.id}", mut issues)
+                act_check_condition(book, ch.when, "${path}.${ch.id}", mut issues)
+                if ch.action.len() > 0u64 && !book.actions.contains(ch.action) {
+                    issues.push(KitIssue.new("action", "${path}.${ch.id}"))
+                }
+                if ch.next.len() == 0u64 {
+                    ends.push(l_id.clone())
+                } else if !talk.lines.contains(ch.next) {
+                    issues.push(KitIssue.new("target", "${path}.${ch.id}"))
+                } else {
+                    let nv = match next_edges.get_view(l_id) { .Some(v) => vec_str_clone(v.view_of()), .None => Vec.new<str>() }
+                    nv.push(ch.next.clone())
+                    let _ = next_edges.insert(l_id.clone(), move nv)
+                    let pv = match prev_edges.get_view(ch.next) { .Some(v) => vec_str_clone(v.view_of()), .None => Vec.new<str>() }
+                    pv.push(l_id.clone())
+                    let _ = prev_edges.insert(ch.next.clone(), move pv)
+                }
+            }
+            if seen.len() == 0u64 { issues.push(KitIssue.new("empty", path)) }
+            act_check_names(seen.view_of(), mut issues)
+        }
+        let seeds_open = Vec.new<str>(); seeds_open.push(talk.entry.clone())
+        let can_open = bfs_reach(all.view_of(), seeds_open.view_of(), next_edges)
+        let can_leave = bfs_reach(all.view_of(), ends.view_of(), prev_edges)
+        for li in 0u64..all.len() {
+            let l_id = all[li]
+            if !vec_str_contains(can_open.view_of(), l_id) { issues.push(KitIssue.new("unreachable", "${id}.${l_id}")) }
+            if !vec_str_contains(can_leave.view_of(), l_id) { issues.push(KitIssue.new("no_exit", "${id}.${l_id}")) }
+        }
+    }
+    InspectReport.from_issues(move issues)
+}
