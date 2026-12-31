@@ -386,7 +386,8 @@ A clip is sampled evenly, at the rate that leaves the least data, and cut into s
 
 - **Layers and blends.** The limit holds for each clip. A blend of two clips stays at about the larger limit of the two. An additive layer adds its own, so a clip with one additive layer at full weight may be off by the sum of both, 0.2 mm by default.
 - **Blend shapes.** In a clip that moves them, they get 30 percent of the limit and the joints the rest. No weight is off by more than 0.003.
-- **What stays exact.** Tracks with `step` or `cubic` curves, tracks with so few keys that samples would take more space, keys that no even rate meets closely enough, and any clip that would not become smaller.
+- **Long clips with few keys.** Even samples of a joint that mostly rests, as in a walk of minutes, would take more space than its keys. Such a track keeps its keys instead, each with its step on a grid of 24 to 120 steps a second and with as few bits as the limit allows. They take about a third of the space.
+- **What stays exact.** Tracks with `step` or `cubic` curves, keys that lie on no such grid and that no even rate meets closely enough, and any clip that would not become smaller.
 - **What you can keep exact.** Set `clipPrecision:"exact"` for a model, or `{exact:["climb"]}` for clips where hands or feet must hold to the last bit. `{error:0.0005}` allows half a millimetre, for a crowd that is never close.
 
 Preparing a model again starts from the exact keys, so errors never add up.

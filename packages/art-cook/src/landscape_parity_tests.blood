@@ -1013,6 +1013,100 @@ test "clips packed together are the same as clips packed alone" {
     std.test.assert_eq("the largest error", whole.error, worst)
 }
 
+/// The arm on a walk of a minute and a half at 60 steps a second. Its joints rest for long and then turn, and
+/// only keys that say something are left. The last joint of the second clip also swings all the time.
+priv fn arm_that_walks() -> art.ModelFile {
+    let mf = arm_with_clips(0u64, 0u64)
+    for c in 0u64..2u64 {
+        let channels: Vec<world.RigChannel> = []
+        for n in 0u64..4u64 {
+            let (first, step, turn) = (mf.stream.keys.len(), 0u32, 0.0f32)
+            let swings = c == 1u64 && n == 3u64
+            while step <= 5400u32 {
+                let t = step.to_f32() / 60.0f32
+                if swings { turn = std.f32.sin(t * 5.0f32) * 0.3f32 }
+                mf.stream.keys.push(world.RigKey { time: t, value: pe_math.Quat.from_rotation_z(turn).to_array() })
+                if swings { step += 1u32; continue }
+                // Four short spans of a stride, then a rest
+                let k = mf.stream.keys.len() - first
+                turn += (if k % 10u64 < 5u64 { 0.07f32 } else { -0.07f32 }) * (1.0f32 + n.to_f32() * 0.2f32)
+                step = if step < 5400u32 { std.num.min(step + (if k % 5u64 == 0u64 { 97u32 } else { 3u32 + n.to_u32() }), 5400u32) } else { 5401u32 }
+            }
+            channels.push(world.RigChannel { node: n, path: .Rotation, curve: .Linear, first, count: mf.stream.keys.len() - first })
+        }
+        mf.model.rig.clips.push(world.RigClip { name: "walk ${c}", length: 90.0f32, channels: move channels })
+    }
+    mf
+}
+
+test "a long walk with few keys keeps those keys in a few bits" {
+    let prec = ClipPrecisionSpec { error: 1e-4f32, exact: [] }
+    let (own, small) = (arm_that_walks(), arm_that_walks())
+    let .Ok(rep) = pack_model_clips(mut small, prec) else { assert false; return }
+    std.test.assert_eq("packed clips", rep.packed_clips, 2u64)
+    assert small.stream.keys.is_empty() && rep.error <= 1e-4f32
+    if rep.bytes * 5u64 >= rep.bytes_before * 2u64 { std.test.assert_eq("bytes of ${rep.bytes_before}", rep.bytes, 0u64) }
+    assert small.model.rig.fault(small.stream.keys.view_of(), small.stream.packed.view_of()) is .None
+    let (keys, words) = (world.RigTracks { exact: own.stream.keys.clone(), packed: [] }, world.RigTracks { exact: [], packed: small.stream.packed.clone() })
+    let tip = pe_math.Vec3.new(0.8f32, 0.8f32, 0.0f32)
+    for c in 0u64..2u64 {
+        for k in 0u32..1000u32 {
+            let t = k.to_f32() * 0.0917f32
+            let (a, b) = (own.model.rig.pose(keys, .Some(c), t, false), small.model.rig.pose(words, .Some(c), t, false))
+            assert a.nodes[3u64].transform_point3(tip).sub(b.nodes[3u64].transform_point3(tip)).length() <= 1.2e-4f32
+        }
+    }
+}
+
+test "a fast turn late in a long clip is packed too" {
+    // From 80 s on a time is rounded to 0.008 ms. The tip moves on by more than the limit in that time.
+    let prec = ClipPrecisionSpec { error: 1e-4f32, exact: [] }
+    let mf = arm_with_clips(0u64, 0u64)
+    let channels: Vec<world.RigChannel> = []
+    for n in 0u64..4u64 {
+        let (first, turn) = (mf.stream.keys.len(), 0.0f32)
+        for k in 0u32..400u32 {
+            turn += if k % 8u32 < 4u32 { 0.35f32 } else { -0.35f32 }
+            mf.stream.keys.push(world.RigKey { time: (k * 14u32 + k % 3u32).to_f32() / 60.0f32, value: pe_math.Quat.from_rotation_z(turn).to_array() })
+            mf.stream.keys.push(world.RigKey { time: (k * 14u32 + k % 3u32 + 2u32).to_f32() / 60.0f32, value: pe_math.Quat.from_rotation_z(turn + 0.3f32).to_array() })
+        }
+        channels.push(world.RigChannel { node: n, path: .Rotation, curve: .Linear, first, count: 800u64 })
+    }
+    mf.model.rig.clips.push(world.RigClip { name: "fast", length: (399u32 * 14u32 + 2u32).to_f32() / 60.0f32, channels: move channels })
+    let .Ok(rep) = pack_model_clips(mut mf, prec) else { assert false; return }
+    std.test.assert_eq("packed clips", rep.packed_clips, 1u64)
+}
+
+/// The arm, whose joints turn by half a turn and back between keys that lie far apart
+priv fn arm_that_turns_wide() -> art.ModelFile {
+    let mf = arm_with_clips(0u64, 0u64)
+    let channels: Vec<world.RigChannel> = []
+    for n in 0u64..4u64 {
+        let first = mf.stream.keys.len()
+        for k in 0u32..60u32 {
+            let turn = if k % 2u32 == 1u32 { 2.6f32 } else { 0.0f32 }
+            mf.stream.keys.push(world.RigKey { time: (k * 91u32).to_f32() / 60.0f32, value: pe_math.Quat.from_rotation_z(turn).to_array() })
+        }
+        channels.push(world.RigChannel { node: n, path: .Rotation, curve: .Linear, first, count: 60u64 })
+    }
+    mf.model.rig.clips.push(world.RigClip { name: "wide", length: (59u32 * 91u32).to_f32() / 60.0f32, channels: move channels })
+    mf
+}
+
+test "a turn too wide for a few keys keeps its clip exact or within the limit everywhere" {
+    // The blend of packed keys strays most a fifth of the way.
+    let (own, small) = (arm_that_turns_wide(), arm_that_turns_wide())
+    let .Ok(_) = pack_model_clips(mut small, ClipPrecisionSpec { error: 1e-4f32, exact: [] }) else { assert false; return }
+    let keys = world.RigTracks { exact: own.stream.keys.clone(), packed: [] }
+    let packed = world.RigTracks { exact: small.stream.keys.clone(), packed: small.stream.packed.clone() }
+    let tip = pe_math.Vec3.new(0.8f32, 0.8f32, 0.0f32)
+    for k in 0u32..900u32 {
+        let t = k.to_f32() * 0.0993f32
+        let (a, b) = (own.model.rig.pose(keys, .Some(0u64), t, false), small.model.rig.pose(packed, .Some(0u64), t, false))
+        assert a.nodes[3u64].transform_point3(tip).sub(b.nodes[3u64].transform_point3(tip)).length() <= 1.5e-4f32
+    }
+}
+
 /// Two placements with different slots. The changed mesh is named first
 /// by lexical order and placed second, just like a recook after an edit.
 priv fn draft_test_scene(

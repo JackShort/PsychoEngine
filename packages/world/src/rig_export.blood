@@ -10,6 +10,8 @@ pub fn Rig.expand_tracks(mut r:Rig, mut tracks:RigTracks) {
         let words=tracks.packed[span[0]..span[1]]
         let .Some(block)=PackedBlock.open(words) else {continue}
         let ids=block.ids(words,0)
+        // The uneven tracks come last. Each still has the keys it was made of.
+        let even=ids.len()-(block.starts-block.uneven)/UNEVEN_WORDS
         let count=block.steps+1
         let length=r.clips[index].length
         let pose=RigPose.none()
@@ -18,7 +20,7 @@ pub fn Rig.expand_tracks(mut r:Rig, mut tracks:RigTracks) {
         for i in 0..count {
             let time=if i==block.steps {length} else {i.to_f32()/block.steps.to_f32()*length}
             pose.unpack(r,words,length,time)
-            for j in 0..ids.len() {
+            for j in 0..even {
                 let node=track_node(ids[j])
                 let rest=pose.locals[node]
                 let value=match track_path(ids[j]) {
@@ -40,10 +42,11 @@ pub fn Rig.expand_tracks(mut r:Rig, mut tracks:RigTracks) {
                 rows[j].push(RigKey{time,value})
             }
         }
+        for j in even..ids.len() {rows[j]=UnevenKeys.open(words,block.uneven+(j-even)*UNEVEN_WORDS).all(words,length)}
         for j in 0..ids.len() {
             let first=tracks.exact.len()
             for key in rows[j] {tracks.exact.push(key)}
-            r.clips[index].channels.push(RigChannel{node:track_node(ids[j]),path:track_path(ids[j]),curve:.Linear,first,count})
+            r.clips[index].channels.push(RigChannel{node:track_node(ids[j]),path:track_path(ids[j]),curve:.Linear,first,count:rows[j].len()})
         }
     }
     r.packed.clear()

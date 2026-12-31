@@ -6,8 +6,12 @@
 /// uses exact shifts and arithmetic in a written order.
 ///
 /// One clip is a block of words: steps, still tracks at rest | other still tracks << 16, rotations |
-/// vectors << 16, weight groups, then the tracks in that order, the start of every segment, the
-/// segments, and one empty word for reads across the end.
+/// vectors << 16, weight groups | uneven tracks << 16, then the tracks in that order, the start of every
+/// segment, the segments, the keys of the uneven tracks, and one empty word for reads across the end.
+///
+/// An uneven track keeps the few keys it was made of. That is smaller where a joint rests or turns
+/// steadily for long, as in a walk of minutes. Its keys lie on a fine grid of their own. Groups of
+/// `PACKED_SEGMENT` spans hold them the way that segments hold samples, each with its number on the grid.
 namespace world
 
 /// Steps in one segment
@@ -21,6 +25,10 @@ const PACKED_HEAD: u64 = 4u64
 const STILL_WORDS: u64 = 5u64
 const VECTOR_WORDS: u64 = 7u64
 const WEIGHT_WORDS: u64 = 9u64
+/// What it moves, the steps of its grid, where its keys are, and where its components lie
+const UNEVEN_WORDS: u64 = 9u64
+/// Words that describe a group of uneven keys
+const GROUP_WORDS: u64 = 3u64
 /// Half words that describe a track of 3 and of 4 components in a segment
 const NARROW_HALVES: u64 = 5u64
 const WIDE_HALVES: u64 = 7u64
@@ -155,6 +163,7 @@ struct PackedBlock {
     rotations: u64
     vectors: u64
     weights: u64
+    uneven: u64
     starts: u64
     /// Behind the last start
     segments: u64
@@ -166,17 +175,18 @@ priv fn high_half(v: u32) -> u64 { (v >> 16u32).to_u64() }
 @deterministic
 fn PackedBlock.open(words: [u32]) -> Option<PackedBlock> {
     if words.len() < PACKED_HEAD { return .None }
-    let b = PackedBlock { steps: words[0u64].to_u64(), still: PACKED_HEAD + low_half(words[1u64]), rotations: 0u64, vectors: 0u64, weights: 0u64, starts: 0u64, segments: 0u64 }
+    let b = PackedBlock { steps: words[0u64].to_u64(), still: PACKED_HEAD + low_half(words[1u64]), rotations: 0u64, vectors: 0u64, weights: 0u64, uneven: 0u64, starts: 0u64, segments: 0u64 }
     b.rotations = b.still + high_half(words[1u64]) * STILL_WORDS
     b.vectors = b.rotations + low_half(words[2u64])
     b.weights = b.vectors + high_half(words[2u64]) * VECTOR_WORDS
-    b.starts = b.weights + low_half(words[3u64]) * WEIGHT_WORDS
+    b.uneven = b.weights + low_half(words[3u64]) * WEIGHT_WORDS
+    b.starts = b.uneven + high_half(words[3u64]) * UNEVEN_WORDS
     b.segments = b.starts + (b.steps + PACKED_SEGMENT - 1u64) / PACKED_SEGMENT
     if b.segments > words.len() { .None } else { .Some(b) }
 }
 
 fn PackedBlock.narrow(b: PackedBlock) -> u64 { b.vectors - b.rotations + (b.weights - b.vectors) / VECTOR_WORDS }
-fn PackedBlock.wide(b: PackedBlock) -> u64 { (b.starts - b.weights) / WEIGHT_WORDS }
+fn PackedBlock.wide(b: PackedBlock) -> u64 { (b.uneven - b.weights) / WEIGHT_WORDS }
 
 /// How many words describe the tracks of a segment
 fn PackedBlock.heads(b: PackedBlock) -> u64 { (b.narrow() * NARROW_HALVES + b.wide() * WIDE_HALVES + 1u64) / 2u64 }
@@ -189,7 +199,7 @@ fn PackedBlock.ids(b: PackedBlock, words: [u32], from: u64) -> Vec<u32> {
     let out: Vec<u32> = []
     for (first, end, size) in [
         (PACKED_HEAD, b.still, 1u64), (b.still, b.rotations, STILL_WORDS), (b.rotations, b.vectors, 1u64), (b.vectors, b.weights, VECTOR_WORDS)
-        (b.weights, b.starts, WEIGHT_WORDS)
+        (b.weights, b.uneven, WEIGHT_WORDS), (b.uneven, b.starts, UNEVEN_WORDS)
     ] {
         let at = first
         while at < end {
@@ -200,6 +210,146 @@ fn PackedBlock.ids(b: PackedBlock, words: [u32], from: u64) -> Vec<u32> {
     out
 }
 
+/// The keys of one uneven track. They begin with their count, the grid step of the first key of every
+/// group and of the last key, and the word where every group starts. Neighbours share a key.
+@derive(Copy)
+struct UnevenKeys {
+    turns: bool
+    lo: [f32; 3]
+    span: [f32; 3]
+    steps: u64
+    count: u64
+    groups: u64
+    /// The word with the step of the first group
+    firsts: u64
+}
+
+/// One group of them
+@derive(Copy)
+struct UnevenGroup {
+    range: TrackRange
+    drop: u32
+    /// The step that its keys count from, and the bits of such a number
+    first: u32
+    wide: u32
+    keys: u64
+    /// The word where the keys start
+    data: u64
+}
+
+@inline(always)
+priv fn groups_of(count: u64) -> u64 { (count + PACKED_SEGMENT - 2u64) / PACKED_SEGMENT }
+
+/// The track that the words from `at` on describe
+@inline(always)
+fn UnevenKeys.open(words: [u32], at: u64) -> UnevenKeys {
+    let place = words[at + 2u64].to_u64()
+    let count = words[place].to_u64()
+    let turns = words[at] >> 16u32 == 1u32
+    UnevenKeys {
+        turns
+        lo: if turns { [-1.0f32; 3] } else { three_reals(words, at + 3u64) }
+        span: if turns { [2.0f32; 3] } else { three_reals(words, at + 6u64) }
+        steps: words[at + 1u64].to_u64(), count, groups: groups_of(count), firsts: place + 1u64
+    }
+}
+
+@inline(always)
+@deterministic
+fn UnevenKeys.group(u: UnevenKeys, words: [u32], i: u64) -> UnevenGroup {
+    let start = words[u.firsts + u.groups + 1u64 + i].to_u64()
+    let heads = words[start..start + GROUP_WORDS]
+    UnevenGroup {
+        range: narrow_range(heads, 0u64, u.lo, u.span)
+        drop: half_word(heads, NARROW_HALVES - 1u64) >> 13u32
+        first: words[u.firsts + i]
+        wide: half_word(heads, NARROW_HALVES)
+        keys: std.num.min(u.count - i * PACKED_SEGMENT, PACKED_SEGMENT + 1u64)
+        data: start + GROUP_WORDS
+    }
+}
+
+/// How many bits one key takes
+@inline(always)
+fn UnevenGroup.size(g: UnevenGroup) -> u64 { (g.wide + 3u32 * g.range.bits).to_u64() }
+
+@inline(always)
+@deterministic
+fn UnevenGroup.step(g: UnevenGroup, words: [u32], i: u64) -> u32 { g.first + bits_at(words, g.data * 32u64 + i * g.size(), g.wide) }
+
+@inline(always)
+@deterministic
+fn UnevenGroup.value(g: UnevenGroup, words: [u32], i: u64) -> [f32; 3] { g.range.three(words, g.data * 32u64 + i * g.size() + g.wide.to_u64()) }
+
+/// Between two keys a track turns or moves straight, and beyond the ends it stays.
+@inline(always)
+@deterministic
+fn UnevenGroup.blend(g: UnevenGroup, words: [u32], i: u64, f: f32, turns: bool) -> [f32; 4] {
+    let (x, y) = (g.value(words, i), g.value(words, i + 1u64))
+    if turns { return packed_turn(x, y, g.drop, f) }
+    [x[0u64] + (y[0u64] - x[0u64]) * f, x[1u64] + (y[1u64] - x[1u64]) * f, x[2u64] + (y[2u64] - x[2u64]) * f, 0.0f32]
+}
+
+@deterministic
+fn UnevenKeys.sample(u: UnevenKeys, words: [u32], time: f32, length: f32) -> [f32; 4] {
+    // In a clip of minutes a step number would leave a 32-bit number too few digits for the share.
+    let long = u.steps.to_f64()
+    let place = std.f64.min(std.f64.max(time.to_f64() * long / length.to_f64(), 0.0f64), long)
+    // The last group that begins by then, and the last key in it that has one behind
+    let (lo, hi) = (0u64, u.groups - 1u64)
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        if words[u.firsts + mid].to_f64() <= place { lo = mid } else { hi = mid - 1u64 }
+    }
+    let g = u.group(words, lo)
+    lo = 0u64
+    hi = g.keys - 2u64
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        if g.step(words, mid).to_f64() <= place { lo = mid } else { hi = mid - 1u64 }
+    }
+    let (from, to) = (g.step(words, lo).to_f64(), g.step(words, lo + 1u64).to_f64())
+    g.blend(words, lo, pe_math.f32_clamp(((place - from) / (to - from)).to_f32(), 0.0f32, 1.0f32), u.turns)
+}
+
+/// Every key with its time
+@deterministic
+fn UnevenKeys.all(u: UnevenKeys, words: [u32], length: f32) -> Vec<RigKey> {
+    let out = Vec.with_capacity<RigKey>(u.count)
+    for i in 0u64..u.groups {
+        let g = u.group(words, i)
+        // The next group has the last one too.
+        for k in 0u64..g.keys - (if i + 1u64 < u.groups { 1u64 } else { 0u64 }) {
+            let (at, f) = if k + 1u64 < g.keys { (k, 0.0f32) } else { (k - 1u64, 1.0f32) }
+            out.push(RigKey { time: g.step(words, k).to_f32() / u.steps.to_f32() * length, value: g.blend(words, at, f, u.turns) })
+        }
+    }
+    out
+}
+
+/// The word behind the keys of an uneven track from a file, or none if they are damaged.
+priv fn uneven_end(words: [u32], at: u64) -> Option<u64> {
+    let (steps, place) = (words[at + 1u64].to_u64(), words[at + 2u64].to_u64())
+    if steps == 0u64 || steps > MOST_STEPS || place >= words.len() { return .None }
+    let count = words[place].to_u64()
+    if count < 2u64 || count > steps + 1u64 { return .None }
+    let groups = groups_of(count)
+    let next = place + 2u64 + 2u64 * groups
+    if next > words.len() || words[place + 1u64 + groups].to_u64() > steps { return .None }
+    let u = UnevenKeys.open(words, at)
+    for i in 0u64..groups {
+        if words[u.firsts + groups + 1u64 + i].to_u64() != next || next + GROUP_WORDS > words.len() { return .None }
+        let last = words[next + GROUP_WORDS - 1u64]
+        if last >> 16u32 > 24u32 || (last >> 8u32) & 31u32 > PACKED_MOST_BITS || last & 0x8000u32 != 0u32 { return .None }
+        let g = u.group(words, i)
+        next += GROUP_WORDS + (g.size() * g.keys + 31u64) / 32u64
+        // The word behind it is read too.
+        if next >= words.len() || g.first.to_u64() > steps || g.step(words, 0u64) != g.first || g.step(words, g.keys - 1u64) != words[u.firsts + i + 1u64] { return .None }
+        for k in 1u64..g.keys { if g.step(words, k) <= g.step(words, k - 1u64) { return .None } }
+    }
+    .Some(next)
+}
+
 /// Lays every track at `time` over a pose that stands at rest.
 @deterministic
 fn RigPose.unpack(mut p: RigPose, r: Rig, words: [u32], length: f32, time: f32) {
@@ -208,6 +358,11 @@ fn RigPose.unpack(mut p: RigPose, r: Rig, words: [u32], length: f32, time: f32) 
     while at < b.rotations {
         p.put(r, track_node(words[at]), track_path(words[at]), four_reals(words, at + 1u64))
         at += STILL_WORDS
+    }
+    at = b.uneven
+    while at < b.starts {
+        p.put(r, track_node(words[at]), track_path(words[at]), UnevenKeys.open(words, at).sample(words, time, length))
+        at += UNEVEN_WORDS
     }
     if b.steps == 0u64 { return }
     let long = b.steps.to_f32()
@@ -238,7 +393,7 @@ fn RigPose.unpack(mut p: RigPose, r: Rig, words: [u32], length: f32, time: f32) 
         head += NARROW_HALVES
         at += VECTOR_WORDS
     }
-    while at < b.starts {
+    while at < b.uneven {
         let t = wide_range(heads, head, four_reals(words, at + 1u64), four_reals(words, at + 5u64))
         let (one, two) = (t.three(data, x), t.three(data, x + sample))
         let (four, last) = (t.fourth(data, x), t.fourth(data, x + sample))
@@ -254,8 +409,7 @@ fn RigPose.unpack(mut p: RigPose, r: Rig, words: [u32], length: f32, time: f32) 
 /// beyond its end.
 fn packed_targets(words: [u32], length: f32) -> Option<Vec<u32>> {
     let .Some(b) = PackedBlock.open(words) else { return .None }
-    let moving = b.starts > b.rotations
-    if words[3u64] >> 16u32 != 0u32 || moving != (b.steps > 0u64) || b.steps > MOST_STEPS || (moving && !(length > 0.0f32)) { return .None }
+    if (b.uneven > b.rotations) != (b.steps > 0u64) || b.steps > MOST_STEPS || (b.starts > b.rotations && !(length > 0.0f32)) { return .None }
     let within = |from: u64, count: u64, most: f32| -> bool {
         for i in from..from + count { if !(std.f32.abs(std.f32.from_bits(words[i])) <= most) { return false } }
         true
@@ -274,7 +428,7 @@ fn packed_targets(words: [u32], length: f32) -> Option<Vec<u32>> {
         if (kind != 0u32 && kind != 2u32) || !within(at + 1u64, 6u64, any) { return .None }
         at += VECTOR_WORDS
     }
-    while at < b.starts {
+    while at < b.uneven {
         if words[at] >> 16u32 < 3u32 || !within(at + 1u64, 8u64, 2.0f32 * VISUAL_MORPH_LIMIT) { return .None }
         at += WEIGHT_WORDS
     }
@@ -297,6 +451,13 @@ fn packed_targets(words: [u32], length: f32) -> Option<Vec<u32>> {
         }
         if words[next].to_u64() != sum { return .None }
         next += 1u64 + long + (sum * samples + 31u64) / 32u64
+    }
+    at = b.uneven
+    while at < b.starts {
+        if words[at] >> 16u32 > 2u32 || !within(at + 3u64, 6u64, any) || words[at + 2u64].to_u64() != next { return .None }
+        let .Some(end) = uneven_end(words, at) else { return .None }
+        next = end
+        at += UNEVEN_WORDS
     }
     if words.len() != next + 1u64 { return .None }
     .Some(b.ids(words, 0u64))

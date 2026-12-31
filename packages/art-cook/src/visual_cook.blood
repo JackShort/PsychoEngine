@@ -1166,6 +1166,33 @@ priv fn clip_est_bytes(steps: u64) -> u64 {
     8u64 + steps * 4u64 + ((steps + world.PACKED_SEGMENT - 1u64) / world.PACKED_SEGMENT) * 10u64
 }
 
+/// About how many bytes a track takes with keys of its own. A key holds its step and three components.
+@inline @deterministic
+priv fn clip_uneven_bytes(count: u64) -> u64 {
+    44u64 + count * 6u64 + ((count + world.PACKED_SEGMENT - 2u64) / world.PACKED_SEGMENT) * 26u64
+}
+
+/// The steps of the keys on the coarsest usual grid that has all of them, each on a step of its own
+@deterministic
+priv fn clip_uneven_steps(c: world.RigChannel, tracks: world.RigTracks, length: f32) -> Option<(u64, Vec<u32>)> {
+    if c.curve != .Linear || c.path is .Weights { .. } || c.count < 2u64 { return .None }
+    for rate in CLIP_STD_RATES {
+        let n = rate * length
+        if std.f32.abs(n - std.f32.round(n)) >= 0.02f32 || n < 0.5f32 || n >= 8000000.0f32 { continue }
+        let long = std.f32.round(n)
+        let steps = Vec.with_capacity<u32>(c.count)
+        for i in c.first..c.first + c.count {
+            let at = tracks.exact[i].time / length * long
+            let step = std.f32.round(at)
+            if std.f32.abs(at - step) >= 0.02f32 || step < 0.0f32 || step > long { break }
+            if !steps.is_empty() && step.to_u32() <= steps[steps.len() - 1u64] { break }
+            steps.push(step.to_u32())
+        }
+        if steps.len() == c.count { return .Some((long.to_u64(), move steps)) }
+    }
+    .None
+}
+
 @inline @deterministic
 priv fn clip_channel_records(c: world.RigChannel) -> u64 {
     c.count * (if c.curve == .Cubic { 3u64 } else { 1u64 })
@@ -1330,6 +1357,24 @@ priv struct ClipPlan {
     lever: Vec<f32>
     limit: f32
     fixed: Vec<u32>
+    /// How far a value of each uneven track moves the skin
+    reach: Vec<f32>
+    /// Whether a joint turns by more than 30 degrees between two samples. The blend of packed rotations
+    /// is exact in the middle, so its error has to be measured where it strays most.
+    wide: bool
+}
+
+/// The place between two samples where the blend of packed rotations strays most. The other is as far
+/// from the next sample.
+priv const CLIP_WIDEST: f32 = 0.21f32
+
+@deterministic
+priv fn turns_wide(t: world.MovingTrack) -> bool {
+    if !(t.path is .Rotation) { return false }
+    for i in 1u64..t.samples.len() {
+        if std.f32.abs(pe_math.Quat.from_array(t.samples[i - 1u64]).dot(pe_math.Quat.from_array(t.samples[i]))) < 0.9659f32 { return true }
+    }
+    false
 }
 
 @deterministic
@@ -1400,8 +1445,9 @@ priv fn clip_shape_errors(body: ClipBody, m: art.ModelFile, node: u64, moving: [
     out
 }
 
+/// `uneven` allows tracks with keys of their own.
 @deterministic
-priv fn clip_plan_build(body: ClipBody, m: art.ModelFile, tracks: world.RigTracks, clip_idx: u64, error: f32) -> Option<ClipPlan> {
+priv fn clip_plan_build(body: ClipBody, m: art.ModelFile, tracks: world.RigTracks, clip_idx: u64, error: f32, uneven: bool) -> Option<ClipPlan> {
     let rig = m.model.rig
     let clip = rig.clips[clip_idx]
     let lever = Vec.filled<f32>(rig.nodes.len(), 0.0f32)
@@ -1503,6 +1549,16 @@ priv fn clip_plan_build(body: ClipBody, m: art.ModelFile, tracks: world.RigTrack
     for i in 0u64..choices.len() {
         if i == 0u64 || choices[i] != choices[i - 1u64] { uniq_choices.push(choices[i]) }
     }
+    let keyed = Vec.with_capacity<Option<(u64, Vec<u32>)>>(moving.len())
+    // What each takes if it is not sampled evenly
+    let otherwise = Vec.with_capacity<u64>(moving.len())
+    for ci in moving {
+        let c = clip.channels[ci]
+        let steps: Option<(u64, Vec<u32>)> = if uneven { clip_uneven_steps(c, tracks, clip.length) } else { .None }
+        let (raw, few) = (c.count * art.VISUAL_KEY_BYTES, clip_uneven_bytes(c.count))
+        otherwise.push(if steps is .Some(_) && few < raw { few } else { raw })
+        keyed.push(if few < raw { move steps } else { .None })
+    }
     let best_total: u64 = std.u64.MAX
     let best_steps: u64 = 0u64
     let best_suits = Vec.filled<bool>(moving.len(), false)
@@ -1513,7 +1569,7 @@ priv fn clip_plan_build(body: ClipBody, m: art.ModelFile, tracks: world.RigTrack
         let suits = Vec.with_capacity<bool>(moving.len())
         for mi in 0u64..moving.len() {
             let c = clip.channels[moving[mi]]
-            let raw = c.count * art.VISUAL_KEY_BYTES
+            let raw = otherwise[mi]
             let lv = weigh(c.node, c.path)
             let eb = clip_est_bytes(steps)
             let fit = eb < raw && clip_channel_fits(c, tracks, steps, clip.length, lv, error)
@@ -1527,10 +1583,17 @@ priv fn clip_plan_build(body: ClipBody, m: art.ModelFile, tracks: world.RigTrack
         }
     }
     draft.steps = best_steps
+    let reach: Vec<f32> = []
     for mi in 0u64..moving.len() {
         let ci = moving[mi]
         let c = clip.channels[ci]
         if !best_suits[mi] {
+            if std.mem.replace(mut keyed[mi], .None) is .Some((long, steps)) {
+                let values = [tracks.exact[i].value for i in c.first..c.first + c.count]
+                draft.uneven.push(world.UnevenTrack { keys: world.MovingTrack.new(c.node, c.path, move values), steps, long, error })
+                reach.push(pe_math.f32_max(weigh(c.node, c.path), 1e-6f32))
+                continue
+            }
             exact.push(ci)
             continue
         }
@@ -1609,9 +1672,12 @@ priv fn clip_plan_build(body: ClipBody, m: art.ModelFile, tracks: world.RigTrack
             }
         }
     }
-    let fits = draft.rest.len() < 65536u64 && draft.still.len() < 65536u64 && draft.moving.len() < 65536u64
+    let fits = draft.rest.len() < 65536u64 && draft.still.len() < 65536u64 && draft.moving.len() < 65536u64 && draft.uneven.len() < 65536u64
     if !fits || exact.len() >= clip.channels.len() { return .None }
-    .Some(ClipPlan { draft: move draft, exact: move exact, lever: move lever, limit, fixed: move fixed })
+    let wide = false
+    for t in draft.moving { if turns_wide(t) { wide = true } }
+    for t in draft.uneven { if turns_wide(t.keys) { wide = true } }
+    .Some(ClipPlan { draft: move draft, exact: move exact, lever: move lever, limit, fixed: move fixed, reach: move reach, wide })
 }
 
 @deterministic
@@ -1834,6 +1900,18 @@ priv fn clip_measure_segment(body: ClipBody, own: world.Rig, tracks: world.RigTr
     let times = Vec.new<f32>()
     if plan.draft.segments() == 0u64 {
         for k in 0u64..13u64 { times.push(clip.length * k.to_f32() / 12.0f32) }
+        // The keys of the uneven tracks and halfway between them
+        for c in clip.channels { if c.curve == .Linear { for i in c.first..c.first + c.count { times.push(tracks.exact[i].time) } } }
+        times.sort_unstable_by({ a: f32, b: f32 => f32_total_ord(a, b) })
+        let all = std.mem.take(mut times)
+        for i in 0u64..all.len() {
+            if i > 0u64 && all[i] == all[i - 1u64] { continue }
+            if i > 0u64 {
+                if plan.wide { times.push(all[i - 1u64] + (all[i] - all[i - 1u64]) * CLIP_WIDEST) }
+                times.push((all[i] + all[i - 1u64]) * 0.5f32)
+            }
+            times.push(all[i])
+        }
     } else {
         let (r_from, r_end) = plan.draft.range(seg)
         let half = 0.5f32 / plan.draft.steps.to_f32() * clip.length
@@ -1841,6 +1919,7 @@ priv fn clip_measure_segment(body: ClipBody, own: world.Rig, tracks: world.RigTr
             let t0 = clip_grid(k, plan.draft.steps, clip.length)
             times.push(t0)
             if k + 1u64 < r_end { times.push(t0 + half) }
+            if k + 1u64 < r_end && plan.wide { times.push(t0 + half * 2.0f32 * CLIP_WIDEST) }
         }
         let from_t = times[0u64]
         let to_t = times[times.len() - 1u64]
@@ -1850,6 +1929,10 @@ priv fn clip_measure_segment(body: ClipBody, own: world.Rig, tracks: world.RigTr
             for ki in 0u64..c.count {
                 let kt = tracks.exact[c.first + ki].time
                 if kt >= from_t && kt <= to_t { times.push(kt) }
+                if ki == 0u64 || !plan.wide { continue }
+                let from = tracks.exact[c.first + ki - 1u64].time
+                let at = from + (kt - from) * CLIP_WIDEST
+                if at >= from_t && at <= to_t { times.push(at) }
             }
         }
         times.sort_unstable_by({ a: f32, b: f32 => f32_total_ord(a, b) })
@@ -1863,6 +1946,7 @@ priv fn clip_measure_segment(body: ClipBody, own: world.Rig, tracks: world.RigTr
     }
     let pose_a = world.RigPose.none()
     let pose_b = world.RigPose.none()
+    let pose_c = world.RigPose.none()
     let worst: f32 = 0.0f32
     for ti in 0u64..times.len() {
         let t = times[ti]
@@ -1870,6 +1954,17 @@ priv fn clip_measure_segment(body: ClipBody, own: world.Rig, tracks: world.RigTr
         pose_b.turn_to(trial, tracks, .Some(0u64), t, false)
         for ni in 0u64..pose_a.nodes.len() {
             let d = body.off(ni, body.base.mul_mat4(pose_a.nodes[ni]), body.base.mul_mat4(pose_b.nodes[ni]))
+            if d <= worst { continue }
+            if d > plan.limit && t > 0.0f32 {
+                // Late in a long clip neighbouring times lie so far apart that a fast joint moves more than
+                // the limit from one to the next. That much is the rounding of time, not of the packed keys.
+                let steps: f32 = 0.0f32
+                for near in [std.f32.from_bits(t.to_bits() - 1u32), std.f32.from_bits(t.to_bits() + 1u32)] {
+                    pose_c.turn_to(own, tracks, .Some(0u64), near, false)
+                    steps = pe_math.f32_max(steps, body.off(ni, body.base.mul_mat4(pose_a.nodes[ni]), body.base.mul_mat4(pose_c.nodes[ni])))
+                }
+                d = pe_math.f32_max(d - steps, 0.0f32)
+            }
             if d > worst { worst = d }
         }
         for mi in 0u64..pose_a.weights.len() {
@@ -1889,14 +1984,29 @@ priv struct PackedClip {
     exact: Vec<u64>
     words: Vec<u32>
     error: f32
+    /// The bytes of both
+    size: u64
 }
 
 /// Packs one clip, or leaves it when that saves nothing or strays too far.
 priv fn clip_packed(m: art.ModelFile, body: ClipBody, all: world.RigTracks, prec: ClipPrecisionSpec, ci: u64) -> Option<PackedClip> {
+    for name in prec.exact { if name == m.model.rig.clips[ci].name { return .None } }
+    let best: Option<PackedClip> = .None
+    for uneven in [true, false] {
+        let .Some(plan) = clip_plan_build(body, m, all, ci, prec.error, uneven) else { continue }
+        let (evens, keyed) = (!plan.draft.moving.is_empty(), !plan.draft.uneven.is_empty())
+        let done = clip_pack_plan(m, body, all, move plan, ci)
+        if done is .Some(d) && (best is .None || best is .Some(b) && d.size < b.size) { best = move done }
+        // Next to tracks with keys of their own the even ones get less of the limit. A short clip can
+        // be smaller with even tracks alone.
+        if !keyed || !evens && best is .Some(_) { break }
+    }
+    best
+}
+
+priv fn clip_pack_plan(m: art.ModelFile, body: ClipBody, all: world.RigTracks, move plan: ClipPlan, ci: u64) -> Option<PackedClip> {
     let rig: view world.Rig = m.model.rig
     let clip: view world.RigClip = rig.clips[ci]
-    for ei in 0u64..prec.exact.len() { if prec.exact[ei] == clip.name { return .None } }
-    let .Some(plan) = clip_plan_build(body, m, all, ci, prec.error) else { return .None }
     let (channels, tracks) = clip_own_keys(clip, all)
     let kept = [channels[i] for i in plan.exact]
     let own = clip_alone(rig, ci, move channels, 0u64)
@@ -1904,9 +2014,18 @@ priv fn clip_packed(m: art.ModelFile, body: ClipBody, all: world.RigTracks, prec
     let n_mov = plan.draft.moving.len()
     let counts = Vec.filled<u32>(n_seg * n_mov, 0u32)
     let checks = art.max_u64(n_seg, 1u64)
-    let shares = Vec.filled<f32>(checks, 0.97f32)
+    let keyed = !plan.draft.uneven.is_empty()
+    // Next to uneven tracks the others get a part of the limit only.
+    let shares = Vec.filled<f32>(checks, if keyed { 0.6f32 } else { 0.97f32 })
     let dirty = Vec.filled<bool>(checks, true)
+    let own_share: f32 = if n_seg == 0u64 { 0.5f32 } else { 0.35f32 }
+    let best: Option<PackedClip> = .None
+    let before: u64 = 0u64
+    for c in clip.channels { before += clip_channel_records(c) * art.VISUAL_KEY_BYTES }
+    let left: u64 = 0u64
+    for c in kept { left += clip_channel_records(c) * art.VISUAL_KEY_BYTES }
     for _ in 0u64..5u64 {
+        for i in 0u64..plan.draft.uneven.len() { plan.draft.uneven[i].error = plan.limit * own_share / plan.reach[i] }
         for s in 0u64..n_seg {
             if !dirty[s] { continue }
             let bits = clip_plan_solve_segment(plan, body, own, tracks, s, plan.limit * shares[s])
@@ -1925,17 +2044,15 @@ priv fn clip_packed(m: art.ModelFile, body: ClipBody, all: world.RigTracks, prec
                 shares[s] = shares[s] * pe_math.f32_clamp(plan.limit / w, 0.5f32, 0.97f32)
             }
         }
-        if !over {
-            let before: u64 = 0u64
-            for k in 0u64..clip.channels.len() { before += clip_channel_records(clip.channels[k]) }
-            let left: u64 = 0u64
-            for c in kept { left += clip_channel_records(c) }
-            if tracks.packed.len() * 4u64 + left * art.VISUAL_KEY_BYTES >= before * art.VISUAL_KEY_BYTES { return .None }
-            return .Some(PackedClip { exact: plan.exact.clone(), words: std.mem.take(mut tracks.packed), error: most })
+        if !over && (best is .None || best is .Some(b) && b.words.len() > tracks.packed.len()) {
+            best = .Some(PackedClip { exact: plan.exact.clone(), size: tracks.packed.len() * 4u64 + left, words: std.mem.take(mut tracks.packed), error: most })
         }
-        if n_seg == 0u64 { break }
+        // Without even tracks there is one share to find. It gets the most out of the limit.
+        if n_seg > 0u64 && !over || !keyed && n_seg == 0u64 || !over && most > plan.limit * 0.75f32 { break }
+        own_share = own_share * pe_math.f32_clamp(plan.limit * 0.9f32 / pe_math.f32_max(most, plan.limit * 0.1f32), 0.3f32, if n_seg == 0u64 { 2.5f32 } else { 0.7f32 })
     }
-    .None
+    if best is .Some(b) && b.size >= before { return .None }
+    best
 }
 
 /// Replaces exact animation clip keys with bit-packed `world.PackedDraft` blocks wherever smaller

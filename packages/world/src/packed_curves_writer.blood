@@ -104,6 +104,78 @@ pub fn MovingTrack.quantize(t: MovingTrack, from: u64, end: u64, bits: u32) -> Q
     out
 }
 
+/// A track that keeps its keys: their steps on a grid of `long` steps, and how far a value may be off
+pub struct UnevenTrack {
+    pub keys: MovingTrack
+    pub steps: Vec<u32>
+    pub long: u64
+    pub error: f32
+}
+
+/// Whether no value of a group is further off
+@deterministic
+priv fn UnevenTrack.holds(t: UnevenTrack, q: QuantizedTrack, from: u64) -> bool {
+    for k in 0u64..q.values.len() {
+        let (v, w) = (t.keys.samples[from + k], q.values[k])
+        let sign = if t.keys.path == .Rotation && v[0u64] * w[0u64] + v[1u64] * w[1u64] + v[2u64] * w[2u64] + v[3u64] * w[3u64] < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let off = 0.0f32
+        for i in 0u64..4u64 { off += (v[i] * sign - w[i]) * (v[i] * sign - w[i]) }
+        if off > t.error * t.error { return false }
+    }
+    true
+}
+
+/// Adds the keys, with as few bits in each group as the error allows.
+@deterministic
+priv fn UnevenTrack.write(t: UnevenTrack, mut out: Vec<u32>) {
+    let count = t.steps.len()
+    let groups = groups_of(count)
+    out.push(count.to_u32())
+    for i in 0u64..groups { out.push(t.steps[i * PACKED_SEGMENT]) }
+    out.push(t.steps[count - 1u64])
+    let places = out.len()
+    for _ in 0u64..groups { out.push(0u32) }
+    for i in 0u64..groups {
+        out[places + i] = out.len().to_u32()
+        let (from, end) = (i * PACKED_SEGMENT, std.num.min((i + 1u64) * PACKED_SEGMENT + 1u64, count))
+        let q = t.keys.quantize(from, end, 0u32)
+        while q.bits < PACKED_MOST_BITS && !t.holds(q, from) { q = t.keys.quantize(from, end, q.bits + 1u32) }
+        let far = t.steps[end - 1u64] - t.steps[from]
+        let wide = 0u32
+        while far >> wide != 0u32 { wide += 1u32 }
+        out.push(q.start[0u64] | (q.start[1u64] << 16u32))
+        out.push(q.start[2u64] | (q.width[0u64] << 16u32) | (q.width[1u64] << 24u32))
+        out.push(q.width[2u64] | (q.bits << 8u32) | (q.drop << 13u32) | (wide << 16u32))
+        let bits = BitRow {}
+        for k in 0u64..end - from {
+            bits.push(mut out, t.steps[from + k] - t.steps[from], wide)
+            for c in 0u64..3u64 { bits.push(mut out, q.codes[k][c], q.bits) }
+        }
+        bits.end(mut out)
+    }
+}
+
+/// Bits on their way into words, the lowest first
+priv struct BitRow {
+    word: u64 = 0u64
+    used: u32 = 0u32
+}
+
+priv fn BitRow.push(mut b: BitRow, mut out: Vec<u32>, value: u32, count: u32) {
+    b.word |= value.to_u64() << b.used.to_u64()
+    b.used += count
+    if b.used >= 32u32 {
+        out.push((b.word & 0xffffffffu64).to_u32())
+        b.word >>= 32u64
+        b.used -= 32u32
+    }
+}
+
+priv fn BitRow.end(mut b: BitRow, mut out: Vec<u32>) {
+    if b.used > 0u32 { out.push((b.word & 0xffffffffu64).to_u32()) }
+    b = BitRow {}
+}
+
 /// A clip on its way into a block
 pub struct PackedDraft {
     pub steps: u64
@@ -113,9 +185,11 @@ pub struct PackedDraft {
     pub still: Vec<(u64, RigPath, [f32; 4])>
     /// Rotations first, then vectors, then weights. See `sort`.
     pub moving: Vec<MovingTrack>
+    /// Moves, turns and scales with keys of their own
+    pub uneven: Vec<UnevenTrack>
 }
 
-pub fn PackedDraft.new(steps: u64) -> PackedDraft { PackedDraft { steps, rest: [], still: [], moving: [] } }
+pub fn PackedDraft.new(steps: u64) -> PackedDraft { PackedDraft { steps, rest: [], still: [], moving: [], uneven: [] } }
 
 pub fn PackedDraft.sort(mut d: PackedDraft) {
     // Of one node, moves come before turns, these before scales, and those before the shapes in their order.
@@ -137,7 +211,7 @@ pub fn PackedDraft.range(d: PackedDraft, i: u64) -> (u64, u64) { (i * PACKED_SEG
 pub fn PackedDraft.write(d: PackedDraft, counts: [u32]) -> Vec<u32> {
     let kinds = [0u32; 3]
     for m in d.moving { kinds[m.kind().to_u64()] += 1u32 }
-    let out: Vec<u32> = [if d.moving.is_empty() { 0u32 } else { d.steps.to_u32() }, d.rest.len().to_u32() | (d.still.len().to_u32() << 16u32), kinds[0u64] | (kinds[1u64] << 16u32), kinds[2u64]]
+    let out: Vec<u32> = [if d.moving.is_empty() { 0u32 } else { d.steps.to_u32() }, d.rest.len().to_u32() | (d.still.len().to_u32() << 16u32), kinds[0u64] | (kinds[1u64] << 16u32), kinds[2u64] | (d.uneven.len().to_u32() << 16u32)]
     for (node, path) in d.rest { out.push(track_id(node, path)) }
     for (node, path, v) in d.still {
         out.push(track_id(node, path))
@@ -148,6 +222,14 @@ pub fn PackedDraft.write(d: PackedDraft, counts: [u32]) -> Vec<u32> {
         if m.path == .Rotation { continue }
         for i in 0u64..m.size() { out.push(m.lo[i].to_bits()) }
         for i in 0u64..m.size() { out.push(m.span[i].to_bits()) }
+    }
+    let uneven = out.len()
+    for t in d.uneven {
+        out.push(track_id(t.keys.node, t.keys.path))
+        out.push(t.long.to_u32())
+        out.push(0u32)
+        for i in 0u64..3u64 { out.push(t.keys.lo[i].to_bits()) }
+        for i in 0u64..3u64 { out.push(t.keys.span[i].to_bits()) }
     }
     let starts = out.len()
     for _ in 0u64..d.segments() { out.push(0u32) }
@@ -171,21 +253,15 @@ pub fn PackedDraft.write(d: PackedDraft, counts: [u32]) -> Vec<u32> {
         out.push(sum)
         if halves.len() % 2u64 == 1u64 { halves.push(0u32) }
         for k in 0u64..halves.len() / 2u64 { out.push(halves[2u64 * k] | (halves[2u64 * k + 1u64] << 16u32)) }
-        let (word, used) = (0u64, 0u32)
+        let bits = BitRow {}
         for k in 0u64..end - from {
-            for n in 0u64..tracks.len() {
-                for c in 0u64..d.moving[n].size() {
-                    word |= tracks[n].codes[k][c].to_u64() << used.to_u64()
-                    used += tracks[n].bits
-                    if used >= 32u32 {
-                        out.push((word & 0xffffffffu64).to_u32())
-                        word >>= 32u64
-                        used -= 32u32
-                    }
-                }
-            }
+            for n in 0u64..tracks.len() { for c in 0u64..d.moving[n].size() { bits.push(mut out, tracks[n].codes[k][c], tracks[n].bits) } }
         }
-        if used > 0u32 { out.push((word & 0xffffffffu64).to_u32()) }
+        bits.end(mut out)
+    }
+    for i in 0u64..d.uneven.len() {
+        out[uneven + i * UNEVEN_WORDS + 2u64] = out.len().to_u32()
+        d.uneven[i].write(mut out)
     }
     out.push(0u32)
     out

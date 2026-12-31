@@ -210,3 +210,110 @@ test "the blend of packed rotations turns at an even speed" {
         }
     }
 }
+
+/// A joint that turns, a joint that moves and one that grows, each with keys at some steps of a grid of 300.
+/// `gap` tells how far apart they are.
+priv fn uneven_figure(count: u64, gap: u32, error: f32) -> (Rig, RigTracks, Rig, RigTracks) {
+    let r = Rig.none()
+    for n in 0u64..3u64 { r.nodes.push(figure_node(if n == 0u64 { .None } else { .Some(n - 1u64) }, 0.5f32)) }
+    let clip = RigClip { name: "walk", length: 5.0f32, channels: [] }
+    let (tracks, draft) = (RigTracks {}, PackedDraft.new(0u64))
+    for (node, path) in [(0u64, RigPath.Rotation), (1u64, RigPath.Translation), (2u64, RigPath.Scale)] {
+        let (steps, values, at): (Vec<u32>, Vec<[f32; 4]>, u32) = ([], [], node.to_u32())
+        for k in 0u32..count.to_u32() {
+            let t = at.to_f32() / 60.0f32
+            let value = match path {
+                .Rotation => turned(swing(t * 0.3f32), 0.3f32)
+                .Translation => [swing(t * 0.2f32), t, -2.0f32, 0.0f32]
+                _ => [1.0f32 + t * 0.2f32, 1.0f32, 1.0f32, 0.0f32]
+            }
+            steps.push(at)
+            values.push(value)
+            at += 1u32 + (k * 7u32 + node.to_u32()) % gap
+        }
+        clip.channels.push(RigChannel { node, path, curve: .Linear, first: tracks.exact.len(), count })
+        for k in 0u64..count { tracks.exact.push(RigKey { time: steps[k].to_f32() / 60.0f32, value: values[k] }) }
+        draft.uneven.push(UnevenTrack { keys: MovingTrack.new(node, path, move values), steps: move steps, long: 300u64, error })
+    }
+    r.clips.push(move clip)
+    let words = draft.write([])
+    let small = r.clone()
+    small.clips[0u64].channels.clear()
+    small.packed = [[0u32, words.len().to_u32()]]
+    (move r, move tracks, move small, RigTracks { packed: move words })
+}
+
+test "uneven tracks follow their keys, before the first and after the last too" {
+    // Two keys, groups that end with the last key, and one key more than that
+    for count in [2u64, 3u64, 16u64, 17u64, 18u64, 33u64, 34u64, 60u64] {
+        let last = 0u64
+        for error in [0.01f32, 0.001f32, 0.00001f32] {
+            let (r, tracks, small, packed) = uneven_figure(count, 9u32, error)
+            assert small.fault(packed.exact, packed.packed) is .None && small.track_count(0u64, packed) == 3u64
+            assert small.moved_by_clips(packed) == [true, true, true]
+            assert packed.packed.len() >= last
+            last = packed.packed.len()
+            let (a, b) = (RigPose.none(), RigPose.none())
+            for k in 0u32..601u32 {
+                let t = k.to_f32() / 120.0f32
+                a.turn_to(r, tracks, .Some(0u64), t, false)
+                b.turn_to(small, packed, .Some(0u64), t, false)
+                for n in 0u64..3u64 {
+                    let (x, y) = (a.nodes[n].to_cols_array(), b.nodes[n].to_cols_array())
+                    for i in 0u64..16u64 { assert std.f32.abs(x[i] - y[i]) < error * 8.0f32 + 0.00001f32 }
+                }
+            }
+        }
+    }
+}
+
+test "uneven tracks take well under half of what their keys take" {
+    let (_, tracks, _, packed) = uneven_figure(60u64, 8u32, 0.0002f32)
+    assert packed.packed.len() * 4u64 * 5u64 < tracks.exact.len() * 20u64 * 2u64
+}
+
+test "an export writes the keys that an uneven track was made of" {
+    let (r, tracks, small, packed) = uneven_figure(40u64, 9u32, 0.00002f32)
+    small.expand_tracks(mut packed)
+    assert packed.packed.is_empty() && packed.exact.len() == tracks.exact.len()
+    assert small.fault(packed.exact, []) is .None
+    for i in 0u64..3u64 { assert small.clips[0u64].channels[i].count == r.clips[0u64].channels[i].count }
+    for i in 0u64..tracks.exact.len() {
+        let (a, b) = (tracks.exact[i], packed.exact[i])
+        assert std.f32.abs(a.time - b.time) < 0.00001f32
+        for k in 0u64..4u64 { assert std.f32.abs(a.value[k] - b.value[k]) < 0.0001f32 }
+    }
+}
+
+test "a damaged uneven track is refused" {
+    let (_, _, small, tracks) = uneven_figure(40u64, 9u32, 0.001f32)
+    let words = tracks.packed.clone()
+    let refused = |w: [u32]| -> bool { !(small.fault([], w) is .None) }
+    assert !refused(words) && refused(words[0u64..words.len() - 1u64])
+    let .Some(b) = PackedBlock.open(words) else { assert false; return }
+    // Its grid, its place, the count, the first steps and the places of its groups
+    let keys = words[b.uneven + 2u64].to_u64()
+    for at in [b.uneven + 1u64, b.uneven + 2u64, keys, keys + 1u64, keys + 2u64, keys + 4u64, keys + 5u64, keys + 7u64] {
+        for to in [0u32, words[at] + 1u32, 1u32 << 30u32, std.u32.MAX] {
+            if to == words[at] { continue }
+            let bad = words.clone()
+            bad[at] = to
+            // A finer grid only makes the track end earlier.
+            assert refused(bad) || (at == b.uneven + 1u64 && to == words[at] + 1u32)
+        }
+    }
+    // Weights have no uneven tracks.
+    let bad = words.clone()
+    bad[b.uneven] = bad[b.uneven] | (3u32 << 16u32)
+    assert refused(bad)
+    // Whatever else is wrong, reading stays inside.
+    for i in 0u64..words.len() {
+        for flip in [1u32, 1u32 << 9u32, 1u32 << 17u32, 1u32 << 31u32] {
+            let other = words.clone()
+            other[i] = other[i] ^ flip
+            if refused(other) { continue }
+            let t = RigTracks { packed: move other }
+            for k in 0u32..11u32 { let _ = small.pose(t, .Some(0u64), k.to_f32() * 0.5f32, false) }
+        }
+    }
+}
