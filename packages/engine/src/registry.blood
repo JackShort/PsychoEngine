@@ -620,7 +620,7 @@ pub fn ToolsetState.unload_domains(mut ts: ToolsetState, session_id: str, domain
 /// Maximum CLI/file input size (64 MiB), matching `registry.rs::MAX_INPUT`.
 pub const MAX_CLI_INPUT_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 /// How far an oversized input is inspected to name its largest field (`registry.rs::MAX_EXPLAINED`).
-priv const MAX_CLI_EXPLAINED_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+const MAX_CLI_EXPLAINED_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 priv const CLI_COMMIT_SCRIPTS_HINT: str = "Commit some of them with scene.patch first and pass the revision it returns"
 
 pub struct CliRun {
@@ -923,32 +923,32 @@ pub fn parse_cli(raw: [str]) -> Result<CliAction, EngineFault> {
     .Ok(st.into_action())
 }
 
-priv fn read_cli_input_io(op: str, path: str) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
-    let raw_bytes = if path == "-" {
-        let out = std.bytes.Bytes.with_capacity(4096u64)
-        let chunk = std.bytes.Bytes.with_capacity(65536u64)
-        loop {
-            chunk.clear()
-            let got = std.sys.Stdio.read_in(mut chunk) catch {
-                std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed reading standard input"))
-            }
-            if got == 0u64 { break }
-            out.push_bytes(chunk.view_of())
-            if out.len() > MAX_CLI_EXPLAINED_BYTES { break }
+/// Resolve argument objects on the sending side of a daemon connection.
+/// Leave script loading, project paths, session selection and grants unchanged.
+pub fn inline_cli_inputs(mut raw: Vec<str>) -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
+    let pending = false
+    for j in 0u64..raw.len() {
+        let arg = raw[j]
+        if arg == "-" || arg == "--args" || arg.starts_with("--args=") { pending = true; break }
+    }
+    if !pending { return .Ok(()) }
+    let st = CliParseState.new()
+    let i = 0u64
+    while i < raw.len() {
+        let flag = raw[i].clone()
+        let step = parse_cli_step(raw.view_of(), mut i, mut st, false)?
+        let path = match step {
+            .NeedReadArgs { path, .. } => path
+            .NeedReadStdin { .. } => "-"
+            .Done(_) => break
+            _ => continue
         }
-        out.into_vec()
-    } else {
-        std.sys.Fs.read(path) catch {
-            std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed reading '${path}'"))
-        }
+        let text = read_cli_object_input(st.op, path)?
+        // Verify before replacing an argv token: file contents must never become flags.
+        merge_cli_json_object(mut st.fields, text)?
+        raw[i - 1u64] = inline_object_arg(flag, text.trim())
     }
-    let text = std.text.from_utf8_slice(raw_bytes.view_of()) catch {
-        _ => return .Err(EngineFault.new("invalid_request", "input '${path}' is not valid UTF-8"))
-    }
-    if raw_bytes.len() > MAX_CLI_INPUT_BYTES {
-        return .Err(EngineFault.new("oversized_request", format_oversized_input_error(op, raw_bytes.len(), .Some(text))))
-    }
-    .Ok(text)
+    .Ok(())
 }
 
 /// Full-I/O CLI argument parser matching `crates/engine/src/registry.rs::parse_cli` 1:1, including
@@ -979,7 +979,7 @@ priv fn parse_cli_io_with(raw: [str], move linked: Option<CommandArguments>) -> 
             .Continue => {}
             .Done(action) => return .Ok(action)
             .NeedReadArgs { op, path } => {
-                let text = read_cli_input_io(op, path)?
+                let text = read_cli_object_input(op, path)?
                 merge_cli_json_object(mut st.fields, text)?
             }
             .NeedReadStdin { op } => {

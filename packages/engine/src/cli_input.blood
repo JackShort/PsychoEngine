@@ -1,0 +1,41 @@
+namespace engine
+
+// A bare boolean flag immediately before --args=FILE looks ahead for
+// "--". Retain this boundary so the receiver never consumes the object as that flag's value.
+fn inline_object_arg(flag: str, text: str) -> str {
+    if flag.starts_with("--args=") { "--args=${text}" } else { text.clone() }
+}
+
+/// An inline object, a path relative to the invoking process, or stdin.
+fn read_cli_object_input(op: str, path: str) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
+    if path.trim().starts_with("{") { return .Ok(path.clone()) }
+    read_cli_input_io(op, path)
+}
+
+fn read_cli_input_io(op: str, path: str) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw_bytes = if path == "-" {
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let chunk = std.bytes.Bytes.with_capacity(65536u64)
+        loop {
+            chunk.clear()
+            let got = std.sys.Stdio.read_in(mut chunk) catch {
+                std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed reading standard input"))
+            }
+            if got == 0u64 { break }
+            out.push_bytes(chunk.view_of())
+            if out.len() > MAX_CLI_EXPLAINED_BYTES { break }
+        }
+        out.into_vec()
+    } else {
+        std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed reading '${path}'"))
+        }
+    }
+    let text = std.text.from_utf8_slice(raw_bytes.view_of()) catch {
+        _ => return .Err(EngineFault.new("invalid_request", "input '${path}' is not valid UTF-8"))
+    }
+    if raw_bytes.len() > MAX_CLI_INPUT_BYTES {
+        return .Err(EngineFault.new("oversized_request", format_oversized_input_error(op, raw_bytes.len(), .Some(text))))
+    }
+    .Ok(text)
+}
