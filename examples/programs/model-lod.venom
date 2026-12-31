@@ -1,36 +1,63 @@
-// Pure-Venom batch model LOD budget advisor & transactional adoption (`examples/programs/model-lod.venom`, `caps: []`).
-// Enforces private branch ownership, batch limit (1..=15 assets), dry-run `models.prepare` lodAdvice
-// evaluation, provenance grant preservation (`author`/`license`/`distribute`), `models.compatibility`
-// checks, and `fab.credits` invariance across adoption.
+// Looks for a smaller startup mesh for up to 15 models within a budget that you set, and says for each what was found.
+// Nothing changes. With "apply":true it makes each recommended mesh as a new asset, checks that it fits and puts it in
+// the place of the original, which stays in the project. Work on a private branch. Input: {"assets":[{"id":"rack",
+// "coarseTriangles":1400,"maxStreamBytes":95000,"maxAddedStretch":0.005,"maxSilhouetteError":0.06}]}.
+// See docs/model-lod-advice.md for the limits. The new asset is called `rack-startup` unless `as` names it.
 
-pub const MAX_BATCH_ASSETS: u64 = 15u64
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
+}
+priv fn new_id(asset: std.json.Value) -> str { at(asset, "as").as_str() ?? "${at(asset, "id").as_str() ?? ""}-startup" }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let base = cur.str_or("base", "") catch { _ => "" }
-    let apply_edits = cur.bool_or("apply", false) catch { _ => false }
-    if base.is_empty() {
-        return .Err("Pin base to the session revision")
-    }
-
-    let asset_count = 0u64
-    let a_opt = cur.opt_field("assets") catch { _ => .None }
-    if a_opt is .Some(ac) {
-        let iter = ac
-        while true {
-            let elem = iter.next_elem() catch { _ => .None }
-            if elem is .Some(_) { asset_count += 1u64 } else { break }
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let kept = std.json.Value.parse(state) catch { _ => return .Err("Expected the state of the last step") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    let first = if step == 0u64 { req.clone() } else { at(kept, "asked") }
+    let .List { items: assets } = at(first, "assets") else { return .Err("assets is a list") }
+    if assets.len() == 0u64 || assets.len() > 15u64 { return .Err("Give 1 to 15 assets") }
+    let calls: Vec<str> = []
+    if step == 0u64 {
+        for i in 0u64..assets.len() {
+            let limits: Vec<str> = []
+            for key in ["maxStreamBytes", "maxAddedStretch", "maxSilhouetteError", "minMaterialContinuity", "maxDepthRmsMetres"] {
+                if assets[i].get_view(key) is .Some(v) { limits.push("\"${key}\":${v.encode()}") }
+            }
+            calls.push("{\"op\":\"models.prepare\",\"args\":{\"base\":\"$$revision\",\"source\":${at(assets[i], "id").encode()},\"id\":${std.json.encode(new_id(assets[i]))},\"dryRun\":true,
+                \"settings\":{\"coarseTriangles\":${at(assets[i], "coarseTriangles").encode()},\"lodAdvice\":{${std.text.join(limits, ",")}}}}}")
         }
+        calls.push("{\"op\":\"fab.credits\",\"args\":{\"revision\":\"$$revision\"}}")
+        return .Ok("{\"continue\":true,\"asked\":${input},\"calls\":[${std.text.join(calls, ",")}]}")
     }
-    if asset_count == 0u64 || asset_count > MAX_BATCH_ASSETS {
-        return .Err("Pass 1-15 assets per batch to stay within the 128-call program budget")
+    if step == 2u64 {
+        let credits = at(kept, "credits")
+        if at(req, "lastResults") is .List { items } && items.len() > 0u64 { credits = at(items[items.len() - 1u64], "result.credits") }
+        return .Ok("{\"revision\":\"$$revision\",\"assets\":${at(kept, "found").encode()},\"creditsKept\":${credits == at(kept, "credits")}}")
     }
-
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"script\":\"examples/programs/model-lod.venom\",\"base\":\"${base}\",\"apply\":${apply_edits},\"assetCount\":${asset_count},")
-    out.push_str("\"budgetFields\":[\"coarseTriangles\",\"maxStreamBytes\",\"maxAddedStretch\",\"maxSilhouetteError\",\"minMaterialContinuity\",\"maxDepthRmsMetres\"],")
-    out.push_str("\"workflow\":[\"session.attach\",\"branch.list\",\"asset.inspect\",\"models.prepare(dryRun)\",\"fab.credits\",\"models.prepare\",\"models.compatibility\",\"models.replace\"]}")
-    .Ok(out.into_str_lossy())
+    let found: Vec<str> = []
+    for i in 0u64..assets.len() {
+        let advice = at(req, "lastResults.${i}.result.details.lodAdvice")
+        let best = at(advice, "recommendation")
+        let id = std.json.encode(new_id(assets[i]))
+        let old = at(assets[i], "id").encode()
+        found.push("{\"id\":${old},\"status\":${at(advice, "status").encode()},\"as\":${if best.is_null() { "null" } else { id.clone() }},\"reason\":${at(advice, "reason").encode()}}")
+        if best.is_null() || !(at(first, "apply").as_bool() ?? false) { continue }
+        calls.push("{\"op\":\"models.prepare\",\"args\":{\"base\":\"$$revision\",\"source\":${old},\"id\":${id},\"settings\":${at(best, "settings").encode()},\"requestKey\":\"$$task/make${i}\"}}")
+        calls.push("{\"op\":\"models.compatibility\",\"args\":{\"id\":${old},\"replacement\":${id}}}")
+        calls.push("{\"op\":\"models.replace\",\"args\":{\"base\":\"$$revision\",\"id\":${old},\"replacement\":${id},\"requestKey\":\"$$task/use${i}\"}}")
+    }
+    let list = "[${std.text.join(found, ",")}]"
+    if calls.is_empty() { return .Ok("{\"assets\":${list}}") }
+    calls.push("{\"op\":\"fab.credits\",\"args\":{\"revision\":\"$$revision\"}}")
+    .Ok("{\"continue\":true,\"asked\":${at(kept, "asked").encode()},\"found\":${list},\"credits\":${at(req, "lastResults.${assets.len()}.result.credits").encode()},\"calls\":[${std.text.join(calls, ",")}]}")
 }
