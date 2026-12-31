@@ -14,6 +14,57 @@ priv const PROFILE_CLOCK_TAG: u64 = 0x50455f434c4f434bu64
 priv fn marked_clock_ns() -> u64 { std.perf.now_ns() ^ PROFILE_CLOCK_TAG }
 pub fn profile_clock_ns() -> u64 { marked_clock_ns() ^ PROFILE_CLOCK_TAG }
 
+@inline
+fn ScriptRun.call_clock<P>(r: ScriptRun<P>) -> u64 {
+    if r.measure_calls { profile_clock_ns() } else { 0u64 }
+}
+
+/// Only scan the rows just returned by this invocation. They have been compacted
+/// in place, excluding the instrumentation and accounting rows.
+fn direct_answers(rows: [pe.CommandRow], count: u64) -> u64 {
+    let direct = 0u64
+    for i in (rows.len() - count)..rows.len() {
+        if rows[i].flags & pe.ROW_DIRECT != 0u32 { direct += 1u64 }
+    }
+    direct
+}
+
+/// Preserve the historical 'commands' count of output rows. A direct answer costs
+/// no wish and a single grouped request can have multiple rows.
+fn ScriptCost.cost_json(c: ScriptCost, world_costs: str) -> str {
+    let extra = if c.owner == "world" { world_costs } else { "" }
+    "{\"instructionBudget\":${c.budget},\"instructions\":${c.steps},\"commands\":${c.commands},\"directRows\":${c.direct_rows}${extra}}"
+}
+
+/// A compiled-world cost row also carries tick-wide counts, once per tick. Contacts
+/// belong to the snapshot the script consumed. Joint enablement is after changes.
+/// The step includes guest invocations, handoff and validation. The apply interval
+/// covers actor and physics changes, before the solver. Never sampled in ordinary play.
+fn ScriptRun.record_tick_costs<P>(r: ScriptRun<P>, mut a: Arcade, tick: u32, seen: ScriptSeen, times: [u64; 4]) {
+    let active = 0u64
+    for i in 0u64..seen.contacts.len() {
+        let contact: view SeenContact = seen.contacts[i]
+        if !contact.sensor && contact.phase != pe.PHASE_END { active += 1u64 }
+    }
+    let enabled = 0u64
+    for i in 0u64..a.physics.config.joints.len() {
+        if a.physics.config.joints[i].enabled { enabled += 1u64 }
+    }
+    let data = JsonBuf.with_capacity(384u64)
+    data.push_raw(",\"tickCommands\":"); data.push_u64(r.commit.commands)
+    data.push_raw(",\"tickCommandLimit\":"); data.push_u64(r.plan.cap(2048u64))
+    data.push_raw(",\"tickTouchedActors\":"); data.push_u64(r.commit.touched.len())
+    data.push_raw(",\"tickContactEvents\":"); data.push_u64(seen.contacts.len())
+    data.push_raw(",\"tickSolidContacts\":"); data.push_u64(active)
+    data.push_raw(",\"tickJointEdits\":"); data.push_u64(r.commit.joints.len())
+    data.push_raw(",\"tickEnabledJoints\":"); data.push_u64(enabled)
+    data.push_raw(",\"tickJoints\":"); data.push_u64(a.physics.config.joints.len())
+    data.push_raw(",\"snapshotNs\":"); data.push_u64(std.u64.saturating_sub(times[1], times[0]))
+    data.push_raw(",\"stepNs\":"); data.push_u64(std.u64.saturating_sub(times[2], times[1]))
+    data.push_raw(",\"applyNs\":"); data.push_u64(std.u64.saturating_sub(times[3], times[2]))
+    r.record_calls(mut a, tick, data.into_str())
+}
+
 pub struct RuntimeCall {
     pub kind: str = "module"
     pub name: str = ""

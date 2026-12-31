@@ -959,6 +959,8 @@ pub struct Physics {
     pub static_broad_valid: bool
     pub joint_body_cache: Vec<(u32, u32)>
     pub joint_body_cache_valid: bool
+    /// Derived from joint names on demand. The canonical joint order stays in config.
+    joint_names: std.Map<str, u64> = std.Map.new<str, u64>()
     pub has_sleep_groups: bool
     pub sleep_groups: std.Cow<SleepGroups>
     pub sleep_watch: SleepWatch
@@ -1492,8 +1494,7 @@ fn Physics.disturb_group(mut w: Physics, idx: u64) {
 /// A joint brings only its two groups into the next solve. A fixed endpoint
 /// participates too but does not disturb unrelated contacts on the same body.
 fn Physics.wake_joint(mut w: Physics, index: u64) {
-    let (fa, a) = w.find_body(w.config.joints[index].a)
-    let (fb, b) = w.find_body(w.config.joints[index].b)
+    let ((fa, a), (fb, b)) = w.joint_ends(index)
     if w.has_sleep_groups {
         let groups = w.sleep_groups.edit()
         if !fa || !fb || !groups[0u64].link(index.to_u32(), a, b) { w.forget_sleep_groups() }
@@ -1508,15 +1509,12 @@ pub fn Physics.add_joint(mut w: Physics, move joint: Joint) -> Result<u64, str> 
     let index = w.config.joints.len()
     if index >= MAX_JOINTS { return .Err("At most ${MAX_JOINTS} joints") }
     if joint.id is .Some(id) {
-        for i in 0u64..index {
-            if w.config.joints[i].id is .Some(taken) {
-                if taken == id { return .Err("Duplicate joint id ${id}") }
-            }
-        }
+        if w.joint_index(id) is .Some(_) { return .Err("Duplicate joint id ${id}") }
+        if !w.joint_names.is_empty() { let _ = w.joint_names.insert(id.clone(), index) }
     }
     joint.canonicalize()
     w.config.joints.push(move joint)
-    w.joint_body_cache_valid = false
+    if w.joint_body_cache_valid { w.append_joint_ends(index) }
     if !w.joint_impulses.is_empty() {
         w.joint_impulses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
     }

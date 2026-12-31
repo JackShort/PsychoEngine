@@ -142,7 +142,7 @@ pub struct ScriptCommit {
     gone: Vec<u32>
     born: Vec<u32>
     others: Vec<pe.CommandRow>
-    joints: pe_codec.SortedMap<u32>
+    joints: std.Set<str>
     puts: Vec<str>
     physics_time_scale: Option<f32> = .None
     effect_origin: Option<[f32; 3]> = .None
@@ -165,7 +165,7 @@ pub fn ScriptCommit.new(plan: ScriptPlan) -> ScriptCommit {
     ScriptCommit {
         sets: [], before: [], last: Vec.filled<u32>(n, 0u32), taken: Vec.filled<u64>(n, 0u64), marks_last: Vec.filled<u32>(n, 0u32)
         maker: Vec.filled<u32>(n, pe.NONE), retired: Vec.filled<bool>(n, false), marks: [], touched: [], gone: [], born: [], others: []
-        joints: pe_codec.SortedMap.new<u32>(), puts: Vec.filled<str>(pe.PUT_COUNT.to_u64(), ""), finished: false, changed: false
+        joints: std.Set.new<str>(), puts: Vec.filled<str>(pe.PUT_COUNT.to_u64(), ""), finished: false, changed: false
         data: std.bytes.Bytes.new(), log: [], results: [], commands: 0u64, queries: 0u64, visits: 0u64, tick: 0u32
     }
 }
@@ -189,7 +189,7 @@ priv fn ScriptCommit.clear(mut c: ScriptCommit, tick: u32) {
     c.others.clear()
     c.physics_time_scale = .None
     c.effect_origin = .None
-    if c.joints.len() > 0u64 { c.joints = pe_codec.SortedMap.new<u32>() }
+    if !c.joints.is_empty() { c.joints.clear() }
     for i in 0u64..c.puts.len() { if c.puts[i].len() > 0u64 { c.puts[i] = "" } }
     c.finished = false
     c.changed = false
@@ -670,7 +670,7 @@ priv fn ScriptCommit.answer(mut c: ScriptCommit, plan: ScriptPlan, store: Script
 
 priv fn ScriptCommit.command<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore, input: CommitInput, owner: u32, from: u64, to: u64, mut world: W) fails { ScriptFault } {
     c.commands += 1u64
-    if c.commands > plan.cap(2048u64) { fail script_fault("too many SDK commands") }
+    if c.commands > plan.cap(2048u64) { fail script_fault("too many SDK commands: ${c.commands} at tick ${c.tick}, limit ${plan.cap(2048u64)}") }
     let r = input.rows[from]
     let op = r.op
     if op == pe.OP_CHANGE {
@@ -716,8 +716,7 @@ priv fn ScriptCommit.effect<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPla
         plan.may_write(owner, "Body")?
         let id = input.text(r.key)
         if id.len() == 0u64 { fail script_fault("expected a joint id") }
-        if c.joints.contains(id) { fail script_fault("conflicting_write ${id}.joint") }
-        let _ = c.joints.insert(id, c.others.len().to_u32())
+        if !c.joints.insert(move id) { fail script_fault("conflicting_write ${input.text(r.key)}.joint") }
     } else if op == pe.OP_SEQUENCE {
         let .Ok(order) = json_parse(input.text(r.data)) else { fail script_fault("sequence: no JSON") }
         let why = world.sequence_fault(order)

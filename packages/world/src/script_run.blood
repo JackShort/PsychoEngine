@@ -18,6 +18,7 @@ pub struct ScriptCost {
     pub steps: u64
     pub budget: u32
     pub commands: u64
+    direct_rows: u64 = 0u64
     owner: str = ""
     started: u64 = 0u64
     finished: u64 = 0u64
@@ -537,7 +538,7 @@ priv fn ScriptRun.plan_calls<P>(mut r: ScriptRun<P>, seen: ScriptSeen, h: Heard,
     if r.plan.config.uses_graph() { base.flags = pe.CALL_GRAPH }
     if mode != pe.MODE_DESTROY && r.plan.json_rules.is_empty() {
         let c = base
-        c.steps = 250000u64 * r.plan.limits.vm_scale().to_u64()
+        c.steps = pe.WORLD_BASE_STEPS * r.plan.limits.vm_scale().to_u64()
         c.version = r.plan.config.version
         c.from_version = r.store.version
         c.readable = r.view.readable[0].0
@@ -698,18 +699,17 @@ priv fn ScriptRun.gather<P: pe.Program>(mut r: ScriptRun<P>, call: pe.CallRow, o
     let owner = if !r.measure_calls { "" } else if owners.len() != 1u64 { "batch" } else { r.plan.owner_name(r.replies[first.to_u64()]) }
     r.costs.push(ScriptCost {
         module: name, mode: mode_name(call.mode), owners: owners.len(), steps, budget: call.steps.to_u32(), commands: count
+        direct_rows: if r.measure_calls { direct_answers(r.rows.view_of(), count) } else { 0u64 }
         owner: move owner, started, finished, first_told, after_told: r.told.len()
     })
     .None
 }
 
 /// Measurements belong to the tentative arcade until the enclosing tick commits.
-/// A single module call may have several owners and several tool marks.
-pub fn ScriptRun.record_calls<P>(r: ScriptRun<P>, mut a: Arcade, tick: u32) {
+pub fn ScriptRun.record_calls<P>(r: ScriptRun<P>, mut a: Arcade, tick: u32, world_costs: str = "") {
     if !a.metrics.enabled || !r.measure_calls { return }
     for c in r.costs {
-        let costs = "{\"instructionBudget\":${c.budget},\"instructions\":${c.steps},\"commands\":${c.commands}}"
-        a.record_module(c.module, tick, c.mode, c.owners, c.owner, c.started, c.finished, costs)
+        a.record_module(c.module, tick, c.mode, c.owners, c.owner, c.started, c.finished, c.cost_json(world_costs))
         if c.first_told < c.after_told { a.metrics.marks(r.told[c.first_told..c.after_told]) }
     }
 }

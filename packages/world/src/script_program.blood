@@ -428,14 +428,14 @@ priv fn Arcade.read_script_frame_core(
     }
     // 9. VALUE_CAMERA
     seen.values.push(SeenValue { area: pe.VALUE_CAMERA, key: "", data: a.camera_json() })
-    // 10. VALUE_JOINTS (one row per named joint, key = joint id)
-    let named_j = a.physics.named_joints()
-    for ji in 0u64..named_j.len() {
-        if named_j.key_at(ji) is .Some(jid) && named_j.val_at_view(ji) is .Some(jr) {
-            seen.values.push(SeenValue { area: pe.VALUE_JOINTS, key: jid.to_owned(), data: joint_reading_json(jr) })
+    if plan.config.joint_readings && !a.physics.config.joints.is_empty() {
+        let named_j = a.physics.named_joints()
+        for ji in 0u64..named_j.len() {
+            if named_j.key_at(ji) is .Some(jid) && named_j.val_at_view(ji) is .Some(jr) {
+                seen.values.push(SeenValue { area: pe.VALUE_JOINTS, key: jid.to_owned(), data: joint_reading_json(jr) })
+            }
         }
     }
-    // 11. VALUE_JOINT_BREAKS
     if !a.physics.callbacks_consumed && !a.physics.broken_joints.is_empty() {
         seen.values.push(SeenValue { area: pe.VALUE_JOINT_BREAKS, key: "", data: joint_breaks_json(a.physics.broken_joints.view_of()) })
     }
@@ -1238,17 +1238,17 @@ pub fn CompiledProgramModule.step_with_plugins<S: pe.Program, P: PluginSet + std
 /// a rollback point above. A detached worker instead discards its entire
 /// generation on failure, so it only copies the successful result.
 fn CompiledProgramModule.advance_compiled<S: pe.Program, P: PluginSet + std.Storable>(
-    mut m: CompiledProgramModule<S>,
-    mut a: Arcade, mut plugins: P,
-    tick: u32, seat: u32, seed: u32,
-    mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+    mut m: CompiledProgramModule<S>, mut a: Arcade, mut plugins: P,
+    tick: u32, seat: u32, seed: u32, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
 ) -> Result<(), str> {
     if !m.run.spoiled.is_empty() { return .Err(m.run.spoiled.clone()) }
     let intents = m.run.json_world_turn(mut a, tick, seat, seed)?
     m.run.measure_calls = a.metrics.enabled
     let adjacent = m.seen_committed
     m.seen_committed = false
+    let before = m.run.call_clock()
     a.read_script_frame(mut m.run, tick, seat, mut m.seen, adjacent, mut m.places)
+    let ready = m.run.call_clock()
     let arc_in = std.mem.replace(mut a, Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("")))
     let dummy_plugins = PluginSet.placeholder(plugins)
     let plug_in = std.mem.replace(mut plugins, move dummy_plugins)
@@ -1258,11 +1258,11 @@ fn CompiledProgramModule.advance_compiled<S: pe.Program, P: PluginSet + std.Stor
     m.expect_queries = back.casts.scans >= INDEX_AFTER
     a = move back.arcade
     plugins = move back.plugins
-
     let changes = step_res?
-    m.run.record_calls(mut a, tick)
+    let checked = m.run.call_clock()
     a.apply_intents(intents.view_of(), tick, mut finish_out)?
     a.apply_script_changes_full(m.run.plan, changes, tick, mut events, mut finish_out)?
+    if m.run.measure_calls { m.run.record_tick_costs(mut a, tick, m.seen, [before, ready, checked, profile_clock_ns()]) }
     let (root, next_saved) = m.run.sync_step_for_play(mut a, adjacent, m.saved_json, m.saved_root_len)?
     m.saved_root_len = root.len()
     if next_saved != m.saved_json { m.saved_json = move next_saved }
