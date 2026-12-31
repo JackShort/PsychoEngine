@@ -196,7 +196,7 @@ fn SliceSource.clip_subset(src: view SliceSource, r: view SculptSlice, subset: [
         !(r.scale > 0.0f32) || !std.f32.is_finite(r.scale) {
         return .Err("sdf: expected a finite cutting plane and positive cap scale")
     }
-    if !r.planes.is_empty() { validate_slice_planes(r)? }
+    if !r.planes.is_empty() || r.tip is .Some(_) { validate_slice_planes(r)? }
     let skin = slice_palette(r.joint_pose.view_of(), src.palette)?
     if !r.target_pose.is_empty() && skin.is_empty() { return .Err("sdf: targetPose requires jointPose") }
     let target = slice_palette(r.target_pose.view_of(), r.target_pose.len())?
@@ -221,7 +221,24 @@ fn SliceSource.clip_subset(src: view SliceSource, r: view SculptSlice, subset: [
     let high = bits | 0x007f_ffffu32
     let extent = std.f32.from_bits(if high - bits < 32u32 { high + 1u32 } else { high })
     let distances = Vec.with_capacity<f64>(vertices.len())
-    for v in vertices { distances.push(slice_double(v.pos).sub(point).dot(normal)) }
+    if r.tip is .Some(tip) {
+        // Sample a single convex cutter at the original fitted
+        // vertices. Reversing the field preserves every edge crossing
+        // and avoids successive T-junctions outside the finite cut.
+        let axes = Vec.with_capacity<pe_math.DVec3>(r.planes.len())
+        for plane in r.planes { axes.push(slice_double(plane.normal).normalize_or_zero()) }
+        for v in vertices {
+            let local = slice_double(v.pos).sub(point)
+            let distance = local.dot(normal)
+            for axis in axes {
+                let side = local.dot(axis)
+                if side > distance { distance = side }
+            }
+            distances.push(if tip.keep_outside { -distance } else { distance })
+        }
+    } else {
+        for v in vertices { distances.push(slice_double(v.pos).sub(point).dot(normal)) }
+    }
     let clip = SliceClip { kept: Vec.filled<u32>(vertices.len(), SCULPT_NONE) }
     let ids: [u32] = if triangles.is_empty() { src.stream.indices.view_of() } else { triangles }
     if r.skin_region is .Some(zone) {
@@ -255,10 +272,13 @@ fn SliceSource.clip_subset(src: view SliceSource, r: view SculptSlice, subset: [
     if r.cap != SCULPT_NONE && clip.rim.is_empty() { return .Err("sdf: plane misses the source surface") }
     art.pack_snap_to(mut clip.shell.vertices, extent)
     let cap = if r.cap == SCULPT_NONE { pe_render.MeshPatch { slot: 0u32 } }
+        else if r.tip is .Some(tip) {
+            slice_tip_cover(clip.shell.vertices.view_of(), clip.shell.indices.view_of(), clip.rim.view_of(), r, tip, extent)?
+        }
         else { slice_cover(clip.shell.vertices.view_of(), clip.rim.view_of(), r)? }
     // Stay in this posed frame until all cuts are complete. Bind the
     // resulting sections to their final skin exactly once.
-    if !r.planes.is_empty() { slice_series(mut clip, mut cap, r, extent)? }
+    if !r.planes.is_empty() && r.tip.is_none() { slice_series(mut clip, mut cap, r, extent)? }
     if !skin.is_empty() {
         slice_publish_pose(mut clip.shell.vertices, mut cap.vertices, clip.kept.view_of(),
             distances.view_of(), fitted.view_of(), skin.view_of(), target.view_of(), r.joints.view_of())?

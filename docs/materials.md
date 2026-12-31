@@ -574,6 +574,23 @@ On an exterior slice, put additional cuts in `planes` in the order they occurred
 
 To separate a new piece, give two outputs the same cut history and reverse the last normal on one of them. Keep the output pieces and any cap slots distinct. Send the entire history on each edit. The indexed source stays intact. The game still supplies the new collision shapes, mass and motion.
 
+### Stop a cut inside a solid
+
+Use `"tip":{}` to lift a tapered fragment out of a single skin patch.
+Choose an interior `point` and repeat that exact value for all the entries
+in `planes`. Supply three to eight outward normals in total, counting
+the first `normal`. For example, to remove the corner pointing up and
+to the right of a block, use three axis-aligned normals pointing left,
+down and back from a point just inside its corner.
+
+Give the remaining surface the same planes and `"tip":{"keepOutside":true}`.
+Each output needs an exterior and a cap slot. The walls join the same rim
+to the same interior point. Use bind coordinates on a patch weighted
+entirely to one joint. Keep the rim away from seams and openings. A
+disconnected, folded or open contour fails the edit. Omit `skinRegion`,
+`follow`, `chartU` and `jointPose`. As for a through cut, split the
+collision volume with the same planes.
+
 ## Character exports
 
 A character GLB needs nothing new to import. Everything below is optional, and a file without it reads as it did before: families come from the import settings, hair direction from the UVs, skin depth from the mesh, and no strands grow.

@@ -507,3 +507,138 @@ fn slice_close(vertices: [art.ModelVertex], edges: [[u32; 2]], plane: SlicePlane
     }
     .Ok(move cap)
 }
+
+// Check the detached exterior before closing it. UV twins are one
+// geometric point. A disconnected solid or an existing opening wholly
+// inside the tip must not ride along unnoticed with the selected disc.
+priv fn tip_root(mut parents: Vec<u32>, index: u32) -> u32 {
+    let i = index
+    while parents[i.to_u64()] != i {
+        let parent = parents[i.to_u64()]
+        parents[i.to_u64()] = parents[parent.to_u64()]
+        i = parents[i.to_u64()]
+    }
+    i
+}
+
+priv fn tip_disc(vertices: [art.ModelVertex], ids: [u32], edges: [[u32; 2]]) -> Result<(), str> {
+    let weld = SliceRim {}
+    let canonical = Vec.with_capacity<u32>(vertices.len())
+    for i in 0u64..vertices.len() { canonical.push(weld.locate(vertices, i.to_u32())?) }
+    let parents = Vec.with_capacity<u32>(weld.nodes.len())
+    for j in 0u64..weld.nodes.len() { parents.push(j.to_u32()) }
+    let counts = std.Map.new<u64, u8>()
+    let edge_count = 0u64
+    let corners = Vec.new<u32>()
+    for k in 0u64..ids.len() / 3u64 {
+        let v = [canonical[ids[3u64*k].to_u64()], canonical[ids[3u64*k+1u64].to_u64()],
+            canonical[ids[3u64*k+2u64].to_u64()]]
+        if v[0u64] == v[1u64] || v[0u64] == v[2u64] || v[1u64] == v[2u64] { continue }
+        corners.push(v[0u64])
+        for j in 0u64..3u64 {
+            let a = v[j]
+            let b = v[(j+1u64)%3u64]
+            let left = tip_root(mut parents, a)
+            let right = tip_root(mut parents, b)
+            if left != right { parents[right.to_u64()] = left }
+            let key = slice_edge(a, b)
+            let direction = if a < b { 1u8 } else { 2u8 }
+            let seen = counts.get_cloned(key) ?? 0u8
+            if seen & direction != 0u8 { return .Err("sdf: non-manifold tip exterior") }
+            counts.insert(key, seen | direction)
+            if seen == 0u8 { edge_count += 1u64 } else { edge_count -= 1u64 }
+        }
+    }
+    if corners.is_empty() { return .Err("sdf: finite tip has no area") }
+    let root = tip_root(mut parents, corners[0u64])
+    for i in corners {
+        if tip_root(mut parents, i) != root { return .Err("sdf: disconnected finite tip exterior") }
+    }
+    for edge in edges {
+        let a = canonical[edge[0u64].to_u64()]
+        let b = canonical[edge[1u64].to_u64()]
+        if a == b { continue }
+        let key = slice_edge(a, b)
+        let count = counts.get_cloned(key) ?? 0u8
+        if count == 3u8 { continue }
+        if count == 0u8 || edge_count == 0u64 { return .Err("sdf: unmatched finite tip edge") }
+        edge_count -= 1u64
+        counts.insert(key, 3u8)
+    }
+    if edge_count != 0u64 { return .Err("sdf: finite tip crosses an open border") }
+    .Ok(())
+}
+
+/// The cutter terminates at a shared interior point. Preserve the
+/// measured 3D rim instead of projecting an oblique turn flat. Both
+/// sides use exactly the same chart, snap grid and opposite winding.
+fn slice_tip_cover(vertices: [art.ModelVertex], ids: [u32], edges: [[u32; 2]],
+    r: view SculptSlice, tip: SliceTip, extent: f32) -> Result<pe_render.MeshPatch, str> {
+    if !tip.keep_outside { tip_disc(vertices, ids, edges)? }
+    let rim = slice_rim(vertices, edges)?
+    let pivot = slice_double(r.point)
+    let sum = pe_math.DVec3.zero()
+    let seed = SCULPT_NONE
+    let count = 0u64
+    let joint = 0u16
+    for i in 0u64..rim.nodes.len() {
+        let node = rim.nodes[i]
+        if node.neighbours[0u64] == SCULPT_NONE { continue }
+        if node.neighbours[1u64] == SCULPT_NONE { return .Err("sdf: finite tip needs a closed contour") }
+        let v = vertices[node.vertex.to_u64()]
+        if seed == SCULPT_NONE {
+            seed = i.to_u32()
+            for j in 0u64..4u64 { if v.weights[j] != 0u8 { joint = v.joints[j]; break } }
+        }
+        if slice_share(v, joint) != 255u32 { return .Err("sdf: finite tip crosses a moving joint") }
+        sum = sum.add(slice_double(v.pos).sub(pivot))
+        count += 1u64
+    }
+    let axis = sum.normalize_or_zero()
+    if count < 3u64 || axis == pe_math.DVec3.zero() { return .Err("sdf: collapsed finite tip") }
+    let tangent = slice_tangent(axis.as_vec3())
+    let u = slice_double(tangent.to_array())
+    let v_axis = axis.cross(u)
+    let cap = pe_render.MeshPatch { slot: 0u32 }
+    let (prior, here) = (SCULPT_NONE, seed)
+    let orientation = 0.0f64
+    for i in 0u64..count {
+        let node = rim.nodes[here.to_u64()]
+        if node.visited { return .Err("sdf: multiple disconnected tip contours") }
+        rim.nodes[here.to_u64()].visited = true
+        let next = if node.neighbours[0u64] == prior { node.neighbours[1u64] } else { node.neighbours[0u64] }
+        let a = vertices[node.vertex.to_u64()]
+        let b = vertices[rim.nodes[next.to_u64()].vertex.to_u64()]
+        let x = slice_double(a.pos).sub(pivot)
+        let y = slice_double(b.pos).sub(pivot)
+        let normal = x.cross(y).normalize_or_zero()
+        let facing = normal.dot(axis)
+        if i == 0u64 { orientation = facing }
+        if facing * orientation <= 0.0 || std.f64.abs(facing) < 0.00001 {
+            return .Err("sdf: folded or degenerate tip contour")
+        }
+        let flip = (facing > 0.0) != tip.keep_outside
+        let n = (if flip { normal.neg() } else { normal }).as_vec3()
+        let base = cap.vertices.len().to_u32()
+        for k in 0u64..3u64 {
+            let v = if k == 2u64 { b } else { a }
+            if k == 0u64 { v.pos = r.point }
+            let delta = slice_double(v.pos).sub(pivot)
+            v.uv = [0.5f32 + delta.dot(u).to_f32() * r.scale, 0.5f32 + delta.dot(v_axis).to_f32() * r.scale]
+            v.color = [255u8; 4]
+            v.normal = [0i8; 4]
+            v.joints = [joint, 0u16, 0u16, 0u16]
+            v.weights = [255u8, 0u8, 0u8, 0u8]
+            slice_basis(mut v, n, tangent, if tip.keep_outside { 127i8 } else { -127i8 })
+            cap.vertices.push(v)
+        }
+        cap.indices.push(base)
+        cap.indices.push(base + (if flip { 2u32 } else { 1u32 }))
+        cap.indices.push(base + (if flip { 1u32 } else { 2u32 }))
+        prior = here
+        here = next
+    }
+    if here != seed { return .Err("sdf: finite tip did not return to its start") }
+    art.pack_snap_to(mut cap.vertices, extent)
+    .Ok(move cap)
+}
