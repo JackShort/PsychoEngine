@@ -268,7 +268,9 @@ pub fn PainterPath.bake_step(
                 job.run.size = pe_render.u32x4(total, 0u32, batch.first, count)
                 let s_arr = std.simd.u32x4.to_array(job.run.sample)
                 job.run.sample = pe_render.u32x4(batch.samples, s_arr[1u64], s_arr[2u64], s_arr[3u64])
-                k.dev.queue_write_buffer(job.run_buf, 0u32, pack_path_run_bytes(job.run).view_of()) catch { _ => {} }
+                k.dev.queue_write_buffer(job.run_buf, 0u32, pack_path_run_bytes(job.run).view_of()) catch {
+                    err => { job.state.batch = .Some(move batch); pp.bake = .Some(move job); return .Err("bake run upload: ${err}") }
+                }
                 encode_bake_dispatch(mut e, kernels.bake, job.groups, job.volumes, count)
                 spent += count
                 dispatches += 1u32
@@ -310,9 +312,13 @@ pub fn PainterPath.bake_step(
                     if count > 0u32 {
                         let raw = pack_f32_le_vec(ar.walk.rows.view_of())
                         let copy_n = std.num.min(raw.len(), job.sums_buf.size)
-                        k.dev.queue_write_buffer(job.sums_buf, 0u32, raw.view_of()[0u64..copy_n]) catch { _ => {} }
+                        k.dev.queue_write_buffer(job.sums_buf, 0u32, raw.view_of()[0u64..copy_n]) catch {
+                            err => { job.air = .Some(move ar); pp.bake = .Some(move job); return .Err("bake rows upload: ${err}") }
+                        }
                         job.run.size = pe_render.u32x4(count, 0u32, 0u32, count)
-                        k.dev.queue_write_buffer(job.run_buf, 0u32, pack_path_run_bytes(job.run).view_of()) catch { _ => {} }
+                        k.dev.queue_write_buffer(job.run_buf, 0u32, pack_path_run_bytes(job.run).view_of()) catch {
+                            err => { job.air = .Some(move ar); pp.bake = .Some(move job); return .Err("bake run upload: ${err}") }
+                        }
                         encode_bake_dispatch(mut e, kernels.air, ag, job.volumes, count)
                     }
                     ar.walk.done = Vec.filled<f32>(ar.walk.rows.len(), 0.0f32)
@@ -334,9 +340,13 @@ pub fn PainterPath.bake_step(
                     if count > 0u32 {
                         let raw = pack_f32_le_vec(mr.walk.rows.view_of())
                         let copy_n = std.num.min(raw.len(), job.sums_buf.size)
-                        k.dev.queue_write_buffer(job.sums_buf, 0u32, raw.view_of()[0u64..copy_n]) catch { _ => {} }
+                        k.dev.queue_write_buffer(job.sums_buf, 0u32, raw.view_of()[0u64..copy_n]) catch {
+                            err => { job.mirror = .Some(move mr); pp.bake = .Some(move job); return .Err("bake rows upload: ${err}") }
+                        }
                         job.run.size = pe_render.u32x4(count, 0u32, 0u32, count)
-                        k.dev.queue_write_buffer(job.run_buf, 0u32, pack_path_run_bytes(job.run).view_of()) catch { _ => {} }
+                        k.dev.queue_write_buffer(job.run_buf, 0u32, pack_path_run_bytes(job.run).view_of()) catch {
+                            err => { job.mirror = .Some(move mr); pp.bake = .Some(move job); return .Err("bake run upload: ${err}") }
+                        }
                         encode_bake_dispatch(mut e, kernels.mirror, mg, job.volumes, count)
                     }
                     mr.walk.done = Vec.filled<f32>(mr.walk.rows.len(), 0.0f32)

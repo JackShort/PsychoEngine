@@ -26,7 +26,7 @@ A [compound body](compound.md) can mix cylinder and cone parts with convex parts
 
 ### Character movement and queries
 
-`moveAndSlide` moves a kinematic cylinder or cone body as it does a capsule. In the tests, a cylinder walks, slides, steps up and climbs slopes. Scene queries accept both shapes as sweep and overlap sources, and as targets. The gameplay declarations type them as `SceneRevolved`. Navigation actors still need an upright capsule or sphere.
+`moveAndSlide` moves a kinematic cylinder or cone body as it does a capsule. In the tests, a cylinder walks, slides, steps up and climbs slopes. Scene queries accept both shapes as sweep and overlap sources, and as targets. Navigation actors still need an upright capsule or sphere.
 
 ### Where they are not available
 
@@ -64,16 +64,11 @@ Collision code for these shapes uses only addition, subtraction, multiplication,
 
 ## Run the tests
 
-The track's tests are in the `world` crate:
+The tests are in `packages/world/src`:
 
 ```sh
-./scripts/with-env cargo test --locked -p world --features compiler --lib physics::curved
-./scripts/with-env cargo test --locked -p world --features compiler --lib physics::mesh
-./scripts/with-env cargo test --locked -p world --features compiler --lib plugins::simulation::scene::shape_tests
-```
-
-Run the full workspace:
-
-```sh
-./scripts/with-env cargo test --locked --workspace --no-fail-fast
+./scripts/with-env venom test --release packages/world/src/physics_parity_tests.blood -k "cylinders and cones"
+./scripts/with-env venom test --release packages/world/src/physics_support_witness_tests.blood
+./scripts/with-env venom test --release packages/world/src/physics_queries_tests.blood
+./scripts/with-env venom test --release packages/world/src/world_tests.blood -k "translating mesh"
 ```

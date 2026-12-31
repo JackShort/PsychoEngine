@@ -55,24 +55,18 @@ Open the browser once if no instance exists. Use a unique request key for each c
 ./engine --session SESSION runtime.attach --instance INSTANCE --key view-2
 ```
 
-Substitute values from the JSON responses. Use `--visible` on open if a person wants to play. The same operations are available through MCP with the runtime domain loaded, or through `call` inside a Psychoscript authoring program.
+Substitute values from the JSON responses. Use `--visible` on open if a person wants to play. The same operations are available through MCP with the runtime domain loaded, or in the `calls` of a Venom script. For example, this script watches one entity for a few frames:
 
-```js
-const {instance,entity}=ctx.input
-const k=ctx.task
-const {attachment}=await call("runtime.attach",{instance,requestKey:k+"/attach"})
-try {
-  const watch=await call("runtime.subscribe",{
-    attachment,entities:[entity],motion:true,coverage:true,profile:true,requestKey:k+"/watch"
-  })
-  const frames=await call("runtime.poll",{
-    attachment,mode:"frames",after:watch.status.frame,limit:4,timeoutMs:500
-  })
-  const now=await call("runtime.query",{attachment,entity})
-  return {build:now.build,instance:now.instance,stamp:now.stamp,
-    actor:now.entities.rows[0],frames:frames.rows,next:frames.next,gap:frames.gap}
-} finally {
-  await call("runtime.detach",{attachment,requestKey:k+"/detach"})
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[
+      {"op":"runtime.attach","args":{"instance":"$input.instance","requestKey":"$task/attach"}},
+      {"op":"runtime.subscribe","args":{"attachment":"$calls.0.attachment","entities":["$input.entity"],"motion":true,"coverage":true,"profile":true,"requestKey":"$task/watch"}},
+      {"op":"runtime.poll","args":{"attachment":"$calls.0.attachment","mode":"frames","after":"$calls.1.status.frame","limit":4,"timeoutMs":500}},
+      {"op":"runtime.query","args":{"attachment":"$calls.0.attachment","entity":"$input.entity"}},
+      {"op":"runtime.detach","args":{"attachment":"$calls.0.attachment","requestKey":"$task/detach"}}],
+      "return":{"build":"$calls.3.build","instance":"$calls.3.instance","stamp":"$calls.3.stamp","actor":"$calls.3.entities.rows.0","frames":"$calls.2.rows","next":"$calls.2.next","gap":"$calls.2.gap"}}"#)
 }
 ```
 
@@ -108,20 +102,17 @@ See [Budget the sun shadow cache](profiling.md#budget-the-sun-shadow-cache) for 
 
 Pass `hdrPoints` to `runtime.query` or `runtime.capture`. Provide 1–128 normalized `[u,v]` positions from the upper left of the canvas. Each requested texel is copied from the same frame’s HDR history after temporal resolution. The async readback owns its staging buffer so subsequent frames can run. A previous build or a planar renderer can return `hdr.unavailable`. Check the result before comparing samples.
 
-```js
-const r = await call("runtime.capture", {
-  attachment: ctx.input.attachment, parts: ["renderer","camera"],
-  hdrPoints: [[0.25,0.5],[0.5,0.5],[0.75,0.5]], requestKey: ctx.task+"/light"
-})
-const h = r.hdr
-if (h.unavailable) return h
-if (h.gpuFrame !== r.stamp.gpuFrame) throw Error("Frame mismatch")
-const query = {samples:h.samples, exposure:h.exposure, grade:h.grade,
-               height:h.height, fov:h.fov}
-if (h.optics) query.optics = h.optics
-const display = await call("grade.inspect", query)
-return {frame:r.stamp, image:r.artifact, samples:h.samples, display}
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[
+      {"op":"runtime.capture","args":{"attachment":"$input.attachment","parts":["renderer","camera"],"hdrPoints":[[0.25,0.5],[0.5,0.5],[0.75,0.5]],"requestKey":"$task/light"}},
+      {"op":"grade.inspect","args":{"samples":"$last.hdr.samples","exposure":"$last.hdr.exposure","grade":"$last.hdr.grade","height":"$last.hdr.height","fov":"$last.hdr.fov","optics":"$last.hdr.optics"}}],
+      "return":{"frame":"$calls.0.stamp","image":"$calls.0.artifact","hdr":"$calls.0.hdr","display":"$last"}}"#)
+}
 ```
+
+If `hdr.unavailable` is set, there are no samples to compare. Use the result only if `hdr.gpuFrame` equals `frame.gpuFrame`.
 
 The [display prediction](grading.md) takes one scene-linear value at a time. A screen capture can also include glow, focus blur, sharpening, dither and the interface. Compare the samples against regions that avoid these effects or measure with the effects disabled. GPU readback has a cost. The submission copies eight bytes per location, including the depth channel.
 
@@ -208,4 +199,4 @@ During development, run `pe play ./my-game --edit` or `psychoengine-player ./my-
 
 ## Reproduce
 
-Use the three-client test with an existing Periastron session, an exported build ID and a new local output folder. It observes a movement through the same instance from CLI, Psychoscript and MCP, captures a frame, detaches, reconnects, checks standalone delivery and closes the test instance. The independent motion fixture exercises timing, an obstructed camera, custom spans and the Perfetto trace.
+`scripts/with-env node --test tests/e2e/live-graphics.test.mjs` opens a game in the development browser and changes its graphics through a read and a control attachment. `scripts/with-env node --test tests/e2e/live-desktop.test.mjs` runs games in the desktop player of a service: it steps them, changes their revision, goes back and ends the service in several ways.

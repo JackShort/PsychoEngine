@@ -19,10 +19,10 @@ The manifest of a preview says which of its files are in `preview-pages`. No lin
 
 A part is found by a name made from everything that went into it: the model's vertices and triangles, its settings, and the engine's own code for that step. So a part never goes stale, and an engine that prepares models differently makes its own. A file with an error in it is made again. These parts are kept:
 
-* the levels of a [clustered model](clustered-geometry.md), by far the slowest step, from `crates/art/src/refinement/drafts.rs`
-* the coarser triangles that [reflections and indirect light](mesh-tracing.md) see, from `crates/art/src/trace/cook/coarse.rs`
+* the levels of a [clustered model](clustered-geometry.md), by far the slowest step, from `packages/art-cook/src/cluster_drafts.blood`
+* the finished scenery of a level, if it takes no more than 128 MiB
 
-A plugin or a new step can keep its own through `art::work::Shelf`. The names have to cover the code too, as `RECIPE` in `drafts.rs` does.
+`packages/engine/src/shelf.blood` keeps them. The names have to cover the code too, as `venom-forest-1` in `cluster_drafts.blood` does.
 
 ## Full builds
 

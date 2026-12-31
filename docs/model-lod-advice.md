@@ -1,6 +1,6 @@
 # Measured startup mesh advice
 
-Use `models.prepare` to evaluate the startup geometry of an existing rigid model. CLI, MCP and Psychoscript use the same command. New projects can [import their intended detail mesh](models.md#import-local-and-licensed-assets) first, before making a measured derivative.
+Use `models.prepare` to evaluate the startup geometry of an existing rigid model. CLI, MCP and Venom scripts use the same command. New projects can [import their intended detail mesh](models.md#import-local-and-licensed-assets) first, before making a measured derivative.
 
 To give a model several levels with a stated number of triangles or error, skinned or not, use [`model.levels`](modeler.md#levels-of-detail) instead.
 
@@ -8,14 +8,12 @@ To give a model several levels with a stated number of triangles or error, skinn
 
 Supply a pinned revision, a source asset ID, an unused candidate ID, a startup triangle cap, a raw stream byte cap and accepted quality limits. These are project decisions. The planner supplies no silent budget increases.
 
-```js
-const {base,source,id,coarseTriangles,limits}=ctx.input
-const preview=await call("models.prepare",{
-  base,source,id,dryRun:true,
-  settings:{coarseTriangles,lodAdvice:limits}
-})
-return preview.details.lodAdvice
+```sh
+pe --session "$SID" models.prepare --base "$REV" --source rack --id rack-startup --dry-run true \
+  --settings '{"coarseTriangles":1400,"lodAdvice":{"maxStreamBytes":95000,"maxAddedStretch":0.005,"maxSilhouetteError":0.06}}'
 ```
+
+`REV` is the `revision` of `session.attach`. The advice is in `details.lodAdvice`.
 
 | Field in limits | Meaning |
 |---|---|
@@ -31,18 +29,14 @@ A face has severe distortion if the UV Jacobian has a singular-value ratio above
 
 ## Adopt separately
 
-Pass the exact returned settings and the same source and pinned revision. Include a fresh request key for adoption and reuse it on retry.
+Pass the exact returned settings and the same source and pinned revision. Include a fresh request key for adoption and reuse it on retry. `SETTINGS` is `details.lodAdvice.recommendation.settings` from the preview.
 
-```js
-const {base,source,id,recommendation}=ctx.input
-if (!recommendation) throw Error("No measured candidate")
-const result=await call("models.prepare",{
-  base,source,id,settings:recommendation.settings,
-  requestKey:ctx.task+"/adopt"
-})
-if (result.details.digest!==recommendation.digest) throw Error("Payload mismatch")
-return result
+```sh
+pe --session "$SID" models.prepare --base "$REV" --source rack --id rack-startup \
+  --settings "$SETTINGS" --key adopt-rack
 ```
+
+Compare `details.digest` in the answer with `recommendation.digest`. They have to be the same.
 
 The host checks the source digest, source record including grant metadata, delivered face and stream limits and expected payload digest before writing the derivative. Manual allocations use `coarseTriangles` and `coarseAllocation:{sourceDigest,targets,maxStreamBytes}`. Provide one positive target per source piece in `models.inspect` pieces order. The sum and actual delivered triangles must fit the cap. The optional `sourceRecord` and `expectedDigest` pins are present on measured recommendations. The projected display threshold is inherited or explicitly supplied through `settings.threshold`. Keep other operations, including rigging and atlas baking, separate.
 
@@ -50,29 +44,11 @@ The derivative retains the decoded detail stream, materials, texture maps, fitte
 
 ## Review and adopt a private batch
 
-Open a project with `session.open` and omit `branch` to get a private branch. Use the returned revision as `base`. Pass the contents of [model-lod.psy](../examples/programs/model-lod.psy) as `source` to `script.run` with a unique request key. This example input illustrates two per-model budgets.
+Open a project with `session.open` and omit `branch` to get a private branch. Use the returned revision as `base`. Preview every asset first, each with its own budget. That leaves the branch unchanged. Then adopt the approved ones, check each with `models.compatibility` and replace the original with `models.replace`. Compare `fab.credits` before and after.
 
-```json
-{
-  "base": "REVISION",
-  "defaults": {
-    "coarseTriangles": 1400,
-    "maxStreamBytes": 95000,
-    "maxAddedStretch": 0.005,
-    "maxSilhouetteError": 0.06
-  },
-  "assets": [
-    {"id": "rack"},
-    {"id": "frame", "coarseTriangles": 2100}
-  ]
-}
-```
+`noFit`, `alreadyFits`, `unsupported` and `incompatible` keep the original.
 
-The default run previews every asset and leaves the branch unchanged. For each approved row, copy its `sourceDigest` and any `expectedDigest` into the corresponding input entry. Submit the same script on the same base with `apply:true` and a fresh request key. Reuse that key only for an identical retry.
-
-The script refuses main and shared branches. It preflights all choices before editing. A candidate must pass grant, compatibility, reference, archive and digest checks. `noFit`, `alreadyFits`, `unsupported` and `incompatible` keep the original. The result reports the final private revision. An adopted batch also checks active Fab credit links and reports the build plan's `deliverable` flag. The script never merges, exports or syncs a checkout.
-
-Edits are individually committed. On an unexpected error, keep the branch isolated and inspect its head before retrying. Up to 15 assets fit the script's 128-call ceiling. Use smaller batches for large reports or expensive meshes, starting the next batch from the previous result's revision.
+Edits are individually committed. On an unexpected error, keep the branch isolated and inspect its head before retrying. Start the next edit from the revision that the one before returned.
 
 A test with a synthetic project, since removed, covered preview, pinned adoption, private grants, fallback, idempotent retries and main-branch isolation.
 

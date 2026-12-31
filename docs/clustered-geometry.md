@@ -28,7 +28,7 @@ Use the [model importer](models.md) through `asset.import` or a licensed `fab.im
 
 Use `models.refinement` on an existing `model` or `prototype`. This keeps the packed mesh, textures, dependency records and source grants intact. A rebuild chooses the new page layout. The prepared digest comes from `asset.inspect`. The download digest in a provenance record identifies another file.
 
-This `script.run` body reads the current revision, previews the change and stages it on the same base. Supply a prepared model ID in `ctx.input.id`. The optional `contourSupport` setting keeps extra source faces around outlines in coarse pages. Measure startup bytes, page handoff and coverage on representative cameras before retaining it. See the [interrupted-stream experiment](g10-interrupt.md#remaining-contour-differences).
+This `script.run` body reads the current revision, previews the change and stages it on the same base. Supply a prepared model ID as `id` in `--input`. The optional `contourSupport` setting keeps extra source faces around outlines in coarse pages. Measure startup bytes, page handoff and coverage on representative cameras before retaining it. See the [interrupted-stream experiment](g10-interrupt.md#remaining-contour-differences).
 
 ```venom
 @deterministic
@@ -43,29 +43,25 @@ pub fn run(_s: str, _i: str) -> Result<str, str> {
 
 For a model that stays on the conventional path, [measured LOD advice](model-lod-advice.md) can improve the whole-model startup stream. Its measurements do not describe cluster parents or cuts.
 
-Use the same public tools through CLI, MCP or Psychoscript. In this `script.run` body supply a sealed build, an entity and a camera with an eye and target in world metres. A fixed camera and a zero error target make a useful worst-case streaming test.
+Use the same public tools through CLI, MCP or a Venom script. Set `BUILD` to a sealed build and supply an entity and a camera with an eye and target in world metres. A fixed camera and a zero error target make a useful worst-case streaming test.
 
-```js
-const common = {
-  build:ctx.input.build, entity:ctx.input.entity, camera:ctx.input.camera,
-  width:800, height:500
-}
-const route = await call("geometry.residency", {...common, requestKey:"static-route"})
-const fine = await call("view.diagnose", {
-  ...common, camera:{...common.camera,clusterError:0},
-  passes:["color","wireframe","ids","depth","cost"], requestKey:"leaf-view"
-})
-const pages = await call("view.records", {evidence:fine.evidence, table:"pages", limit:100})
-const delayPages = pages.rows.filter(p=>p.id!==0 && p.nodes>0).map(p=>p.id)
-const base = await call("view.diagnose", {
-  ...common, camera:{...common.camera,clusterError:0}, delayPages,
-  passes:["color","wireframe","ids","depth","cost"], requestKey:"parent-view"
-})
-const fallback = await call("view.records", {
-  evidence:base.evidence, table:"clusters", tag:base.subject.low, query:"fallback"
-})
-return {route, before:base.refinement, after:fine.refinement, fallback}
+```sh
+pe --session "$SID" geometry.residency --build "$BUILD" --entity relief --width 800 --height 500 \
+  --camera '{"eye":[0,1.6,4],"target":[0,1,0],"fov":40}' --key static-route
+CAMERA='{"eye":[0,1.6,4],"target":[0,1,0],"fov":40,"clusterError":0}'
+PASSES='["color","wireframe","ids","depth","cost"]'
+pe --session "$SID" view.diagnose --build "$BUILD" --entity relief --width 800 --height 500 \
+  --camera "$CAMERA" --passes "$PASSES" --key leaf-view
+# FINE is `evidence` of the answer.
+pe --session "$SID" view.records --evidence "$FINE" --table pages --limit 100
+# PAGES lists the `id` of each row whose `id` isn't 0 and whose `nodes` is above 0, such as [3,4].
+pe --session "$SID" view.diagnose --build "$BUILD" --entity relief --width 800 --height 500 \
+  --camera "$CAMERA" --passes "$PASSES" --delay-pages "$PAGES" --key parent-view
+# BASE is `evidence` of this answer and TAG its `subject.low`.
+pe --session "$SID" view.records --evidence "$BASE" --table clusters --tag "$TAG" --query fallback
 ```
+
+Compare `refinement` of the two pictures.
 
 Choose a subject whose projected interior exceeds the five-pixel coverage margin. In larger scenes page the records to obtain all detail IDs. Pass a build without `entity` to `geometry.residency` for the existing Four Banners route. It also checks the roster, paired rigs, proxies and simulation. Supplying an entity runs the general static-scene route.
 
@@ -220,7 +216,7 @@ In a [streamed world](streaming.md#models-in-cells) the tables of nodes, placeme
 
 ## Whole pieces behind others
 
-Most models of a scene are not clustered, and the renderer finds out on the graphics card which of their pieces stand behind others (`crates/render/src/behind.rs`). Nothing has to be authored for it: no occluder meshes, no rooms and no portals. A live frame goes through these steps:
+Most models of a scene are not clustered, and the renderer finds out on the graphics card which of their pieces stand behind others (`packages/render/src/behind.blood`). Nothing has to be authored for it: no occluder meshes, no rooms and no portals. A live frame goes through these steps:
 
 1. Every opaque piece in the view is tested against the 8 × 8 and 64 × 64 pixel depth tiles of the last frame. Those that pass draw their depth.
 2. New tiles are made of that depth, and the pieces that did not pass are tested against them. Those that came into sight draw their depth as well.
@@ -266,7 +262,7 @@ Each frame the GPU poses those node boxes and root floor bounds directly from th
 
 ## Visibility buffer & compute software rasterizer
 
-Small and sub-pixel opaque clustered model patches (`Program::Plain`, non-masked, without morphs or bound deformations) bypass hardware 2 × 2 quad overshading by routing through a portable, lock-free Reverse-Z compute Visibility Buffer (`crates/render/src/visbuffer.rs`, `crates/render/src/shaders/vis_raster.wgsl`, and `main.wgsl::vis_resolve`):
+Small and sub-pixel opaque clustered model patches (`Program::Plain`, non-masked, without morphs or bound deformations) bypass hardware 2 × 2 quad overshading by routing through a portable, lock-free Reverse-Z compute Visibility Buffer (`packages/render/src/visbuffer.blood`, `packages/render/shaders/vis_raster.wgsl`, and `main.wgsl::vis_resolve`):
 
 1. **Classification (`refinement.wgsl::assess` & `rank_cut`):** Each visible cluster estimates its conservative projected screen diameter `ext_px` and average triangle edge `tri_px = ext_px / sqrt(tris)`. Eligible non-fallback (`parent`/`leaf`) clusters with `ext_px <= 64 px`, `tri_px <= 4 px`, and `tris <= 512` receive the `SW_RASTER` flag. Foliage and cutout clusters with `tri_px <= 6 px` also record `FOLIAGE_DENSE` telemetry (matched at cook time by `art::refinement::builder::ClusterDensity`). `rank_cut` excludes SW clusters from hardware `compacted` counts while preserving apex/shed fallback semantics; `pack_cut` appends SW clusters to `SwQueue` (`@binding(13)`), keeping `pack_cut` at 8/8 storage buffers.
 2. **Lock-free 2-pass Reverse-Z compute rasterizer (`vis_raster.wgsl`):** Uses portable `atomic<u32>` only (no 64-bit atomics, no spinlocks):
@@ -396,7 +392,7 @@ The cut's fixed cost was in three places:
 
 1. **The pack pass** gave each node record a workgroup of 64 lanes, and only the first lane worked. Every node also updated the shared counters with global atomics. Each lane now settles one node, so one workgroup covers 64 records, and the counters add up in workgroup memory and flush once per workgroup. The output, residency marks and counters are unchanged.
 2. **The occlusion pass** tested every node against the pyramid. It now tests only nodes in view that the frustum cut selected or kept. Nodes below a closed node stay culled, so the cut is the same. This change did not measure above one timestamp quantum.
-3. **Placements out of view** had every node visited in every pass of both runs. The CPU now lists the blocks of 64 nodes that belong to placements taking part in the frame, plus those that took part in the last one, whose choices the GPU still has to clear. The list lies behind the last row of the choices buffer, and assessment, the depth test, joint boxes, judging and packing all dispatch by it (`cut_walk.rs`). `a_cut_that_skips_what_is_out_of_view_chooses_as_one_that_visits_all` draws two cuts side by side, one with the list and one without. A placement of many nodes has its nodes judged in a pass of 64 lanes each before `rank` adds them up, and packing loops over the ranges that a block really copies instead of over all 64 places.
+3. **Placements out of view** had every node visited in every pass of both runs. The CPU now lists the blocks of 64 nodes that belong to placements taking part in the frame, plus those that took part in the last one, whose choices the GPU still has to clear. The list lies behind the last row of the choices buffer, and assessment, the depth test, joint boxes, judging and packing all dispatch by it (`cut_walk.blood`). A placement of many nodes has its nodes judged in a pass of 64 lanes each before `rank` adds them up, and packing loops over the ranges that a block really copies instead of over all 64 places.
 
 In a city of 785,000 node records, 83% of them out of view, the two runs went from 4.0 and 4.6 ms to 3.0 ms a frame on an M3 Max. Those are Metal System Trace times from alternating runs of the native player, with passes that overlap counted by their share.
 
@@ -425,9 +421,9 @@ Turning the depth cut off was faster in both scenes: by 0.07 to 0.13 ms in the c
 Run from the engine directory with a current release host and web client. Select new output directories after each rebuild.
 
 ```sh
-cargo test --locked -p art --features cook
-cargo test --locked -p render
-cargo test --locked -p engine diagnostics
+./scripts/with-env venom test --release packages/art/src/clustered_tests.blood
+./scripts/with-env venom test --release packages/render/src/cut_walk_tests.blood
+./scripts/with-env venom test --release packages/render/src/behind_tests.blood
 python3 tests/e2e/clustered_geometry.py --out target/relief-check --agent --conventional
 python3 tests/e2e/clustered_geometry.py --out target/relief-check --compact
 node tests/e2e/cluster-stream.mjs target/relief-check
@@ -662,11 +658,7 @@ Two independent cooks produced identical manifests and page bytes. For the wall,
 - The independent software sweep retained coverage in the two previous 8,192-view sets. A third seed from the second SHA-256 word of the new manifest preserved all 72,920,929 protected pixels across 8,192 more views on both cooks.
 - Standard and Compact WebGPU each passed all 14 residency checks plus 90 archived, 72 grazing and 192 freshly seeded opaque views. Across 708 observations, 9,954,702 interior pixels remained covered with pages late. Boundary pixels can differ. These finite checks cannot guarantee every view.
 
-The command below accepts an unpacked application, a prototype slot and piece, an unsigned seed and an optional view count per series. It rejects corrupt pages, renders the two opaque masks and reports up to 128 failing poses in local coordinates. Its four paths vary roll, camera elevation and distance. Use the WebGPU checks for alpha masks, material IDs and actual page feedback.
-
-```sh
-cargo run -p art --release --example coverage -- "$APP" 7340038 0 0xa5d3069a
-```
+Use the WebGPU checks for alpha masks, material IDs and actual page feedback.
 
 ## Limits
 

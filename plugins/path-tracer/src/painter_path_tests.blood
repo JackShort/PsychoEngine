@@ -55,6 +55,26 @@ priv fn pt_has_u32(items: [u32], needle: u32) -> bool {
     false
 }
 
+/// Gives the buffer with the numbers of a bake step another size. Returns the size it had.
+priv fn pt_bake_run_size(mut pp: PainterPath, size: u64) -> u64 {
+    let taken = std.mem.replace(mut pp.bake, Option<PainterBakeJob>.None)
+    let .Some(job) = taken else { return 0u64 }
+    let was = job.run_buf.size
+    job.run_buf.size = size
+    pp.bake = .Some(move job)
+    was
+}
+
+/// The same for the numbers of the temporal filter.
+priv fn pt_filter_size(mut pp: PainterPath, size: u64) -> u64 {
+    let taken = std.mem.replace(mut pp.svgf, Option<PathSvgfState>.None)
+    let .Some(st) = taken else { return 0u64 }
+    let was = st.u_temporal.size
+    st.u_temporal.size = size
+    pp.svgf = .Some(move st)
+    was
+}
+
 priv fn pt_test_picture(width: u32, height: u32, move models: pe_render.Models) -> pe_render.Picture {
     let lens = pe_render.Lens {
         eye: pe_math.Vec3.new(0.0f32, 1.5f32, 3.0f32)
@@ -311,6 +331,13 @@ test "painter_path: Light Baker encodes path_bake, path_air, and path_mirror dis
         rows[i][12u64] = 2.0f32; rows[i][13u64] = 1.6f32; rows[i][14u64] = 1.2f32; rows[i][15u64] = 4.0f32
         rows[i][19u64] = 3.2f32; rows[i][23u64] = 2.8f32
     }
+    // The card refuses the numbers of the step. The bake says so, and goes on from there.
+    let run_size = pt_bake_run_size(mut pp, 0u64)
+    match pp.bake_step(mut k, 50.0, .None) {
+        .Ok(_) => { assert false; return }
+        .Err(why) => assert why.starts_with("bake run upload: ")
+    }
+    let _ = pt_bake_run_size(mut pp, run_size)
     let _ = match pp.bake_step(mut k, 50.0, .Some(rows.view_of())) {
         .Ok(s) => move s
         .Err(why) => { std.test.assert_eq_str("bake_step 1", why, ""); return }
@@ -386,6 +413,18 @@ test "painter_path: temporal SVGF live wiring vs legacy spatial NLM" {
     let f_f2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k.dev.complete_fence(f_f2)
     assert k.total() <= mem_after_f1
+    pp.reset_temporal()
+
+    // A filter that does not get its numbers fails the picture, and is still there for the next one.
+    assert pp.start_simple(mut painter, mut k, "{\"samples\":2,\"bounces\":4,\"temporalDenoise\":true}") is .Ok(_)
+    let filter_size = pt_filter_size(mut pp, 0u64)
+    match pp.step(mut painter, mut k, 500.0) {
+        .Ok(_) => { assert false; return }
+        .Err(why) => assert why.starts_with("path filter upload: ")
+    }
+    let _ = pt_filter_size(mut pp, filter_size)
+    let .Ok(st_again) = pp.step(mut painter, mut k, 500.0) else { assert false; return }
+    assert st_again.contains("\"denoised\":true")
     pp.reset_temporal()
 
     // 3. Legacy spatial NLM (`temporalDenoise: false, denoise: true`) stays 100% untouched!

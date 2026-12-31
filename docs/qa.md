@@ -5,7 +5,7 @@ PsychoEngine provides two headless, deterministic QA operations that require no 
 - `qa.check`: Static preflight audit of a project revision.
 - `qa.playtest`: Deterministic multi-seed autonomous headless explorer modeled on `run.sweep`.
 
-Both operations are exposed through the `pe` CLI, Psychoscript `call(...)`, and the MCP `qa` toolset (`qa_check`, `qa_playtest`).
+Both operations are exposed through the `pe` CLI, authoring scripts, and the MCP `qa` toolset (`qa_check`, `qa_playtest`).
 
 ---
 
@@ -19,15 +19,15 @@ Both operations are exposed through the `pe` CLI, Psychoscript `call(...)`, and 
    - Entity `parent`, `Light.whenComplete`, `Light.emissive`, prefab bindings, `Driver.bindings[*].controls`, navigation blockers/links, NPC agents/targets, and `ui.presentation` camera references.
    - Missing or corrupted asset payloads (`Prop.asset`, `Visual.asset`, WAV files, UI fonts/images).
    - Missing animation clips on `Visual.clip` and `play.animation.graphs` against model `motion` metadata, plus unreachable animation states.
-   - Missing or invalid audio cues, procedural graphs, WAV sample references, `play.audio.events` mappings, and cue names in scripts. A name built at run time, such as `'step-' + surface` or `` `${kind}-hit` ``, is an error only when no declared cue has that start and end. It is reported as `step-*` or `*-hit`.
-   - Missing gameplay/library/behavior scripts, scripts that do not compile or load (each is loaded as the runtime loads it, unused ones too, and only the game script must return `step` or `orders`), unknown SDK behavior modules, and uninstalled plugin references.
+   - Missing or invalid audio cues, procedural graphs, WAV sample references, `play.audio.events` mappings, and cue names in scripts. A name built at run time, such as `"step-${surface}"` or `"${kind}-hit"`, is an error only when no declared cue has that start and end. It is reported as `step-*` or `*-hit`.
+   - Missing gameplay/library/behavior scripts, scripts that do not compile or load (each is loaded as the runtime loads it, unused ones too, and only the game script must have a `step`), unknown SDK behavior modules, and uninstalled plugin references.
    - A game that stores [progress](progress.md) and never reads it (`progress_never_read`, a warning).
 2. **Navigation Reachability (`checks.navigation`)**:
    - When `play.navigation` is configured (or planar battle navigation is active), bakes the navigation mesh and checks for empty meshes (`navigation_empty`), disconnected walkable islands (`disconnected_nav_region`), one-way traps (`one_way_nav_trap`), and spawns/actors placed off the walkable mesh or unable to reach other regions (`unreachable_spawn`, `unreachable_nav_region`).
 3. **Control Bindings (`checks.controls`)**:
-   - Resolves `play.controls` / `ui.presentation.controls` via `interface::controls`, catching conflicting or invalid bindings (`control_binding_error`), declared actions/axes with zero bound keys/buttons/mouse/axes (`unmapped_control_action`), and gameplay scripts reading inputs that are not mapped in declared controls.
+   - Resolves `play.controls` / `ui.presentation.controls` and catches conflicting or invalid bindings (`control_binding_error`), declared actions/axes with zero bound keys/buttons/mouse/axes (`unmapped_control_action`), and gameplay scripts reading inputs that are not mapped in declared controls.
 4. **Portable UI Interactive Nodes (`checks.ui`)**:
-   - Compiles and mounts the portable `crates/interface` surface across `menu` and `playing` phases.
+   - Compiles and mounts the [portable interface](portable-ui.md) across `menu` and `playing` phases.
    - Detects interactive nodes lacking handlers (`dead_ui_control`), enabled buttons/controls whose activation produces zero commands, state changes, or screen transitions (`dead_ui_control`), non-focusable interactive nodes (`unfocusable_ui_node`), zero-area/fully-clipped controls (`unfocusable_ui_node`), occluded controls with no reachable hit point (`occluded_ui_node`), and missing accessible labels (`ui_missing_label`).
    - Opens the screens reachable from each phase at pixel ratios 1, 2 and 3 and warns about those that lose text (`ui_dropped_draws`). See [text lost to full pages](portable-ui.md#text-lost-to-full-pages).
 
@@ -62,14 +62,14 @@ A part that this version cannot play is the error `not_playable_yet`, apart from
 ### Autonomous exploration
 
 Each seed runs a deterministic exploration policy seeded strictly from `(seed, simulationFingerprint)`:
-- **Portable UI transitions**: Mounts `interface::Surface`, tests visible interactive controls, follows `start` transitions into active play, and forwards emitted `input` axes and `uiEvents` into gameplay ticks.
+- **Portable UI transitions**: Mounts the interface, tests visible interactive controls, follows `start` transitions into active play, and forwards emitted `input` axes and `uiEvents` into gameplay ticks.
 - **Control sweep & exploration**: Systematically exercises every declared axis (`+1`/`-1`) and action press/release (plus inputs read in scripts).
 - **Navigation goal-seeking**: When `play.navigation` is configured, samples reachable waypoints from the baked navigation mesh and steers movement axes toward waypoints, rotating targets upon arrival or stagnation.
 
 ### Detectors
 
 1. **Soft-locks (`soft_lock`)**: Computes an authoritative progress digest per tick (state, quantized actor positions, UI data, active level, and outcome — excluding the monotonic tick counter) and flags stagnation lasting `stagnationWindow` consecutive ticks (default `90`, set `0` to disable).
-2. **Script faults & tick aborts (`script_fault`)**: Catches Psychoscript throws, invariant rejections, and tick aborts at their exact failing tick.
+2. **Script faults & tick aborts (`script_fault`)**: Catches script errors, invariant rejections, and tick aborts at their exact failing tick.
 3. **Dead UI controls (`dead_ui_control`)**: Flags interactive portable UI nodes that never change state, screen contents, or emit commands when activated.
 4. **Audio issues**:
    - `audio_unused_cue`: Declared audio cues/graphs/soundEvents never triggered across any seed (excluding continuous music/ambient beds).
@@ -102,24 +102,23 @@ Every finding includes a `reproducer` object containing:
 
 ## Planted Faults (`scripts/check-faults.py`)
 
-Core crates embed deliberate regressions behind `--cfg fault="<name>"` (never Cargo features, so release builds contain zero fault branches). Run:
+`packages/pe-verify` checks models of the engine with deliberate regressions, each named in a `verify.breaks("<name>", ...)`. No fault is in the engine itself. Run:
 
 ```sh
 python3 -B scripts/check-faults.py --list
-python3 -B scripts/check-faults.py --no-gpu   # CPU-only faults
-python3 -B scripts/check-faults.py            # All CPU + GPU faults
+python3 -B scripts/check-faults.py
 ```
 
-The runner scans `crates/` to ensure every `#[cfg(fault = "...")]` is registered, confirms each baseline test passes, and verifies that enabling each fault compiles cleanly and causes its mapped test to fail (`test result: FAILED.`).
+The runner scans `packages/pe-verify/src` to ensure every fault is registered, then runs the mapped tests, which fail unless each fault is caught at the expected operation.
 
 ---
 
 ## Hidden-Test Agent Benchmarks (`tasks/` + `scripts/tasks.py`)
 
-End-to-end agent tasks live under `tasks/<name>/` (`ask.md`, optional `setup.psy`, reference `solution.psy`, and hidden behavioral grader `check.py`).
+End-to-end agent tasks live under `tasks/<name>/` (`ask.md`, optional `setup.venom`, reference `solution.venom`, and hidden behavioral grader `check.py`).
 
 ```sh
-# Free CI check: prove every hidden check fails before solution.psy and passes after
+# Free CI check: prove every hidden check fails before solution.venom and passes after
 python3 -B scripts/tasks.py prove all
 
 # Grade any headless CLI agent in an isolated temp workspace (tasks/ and .git stripped)

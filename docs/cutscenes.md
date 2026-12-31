@@ -6,17 +6,17 @@ For films from recorded takes see [cinema.md](cinema.md). A web page that hosts 
 
 ## A first cutscene
 
-[cutscene.psy](../examples/programs/cutscene.psy) is a small game with one cutscene. You walk to a gate, see it open and walk through. Make a blank project, open its `main` branch, run the program and play:
+[cutscene.venom](../examples/programs/cutscene.venom) is a small game with one cutscene. You walk to a gate, see it open and walk through. Make a blank project, open its `main` branch, run the program and play:
 
 ```sh
 pe project.create --path "$PWD/gate" --template blank --key create-gate
 pe session.open --project "$PWD/gate" --branch main --key open-gate
 # Set SID from the returned session field.
-pe --session "$SID" script.run cutscene.psy --key gate
+pe --session "$SID" script.run examples/programs/cutscene.venom --key gate
 pe play "$PWD/gate"
 ```
 
-Walk with D. Space skips the cutscene. The program also played the game twice by itself, once watching and once skipping, and its reply shows that both ended the same.
+Walk with D. Space skips the cutscene. The program also plays the game twice by itself, once watching and once skipping.
 
 A cutscene has three parts: a sequence that says what is seen, a command that starts it, and a hook that hears when it is over.
 
@@ -50,41 +50,50 @@ A **track** is one thing that a shot sets. It is a fixed value, or `keys` with v
 
 A behavior or the world script starts the sequence. If you haven't written one yet, read [sdk.md](sdk.md) first. In the example it sits on an invisible box in front of the gate, whose `Body` has `sensor: true`, so it feels the player come in:
 
-```js
-return {
-  onTrigger(c, touch) {
-    if (touch.phase !== "begin" || c.state.seen || c.sequence()) return
-    c.playSequence("gate", {blendIn:20, holdInput:true, skip:"skip"})
-  },
-  onSequence(c, event) {
-    if (event.type === "end") c.state.seen = true
-  }
+```venom
+@derive(std.Json)
+pub struct State { pub seen: bool = false }
+@derive(std.Json)
+pub struct Params {}
+
+@derive(std.Json)
+struct Options { blendIn: u32, holdInput: bool, skip: str }
+@derive(std.Json)
+struct Showing { shot: str }
+@derive(std.Json)
+struct Event { r#type: str }
+
+pub fn on_trigger(mut me: pe.Own<State, Params>, mut f: pe.Frame, move touch: pe.Contact) {
+    if touch.phase != pe.PHASE_BEGIN || me.state.seen || f.sequence<Showing>() is .Some(_) { return }
+    f.play_sequence("gate", Options { blendIn: 20u32, holdInput: true, skip: "skip" })
+}
+
+pub fn on_sequence(mut me: pe.Own<State, Params>, mut f: pe.Frame, move note: pe.Note) {
+    let .Some(event) = f.data<Event>(note.data) else { return }
+    if event.r#type == "end" { me.state.seen = true }
 }
 ```
 
-`c.sequence()` is there so that a cutscene that plays isn't started again. The picture takes 20 ticks to go from the game's camera to the first shot, a third of a second, as the world always has 60 ticks a second. `blendOut` would do the same on the way back. The camera goes in a straight line, and here a pillar of the gate is in between, so the example cuts back instead. `holdInput` keeps the player from walking on unseen. `skip: "skip"` lets the control with the id `skip` end it:
+`f.sequence` is there so that a cutscene that plays isn't started again. The picture takes 20 ticks to go from the game's camera to the first shot, a third of a second, as the world always has 60 ticks a second. `blendOut` would do the same on the way back. The camera goes in a straight line, and here a pillar of the gate is in between, so the example cuts back instead. `holdInput` keeps the player from walking on unseen. `skip: "skip"` lets the control with the id `skip` end it:
 
 ```json
 {"controls": {"move": true, "actions": [{"id": "skip", "label": "Skip", "key": "Space"}]}}
 ```
 
-`onSequence` hears `end` after watching and after a skip. Put what the story needs there, such as an open door or the next task.
+`on_sequence` hears `end` after watching and after a skip. Put what the story needs there, such as an open door or the next task.
 
 ### See it without playing
 
-To set up a shot you don't have to walk there each time. This program for `script.run` walks to the gate and takes pictures at four ticks: on the way in, on both sides of the cut and back in the game.
+To set up a shot you don't have to walk there each time. This command walks to the gate and takes pictures at four ticks: on the way in, on both sides of the cut and back in the game. `previews` in the answer has the files.
 
-```js
-return (await call("render.sweep", {
-  series: [{
-    commands: [{tick: 1, action: "input", input: {moveX: 1}}],
-    samples: [
-      {tick: 30, label: "way in"}, {tick: 138, label: "before the cut"},
-      {tick: 140, label: "after the cut"}, {tick: 330, label: "game again"}
-    ]
-  }],
-  resolution: [640, 360], columns: 2, requestKey: ctx.task + "/look"
-})).previews
+```sh
+pe --session "$SID" render.sweep --resolution '[640,360]' --columns 2 --key look-1 --series '[{
+  "commands": [{"tick": 1, "action": "input", "input": {"moveX": 1}}],
+  "samples": [
+    {"tick": 30, "label": "way in"}, {"tick": 138, "label": "before the cut"},
+    {"tick": 140, "label": "after the cut"}, {"tick": 330, "label": "game again"}
+  ]
+}]'
 ```
 
 ### If it doesn't show
@@ -93,7 +102,7 @@ return (await call("render.sweep", {
 | --- | --- |
 | Nothing happens | The actor's `Driver` doesn't name the behavior in `bindings`, or the behavior has a list of `hooks` without the one that starts it. If `run.events` has a `sequence.start`, it did play. |
 | `end` is never heard | The behavior has a list of `hooks` without `onSequence`, or the sequence was stopped, which gives `stop`. |
-| It starts over and over | The command is given in every tick, for example in `step`. Ask `c.sequence()` or keep a note in `c.state`. |
+| It starts over and over | The command is given in every tick, for example in `step`. Ask `f.sequence` or keep a note in `me.state`. |
 | An actor doesn't move | The shot on screen has no track for it. Each shot has its own `actors`. |
 | The picture jumps from the game to the cutscene | `blendIn` is 0, which is a cut. |
 | The camera flies through a wall | It goes in a straight line for `blendIn` and `blendOut`. Leave the option out for a cut. |
@@ -284,10 +293,10 @@ For a voice of a few lines you can also give its cue a [`caption`](presentation.
 
 | Call | What it does |
 | --- | --- |
-| `c.playSequence(name, options)` | Plays a sequence from its first frame. One that already plays stops. An unknown name or a wrong option fails the tick. |
-| `c.skipSequence()` | Ends the sequence as if it had been watched. Does nothing if it may not be skipped. |
-| `c.stopSequence()` | Stops it where it is. Always works. |
-| `c.sequence()` | What plays at this tick, or `null`: `name`, `shot`, `frame`, `frames`, `seconds`, `duration`, `speed`, `canSkip` and `holdsInput`. With a [vote](#skipping-by-vote) also `skipVotes`. |
+| `f.play_sequence(name, options)` | Plays a sequence from its first frame. One that already plays stops. An unknown name or a wrong option fails the tick. |
+| `f.skip_sequence()` | Ends the sequence as if it had been watched. Does nothing if it may not be skipped. |
+| `f.stop_sequence()` | Stops it where it is. Always works. |
+| `f.sequence<T>()` | What plays at this tick, or `.None`. `T` is a type of your script with the fields that it needs: `name`, `shot`, `frame`, `frames`, `seconds`, `duration`, `speed`, `canSkip` and `holdsInput`. With a [vote](#skipping-by-vote) also `skipVotes`. |
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -296,17 +305,17 @@ For a voice of a few lines you can also give its cue a [`caption`](presentation.
 | `holdInput` | false | Scripts and plugins see no controls of any player. Interface events still arrive. A key still held at the end counts as pressed only when it is pressed again. So does the control that skips: its press is for the cutscene alone, and the player who skips with the jump button doesn't jump. |
 | `skip` | false | `true` allows the command. The name of a control allows the command and lets that control skip, also while the input is held. It is a control like any other in `play.controls`, so its key, controller button and touch button all work. |
 | `skipBy` | `"one"` | How many players must press the control named in `skip`: `"one"`, `"majority"` for more than half, or `"all"`. See [skipping by vote](#skipping-by-vote). |
-| `prepare` | 0 | Starts so many ticks later, up to 600. Until then the player sees and plays the game as before, with its own camera and input, while a [streamed world](streaming.md) loads around the first shot. To cover the wait, fade out in the interface. `stopSequence` calls it off. |
+| `prepare` | 0 | Starts so many ticks later, up to 600. Until then the player sees and plays the game as before, with its own camera and input, while a [streamed world](streaming.md) loads around the first shot. To cover the wait, fade out in the interface. `stop_sequence` calls it off. |
 
-A command takes effect at the start of the next tick, before the scripts run. Only one counts per tick, the last one given, also if one behavior asks for `playSequence` and another for `stopSequence`. The world script comes first. Behaviors follow by `priority`, then by the name of the behavior and the id of the actor. An order that can't be carried out fails the tick, also if a later one would have replaced it.
+A command takes effect at the start of the next tick, before the scripts run. Only one counts per tick, the last one given, also if one behavior asks for `play_sequence` and another for `stop_sequence`. The world script comes first. Behaviors follow by `priority`, then by the name of the behavior and the id of the actor. An order that can't be carried out fails the tick, also if a later one would have replaced it.
 
-The world script of a game with the SDK has the same calls on its `f`, as in `f.sequence()`. In a game without the SDK, `step(f)` returns `sequence:{play:"gate", blendIn:20}`, `{skip:true}` or `{stop:true}` and reads `f.sequenceState` and `f.sequenceEvents`.
+The world script has the same calls on its `f`. In `step` it can also read the events of the tick with `f.sequence_events()`.
 
 ## Events
 
-`onSequence(c, event)` hears of everything the sequence does, also in ticks in which the behavior would rest. If the behavior lists its `hooks`, add `onSequence` there. The world script can have the hook as well.
+`on_sequence` hears of everything the sequence does, also in ticks in which the behavior would rest. If the behavior lists its `hooks`, add `onSequence` there. The world script can have the hook as well. `f.data<T>(note.data)` turns the event into a type of your script.
 
-| `event.type` | When |
+| `type` | When |
 | --- | --- |
 | `start` | The first frame is shown. |
 | `marker` | A marker was reached. `label` names it. After a skip, markers that weren't reached come with `skipped: true`. |
@@ -333,13 +342,18 @@ Two things differ. The ticks do, so whatever else runs in the game has had less 
 
 With several players, one who has seen the cutscene can take it away from the rest. `skipBy` prevents that:
 
-```js
-c.playSequence("intro", {holdInput: true, skip: "skip", skipBy: "all"})
+```venom
+@derive(std.Json)
+struct Options { holdInput: bool, skip: str, skipBy: str }
+
+fn play_intro(mut f: pe.Frame) {
+    f.play_sequence("intro", Options { holdInput: true, skip: "skip", skipBy: "all" })
+}
 ```
 
 A press of the control is a vote. It stays until the cutscene is over, so nobody has to hold the button, and it can't be taken back. As soon as there are enough, the cutscene is skipped as always, with one `skip` event. There is no time limit, because the cutscene itself ends the vote.
 
-`c.sequence().skipVotes` has what the players should see. It is only there with `"majority"` or `"all"`.
+`skipVotes` of the running sequence has what the players should see. It is only there with `"majority"` or `"all"`.
 
 | Field | Meaning |
 | --- | --- |
@@ -347,16 +361,28 @@ A press of the control is a vote. It stays until the cutscene is over, so nobody
 | `of` | How many seats count. |
 | `needed` | How many votes it takes. |
 
-```js
-const vote = f.sequence()?.skipVotes
-out.ui = {message: vote?.seats.length ? vote.seats.length + " of " + vote.of + " want to skip" : ""}
+```venom
+@derive(std.Json)
+struct Votes { seats: Vec<u32>, of: u32, needed: u32 }
+@derive(std.Json)
+struct Showing { skipVotes: Option<Votes> = .None }
+@derive(std.Json)
+struct Screen { message: str }
+
+fn show_votes(mut f: pe.Frame) {
+    let message = ""
+    if f.sequence<Showing>() is .Some(shown) && shown.skipVotes is .Some(votes) && votes.seats.len() > 0u64 {
+        message = "${votes.seats.len()} of ${votes.of} want to skip"
+    }
+    f.ui(Screen { message })
+}
 ```
 
 - **Who counts in a room.** Every seat whose player is connected and that owns the control. A seat without a player, such as one that a script plays, never counts. When a player leaves, their vote goes with them and the rest is counted again in the same tick, so nobody waits for somebody who is gone. A player who joins or comes back counts from then on, and has to press.
 - **Who counts on a split screen.** The player at the keyboard, and each other seat with a controller that has joined and is connected.
 - **Alone** one press is enough with every value of `skipBy`.
 - **A new vote.** The votes go when the sequence ends, stops or starts again, and when the level changes.
-- **Scripts** can still call `skipSequence`, which asks nobody. Votes need the name of a control in `skip`. `skipBy` with `skip: true` is an error.
+- **Scripts** can still call `f.skip_sequence()`, which asks nobody. Votes need the name of a control in `skip`. `skipBy` with `skip: true` is an error.
 - **Recordings.** Who is there is part of the input: a record `{"voters": [0, 1]}` in the tick in which the vote starts, and in each in which somebody comes or goes. The room or the player writes it. A test or a tool that plays without them can give it the same way, from the tick that shows the first frame. Otherwise only seat 0 counts.
 - **A [mesh](network-mesh.md)** of servers doesn't say who is there yet, so only seat 0 counts. Use `skipBy: "one"`, or count interface events in the script.
 
@@ -397,8 +423,4 @@ The format is version 1 of the [film sequences](cinema.md#time-and-tracks), with
 
 ## Cost
 
-A sequence that doesn't play costs nothing in a tick. Measured with 200 actors on Windows, on December 24, 2026, one tick of the world took 426 µs without sequences, 420 µs with some that wait and 441 µs with one that plays and moves ten actors and the camera. The differences between the first two are noise. On an M2 Max, a camera that follows one actor and looks at and focuses on another, with `dampingFrames`, added about 12 µs to that. `framing`, `stabilization` and a `gain` track together added about 3 µs more, comparing the fastest ticks on a busy machine. Repeat it with
-
-```sh
-cargo test --release -p world --lib -- cost_of_a_tick --ignored --nocapture
-```
+A sequence that doesn't play costs nothing in a tick. Measured with 200 actors on Windows, on December 24, 2026, one tick of the world took 426 µs without sequences, 420 µs with some that wait and 441 µs with one that plays and moves ten actors and the camera. The differences between the first two are noise. On an M2 Max, a camera that follows one actor and looks at and focuses on another, with `dampingFrames`, added about 12 µs to that. `framing`, `stabilization` and a `gain` track together added about 3 µs more, comparing the fastest ticks on a busy machine.

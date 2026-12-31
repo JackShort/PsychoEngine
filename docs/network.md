@@ -24,7 +24,7 @@ Use the sealed build ID returned by `job.wait` and the session that owns the pro
 5. Pause the host clock with `network.pause`, schedule another interval with a fresh request key or end the room with `network.close`. Session and listener expiry also stop local access.
 
 ```sh
-target/release/engine --session "$SESSION" network.play --network "$NETWORK" \
+pe --session "$SESSION" network.play --network "$NETWORK" \
   --listener "$LISTENER" --ticks 1800 --key flight/play
 ```
 
@@ -50,7 +50,7 @@ Import `inspect` from `./network-session.mjs` for a read-only browser report. It
 
 ## Larger rooms, server-projected replication, host migration, datagrams and dedicated servers
 
-[Room depth](network-rooms.md) covers single-shard rooms up to **1,024 seats** (with versioned per-seat compact inputs, optional host diagnostic replicas via `diagnostics: "off" | "sampled" | "all"`, checkpointed ring journals past 8 MiB, quantize-once dirty tick slabs, multi-threaded per-seat projection, and `0xB1` binary deltas), host migration with **WebTransport datagram continuity**, and single-room or **multi-room `pe host`** dedicated servers with optional TLS termination and graceful drain. For multi-server world meshing across cooperating shards, see [Layer 2 multi-server world meshing](network-mesh.md).
+[Room depth](network-rooms.md) covers single-shard rooms up to **1,024 seats** (with versioned per-seat compact inputs, optional host diagnostic replicas via `diagnostics: "off" | "sampled" | "all"`, checkpointed ring journals past 8 MiB, quantize-once dirty tick slabs, multi-threaded per-seat projection, and `0xB1` binary deltas), host migration with **WebTransport datagram continuity**, and single-room or **multi-room `pe host`** dedicated servers. For multi-server world meshing across cooperating shards, see [Layer 2 multi-server world meshing](network-mesh.md).
 
 ### Server-Projected Replication (`mode: "projected"`)
 
@@ -64,7 +64,7 @@ The default deterministic lockstep/rollback mode (`mode: "lockstep"`, `engine-lo
 
 ## Optional host services
 
-[Local service contracts and measured results](network-services.md) cover identities, lobbies, release channels, leaderboards, save conflicts and the durable write queue. The game host opts in through `network.enqueue`, `network.flush`, `network.cancel` and `network.services`. Single-player and local multiplayer both work with these services disabled.
+[Local service contracts and measured results](network-services.md) cover identities, leaderboards, save conflicts and the durable write queue. The game host opts in through `network.enqueue`, `network.flush`, `network.cancel` and `network.services`. Single-player and local multiplayer both work with these services disabled.
 
 ## Reproduce the diagnostic check
 
@@ -82,33 +82,37 @@ The unit suite loads the packaged WebAssembly player. The process suite creates 
 
 Use the same registry names in the CLI and the MCP `call` tool. Load the `network` domain to expose the corresponding direct MCP tools such as `network_inspect`. The whole domain requires the session's `execute` grant. Every mutation needs a request key. Retry with the same key and arguments for the same intent. Use a new key for a new operation. A room belongs only to the creating session.
 
-```js
-const opened = await call("network.open", {
-  build: ctx.input.build,
-  seats: [
-    { axes: ["moveX", "moveY"], entities: ["pilot"] },
-    { axes: ["otherX", "otherY"], entities: ["copilot"] }
-  ],
-  snapshotTicks: 3, maxPrediction: 12, lagTicks: 24,
-  requestKey: ctx.task + "/new"
-})
-const network = opened.network
-for (const [seat, client] of ["one", "two"].entries()) {
-  await call("network.join", {
-    network, client, seat, handshake: opened.handshake,
-    link: { seed: 14 + seat, latency: 2, jitter: 1, retry: 5, loss: 0.08 },
-    requestKey: ctx.task + "/join-" + seat
-  })
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[
+        {"op":"network.open","args":{
+            "build":"$input.build",
+            "seats":[
+                {"axes":["moveX","moveY"],"entities":["pilot"]},
+                {"axes":["otherX","otherY"],"entities":["copilot"]}
+            ],
+            "snapshotTicks":3,"maxPrediction":12,"lagTicks":24}},
+        {"op":"network.join","args":{
+            "network":"$calls.0.network","client":"one","seat":0,"handshake":"$calls.0.handshake",
+            "link":{"seed":14,"latency":2,"jitter":1,"retry":5,"loss":0.08}}},
+        {"op":"network.join","args":{
+            "network":"$calls.0.network","client":"two","seat":1,"handshake":"$calls.0.handshake",
+            "link":{"seed":15,"latency":2,"jitter":1,"retry":5,"loss":0.08}}},
+        {"op":"network.input","args":{
+            "network":"$calls.0.network","client":"one","sequence":1,"tick":1,"input":{"moveX":1}}},
+        {"op":"network.advance","args":{"network":"$calls.0.network","ticks":20,"settle":true}}
+    ],"return":{"network":"$calls.0.network","result":"$last"}}"#)
 }
-await call("network.input", {
-  network, client: "one", sequence: 1, tick: 1, input: { moveX: 1 },
-  requestKey: ctx.task + "/move"
-})
-const result = await call("network.advance", {
-  network, ticks: 20, settle: true, requestKey: ctx.task + "/step"
-})
-return { network, result }
 ```
+
+Save it as `two-seats.venom` and pass the ID of a sealed build, the `build` that `job.wait` returns after `build.create`:
+
+```sh
+pe --session "$SESSION" script.run two-seats.venom --input "{\"build\":\"$BUILD\"}" --key two-seats
+```
+
+The engine gives each call a request key of its own.
 
 Use actor names and axis names from the project. The example above assumes two scripted characters. Projects can expose independent characters by reading different named axes, or assign subsets of a shared control surface. Declare one to **1,024 seats**, numbered from 0. Rooms up to 48 total fields keep the v1 flat control record (100% compatible with v1 recordings); larger rooms or `compactInputs: true` / `mode: "projected"` automatically use versioned v2 per-seat compact input records (`{"v": 2, "seats": {...}}`) so each seat can own up to 32 axes (up to 512 active axes per tick). Multiple seats may opt into interface events with `ui:true`; the server merges all seats' `uiEvents` per tick in seat order and tags each event object with its `seat` index. An input replaces only the sender's held axes. An empty object releases that seat's controls. The server merges the resulting controls once per tick and validates them with the same game logic as local input. A client cannot supply entity state, choose another seat's axes or generate seat-assignment commands.
 
@@ -159,7 +163,7 @@ With `transport:"tcp-json"`, each native connection sends one line of UTF-8 JSON
 For cross-machine LAN, Tailscale, or reverse-proxied online play, use `transport: "ws"` or `transport: "relay"` on `network.listen`. Both use RFC 6455 WebSockets (`ws://` or `wss://`), binary-framed media transfers, RTT pings, and non-blocking **server-pushed authoritative tick deltas** (eliminating client HTTP polling latency while keeping `HostTransport` isolated from sessions and databases):
 
 - **Direct LAN / Reverse-Proxy WebSocket (`transport: "ws"`):** Defaults to `bind: "127.0.0.1:0"` for safety. Pass an explicit interface such as `bind: "0.0.0.0:0"` or `bind: "100.x.x.x:7800"` (plus optional `publicUrl: "https://..."` behind Caddy/Nginx/Tailscale Serve and `allowOrigins`) to accept remote browser peers on a single port serving static files, `transport.json`, HTTP fallback, and `GET /<prefix>/ws`.
-- **Zero-Trust Room Relay (`pe relay` + `transport: "relay"`):** Run `pe relay --bind 0.0.0.0:7777 [--public-url https://...] [--token <secret>]` on any reachable machine or VPS. The game host connects **outbound** via `network.listen` with `transport: "relay"`, `relay: "ws://..."` (or `"wss://..."` via `rustls`), and optional `relayToken` — requiring zero open inbound ports on the host. The relay holds no game state, sessions, or authoring authority; it enforces bounded room/peer/frame limits and forwards opaque peer frames, HTTP asset reads, binary media, and server-pushed deltas until the host closes or TTL expires.
+- **Zero-Trust Room Relay (`pe relay` + `transport: "relay"`):** Run `pe relay --bind 0.0.0.0:7777 [--public-url https://...] [--token <secret>]` on any reachable machine or VPS. The game host connects **outbound** via `network.listen` with `transport: "relay"`, `relay: "ws://..."` (or `"wss://..."`), and optional `relayToken` — requiring zero open inbound ports on the host. The relay holds no game state, sessions, or authoring authority; it enforces bounded room/peer/frame limits and forwards opaque peer frames, HTTP asset reads, binary media, and server-pushed deltas until the host closes or TTL expires.
 - **Connection limits:** Both listeners read at most 16 KiB of HTTP headers per request. A room takes 2,048 WebSocket peers, one for each of its 1,024 seats and 1,024 spectators, and answers the next one with `503` and `room full`. `pe relay` says so in its startup line (`maxPeersPerRoom`), next to `maxConnections`: 2,049 for each configured room, and 256 for short requests. It closes a connection past that. Each one needs an open file, so see that the system allows enough of them ([room limits](network-rooms.md)).
 - **Browser SecureContext on plain LAN (no TLS certs required):** Browsers require a secure context (`https://` or `http://127.0.0.1`) for WebGPU (`navigator.gpu`). Remote LAN peers without TLS can serve the exported `dist/` bundle locally on `http://127.0.0.1:<port>` and pass `?ws=ws://<host-or-relay>:<port>/.../ws` (or enter the WebSocket URL under *Remote host or relay URL* on the join screen). Static core assets load locally while live RPCs, server pushes, and `media/*` stream directly over the remote WebSocket.
 
@@ -234,16 +238,14 @@ A gap longer than 180 confirmed ticks triggers a fresh baseline on sync. A retur
 
 The host keeps the session and listener ID. Give the browser peers time to connect and load media, then submit `network.play` through the CLI or MCP.
 
-```js
-const started = await call("network.play", {
-  network, listener: opened.listener, ticks: 600, requestKey: ctx.task + "/play"
-})
-return started.clock
+```sh
+pe --session "$SESSION" network.play --network "$NETWORK" --listener "$LISTENER" \
+  --ticks 600 --key flight/play
 ```
 
-Here `opened` is the result of `network.listen`. The call queues ten seconds of 60 Hz simulation and returns immediately. Choose 1 to 3,600 ticks within the remaining game and listener lifetime. `network.inspect` and browser `peer.sync()` expose `clock` with its ID, start, target, last committed tick, state and maximum scheduling lag in ticks. On the local server a monotonic clock schedules batches of three fixed steps, or up to six to catch up. The last batch drains replication. A slow device can extend wall time. The server executes every step in order, and ordinary recordings require no clock when replayed.
+`LISTENER` is the `listener` that `network.listen` returned. The call queues ten seconds of 60 Hz simulation and returns immediately. Choose 1 to 3,600 ticks within the remaining game and listener lifetime. `network.inspect` and browser `peer.sync()` expose `clock` with its ID, start, target, last committed tick, state and maximum scheduling lag in ticks. On the local server a monotonic clock schedules batches of three fixed steps, or up to six to catch up. The last batch drains replication. A slow device can extend wall time. The server executes every step in order, and ordinary recordings require no clock when replayed.
 
-Stop early with `network.pause` and the room ID. Pass `clock: started.clock.id` to protect a newer interval from a stale stop. At most one clock can advance a room. Use `network.advance` while paused or after completion. `network.close` stops the room and listener. A crashed listener's lease can expire or the host can pause it. For reproducibility under simulated loss and jitter use explicit ticks. Wall-time arrivals can vary between live sessions.
+Stop early with `network.pause` and the room ID. Pass the `clock.id` of the `network.play` result as `clock` to protect a newer interval from a stale stop. At most one clock can advance a room. Use `network.advance` while paused or after completion. `network.close` stops the room and listener. A crashed listener's lease can expire or the host can pause it. For reproducibility under simulated loss and jitter use explicit ticks. Wall-time arrivals can vary between live sessions.
 
 Each browser can independently call `peer.sync()` and `peer.predict(peer.serverTick + 2)`. Use `peer.send(action)` to assign the next free input tick on arrival. The host alone starts and stops the clock. Peer submissions cannot request more simulation time.
 
@@ -270,9 +272,9 @@ When `draw` receives no camera override, the compiled view selects the game came
 
 ## Persistence and limits
 
-The room stores a versioned operation journal under the session's project database. Reopening the CLI reconstructs the worlds and verifies the authority digest. By default the server bounds an uncompacted journal at 8 MiB and 10,000 operations (another 10,000 for every further eight seats). Pass `checkpointJournal: true` on `network.open` to enable periodic verified state checkpoints and ring-compacted input tails so long or 64-seat matches never stall at the 8 MiB ceiling (set `retainRecording: true` to archive pruned tails in SQLite for full recording export). A room supports up to **254 seats** and remembers four client IDs per seat, at least 32. See [larger rooms](network-rooms.md#rooms-of-up-to-254-seats). A new client receives a verified input baseline (or projected baseline in `mode: "projected"`). Incremental packets carry a contiguous tick interval, state digests, pose/entity deltas (JSON or `0xB1` binary), event IDs and acknowledgments. Recovery does not accept saved world objects from the client.
+The room stores a versioned operation journal under the session's project database. Reopening the CLI reconstructs the worlds and verifies the authority digest. By default the server bounds an uncompacted journal at 8 MiB and 10,000 operations (another 10,000 for every further eight seats). Pass `checkpointJournal: true` on `network.open` to enable periodic verified state checkpoints and ring-compacted input tails so long or 64-seat matches never stall at the 8 MiB ceiling (set `retainRecording: true` to archive pruned tails in SQLite for full recording export). A room supports up to **1,024 seats** and remembers four client IDs per seat, at least 32. See [larger rooms](network-rooms.md#rooms-of-up-to-1024-seats). A new client receives a verified input baseline (or projected baseline in `mode: "projected"`). Incremental packets carry a contiguous tick interval, state digests, pose/entity deltas (JSON or `0xB1` binary), event IDs and acknowledgments. Recovery does not accept saved world objects from the client.
 
-This approach favors repeatability for local tests. Long histories increase reconstruction time. Large-scale internet operation, real-time scheduling guarantees and secret-state replication have not been qualified. The `network.recording` result pins the simulation bytes of the sealed build. Recompiling a historical source revision with a changed Psychoscript compiler can produce a different fingerprint. Always use the original build to validate an archived take.
+This approach favors repeatability for local tests. Long histories increase reconstruction time. Large-scale internet operation, real-time scheduling guarantees and secret-state replication have not been qualified. The `network.recording` result pins the simulation bytes of the sealed build. Recompiling a historical source revision with a changed Venom compiler can produce a different fingerprint. Always use the original build to validate an archived take.
 
 ## Verification against P0-07 and chapter 18
 

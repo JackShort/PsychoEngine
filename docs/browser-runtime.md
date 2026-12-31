@@ -18,7 +18,7 @@ For automation, run `install` during machine setup and `verify` after switching 
 
 ## Platforms and storage
 
-The [resource lock](../crates/engine/src/browser/lock.json) covers Apple silicon and Intel macOS, Linux x86-64 and Windows x64. Each host downloads about 240–260 MB. Allow 1 GB of writable space for the runtime and staging. The Linux binaries need a glibc desktop environment with the browser's [system libraries](https://playwright.dev/docs/browsers#install-system-dependencies). A minimal container may lack those libraries. The CLI never runs a system package manager. WebGPU support still depends on the OS, GPU driver and available adapter.
+The [resource lock](../packages/engine/src/browser/lock.json) covers Apple silicon and Intel macOS, Linux x86-64 and Windows x64. Each host downloads about 240–260 MB. Allow 1 GB of writable space for the runtime and staging. The Linux binaries need a glibc desktop environment with the browser's [system libraries](https://playwright.dev/docs/browsers#install-system-dependencies). A minimal container may lack those libraries. The CLI never runs a system package manager. WebGPU support still depends on the OS, GPU driver and available adapter.
 
 | System | Default user cache |
 |---|---|

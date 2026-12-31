@@ -2,25 +2,43 @@
 
 Supply `arm` on a spatial gameplay camera to bring the eye forward when a body, the ground or a piece of scenery gets between the target and the requested eye. Leave it out for an unrestricted camera. The authored eye and target stay in the script, save and replay. Only the presentation worker moves the eye. No new capabilities, scene data or network requests are required.
 
-The [walking helper](../examples/programs/lib/walk.psy) accepts `cameraArm` options for a third-person boom. The helper ignores the player body by default and disables its previous-tick sweep for that camera. [Witchlight](../examples/programs/witchlight.game.psy) uses this option. Use [the offline path planner](camera-arm.md) to check static obstacles before recording.
+The [walking helper](../examples/programs/lib/walk.venom) has the option `use_camera_arm` for a third-person boom. The helper then disables its previous-tick sweep, and the script adds `arm` to the camera. [Witchlight](../examples/programs/witchlight.game.venom) shortens its boom in the script with such a sweep instead. Use [the offline path planner](camera-arm.md) to check static obstacles before recording.
 
-## A chase camera in Psychoscript
+## A chase camera in Venom
 
-```js
-function step(f) {
-  const [x, y, z] = f.actors.hero.translation
-  return {
-    camera: {
-      eye: [x, y + 2.4, z + 6], target: [x, y + 1, z], fov: 48,
-      arm: {
-        ignore: "hero", radius: 0.32, padding: 0.18,
-        minimum: 1.2, returnHalfLife: 0.25,
-        subjects: [[x, y + 1, z, 1.05]], margin: 0.08, maxFov: 72
-      }
-    }
-  }
+```venom
+@derive(std.Json)
+pub struct State {}
+
+@derive(std.Json)
+struct Arm {
+    ignore: str
+    radius: f32
+    padding: f32
+    minimum: f32
+    returnHalfLife: f32
+    subjects: Vec<[f32; 4]>
+    margin: f32
+    maxFov: f32
 }
-return {step}
+
+@derive(std.Json)
+struct Chase { eye: [f32; 3], target: [f32; 3], fov: f32, arm: Arm }
+
+pub fn step(mut _s: State, mut f: pe.Frame) {
+    let at = f.translation("hero")
+    let x = at[0]
+    let y = at[1]
+    let z = at[2]
+    f.camera(Chase {
+        eye: [x, y + 2.4f32, z + 6.0f32], target: [x, y + 1.0f32, z], fov: 48.0f32
+        arm: Arm {
+            ignore: "hero", radius: 0.32f32, padding: 0.18f32
+            minimum: 1.2f32, returnHalfLife: 0.25f32
+            subjects: [[x, y + 1.0f32, z, 1.05f32]], margin: 0.08f32, maxFov: 72.0f32
+        }
+    })
+}
 ```
 
 Use the same lens with the portable interface's `command("camera", {cut, lens})`. A scripted cut is `camera.cut`. Send the desired boom on each update, even while the eye is obstructed. Set a cut when switching subjects. Omit `arm` on free views. Named static Camera components, film and direct renderer draws keep their explicit composition. Menus bypass the arm. An orthographic player reports `unsupported`.
@@ -80,7 +98,7 @@ The worker's `cpuMs` measures wall time for the controller call, including the J
 
 ## Repeatable checks
 
-Run `node --test tests/unit/camera-collision.test.mjs` for the worker lifecycle. Run `cargo test -p render -p world --features world/compiler --lib camera_arm` for contacts, capture limits, validation, projection and replay.
+Run `node --test tests/unit/camera-collision.test.mjs` for the worker lifecycle. Run `./scripts/with-env venom test --release packages/render/src/arm_controller_tests.blood packages/world/src/lens_tests.blood -k "camera arm"` for contacts, framing, anticipation and validation.
 
 The script for these runs has since been removed. Its plan held an optional recording string in `record` and a list of camera requests. The following format uses illustrative tags. Choose the build ID and object IDs from the actual export.
 

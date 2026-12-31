@@ -6,19 +6,58 @@ The plugin owns the support graph, the damage of each join, the ledger of reques
 
 1. `destruction.compile` (boxes) or `destruction.compileSolid` (meshes) returns a binding. Its `controller` has the named group masks and the keys of the joins. Its records go on the entities under `PluginData`.
 2. Each active collection needs `Collection`, `Links`, `Dispatch`, `Scheduled`, `History` and `ContactTail`. Physical slots have a `Node`. A target with only cosmetic chips needs just `Debris` and `History`. All targets and body ids must be unique.
-3. Put [handoff.psy](examples/lib/handoff.psy) and [control.psy](examples/lib/control.psy) before the game script. Call `destructionControl` exactly once per active collection on every tick. Pass the map of actor changes and a separate memory object, at first `{}`, for each target. Keep the memory in the game state.
+3. Read `handoff` on every tick. The plugin names the new owners in `next` one tick ahead of the change. When `effective` is the current tick, switch the bodies and send `commit`. Keep the number of the next request in the game state.
 
-```js
-function step(f) {
-  const actors = {}, memory = structuredClone(f.state.memory)
-  const wall = destructionControl(f, collection, memory, actors, f.plugin("destruction"))
-  if (wall.available && f.pressed.open) wall.send("release", "detach", {group: "east", cause: 16})
-  return {actors, state: {memory, last: wall.receipts.release || f.state.last}}
+```venom
+const TARGET: str = "lintel"
+const REVISION: u32 = 3877871226u32
+
+@derive(std.Json)
+pub struct State { pub request: u32 = 1u32, pub refused: u32 = 0u32 }
+
+@derive(std.Json)
+struct Target { target: str }
+@derive(std.Json)
+struct Release { target: str, revision: u32, request: u32, group: u32, cause: u32 }
+@derive(std.Json)
+struct Receipt { accepted: bool, code: u32 }
+@derive(std.Json)
+struct Commit { target: str, revision: u32, effective: u32 }
+@derive(std.Json)
+struct Transfer { effective: u32, now: Vec<Option<str>>, next: Vec<Option<str>> }
+
+fn has(owners: [Option<str>], id: str) -> bool {
+    for owner in owners { if owner is .Some(s) && s == id { return true } }
+    false
 }
-return {step}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let wall = f.plugin("destruction")
+    if f.result<Receipt>("release") is .Some(r) {
+        if r.accepted { s.request += 1u32 } else { s.refused = r.code }
+    }
+    if f.pressed("open") {
+        wall.call(mut f, "release", "detach", Release { target: TARGET, revision: REVISION, request: s.request, group: 6u32, cause: 16u32 })
+    }
+    let .Some(h) = wall.query<Target, Transfer>(mut f, "handoff", Target { target: TARGET }) else { return }
+    if h.effective != f.tick { return }
+    for owner in h.now {
+        if owner is .Some(id) && !has(h.next.view_of(), id) {
+            f.set_enabled(id, false)
+            f.set_visible(id, false)
+        }
+    }
+    for owner in h.next {
+        if owner is .Some(id) && !has(h.now.view_of(), id) {
+            f.set_enabled(id, true)
+            f.set_visible(id, true)
+        }
+    }
+    wall.call(mut f, "swap", "commit", Commit { target: TARGET, revision: REVISION, effective: h.effective })
+}
 ```
 
-`collection` is the `controller` of the binding. Declare `open`, `memory` and `last` in the game. [lintel.game.psy](examples/lintel.game.psy) shows the whole path.
+The target, the revision and the number of the group come from the `controller` of the binding. These are the values of the preset `lintel` and its group `east`. Declare the action `open` in the game. [use.venom](examples/use.venom) shows the whole path.
 
 ## More than 32 parts
 
@@ -34,15 +73,15 @@ A set of parts is one integer mask in an assembly of up to 32 parts. In a wider 
 | `History` | 336 | `max(96, joins) + 5 × max(32, parts) + 64`, at least 336 |
 | `ContactTail` | 464 | 16 for each part, at least 512 |
 
-[handoff.psy](examples/lib/handoff.psy) has two helpers for both forms. `partsWithin(group, set)` is true if the group has a part and all its parts are in the set. `partsNone(set)` is true for an empty set. An array is always true in an `if`, so do not test a set directly.
+In a typed script the field of a set is a `u32` for up to 32 parts and a `Vec<u32>` above that. A group lies in a set if `group & set` equals `group` in every word.
 
 One assembly can have 4,096 parts, 16,384 joins and 8,192 prepared or active bodies. These limits only keep a damaged file from asking for huge buffers.
 
 Mind the limits around the plugin:
 
-- The controller of 320 parts is about 120 KB of JSON and the state of a game holds 64 KiB. Put it into a [library](../../docs/libraries.md) or write it into the script. Keep only the memory of `destructionControl` in the state.
+- The controller of 320 parts is about 120 KB of JSON, and every save copies the state. Write the target, the revision and the sets that the game needs into the script or a [library](../../docs/libraries.md). Keep only the number of the next request in the state.
 - A project has its own budget for bodies. A held assembly needs a kinematic body and a dynamic one for each part, and one for each cluster.
-- One API request holds 2 MiB. Create the bodies of a very large assembly with several `scene.patch` calls.
+- One API request holds 64 MiB. Create the bodies of a very large assembly with several `scene.patch` calls.
 - `destruction.compile` gives the held bodies of a wide assembly one collision `group`, so that they do not report contacts with each other. Do the same if you make the bodies yourself.
 
 ## Loose groups without a body
@@ -55,7 +94,7 @@ A part body is always enough, so prepare one for each part and add the groups th
 
 ## Requests and ownership
 
-A queued request has a label for the next receipt, a strictly increasing nonzero `request`, a `target` and an asset `revision`. `send` resolves named groups and bonds and supplies the envelope. A retained physical receipt and a separate cosmetic receipt make the latest accepted request in each stream safe to redeliver. `repeat` retries the controller's most recent accepted payload. Reusing a serial with different contents is refused. A successful proposal can span several handoffs. Check `effective`, `pending`, `topology` and the committed history before acting on the result.
+A queued request has a label for the next receipt, a strictly increasing nonzero `request`, a `target` and an asset `revision`. The `groups` and `bonds` of the controller have the numbers for the names. The answer has `accepted`, `code`, `affected` and `effective`. A retained physical receipt and a separate cosmetic receipt make the latest accepted request in each stream safe to redeliver. To retry, send the most recent accepted request again unchanged. Reusing a serial with different contents is refused. A successful proposal can span several handoffs. Check `effective`, `pending`, `topology` and the committed history before acting on the result.
 
 | Method | Meaning |
 | --- | --- |
@@ -70,7 +109,7 @@ A queued request has a label for the next receipt, a strictly increasing nonzero
 | `event`, `events` | Read one sequence number or the next page of at most 32 events after a cursor. |
 | `cue`, `retire`, `bursts`, `landings` | Emit, clean up, inspect or predict cosmetic lanes and landing cues. |
 
-`commit` and `abortRestore` belong to `handoff.psy`. It disables prior owners, enables the prepared replacements and supplies each child's initial velocity at its centre of mass. Angular velocity carries through. The plugin verifies all active bodies and membership records before it accepts. A failed step is rolled back.
+`commit` and `abortRestore` end a handoff. Before `commit` the script disables prior owners and enables the prepared replacements. If the old owner has moved, the script also sets the pose of each child and its initial velocity at its centre of mass. Angular velocity carries through. If `restoring` has parts, check `clearance` first and send `abortRestore` when the volume is occupied. The plugin verifies all active bodies and membership records before it accepts. A failed step is rolled back.
 ## Spatial loads
 
 An empty filter selects every eligible join. `group` requires one incident member, `material` matches the numeric material key, and `bond` selects an individual join. A scheduled load freezes the original selection and weights. The normalized distance `r` is measured from `point`. A join with `r ≤ 1` receives the preview weight `1 − r × falloff`. Keep `falloff` in [0,1]. Use `world: true` for world coordinates.
@@ -119,46 +158,57 @@ One collection retains 336 ordinary records. Up to 464 contact starts can append
 The renderer computes up to 2,048 chip lanes from 64 source packets with a maximum of 32 chips each. CPU state stores the source ledger and admission counts. Per-chip poses and visibility are presentation data. A GPU chip never owns collision or navigation. The prediction uses the authored floor, so it does not account for a moving obstacle.
 ## Keep per-tick reads small
 
-By default, `destructionControl` reads the committed `handoff` query once. It includes the collection revision, the owner maps, pending release tick, status, support mask, event sequence and the two last accepted serials. This preserves the fields needed to perform a body switch without copying geometry, every proxy, and the command history every tick. `d.supported` and `d.sequence` expose the pre-step support mask and event cursor. Test membership with `partsWithin(group, d.supported)`. Detailed contact counts stay available through `inspect`.
+Read the committed `handoff` query once per tick. It includes the collection revision, the owner maps, pending release tick, status, support mask, event sequence and the two last accepted serials. This preserves the fields needed to perform a body switch without copying geometry, every proxy, and the command history every tick. `supported` and `sequence` are the pre-step support mask and event cursor. Detailed contact counts stay available through `inspect`.
 
-For a static mount or a free assembly, set `collection.ownerReads = "changes"` if the script needs owner maps only on transfer ticks. The first call still reads `handoff`. Subsequent calls read `signal`, which returns the same metadata without `now` and `next`. If the effective tick is due, the controller also reads `handoff` and validates the full transfer, including clearance on restore. Allow one additional query on those ticks. A moving support always takes the full path. Leave this option unset if the caller inspects owner IDs every tick. An assembly of more than 32 parts reads its owners this way unless `ownerReads` is `"always"`.
+For a static mount or a free assembly, read `signal` instead if the script needs owner maps only on transfer ticks. It returns the same metadata without `now` and `next`. If the effective tick is due, also read `handoff` for the full transfer. Allow one additional query on those ticks. A moving support needs `handoff` every tick, because its held pieces follow it. Do the same for an assembly of more than 32 parts, where the owner maps are long.
 
 A quiet collection opens the contact journal only on an actual sleep transition, landing or new contact. An unchanged journal whose emitters are all retired or expired still validates the emitter and clears the presentation channel. Its source table stays dormant until a new event arrives. A reduced or zero allocation continues to age normally.
 
-There are two paths for the parent's committed pose and velocity.
-
-- `motion:"query"` on the source sets `collection.motion = "query"` in the controller. With no other actor reads, use `game.play.sdk.actorView = "none"`. A courier or tracking camera may need just `{"fields":["translation"],"components":[]}`. Staging writes to known actors works in either view.
-- Without it, the script reads the fields below from the actor view. Use this if the project already transfers physics fields for most receiving bodies or if there is little headroom for more scene queries. Add the fields that your game needs.
-
-~~~json
-{
-  "fields": ["translation","rotation","worldCenterOfMass","velocity","angularVelocity","enabled"],
-  "components": []
-}
-~~~
-
-In query mode `ownerMotion({target, source})` requires a body carrying that collection's `Node` or its named rigid support. Missing and unrelated body data return `available:false`. A disabled pool body can still have a pose, so check `enabled` separately. The helper reads each affected source once per tick and reuses its result across all children. A moving support is sampled each tick while it has held pieces. Detached pieces need no further reads until ownership changes. Both paths apply the same point-velocity rule and the plugin verifies staged bodies before committing the new owner map.
+The query `ownerMotion` with `target` and `source` returns the parent's committed pose, velocities and centre of mass in the world. It requires a body carrying that collection's `Node` or its named rigid support. Missing and unrelated body data return `available:false`. A disabled pool body can still have a pose, so check `enabled` separately. Read each affected source once per tick and reuse its result across all children. A moving support is sampled each tick while it has held pieces. Detached pieces need no further reads until ownership changes. The plugin verifies staged bodies before committing the new owner map.
 
 Each 128-byte impact row supplies 32 debris lanes. Both debris draws use `instanceRows` with a four-byte stride, keeping a fixed lane index for each admitted chip. No draw is submitted with an empty channel. The compute pass still clears stale records. Inspect the maximum vertex budget separately from the submitted count, the per-lane lifetime and quality culling.
 ## Inspect cosmetic choices
 
 Use `emission` to follow one material from a structural or cosmetic event to the input of the chip batch. Pass the exact keys from a committed event. The source key is the bond when present, otherwise the part. `specific` reports a matching `FragmentPolicy` entry. A missing palette material returns `available:false`. The style numbers are 0 chip, 1 shard, 2 splinter, 3 grit, 4 flake and 5 prism. A flagged water entry applies a separate splash appearance after source selection.
 
-```js
-const d = f.plugin("destruction").methods
-const e = d.event({target, sequence})
-if (e.available) {
-  const selected = d.emission({target, material:e.material, part:e.part, bond:e.bond})
-  if (selected.available) {
-    const lease = d.landings({target, sequence, wind:0})
-    f.state.fragments = {
-      source:selected.source,
-      requested:selected.count,
-      admitted:lease.admitted,
-      material:e.material,
-      style:selected.style
-    }
-  }
+```venom
+const TARGET: str = "lintel"
+
+@derive(std.Json)
+pub struct Fragments { pub source: u32, pub requested: u32, pub admitted: u32, pub material: u32, pub style: u32 }
+@derive(std.Json)
+pub struct State { pub sequence: u32 = 1u32, pub fragments: Option<Fragments> = .None }
+
+@derive(std.Json)
+struct Row { target: str, sequence: u32 }
+@derive(std.Json)
+struct Event { available: bool, material: u32, part: u32, bond: u32 }
+@derive(std.Json)
+struct Choice { target: str, material: u32, part: u32, bond: u32 }
+@derive(std.Json)
+struct Policy { available: bool, source: u32, count: u32, style: u32 }
+@derive(std.Json)
+struct Cue { target: str, sequence: u32, wind: f32 }
+@derive(std.Json)
+struct Lease { admitted: u32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let d = f.plugin("destruction")
+    let sequence = s.sequence
+    let .Some(e) = d.query<Row, Event>(mut f, "event", Row { target: TARGET, sequence }) else { return }
+    if !e.available { return }
+    s.sequence += 1u32
+    let choice = Choice { target: TARGET, material: e.material, part: e.part, bond: e.bond }
+    let .Some(selected) = d.query<Choice, Policy>(mut f, "emission", choice) else { return }
+    if !selected.available { return }
+    let .Some(lease) = d.query<Cue, Lease>(mut f, "landings", Cue { target: TARGET, sequence, wind: 0.0f32 }) else { return }
+    s.fragments = .Some(Fragments {
+        source: selected.source
+        requested: selected.count
+        admitted: lease.admitted
+        material: e.material
+        style: selected.style
+    })
 }
 ```
 

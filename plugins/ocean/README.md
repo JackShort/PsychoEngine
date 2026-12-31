@@ -6,20 +6,15 @@ Open water with wind waves, swell, breaking surf on a beach, foam, spray and ves
 
 - `water.configure` turns the plugin on for a project and `water.clear` removes it. The settings of this plugin are the object `spectral` of its value: `water.configure {value:{spectral:{...}}}`. `ocean.create`, `ocean.edit` and `ocean.compile` work on a document with hulls, rocks and a sea state. The compiled plan has the operations for `scene.patch`.
 - `ocean.trim` finds the draught at which a hull floats, and `ocean.spectrum` describes the waves.
-- Every command is listed by `engine api`. `sdk.types` lists the methods of the game script with their arguments.
-- In the game script, `f.plugin("ocean").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
+- Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
+- In the game script, `f.plugin("ocean")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
 ## Examples
 
-- [use.psy](examples/use.psy) floats a hull.
-- [shore.psy](examples/shore.psy) shows surf on a beach with rocks and a rising tide.
-- [boat.psy](../vehicles/examples/boat.psy) of the Vehicles plugin sails a hull of this plugin.
+- [use.venom](examples/use.venom) floats a hull.
+- [boat.venom](../vehicles/examples/boat.venom) of the Vehicles plugin puts a boat with a hull of this plugin on the water.
 
-Run `use.psy` with `script.run` in a blank project. The others are whole scenes. This builds one, plays its routes and opens a preview.
-
-```sh
-./scripts/with-env python3 scripts/author.py plugins/ocean/examples/shore.psy --out target/scene --preview
-```
+Run them with `script.run` in a blank project.
 
 ## Control reference
 

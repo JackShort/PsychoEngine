@@ -5,21 +5,16 @@ Cars, boats, aircraft, hovercraft and tugs built from wheels, engines, propeller
 ## Use it
 
 - `vehicles.configure` turns the plugin on for a project and `vehicles.clear` removes it. `vehicles.create` starts a recipe from a preset such as `sports-car`, `vehicles.edit` changes its parts and `vehicles.plan` returns its components and cost. Put them on an entity under `PluginData`, such as `"vehicles.Vehicle"`.
-- Every command is listed by `engine api`. `sdk.types` lists the methods of the game script with their arguments.
-- In the game script, `f.plugin("vehicles").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
+- Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
+- In the game script, `f.plugin("vehicles")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
 ## Examples
 
-- [use.psy](examples/use.psy) drives a car across flat ground.
-- [drive.psy](examples/drive.psy) is a road course with a car.
-- [boat.psy](examples/boat.psy) has a motor boat on the water of the Ocean plugin.
-- [flight.psy](examples/flight.psy) flies an aircraft from takeoff to parking.
+- [use.venom](examples/use.venom) drives a car across flat ground.
+- [boat.venom](examples/boat.venom) puts a motor boat on the water of the Ocean plugin. Its game script does nothing yet.
+- [drive.venom](examples/drive.venom) plans a sports car and [flight.venom](examples/flight.venom) an aircraft. They leave the project alone.
 
-Run `use.psy` with `script.run` in a blank project. The others are whole scenes. This builds one, plays its routes and opens a preview.
-
-```sh
-./scripts/with-env python3 scripts/author.py plugins/vehicles/examples/drive.psy --out target/scene --preview
-```
+Run them with `script.run` in a blank project.
 
 ## Step and inspect
 

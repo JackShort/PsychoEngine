@@ -2,30 +2,47 @@
 
 ## Scripted sessions
 
-Blank projects default to 36,000 ticks (ten minutes at 60 Hz). For games using `game.play`, set `game.tickLimit` explicitly when the design requires a longer session. For example, 216,000 ticks allow one hour. The upper bound is the last full tick representable by the unsigned 32-bit sample clock at 48 kHz, reported as `limits.scriptedTicks`. Each individual `run.step` call still advances at most 36,000 ticks. Use consecutive calls with the preceding committed tick as `expectedTick`. Legacy matches retain the original maximum.
+Blank projects have a limit of 2,147,483,647 ticks. Set `game.tickLimit` when the design requires a shorter session. For example, 216,000 ticks allow one hour at 60 Hz. For a long session, use consecutive `run.step` calls with the preceding committed tick as `expectedTick`.
 
 For large worlds with many changing actors, set `"cacheSeeks": false` in `game.json` to skip periodic in-memory copies of the world during play. By default the engine keeps a set of checkpoints starting at tick 120 so backwards seeks can skip work. Turning the cache off can save memory and smooth frame times at the cost of slower backwards seeks. Inputs, save states, replay identity and checks stay the same. Seeking can still use a restored state or replay from the start.
 
-A run is stored as its inputs. From 30 ticks on, the project also keeps the state at its last tick in `.engine/runs`, so the next call goes on from there. A call that has to open the game's world waits for it, which takes seconds in a large game. The calls after it find the world open: `pe mcp`, `pe daemon` and `script.run` keep it in memory, and a [process that stays](daemon.md#a-process-that-stays) keeps it for single commands. A call opens the world each time on a run that was started from a `build` or has a live patch or an intervention. Step far in one call there. After an edit the project takes the [navigation tiles](navigation.md) of a streamed world that the edit didn't reach from `.engine/navigation-tiles`, and builds only the others. The folder holds up to 256 MiB, and what was used longest ago goes first. It can be deleted at any time. The state must match the digest in the recording. If the file is missing, damaged or from another build of the engine, the call replays the run from tick zero, with the same result. Runs with interventions or code changes are always replayed, and so are captures and `audio.render`. `script` in the answer counts the work of that one call. The folder holds at most 128 MiB, and you can delete it at any time.
+A run is stored as its inputs. A call that has to open the game's world replays the run from tick zero, which takes seconds in a large game or after many ticks. The calls after it find the world open: `pe mcp`, `pe daemon` and `script.run` keep it in memory, and a [process that stays](daemon.md#a-process-that-stays) keeps it for single commands. A call opens the world each time on a run that was started from a `build` or has a live patch or an intervention. Step far in one call there. `script` in the answer counts the work of that one call.
 
 ## Run the developer proof
 
-The Psychoscript program creates two behavior bindings, timers, a message, world state and keyed random draws in a blank project. It drives the public APIs itself. It needs no changes to the engine or to a bundled game.
+A script that fails takes its whole tick back. To see it, put this `game` script and an actor `probe` into a blank project:
 
-This wrapper creates and removes a fresh project. To keep it for inspection, run the program directly in a new blank project.
+```venom
+@derive(std.Json)
+pub struct State { pub n: u64 = 0u64 }
 
-```sh
-engine project.create --path /work/qualification --template blank --key create
-engine session.open --project /work/qualification --key open
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.n += 1u64
+    if f.tick == 9u32 {
+        f.set_visible("probe", false)
+        let sum: u64 = 0u64
+        for i in 0u64..900000000u64 { sum = sum.wrapping_add(i) ^ s.n }
+        s.n = sum
+    }
+}
 ```
 
-Use the returned session ID for `SESSION`. Over MCP, pass the same source to `script.run` with a fresh request key. A passing reply includes `result.pass`, the eight-tick checkpoint, two error receipts, a recovered recording, 17 state digests and samples of the random draws.
+Start a run with `run.start` and step 8 ticks. They succeed. Then try tick 9, with the run's ID in `RUN`:
 
-The first eight ticks succeed. On tick 9 the earlier binding sends a message and changes a transform. The later binding takes its pending timer and message, draws a number, requests a terrain sample, queues changes, then attempts a 500,000-iteration workload under a 12,000-step cap. The program requires the VM's `StepExceeded` diagnostic. It tests a deliberate exception separately. Both runs must stop before committing tick 9.
+```sh
+./pe --session "$SID" run.step --run "$RUN" --expected-tick 8 --ticks 4 --key too-long
+```
 
-Inspect the reported script, callback, binding, tick, input ID, budget and cause. The runtime discards the faulted VM. A paused retry reports the same fault. Seeking and restoring build a fresh VM from pinned code. For stripped runtime modules a failing expression can lack a line and column. The host identifies the active handler and reports a VM location when available. For a multi-row callback it labels the first scheduled owner and, for individual hook invocations within a batch, identifies the failing binding.
+The script changes an actor and then works longer than its budget allows. The answer has `tick` 8, the digest of tick 8 and an `error` that names the module, script, function, owner, budget, cause and line. `failure.lastValidTick` is 8 as well. `play.actors` still shows `probe` as visible. Another try with a fresh key reports the same fault. For a multi-row callback the error labels the first scheduled owner.
 
-The proof compares the recording, committed transforms, typed state, waits, messages, prior query answers and event ledger across the failure. It then restores the checkpoint without the faulty input and checks the complete state and effects against an independent 16-tick run. One due timer and 15 messages reach the probe. An alternate seed must produce a different draw. [Rust tests](../crates/world/src/sdk/qualification.rs) also compare every persistent RNG cursor and refuse ambient time, random, asynchronous and dynamic-code interfaces.
+These tests compare states, effects and replays after a failure and after a restore, and check that a script cannot use unsafe code or reach the file system:
+
+```sh
+./scripts/with-env venom test --release packages/engine/src/game_scripts_tests.blood -k rollback
+./scripts/with-env venom test --release packages/world/src/actor_changes_tests.blood -k "simulation budget"
+./scripts/with-env venom test --release packages/pe-script/src/pe_script_fault_tests.blood
+./scripts/with-env venom test --release packages/pe-script/src/pe_script_tests.blood -k confinement
+```
 
 For a paused project, [gameplay instrumentation](instrumentation.md#inspect-a-paused-tick) separates the failed attempt from costs through the last committed tick. It can also identify a denied write, its binding and command index, and the retained VM memory estimate.
 

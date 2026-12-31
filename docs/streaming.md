@@ -46,7 +46,7 @@ Events: `level.cellLoaded` and `level.cellReleased` name each cell. `level.parke
 
 The simulation runs in metres relative to the frame origin cell. When the primary focus is more than `recenter` cells (Chebyshev, 1–8) from the origin, the origin moves to the focus cell. Every pose, previous pose, body, kinematic target, controller contact, wheel contact, contact event, camera, camera arm subject, `RenderTarget` camera and navigation follower moves by the same whole number of cells in one step. The state marks the camera as cut in that tick, but the picture goes on: particles, cloth, clouds, gusts, patterns and what the renderer keeps of the last frame move along. Only a camera that itself leaps more than 8 m or turns by more than 30 degrees in that tick is cut. The shift is an integer multiple of the cell size, so positions keep their sub-millimetre fraction. Addresses use `i32` cell coordinates and local metres, so the frame works anywhere in the cell range. A focus can drift at most `(recenter + 1.5) × size + release` metres from the origin, which must stay below 9,000 m.
 
-Places that a plugin keeps move too, such as a fluid region, the destination of a crowd, a weather region or a zone of the `audio` plugin. A plugin of your own has to [move its places itself](../PLUGINS.md#simulation-worldplugin). Places in `pluginConfigs` are in the frame the level opened in and stay there in the world.
+Places that a plugin keeps move too, such as a fluid region, the destination of a crowd, a weather region or a zone of the `audio` plugin. A plugin of your own has to [move its places itself](../PLUGINS.md#floating-origin-rebasing-world_coord--shift_frame). Places in `pluginConfigs` are in the frame the level opened in and stay there in the world.
 
 The settings of `game.environment` and `play.npc` count from where the level opened as well: fog volumes, the heights of haze and altitude, still water, and lamps and spots with a fixed place. They stay there when the origin moves: in the picture, in `atmosphere` and `terrain` queries, for what characters see, and for whatever floats or drives through water.
 
@@ -227,15 +227,14 @@ Each engine call replays the saved recording before it steps, so a call's wall t
 ## Tests
 
 ```sh
-./scripts/with-env cargo test --locked -p world --features compiler --lib levels::stream
-./scripts/with-env cargo test --locked -p world --features compiler --lib levels
+./scripts/with-env venom test --release packages/world/src/world_parity_tests.blood
+./scripts/with-env venom test --release packages/world/src/level_plan_tests.blood
 python3 -B tests/e2e/levels_stream.py --engine target/release/engine --client target/client
 ./scripts/with-env python3 -B tests/e2e/desktop_stream.py --engine target/release/engine --client target/client
 CHROMIUM=/usr/bin/chromium python3 -B tests/e2e/levels_stream.py --engine target/release/engine --client target/client --browser
-./scripts/with-env cargo test --release --locked -p world --features compiler --lib levels::stream::tests::measure -- --ignored --nocapture
 ```
 
-The agent test needs the release engine, the Wasm client (`./scripts/build.sh`) and the native trace tool (`cargo build -p player --example trace`). It authors the world through `scene.patch`, inspects it, walks the route headless, exports it, replays the recording natively and under WebAssembly, and films two frames at its end. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.
+The agent test needs the release engine and the Wasm client (`./scripts/build.sh`). It authors the world through `scene.patch`, inspects it, walks the route headless, exports it, replays the recording natively and under WebAssembly, and films two frames at its end. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.
 
 `tests/e2e/desktop_stream.py` plays the same world in the desktop player. It needs the player from `scripts/native.sh`. See [checking parity](native-player.md#checking-parity).
 

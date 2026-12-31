@@ -6,13 +6,11 @@ This page extends [multiplayer](network.md). It covers what bounds the size of a
 
 `network.open` accepts one to **1,024 seats**, numbered 0 to 1023. The limit is `MAX_SEATS` in [seats.blood](../packages/world/src/seats.blood). Each of the seats can own actors, send input, vote on skipping a cutscene, and is saved, restored and shown. In room records, rosters and messages a number is always a seat, and a spectator has `null`. An army game still gets one seat per authored army, so two to four.
 
-```js
-const seats = Array.from({ length: 64 }, (_, i) => ({ axes: ["p" + i] }))
-const opened = await call("network.open", {
-  build: ctx.input.build, seats, mode: "projected",
-  diagnostics: "off", checkpointJournal: true,
-  requestKey: ctx.task + "/open"
-})
+```sh
+# BUILD is a sealed build, the `build` that `job.wait` returns after `build.create`.
+SEATS="$(python3 -c 'import json; print(json.dumps([{"axes": ["p%d" % i]} for i in range(64)]))')"
+pe --session "$SID" network.open --build "$BUILD" --seats "$SEATS" --mode projected \
+  --diagnostics off --checkpoint-journal true --key arena/open
 ```
 
 Every scaling bound moved together cleanly while keeping rooms of 1–8 seats and v1 lockstep recordings 100% compatible:
@@ -31,7 +29,7 @@ Each connection needs an open file of its own, so the system must allow the proc
 
 ### Quantize-once dirty tick slab & `0xB1` binary deltas
 
-On each authoritative tick the server runs `TickSlab::capture` **once** (`O(dirty objects)`, not `O(objects * clients)`), quantizing dirty entity positions to millimetres, rotations to 32-bit smallest-three quaternions, scales, animation clocks (only when a clip is active), styles, parent NetIDs, and components into a shared flat arena. Per-seat emitters then perform cheap integer/bitmask diffs against each seat's baseline and emit `0xB1` binary delta frames over WebTransport datagrams and binary WebSocket frames (~5–10× smaller than JSON text). Older peers that do not advertise `binaryDelta: true` automatically receive JSON fallback frames.
+On each authoritative tick the server runs `TickSlab.capture` **once** (`O(dirty objects)`, not `O(objects * clients)`), quantizing dirty entity positions to millimetres, rotations to 32-bit smallest-three quaternions, scales, animation clocks (only when a clip is active), styles, parent NetIDs, and components into a shared flat arena. Per-seat emitters then perform cheap integer/bitmask diffs against each seat's baseline and emit `0xB1` binary delta frames over WebTransport datagrams and binary WebSocket frames (~5–10× smaller than JSON text). Older peers that do not advertise `binaryDelta: true` automatically receive JSON fallback frames.
 
 ### Compatibility
 
@@ -109,18 +107,15 @@ A room has one authority, the engine process that `network.listen` started. Host
 
 A standby is a native engine, not a browser. A browser cannot listen for connections, and the authority's simulation, journal and bounds live in the engine. One of the remaining players runs the standby on their own machine next to their browser, or it runs on any other machine that can reach the host.
 
-```js
-// On the host's machine.
-const host = await call("network.listen", {
-  network, clients: ["alice", "bob"], transport: "ws", bind: "0.0.0.0:7777",
-  standby: true, requestKey: ctx.task + "/listen"
-})
-// On a player's machine, in a copy of the same project with the same build.
-const next = await call("network.standby", {
-  host: host.wsUrl, token: host.standbyToken,
-  transport: "ws", bind: "0.0.0.0:7778", takeoverSeconds: 5,
-  requestKey: ctx.task + "/standby"
-})
+```sh
+# On the host's machine. NETWORK is the `network` that `network.open` returned.
+pe --session "$SID" network.listen --network "$NETWORK" --clients '["alice","bob"]' \
+  --transport ws --bind 0.0.0.0:7777 --standby true --key match/listen
+
+# On a player's machine, in a copy of the same project with the same build.
+# HOST_WS and STANDBY_TOKEN are the `wsUrl` and `standbyToken` that the host's `network.listen` returned.
+pe --session "$SID" network.standby --host "$HOST_WS" --token "$STANDBY_TOKEN" \
+  --transport ws --bind 0.0.0.0:7778 --takeover-seconds 5 --key match/standby
 ```
 
 `standby: true` needs the `ws` or `relay` transport. `network.listen` then returns a `standbyToken`. Treat it like an invitation. `network.standby` takes the host's `wsUrl` and that token, plus the listener options of `network.listen` for the standby's own address: `transport` (`ws` or `relay`), `bind`, `publicUrl`, `allowOrigins`, `relay`, `relayToken`, `package`, `presentation` and `ttlSeconds`. `takeoverSeconds` is from 2 to 120 and defaults to 5.
@@ -165,7 +160,6 @@ The copy that closes loses what happened on it after the split. Its players rece
 - A page served over HTTPS can only reach a successor with a `wss:` address.
 - One standby follows a host at a time. A second one is refused while the first is reporting. A standby that the host refuses exits and never takes over.
 - The standby replays the whole journal when it starts. Start it before a long match, not during one: `network.standby` waits 30 s for the standby to catch up.
-- A failed takeover is recorded as a `network.promote.failed` event in the standby's project. A successful one records `network.adopt` and `network.promote`.
 
 ### Compatibility
 
@@ -185,13 +179,16 @@ The journal format did not change. A promoted standby stores the same document t
 
 A `ws` listener can open a UDP port next to its TCP port. Browsers then send input and receive tick deltas as unreliable datagrams, and keep the WebSocket for everything that must arrive.
 
-```js
-const host = await call("network.listen", {
-  network, clients: ["alice", "bob"], transport: "ws", bind: "0.0.0.0:7777",
-  datagram: true, requestKey: ctx.task + "/listen"
-})
-// host.datagram: { url: "https://192.168.1.20:7777/<room>/wt",
-//                  certificateHashes: ["<base64 SHA-256>"], maxFrameBytes: 8800 }
+```sh
+pe --session "$SID" network.listen --network "$NETWORK" --clients '["alice","bob"]' \
+  --transport ws --bind 0.0.0.0:7777 --datagram true --key match/listen
+```
+
+The result carries the address of the port:
+
+```json
+{"datagram": {"url": "https://192.168.1.20:7777/<room>/wt",
+  "certificateHashes": ["<base64 SHA-256>"], "maxFrameBytes": 8800}}
 ```
 
 The UDP port takes the number of the TCP port when it is free. The exported page reads the same object from `transport.json` and needs no other setting. `NetworkPeer.connect` and `LobbyClient.open` take it as `options.datagram`.
@@ -200,7 +197,7 @@ The UDP port takes the number of the TCP port when it is free. The exported page
 
 The browser client always dials an address the host or the relay published, and the host is a process that can listen. That is the shape of WebTransport: one HTTP/3 session from a browser to a URL. WebRTC data channels are built for two peers that cannot listen. They need an offer and an answer carried over some other channel, ICE candidates, and in practice STUN or TURN servers, and the server side is three protocols (ICE, DTLS, SCTP) where WebTransport is QUIC with the TLS library the engine already links. A browser also accepts a WebTransport certificate by its hash, so a host on a LAN address or on localhost needs no certificate from an authority.
 
-WebTransport has costs. The page must be a secure context, so localhost or HTTPS. A browser without `WebTransport` keeps the WebSocket for everything, with no error. QUIC and HTTP/3 come from the `wtransport` crate, which brings `quinn` and a `tokio` runtime. That runtime is one thread that accepts sessions and reads datagrams. The room loop is unchanged.
+WebTransport has costs. The page must be a secure context, so localhost or HTTPS. A browser without `WebTransport` keeps the WebSocket for everything, with no error. The UDP side is in [ffi/net-tls](../ffi/net-tls/net_tls.blood). It uses msquic or quiche when the build finds one of them, and its own datagram session over UDP otherwise. The room loop is unchanged.
 
 ### What travels where
 
@@ -243,7 +240,7 @@ The browser pings the datagram path once a second. After 3.5 s without any datag
 - The relay forwards WebSocket frames only. `datagram: true` needs `transport: "ws"`.
 - The datagram port is reached directly. Behind a reverse proxy the address is the host name of `publicUrl` with this machine's UDP port, and that port must be open.
 - A standby opened with `datagram: true` advertises its validated `datagram` endpoint inside `roster.successor` and `{kind: "migrate"}` pushes, and browsers rebind UDP WebTransport datagrams automatically on failover (`peer.traffic.datagramRebinds`).
-- The certificate is made when the listener starts, lives only in that process and is valid for 14 days. A listener lives at most one hour, and a [dedicated server](#dedicated-server-single-room-and-multi-room-pe-host) at most a day.
+- The certificate is made when the listener starts, lives only in that process and is valid for 14 days. A listener lives at most one hour.
 
 ### Compatibility
 
@@ -251,67 +248,51 @@ The handshake still reports `engine-local-v1`. A listener without `datagram: tru
 
 ## Dedicated server (single-room and multi-room `pe host`)
 
-`pe host` runs one or multiple isolated rooms in one process with no window, no player on that machine and no operator. It seals (or reuses) a build of each project, opens rooms with `diagnostics: "off"` by default (stepping 1 simulation per tick per room), exports the browser page, serves lobbies, and runs matches: players claim seats with the join code and ready up, the server keeps the clock running, and each room closes itself when the game is over or everyone has left.
+`pe host` runs one or multiple isolated rooms in one process with no window, no player on that machine and no operator. It seals (or reuses) a build of each project, opens rooms with `diagnostics: "off"` by default (stepping 1 simulation per tick per room), serves the browser page that `network.export` wrote, serves lobbies, and runs matches: players claim seats with the join code and ready up, the server keeps the clock running, and each room closes itself when the game is over or everyone has left.
 
 ```sh
-# Single-room dedicated host (unchanged CLI compatibility)
+# Single-room dedicated host
 pe host --project /srv/games/arena --bind 0.0.0.0:7777 --public-url https://play.example/arena/ \
-  --join-code ARENA-2026 --room room.json
+  --join-code ARENA-2026 --room room.json --package dist/arena
 
-# Multi-room host on one TCP/TLS + WebTransport UDP port with server-projected mode
-pe host --project /srv/games/arena --rooms 4 --mode projected --datagram \
-  --tls-cert /etc/tls/fullchain.pem --tls-key /etc/tls/privkey.pem --drain-seconds 15
+# Multi-room host on one port with server-projected mode
+pe host --project /srv/games/arena --rooms 4 --mode projected --package dist/arena
 ```
 
-In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared `WsMux` listener mounts each room at `/<slug>/...` (`/<slug>/ws`, `/<slug>/wt`, `/<slug>/transport.json`) and serves a live discovery index at `GET /rooms.json` and readiness probe at `GET /healthz` (returning `503` once draining starts). Finished rooms unmount cleanly without disturbing sibling rooms on the same port.
+The server speaks plain HTTP and WebSocket. For `https://` and `wss://` put a reverse proxy with TLS in front of it and pass its address as `--public-url`.
+
+In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared listener mounts each room at `/<slug>/...` (`/<slug>/ws`, `/<slug>/transport.json`) and serves a live discovery index at `GET /rooms.json` and readiness probe at `GET /healthz` (returning `503` once draining starts).
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--project DIR` | required (unless all `--rooms-file` entries set `project`) | The game. The server opens a private session on it. |
 | `--build ID` | a new build | Serve a build this project already sealed instead of sealing one. |
-| `--room FILE` | the build's seats | A JSON object of `network.open` arguments (`seats`, `seed`, `mode`, `diagnostics`, `relevancy`, `checkpointJournal`, etc.). At most 64 KiB. |
-| `--rooms N` | single room | Host `N` (1 to 32) isolated rooms (`room-1`..`room-N`) on one shared listener port, reusing one sealed build. Direct listener only. |
-| `--rooms-file FILE` | single room | JSON array (1 to 32 entries, ≤ 256 KiB) of per-room objects (`slug`, optional `project`, `build`, `room`, `joinCode`, `spectators`, `minReady`, `mode`, `diagnostics`, `emptySeconds`, `lingerSeconds`, `intervalTicks`, `page`). |
-| `--bind ADDR`, `--public-url URL`, `--allow-origin ORIGIN` | `0.0.0.0:7777` | The direct WebSocket listener, as in `network.listen`. `--allow-origin` repeats. |
-| `--tls-cert FILE`, `--tls-key FILE` | plain HTTP/WS | Terminate TLS directly (PEM certificate chain + PKCS#8/PKCS#1/SEC1 private key) for `https://` and `wss://`. Direct listener only. |
-| `--relay URL`, `--relay-token SECRET` | | Register with a `pe relay` instead of listening (single-room). Token can also come from `PSYCHOENGINE_RELAY_TOKEN`. |
+| `--package DIR` | no page | The directory in the project that `network.export` wrote for the same build and seats. |
+| `--room FILE` | the build's seats | A JSON object of `network.open` arguments (`seats`, `seed`, `relevancy`, `checkpointJournal`, etc.). At most 64 KiB. |
+| `--rooms N` | single room | Host `N` (1 to 32) isolated rooms (`room-1`..`room-N`) on one shared listener port, reusing one sealed build. |
+| `--rooms-file FILE` | single room | JSON array (1 to 32 entries, ≤ 256 KiB) of per-room objects (`slug`, optional `project`, `build`, `package`, `room`, `joinCode`, `spectators`, `minReady`, `mode`, `diagnostics`, `emptySeconds`, `lingerSeconds`, `intervalTicks`). |
+| `--bind ADDR`, `--public-url URL` | `0.0.0.0:7777` | The address to listen on, and the address players reach it at. |
 | `--mode lockstep\|projected` | `lockstep` | Replication mode (`lockstep` or server-projected `projected`). |
 | `--diagnostics off\|sampled\|all` | `off` | Host diagnostic replica mode (defaults to `off` on `pe host` for 1 sim/tick). |
 | `--join-code CODE` | generated | The lobby's join code (single-room or `--rooms 1`). |
-| `--spectators N` | 8 | Spectator slots, 0 to 32. |
-| `--min-ready N` | every seat | Ready players that start the match, 1 to 1,024. |
-| `--datagram` | off | Open the [datagram port](#datagram-transport) (shared across rooms in multi-room mode). Direct listener only. |
-| `--standby` | off | Accept a standby for [host migration](#host-migration). |
-| `--no-page` | page on | Skip the browser page. |
-| `--ttl-seconds N` | 3600 | Listener lifetime, 30 to 86,400. |
-| `--interval-ticks N` | 3600 | Ticks in each clock interval, 1 to 3,600. |
+| `--spectators N` | 0 | Spectator slots, 0 to 1,024. |
+| `--min-ready N` | 1 | Ready players that start the match, 1 to 1,024. |
+| `--ttl-seconds N` | 3600 | Listener lifetime. |
+| `--interval-ticks N` | 3600 | Ticks between two saves of a running room, 1 to 3,600. |
 | `--empty-seconds N` | 60 | Close a started match after no player has been connected this long, 5 to 3,600. |
 | `--linger-seconds N` | 30 | Keep a finished match readable this long before closing, 0 to 600. |
-| `--drain-seconds N` | 15 | Graceful drain window (0 to 300 s) on `SIGTERM`/`SIGINT` (`Ctrl+C`/`Ctrl+Break` on Windows) in multi-room mode while active rooms close cleanly. |
-
-The page goes to `dist/host-<room>` in the project and is removed when the server ends.
 
 ### How an unattended room runs
 
-The listener loop decides on every pass, with the same clock that `network.play` sets:
+The listener loop decides on every pass:
 
-- Before the match starts the lobby waits for as long as the listener lives. The first interval starts when the players are ready, as `autoStartTicks` does.
-- When an interval finishes, the server grants the next one at once, never past the game's tick limit or the listener's own expiry. A clock paused with `network.pause` from the server's session stays paused. Each grant is an ordinary `network.play` event in the project, marked `autoStart`.
-- A started match keeps running while everyone is away, for `--empty-seconds`. A player who comes back starts that time again. Then the room closes with reason `empty`.
-- A game with a result, or at its tick limit, stays readable for `--linger-seconds` and closes with reason `ended`.
-- A clock that failed, for example on a full journal, cannot be continued. The room closes with reason `stopped` after the linger time. So does a room whose grant was refused five times in a row.
-- A listener that reaches its lifetime closes the room with reason `expired`.
-- `SIGTERM` or `SIGINT` closes the room with reason `closed`, so players are told the game ended. A second signal ends the process at once with status 130. A killed server gives no notice, and a standby treats that as a lost host. On Windows, which has no `SIGTERM`, `Ctrl+C`, `Ctrl+Break`, closing the console window, logging off and shutting down ask for the same. Windows ends the process a few seconds after the last three, and `taskkill /F` gives no notice.
+- Before the match starts the lobby waits for as long as the listener lives. The clock starts when enough players are ready.
+- A started match keeps running while everyone is away, for `--empty-seconds`. A player who comes back starts that time again. Then the room ends.
+- A game with a result stays readable for `--linger-seconds`. When every room has ended and waited that long, the server ends with reason `completed`.
+- A listener that reaches its lifetime ends the server with reason `expired`.
+- `SIGTERM` or `SIGINT` closes the connections and ends the server with reason `drained`. A killed server gives no notice.
 
 The server never writes to a seat. Players' inputs reach the journal exactly as on any host.
-
-### Behind a relay
-
-With `--relay` the server connects outbound and needs no open port. A relay grants a room at most its `--max-ttl`, 3,600 s by default. The server then ends with the relay's room and says so on stderr. Start the relay with `pe relay --max-ttl 86400` for a room that lives a day. `--datagram` needs a direct listener.
-
-### With a standby
-
-`--standby` works as on `network.listen`. A player's machine, or another server, runs `network.standby` with the first line's `wsUrl` and `standbyToken`. The standby receives the unattended settings with the rest of the lobby, so after a takeover it keeps granting intervals and closes the room by the same rules. A standby's own listener lives at most an hour, so a promoted room ends no later than that. For the page, copy the server's `dist/host-<room>` directory into the standby's project while the server runs, and pass that path as `package`.
 
 ### In the browser
 
@@ -319,7 +300,6 @@ The roster of an unattended room carries `dedicated: {emptySeconds, lingerSecond
 
 ### Limits
 
-- Multi-room hosting (`--rooms` / `--rooms-file`) and direct TLS (`--tls-cert` / `--tls-key`) require a direct listener (not `--relay`).
 - A build sealed by the server comes from the project's checked-out revision.
 
 ### Compatibility

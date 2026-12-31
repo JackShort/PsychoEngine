@@ -7,9 +7,9 @@ Movement for characters: feet that stay on the ground, a gaze that follows a tar
 - `animation.configure` turns the plugin on for a project and `animation.clear` removes it.
 - Each part is a component on the character, such as `"character-animation.Attention"` under `PluginData`.
 - `sdk.types` lists the components and the methods of the game script with their arguments.
-- In the game script, `f.plugin("character-animation").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
+- In the game script, `f.plugin("character-animation")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
-[use.psy](examples/use.psy) gives a character a small motion bank with a planted foot and a line of speech. Run it with `script.run` in a blank project.
+[use.venom](examples/use.venom) gives a character a small motion bank with a planted foot and a line of speech. Run it with `script.run` in a blank project.
 
 ## Share settings across a moving cast
 
@@ -130,7 +130,7 @@ Call `recover` to request a support ray and controller clearance sweep. Blocked 
 
 An `Utterance` can reference 128 pages. Split longer tracks at a pause. It estimates visible mouth movement from energy, spectral bands, nasality and onsets. Review lip closures and unvoiced consonants. The estimates do not transcribe words.
 
-Attach `Dialogue` with `line` set to the utterance entity. Call `f.soundControl` for pause, resume, rate, seek and stop. The hook reads the committed sample plus the fractional remainder on that exact playback generation. The `face` result exposes sample, rate, frame count, remainder, voice flags, generation, revision, source tick and curve values. This is the simulation's source clock. Device and speaker latency are outside this clock. For silent previews or isolated probes use instance 0 with `transport` and a simulation clock.
+Attach `Dialogue` with `line` set to the utterance entity. Call `f.sound_control` for pause, resume, rate, seek and stop. The hook reads the committed sample plus the fractional remainder on that exact playback generation. The `face` result exposes sample, rate, frame count, remainder, voice flags, generation, revision, source tick and curve values. This is the simulation's source clock. Device and speaker latency are outside this clock. For silent previews or isolated probes use instance 0 with `transport` and a simulation clock.
 
 | Requested level | Allowed bit | Input |
 | --- | --- | --- |

@@ -25,22 +25,38 @@ Add these operations to a blank scene with `scene.patch`. Include `script.set` i
 ]
 ```
 
-```js
-function step(f) {
-  const runner = f.actors.runner
-  const move = {type:"moveAndSlide",value:{displacement:[4*f.dt,0,0]}}
-  const ahead = {type:"ray",origin:runner.translation,direction:[1,0,0],distance:6,
-                 filter:{ignore:"runner",limit:1}}
-  if (f.hits.ahead?.length) f.state.ahead = f.hits.ahead[0].id
-  if (runner.movement?.blocked && !f.state.stop) f.state.stop = f.tick
-  if (f.contacts.some(h => h.sensor && h.phase === "begin")) {
-    f.state.entries = (f.state.entries || 0) + 1
-  }
-  f.state.x = runner.translation[0]
-  f.state.grounded = runner.grounded
-  return {actors:{runner:{actions:[move]}},queries:{ahead},state:f.state,ui:{...f.state}}
+```venom
+@derive(std.Json)
+pub struct State { pub ahead: str = "", pub stop: u32 = 0u32, pub entries: u32 = 0u32, pub x: f32 = 0.0f32, pub grounded: bool = false }
+
+@derive(std.Json)
+struct Displacement { displacement: [f32; 3] }
+
+@derive(std.Json)
+struct Move { r#type: str, value: Displacement }
+
+@derive(std.Json)
+struct Movement { blocked: bool }
+
+@derive(std.Json)
+struct Walker { movement: Option<Movement> = .None }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let at = f.translation("runner")
+    let stride: Vec<Move> = [Move { r#type: "moveAndSlide", value: Displacement { displacement: [4.0f32 * f.dt, 0.0f32, 0.0f32] } }]
+    f.set_field("runner", "actions", stride)
+    let ahead = pe.Ray {
+        origin: at, direction: [1.0f32, 0.0f32, 0.0f32], distance: 6.0f32, ignore: .Some(f.ref("runner")), limit: 1u32
+    }
+    if f.ray_first(ahead) is .Some(hit) { s.ahead = f.name(hit.id()) }
+    if f.read<str, Walker>("runner", "Body") is .Some(body) && body.movement is .Some(way) && way.blocked && s.stop == 0u32 { s.stop = f.tick }
+    for hit in f.contacts() {
+        if hit.sensor && hit.phase == pe.PHASE_BEGIN { s.entries += 1u32 }
+    }
+    s.x = at[0]
+    s.grounded = f.body("runner").grounded
+    f.ui(s)
 }
-return {step}
 ```
 
 Start a run, step 150 ticks and inspect `play.actors`. The runner crosses one sensor and stops at X ≈ 1.05 m. The loose ball falls and settles on the floor. Every actor preserves its separately authored Z value. `geometry.query` on the revision and `physics.query` on the run see the projected solids at their respective poses.
@@ -67,4 +83,4 @@ Keep the terrain flat or void for predictable spawn heights. The root transform 
 
 ## Verification
 
-Run `cargo test --locked -p world --lib physics::planar`.
+Run `./scripts/with-env venom test --release packages/world/src/physics_parity_tests.blood -k planar`.

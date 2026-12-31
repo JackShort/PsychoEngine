@@ -1,0 +1,48 @@
+/// Files that cannot be written. A plain file stands where a folder should be, so that it fails for every user.
+namespace engine
+
+priv fn write_plain(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    assert (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+test "a copy of a folder says which file it could not bring" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let root = test_folder.fresh("copy-tree")
+        let (from, to) = ("${root}/from", "${root}/to")
+        assert copy_tree_if_present("${root}/nothing-here", to, 0u32) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all("${from}/deep")).is_ok()
+        write_plain("${from}/a", "one")
+        write_plain("${from}/deep/b", "two")
+        assert copy_tree_if_present(from, to, 0u32) is .Ok(_)
+        assert (std.sys.Fs.read_text("${to}/deep/b") catch { _ => "" }) == "two"
+
+        // What is there stays
+        write_plain("${from}/a", "newer")
+        assert copy_tree_if_present(from, to, 0u32) is .Ok(_)
+        assert (std.sys.Fs.read_text("${to}/a") catch { _ => "" }) == "one"
+
+        let blocked = "${root}/blocked"
+        assert (try std.sys.Fs.make_dir_all(blocked)).is_ok()
+        write_plain("${blocked}/deep", "a file")
+        match copy_tree_if_present(from, blocked, 0u32) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "io_error" && f.message.contains("${blocked}/deep")
+        }
+    }
+}
+
+test "evidence that cannot be written fails, and is whole when it is there" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let root = test_folder.fresh("keep-evidence")
+        let data = std.bytes.of_str("picture")
+        assert keep_evidence_file("${root}/evidence", "${root}/evidence/abc", data.view_of()) is .Ok(_)
+        assert (std.sys.Fs.read_text("${root}/evidence/abc") catch { _ => "" }) == "picture"
+        assert keep_evidence_file("${root}/evidence", "${root}/evidence/abc", data.view_of()) is .Ok(_)
+
+        write_plain("${root}/file", "")
+        match keep_evidence_file("${root}/file", "${root}/file/abc", data.view_of()) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "io_error" && f.message.contains("${root}/file/abc")
+        }
+    }
+}

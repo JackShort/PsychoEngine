@@ -1,6 +1,6 @@
 # Procedural sound
 
-A sound graph synthesizes a stereo source in Rust. The same graph produces the same 48 kHz floating point samples in native runs, WebAssembly, exported games and film renders. Give it a stable name under `play.audio.graphs` and trigger it with `sound` in Psychoscript. A graph can share the game's buses with WAV files and existing presets.
+A sound graph synthesizes a stereo source. The same graph produces the same 48 kHz floating point samples in native runs, WebAssembly, exported games and film renders. Give it a stable name under `play.audio.graphs` and trigger it with `f.sound` in a game script. A graph can share the game's buses with WAV files and existing presets.
 
 ## A signal and a reply
 
@@ -50,15 +50,23 @@ In a blank project, apply this `scene.patch` with a `script.set` for the `game` 
 ]
 ```
 
-```js
-function step(f) {
-  if (f.tick === 3) f.sound("bell", {at:[2,1,0], offsetSamples:120})
-  if (f.pressed.reply) f.sound("answer")
+```venom
+@derive(std.Json)
+pub struct State {}
+
+@derive(std.Json)
+struct Strike {
+    at: [f32; 3]
+    offsetSamples: u32
 }
-return {step}
+
+pub fn step(mut _s: State, mut f: pe.Frame) {
+    if f.tick == 3u32 { f.sound("bell", Strike { at: [2.0f32, 1.0f32, 0.0f32], offsetSamples: 120u32 }) }
+    if f.pressed("reply") { f.sound("answer", pe.Plain {}) }
+}
 ```
 
-Plain scripts can return `{sounds:[{cue:"answer"}]}` without the SDK. To alert NPCs to a sound, also call `emitSound(category,intensity,options)`. NPC hearing and sound playback have separate purposes and budgets. A muted player can still play a game with NPC hearing.
+A script with `step(state: str, input: str)` can return `"sounds":[{"cue":"answer"}]` in its JSON instead. To alert NPCs to a sound, also call `f.emit_sound(category, intensity, options)`. NPC hearing and sound playback have separate purposes and budgets. A muted player can still play a game with NPC hearing.
 
 ## Build a source
 
@@ -97,7 +105,7 @@ A graph's own ID is a cue. Add aliases in `play.audio.cues` with `graph`, option
 
 ## Agent commands
 
-Use `engine <operation> '<JSON>'`, Psychoscript `call(operation,args)` or the corresponding MCP tool with underscores, such as `audio_inspect`. CLI and MCP requests include the session. Edits accept the usual `base`, `requestKey` and optional `dryRun`. Multiple edits can share one `scene.patch` so aliases and their graphs arrive atomically.
+Use `pe <operation> '<JSON>'`, a call in a Venom script or the corresponding MCP tool with underscores, such as `audio_inspect`. CLI and MCP requests include the session. Edits accept the usual `base`, `requestKey` and optional `dryRun`. Multiple edits can share one `scene.patch` so aliases and their graphs arrive atomically.
 
 | Operation | Inputs | Output |
 | --- | --- | --- |
@@ -107,25 +115,29 @@ Use `engine <operation> '<JSON>'`, Psychoscript `call(operation,args)` or the co
 | `audio.render` | `requestKey`, optional `revision`, `mix`, `run`, `fromTick` | A private WAV artifact, schedule, mix and bus meters, drops, active count, first signal, source details and floating point digest. |
 | `artifact.read` | `id`, optional `offset` and `bytes` | Base64 WAV bytes, up to 262144 bytes per call. Continue at `next` until null. |
 
-A Psychoscript audition can use the current session and revision.
+A Venom script can make an audition in one go. It uses the current session and revision.
 
-```js
-const bank = await call("audio.inspect", {bake:true})
-const take = await call("audio.render", {
-  requestKey:"bell-take-1",
-  mix:{
-    samples:72000,
-    listeners:[
-      {sample:0, eye:[0,1,3], target:[0,1,0]},
-      {sample:48000, eye:[4,1,3], target:[4,1,0], gains:{effects:0.8}}
-    ],
-    events:[
-      {id:"signal", cue:"bell", sample:2400, at:[2,1,0]},
-      {id:"echo", cue:"answer", tick:39, offsetSamples:200}
-    ]
-  }
-})
-return {files:bank.files, wav:take.artifact.id, report:take.report}
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r#"{
+      "calls": [
+        {"op":"audio.inspect", "args":{"bake":true}},
+        {"op":"audio.render", "args":{"requestKey":"$task/bell-take", "mix":{
+          "samples":72000,
+          "listeners":[
+            {"sample":0, "eye":[0,1,3], "target":[0,1,0]},
+            {"sample":48000, "eye":[4,1,3], "target":[4,1,0], "gains":{"effects":0.8}}
+          ],
+          "events":[
+            {"id":"signal", "cue":"bell", "sample":2400, "at":[2,1,0]},
+            {"id":"echo", "cue":"answer", "tick":39, "offsetSamples":200}
+          ]
+        }}}
+      ],
+      "return": {"files":"$calls.0.files", "wav":"$last.artifact.id", "report":"$last.report"}
+    }"#)
+}
 ```
 
 `mix.samples` counts stereo frames, default 48000. `mix.offset` runs a pre-roll before the retained output, including active voices, filter history, room reflections and ducking. Its length has no fixed limit, but the whole mix is returned at once and needs 12 bytes of memory per frame, about 35 MB per minute. Scheduled times and the first signal use absolute positions on this clock. A time is a `sample` or a `tick`. Triggers may add `offsetSamples`. Events are sorted automatically by time. Up to 4096 listener keys must increase and may specify `eye`, `target`, `up`, `roll` in radians, `tension`, `gains` and `cut`. An optional `up` is a nonzero world vector perpendicular or oblique to the viewing direction. The mixer builds screen right before applying roll. To match a [stabilized film lens](cinema-motion.md), pass the sampled `camera.stabilization.up` with `roll:0`. The renderer interpolates spatial parameters and gains, holding the prior listener until a cut. Beds start at the `tension` of the first key and swell towards that of each later key from its time on, with the time constant of 0.31 s that they have in play. With no listener the camera is at the origin looking down −Z.
@@ -158,11 +170,19 @@ A graph-enabled build starts a dedicated worker with the verified player module.
 
 Player inspection exposes `audio.files`, `decodedFiles`, `decodedBytes`, `decodedRate`, `decodedRates`, `decodePolicy`, `outputRate` and `errors`. `audio.graphs` contains clip digests, active voices, cue history, drop reasons, clock rebases, routing, room send and bus meters. The live meters cover the latest 1024 mono samples before device limiting. A scheduled event certifies a schedule. A meter records an internal signal. Physical speaker output remains `unmeasured`.
 
-For embedded clients, instantiate `world::audio::Bank` in Rust or `new SoundBank(JSON.stringify(config))` in the initialized player module. In WebAssembly, `clip(id)` and `mix(JSON.stringify(request))` return interleaved stereo `Float32Array` values. `inspect()`, `clipInfo(id)` and `report()` return JSON strings. Release the Wasm handle with `free()`.
+For embedded clients, make a `sound.SoundBank` with `SoundBank.new(config)` in Venom or a `new SoundBank(JSON.stringify(config))` in the initialized player module. In WebAssembly, `clip(id)` and `mix(JSON.stringify(request))` return interleaved stereo `Float32Array` values. `inspect()`, `clipInfo(id)` and `report()` return JSON strings. Release the Wasm handle with `free()`.
 
 ## Checks
 
-Run `cargo test --locked -p world --features compiler --lib audio` and `cargo test --locked -p engine --lib audio`. The first includes the spatial models, a determinism check and a measured two-room scene under `audio::acoustics`. With a built engine, trace example and web client, `python3 -B tests/plugins/audio.py --client target/client --browser` authors this example through public commands. It checks graph rejection and transaction rollback, sample capture, replay isolation, native/Wasm parity, worker playback, a local WAV and a live reply in the exported page. The browser runs muted.
+Run the tests of the mixer and the sound graphs.
+
+```sh
+./scripts/with-env venom test --release packages/sound/src/graph_tests.blood
+./scripts/with-env venom test --release packages/sound/src/bank_parity_tests.blood
+./scripts/with-env venom test --release packages/sound/src/parity_tests.blood
+```
+
+The second includes the spatial models. The third checks that a mix gives the same digest again. With a built engine and web client, `python3 -B tests/plugins/audio.py --client target/client --browser` authors this example through public commands. It checks graph rejection and transaction rollback, sample capture, replay isolation, native/Wasm parity, worker playback, a local WAV and a live reply in the exported page. The browser runs muted.
 
 
 ### Indexed audio in the Venom players

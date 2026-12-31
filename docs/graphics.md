@@ -1,13 +1,13 @@
 # Author a WebGPU pass
 
-The programmable screen-pass stage shares the renderer with games and film. Put a graph in the game's `gpu` field, or use `gpu.validate` followed by `gpu.install` with a base revision and request key. The same operations are available from the CLI, Psychoscript and MCP. Check the current graph with `gpu.inspect`. Clear it with `gpu.install` and `clear:true`. A new build pins the new revision. Existing running builds keep their own graph.
+The programmable screen-pass stage shares the renderer with games and film. Put a graph in the game's `gpu` field, or use `gpu.validate` followed by `gpu.install` with a base revision and request key. The same operations are available from the CLI, a Venom script and MCP. Check the current graph with `gpu.inspect`. Clear it with `gpu.install` and `clear:true`. A new build pins the new revision. Existing running builds keep their own graph.
 
 > **Looking for programmable materials?** Reserve `game.gpu.passes` for compute and linear post-processing screen chains. For custom surface/mask materials, zero-compile `MaterialInstance`s, reusable WGSL `MaterialFunction`s, typed named parameters, built-in `oe_*` stdlib helpers, and `material.bake` texture baking, use the first-class `material.*` system documented in [Custom programmable materials](custom-materials.md) (`pe guide materials`).
 
-Try [the Chromatic example](../tests/fixtures/graphics.psy) from a blank project. Its [graph](../tests/fixtures/graphics.data.json) stripes a material, computes an edge image, then mixes it over a desaturated scene.
+Try [the Chromatic example](../tests/fixtures/graphics.venom) from a blank project. Its [graph](../tests/fixtures/graphics.data.json) stripes a material, computes an edge image, then mixes it over a desaturated scene.
 
 ```sh
-python3 scripts/author.py tests/fixtures/graphics.psy --out target/chromatic --browser
+python3 scripts/author.py tests/fixtures/graphics.venom --out target/chromatic --browser
 ```
 
 ## Contract

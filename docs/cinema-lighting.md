@@ -6,35 +6,40 @@ Add a `lights` map to any shot in a version 1 sequence. The game still owns its 
 
 This example assumes a `hero` entity with an animated `head` node and a separate scene `Light` named `lantern`. The key follows the head. The camera carries a blue fill, and the lantern fades as the key strengthens.
 
-```js
-const sequence = {
-  version:1, fps:[24,1], aspect:[16,9], shutter:180,
-  bindings:{face:{entity:"hero", rig:{node:"head"}}},
-  shots:[{
-    id:"reveal", range:[0,48], camera:"game", focusOn:"face",
-    lights:{
-      key:{
-        follow:"face", lookAt:"face", color:"#ffe3cc",
-        tracks:{
-          position:[1.25,.54,1.55], target:[0,-.38,0],
-          lumens:{keys:[{frame:0,value:32},{frame:47,value:90}]},
-          radius:3.8, inner:17, outer:32
+```json
+{
+  "version":1, "fps":[24,1], "aspect":[16,9], "shutter":180,
+  "bindings":{"face":{"entity":"hero", "rig":{"node":"head"}}},
+  "shots":[{
+    "id":"reveal", "range":[0,48], "camera":"game", "focusOn":"face",
+    "lights":{
+      "key":{
+        "follow":"face", "lookAt":"face", "color":"#ffe3cc",
+        "tracks":{
+          "position":[1.25,0.54,1.55], "target":[0,-0.38,0],
+          "lumens":{"keys":[{"frame":0,"value":32},{"frame":47,"value":90}]},
+          "radius":3.8, "inner":17, "outer":32
         }
       },
-      fill:{
-        cameraRelative:true, color:"#93baff",
-        tracks:{position:[-1.4,1,1.8], lumens:42, radius:4}
+      "fill":{
+        "cameraRelative":true, "color":"#93baff",
+        "tracks":{"position":[-1.4,1,1.8], "lumens":42, "radius":4}
       },
-      fade:{
-        source:"lantern",
-        tracks:{dimmer:{keys:[{frame:0,value:1},{frame:47,value:.25}]}}
+      "fade":{
+        "source":"lantern",
+        "tracks":{"dimmer":{"keys":[{"frame":0,"value":1},{"frame":47,"value":0.25}]}}
       }
     }
   }]
 }
 ```
 
-Use [the public Psychoscript program](../examples/programs/cinema-lighting.psy) to light one shot, sample both ends and pin a film. Supply `build`, a saved `take` or `recording`, a `sequence`, `shot` ID, `subject` entity or binding and `settings` for `film.plan`. Supply `revision` as well to preserve the exact plan identity when a project head has moved. The program returns the plan ID, take and state hashes, and resolved fixture positions, directions and power. Submit the ID to `film.render` for offline frames.
+Save the timeline as `reveal.json`. Sample both ends, then pin a film. Supply `--revision` as well to preserve the exact plan identity when a project head has moved. Submit the `id` of the plan to `film.render` for offline frames.
+
+```sh
+pe --session "$SID" sequence.sample --build "$BUILD" --take "$TAKE" --sequence "$(cat reveal.json)" --frames '[0,47]'
+pe --session "$SID" film.plan --build "$BUILD" --take "$TAKE" --sequence "$(cat reveal.json)" --preset review --key reveal-plan
+```
 
 ## Coordinates and curves
 
@@ -57,15 +62,13 @@ The worker rejects a positive-power film light omitted from every overlapping ce
 
 Use `sequence.sample` to inspect `views[].camera.lighting.filmLights` at frame centers. `film.schedule` resolves the shutter samples. To compare two renders, keep `samplingSeed`, replay, lens, pass settings and resolution fixed. The renderer version check requires a client with `filmLightVersion` for any shot with cues. Select a matching offline player with `ENGINE_CINEMA_CLIENT` for a historical build.
 
-To scan a whole take for partial losses without opening a browser, query the first warning's count. Each affected frame has at least one entry. `partial.ranges` contains half-open frame intervals and `rows` previews the first two frames.
+To scan a whole take for partial losses without opening a browser, query the first warning's count. Each affected frame has at least one entry. `matches.ranges` contains half-open frame intervals and `rows` previews the first two frames.
 
-```js
-const field = "/reports/beauty/lighting/partialFixtureWarnings/0/count"
-const report = await call("film.metrics", {
-  plan:ctx.input.plan, fields:[field, "/reports/beauty/lighting/lightOverflow"],
-  test:{field, op:"gt", value:0}, limit:2
-})
-return {partial:report.matches, summary:report.summary, rows:report.rows}
+```sh
+FIELD=/reports/beauty/lighting/partialFixtureWarnings/0/count
+pe --session "$SID" film.metrics --plan "$PLAN" --limit 2 \
+  --fields '["'$FIELD'","/reports/beauty/lighting/lightOverflow"]' \
+  --test '{"field":"'$FIELD'","op":"gt","value":0}'
 ```
 
 ## Witchlight comparison

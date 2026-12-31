@@ -52,13 +52,35 @@ A graph, a cue alias or one trigger can carry a `spatial` object. Each level rep
 
 A trigger may also give `velocity: [x,y,z]` in metres per second, up to 1000. The source leaves `at` in a straight line at that velocity. Only a sound with `at` is positional. A sound without a position plays as before.
 
-```js
-c.sound("siren", {at: [40, 2, -6], velocity: [-22, 0, 0], spatial: {doppler: 1, distance: {model: "inverse", min: 2, max: 200}}})
-c.sound("engine", {instance: "truck", at: [0, 1, 0], velocity: [8, 0, 0]})
-c.moveSound("truck", [4, 1, 0], {velocity: [8, 0, 0]})
+```venom
+@derive(std.Json)
+struct Distance { model: str, min: f32, max: f32 }
+
+@derive(std.Json)
+struct Spatial { doppler: f32, distance: Distance }
+
+@derive(std.Json)
+struct Passing { at: [f32; 3], velocity: [f32; 3], spatial: Spatial }
+
+@derive(std.Json)
+struct Engine { instance: str, at: [f32; 3], velocity: [f32; 3] }
+
+@derive(std.Json)
+struct Motion { velocity: [f32; 3] }
+
+pub fn step(mut s: pe.Plain, mut f: pe.Frame) {
+    if f.tick == 1u32 {
+        f.sound("siren", Passing {
+            at: [40.0, 2.0, -6.0], velocity: [-22.0, 0.0, 0.0]
+            spatial: Spatial { doppler: 1.0, distance: Distance { model: "inverse", min: 2.0, max: 200.0 } }
+        })
+        f.sound("engine", Engine { instance: "truck", at: [0.0, 1.0, 0.0], velocity: [8.0, 0.0, 0.0] })
+    }
+    if f.tick == 30u32 { f.move_sound("truck", [4.0, 1.0, 0.0], Motion { velocity: [8.0, 0.0, 0.0] }) }
+}
 ```
 
-`c.moveSound(instance, at, {velocity, offsetSamples})` moves a playing continuous instance. It glides to the new place over the next 256 samples and then follows the given velocity, or stays there without one. Call it each tick for a source that turns.
+`f.move_sound(instance, at, options)` moves a playing continuous instance. Its options are `velocity` and `offsetSamples`. It glides to the new place over the next 256 samples and then follows the given velocity, or stays there without one. Call it each tick for a source that turns.
 
 ### Distance
 
@@ -73,7 +95,7 @@ c.moveSound("truck", [4, 1, 0], {velocity: [8, 0, 0]})
 
 ### Air absorption
 
-High frequencies are lost with distance. The mixer fits the pure-tone loss of ISO 9613-1 at 20 °C and 50 % humidity, which grows close to the square of frequency (29.4 dB per kilometre at 4 kHz), with a second-order low-pass. Its corner is `sqrt(3 / (1.8375e-9 × d × air))` Hz: about 20 kHz at 4 m, 4 kHz at 100 m and 1.3 kHz at 1 km. A test mixes noise at 100 m and 300 m and holds the loss at 2, 4 and 8 kHz to the standard within a fifth plus 0.8 dB.
+High frequencies are lost with distance. The mixer fits the pure-tone loss of ISO 9613-1 at 20 °C and 50 % humidity, which grows close to the square of frequency (29.4 dB per kilometre at 4 kHz), with a second-order low-pass. Its corner is `sqrt(3 / (1.8375e-9 × d × air))` Hz: about 20 kHz at 4 m, 4 kHz at 100 m and 1.3 kHz at 1 km. In a test that mixed noise at 100 m and 300 m, the loss at 2, 4 and 8 kHz stayed within a fifth plus 0.8 dB of the standard.
 
 ### Doppler
 
@@ -90,7 +112,7 @@ The playback rate is multiplied by `(c − v_listener · n) / (c − v_source ·
 
 The model was chosen over a measured set for three reasons. It needs no data file, so nothing new ships and no licence notice is required. It is a handful of multiplications per sample, so 32 voices stay cheap and the arithmetic is the same on every target. And it has no measurement grid, so a moving source never crosses between measured directions. A measured set gives better elevation and front-back cues for a listener whose ears resemble the measured ones. Left-right position, which carries most of localisation, is equally well served by the model.
 
-The tests in `crates/world/src/audio/acoustics/tests.rs` hold the model to these cues:
+Tests of the model measured these cues:
 
 | Cue | Measured in the test |
 | --- | --- |
@@ -140,9 +162,7 @@ Each tick the rays are shared out under `budget`. A voice that has just started 
 
 In a release build on an Apple M-series laptop, measuring 32 voices behind a wall for 60 ticks under a budget of 40 rays took 1.1 ms in total, and mixing that second of 32 binaural voices took 64 ms.
 
-For your own tools, `world::audio::Probe` does the same from Rust: `Probe::new(&bank, &request)`, `probe.tick(sample, eye, &physics, &terrain)` once per tick, then `probe.finish(&mut request)`. `world::audio::Tracer` measures one path.
-
-A host that learns of each voice as it starts uses `Probe::live(&bank)` instead: `track` a trigger under a name, `moved` and `halt` it, `tick` as above and `drain` the rows after each tick. `observe` takes a game's sound packet and does the right one of the three. The browser player does this, as the next section describes.
+A host that learns of each voice as it starts uses `LiveProbe` in [probe_live.blood](../packages/sound/src/probe_live.blood) instead: `LiveProbe.new(bank)`, then `probe.measure(bank, game, tick, listener, events)` after each tick. It takes the game's sound packets, follows the voices that they start, move and stop, and returns the rows. `WorldHearing` in [live_cues.blood](../packages/sound/src/live_cues.blood) does this for the native player. The browser player does the same in its worker, as [Live occlusion](#live-occlusion) describes.
 
 ## Zones and portals
 
@@ -169,7 +189,7 @@ Sounds without a position, and every sound when `spatial` is absent, still feed 
 
 ## Measured example
 
-`crates/world/src/audio/acoustics/scene_tests.rs` builds the scene at the top of this page with physics colliders and measures the mix. The listener stands in the hall facing the dividing wall. Levels are RMS in dB relative to full scale for the same one-second noise source. Right minus left is the level difference between the ears.
+A test built the scene at the top of this page with physics colliders and measured the mix. The listener stands in the hall facing the dividing wall. Levels are RMS in dB relative to full scale for the same one-second noise source. Right minus left is the level difference between the ears.
 
 | Case | Level | 150–400 Hz | 4–8 kHz | Right − left |
 | --- | --- | --- | --- | --- |
@@ -183,15 +203,13 @@ Sounds without a position, and every sound when `spatial` is absent, still feed 
 
 The source behind the wall is heard from the doorway on the right, 7.7 dB below the source in view and 7.6 dB duller in the 4–8 kHz band than in the low band. Without the portal only the masonry's 8 % remains, dead ahead and 38 dB down. A clap behind the wall leaves the vault's long tail in the hall at −41.9 dB between 0.3 and 1 s, 8.2 dB louder in the right ear. Between 0.1–0.3 s and 0.5–1 s that tail falls 10.7 dB. A clap in the hall's own short room falls 50.8 dB over the same span.
 
-Run it with `cargo test --locked -p world --features compiler --lib audio::acoustics -- --nocapture`.
-
 ## Reports
 
 Each voice of a spatial mix reports `spatial`: `panning`, the starting `azimuth` and `elevation` in degrees, `distance`, `attenuation`, the lowest direct `transmission`, the loudest bent path `routed` and the lowest and highest Doppler `rate`.
 
 ## Live play in the browser
 
-With a `spatial` block the browser player renders every positional graph sound in its audio worklet, with the same Rust code as the offline mixer. That holds for continuous graphs and for finite clips: a trigger with `at` no longer uses the browser's stereo panner. A sound with no position, and every sound of a bank with no `spatial` block, plays exactly as before.
+With a `spatial` block the browser player renders every positional graph sound in its audio worklet, with the same code as the offline mixer. That holds for continuous graphs and for finite clips: a trigger with `at` no longer uses the browser's stereo panner. A sound with no position, and every sound of a bank with no `spatial` block, plays exactly as before.
 
 A positional clip starts a one-shot voice in the stream. It reads the clip the bank baked, at the trigger's pitch times the Doppler ratio, and ends when the clip does. While neither the source nor the listener moves it is the offline mix sample for sample. Once either moves, the clip is read through a resampler that reserves headroom for the source's own speed and a listener at up to 60 m/s. A faster listener is clamped to that. One-shots and continuous voices share the stream's `graphMix.voices` and its processing budget. A one-shot costs 2 units.
 
@@ -242,7 +260,7 @@ The stream returns ten stereo lanes under `spatial`: the five buses, then the fi
 
 The film mix runs the same page code offline, so under `spatial` it also renders positional clips and footfalls in the stream, with the camera keys as the listener. For a still camera the result equals `audio.render` of the same events sample for sample, zone reverb included, and two renders are identical. `tests/e2e/film_audio.py` checks clips of both players against `audio.render`. On a tracking shot the two are not sample-identical: the stream glides the listener between camera keys and reads a clip through its Doppler resampler while anything moves. How far they differ there has not been measured.
 
-Film measures occlusion as well. While it builds the mix input, the film clock replays the take a second time and runs `Probe::live` along the cut. Each listener window, the frames heard from one shot, is measured every 800 film samples from that frame's camera eye against the colliders of the source tick the shot shows at that moment. A clip that rings across a cut is measured again in the next shot, against that shot's tick. When a later shot cuts back in the take and repeats a sound, the repeat is a clip of its own, measured in that shot. Each window spends at most `occlusion.budget` rays per 800 film samples. The replay only reads the world and must end on the take's recorded digest.
+Film measures occlusion as well. While it builds the mix input, the film clock replays the take a second time and runs `LiveProbe` along the cut. Each listener window, the frames heard from one shot, is measured every 800 film samples from that frame's camera eye against the colliders of the source tick the shot shows at that moment. A clip that rings across a cut is measured again in the next shot, against that shot's tick. When a later shot cuts back in the take and repeats a sound, the repeat is a clip of its own, measured in that shot. Each window spends at most `occlusion.budget` rays per 800 film samples. The replay only reads the world and must end on the take's recorded digest.
 
 Every graph sound that starts with `at` is named in its event's `voice`, `film.v0`, `film.v1` and so on in mix order, and the stream plays it under that name. The input's `acoustics` holds the rows on the film clock:
 
@@ -260,9 +278,9 @@ A shot whose source time runs backwards cannot be served by one forward replay. 
 
 | Path | Spatial rendering |
 | --- | --- |
-| `audio.render`, `SoundBank.mix` and `world::audio::render` | Complete, for finite and continuous sounds. Occlusion is measured during the replay of a run. |
-| Graph sounds in the browser, live | Finite clips with `at` and continuous graphs are rendered by the same Rust code in the audio worklet: head model, distance, air, Doppler, portals and zone reverb. Occlusion is measured each simulation step. |
-| Graph sounds in a network session | The same as live play, in both deterministic lockstep and server-projected (`mode: "projected"`) rooms. Each peer compiles the player WebAssembly module once for the Rust `AudioWorklet` and measures live raycast occlusion against its own game, as described under [Live occlusion](#live-occlusion). A page that is not a secure origin, such as a LAN address over plain HTTP, has no audio worklet, so the last row applies. |
+| `audio.render` and `SoundBank.mix` | Complete, for finite and continuous sounds. Occlusion is measured during the replay of a run. |
+| Graph sounds in the browser, live | Finite clips with `at` and continuous graphs are rendered by the same code in the audio worklet: head model, distance, air, Doppler, portals and zone reverb. Occlusion is measured each simulation step. |
+| Graph sounds in a network session | The same as live play, in both deterministic lockstep and server-projected (`mode: "projected"`) rooms. Each peer compiles the player WebAssembly module once for the `AudioWorklet` and measures live raycast occlusion against its own game, as described under [Live occlusion](#live-occlusion). A page that is not a secure origin, such as a LAN address over plain HTTP, has no audio worklet, so the last row applies. |
 | Graph sounds in film | The same renderer, offline. Occlusion is measured shot by shot from a second replay of the take, except during reverse shots. |
 | WAV-file and preset cues, and sounds that follow a sound cursor | Unchanged. They use the browser's stereo panner and the legacy `range` curve. |
 | Any sound when the audio worklet is unavailable | Positional clips fall back to the stereo panner. Continuous graphs are silent, as before. |
@@ -271,8 +289,8 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 
 ## Checks
 
-- `cargo test --locked -p world --features compiler --lib audio::acoustics` runs the model tests, the determinism checks and the measured scene. Add `-- --nocapture` for the tables.
-- `node tests/e2e/spatial-audio-wasm.mjs target/client` mixes `tests/fixtures/spatial-audio.json` in the built Wasm player. A native unit test mixes the same file. Both must reach the digests stored in it: a two-second mix with Doppler, both panning modes, portals, zone reverb and obstruction rows, its effects stem, and a continuous stream rendered in packets as the audio worklet does.
+- `./scripts/with-env venom test --release packages/sound/src/probe_tests.blood` checks the rays: direct, through a portal, around an edge and against the terrain.
+- `node tests/e2e/spatial-audio-wasm.mjs target/client` mixes `tests/fixtures/spatial-audio.json` in the built Wasm player. `packages/sound/src/bank_parity_tests.blood` mixes the same file natively. Both must reach the digests stored in it: a two-second mix with Doppler, both panning modes, portals, zone reverb and obstruction rows, its effects stem, and a continuous stream rendered in packets as the audio worklet does.
 - Checks that have since been removed exported a game with a boxed-in source and compared `audio.render`, the browser's worklet at 48 kHz and 44.1 kHz, a room of the network package, and film masters. On the reference machine the boxed clip arrived 27 dB down, a source to the right was 15 dB louder in the right ear, and the film mix equalled the Rust mixer.
 
 ## Limits

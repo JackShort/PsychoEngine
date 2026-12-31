@@ -2,20 +2,19 @@
 
 A spot light can take its distribution from a photometric file or project an image. Import an IESNA LM-63 `.ies` file, or a PNG or JPEG gobo, as a `profile` asset. Then name it in the light's `profile`:
 
-```js
-await call("asset.import", {
-  base:ctx.revision, id:"batwing", path:"assets/source/batwing.ies",
-  author:ctx.input.author, license:ctx.input.license, distribute:true,
-  settings:{kind:"profile"}, requestKey:"batwing"
-})
-entity("downlight", [0, 4.5, 0], {Light: {
-  shadow: "map", color: "#ffffff", lumens: 1826, radius: 12,
-  spot: {direction: [0, -1, 0], inner: 66, outer: 75},
-  profile: {asset: "batwing", roll: 30}
-}})
+```sh
+pe --session "$SID" asset.import --base "$REV" --id batwing --path assets/source/batwing.ies \
+  --author "Studio" --license "CC0-1.0" --distribute true --settings '{"kind":"profile"}' --key batwing
+pe --session "$SID" scene.patch --base "$REV" --key downlight --ops '[
+  {"op":"create","id":"downlight","at":[0,4.5,0],"components":{"Light":{
+    "shadow":"map","color":"#ffffff","lumens":1826,"radius":12,
+    "spot":{"direction":[0,-1,0],"inner":66,"outer":75},
+    "profile":{"asset":"batwing","roll":30}}}}]'
 ```
 
-The [complete project](../tests/fixtures/light-profile.psy) places an asymmetric batwing twice and a gobo once. Its assets are in `tests/fixtures/light-profile.assets`.
+`REV` is the `revision` of `session.attach`, and later the `revision` that the edit before returned.
+
+The [complete project](../tests/fixtures/light-profile.venom) places an asymmetric batwing twice and a gobo once. Its assets are in `tests/fixtures/light-profile.assets`.
 
 ## The frame
 
@@ -70,19 +69,17 @@ A build carries each profile's map in `world.json`: about 22 KB for a grey profi
 ## Verification
 
 ```bash
-cargo test --locked -p world light_profile
-cargo test --locked -p art profiles_pack
-cargo test --locked -p render quality
-python3 scripts/author.py tests/fixtures/light-profile.psy --out target/light-profile --browser
+./scripts/with-env venom test --release packages/render/src/profile_needs_tests.blood
+./scripts/with-env venom test --release packages/render/src/lamp_light_tests.blood
+python3 scripts/author.py tests/fixtures/light-profile.venom --out target/light-profile --browser
 node tests/e2e/light-profile.mjs target/light-profile
 ```
 
-The Rust tests cover:
+The Venom tests cover:
 
 - **Parsing:** the reader unfolds a quadrant-symmetric file and skips an included tilt table.
 - **Rasters:** every texel of the photometric map matches the file at its centre, and the stored solid angle and flux match the file's. A projected image averages into its square.
-- **Validation:** a profile on a light that is not a spot, an asset that is not a profile, a missing asset and a roll past ±360° each raise one `light.profile` issue.
-- **Packing:** the lamp record keeps the plain spot's power and unpacks the layer, the mapping and the turned frame.
+- **Limits:** when a scene names too many profiles, those of the brightest lamps stay.
 
 The browser fixture reads the floor under each spot with profiles on and off. The ratio of the two cancels distance, cosine, cone and floor, and leaves the profile's value towards that point. Divided by the ratio straight below, it must follow the `.ies` file, which the fixture reads itself, at 73 points out to 60° from the beam. It must hold within 5 percent (8 percent in the compact profile) wherever the file sends at least a quarter of its on-axis intensity. Measured, in standard and compact:
 

@@ -167,18 +167,14 @@ It takes no extra material slot. It streams like any high packet, follows `loadE
 
 A self-contained GLB can provide one surface without importing a second actor. Use the zero-based material index reported by the importer. Choose an exact member with `settings.file` when a ZIP contains several GLBs. An explicit file pins the selection across recooks. An individual GLB needs no member path. `settings.maps` and `settings.material` select different source layouts and cannot be combined.
 
-```js
-const {digest, id, slot, material, flags, file, apply} = ctx.input
-const request = {
-  base: ctx.revision, kind: "surface", id, digest, slot,
-  settings: {material, flags, textureEdge: 1024, ...(file ? {file} : {})}
-}
-const preview = await call("fab.import", {
-  ...request, dryRun: true, requestKey: ctx.task + "/surface-preview"
-})
-if (!apply) return preview.details.asset.settings
-return await call("fab.import", {...request, requestKey: ctx.task + "/surface-commit"})
+```sh
+pe --session "$SID" fab.import --base "$REV" --kind surface --id "$ID" --digest "$DIGEST" --slot "$SLOT" \
+  --settings '{"material":2,"textureEdge":1024}' --dry-run true --key surface-preview
+pe --session "$SID" fab.import --base "$REV" --kind surface --id "$ID" --digest "$DIGEST" --slot "$SLOT" \
+  --settings '{"material":2,"textureEdge":1024}' --key surface-commit
 ```
+
+The first command only shows the result, in `details.asset.settings`. The second one imports it. `REV` is the `revision` of `session.attach`. `settings` also takes `flags` and `file`.
 
 Use the original authorized digest. Retain any explicit flags when specifying a fixed slot. Inspect `file`, `material`, `levels` and, when a color texture is present, `sourceSize` in the preview. A material can have source images of several sizes. The requested edge is a ceiling. For a local file, `asset.import` accepts `settings.kind: "surface"` with the same material selector. A GLB actor import can use `settings.textureEdge` for all of its selected materials.
 
@@ -233,10 +229,9 @@ A six-run alternating test of a 2K pair in Chromium at 640 × 360 measured a med
 ### Regression tests
 
 ```sh
-cargo test -p art material::detail
-cargo test -p engine texture_detail
-cargo test -p render --lib materials::retain
-cargo test -p render --test material_detail
+./scripts/with-env venom test --release packages/art/src/worker_detail_tests.blood
+./scripts/with-env venom test --release packages/engine/src/build_textures.blood
+./scripts/with-env venom test --release packages/render/src/texture_tests.blood
 ```
 
-The tests check slot layouts and byte caps, source resolution overrides, unchanged fallback tiles, masked mip preparation, transfer compatibility and sampled texture counts. The authorized glen sources and rendered captures stay outside the source tree.
+The tests check the mip layout and the size of a packet, that a build counts each distinct detail map once, and that the maps before stay until the last copy of an upload. The authorized glen sources and rendered captures stay outside the source tree.

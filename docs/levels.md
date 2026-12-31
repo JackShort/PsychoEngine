@@ -1,6 +1,6 @@
 # Scripted levels
 
-Use `level.configure` to partition a scripted game's scene into independent levels. A transition replaces gameplay, navigation, rigid bodies, actor bindings and scenery at one fixed tick. The outgoing level keeps running during prefetch. Psychoscript decides how to unlock a destination, which values to transfer and when to restart.
+Use `level.configure` to partition a scripted game's scene into independent levels. A transition replaces gameplay, navigation, rigid bodies, actor bindings and scenery at one fixed tick. The outgoing level keeps running during prefetch. The game script decides how to unlock a destination, which values to transfer and when to restart.
 
 For integer cell coordinates, directional prefetch, rebasing and mission progress while unloaded, see [World cells and distant activity](cells.md). To keep a bridge deck or barrier collidable through a handoff, see [Physical crossings between world cells](cell-collision.md).
 
@@ -36,26 +36,57 @@ In a blank project send these `scene.patch` operations together with a `script.s
 ]
 ```
 
-```js
-function step(f) {
-  const here = f.level.id
-  const pass = f.state.pass || (here === "shore" && !!f.pressed.collect)
-  const result = {
-    state:{...f.state, pass},
-    ui:{room:here, pass, gate:f.level.refs.gate.status}
-  }
-  if (f.level.pending) return result
-  if (f.pressed.restartRoom) result.level = {to:here}
-  else if ((pass || here === "vault") && f.pressed.travel) {
-    result.level = {
-      to:here === "shore" ? "vault" : "shore",
-      carry:{entities:["hero"], state:["pass"]},
-      place:{hero:{translation:[1,1.4,4],stop:true}}
+```venom
+@derive(std.Json)
+pub struct State { pub pass: bool = false }
+
+@derive(std.Json)
+struct Reference { status: str }
+
+@derive(std.Json)
+struct Refs { gate: Reference }
+
+@derive(std.Json)
+struct Pending { to: str }
+
+@derive(std.Json)
+struct Level { id: str, pending: Option<Pending> = .None, refs: Refs }
+
+@derive(std.Json)
+struct Hud { room: str, pass: bool, gate: str }
+
+@derive(std.Json)
+struct Restart { to: str }
+
+@derive(std.Json)
+struct Carry { entities: Vec<str>, state: Vec<str> }
+
+@derive(std.Json)
+struct Spot { translation: [f32; 3], stop: bool }
+
+@derive(std.Json)
+struct Place { hero: Spot }
+
+@derive(std.Json)
+struct Travel { to: str, carry: Carry, place: Place }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let .Some(level) = f.level<Level>() else { return }
+    let here = level.id
+    let shore = here == "shore"
+    if shore && f.pressed("collect") { s.pass = true }
+    f.ui(Hud { room: here.clone(), pass: s.pass, gate: level.refs.gate.status.clone() })
+    if level.pending is .Some(_) { return }
+    if f.pressed("restartRoom") {
+        f.level_to(Restart { to: here })
+    } else if (s.pass || !shore) && f.pressed("travel") {
+        f.level_to(Travel {
+            to: if shore { "vault" } else { "shore" }
+            carry: Carry { entities: ["hero"], state: ["pass"] }
+            place: Place { hero: Spot { translation: [1.0f32, 1.4f32, 4.0f32], stop: true } }
+        })
     }
-  }
-  return result
 }
-return {step}
 ```
 
 In a headless run send `collect:1` on tick 1 and `travel:1` on tick 2. The request becomes pending at tick 2. Tick 5 is the first tick of the vault. Both `play.inspect` and `run.inspect` expose the active level. Check `level.refs.key.status` for `unloaded`, `level.refs.gate.status` for `loaded` and `state.pass` for the transferred value.
@@ -70,15 +101,15 @@ In a headless run send `collect:1` on tick 1 and `travel:1` on tick 2. The reque
 
 ## Runtime contract
 
-The frame includes `f.level.id`, `serial`, `entered`, `pending`, `last` and `refs`. On the initial level, `serial` is 1 and `entered` is 0. A request chooses `to` and may set `leadTicks` from 1 to 600. The default is two ticks. The first destination tick is `requested + leadTicks`. Send one request per passage. Return `{level:{cancel:true}}` before activation to withdraw it. An optional positive `cancelInput` axis also cancels on the boundary itself. It is recorded as normal player input.
+`f.level<T>()` reads the current level into a type of the script, with the fields `id`, `serial`, `entered`, `pending`, `last` and `refs` that it names. On the initial level, `serial` is 1 and `entered` is 0. A request chooses `to` and may set `leadTicks` from 1 to 600. The default is two ticks. The first destination tick is `requested + leadTicks`. The world script makes the request with `f.level_to(request)`. Send one request per passage. Send a request with `cancel: true` before activation to withdraw it. An optional positive `cancelInput` axis also cancels on the boundary itself. It is recorded as normal player input.
 
 Use the current ID to restart a level. By default it receives fresh actors and opening state. A request may transfer up to 128 active shared actor IDs in `carry.entities` and 128 top-level fields in `carry.state`. The engine samples their values at the end of the last source tick. Optional `place` entries give carried actors a new world-space `translation`, XYZW `rotation` or `stop:true` to clear linear and angular velocity. Placing an uncarried actor fails.
 
 Carried actors preserve pose, animation, active physical motion, SDK components, generations, binding state, private random streams, owned timers and still-valid NPC facts. Contacts, support surfaces, pending sounds, query results and uncarried actor data are discarded. Pending SDK messages survive only between two carried owners. Set `carry.camera`, `carry.weather`, `carry.worldTimers` or `carry.worldStreams` to preserve those world-level values. Held controls and the simulation clock continue across the boundary.
 
-The `references` list tracks up to 128 entity IDs, including unloaded ones. Each `f.level.refs[id]` has `id`, owning `level` or null for shared roots, `status` and an optional typed `handle`. Static decor has no actor handle. A pooled actor can be `inactive`. Handles survive transfer. A recreated actor gets a fresh generation, so an old reference stays stale after a return visit. SDK bindings can read `c.level` with `read:["Level"]` and request a transfer using `c.request("travel",{type:"transition",value:{to:"vault"}})` with `write:["Level"]`. Multiple requests in one tick conflict.
+The `references` list tracks up to 128 entity IDs, including unloaded ones. Each entry of `refs` has `id`, owning `level` or null for shared roots, `status` and an optional typed `handle`. Static decor has no actor handle. A pooled actor can be `inactive`. Handles survive transfer. A recreated actor gets a fresh generation, so an old reference stays stale after a return visit. Behaviors can read `f.level<T>()` with `read:["Level"]` and request a transfer using `f.request("travel", …)` with the value `{"type":"transition","value":{"to":"vault"}}` and `write:["Level"]`. Multiple requests in one tick conflict.
 
-The engine emits `level.requested`, `level.unloaded`, `level.loaded`, `level.cancelled` or `level.failed`. Failed destination initialization and transfer checks keep the entire outgoing world available. `f.level.last` gives the source, destination, tick, status and optional reason. A gameplay script exception stops the tick before publication and leaves the previous committed clock, poses and navigation intact.
+The engine emits `level.requested`, `level.unloaded`, `level.loaded`, `level.cancelled` or `level.failed`. Failed destination initialization and transfer checks keep the entire outgoing world available. `last` gives the source, destination, tick, status and optional reason. A gameplay script exception stops the tick before publication and leaves the previous committed clock, poses and navigation intact.
 
 ## Loading, cancellation and recovery
 
@@ -86,7 +117,7 @@ A request at tick `t` commits on `t + leadTicks`. The default lead is two ticks.
 
 The static export contains a small `levels.json` index. Scene descriptions, validated plugin bytes, input rules and other replay dependencies stay in `world.json` and `orders.venom`. Each level has a separate foundation mesh, material set, optional sky and detail pages. Only the opening level contributes those resources to startup transfer. The browser validates lengths and SHA-256 hashes before staging WebGPU resources. A successful swap drops the old gameplay and navigation, frees outgoing GPU resources and discards obsolete page responses. Checkpoints still keep the state needed for bounded backward seeks.
 
-If a required file is late, the player continues displaying the old world at the tick before activation. The simulation accumulates no missed ticks. File attempts time out after ten seconds and retry with delays capped at eight seconds. The same holds for up to a minute while pipelines that the new level opens with are still compiling. That can happen soon after the game starts, and for the first level with simulated cloth or hair, because every surface pipeline is then compiled again. The player begins as soon as the level's scenery file has arrived. The first level with 1K or 2K maps or with streamed tiles does not wait: it draws from its 512 maps until those pipelines are ready. A failed fetch or GPU allocation never selects another quest branch. A positive `cancelInput` at the boundary cancels the transition even while waiting. The input appears in the replay like any other action. Before that boundary a script can return `{level:{cancel:true}}`. Set a cancel binding on games that need an escape from prolonged outages.
+If a required file is late, the player continues displaying the old world at the tick before activation. The simulation accumulates no missed ticks. File attempts time out after ten seconds and retry with delays capped at eight seconds. The same holds for up to a minute while pipelines that the new level opens with are still compiling. That can happen soon after the game starts, and for the first level with simulated cloth or hair, because every surface pipeline is then compiled again. The player begins as soon as the level's scenery file has arrived. The first level with 1K or 2K maps or with streamed tiles does not wait: it draws from its 512 maps until those pipelines are ready. A failed fetch or GPU allocation never selects another quest branch. A positive `cancelInput` at the boundary cancels the transition even while waiting. The input appears in the replay like any other action. Before that boundary a script can cancel the request. Set a cancel binding on games that need an escape from prolonged outages.
 
 Portable interfaces can display `v.game.level.id`, `v.game.level.pending` and `v.game.level.last`. Named camera commands use the resident level's lenses. Save restore and seek prepare a private recorder cursor, then replace the old view after the required resources arrive. A corrupt save or failed restore keeps the outgoing recorder, presentation and camera. Use `inspect().persistence.error` to check why a saved game failed to load. The next restore request clears that error. Background stream retries instead appear in `inspect().errors` and the `retrying` event. Replay starts at tick zero and stops at the saved horizon.
 
@@ -104,12 +135,10 @@ With enough graphics memory, a compatible discrete GPU can keep the current stag
 
 ## Streamed worlds
 
-A cell grid with `cells.stream` turns the catalogue into one continuous world. Cells near the focus load and release by distance in a single runtime, and travel needs no transition. `f.level.id` stays the cell the region opened at. `f.level.stream` reports the frame origin, the focus cell, live, pending and released cells with reasons, parked actors and counts of rebases. `level:{to}` accepts any named or implicit cell (`c{x}_{y}_{z}`) and opens a fresh region there. References to cell-owned actors read `loaded` while their actor is present. `cells.stream.stamps` accepts both flat and nested [Scene Graph prefabs](scene-graph.md) and composes static child colliders automatically into per-cell streamed navmesh tiles. See [streamed worlds](streaming.md).
+A cell grid with `cells.stream` turns the catalogue into one continuous world. Cells near the focus load and release by distance in a single runtime, and travel needs no transition. The `id` of the level stays the cell the region opened at. Its `stream` reports the frame origin, the focus cell, live, pending and released cells with reasons, parked actors and counts of rebases. A request accepts any named or implicit cell in `to` (`c{x}_{y}_{z}`) and opens a fresh region there. References to cell-owned actors read `loaded` while their actor is present. `cells.stream.stamps` accepts both flat and nested [Scene Graph prefabs](scene-graph.md) and composes static child colliders automatically into per-cell streamed navmesh tiles. See [streamed worlds](streaming.md).
 
 The browser keeps the verified scenery, foundation, base materials and sky for the current streamed world. Selecting another region with the same shell, including returning to the initial region, prepares the destination from those bytes. It commits on the recorded tick and requests the new cells. The renderer keeps the models, textures and sky it has loaded, in both players, and renews only what depends on the place: lamps, shadows, fog, clouds, particles and bounce light. The level report counts decoded package bytes even when `reused` is true and `fetchMs` is zero. Distinct package folders still fetch their own content. Reloading the page starts a new worker.
 
 ## Verification
 
-Run `cargo test -p world --features compiler --lib levels` and `node tests/unit/levels.test.mjs`. The Rust tests exercise inactive actors, carry rules, failed first ticks, stable references, timers, NPC memories, save/seek, branching and SDK reload. The worker tests exercise timeout, late responses, allocation rejection and rollback.
-
-`crossing.rs` in `plugins/navigation/src/walk/tests` crosses while a navigation search is still pending.
+Run `./scripts/with-env venom test --release packages/world/src/cell_clocks_tests.blood packages/world/src/level_plan_tests.blood packages/world/src/world_tick_tests.blood` and `node tests/unit/levels.test.mjs`. The first ones exercise which level owns an entity, carried actors and cameras, explicit placement, timers, cancellation and replay. The worker tests exercise timeout, late responses, allocation rejection and rollback.

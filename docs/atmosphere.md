@@ -4,22 +4,18 @@ An empty project renders a physical sky without downloaded assets or extensions.
 
 ## Inspect a sky before a build
 
-Use `sky.inspect` through CLI, MCP or Psychoscript. This example previews a low sun in a blank project. It keeps existing weather and volume controls. Remove `environment.sky` to switch a project from [panorama or constant lighting](environment.md) to the integrated background.
+Use `sky.inspect` through CLI, MCP or a Venom script. This example previews a low sun in a blank project. `game.set` replaces the whole `environment`, so read the present one with `project.inspect` first and keep the weather and volume controls that you need. Remove `environment.sky` to switch a project from [panorama or constant lighting](environment.md) to the integrated background.
 
-```js
-const {game} = await call("project.inspect",{revision:ctx.revision})
-const air = game.environment.atmosphere || {}
-const optics = air.optics || {}
-const value = {...game.environment, sun:[.26,.115,-1], fog:.6,
-  atmosphere:{...air,optics:{...optics,aerosolDepth:.082,moonLux:.25}}}
-const edit = await call("scene.patch",{
-  base:ctx.revision,ops:[{op:"game.set",field:"environment",value}],
-  requestKey:ctx.task+"/light"
-})
-return await call("sky.inspect",{
-  revision:edit.revision,profile:"compact",eye:[0,2.7,8],seconds:0,
-  directions:[[0,1,0],[.26,.115,-1],[.26,0,-1],[-.26,0,1]]
-})
+```sh
+pe --session "$SID" project.inspect
+pe --session "$SID" scene.patch --base "$REV" --key low-sun-1 --ops '[
+  {"op":"game.set","field":"environment","value":{
+    "sun":[0.26,0.115,-1],"fog":0.6,
+    "atmosphere":{"optics":{"aerosolDepth":0.082,"moonLux":0.25}}
+  }}
+]'
+pe --session "$SID" sky.inspect --profile compact --eye '[0,2.7,8]' --seconds 0 \
+  --directions '[[0,1,0],[0.26,0.115,-1],[0.26,0,-1],[-0.26,0,1]]'
 ```
 
 The default profile is `standard`. Pass `compact` or `offline` for another integration budget. The default eye is [0, 1.7, 0] m at zero seconds. An optional `level` selects another world. Supply 1–128 nonzero directions. Omitting `directions` samples six axes. The returned `optics` includes all resolved defaults.
@@ -65,28 +61,27 @@ The baseline `fog` scalar multiplies 0.0015 m⁻¹ near the ground and a uniform
 
 Set `environment.clouds` to a scalar `0–1` coverage (backward-compatible shorthand) or author a declarative cloud object on `environment.clouds` (normalized into `environment.atmosphere.clouds`) or `environment.atmosphere.clouds` directly. Clear-sky scenes (`coverage = 0`, `cirrus = 0`) and authored panorama/constant skies (unless `enabled: true` is set explicitly) stay on a zero-cost dormant fast path with no LUT allocation, no shadow bake and no raymarch dispatches.
 
-```js
-const value = {
-  ...game.environment,
-  clouds: {
-    baseAltitude: 1200,
-    thickness: 2200,
-    planetRadius: 6371000,
-    coverage: 0.68,
-    cloudType: 0.62,
-    density: 1.1,
-    detail: 0.72,
-    erosion: 0.48,
-    curl: 0.42,
-    anvil: 0.35,
-    cirrus: 0.35,
-    cirrusAltitude: 9200,
-    multiScatter: 0.72,
-    silverLining: 0.58,
-    wind: [18, 6],
-    evolution: 0.25,
-    seed: 42,
-    shadows: { strength: 0.85, reach: 2400 }
+```json
+{
+  "clouds": {
+    "baseAltitude": 1200,
+    "thickness": 2200,
+    "planetRadius": 6371000,
+    "coverage": 0.68,
+    "cloudType": 0.62,
+    "density": 1.1,
+    "detail": 0.72,
+    "erosion": 0.48,
+    "curl": 0.42,
+    "anvil": 0.35,
+    "cirrus": 0.35,
+    "cirrusAltitude": 9200,
+    "multiScatter": 0.72,
+    "silverLining": 0.58,
+    "wind": [18, 6],
+    "evolution": 0.25,
+    "seed": 42,
+    "shadows": { "strength": 0.85, "reach": 2400 }
   }
 }
 ```
@@ -127,12 +122,27 @@ On first activation, the renderer bakes deterministic tileable GPU textures dire
 
 ## Read live weather and visibility
 
-Enable `play.sdk.version = 1`. Call `f.scene` from `step` or `c.scene` inside a behavior with Transform read access. The query uses the current tick's medium positions.
+Call `f.scene` from `step`, or from a behavior with Transform read access. The query uses the current tick's medium positions.
 
-```js
-const air = f.scene({type:"atmosphere",point:[0,2.7,8],to:[0,.8,-18]})
-const mist = air.transmittance < .38
-return {state:{mist,wind:air.sample.wind,primary:air.primary}}
+```venom
+@derive(std.Json)
+pub struct State { pub mist: bool = false, pub wind: f32 = 0.0f32, pub primary: str = "" }
+
+@derive(std.Json)
+struct Sight { type: str, point: [f32; 3], to: [f32; 3] }
+@derive(std.Json)
+struct Weather { wind: f32 }
+@derive(std.Json)
+struct Air { transmittance: f32, primary: str, sample: Weather }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let sight = Sight { type: "atmosphere", point: [0.0f32, 2.7f32, 8.0f32], to: [0.0f32, 0.8f32, -18.0f32] }
+    if f.scene<Sight, Air>(sight) is .Some(air) {
+        s.mist = air.transmittance < 0.38f32
+        s.wind = air.sample.wind
+        s.primary = air.primary.clone()
+    }
+}
 ```
 
 The optional `to` defaults to `point`. Scene queries share the 64-item SDK tick budget. For committed observations call `play.inspect` with up to 64 `sightLines` entries containing `from` and `to`. Inspect `air.optics` for the gameplay camera and `air.lines` for individual paths. The `weather` field returns the scripted controls, and `sample` holds their wind, clouds, rain and snow. Read `clearDepth` and `clearTransmittance` for free air, and `transmittance` for the complete medium including 12 density samples per intersected volume. These rays exclude solid geometry. Combine them with a raycast where appropriate. Enabling `atmosphere.sight` applies the same atmospheric test to NPC perception.
@@ -161,12 +171,9 @@ Use `view.diagnose` to read `airVisibility` on the same visible surfaces as `sha
 
 When a project owns a 2:1 panorama at least 4096 pixels wide and 2048 high, `fab.import` can retain a finer background. Keep the original entry, exposure and explicit ZIP member when renewing an existing binding. Use the digest of the download already accepted for this project.
 
-```js
-const {digest, file, id} = ctx.input
-return await call("fab.import", {
-  base: ctx.revision, id, digest, kind: "sky",
-  settings: {file, backgroundWidth: 4096}, requestKey: ctx.task + "/background"
-})
+```sh
+pe --session "$SID" fab.import --base "$REV" --id field-sky --digest "$DIGEST" --kind sky \
+  --settings '{"file":"field_4k.exr","backgroundWidth":4096}' --key field-sky-1
 ```
 
 Select the imported asset as the scene sky. Use `sky.inspect` to compare `packageSha256`, direction samples and `backgroundDetail` on the new revision. A 4096 image requires 32 MiB of additional GPU memory. The compressed packet also consumes transfer bytes. Omit `backgroundWidth` or use 2048 to keep the base image alone.

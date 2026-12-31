@@ -41,11 +41,11 @@ await player.ready
 
 ## Architecture boundary
 
-`embed.mjs` is a **thin web page container** for mounting an exported PsychoEngine game inside a website, landing page, or interactive showcase — it is **not** an external JavaScript gameplay engine. Keep authoritative simulation (fixed-step game rules, state, timers, inventory, quests, UI state, input handling, and audio triggers) inside Psychoscript (`game.play` and `ui/game.jsx`), and use `embed.mjs` only for page lifecycle, viewport sizing, quality selection, host-declared parameter/trigger bridges, and sequence playback.
+`embed.mjs` is a **thin web page container** for mounting an exported PsychoEngine game inside a website, landing page, or interactive showcase — it is **not** an external JavaScript gameplay engine. Keep authoritative simulation (fixed-step game rules, state, timers, inventory, quests, UI state, input handling, and audio triggers) inside the project (its Venom scripts and `ui/game.jsx`), and use `embed.mjs` only for page lifecycle, viewport sizing, quality selection, host-declared parameter/trigger bridges, and sequence playback.
 
-If you build gameplay simulation in host browser JavaScript outside `game.play`, you forfeit the engine's deterministic 60 Hz runtime and built-in subsystems:
+If you build gameplay simulation in host browser JavaScript outside the project, you forfeit the engine's deterministic 60 Hz runtime and built-in subsystems:
 
-- **Deterministic physics & scene queries** — rigid bodies, joints, capsule `moveAndSlide`, and synchronous `c.scene` rays/sweeps/overlaps ([physics](physics.md), [scene queries](scene-queries.md))
+- **Deterministic physics & scene queries** — rigid bodies, joints, capsule `moveAndSlide`, and synchronous `f.scene` rays/sweeps/overlaps ([physics](physics.md), [scene queries](scene-queries.md))
 - **3D navigation & crowd steering** — baked navmeshes, dynamic obstacles, jump/climb links, and cooperative avoidance ([navigation](navigation.md))
 - **Spatial audio & occlusion** — binaural HRTF, Doppler, air absorption, physics collider occlusion, diffraction, reverb zones, and portals ([spatial audio](spatial-audio.md))
 - **NPC perception & utility AI** — line-of-sight/hearing/proximity sensing, typed memory, declarative policies, and scored spots ([NPC](npc.md))
@@ -116,7 +116,7 @@ For a host that already owns a Wasm Game instance, `import {gameControls} from '
 
 The stock web player includes sequence playback. For a custom web player, include `cinema` in `--plugins` when building the export. Players built without it report that sequence playback is unavailable.
 
-Sequence parameter tracks appear in `sample.params`. Read this field to present an authored value at the current frame. Seeking and stepping leave the game's parameter state unchanged. The Venom player's `Game.params()` returns game values directly, while the Rust player also reports parameter metadata and trigger counts. A sample's `triggers` array reports sequence crossings on both players.
+Sequence parameter tracks appear in `sample.params`. Read this field to present an authored value at the current frame. Seeking and stepping leave the game's parameter state unchanged. `Game.params()` returns game values directly. A sample's `triggers` array reports sequence crossings.
 
 Pass one request object to `await player.sequence(request)`. Wasm owns the sequence clock, interpolation and event evaluation. The SDK translates requests to these methods.
 

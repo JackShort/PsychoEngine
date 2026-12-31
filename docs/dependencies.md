@@ -9,13 +9,10 @@ Use `build` to pin a revision and one delivery. Omit it to include all builds of
 
 Examples include `entity:hero`, `prefab:afterimage`, `pool:afterimage`, `component:Memory`, `event:retrace`, `behavior:rewind`, `script:rewind`, `plugin:score`, `asset:atlas`, `ui:image:sheet`, `sprite:marker`, `tiles:0`, `material:bands`, `pass:edges`, `audio:cues.gate`, `graph:bell` and `level:vault`. Content-addressed IDs include `source:HASH`, `blob:HASH`, `wasm:HASH` and `wgsl:HASH`. See the algorithm field on each node. Scoped chunk IDs use `chunk:BUILD/logical/name`. Inspect each level’s resolved folder with `level.inspect`.
 
-In an authoring Psychoscript program, preview a UI atlas replacement with this call.
+Preview a UI atlas replacement with this command. `rows` lists the files and `preview` holds the estimate.
 
-```js
-const change = await call("dependencies.impact", {
-  revision: ctx.revision, id: "asset:atlas", kind: "chunk"
-})
-return { files: change.rows, estimate: change.preview }
+```sh
+pe --session "$SID" dependencies.impact --id asset:atlas --kind chunk
 ```
 
 Static links describe declared inputs. They cannot infer arbitrary string lookups in gameplay programs. Audio links reflect the effective mixture of project and presentation data. Level membership is resolved through the same layout as streaming, including shared entities.

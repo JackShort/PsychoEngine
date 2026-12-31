@@ -27,11 +27,11 @@ For testing, `Renderer.connect` takes an optional trailing JSON argument. `{"tex
 
 ### Encoders
 
-The encoders are pure Rust in `crates/art/src/material/`, next to the existing BC7 encoder. They add no dependencies, and they are deterministic: the native build and the Wasm build produce identical blocks.
+The encoders are pure Venom in `packages/art/src/`, next to the BC7 encoder. They add no dependencies, and they are deterministic: the native build and the Wasm build produce identical blocks.
 
-- **ASTC 4×4 LDR** (`astc.rs`) uses one partition and a full 4×4 weight grid. Flat blocks become a void-extent block holding the exact colour. Opaque blocks use RGB direct endpoints with 4-bit weights. Correlated RGBA uses RGBA direct endpoints with 3-bit weights. Cutouts and masks, whose alpha moves independently of colour, use a second weight plane for alpha.
-- **ETC2 RGBA8** (`etc2.rs`) stores an EAC alpha word followed by an ETC2 colour word. For colour it tries the ETC1 individual and differential modes in both sub-block orientations, plus the ETC2 planar mode for smooth gradients. It never emits the T and H modes. For alpha it searches all 16 EAC modifier tables, and skips the search when alpha is flat.
-- `block.rs` holds the format choice, the byte accounting and the 4×4 block walk that all three encoders share.
+- **ASTC 4×4 LDR** (`astc.blood`) uses one partition and a full 4×4 weight grid. Flat blocks become a void-extent block holding the exact colour. Opaque blocks use RGB direct endpoints with 4-bit weights. Correlated RGBA uses RGBA direct endpoints with 3-bit weights. Cutouts and masks, whose alpha moves independently of colour, use a second weight plane for alpha.
+- **ETC2 RGBA8** (`etc2.blood` and `etc2_color.blood`) stores an EAC alpha word followed by an ETC2 colour word. For colour it tries the ETC1 individual and differential modes in both sub-block orientations, plus the ETC2 planar mode for smooth gradients. It never emits the T and H modes. For alpha it searches all 16 EAC modifier tables, and skips the search when alpha is flat.
+- `block.blood` holds the format choice, the byte accounting and the 4×4 block walk that all three encoders share.
 
 ### Quality on a GPU
 
@@ -210,8 +210,9 @@ The touch test ran on a copy of an earlier export of Periastron with this page h
 ## Test commands
 
 ```sh
-cargo test -p art --lib material::
+./scripts/with-env venom test --release packages/art/src/art_tests.blood
+./scripts/with-env venom test --release packages/art/src/etc2_tests.blood
+./scripts/with-env venom test --release packages/render/src/display_pacing_tests.blood
 scripts/with-env scripts/wasm.sh web
-cargo test -p render --lib tier::
 scripts/with-env node --test tests/unit/resolution.mjs tests/unit/embed.test.mjs tests/unit/support.test.mjs
 ```

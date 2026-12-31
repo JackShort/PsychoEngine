@@ -1,56 +1,59 @@
 # Project-specific engine revisions
 
-`engine fork` snapshots source, a single project, its imported assets and its package lock. The editable copy is independent of the original checkout, other projects and repository remotes. An operator can qualify a different algorithm for one project while preserving the upstream build and export for rollback.
+`pe fork` snapshots source, a single project, its imported assets and its package lock. The editable copy is independent of the original checkout, other projects and repository remotes. An operator can qualify a different algorithm for one project while preserving the upstream build and export for rollback.
 
-This operation compiles and runs trusted local source. Cargo is offline with a locked dependency graph, and the command never clones repositories, downloads archives or changes a remote. Build scripts have the operating system privileges of the calling account. The project copy is an isolation boundary for revisions and data, with no operating system sandbox. Only a direct local CLI can operate on a fork. Project files, agent sessions, daemons and registry metadata cannot silently choose executables.
+The command copies, hashes and compares files, and keeps receipts. It compiles and runs nothing, never clones repositories, downloads archives or changes a remote. You build and run the copies yourself, with the operating system privileges of your account. The project copy is an isolation boundary for revisions and data, with no operating system sandbox. Only a direct local CLI can operate on a fork. Project files, agent sessions, daemons and registry metadata cannot silently choose executables.
 
 ## Portable builds
 
-Use `scripts/build.sh` to produce the native release and WebGPU player. This requires Python 3. The builder remaps Rust source paths for the engine, package cache, toolchain and target directory. The macOS release also strips linker records on a copy before verification. The launcher sets `ENGINE_HOME` to the running installation. Direct invocations can set that variable for custom layouts. Standard `bin` and `target` layouts locate resources relative to the executable.
+Use `scripts/build.sh` to produce the native release and WebGPU player. This requires Python 3. The builder refuses a program that still holds a local path of the checkout, the compiler or the home folder. On macOS it also strips the program first. The launcher sets `ENGINE_HOME` to the running installation. Direct invocations can set that variable for custom layouts. Standard `bin` and `target` layouts locate resources relative to the executable.
 
-Fork toolchains with `sourcePaths:"remap1"` apply the same checks to the copied CLI and player before writing a revision receipt. The independent SDK packager checks the trace executable too. Existing revisions retain their original bytes. Verify the current machine's source-path check against any additional locally compiled package binary with `python3 -B scripts/release_env.py verify FILE`. This checks known build roots only. It does not audit authored strings, private user data or third-party distribution rights.
+`pe fork remap --path "$FORK" --verify-artifact FILE` looks for the same local paths, and those of the fork, in a program that you built there. Verify the current machine's source-path check against any additional locally compiled package binary with `python3 -B scripts/release_env.py verify FILE`. This checks known build roots only. It does not audit authored strings, private user data or third-party distribution rights.
 
 ## Trial workflow
 
 From a complete source checkout, build the engine, then create a small project with [custom graphics passes](graphics.md) or substitute an existing project that has regression routes. Choose a new directory outside the project, either under the engine's `target` or outside the engine tree. The workspace contains private asset copies if the source project does. On Windows the path of the workspace may have 150 characters, since the linker there opens no file whose path reaches 260. The path of the project has no such limit.
 
 ```sh
-python3 -B scripts/author.py tests/fixtures/graphics.psy --out "$PWD/target/trial-project"
+python3 -B scripts/author.py tests/fixtures/graphics.venom --out "$PWD/target/trial-project"
 export FORK="$PWD/target/trial-fork"
 export PROJECT="$PWD/target/trial-project/graphics"
-./engine fork init "$FORK" --project "$PROJECT"
-./engine fork status "$FORK"
+./pe fork init --path "$FORK" --project "$PROJECT"
+./pe fork status --path "$FORK"
 ```
 
-Read `baseline.source` and assign that complete SHA-256 to `SOURCE`. The first run compiles native and WebAssembly code under a workspace-specific target directory. It uses the locally cached Rust dependencies, wasm-bindgen and the WebGPU player build profile. It verifies the export and every native regression route.
+`$FORK/upstream` holds the untouched source, `$FORK/edit` the copy to change and `$FORK/project` the game. `--upstream DIR` takes the source from another checkout than the one of `pe`. `baseline.source` is the digest of the source and `candidate` that of `edit`.
 
-Cargo creates the workspace's `cache` directory on the first build. After all builds finish, tagged compiler intermediates can be reclaimed with `cargo clean --offline --target-dir "$FORK/cache"` from the source workspace. Only use that command on an existing, Cargo-tagged build directory for this fork. Keep the revision, source, project and verification folders. Older caches may lack Cargo's tag, so leave them in place if Cargo declines cleanup. Opening a fork after a cleanup revalidates its pinned sources and the next build repopulates the cache.
+Build the engine in `$FORK/edit` before you change anything there, export the game with it and run its regression routes. Then record this build. `--build` takes a name of your choice for it, such as the build ID of the export.
 
 ```sh
-./engine fork build "$FORK" --source upstream --expect "$SOURCE"
+(cd "$FORK/edit" && ./scripts/build.sh)
+./pe fork record-revision --path "$FORK" --build "$BUILD"
 ```
 
-Use the returned `id` for `UPSTREAM`, then take `proof` from the comparison if `eligible` is true. The first pin must match the untouched upstream. Run commands one at a time as each receipt supplies the next input.
+Use the returned `id` for `UPSTREAM`. The first pin must match the untouched upstream, so it is compared to itself. Take `PROOF` from the `proof` of the answer.
 
 ```sh
-./engine fork compare "$FORK" --id "$UPSTREAM" --route clock --frames 96
-./engine fork pin "$FORK" --id "$UPSTREAM" --proof "$PROOF" --generation 0
-./engine fork run "$FORK" --expect "$UPSTREAM" --route clock
+./pe fork qualify --path "$FORK" --reference "$UPSTREAM" --candidate "$UPSTREAM"
+./pe fork pin --path "$FORK" --id "$UPSTREAM" --proof "$PROOF" --generation 0
 ```
 
-Make source changes under `$FORK/edit`. Call `status` again. Read `patch` and assign `candidate` to `EDIT`. Compare to the active revision. The optional `--max-regression` puts a percentage ceiling on median GPU time, using frame interval when GPU timestamps are unavailable. The comparison reports the decision. Where the two trials of one revision lie further apart than the ceiling, as on a graphics card that changes its clock, `withinBudget` is `null`, `undecided` says why, and the comparison does not qualify the candidate. Without a ceiling the operator reviews timings before pinning.
+Make source changes under `$FORK/edit`. Call `status` again and read `patch`. Build, export and test again, and record the new revision as `CANDIDATE`. Measure both builds in the order reference, candidate, candidate, reference with the same recording and view. `--trials` takes the samples of the four trials in milliseconds, where `a` is the reference and `b` the candidate, and `--delta` how much more time the candidate takes, in percent. `gpu` and `gpuMedian` are GPU time. Use `times` and `intervalMedian` for the frame interval when GPU timestamps are unavailable.
+
+The optional `--max-regression` puts a percentage ceiling on that time. Where the two trials of one revision lie further apart than the ceiling, as on a graphics card that changes its clock, the comparison is undecided and does not qualify the candidate. Without a ceiling the command judges no times, so review them before pinning.
 
 ```sh
-./engine fork status "$FORK"
-./engine fork build "$FORK" --source edit --expect "$EDIT"
-./engine fork verify "$FORK" --id "$CANDIDATE"
-./engine fork compare "$FORK" --id "$CANDIDATE" --route clock --frames 96 --max-regression 10
-./engine fork pin "$FORK" --id "$CANDIDATE" --proof "$NEW_PROOF" --generation 1
-./engine fork run "$FORK" --expect "$CANDIDATE" --operation verify
-./engine fork rollback "$FORK" --generation 2
+./pe fork status --path "$FORK"
+./pe fork record-revision --path "$FORK" --build "$NEW_BUILD"
+./pe fork verify --path "$FORK" --id "$CANDIDATE"
+./pe fork qualify --path "$FORK" --reference "$UPSTREAM" --candidate "$CANDIDATE" --max-regression 10 \
+  --delta '{"deltaPct":{"gpuMedian":2.0}}' \
+  --trials '[{"source":"a","gpu":[10.0,10.1]},{"source":"b","gpu":[10.2,10.3]},{"source":"b","gpu":[10.2,10.2]},{"source":"a","gpu":[10.0,10.1]}]'
+./pe fork pin --path "$FORK" --id "$CANDIDATE" --proof "$NEW_PROOF" --generation 1
+./pe fork rollback --path "$FORK" --generation 2
 ```
 
-`status.active` reports the absolute CLI, project, home, state and export paths. Pinning atomically replaces one `engine.lock` recording the selection, project, package lock, save schema and history. An old generation, altered snapshot, altered compiled player, incompatible version or mismatched qualification fails before changing the selection. State paths are revision-specific. A rollback restores the prior selection and its original export. It never rewrites a different project's saves. Edits remain available after rollback.
+`pin` in the status has the active revision, the one before it, the history and the `generation`. Pinning replaces one `engine.lock` with this selection. An old generation, an altered snapshot, an altered receipt or a mismatched qualification fails before changing the selection. A rollback restores the prior selection. It never rewrites a project's saves. Edits remain available after rollback.
 
 ## Verified local run
 

@@ -6,28 +6,19 @@ A driven [Visual](models.md) can use sampled poses, desired movement and support
 
 Use `settings.locomotion:true` on a rigged model with named gait clips. This works in `models.prepare`, `asset.import` with `visual:true` and `fab.import` with `kind:"model"`. An existing prepared model is enough. Normal acquisition and licence checks apply to any new source.
 
-This Psychoscript authoring example expects a model called `source-actor` with `idle`, `walk` and `run` clips. Inspect its clip and bone names first with `models.inspect`.
+This example expects a model called `source-actor` with `idle`, `walk` and `run` clips. Inspect its clip and bone names first with `models.inspect`. `REV` is the `revision` of `session.attach`.
 
-```js
-const asset = await call("models.prepare", {
-  base:ctx.revision, id:"walker", source:"source-actor", requestKey:"index-walker",
-  settings:{locomotion:true}
-})
-const args = {revision:asset.revision, id:"walker"}
-const frames = await call("models.inspect", {...args, table:"motion", clip:"walk", limit:4})
-const query = {velocity:[0,0,3], facing:[0,1]}
-const comparison = await call("models.match", {
-  ...args, clip:"walk", seconds:0.27, query, iterations:64
-})
-const stance = await call("models.pose", {
-  ...args, clip:"walk", seconds:0.27, floor:0,
-  animation:{locomotion:{mode:"manual"}}, table:"bones", limit:4
-})
-return {revision:asset.revision, index:asset.details.report.locomotion,
-        frames:frames.rows, comparison, contacts:stance.summary.locomotion}
+```sh
+pe --session "$SID" models.prepare --base "$REV" --id walker --source source-actor \
+  --settings '{"locomotion":true}' --key index-walker
+pe --session "$SID" models.inspect --id walker --table motion --clip walk --limit 4
+pe --session "$SID" models.match --id walker --clip walk --seconds 0.27 --iterations 64 \
+  --query '{"velocity":[0,0,3],"facing":[0,1]}'
+pe --session "$SID" models.pose --id walker --clip walk --seconds 0.27 --floor 0 \
+  --animation '{"locomotion":{"mode":"manual"}}' --table bones --limit 4
 ```
 
-The CLI accepts the same operation names with JSON arguments and a session. The MCP equivalents are `models_prepare`, `models_inspect`, `models_match` and `models_pose`. Use `engine mcp --tools models` for that subset.
+The first answer has the index in `details.report.locomotion`, the last one the contacts in `summary.locomotion`. The MCP equivalents are `models_prepare`, `models_inspect`, `models_match` and `models_pose`. Use `pe mcp --tools models` for that subset.
 
 ### Supply missing anatomy, paths or contacts
 
@@ -71,42 +62,70 @@ Preparation samples the final fitted and retargeted pose. A resize, pivot change
 
 ## Drive a character
 
-Use a `Driver` or `Body` and a direct top-level `Visual` such as `{kind:"model",asset:"walker",clip:"idle"}`. Use a positive Visual speed for indexed motion. Children retain their own clip selection. This simple game script moves a Driver along +Z on a clear, flat surface.
+Use a `Driver` or `Body` and a direct top-level `Visual` such as `{kind:"model",asset:"walker",clip:"idle"}`. Use a positive Visual speed for indexed motion. Children retain their own clip selection. This simple game script moves a Driver along +Z on a clear, flat surface while `moveY` is held.
 
-```js
-function step(f) {
-  const position = f.actors.guide.translation
-  const speed = f.input.move ? 1.2 : 0
-  const locomotion = {
-    velocity:[0,0,speed], facing:[0,1],
-    path:[0.2,0.4,0.7].map(t => [0,t*speed])
-  }
-  return {actors:{guide:{
-    translation:[position[0],position[1],position[2]+speed/60],
-    animation:{locomotion}
-  }}}
+```venom
+@derive(std.Json)
+pub struct State {}
+
+@derive(std.Json)
+struct Travel { velocity: [f32; 3], facing: [f32; 2], path: [[f32; 2]; 3] }
+@derive(std.Json)
+struct Animation { locomotion: Travel }
+
+pub fn step(mut _s: State, mut f: pe.Frame) {
+    let speed = if f.input("moveY") > 0.0f32 { 1.2f32 } else { 0.0f32 }
+    let at = f.translation("guide")
+    f.set_translation("guide", [at[0], at[1], at[2] + speed * f.dt])
+    f.set_field("guide", "animation", Animation { locomotion: Travel {
+        velocity: [0.0f32, 0.0f32, speed]
+        facing: [0.0f32, 1.0f32]
+        path: [[0.0f32, 0.2f32 * speed], [0.0f32, 0.4f32 * speed], [0.0f32, 0.7f32 * speed]]
+    } })
 }
-return {step}
 ```
 
-For a collision-aware controller, send its desired velocity to animation and let the movement system decide how far to travel. A root-motion action reports `rootDelta`. Submit this displacement to the [character sweep](physics.md) before moving a solid kinematic body. The selector itself never moves a body. A phase jump suppresses markers and root displacement from skipped portions of the clip.
+For a collision-aware controller, send its desired velocity to animation and let the movement system decide how far to travel. For a root-motion action, submit the displacement of the clip to the [character sweep](physics.md) before moving a solid kinematic body. The selector itself never moves a body. A phase jump suppresses markers and root displacement from skipped portions of the clip.
 
-This example runs a non-looping `walk` action with stripped XZ movement. It uses the previous playback interval even on the tick when `clipEnded` becomes true. The final displacement therefore reaches the sweep. Keeping the animation clock independent of the achieved distance allows a blocked action to finish.
+This example runs a non-looping `walk` action with stripped XZ movement. The simulation does not pass the root displacement to scripts yet, so the script takes it from the clip's clock. It uses the previous playback interval even on the tick when the clip reaches its end. The final displacement therefore reaches the sweep. Keeping the animation clock independent of the achieved distance allows a blocked action to finish.
 
-```js
-function step(f) {
-  const guide = f.actors.guide
-  const done = f.state.done || (guide.clip === "walk" && guide.clipEnded)
-  const locomotion = done ? {velocity:[0,0,0]} : {action:"walk",fade:0}
-  const move = {type:"moveAndSlide", value:{
-    displacement:guide.rootDelta || [0,0,0], stepHeight:0
-  }}
-  return {
-    state:{done:!!done},
-    actors:{guide:{actions:[move],animation:{locomotion}}}
-  }
+```venom
+/// The length of the clip and how far it goes, from the last row of its motion table.
+const LENGTH: f32 = 1.1f32
+const DISTANCE: f32 = 1.2f32
+
+@derive(std.Json)
+pub struct State { pub seconds: f32 = 0.0f32, pub done: bool = false }
+
+@derive(std.Json)
+struct Rest { velocity: [f32; 3] }
+@derive(std.Json)
+struct Resting { locomotion: Rest }
+@derive(std.Json)
+struct Act { action: str, fade: f32 }
+@derive(std.Json)
+struct Acting { locomotion: Act }
+
+@derive(std.Json)
+struct Sweep { displacement: [f32; 3], stepHeight: f32 }
+@derive(std.Json)
+struct Move { r#type: str, value: Sweep }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let guide = f.look("guide")
+    if f.text(guide.clip) == "walk" && !s.done {
+        let ahead = DISTANCE * (guide.seconds - s.seconds) / LENGTH
+        let actions: Vec<Move> = [Move { r#type: "moveAndSlide", value: Sweep { displacement: [0.0f32, 0.0f32, ahead], stepHeight: 0.0f32 } }]
+        f.set_field("guide", "actions", actions)
+        s.seconds = guide.seconds
+        s.done = guide.seconds >= LENGTH
+    }
+    if s.done {
+        f.set_field("guide", "animation", Resting { locomotion: Rest { velocity: [0.0f32, 0.0f32, 0.0f32] } })
+    } else {
+        f.set_field("guide", "animation", Acting { locomotion: Act { action: "walk", fade: 0.0f32 } })
+    }
 }
-return {step}
 ```
 
 | Request field | Meaning and default |
@@ -141,7 +160,7 @@ The graph evaluates one phase per eligible clip. It continues the current phase 
 
 ## Verification
 
-Run `python3 tests/plugins/model_locomotion.py` with a built release host, web client and the local WebGPU test dependencies. It authors a 16-joint character, tests retargeting onto a shorter model, combines an upper-body layer with gaze, hand IK and feet, and compares CLI, Psychoscript and MCP selections. An optional `--prepared path/to/character.asset.json` uses a previously authorized, local character with idle, walk and run clips. The test copies its prepared record and model binary into a temporary project and never acquires an asset. For the paired crowd telemetry see [Geometry and motion sweep](motion-sweep.md).
+Run `python3 tests/plugins/model_locomotion.py` with a built release host, web client and the local WebGPU test dependencies. It authors a 16-joint character, tests retargeting onto a shorter model, combines an upper-body layer with gaze, hand IK and feet, and compares CLI, Venom script and MCP selections. An optional `--prepared path/to/character.asset.json` uses a previously authorized, local character with idle, walk and run clips. The test copies its prepared record and model binary into a temporary project and never acquires an asset. For the paired crowd telemetry see [Geometry and motion sweep](motion-sweep.md).
 
 The following timings used a release host. Each row averages 16 outgoing phases with 64 native timing iterations per phase. The positions and velocities are outgoing versus incoming landmarks before crossfade.
 
@@ -168,12 +187,7 @@ A fork at tick 46 restarted the same held action. The open lane reached 4.03636 
 
 ### Forefoot and deformed surface check
 
-The local prepared witch exposed clipping at the ball of the foot while its calibrated ankle was within a micrometre of the anchor. The native check below samples all indexed frames on a flat floor, once at each forefoot strength, with the same IK, clip clocks and anchor targets. Use an absolute path to a local build's unpacked app directory. `CONTACT_STRICT=1` additionally requires measured toes, a reduction in contacts more than 2 mm below the plane and all measured minima within 5 mm of it.
-
-```sh
-CONTACT_APP="$APP" CONTACT_MODEL=walker CONTACT_STRICT=1 \
-  cargo test --locked -p art --features cook --test plant_surfaces -- --ignored --nocapture
-```
+The local prepared witch exposed clipping at the ball of the foot while its calibrated ankle was within a micrometre of the anchor. A native check sampled all indexed frames on a flat floor, once at each forefoot strength, with the same IK, clip clocks and anchor targets.
 
 On the prepared witch content from `877c49866221c5455350`, each pass sampled 549 indexed poses across five clips and 941 full-weight foot contacts. The maximum ankle error stayed at 0.000731 mm. The table counts foot observations whose lowest qualifying vertex crossed each threshold.
 
@@ -187,9 +201,9 @@ On the prepared witch content from `877c49866221c5455350`, each pass sampled 549
 With an updated client on the same moving-deck fixture, WebGPU measured 214 full-weight forefeet over 204 ticks. The maximum angle dropped from 0.37184 to 0.000598 radians. All eight saved native checkpoints and the rewind replay matched. This checks a support plane and majority-weight shoe vertices. It does not guarantee garment clearance, full triangle contact on uneven terrain or support under separate toes.
 ## Checking two movement policies
 
-Use the [Psychoscript indexing helper](../examples/programs/lib/locomotion.psy) on a rig that already has clips and skinning. Give it a new ID. It checks the source digest and recipe before reusing an existing result. Commit subsequent changes against the returned revision. [Witchlight](../examples/programs/witchlight.psy) uses this helper when preparing the actor.
+Use `models.prepare` with `settings.locomotion` on a rig that already has clips and skinning. Give it a new ID. `verify_indexed` in the [indexing helper](../examples/programs/lib/locomotion.venom) checks the source digest and recipe before you use an existing result again. Commit subsequent changes against the returned revision.
 
-In [the game program](../examples/programs/witchlight.game.psy), ordinary travel uses graph mode and casts and celebrations select explicit clips. This lets the graph match the measured movement of the actor. A manual walk at a constant playback rate produced noticeable ground slip when the actor was moving much faster than the recorded stride.
+Use graph mode for ordinary travel and select explicit clips for casts and celebrations. This lets the graph match the measured movement of the actor. A manual walk at a constant playback rate produced noticeable ground slip when the actor was moving much faster than the recorded stride.
 
 The script that audited the contacts of an exported project has since been removed. Two of its audits, made with the same player, controls and shot ticks, are compared with:
 

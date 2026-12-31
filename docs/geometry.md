@@ -1,43 +1,28 @@
 # Procedural worlds and collision preparation
 
-Use `guide {"topic":"geometry"}` or `describe {"name":"geometry.sweep"}` to discover executable request shapes. CLI command names and Psychoscript `call` names match. MCP replaces the dot with an underscore, for example `geometry_sweep`. The native authoring host does the geometry work. Exported games use ordinary `Visual`, `Body` and terrain components. Their frame scripts need no filesystem or geometry compiler.
+Use `guide {"topic":"geometry"}` or `describe {"name":"geometry.sweep"}` to discover executable request shapes. CLI command names and the names in the `calls` of a Venom script match. MCP replaces the dot with an underscore, for example `geometry_sweep`. The native authoring host does the geometry work. Exported games use ordinary `Visual`, `Body` and terrain components. Their frame scripts need no filesystem or geometry compiler.
 
 Coordinates are right-handed metres with Y up and local forward along −Z. Quaternions use XYZW. Ground contours and footprints use XZ. These tools take world-space inputs and convert authored root heights to terrain-relative storage. A conforming curve instead adds its supplied Y and elevation offsets to the current terrain.
 
 ## Build and revise a trail
 
-Run this authoring Psychoscript in a blank project with `script.run`. The same curve supplies a path for animation, a render mesh and a physical surface.
+Run this authoring script in a blank project with `script.run`. The same curve supplies a path for animation, a render mesh and a physical surface.
 
-```js
-const curve = {
-  kind:"catmullRom", points:[[-5,0.2,1],[0,0.2,0],[5,0.2,1]],
-  conform:true, widths:[1,1.25,1]
-}
-const sweep = {
-  curve, profile:[[-1,0],[0,0.03],[1,0]], segments:32, lods:[16,8]
-}
-const recipe = {
-  sweep, collision:true, collisionLod:1, appearance:{color:"#876544"}
-}
-const preview = await call("geometry.sweep",{items:[sweep],buffers:true})
-const walk = await call("geometry.generate",{
-  base:ctx.revision, id:"walk", recipe, requestKey:"trail"
-})
-const hill = await call("geometry.layer",{
-  base:walk.revision, id:"rise", requestKey:"raise",
-  input:{type:"brush",value:{center:[0,0],radius:3,add:1}}
-})
-const frames = await call("geometry.curve",{
-  revision:hill.revision,items:[{curve,sampling:{fractions:[0,0.5,1]}}]
-})
-const ray = await call("geometry.query",{
-  revision:hill.revision,
-  items:[{type:"ray",origin:[0,5,0],direction:[0,-1,0],distance:10}]
-})
-return {
-  revision:hill.revision, levels:walk.details.info.levels,
-  beforeUV:preview.rows[0].levels[0].mesh.uv,
-  midpoint:frames.rows[0].samples[1], hit:ray.rows[0].hits[0]
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    let curve = r#"{"kind":"catmullRom","points":[[-5,0.2,1],[0,0.2,0],[5,0.2,1]],"conform":true,"widths":[1,1.25,1]}"#
+    let sweep = r#"{"curve":CURVE,"profile":[[-1,0],[0,0.03],[1,0]],"segments":32,"lods":[16,8]}"#.replace("CURVE", curve)
+    .Ok(r##"{"calls":[
+      {"op":"geometry.sweep","args":{"items":[SWEEP],"buffers":true}},
+      {"op":"geometry.generate","args":{"id":"walk","recipe":{
+        "sweep":SWEEP,"collision":true,"collisionLod":1,"appearance":{"color":"#876544"}}}},
+      {"op":"geometry.layer","args":{"id":"rise","input":{"type":"brush","value":{"center":[0,0],"radius":3,"add":1}}}},
+      {"op":"geometry.curve","args":{"revision":"$revision","items":[{"curve":CURVE,"sampling":{"fractions":[0,0.5,1]}}]}},
+      {"op":"geometry.query","args":{"revision":"$revision","items":[{"type":"ray","origin":[0,5,0],"direction":[0,-1,0],"distance":10}]}}
+    ],"return":{"revision":"$revision","levels":"$calls.1.details.info.levels",
+      "beforeUV":"$calls.0.rows.0.levels.0.mesh.uv",
+      "midpoint":"$calls.3.rows.0.samples.1","hit":"$calls.4.rows.0.hits.0"}}"##.replace("SWEEP", sweep).replace("CURVE", curve))
 }
 ```
 
@@ -106,7 +91,7 @@ Origin searches default to all three coordinates and XZ polygons. For `nearest` 
 
 Origin filters support `tags`, `ignore`, `bodiesOnly`, `sensors`, `disabled`, `mask`, `layer` and `limit`. Read `total` and `truncated` for bounded results.
 
-Nearest and region searches share a balanced bounding-volume hierarchy across an authored query batch. `index.indexed` counts origins, `index.visitedNodes` counts tree nodes tested and `index.candidates` counts origins examined inside overlapping leaves before exact filtering. Rust callers can build `world::geometry::PointIndex` once from finite XYZ positions. Its closed-box `visit` reports original input offsets and positions without allocating a search stack. Query projections can leave one axis unbounded. Use [level segment inspection](cells.md#inspect-a-segment) for routes across authored cell addresses.
+Nearest and region searches share a balanced bounding-volume hierarchy across an authored query batch. `index.indexed` counts origins, `index.visitedNodes` counts tree nodes tested and `index.candidates` counts origins examined inside overlapping leaves before exact filtering. Engine code can build `world.PointIndex` (`packages/world/src/world_scene.blood`) once from finite XYZ positions. Its closed-box `query_aabb` returns the original input offsets and the query counts. Query projections can leave one axis unbounded. Use [level segment inspection](cells.md#inspect-a-segment) for routes across authored cell addresses.
 
 `geometry.layer` maintains stable layer IDs. Its default `set` action accepts `input`, `enabled`, zero-based `index` and `dependsOn`. Dependencies must precede their consumers. Disabled or missing inputs block dependent layers. A layer can be a `brush` with `center`, `radius`, `core`, `add` or `level`, a `path` with XZ `points` and `width`, or a `curvePath` with `curve`, `width` and 1–255 `segments`. Wrap the data as `{type,value}`.
 
@@ -118,23 +103,16 @@ Dirty bounds include a margin for terrain normals. Layer edits rebuild affected 
 
 `geometry.random` takes a `state` with unsigned 32-bit `seed`, named `stream` and optional `cursor`. Request `count` and a `distribution` of type `uniform`, `integer`, `normal`, `weighted` or `noise`. Uniform values use a half-open interval. Integer endpoints are inclusive. Normal inputs are `mean` and `deviation`. Weighted draws return indices into `weights`. Noise takes XZ `points`, `wavelength`, `octaves`, `lacunarity` and `persistence`. It consumes no random words. Store `next` to resume an ordinary stream at the exact word offset.
 
-```js
-const scatter = {
-  state:{seed:17,stream:"canopy"}, bounds:[8,8,18,18], count:24,
-  spacing:1, scale:[0.8,1.4], offset:0.5, alignNormal:true, clearance:0.2
-}
-const preview = await call("geometry.scatter",{
-  items:[scatter],slice:{offset:0,limit:8}
-})
-const recipe = {
-  scatter,visual:{kind:"box",size:[0.4,1,0.4]},
-  body:{kind:"static",shape:{type:"box",halfExtents:[0.2,0.5,0.2]}}
-}
-const out = await call("geometry.instance",{
-  base:ctx.revision,id:"grove",recipe,requestKey:"plant"
-})
-return {revision:out.revision,accepted:preview.rows[0].accepted}
+```sh
+SCATTER='{"state":{"seed":17,"stream":"canopy"}, "bounds":[8,8,18,18], "count":24,
+  "spacing":1, "scale":[0.8,1.4], "offset":0.5, "alignNormal":true, "clearance":0.2}'
+pe --session "$SID" geometry.scatter --items "[$SCATTER]" --slice '{"offset":0,"limit":8}'
+pe --session "$SID" geometry.instance --base "$REV" --id grove --key plant --recipe '{"scatter":'"$SCATTER"',
+  "visual":{"kind":"box","size":[0.4,1,0.4]},
+  "body":{"kind":"static","shape":{"type":"box","halfExtents":[0.2,0.5,0.2]}}}'
 ```
+
+`rows[0].accepted` of the first answer counts the places. `REV` is the `revision` of `session.attach`.
 
 Each requested slot gets an independent branch with up to `attempts` candidates. Rejection counts distinguish regions, spacing, height, slope, water, paths, Body clearance, and 3D terrain surface/mask/material/region filters (`surface`, `mask`, `material`, `terrainRegion`). Optional constraints include `regions`, `heightRange`, `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths`, and a query `filter`. When a [Partitioned 3D Mesh Terrain](terrain.md) (`pe-terrain`) is present, `geometry.scatter` and `geometry.instance` natively sample multi-level 3D surface columns using `surfaceMode` (`"top"`, `"all"`, `"caveFloor"`, `"ceiling"`), physical erosion masks (`minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`), `caveInterior`, `overhang`, `terrainMaterial`, `terrainRegion`, and `avoidRoads` (skips carved `roadMask > 0.25`). `clearance` tests a sphere in metres above each candidate (or below the soffit for `"ceiling"` hits). The next cursor advances by requested slots. It preserves independent candidate streams. Spacing is evaluated within one request.
 
@@ -166,14 +144,11 @@ A graph declares `{ seed, nodes: [...] }` evaluated in topological order (up to 
 
 Read `geometry.collision` with one source per item. Choose a `mesh`, `visual`, project `asset` or scene `entity` with a Visual. Entity sources include the whole parent transform. Other inputs accept an optional world `transform`. Models use the bind pose, including node transforms, skin weights and import correction. Set `coarse:true` for the base model level. The source remains immutable.
 
-```js
-const recipe = {asset:"gate",transform:{translation:[-10,1,0]},
-                settings:{kind:"decompose",maxShapes:6,tolerance:0.025}}
-const preview = await call("geometry.collision",{items:[recipe]})
-const fitted = await call("geometry.fit",{
-  base:ctx.revision,id:"solid",recipe,requestKey:"cook-gate"
-})
-return {revision:fitted.revision,report:preview.rows[0]}
+```sh
+RECIPE='{"asset":"gate","transform":{"translation":[-10,1,0]},
+  "settings":{"kind":"decompose","maxShapes":6,"tolerance":0.025}}'
+pe --session "$SID" geometry.collision --items "[$RECIPE]"
+pe --session "$SID" geometry.fit --base "$REV" --id solid --recipe "$RECIPE" --key cook-gate
 ```
 
 | `settings.kind` | Fit |
@@ -195,5 +170,5 @@ Use `buffers:true` or `slice:{shape:0}` for full collision geometry. `geometry.f
 
 ## Verification
 
-Run `cargo test -p world --features compiler --lib geometry` and `cargo test -p pe-pcg --all-features` for native coverage.
+Run `./scripts/with-env venom test --release plugins/pcg/src/pcg_tests.blood`, and the same with `plugins/pcg/src/rust_port_tests.blood`, for native coverage.
 

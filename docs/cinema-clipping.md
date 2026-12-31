@@ -4,22 +4,21 @@ Use `tracks.nearMeters` and `tracks.farMeters` to choose the depth interval for 
 
 ## Choose the range
 
-```js
-const {film}=studio()
-const pass=film.sequence([{
-  id:"insert", camera:"camera", duration:1, tick:0,
-  tracks:{
-    eye:[0,2,0], target:[0,2,-5],
-    nearMeters:{keys:[{frame:0,value:.012},{frame:23,value:.81}]},
-    farMeters:18,
-    focusMeters:{keys:[{frame:0,value:.045},{frame:23,value:3}]},
-    focalMm:35, aperture:4
-  }
-}], {build:ctx.input.build,fps:24,resolution:[640,400]})
-return await pass.preview({frames:[0,6,12,18,23]})
+```sh
+pe --session "$SID" film.direct --action preview --build "$BUILD" --fps 24 --resolution '[640,400]' \
+  --frames '[0,6,12,18,23]' --key insert-1 --shots '[{
+    "id":"insert","camera":"camera","duration":1,"tick":0,
+    "tracks":{
+      "eye":[0,2,0],"target":[0,2,-5],
+      "nearMeters":{"keys":[{"frame":0,"value":0.012},{"frame":23,"value":0.81}]},
+      "farMeters":18,
+      "focusMeters":{"keys":[{"frame":0,"value":0.045},{"frame":23,"value":3}]},
+      "focalMm":35,"aperture":4
+    }
+  }]'
 ```
 
-A short-form `film.shot` can set fixed `nearMeters` and `farMeters` beside `camera`, or inside its inline camera object. Place each value in one location. A version 1 timeline keeps them under `tracks`. Both accept scalar keys, ramps, cubic curves and additive layers through the standard track evaluator. The [inspection program](../examples/programs/cinema-clipping.psy) takes a build, eye, target, subjects and optional ranges. It returns the scheduled planes, near-plane contacts and each subject's depth classification without rendering a frame.
+A short-form `film.direct` with one `camera` can set fixed `nearMeters` and `farMeters` beside `camera`, or inside its inline camera object. Place each value in one location. A version 1 timeline keeps them under `tracks`. Both accept scalar keys, ramps, cubic curves and additive layers through the standard track evaluator. To see near-plane contacts and each subject's depth classification without rendering a frame, give the same tracks to `sequence.sample` with `subjects` and `measures:["composition","clearance"]`.
 
 The defaults are 0.07 m and 490 m. Both live cameras (`Camera`, gameplay `camera`, split-screen `views`, and direct `Renderer.draw` options) and offline cinema accept optional `nearMeters` and `farMeters` within 0.01–10,000 m, with far at least 1.0001× near and `far / near <= 100,000`. The scene depth buffer uses Reverse-Z (`Depth32Float`, near 1, far 0) so fine surface separation stays resolved from close-ups out to tactical and kilometre-scale overviews. A matching player with `filmClipVersion()` is required for cinema clip tracks.
 

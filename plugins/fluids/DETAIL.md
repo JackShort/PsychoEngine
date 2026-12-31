@@ -20,11 +20,10 @@ Use it on `gas3d`, `shallow` and `flip3d` regions in combined or visual mode. Pl
 | [burst](src/data/presets/burst.json) | A ruptured pipe: a jet, spray, foam and a pool around a crate |
 | [mud](src/data/presets/mud.json) | A slow mud slide that piles up against two rocks and keeps its shape |
 
-Start one with `fluids.create`. It returns the recipe, its cost and any findings.
+Start one with `fluids.create`. It returns the recipe, its cost and any findings. `allocation.detail` has the size of the detailed grid.
 
-```js
-const made = await call("fluids.create", {preset: "campfire"})
-return made.allocation.detail
+```sh
+./pe --session "$SID" fluids.create --preset campfire
 ```
 
 In a recipe, add a `detail` object to a region and an optional `nozzle` object to an emitter. `enabled` must be explicit.
@@ -38,9 +37,15 @@ In a recipe, add a `detail` object to a region and an optional `nozzle` object t
 
 From a running game, call `detail` after `create`. A repeated call replaces all settings. The picture continues unless the grid itself must change.
 
-```js
-const gas = f.plugin("fluids").methods
-if (f.tick === 2) gas.detail("look", {region: 1, enabled: true, turbulence: 5, fuelRatio: 1.5})
+```venom
+@derive(std.Json)
+struct Detail { r#region: u32, enabled: bool, turbulence: f32, fuelRatio: f32 }
+
+pub fn step(mut _s: pe.Plain, mut f: pe.Frame) {
+    if f.tick == 2u32 {
+        f.plugin("fluids").call(mut f, "look", "detail", Detail { r#region: 1u32, enabled: true, turbulence: 5.0f32, fuelRatio: 1.5f32 })
+    }
+}
 ```
 
 ## Settings

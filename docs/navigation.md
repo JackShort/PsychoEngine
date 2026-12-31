@@ -4,11 +4,11 @@ A scripted level can bake walkable polygons from terrain and static Body geometr
 
 Followers also [steer round each other](#followers-that-share-space), use [jumps, drops, climbs and ladders](#jumps-drops-climbs-and-ladders), keep their routes when [baked geometry moves](#when-baked-geometry-moves), [fly or swim through a volume](#flying-and-swimming) and follow a goal [into another level](#destinations-in-another-level).
 
-For a same-tick controller preview, route checks inside a binding and performance counters, see [Synchronous gameplay queries](scene-queries.md).
+For a same-tick controller preview and route checks inside a binding, see [Synchronous gameplay queries](scene-queries.md).
 
 ## A crossing with a moving obstacle
 
-In a blank project, apply this `scene.patch` with a `script.set` for the `game` module below. A courier steps onto a low curb and turns between columns. A crate enters the first route on tick 41. The next tick invalidates the affected corridor and starts a new search. The script records the first arrival and counts the route changes.
+In a blank project, apply this `scene.patch` with a `script.set` for the `game` module below. A courier steps onto a low curb and turns between columns. A crate enters the first route on tick 41. The next tick invalidates the affected corridor and starts a new search. The script records the first arrival.
 
 ```json
 [
@@ -36,46 +36,69 @@ In a blank project, apply this `scene.patch` with a `script.set` for the `game` 
 ]
 ```
 
-```js
-function step(f) {
-  const goal = {to:[4.25,0,0.25], speed:3}
-  const who = f.actors.courier
-  const nav = who.navigation
-  if (f.tick === 1) f.request("short", {
-    type:"route", actor:"courier", to:goal.to, budget:1
-  })
-  if (f.results.short) f.state.short = f.results.short.status
-  if (who.movement?.stepped) f.state.stepped = true
-  if (nav?.status === "arrived" && !f.state.arrival) f.state.arrival = f.tick
-  f.state.phase = nav?.status || "start"
-  f.state.replans = nav?.invalidations || 0
-  const actors = {courier:{navigate:goal}}
-  if (f.tick === 41) actors.crate = {actions:[
-    {type:"teleport", value:{translation:[0,0.65,0.25], rotation:[0,0,0,1]}}
-  ]}
-  return {actors, ui:{...f.state}}
+```venom
+@derive(std.Json)
+pub struct State { pub short: str = "", pub stepped: bool = false, pub arrival: u32 = 0u32 }
+
+@derive(std.Json)
+struct Goal { to: [f32; 3], speed: f32 }
+
+@derive(std.Json)
+struct Route { r#type: str, actor: str, to: [f32; 3], budget: u32 }
+
+@derive(std.Json)
+struct Planned { status: str }
+
+@derive(std.Json)
+struct Place { translation: [f32; 3], rotation: [f32; 4] }
+
+@derive(std.Json)
+struct Teleport { r#type: str, value: Place }
+
+@derive(std.Json)
+struct Movement { stepped: bool }
+
+@derive(std.Json)
+struct Walker { movement: Option<Movement> = .None }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let goal = Goal { to: [4.25f32, 0.0f32, 0.25f32], speed: 3.0f32 }
+    f.set_field("courier", "navigate", goal)
+    if f.tick == 1u32 {
+        f.request("short", Route { r#type: "route", actor: "courier", to: goal.to, budget: 1u32 })
+    }
+    if f.result<Planned>("short") is .Some(plan) { s.short = plan.status }
+    if f.read<str, Walker>("courier", "Body") is .Some(who) && who.movement is .Some(last) && last.stepped { s.stepped = true }
+
+    let at = f.translation("courier")
+    let dx = goal.to[0] - at[0]
+    let dz = goal.to[2] - at[2]
+    if s.arrival == 0u32 && dx * dx + dz * dz <= 0.0016f32 { s.arrival = f.tick }
+    if f.tick == 41u32 {
+        let block: Vec<Teleport> = [Teleport { r#type: "teleport", value: Place {
+            translation: [0.0f32, 0.65f32, 0.25f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        } }]
+        f.set_field("crate", "actions", block)
+    }
+    f.ui(s)
 }
-return {step}
 ```
 
-Run the following authoring program after the patch. The fourth call schedules the same physical change as the script in a private copy of the scene. The real run still begins on tick zero.
+Run the following commands after the patch. The fourth one schedules the same physical change as the script in a private copy of the scene. The real run still begins on tick zero.
 
-```js
-const goal={to:[4.25,0,0.25], speed:3}
-const source={revision:ctx.revision, actor:"courier"}
-const regions=await call("navigation.inspect",{...source,table:"regions"})
-const route=await call("navigation.route",{...source,to:goal.to})
-if(!route.reachable) return {regions,route}
-const checked=await call("navigation.check",{revision:ctx.revision,ticket:route.ticket})
-const proof=await call("navigation.prove",{...source,goal,ticks:300,changes:[
-  {tick:41,id:"crate",action:{type:"teleport",value:{
-    translation:[0,0.65,0.25],rotation:[0,0,0,1]
-  }}}
-]})
-return {regions,route,checked,proof}
+```sh
+GOAL='{"to":[4.25,0,0.25],"speed":3}'
+pe --session "$SID" navigation.inspect '{"actor":"courier","table":"regions"}'
+pe --session "$SID" navigation.route '{"actor":"courier","to":[4.25,0,0.25]}'
+pe --session "$SID" navigation.check "{\"ticket\":$TICKET}"
+pe --session "$SID" navigation.prove '{"actor":"courier","goal":'"$GOAL"',"ticks":300,"changes":[
+  {"tick":41,"id":"crate","action":{"teleport":{
+    "translation":[0,0.65,0.25],"rotation":[0,0,0,1]}}}]}'
 ```
 
-The example produces 200 walkable floor samples in ten coplanar polygons, 36 connecting portals and one moving obstacle. The first proposal crosses a space that will close. The private proof steps on the curb, makes two plans, crosses without losing support and finishes on step 242. The script sees the result on tick 243.
+`TICKET` holds the JSON of the field `ticket` in the answer of `navigation.route`. Give `actor` in the JSON, because the flag `--actor` names the caller of the command.
+
+The example produces 200 walkable floor samples in 11 coplanar polygons, 46 connecting portals and one moving obstacle. The first proposal crosses a space that will close. The private proof steps on the curb, makes two plans, crosses without losing support and finishes on step 242. The script sees the courier at its goal on tick 242.
 
 ## Configure a level
 
@@ -131,9 +154,9 @@ A `platform` names a solid kinematic deck. Without `ride` the deck must bridge t
 
 Paths use integer millimetre edge costs with stable ties and refine the chosen corridor at individual portals. `status` is `ready`, `blocked` or `budget`. In the last case reachability is unknown. A result is a candidate and carries `controllerVerified:false`. The static `meshRevision` covers the level geometry and profile configuration. The `navigationRevision` also includes the profile, querying actor and live obstacles. A changed revision can leave a ticket valid if the remaining corridor is still open.
 
-In a proof, `changes` accepts up to 512 scheduled actions on other live bodies. Each relative tick begins at 1. Valid actions are `enabled`, `velocity`, `angularVelocity`, `rotation`, `teleport` and `kinematicTarget`. Physical changes occur after the controller reads its start-of-tick scene. A proof runs no gameplay scripts. Inspect `agent`, `phases`, support IDs, unsupported ticks, steps, penetration, travelled 3D distance, horizontal `remaining` and `verticalError`. The trace samples every `stride` ticks and includes transitions and exceptional steps, up to 256 rows. `controllerVerified` requires arrival with continuous ground support. Run the actual game separately to verify its scripted motion.
+In a proof, `changes` accepts up to 512 scheduled actions on other live bodies. Each relative tick begins at 1. The `action` is an object with one of the fields `enabled`, `velocity`, `angularVelocity`, `rotation`, `teleport` and `kinematicTarget`. Physical changes occur after the controller reads its start-of-tick scene. A proof runs no gameplay scripts. Inspect `agent`, `phases`, support IDs, unsupported ticks, steps, penetration, travelled 3D distance, horizontal `remaining` and `verticalError`. The trace samples every `stride` ticks and includes transitions and exceptional steps, up to 256 rows. `controllerVerified` requires arrival with continuous ground support. Run the actual game separately to verify its scripted motion.
 
-In a game, submit `navigate:{to,speed,acceptance,profile}` on every tick the goal remains active, either through the actor change or SDK `c.change` with Body write permission. Defaults are 3 m/s, a 0.04 m horizontal acceptance radius and profile `walk`. Y is checked against the selected floor. Facing may be set alongside navigation. Keep other movement commands separate. Omitting the goal releases it. Followers get a rotating deterministic turn order. Their number, search size and path length are not limited. The expansion budget bounds planning work. It excludes obstacle checks, physics and scripted decision cost.
+In a game, submit `navigate:{to,speed,acceptance,profile}` on every tick the goal remains active, with `f.set_field(who, "navigate", goal)`. A behavior needs Body write permission. Defaults are 3 m/s, a 0.04 m horizontal acceptance radius and profile `walk`. Y is checked against the selected floor. Facing may be set alongside navigation. Keep other movement commands separate. Omitting the goal releases it. Followers get a rotating deterministic turn order. Their number, search size and path length are not limited. The expansion budget bounds planning work. It excludes obstacle checks, physics and scripted decision cost.
 
 Two more fields suit bodies that do not turn on the spot, and goals that somebody stands on.
 
@@ -148,7 +171,7 @@ A search for a goal that cannot be reached visits every cell connected to the fo
 - Too small a budget also refuses long detours that exist. Compare `totalExpansions` on routes that must work before choosing one.
 - No partial route is followed when the budget runs out. In a streamed world, running out does not mark a seam as impassable.
 
-Read `actor.navigation` for current status, target, next point, active link, plan and invalidation counts and the last blocker. `status` is one of `planning`, `moving`, `waiting`, `boarding`, `riding`, `departing`, `jumping`, `dropping`, `climbing`, `falling`, `handoff`, `arrived` or `blocked`. The live inspect query with `actor` also returns the current `follower.path`, ticket and search counts. Its `runtime` block lists every follower and, after a repair, the `rebake` state. Use `f.request` or SDK `c.request` with `type:"route"` or `type:"routeCheck"` for one-shot queries. These consume the shared expansion budget before held goals and have a 16-query per tick limit.
+Read `actor.navigation` for current status, target, next point, active link, plan and invalidation counts and the last blocker. A world script with `step(state: str, input: str)` finds it in its input as `actors.<id>.navigation`. The [script below](#destinations-in-another-level) reads it that way. A script with `pe.Frame` compares positions, as the example at the top does. `status` is one of `planning`, `moving`, `waiting`, `boarding`, `riding`, `departing`, `jumping`, `dropping`, `climbing`, `falling`, `handoff`, `arrived` or `blocked`. The live inspect query with `actor` also returns the current `follower.path`, ticket and search counts. Its `runtime` block lists every follower and, after a repair, the `rebake` state. Use `f.request` or `f.scene` with `type:"route"` or `type:"routeCheck"` for one-shot queries. These consume the shared expansion budget before held goals.
 
 ## Followers that share space
 
@@ -165,9 +188,7 @@ Followers plan against the static mesh and against bodies at rest. Two followers
 
 The arithmetic is single-precision addition, subtraction, multiplication, division and square root, each of which rounds the same way on every target. The same scene and inputs give the same positions and digests natively and in WebAssembly, and a snapshot restore in the middle of a crossing changes nothing.
 
-With hundreds of followers, most of a tick goes into giving the script every field of every actor. Name the ones it reads, as in `"play": {"actorView": {"fields": ["translation", "navigation"]}}`. See [the world actor view](sdk.md#without-the-sdk).
-
-The engine has two other crowd systems, and this one works beside them instead of replacing them. The battle solver in `crowd.rs` moves formation units on the 2D battlefield. It has no walk mesh and no kinematic bodies. The [`crowds` plugin](../PLUGINS.md) moves its own kinematic bodies through the controller interface. Navigation treats any solid kinematic capsule or sphere it does not drive as a neighbour that will not cooperate: a follower takes the whole correction against it. A moving plugin body is steered round, and one at rest blocks cells like any other body.
+The engine has another crowd system, and this one works beside it instead of replacing it. The [`crowds` plugin](../PLUGINS.md) moves its own kinematic bodies through the controller interface. Navigation treats any solid kinematic capsule or sphere it does not drive as a neighbour that will not cooperate: a follower takes the whole correction against it. A moving plugin body is steered round, and one at rest blocks cells like any other body.
 
 ## Jumps, drops, climbs and ladders
 
@@ -256,15 +277,21 @@ A volume layer has cells but no polygons or portals, and authored links do not a
 
 Only one [level](levels.md) is loaded at a time. A goal can still name a place in another one with `toLevel`. `to` is then a foot position in that level's own frame.
 
-```js
-function step(f) {
-  const nav = f.actors.scout.navigation
-  const out = {actors:{scout:{navigate:{to:[3,0,-4], toLevel:"east"}}}}
-  if (nav?.status === "handoff" && !f.level.pending)
-    out.level = {to:nav.handoff.level, carry:{entities:["scout"], rebase:true}}
-  return out
+```venom
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let now = std.json.Cursor.new(input)
+    let nav = now.field("actors").field("scout").field("navigation")
+    let status = nav.str_or("status", "") catch { _ => "" }
+    let next = nav.field("handoff").str_or("level", "") catch { _ => "" }
+    let level = now.field("level")
+    let here = level.str_or("id", "") catch { _ => "" }
+    let going = level.field("pending").str_or("to", "") catch { _ => "" }
+    let travel = if status == "handoff" && next != here && going == "" {
+        ",\"level\":{\"to\":\"${next}\",\"carry\":{\"entities\":[\"scout\"],\"rebase\":true}}"
+    } else { "" }
+    .Ok("{\"state\":${state},\"actors\":{\"scout\":{\"navigate\":{\"to\":[3,0,-4],\"toLevel\":\"east\"}}}${travel}}")
 }
-return {step}
 ```
 
 While another level is loaded, the route runs as far as loaded space goes. In a [cell grid](cells.md) it ends at the first cell past the side of the grid cell that faces the destination. The follower walks there, holds with status `handoff` and reports `handoff:{level,exit,remaining}`: the adjoining level to load, where it stands, and the straight distance still to go. The script requests the level change and carries the actor with `rebase:true`. In the new level the same held goal is planned again from the carried pose. It either ends at the next boundary or, once `toLevel` is the loaded level, at `to` with status `arrived`. The engine never changes level on its own.
@@ -282,7 +309,7 @@ Levels that share no grid have no common frame. There the goal names where to le
 
 ## Cost per tick
 
-Measured on an Apple M3 Max in a release build, timing the navigation pass alone (planning, live checks and steering, not physics or scripts). Reproduce with `cargo test --release --locked -p pe-navigation --lib measure_ -- --ignored --nocapture`.
+Measured on an Apple M3 Max in a release build, timing the navigation pass alone (planning, live checks and steering, not physics or scripts).
 
 | Scene | Followers | Mean | 99th percentile | Worst tick |
 | --- | --- | --- | --- | --- |
@@ -310,7 +337,7 @@ The larger share of a repair tick is followers planning again through the change
 
 ### Large landscapes
 
-The cost of a bake follows the number of cells. These are one `navigation.inspect` each, bake included, on `tests/fixtures/highland.psy` when it still was a landscape of 4,096 m with almost every cell walkable. Processor time was read on a busy machine.
+The cost of a bake follows the number of cells. These are one `navigation.inspect` each, bake included, on the fixture `highland` when it still was a landscape of 4,096 m with almost every cell walkable. Processor time was read on a busy machine.
 
 | Side of `bounds` | `cell` | Cells | Processor time | Peak memory |
 | --- | --- | --- | --- | --- |
@@ -328,10 +355,10 @@ In a [streamed world](streaming.md), each cell bakes its own walk tile in its ow
 
 `navigate:{to,cell:[x,y,z]}` gives a destination in the frame of any cell, live or not. `toLevel` with the name of a named or implicit cell, such as `"c9_0_-2"`, means the same thing. No script swap or `exit` is involved. Once that cell is live, the destination snaps to the nearest walk floor at that point. Before then, the follower plans a coarse route over the cell grid. Unloaded cells count as passable. Two live cells are adjacent only where a seam edge of their tiles leads from one to the other. A seam the follower failed to cross is remembered and avoided. The follower walks to the seam at the end of the live prefix of the route. When the live set changes, the route is planned again. A route is limited to 16,384 cell expansions. Every input is committed state, so a delayed load never changes the result. `actor.navigation.longRange` reports the goal cell, route length, next cell, current seam, remembered blocked seams, status (`local`, `seam`, `outside` or `noRoute`) and the number of replans. A rebase shifts stored targets with the frame. A follower replans when the region mesh changes.
 
-Changes to existing navigation code: `Mesh` gained an optional `tiled` field, `None` for every ordinary bake. `Goal` gained the optional `cell` field. In a tiled region, a `toLevel` goal becomes a `cell` goal before the follower steps. `Agents` keeps coarse plans in a `long` map that is omitted when empty, and has `shift` and `forget` for rebases and released actors. Snapshots and replays of games without streaming are unchanged.
+In the engine, `NavMesh.is_tiled` tells a tiled region from an ordinary bake. In a tiled region, a `toLevel` goal becomes a `cell` goal before the follower steps. `NavAgents` keeps coarse plans in `long_plans`, which a snapshot omits when empty, and has `shift` and `forget` for rebases and released actors. Snapshots and replays of games without streaming are unchanged.
 
 ## Visual verification
 
 For a sealed build, call `view.diagnose` with `overlays:["navigation"]` and `navigation:{profile:"walk",actor:"courier",to:[4.25,0,0.25]}`. The player projects the level polygons in green, portals in cyan, live blockers or closed links in red, available links in violet and the proposed path in gold. Use `ceiling` to hide upper floors. Read `view.records` on the returned `evidence` ID with table `navigation` for per-row occupancy and `path` for the XYZ waypoints. Each column contains `1` if any visible floor is free, `0` if its floors are all blocked and `-` if no floor is sampled. Omit the profile to request the legacy XZ ground overlay. `navigation.path` also retains its planar terrain estimator for existing games.
 
-Run `cargo test --locked -p pe-navigation --lib walk`. The headless scenes are in `plugins/navigation/src/walk/tests`: `travel.rs` for a doorway, a ring of followers and a gap between resting bodies, `links.rs` for a jump, a ladder and a drop, `repair.rs` for a wall that is removed and one that arrives, `volumes.rs` for flyers and a swimmer, and `crossing.rs` for a goal followed across two cell boundaries through real level swaps. Each one compares digests between two runs and across a snapshot restore. For streamed navigation, run `./scripts/with-env cargo test --locked -p world --features compiler --lib levels::stream`.
+Run `./scripts/with-env venom test --release plugins/navigation/src/world_plugin_tests.blood packages/pe-walk/src/walk_tests.blood packages/pe-walk/src/repair_tests.blood`. The first file covers a follower round a pier, route and ticket checks, a proof and a restored snapshot. `walk_tests.blood` has a directional door, jumps, drops and climbs, a flyer over a wall and two walkers that meet. `repair_tests.blood` has a wall that is removed and one that arrives, also across the seams of a tiled mesh. Stairs, looking ahead and a crowded yard are in `packages/world/src/walk_steps_tests.blood`.

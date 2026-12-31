@@ -4,7 +4,7 @@ Use `Body.shape.type = "convex"` for a solid with sloping sides, sharp edges and
 
 ## Validate the local solid before placement
 
-Call `geometry.convex` with `items` like the following. The operation is read-only. CLI, MCP and Psychoscript use the same contract.
+Call `geometry.convex` with `items` like the following. The operation is read-only. The CLI, MCP and authoring scripts use the same contract.
 
 ```json
 {
@@ -37,32 +37,58 @@ Enable `game.play.sdk.version = 1` for immediate gameplay queries. Use `physics.
 
 This script tests a sloping obstacle at the origin. The prisms on the right start with complementary faces touching. A later impulse separates them. A thin kinematic rotor crosses a sensor between integration endpoints on tick 6.
 
-```js
-function step(f) {
-  const shape = {
-    type:"convex",
-    vertices:[[0,0,0],[2,0,0],[0,3,0],[0,0,4]],
-    triangles:[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]
-  }
-  const [sweep,corner] = f.scene([
-    {type:"sweep",shape,translation:[0,3,0],displacement:[0,-5,0],filter:{ignore:"sample"}},
-    {type:"overlap",shape:{type:"sphere",radius:0.05},translation:[0.8,0.8,0]}
-  ])
-  const state = {first:sweep[0].id, distance:sweep[0].distance, corner:corner.length}
-  if (f.tick === 1) {
-    return {state, actors:{sample:{actions:[{type:"angularImpulse",value:[0.5,0.7,-0.2]}]}}}
-  }
-  if (f.tick === 6) {
-    return {state, actors:{rotor:{rotation:[0,0.70710678,0,0.70710678]}}}
-  }
-  if (f.tick === 13) return {state, actors:{right:{impulse:[1.5,1.5,0]}}}
-  return {state}
+```venom
+@derive(std.Json)
+pub struct State { pub first: str = "", pub distance: f32 = 0.0f32, pub corner: u64 = 0u64 }
+
+@derive(std.Json)
+struct Prism { r#type: str, vertices: Vec<[f32; 3]>, triangles: Vec<[u32; 3]> }
+
+@derive(std.Json)
+struct Ignore { ignore: str }
+
+@derive(std.Json)
+struct Sweep { r#type: str, shape: Prism, translation: [f32; 3], displacement: [f32; 3], filter: Ignore }
+
+@derive(std.Json)
+struct Ball { r#type: str, radius: f32 }
+
+@derive(std.Json)
+struct Overlap { r#type: str, shape: Ball, translation: [f32; 3] }
+
+@derive(std.Json)
+struct Hit { id: str, distance: f32 }
+
+@derive(std.Json)
+struct Spin { r#type: str, value: [f32; 3] }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let shape = Prism {
+        r#type: "convex"
+        vertices: [[0.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32], [0.0f32, 3.0f32, 0.0f32], [0.0f32, 0.0f32, 4.0f32]]
+        triangles: [[0u32, 2u32, 1u32], [0u32, 1u32, 3u32], [0u32, 3u32, 2u32], [1u32, 2u32, 3u32]]
+    }
+    let fall = Sweep {
+        r#type: "sweep", shape, translation: [0.0f32, 3.0f32, 0.0f32], displacement: [0.0f32, -5.0f32, 0.0f32]
+        filter: Ignore { ignore: "sample" }
+    }
+    if f.scene<Sweep, Vec<Hit>>(fall) is .Some(hits) && hits.len() > 0u64 {
+        s.first = hits[0].id.clone()
+        s.distance = hits[0].distance
+    }
+    let corner = Overlap { r#type: "overlap", shape: Ball { r#type: "sphere", radius: 0.05f32 }, translation: [0.8f32, 0.8f32, 0.0f32] }
+    if f.scene<Overlap, Vec<Hit>>(corner) is .Some(hits) { s.corner = hits.len() }
+    if f.tick == 1u32 {
+        let spin: Vec<Spin> = [Spin { r#type: "angularImpulse", value: [0.5f32, 0.7f32, -0.2f32] }]
+        f.set_field("sample", "actions", spin)
+    }
+    if f.tick == 6u32 { f.set_rotation("rotor", [0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32]) }
+    if f.tick == 13u32 { f.impulse("right", [1.5f32, 1.5f32, 0.0f32]) }
 }
-return {step}
 ```
 
 ## Limits and verification
 
 Convex solids use face and edge axes, clipped contact patches and continuous advancement against solid and rounded shapes. Collision against the terrain samples vertices and lower face centres. For irregular terrain requiring exact triangle interactions, cook a static collision mesh. Buoyancy clips the local solid to the tangent plane of the sampled water surface and computes its submerged volume and centre. The plane is an approximation for waves across a wide hull. Two-dimensional worlds use their existing circle, rectangle and capsule types.
 
-Run `cargo test -p world --features compiler --lib convex` for geometry, dynamics, invalid input and independent projection checks. Add `cargo test -p world --features compiler --lib stress_convex_pairs -- --ignored` to run the longer 50,000-pair sweep check.
+Run `./scripts/with-env venom test --release packages/world/src/physics_hulls_tests.blood` for geometry, moments, water, casts, resting contacts and invalid input.

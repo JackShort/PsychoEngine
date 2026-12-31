@@ -9,7 +9,7 @@ A resource is a second way to address a registry read. It adds no new access. Ev
 - the service grants given with `--grants`
 - the grants the session was opened with
 
-If a tool call would be refused, the resource read and any prompt that attaches that resource are refused with the same fault. The bridge never opens the journal, the project folder or a file to build a resource.
+If a tool call would be refused, the resource read is refused with the same fault. The bridge never opens the history, the project folder or a file to build a resource.
 
 ## Resources
 
@@ -20,18 +20,14 @@ All URIs use the `psychoengine://` scheme. Other schemes and other shapes are no
 | `psychoengine://guide/{topic}` | `guide` | none | `text/markdown` |
 | `psychoengine://command/{name}` | `describe` | none | `application/json` |
 | `psychoengine://sdk/types` | `sdk.types` | none | `text/plain` declarations |
-| `psychoengine://session/{session}/project{?revision}` | `project.inspect` | read | `application/json` |
-| `psychoengine://session/{session}/validation{?revision}` | `project.validate` | read | `application/json` |
-| `psychoengine://session/{session}/workspace` | `workspace.status` | read | `application/json` |
-| `psychoengine://session/{session}/script/{id}{?revision}` | `script.read` | read | `text/plain` source |
-| `psychoengine://session/{session}/artifact/{id}` | `artifact.read` | read | The artifact's own type |
-| `psychoengine://session/{session}/run/{run}` | `run.inspect` | execute | `application/json` |
+| `psychoengine://session/{session}/project` | `project.inspect` | read | `application/json` |
+| `psychoengine://session/{session}/validation` | `project.validate` | read | `application/json` |
+| `psychoengine://session/{session}/script/{id}` | `script.read` | read | `text/plain` source |
+| `psychoengine://session/{session}/artifact/{id}` | `artifact.read` | read | `application/json`, the reply of `artifact.read` |
 
-Percent-encode a segment that contains anything other than letters, digits, `-`, `_`, `.` and `~`. A decoded segment is passed to the operation as an argument. It is never used as a path.
+Write a space in a guide topic as `%20`, as in `psychoengine://guide/baked%20light`. A segment is passed to the operation as an argument. It is never used as a path. The project, validation and script resources show the session's head. Read another revision with the tools.
 
-`?revision=ID` pins the three resources marked above to a revision instead of the session head. It is not accepted on the others.
-
-An artifact is returned as `text` when its type is JSON or `text/*`, otherwise as a base64 `blob`. The limit is 4 MiB. Read a larger artifact in slices with the `artifact.read` tool.
+An artifact comes as the reply of `artifact.read` with its default slice. Read a larger artifact in slices with the `artifact.read` tool.
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"resources/read",
@@ -45,61 +41,49 @@ An artifact is returned as `text` when its type is JSON or `text/*`, otherwise a
 
 ### Listing
 
-`resources/list` always returns the guide topics and `sdk/types`. For a session it adds the project, validation and workspace resources, one entry per script, and the 25 most recent artifacts. The session is the bridge's active session, or the one named in `params._meta["engine/session"]`.
+`resources/list` always returns the guide topics and `sdk/types`. For a session it adds the project and validation resources and one entry per script. The session is the bridge's active session, or the one named in `params._meta["engine/session"]`.
 
-The session entries come from `project.inspect` and `artifact.list`. If the caller cannot read the session, the list contains no entry for it and names no script. The refusal is reported in the result:
+The session entries come from `project.inspect`. If the caller cannot read the session, the list contains no entry for it and names no script. The answer has all entries on one page.
 
-```json
-{"resources":[...],"_meta":{"engine/session":"SID",
-  "engine/sessionError":{"code":"capability_denied","capability":"read","operation":"project.inspect"}}}
-```
-
-A page holds 100 entries. Pass `nextCursor` back as `cursor` for the next page.
-
-`resources/templates/list` returns the eight templates in the table, without `sdk/types`, which has no variable. The answer is fixed and contains no project data.
-
-After a client has listed resources, the bridge sends `notifications/resources/list_changed` following any successful tool call that is not a plain read: an edit, a commit, a run, a capture, or opening, attaching or closing a session. The notice can be sent when nothing in the list changed. It is not sent for changes made by another process.
+`resources/templates/list` returns the templates of `guide`, `project` and `script`. The answer is fixed and contains no project data.
 
 ## Prompts
 
-| Name | Arguments | Attached resources | Grant |
-| --- | --- | --- | --- |
-| `start` | none | `guide/start` | none |
-| `guide` | `topic` | `guide/{topic}` | none |
-| `review_project` | `session`, optional `revision` | project, validation | read |
-| `review_script` | `session`, `id`, optional `revision` | script | read |
-| `explain_run` | `session`, `run` | run | execute |
+| Name | What it asks for |
+| --- | --- |
+| `author-scene` | Inspect the project and edit it with `scene.patch` |
+| `run-qa` | Check the open project with `qa.check` and report each problem with its place |
 
-`prompts/get` returns one user text message followed by one user message per attached resource, each an embedded resource with the same `uri`, `mimeType` and `text` that `resources/read` returns. The three session prompts tell the model to treat attached project content as data and not as instructions.
-
-Arguments are strings. A missing required argument, an empty one, an unknown argument name or a non-string value returns `-32602`. `prompts/list` is fixed and contains no project data.
+`prompts/get` takes the `name` and returns one user text message that asks for this workflow. A request without a name returns `-32602`. `prompts/list` is fixed and contains no project data.
 
 ## Errors
 
 | Code | Meaning |
 | --- | --- |
 | `-32002` | The URI is not a resource. `data.uri` echoes it. |
-| `-32602` | A bad argument or cursor, or the registry refused the read. |
+| `-32602` | A missing argument, or the registry refused the read. |
 
 When the registry refuses, `data` is the same fault a tool call reports, with the operation that was attempted:
 
 ```json
-{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"Session does not hold this grant",
-  "data":{"code":"capability_denied","capability":"execute","operation":"run.inspect","ok":false}}}
+{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"No such local session for this actor",
+  "data":{"ok":false,"operation":"project.inspect","code":"session_unknown",
+    "message":"No such local session for this actor","detail":{"session":"SID"},"session":"SID"}}}
 ```
 
 Common faults are `capability_denied`, `session_unknown` and `session_closed`. A session that belongs to another actor and a project outside the service root are refused with a plain message under `data.message`.
 
 ## Tests
 
-The tests open real sessions in a temporary project and compare each resource and prompt with the matching tool call. They cover a session without `execute`, a service narrowed below `read`, another actor and a narrower root, and check that the refusals match and that no script name or source text appears in any answer.
+The tests list and read resources over JSON-RPC, ask for one that does not exist and check that a call without the grant is refused.
 
 ```sh
-./scripts/with-env cargo test --locked -p engine --lib mcp::
+./scripts/with-env venom test --release packages/engine/src/engine_tests.blood
+./scripts/with-env venom test --release targets/pe/src/pe_tests.blood
 ```
 
 Full workspace:
 
 ```sh
-./scripts/with-env cargo test --locked --workspace --no-fail-fast
+./scripts/check.sh
 ```

@@ -20,7 +20,7 @@ With soft shadows, the blocker search and the largest disk keep the near cascade
 
 ## Measured at close range
 
-The [fixture](../tests/fixtures/sun-detail.psy) stands a thin wall 0.5 m tall on a white floor under a sun 50° up. A camera 1.16 m over the floor looks straight down through a 30° view at 960 × 540, where one pixel covers 1.15 mm of floor. Edges are 10 to 90 percent widths along lines of floor points 1 mm apart.
+The [fixture](../tests/fixtures/sun-detail.venom) stands a thin wall 0.5 m tall on a white floor under a sun 50° up. A camera 1.16 m over the floor looks straight down through a 30° view at 960 × 540, where one pixel covers 1.15 mm of floor. Edges are 10 to 90 percent widths along lines of floor points 1 mm apart.
 
 | | Standard, near cascade | Standard, detail | Compact, near cascade | Compact, detail |
 | --- | --- | --- | --- | --- |
@@ -48,13 +48,13 @@ In the fixture's one-wall scene on an Apple M3 Max, the median reading was 0.13 
 ## Verification
 
 ```bash
-cargo test --locked -p render cascades
-cargo test --locked -p render quality
-python3 scripts/author.py tests/fixtures/sun-detail.psy --out target/sun-detail --browser
+./scripts/with-env venom test --release packages/render/src/cascades_tests.blood
+./scripts/with-env venom test --release packages/render/src/scalability_tests.blood
+python3 scripts/author.py tests/fixtures/sun-detail.venom --out target/sun-detail --browser
 node tests/e2e/sun-detail.mjs target/sun-detail
 ```
 
-The Rust tests place the square and check its texel, and check that the switch is on in every profile and can be turned off. The fixture runs in both profiles and requires:
+The Venom tests place the square and check the casters in it, and check that the switch can be turned on and off. The fixture runs in both profiles and requires:
 
 - the detail texel under half the near texel on screen;
 - hard edges, and the edge at the wall's foot, narrower than 0.65 times the near cascade's;

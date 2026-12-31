@@ -39,15 +39,20 @@ The make belongs to the player and its screen. The simulation never sees it, so 
 
 ## Rumble
 
-A world `step` can return `rumble` beside `sounds` and `events`.
+A world `step` can ask for rumble with `f.rumble`, which takes a list of requests.
 
-```js
-return {
-  step(f) {
-    const out = { state: f.state }
-    if (f.pressed.fire) out.rumble = [{ strong: 0.8, weak: 0.3, ticks: 12 }]
-    return out
-  }
+```venom
+@derive(std.Json)
+pub struct State {}
+
+@derive(std.Json)
+pub struct Shake { pub strong: f64, pub weak: f64, pub ticks: u32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.pressed("fire") {
+        let shakes: Vec<Shake> = [Shake { strong: 0.8, weak: 0.3, ticks: 12 }]
+        f.rumble(shakes)
+    }
 }
 ```
 
@@ -71,7 +76,7 @@ Rumble uses the browser's `vibrationActuator.playEffect("dual-rumble")`, or `hap
 
 Limits of this version:
 
-- Rumble is available from the world `step` result, in plain and SDK games. Behavior callbacks have no `c.rumble` call. That would change `crates/world/src/sdk/api.psy`, which is compiled into every SDK game and is part of its simulation id.
+- Rumble is available in the world `step`, in plain and SDK games. A behavior cannot call `f.rumble`.
 - Trigger motors are not addressed.
 - No physical controller was attached while this was built. The tests drive the real browser polling path with synthetic `Gamepad` objects and a recording actuator.
 
@@ -142,23 +147,34 @@ The figures are means over the shots of each shot's median, from four interleave
 
 A scripted game with the portable interface can seat two to four players on one display. Each player gets a camera and an area of the screen, and every player's input travels in the one input record of each tick.
 
-Declare the number of players in the game's controls:
+Declare the number of players in the game's controls, `play.controls`:
 
-```js
-const controls = {move: true, players: 2, actions: [{id: "fire", key: "Space", button: 0}]}
+```json
+{"move": true, "players": 2, "actions": [{"id": "fire", "key": "Space", "button": 0}]}
 ```
 
-Player one is the keyboard, plus any controller that joins it. Players two to four are controllers. Each of them sends the same actions and sticks under its own names, with the suffix `P2`, `P3` or `P4`. Player two's stick arrives as `moveXP2` and `moveYP2` and its button as `fireP2`, so the step reads `f.input.moveXP2` and `f.pressed.fireP2`. Player one keeps the plain names. These are ordinary input axes. They are recorded, replayed and checked like any other, and the 48-axis limit of an input record applies to all seats together. A declared action whose name collides with another seat's name, such as `fireP2` beside `fire` with two players, is rejected.
+Player one is the keyboard, plus any controller that joins it. Players two to four are controllers. Each of them sends the same actions and sticks under its own names, with the suffix `P2`, `P3` or `P4`. Player two's stick arrives as `moveXP2` and `moveYP2` and its button as `fireP2`, so the step reads `f.input("moveXP2")` and `f.pressed("fireP2")`. Player one keeps the plain names. These are ordinary input axes. They are recorded, replayed and checked like any other, and the 48-axis limit of an input record applies to all seats together. A declared action whose name collides with another seat's name, such as `fireP2` beside `fire` with two players, is rejected.
 
 A controller joins on its first press after it has been at rest. That press does not reach the game. Controllers fill players two to four first and then share player one with the keyboard. An unplugged controller's place stays reserved for the same device, which rejoins it without a press. Another controller takes a reserved place only when no other is free. `inspect().input.pads` lists the number of seats, each controller's zero-based seat and the reservations.
 
-The world `step` returns one camera per player as `views`:
+The world `step` gives one camera per player with `f.views`. Here `a` and `b` are the entities of the two players:
 
-```js
-return {state, actors, views: [
-  {eye: [a[0], 4.5, a[2] + 6], target: a, fov: 50},
-  {eye: [b[0], 4.5, b[2] + 6], target: b, fov: 50},
-]}
+```venom
+@derive(std.Json)
+pub struct State {}
+
+@derive(std.Json)
+pub struct View { pub eye: [f32; 3], pub target: [f32; 3], pub fov: f32 }
+
+priv fn behind(at: [f32; 3]) -> View {
+    View { eye: [at[0], 4.5, at[2] + 6.0], target: at, fov: 50.0 }
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let a = f.translation("a")
+    let b = f.translation("b")
+    f.views([behind(a), behind(b)])
+}
 ```
 
 | Field | Meaning |
@@ -167,7 +183,7 @@ return {state, actors, views: [
 | `roll` | Optional, in radians. |
 | `cut` | Optional. Restart this view's temporal history, as after a teleport. |
 
-The list holds up to four views and is committed with the tick, like `camera`, so a replay or a restored save shows the same split. The views are interpolated between ticks. A list of a different length starts in place. The list stays until a step returns a new one, and an empty list goes back to the single `camera`. A `camera` lock holds the list as it holds `camera`. A game that never returns `views` stores nothing new, so its state digests are unchanged.
+The list holds up to four views and is committed with the tick, like `camera`, so a replay or a restored save shows the same split. The views are interpolated between ticks. A list of a different length starts in place. The list stays until a step gives a new one, and an empty list goes back to the single `camera`. A `camera` lock holds the list as it holds `camera`. A game that never calls `f.views` stores nothing new, so its state digests are unchanged.
 
 | Players | Layout |
 |---|---|
@@ -179,8 +195,15 @@ While views are shown, world-anchored interface nodes (`world={[x,y,z]}` and `su
 
 A rumble request with a zero-based `seat` reaches only that player's controllers. `seat: 1` is player two, so in the example below player two's button shakes only player two's controller.
 
-```js
-if (f.pressed.fireP2) out.rumble = [{seat: 1, strong: 0.6, weak: 0.3, ticks: 12}]
+```venom
+@derive(std.Json)
+pub struct SeatShake { pub seat: u32, pub strong: f64, pub weak: f64, pub ticks: u32 }
+
+// in step
+if f.pressed("fireP2") {
+    let shakes: Vec<SeatShake> = [SeatShake { seat: 1, strong: 0.6, weak: 0.3, ticks: 12 }]
+    f.rumble(shakes)
+}
 ```
 
 Limits of this version:
@@ -225,10 +248,10 @@ On each XR frame `web/xr.mjs` reads `session.inputSources` in the active referen
 - **WebXR Hand Tracking**: when `"hand-tracking"` is exposed by the runtime, extracts `wrist`, `thumb-tip`, and `index-finger-tip` 6DoF poses plus thumb-to-index `pinch` strength (`0..1`) with Schmitt-trigger `pinching` hysteresis (`>= 0.72` engage, `<= 0.45` release).
 - **Per-hand haptics**: gameplay `rumble` requests with `hand: "left" | "right" | "both"` route through `web/input.mjs` (`Haptics`) to each matching controller's `gamepad.hapticActuators[0].pulse(intensity, durationMs)`.
 
-`web/input.mjs` (`XrInput`) quantizes every XR pose and axis (0.1 mm position, 1/10000 unit quaternion, 1/1000 analog levels) and pipes `xr` through the normal fixed-step simulation input journal (`crates/world/src/arcade/xr.rs`):
+`web/input.mjs` (`XrInput`) quantizes every XR pose and axis (0.1 mm position, 1/10000 unit quaternion, 1/1000 analog levels) and pipes `xr` through the normal fixed-step simulation input journal (`packages/world/src/xr.blood`):
 
-- `f.xr` inside `step(f)` exposes `{space, yawOffset, head, left, right}` with normalized `aim.forward`, `grip`, `trigger`, `squeeze`, `thumbstick`, `buttons`, `select`, `squeezePressed`, `pressed`/`released` edges, and `hand` (`wrist`, `thumbTip`, `indexTip`, `pinch`, `pinching`).
-- `f.input` also receives normalized left-stick movement (`moveX`, `moveY`), right-stick look (`lookX`, `lookY`, or discrete comfort `xrSnapTurn` when `comfort.snapTurn` is enabled), right trigger/grip/A mapped to actions 0/1, left trigger/grip/X mapped to actions 2/3, and normalized XR axes (`xrLeftTrigger`, `xrRightTrigger`, `xrLeftSqueeze`, `xrRightSqueeze`, `xrLeftPinch`, `xrRightPinch`, `xrLeftStickX/Y`, `xrRightStickX/Y`).
+- `f.xr<T>()` inside `step` reads `{space, yawOffset, head, left, right}` into a struct `T` of your own, with normalized `aim.direction`, `grip`, `trigger`, `squeeze`, `thumbstick`, `buttons`, `select`, `squeezePressed`, `pressed`/`released` edges, and `hand` (`wrist`, `thumbTip`, `indexTip`, `pinch`, `pinching`).
+- `f.input(name)` also gives normalized left-stick movement (`moveX`, `moveY`), right-stick look (`lookX`, `lookY`, or discrete comfort `xrSnapTurn` when `comfort.snapTurn` is enabled), right trigger/grip/A mapped to actions 0/1, left trigger/grip/X mapped to actions 2/3, and normalized XR axes (`xrLeftTrigger`, `xrRightTrigger`, `xrLeftSqueeze`, `xrRightSqueeze`, `xrLeftPinch`, `xrRightPinch`, `xrLeftStickX/Y`, `xrRightStickX/Y`).
 - Non-XR games omit `xr` completely so their state serialization and digests are untouched. XR sessions record every quantized XR snapshot in the deterministic input journal, replaying and restoring bit-for-bit across native and Wasm.
 
 ### 3D laser-pointer interaction in VR
@@ -239,11 +262,11 @@ While a diegetic panel or world-space UI is active in VR, `XrInput` emits `xrRay
 2. **Hand pinch ray** (`device: "xr-hand"`): uses the tracked hand's aim ray with pinch engage/release driving press/click/drag.
 3. **Gaze cursor fallback** (`device: "xr-gaze"`): when a diegetic panel is open with no controllers or hands present, casts from the head pose forward vector.
 
-The secondary controller button (`B` on right / `Y` on left, bit 5) sends `Back` to toggle pause/resume, and thumbstick Y scrolls scrollable containers under the active ray. `crates/interface/src/pick.rs` performs deterministic 3D ray-vs-surface intersection against curved/planar diegetic panels, world-space `surface={...}` panels, and `world={[x,y,z]}` billboards (respecting backface culling and committed terrain/physics occlusion) and renders a per-eye reticle quad at the hit point.
+The secondary controller button (`B` on right / `Y` on left, bit 5) sends `Back` to toggle pause/resume, and thumbstick Y scrolls scrollable containers under the active ray. `packages/interface/src/pick.blood` performs deterministic 3D ray-vs-surface intersection against curved/planar diegetic panels, world-space `surface={...}` panels, and `world={[x,y,z]}` billboards (respecting backface culling and committed terrain/physics occlusion) and renders a per-eye reticle quad at the hit point.
 
 ### How a frame reaches the headset
 
-The session exists on the page, and the WebGPU device lives in the game worker. A WebXR session cannot be moved to a worker, and wgpu cannot request an XR-compatible adapter. The WebXR/WebGPU binding (`XRGPUBinding`) therefore cannot be used, and the player takes this path instead:
+The session exists on the page, and the WebGPU device lives in the game worker. A WebXR session cannot be moved to a worker, and the player does not request an XR-compatible adapter. The WebXR/WebGPU binding (`XRGPUBinding`) therefore cannot be used, and the player takes this path instead:
 
 1. On each headset frame the page reads the viewer pose and `session.inputSources`. Each eye becomes a position, an orientation, frustum tangents, display rect, and optional `floorOffset`.
 2. The worker transforms any XR-space diegetic panel and `xrRay` pointer events through the same world-space stereo `Rig`, draws every eye side by side as views of one frame (including per-eye world-anchored and diegetic 3D UI), and copies the result into an `ImageBitmap` (keeping the page canvas as a mirror).
@@ -280,13 +303,15 @@ These were tested in unit tests and with simulated `navigator.xr`, `XRInputSourc
 Run these from the repository root. `./scripts/with-env` finds the local Node, Playwright and Chromium.
 
 ```bash
-./scripts/with-env cargo test --locked -p world --lib arcade::
-./scripts/with-env cargo test --locked -p interface --features compiler
-./scripts/with-env cargo test --locked -p render --lib -- lens stereo ui
+./scripts/with-env venom test --release packages/world/src/haptics.blood
+./scripts/with-env venom test --release packages/world/src/xr.blood
+./scripts/with-env venom test --release packages/world/src/control_plan_tests.blood
+./scripts/with-env venom test --release packages/interface/src/text_editing_xr_tests.blood
+./scripts/with-env venom test --release packages/render/src/render_tests.blood
 ./scripts/with-env node --test tests/unit/pads.test.mjs tests/unit/xr.test.mjs
 ```
 
-The browser test needs the player built into `target/client` and a web export of `tests/fixtures/bench-courtyard.psy` as `target/bench-courtyard`.
+The browser test needs the player built into `target/client` and a web export of `tests/fixtures/bench-courtyard.venom` as `target/bench-courtyard`.
 
 ```bash
 ./scripts/with-env scripts/wasm.sh web
@@ -294,16 +319,16 @@ The browser test needs the player built into `target/client` and a web export of
 
 `tests/e2e/stereo.mjs` draws a headset-like pair of eyes on `bench-courtyard`, compares each eye with the same eye drawn alone, verifies `local-floor` standing alignment vs crouch displacement, checks eye/floorOffset validation, and exercises deterministic 6DoF XR controller/hand input on `Game.controls`.
 
-`tests/fixtures/couch.psy` is a couch game for two controllers. Export it and play it by hand:
+`tests/fixtures/couch.venom` is a small game with one box to push and a button that rumbles. Export it and play it by hand:
 
 ```bash
-./scripts/with-env python3 -B scripts/author.py tests/fixtures/couch.psy --engine target/release/engine --out target/couch
+./scripts/with-env python3 -B scripts/author.py tests/fixtures/couch.venom --engine target/release/engine --out target/couch
 ```
 
-`tests/fixtures/split.psy` is a split-screen game for the keyboard and one controller. Export it to play it in a browser:
+`tests/fixtures/split.venom` is a split-screen game for the keyboard and one controller. Export it to play it in a browser:
 
 ```bash
-./scripts/with-env python3 -B scripts/author.py tests/fixtures/split.psy --engine target/release/engine --out target/split
+./scripts/with-env python3 -B scripts/author.py tests/fixtures/split.venom --engine target/release/engine --out target/split
 ```
 
 `tests/e2e/desktop_split.py` plays the same fixture in the desktop player. Build the player with `scripts/native.sh` first.

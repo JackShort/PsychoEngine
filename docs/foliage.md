@@ -52,13 +52,11 @@ The counts below compare the waiting beech silhouette with the fully resident on
 
 For every bearing and wind sample, the exterior count, loaded mask hash and loaded triangle count stayed the same. No interior count increased. The 19-sector check retained all 8 misses among 1,444 deep pixels. Its five-pixel count improved.
 
-Each affected near tree submitted 268 more triangles while waiting for details. The original bearing had three such instances. The isolated foundation gained 20,368 raw bytes. Across the foundation and scene index the Rust packers measured 7,653 extra gzip bytes or 13,728 extra Brotli bytes. The Node probe uses a different gzip encoder. A separate full scenery cook included the opaque wall changes. Together the two changes added 31,129 raw bytes, 13,461 gzip bytes and 10,360 Brotli bytes across those two files. The figures exclude other startup resources. The comparison used matching compiler settings and kept all 24,950 ordinary triangles unchanged. An optimized single-threaded native replay under concurrent load took about two additional seconds of offline work on this crown.
+Each affected near tree submitted 268 more triangles while waiting for details. The original bearing had three such instances. The isolated foundation gained 20,368 raw bytes. Across the foundation and scene index the engine's packers measured 7,653 extra gzip bytes or 13,728 extra Brotli bytes. The Node probe uses a different gzip encoder. A separate full scenery cook included the opaque wall changes. Together the two changes added 31,129 raw bytes, 13,461 gzip bytes and 10,360 Brotli bytes across those two files. The figures exclude other startup resources. The comparison used matching compiler settings and kept all 24,950 ordinary triangles unchanged. An optimized single-threaded native replay under concurrent load took about two additional seconds of offline work on this crown.
 
 These samples cannot guarantee coverage at arbitrary angles. A software check on 448 unseen synthetic views found 413 deep misses before and 252 after, normalized to a height of 320 px. A further test applied the chosen cards to all 16 placements at 24 views each. Deep misses fell from 68 to 47 on each profile. All 16 placements improved in aggregate over 5 px.
 
-Run `cargo test -j1 -p art --features cook refinement::foliage::` for eligibility, opacity, projection and budget checks. Use fresh output directories for each sweep with the commands above. Add `--sectors=17` for both upload orders, then `--sectors=23 --reverse=0 --material=0` for the one-order stress test. The independent check replaces 23 with 19. The geometry check below reads the two app directories directly.
-
-Here `before` and `after` are app directories relative to `root`. The last argument selects a masked prototype by name. The source check verifies that the original UV islands remain complete and that every new triangle comes from the same detail page.
+Run `./scripts/with-env venom test --release packages/art-cook/src/art_parity_tests.blood` for the opacity and projection checks. The scripts that ran the sweeps have since been removed.
 
 ### Reusing the rounding remainder
 
@@ -137,34 +135,9 @@ An isolated ABBA timing study used player 188 and changed only its leaf shader. 
 
 ## Card UVs on uneven texture sheets
 
-A branch can extend across a nominal atlas cell even when the source image has transparent space between neighboring branches. A regular UV grid then clips the tip. The surface cooker can recover disjoint, upright silhouettes from opacity and put the transparent gutters back between cards.
+A branch can extend across a nominal atlas cell even when the source image has transparent space between neighboring branches. A regular UV grid then clips the tip. `cutouts_fit` in `packages/art/src/material_filter.blood` recovers disjoint, upright silhouettes from opacity and puts the transparent gutters back between cards. No cooking step uses it now, so every sheet keeps its regular grid. The study below measured the six crown cards of the procedural conifer with fitted UVs.
 
-The procedural conifer uses this for its six crown cards on `spruce-tip` at surface slot 21 when `pine-spray` and `beech-bark` also exist. The other two sheets, imported meshes and their artist-assigned UVs stay unchanged. The reusable `art::material::cutouts::resolve::<N>` accepts a slot and column count. The public engine cooker passes the packaged surface reader. Geometry-only Rust callers of `cook` and `cook_with_models` retain their existing UVs.
-
-Set `settings.cardAtlas` on `asset.import` or `fab.import`. The packaged top-level value in asset settings overrides either preserved recipe.
-
-| Value | Result |
-| --- | --- |
-| Omitted | Fit only an alpha and leaf sheet with a complete, unambiguous layout where a silhouette crosses a nominal grid line. Regular or ambiguous sheets keep their old UVs. |
-| `false` | Keep the legacy mapping, including the separate apex UVs. |
-| `true` | Require the fit even on a regular grid. Require opacity at the expected slot. An ambiguous fit fails the build. |
-| Array | Use the supplied regions in order. For this slot give six normalized `[left, top, right, bottom]` rectangles, with origin at top left and strictly positive area inside the unit square. Region zero is also the apex. |
-
-The fitter reads the highest packaged tile up to 512 px at cook time. It groups eight-connected alpha values from 38/255 upward, ignores tiny components up to a total of 2% of qualifying pixels, then requires all six islands in two disjoint rows of three. A branch's lower strip estimates its stem. Crops leave side and top breathing room of roughly one twelfth, limited by the midpoint of each gap. A different layout or a rotated sheet should use authored rectangles. No texture pixels, runtime bindings or triangle counts change.
-
-For example, this local material recipe maps uneven columns in a two-row sheet.
-
-```json
-{
-  "kind": "surface",
-  "slot": 21,
-  "flags": 3,
-  "cardAtlas": [
-    [0.00, 0.00, 0.40, 0.50], [0.40, 0.00, 0.65, 0.50], [0.65, 0.00, 1.00, 0.50],
-    [0.00, 0.50, 0.25, 1.00], [0.25, 0.50, 0.70, 1.00], [0.70, 0.50, 1.00, 1.00]
-  ]
-}
-```
+It groups eight-connected alpha values from 38/255 upward, ignores tiny components up to a total of 2% of qualifying pixels, then requires all six islands in two disjoint rows of three. A branch's lower strip estimates its stem. Crops leave side and top breathing room of roughly one twelfth, limited by the midpoint of each gap. No texture pixels, runtime bindings or triangle counts change.
 
 ### Atlas study
 
@@ -181,33 +154,11 @@ The second measurement concerns switching geometry as pages arrive. Each delayed
 | 198, 23 sectors | Standard forest | 11,094 → 11,126 | 3 → 5 | 3 → 4 |
 | 198, 23 sectors | Compact forest | 18,353 → 16,898 | 2,775 → 1,995 | 1,445 → 910 |
 
-The default favors preserving complete silhouettes and fewer overall changes in the conifer and Compact forest. It has a small Standard interior penalty on both larger sweeps. Deep Compact misses also vary by angle. Use `false` when an existing composition depends on the original clipping or when matching a pinned build. Both original and fitted variants use the same placement seed, mesh counts, simulation, wind, lens and material bytes.
+The fit favors preserving complete silhouettes and fewer overall changes in the conifer and Compact forest. It has a small Standard interior penalty on both larger sweeps. Deep Compact misses also vary by angle. Both original and fitted variants use the same placement seed, mesh counts, simulation, wind, lens and material bytes.
 
 ## Broadleaf scale on distant meshes
 
-A reduced canopy can use one enlarged quad in place of several leaves. The original photograph then shows a single oversized blade with broad veins. The prototype cooker can shade each of those quads with a spray of smaller blades sampled from the same licensed surface. Four Banners uses the same 648 parent quads and 7,010 resident quads as before. The scene still uses the original leaf geometry and texture for material IDs, wind, visibility and shadow coverage.
-
-With an [approved cached source](fab.md), pass `kind: "prototype"` to `fab.import`. The following is one entry in `settings.parts`. The material in slot 24 must already be present, with alpha and leaves enabled.
-
-```json
-{
-  "node": 4, "slot": 24, "leaves": true,
-  "triangles": [320, 3840], "expand": [3.6, 1.2],
-  "leafClusters": true
-}
-```
-
-Use `leafClusters: true` to require the bake when the project builds. Use `false` to keep the original shading. Omitting it permits automatic selection on parts declaring `leaves: true`. Both mesh and surface must have distribution permission and recorded uses. The original asset digests, attributions and license terms remain authoritative. A new source or grant is never inferred from a generated material.
-
-Selection checks a single centered blade in the 512 px mask, a unique part on its slot and a pair of independent quad meshes with matching UV corners within each mesh. The parent needs at least 16 cards and the detail mesh at least five times as many. The mean parent card area must be 5.76 to 16 times the detail area. Separate islands, cropped atlases and unrelated surfaces normally skip the bake. An artist can disable it if a stylized sheet meets these tests.
-
-Each level gets at most one additional material. An explicit request takes priority, then stable asset order and part order. Up to four distinct candidate masks can be decoded. Eligible meshes using the selected source share the same result. Multiple required sources fail with a build error. Slots below 24 stay reserved. A free slot must fit within one slice of the existing arrays, so very sparse or full projects keep their old materials in automatic mode. The initial packet must fit in 8 KiB and all three packets together in 256 KiB.
-
-The derived material is named `<surface-id>/leaf-clusters` in `scenery.json`. Its digest covers the ordered 64, 256 and 512 px packets with their slot bytes normalized for transfer between levels. The cooker rotates tangent normals with the individual blades, shades overlaps and preserves the original opacity channel independently at every packaged resolution, including older independently resized masks. A signed marker in the fourth normal byte selects the shading layer on enlarged quads. Fine leaves and copied support triangles have no marker. The vertex stride, UVs, sampler count and fragment texture reads stay the same.
-
-### Follow the generated texture back to its source
-
-Use [`asset.inspect` with `variants:true`](fab.md#generated-material-identity) on the prepared surface. Compare its `leafClusters` entry to the bytes in each exported texture tier and to the part that references the generated slot. An available candidate can be absent from the exported game. This is useful when checking that a distant mesh uses the intended foliage texture after deduplication. Inspection does not cook a replacement into the live project.
+A reduced canopy can use one enlarged quad in place of several leaves. The original photograph then shows a single oversized blade with broad veins. The study below shaded each of those quads with a spray of smaller blades sampled from the same licensed surface. The engine has no such step now. Four Banners uses the same 648 parent quads and 7,010 resident quads as before. The scene still uses the original leaf geometry and texture for material IDs, wind, visibility and shadow coverage.
 
 ### Paired broadleaf measurements
 
@@ -232,9 +183,7 @@ Interleaved GPU timestamps covered three lenses and 288 measured frames per side
 
 ### Reproduce the comparison
 
-Run `cargo test -j1 -p engine surfaces::leaf_clusters::` to exercise eligibility, digest stability under slot remapping, independent alpha tiers and standalone packaging. The export test supplies synthetic frontend files. It checks source tampering and denied distribution for both the mesh and its surface.
+The comparison cooked the same project once with the shaded quads and once without, and showed both builds in the same web player. The scripts that compared them have since been removed.
 
-For a browser comparison, cook the same project with the original part marked `leafClusters: false` and with automatic selection, and show both builds in the same web player. The scripts that compared them have since been removed.
-
-The coverage comparator requires every recorded row to match, including both page orders and every interior threshold. The light comparator checks camera, game digest, object and material mask, geometry counts and image hashes before computing display-referred luma statistics. The other statistics include the entire frame, including buildings and sky.
+The coverage comparator required every recorded row to match, including both page orders and every interior threshold. The light comparator checked camera, game digest, object and material mask, geometry counts and image hashes before computing display-referred luma statistics. The other statistics included the entire frame, including buildings and sky.
 

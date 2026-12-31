@@ -1,6 +1,6 @@
 # PsychoEngine agent setup
 
-Use a signed build for your machine. The native `pe` program includes the Psychoscript compiler and runtime, MCP, a prebuilt WebGPU player, reusable templates, API schemas, the compiled plugins and the `psychoengine` skill. Creating games needs no Rust or Python installation. A WebGPU adapter is required for real-time rendering and in-engine films.
+Use a signed build for your machine. The native `pe` program includes the Venom script compiler and runtime, MCP, a prebuilt WebGPU player, reusable templates, API schemas, the compiled plugins and the `psychoengine` skill. Creating games needs no Python installation. A WebGPU adapter is required for real-time rendering and in-engine films.
 
 ## From a published release
 
@@ -45,11 +45,11 @@ pe describe scene.patch
 pe mcp
 ```
 
-Copy the directory returned by `pe skill` to your agent's skills folder as `psychoengine`. For a Codex installation with the default location, use the following commands with the path from that response.
+The `path` that `pe skill` returns names the skill's `SKILL.md`. Copy the directory that holds it to your agent's skills folder as `psychoengine`. For a Codex installation with the default location, set `SKILL_PATH` to that path and use the following commands.
 
 ```sh
 mkdir -p "$HOME/.codex/skills"
-cp -R "$SKILL_PATH" "$HOME/.codex/skills/psychoengine"
+cp -R "$(dirname "$SKILL_PATH")" "$HOME/.codex/skills/psychoengine"
 ```
 
 Choose a new destination or review any existing skill before replacing it. Register a stdio MCP server named `psychoengine`. Point its command to the installed dispatcher if the agent host uses a separate PATH.
@@ -67,17 +67,26 @@ pe project.create --path "$PWD/island" --template blank --key create-island
 pe session.open --project "$PWD/island" --key open-island
 # Set SID from the returned session field.
 pe --session "$SID" scene.query --limit 8
-pe --session "$SID" script.run build.psy --key first-pass
+pe --session "$SID" script.run build.venom --key first-pass
 pe --session "$SID" build.create --key build-island
 ```
 
-Write `build.psy` as a Psychoscript function body. For a first read use `return await call("scene.query",{limit:8})`. Read `pe guide preview` to author and inspect visible changes—standard `render.capture`, `render.sweep`, and `view.diagnose` run natively on the bundled warm headless GPU worker without downloading Chromium. The first explicit browser operation (`backend: "browser"`, live dev browser, or browser film) prepares a private browser runtime on demand; `pe browser status`, `pe browser install`, and `pe browser verify` inspect or pre-stage it explicitly. See [browser runtime](browser-runtime.md) for offline configuration.
+Write `build.venom` as a Venom script. It returns the operations to run. For a first read use:
+
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[{"op":"scene.query","args":{"limit":8}}]}"#)
+}
+```
+
+Read `pe guide preview` to author and inspect visible changes—standard `render.capture`, `render.sweep`, and `view.diagnose` run natively on the bundled warm headless GPU worker without downloading Chromium. The first explicit browser operation (`backend: "browser"`, live dev browser, or browser film) prepares a private browser runtime on demand; `pe browser status`, `pe browser install`, and `pe browser verify` inspect or pre-stage it explicitly. See [browser runtime](browser-runtime.md) for offline configuration.
 
 Open projects with absolute paths. Use unique request keys for writes and reuse a key only for an identical retry. Reconnect through `pe session.list` and `session.attach`. Merge a private branch and use `workspace.sync` before expecting changes on disk. Use `pe export "$PWD/island" --output dist/web` on the synchronized project or `export.web` for a session build. Exporting a game excludes the development control channel.
 
-The project's history is in `.engine/journal.sqlite`. A step of a large project stores only the parts of it that changed. A project that an older engine saved keeps its old revisions as whole copies, which can take gigabytes. Run `pe --session "$SID" workspace.compact --key compact-1` once to shrink it. Every revision stays readable. Both the first new step of a large project and `workspace.compact` change the journal's format, and older engines then refuse to open the project.
+The project's history is in `.engine/venom.sqlite`. A step of a large project stores only the parts of it that changed. A project that an older engine saved keeps its old revisions as whole copies, which can take gigabytes. Run `pe --session "$SID" workspace.compact --key compact-1` once to shrink it. Every revision stays readable. Both the first new step of a large project and `workspace.compact` change the format of the history, and older engines then refuse to open the project.
 
-The version in Venom keeps its own history in `.engine/venom.sqlite` and does not open the journal. It sees the project's files only, so run `workspace.sync` before you open a project with it.
+A project may also have a `.engine/journal.sqlite`, the history of a much older engine. The engine does not open or change it. It reads the project's files, so changes that were never synchronized to the files are only in that older history.
 
 Each version of the engine compiles a game's scripts in a form of its own, and no other version can run them. So after an update or a rebuild:
 
@@ -86,7 +95,7 @@ Each version of the engine compiles a game's scripts in a form of its own, and n
 - An older build can't run in the engine or the desktop player any more. A call that names one says so. Make a new build of the revision with `build.create`. `export.web` still takes the older build, because that has its own web player.
 - The engine and the players must come from the same source. `./scripts/build.sh` builds the engine and the web player, and `./scripts/native.sh` the desktop player. `build.create` and the exports refuse a player that can't run the scripts of this engine, and nothing uses a web player or a desktop player that [was built from other sources](native-player.md#a-player-from-other-sources).
 
-Find the selected version's files in the `home` field of `pe doctor`. When running `./pe` from a source checkout instead of an installed release, `pe doctor` also reports a `checkout` section with `binaryStale`, `playerStale` and `nativePlayerStale`. The first goes by dates, the other two by the sources that each player was built from. Run `./scripts/build.sh` when `binaryStale` is true. It builds the engine, the web player and all plugins. Run `./scripts/wasm.sh web` when only `playerStale` is true: the web player is missing, or was built from other sources than this engine. Run `./scripts/native.sh` when `nativePlayerStale` is true. It builds the desktop player. The `examples/programs/lib` directory contains reusable Psychoscript functions for scene creation, movement, characters, diagnostics and districts plus a JSX and CSS example. Copy only the helpers you need into your project.
+Find the selected version's files in the `home` field of `pe doctor`. When running `./pe` from a source checkout instead of an installed release, `pe doctor` also reports a `checkout` section with `binaryStale`, `playerStale` and `nativePlayerStale`. The first goes by dates, the other two by the sources that each player was built from. Run `./scripts/build.sh` when `binaryStale` is true. It builds the engine, the web player and all plugins. Run `./scripts/wasm.sh web` when only `playerStale` is true: the web player is missing, or was built from other sources than this engine. Run `./scripts/native.sh` when `nativePlayerStale` is true. It builds the desktop player. The `examples/programs/lib` directory contains reusable Venom functions for scene creation, movement, characters, diagnostics and districts plus a JSX and CSS example. Copy only the helpers you need into your project.
 
 See `pe api` for complete schemas, [the plugin guide](../PLUGINS.md) for the compiled plugins and [Fab](fab.md) for the consent and license workflow. Reference games and their acquired assets are separate from the engine.
 
@@ -120,6 +129,6 @@ For example, a client working outside the game directory can save the following 
 {"project":"/work/island","requestKey":"open-island"}
 ```
 
-Run `pe session.open --args open.json`. A positional project path, `--project`, inline JSON, a regular JSON file and JSON on standard input select the same project. For streamed JSON use `pe session.open -` or `pe session.open --args -`. A bare `-` after `script.run` or `script.submit` continues to mean Psychoscript source.
+Run `pe session.open --args open.json`. A positional project path, `--project`, inline JSON, a regular JSON file and JSON on standard input select the same project. For streamed JSON use `pe session.open -` or `pe session.open --args -`. A bare `-` after `script.run` or `script.submit` continues to mean Venom source.
 
 Start a dedicated MCP server with `pe mcp --session ID` or `pe mcp --args session.json`, where the file contains `{"session":"ID"}` with the returned ID. An unbound server chooses its version at startup, before it can receive any project requests. Start it in the pinned game directory or select its version in the environment. Use separate server processes for games requiring different engines.

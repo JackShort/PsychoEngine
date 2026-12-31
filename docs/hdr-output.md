@@ -63,7 +63,7 @@ All three profiles make the same choice and run the same transform. The cost is 
 
 ## Measured behaviour
 
-The [grading fixture](../tests/fixtures/grading.psy) has eight coloured panels and eight white panels whose emission doubles from one to the next. `tests/e2e/hdr-output.mjs` draws the same frames over three connections: no `output` option, `auto`, and `hdr` with a headroom of 4. It runs in headless Chromium 147 with WebGPU on an Apple M3 Max, at 960 × 540. Each grade set is the one `tests/e2e/grading.mjs` measures.
+The [grading fixture](../tests/fixtures/grading.venom) has eight coloured panels and eight white panels whose emission doubles from one to the next. `tests/e2e/hdr-output.mjs` draws the same frames over three connections: no `output` option, `auto`, and `hdr` with a headroom of 4. It runs in headless Chromium 147 with WebGPU on an Apple M3 Max, at 960 × 540. Each grade set is the one `tests/e2e/grading.mjs` measures.
 
 **SDR is unchanged.** Chromium reports a standard range here, so `auto` resolved to SDR. Its five frames matched the frames without an `output` option exactly: the largest code difference was 0. The existing grading tests (`grading.mjs`, `grading.py`, `grade-film.py`) passed unchanged with 0 code error.
 
@@ -96,7 +96,7 @@ A midtone is a sample below 0.6 in the SDR frame. No frame passed the headroom. 
 
 Present times are medians of three readings. One surface image is 16,588,800 bytes in HDR and 8,294,400 in SDR. The renderer's memory estimate was 181,440,720 bytes in every mode. In HDR the frame peaked at 4.05 times SDR white. 32.2% of its pixels were above white, 5.4% above twice white and 0.33% above four times white. The menu's pause button had the same codes in the SDR and HDR captures.
 
-**Switching while a game runs.** [The output-switch fixture](../tests/fixtures/output-switch.psy) has eight coloured boxes and eight white boxes whose emission triples from one to the next. Its game screen has three buttons that send `command("output", …)`. `tests/e2e/output-switch.mjs` plays the exported page in headless Chromium 147. It presses HDR, SDR and Auto, then changes the page's `(dynamic-range: high)` answer with Auto chosen, then presses SDR and HDR again.
+**Switching while a game runs.** [The output-switch fixture](../tests/fixtures/output-switch.venom) has eight coloured boxes and eight white boxes whose emission triples from one to the next. Its game screen has three buttons that send `command("output", …)`. `tests/e2e/output-switch.mjs` plays the exported page in headless Chromium 147. It presses HDR, SDR and Auto, then changes the page's `(dynamic-range: high)` answer with Auto chosen, then presses SDR and HDR again.
 
 * Every change reconnected the renderer and kept the game running. The tick went on, nothing recovered, and the game's `requested → mode` line matched the report.
 * From the press to the first frame in the new mode took 0.11 to 1.23 s over four runs, measured in steps of the page's statistics messages. The worker's frame counter starts again at each reconnect.
@@ -137,13 +137,13 @@ macOS reports the headroom the display has now, and it climbs once a window pres
 ## Tests
 
 ```sh
-cargo test --locked -p world grading
-cargo test --locked -p render --lib output
+./scripts/with-env venom test --release packages/engine/src/grade_reads.blood
+./scripts/with-env venom test --release targets/player-desktop/src/display_output.blood
 node --test tests/unit/support.test.mjs
-python3 scripts/author.py tests/fixtures/grading.psy --out target/grade-study --browser
+python3 scripts/author.py tests/fixtures/grading.venom --out target/grade-study --browser
 node tests/e2e/hdr-output.mjs target/grade-study
 python3 tests/e2e/hdr_output.py target/grade-study
 python3 tests/e2e/output_switch.py --desktop
 ```
 
-The Rust tests cover the transform below and above each knee, gamma and contrast in HDR, the choice of mode, the display range, and decoding a read-back surface. The support test covers the stored choice and the display range a page sends. `tests/e2e/hdr-output.mjs` writes `hdr/summary.json` and `hdr/display.json` to the fixture folder. `tests/e2e/hdr_output.py` reads `display.json` and writes `hdr/prediction.json`. `tests/e2e/output_switch.py` authors the output-switch fixture into `target/output-switch` and runs `tests/e2e/output-switch.mjs`. With `--desktop` it also runs the desktop player's switches and the scRGB comparison, and writes `switch.json` and `desktop.json`. The Rust tests also cover a window's move to an SDR display and back, and the scRGB white and capture encoding.
+The Venom tests cover `grade.inspect` in SDR and with a headroom, the choice of mode, the display range and a drop of the headroom to 1. The support test covers the stored choice and the display range a page sends. `tests/e2e/hdr-output.mjs` writes `hdr/summary.json` and `hdr/display.json` to the fixture folder. `tests/e2e/hdr_output.py` reads `display.json` and writes `hdr/prediction.json`. `tests/e2e/output_switch.py` authors the output-switch fixture into `target/output-switch` and runs `tests/e2e/output-switch.mjs`. With `--desktop` it also runs the desktop player's switches and the scRGB comparison, and writes `switch.json` and `desktop.json`.

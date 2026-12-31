@@ -4,47 +4,52 @@ Use `models.prepare` to make a reusable textile panel. It can hang in the scene,
 
 ## Cook and dress
 
-This Psychoscript creates a lined silk panel and attaches it to an existing character. Supply `ctx.input.body` and `ctx.input.collar` from the fitted body. The collar needs a node or role, the local offset in metres and its XYZW rotation. Use the parent's fitted bind axes to express these values. A typical local coordinate system has +X across the top seam, −Y down and −Z facing out from the wearer's back.
+These commands create a lined silk panel and attach it to an existing character. Set `BODY` to the ID of the fitted body and take the values of `collar` from it. `REV` is the `revision` of `session.attach`, and later the `revision` that the edit before returned. The collar needs a node or role, the local offset in metres and its XYZW rotation. Use the parent's fitted bind axes to express these values. A typical local coordinate system has +X across the top seam, −Y down and −Z facing out from the wearer's back.
 
-```js
-const panel = await call("models.prepare", {
-  id:"mantle", base:ctx.revision, requestKey:"make-mantle",
-  author:"Wardrobe study", license:"Original panel", distribute:false,
-  geometry:{
-    kind:"drape", width:.364, hem:.798, length:1.082, segments:[26,18],
-    fabric:"silk", color:"#7e233a", pleats:4.12, depth:.026, wrap:.023, trail:.218,
-    trim:{color:"#ddb983",width:.034},
-    supports:[
-      {a:[0,-.246,.12],b:[0,-.58,.09],radius:.162},
-      {a:[0,-.648,.104],b:[0,-.85,.166],radius:.208}
+```sh
+pe --session "$SID" models.prepare --base "$REV" --id mantle --key make-mantle \
+  --author "Wardrobe study" --license "Original panel" --distribute false \
+  --settings '{"coarseTriangles":214,"threshold":121}' --geometry '{
+    "kind":"drape", "width":0.364, "hem":0.798, "length":1.082, "segments":[26,18],
+    "fabric":"silk", "color":"#7e233a", "pleats":4.12, "depth":0.026, "wrap":0.023, "trail":0.218,
+    "trim":{"color":"#ddb983","width":0.034},
+    "supports":[
+      {"a":[0,-0.246,0.12],"b":[0,-0.58,0.09],"radius":0.162},
+      {"a":[0,-0.648,0.104],"b":[0,-0.85,0.166],"radius":0.208}
     ],
-    motion:{
-      name:"flutter", seconds:2.4, samples:20,
-      wind:[.31,.33,-3.26], gust:[4.42,.63,-2.93]
+    "motion":{
+      "name":"flutter", "seconds":2.4, "samples":20,
+      "wind":[0.31,0.33,-3.26], "gust":[4.42,0.63,-2.93]
     }
-  },
-  settings:{coarseTriangles:214, threshold:121}
-})
-const slots = {
-  profile:{sockets:{collar:{...ctx.input.collar,accepts:["cape"]}}},
-  parts:{mantle:{asset:"mantle",socket:"collar",kind:"cape",clips:{flutter:"wave-cloth"}}}
-}
-const fit = await call("models.character", {
-  id:ctx.input.body, ...slots, table:"fit", lod:"fine"
-})
-if (!fit.compatible || !fit.rows[0].complete || fit.rows[0].crossingPartTriangles)
-  return {fit}
-return await call("models.assemble", {
-  id:"guide", source:ctx.input.body, base:panel.revision,
-  requestKey:"dress-guide", ...slots
-})
+  }'
+PROFILE='{"sockets":{"collar":{"node":"spine","offset":[0,0.4,-0.165],"rotation":[0,0,0,1],"accepts":["cape"]}}}'
+PARTS='{"mantle":{"asset":"mantle","socket":"collar","kind":"cape","clips":{"flutter":"wave-cloth"}}}'
+pe --session "$SID" models.character --id "$BODY" --profile "$PROFILE" --parts "$PARTS" --table fit --lod fine
 ```
 
-Set the resulting model as an actor's visual. To play the gait and garment together, return the following actor update from the game's `step(f)`. The caller can vary the layer's weight or speed, choose another start phase or use the same material and panel without motion.
+The fit is good if `compatible` is true, `rows[0].complete` is true and `rows[0].crossingPartTriangles` is 0. Otherwise move the collar and look again. Then build the dressed model:
 
-```js
-const flutter={clip:"wave-cloth",weight:1,additive:true,speed:0,seconds:(f.tick%144)/60}
-return {actors:{pilot:{clip:"walk_inplace",seconds:f.tick/60,animation:{layers:[flutter]}}}}
+```sh
+pe --session "$SID" models.assemble --base "$REV" --id guide --source "$BODY" \
+  --profile "$PROFILE" --parts "$PARTS" --key dress-guide
+```
+
+Set the resulting model as an actor's visual. To play the gait and garment together, set both from the game's `step`. The script can vary the layer's weight or speed, choose another start phase or use the same material and panel without motion.
+
+```venom
+@derive(std.Json)
+struct Layer { clip: str, weight: f32, additive: bool, speed: f32, seconds: f32 }
+@derive(std.Json)
+struct Motion { layers: Vec<Layer> }
+
+pub fn step(mut _s: State, mut f: pe.Frame) {
+    f.set_clip("pilot", "walk_inplace")
+    f.set_seconds("pilot", f.tick.to_f32() / 60.0f32)
+    f.set_field("pilot", "animation", Motion { layers: [Layer {
+        clip: "wave-cloth", weight: 1.0f32, additive: true, speed: 0.0f32
+        seconds: (f.tick % 144u32).to_f32() / 60.0f32
+    }] })
+}
 ```
 
 The socket inherits body motion. A socket part's optional `clips` maps source clip names to unique character action names. These clips may only animate morph weights on the selected donor pieces. The assembler redirects channels, copies only their keys and omits the donor's other tracks and markers. A missing target, mixed transform track or conflicting action fails selection. Replacing or detaching the part reassembles from the recorded source.
@@ -72,7 +77,7 @@ Inspect `quality` for the fixed step, projection count, number of pins, peak axi
 
 ## Measurement on a private body
 
-The authoring test requires a prepared +Z biped with `spine_03` and `walk_inplace`. It reads the local asset and prepares a fresh private fixture without an acquisition or export. It checks the public Psychoscript call, probes the actual posed triangles to set collar depth, compares preview and publication, and records native checkpoints. The browser test reads the built WebGPU player.
+The authoring test requires a prepared +Z biped with `spine_03` and `walk_inplace`. It reads the local asset and prepares a fresh private fixture without an acquisition or export. It checks the public call, probes the actual posed triangles to set collar depth, compares preview and publication, and records native checkpoints. The browser test reads the built WebGPU player.
 
 In a local run on the licensed walking character, an initial 117 mm collar offset had 64 intersecting garment triangles at bind. Probing outward found clear samples at 165 mm. The final offset included a 4 mm allowance. The 513-vertex panel had 2,799 constraints and used 660 steps. At 80 phase checks the largest stretch was 2.34%, compression 2.95% and seam error below 0.000001 m. The prepared panel occupied 319,427 bytes before packaging.
 
@@ -107,8 +112,8 @@ Existing emitters stay on the stateless analytic `emit_particles` kernel unless 
 
 Sparks and ribbons have their own brightness, so they glow in the dark. For blood, soil or debris set `sceneLight: true` in the emitter's `simulation`. It works on both kinds of emitter, analytic and stateful, and covers every sprite the emitter draws: billboards, ribbons of any length and `subEmitter` bursts. They then return the sun, sky and lamps as plain dust returns the sun and sky, and lose the hot core.
 
-```js
-simulation: {sceneLight: true, ribbon: {segments: 1}, subEmitter: {color: "#5a0a0c"}}
+```json
+{"simulation": {"sceneLight": true, "ribbon": {"segments": 1}, "subEmitter": {"color": "#5a0a0c"}}}
 ```
 
 - `color`, and an actor's `tint` and `emission`, still multiply the result. Leave `emission` at 1. Do not dim it by hand for the night.
@@ -162,10 +167,22 @@ Use `space: "world"` for a directional effect on an actor that turns, and for an
 
 **To let blood, smoke or sparks finish after the thing they came from is gone**, put the emitter on an actor of its own, without a `parent`. Give the emitter a `simulation`, place the actor at the source, and pulse the rate:
 
-```js
-// `spray` is an entity with a Driver and an Emitter {rate: 0, simulation: {space: 'world', ...}}
-if (hit) return {actors: {crate: {visible: false}, spray: {snap: true, translation: at, rotation, emitter: {rate: 300}}}}
-return {actors: {spray: {emitter: {rate: 0}}}}
+```venom
+// `spray` is an entity with a Driver and an Emitter {rate: 0, simulation: {space: "world", ...}}
+@derive(std.Json)
+struct Burst { snap: bool, translation: [f32; 3], rotation: [f32; 4], emitter: Rate }
+@derive(std.Json)
+struct Rate { rate: f32 }
+
+pub fn step(mut _s: State, mut f: pe.Frame) {
+    let hit = f.pressed("action")
+    if !hit { f.set_emitter_rate("spray", 0.0f32); return }
+    let at = f.pose("crate")
+    f.set_visible("crate", false)
+    f.change("spray", Burst {
+        snap: true, translation: at.translation, rotation: at.rotation, emitter: Rate { rate: 300.0f32 }
+    })
+}
 ```
 
 Hiding or destroying `crate` does not touch `spray`. If `spray` comes from a pool, destroy it only once its `lifetime` has passed. An emitter on `crate` itself disappears with it, and so does one attached to it that has no Driver. When the actor itself has to stay, set `rate: 0` and leave it visible until the particles are gone.
@@ -176,20 +193,20 @@ An emitter without a `simulation` keeps no births. All its particles disappear a
 
 ### Interactive XPBD cloth & Verlet hair-strand grooms (`sim_xpbd.wgsl`)
 
-`crates/art/src/cloth.rs` (`ClothTopology`, `ClothCollider`, `ClothParams`), `plugins/importers/src/model/strands.rs` (`extract_alembic_guides`, `guides_from_card_metadata`, `bind_card_vertices_to_guides`), and `plugins/cloth/src/xpbd/mod.rs` (`XpbdClothSim`, `HairStrandGroomSim`, `GpuXpbdRunner`) pair a CPU reference with the standalone WGSL compute kernel `plugins/cloth/shaders/sim_xpbd.wgsl`:
+`plugins/cloth/src/xpbd.blood` (`ClothTopology`, `ClothCollider`, `ClothParams`), `plugins/cloth/src/hair_ties_groom.blood` (guide strands), `plugins/cloth/src/xpbd_sim.blood` (`XpbdClothSim`) and `plugins/cloth/src/xpbd_hair.blood` (`HairStrandGroomSim`) pair a CPU reference with the standalone WGSL compute kernel `plugins/cloth/shaders/sim_xpbd.wgsl`:
 
 - **XPBD Cloth:** Graph-colored vertex-disjoint distance stretch constraints, bending constraints on the signed angle between neighbouring triangles (exact for flat cloth too, and a rest fold keeps its side), air forces on each triangle (drag along its normal, `dot(n, v_rel) * n`, and `lift` along its face), sphere and capsule collider push-out with Coulomb friction, pinned socket anchors, and opt-in strain-based tearing (`max_stretch_ratio`) that cleanly splits overstretched edges without NaNs or exploding vertices.
 - **Hair-Strand Grooms:** Follow-the-Leader / XPBD Verlet guide-strand chains, up to 4,096 per piece, taken from the strands that the importer grows on hair cards, with head-bone root attachment lock, tunable head-velocity inertia, skull/neck/shoulder capsule push-out, wind flutter, and 4-guide smooth skinning onto render hair cards and ribbons.
 
 #### Live renderer wiring (`PresentationSim`)
 
-`PresentationSim` (`plugins/cloth/src/xpbd/mod.rs`) wires `XpbdClothSim`, `HairStrandGroomSim`, and `GpuXpbdRunner` live into `Visuals` and `Renderer::draw` with zero overhead on ordinary scenes:
+`plugins/cloth/src/live_*.blood` wires `XpbdClothSim`, `HairStrandGroomSim` and their GPU runs live into the renderer with zero overhead on ordinary scenes:
 
-- **Automatic discovery & explicit opt-in:** Non-clustered, non-viewmodel pieces activate automatically for `Tress::Strands` hair-strand grooms (both base and streamed detail LODs when `allow_strands` is enabled) and for cloth. Cloth is every piece of a model whose settings have [`liveCloth`](#settingslivecloth), and any `Family::Fabric` piece with a cloth material tag (`cape`, `cloak`, `mantle`, `drape`, `banner`, `flag`, `curtain`, `cloth_sim`, `live_cloth`, `xpbd_cloth`). Pieces with blend shapes and pieces of fewer than 8 triangles are left out. Static `Family::Fabric` meshes without opt-in stay rigid at rest with zero live-sim allocations. Native callers can also attach simulations explicitly via `Visuals::register_cloth` and `Visuals::register_groom`.
+- **Automatic discovery & explicit opt-in:** Non-clustered, non-viewmodel pieces activate automatically for `Tress::Strands` hair-strand grooms (both base and streamed detail LODs when `allow_strands` is enabled) and for cloth. Cloth is every piece of a model whose settings have [`liveCloth`](#settingslivecloth), and any `Family::Fabric` piece with a cloth material tag (`cape`, `cloak`, `mantle`, `drape`, `banner`, `flag`, `curtain`, `cloth_sim`, `live_cloth`, `xpbd_cloth`). Pieces with blend shapes and pieces of fewer than 8 triangles are left out. Static `Family::Fabric` meshes without opt-in stay rigid at rest with zero live-sim allocations.
 - **Shaders ahead of the level:** The simulation has 12 compute pipelines. When the coming level has cloth or hair, they compile behind the running game, and the level opens once they are there. The renderer keeps them for every later level. A game that starts with cloth compiles them while it loads. Films, stills and clips simulate on the CPU and need none. `tests/e2e/first_use.py` changes to such a level and fails on a pause of over a second.
 - **Zero extra forward bindings & `SLAB_FLAG` coexistence:** Live displacements and recomputed cloth normals are emitted directly by `sim_xpbd.wgsl` (`xpbd_sync_pose`, `xpbd_emit_hair_deltas`) and `cloth_wrap.wgsl` (`wrap_normals`, `wrap_vertices`) into ping-pong `Sample::Frame` / `Space::Offset` banks inside the existing `@binding(26) model_deltas` buffer during `Pass::Deformation` (before shadow cascades, Reverse-Z depth prepass, and forward shading). Stream descriptors chain their inner morph/slab word (`refs.w` -> word 3), preserving full coexistence with morph targets and Wave 3A `SLAB_FLAG` Substrate descriptors as well as exact current/previous motion vectors.
-- **Detail levels of cloth:** Each piece has one simulation, always on the coarse mesh. `cloth_wrap.rs` binds every vertex of the coarse and the fine mesh to the coarse triangle closest to it at rest, and the GPU moves the vertices with those triangles. Triangles are rounded by the normals of their corners, so a fine mesh does not show the edges of the coarse one. A fine mesh that arrives is bound at 1,024 vertices a frame, and the moving coarse mesh stays in view until that is done. A change of level neither stops nor resets the simulation. The first frame after it also gets the pose of the frame before, for its motion vectors.
-- **Determinism & cuts:** Timesteps clamp to `[0, 1/30]` s, a reset of the picture's history (a new render size, a window resize, a camera cut) leaves live cloth and hair moving and binds `old == now` for that frame (zero motion streaks). They snap cleanly back to rest when a save or another scene is loaded, when game time runs backwards or jumps more than a second, when the piece was not drawn in the last frame, and when its actor moves more than 1.5 m in the frame of a camera cut. Films, stills and clips [simulate their way to each picture](cinema.md#cloth-hair-ribbons-and-droplets), deterministically on the CPU reference solver. `replaceModels`/`replaceScene` reset simulation state cleanly via `Visuals::new`.
+- **Detail levels of cloth:** Each piece has one simulation, always on the coarse mesh. `xpbd_wrap.blood` binds every vertex of the coarse and the fine mesh to the coarse triangle closest to it at rest, and the GPU moves the vertices with those triangles. Triangles are rounded by the normals of their corners, so a fine mesh does not show the edges of the coarse one. A fine mesh that arrives is bound at 1,024 vertices a frame, and the moving coarse mesh stays in view until that is done. A change of level neither stops nor resets the simulation. The first frame after it also gets the pose of the frame before, for its motion vectors.
+- **Determinism & cuts:** Timesteps clamp to `[0, 1/30]` s, a reset of the picture's history (a new render size, a window resize, a camera cut) leaves live cloth and hair moving and binds `old == now` for that frame (zero motion streaks). They snap cleanly back to rest when a save or another scene is loaded, when game time runs backwards or jumps more than a second, when the piece was not drawn in the last frame, and when its actor moves more than 1.5 m in the frame of a camera cut. Films, stills and clips [simulate their way to each picture](cinema.md#cloth-hair-ribbons-and-droplets), deterministically on the CPU reference solver. `replaceModels`/`replaceScene` reset simulation state cleanly.
 - **Telemetry (`report().geometry.presentationSim` and `report().geometry.visuals.presentationSim`):**
 
 | Key | Meaning |
@@ -203,7 +220,7 @@ An emitter without a `simulation` keeps no births. All its particles disappear a
 | `limit` | Bytes that all live cloth and hair may take in the delta buffer, 0 without any. |
 | `tears` | Cumulative torn edge count across active cloth instances. |
 | `bytes` | Total GPU bytes allocated for XPBD compute buffers and ping-pong delta banks (`0` when unused). |
-| `gpuDispatches` | Cumulative GPU compute dispatches encoded by `PresentationSim`. |
+| `gpuDispatches` | Cumulative GPU compute dispatches encoded by live cloth and hair. |
 
 #### `settings.liveCloth`
 
@@ -252,6 +269,6 @@ Full lists for 30 walking capes of 512 triangles cost 0.5 ms a frame on the proc
 
 #### Hair strands and their guides
 
-Up to 4,096 strands of a piece are simulated. Every vertex of the others follows the four of these guides that are nearest to it at rest (`hair_ties.rs`). The guides are found when the detailed level of the hair arrives, and all placements of the model share them. Until then the hair draws its cards alone.
+Up to 4,096 strands of a piece are simulated. Every vertex of the others follows the four of these guides that are nearest to it at rest (`hair_ties.blood`). The guides are found when the detailed level of the hair arrives, and all placements of the model share them. Until then the hair draws its cards alone.
 
 No frame waits for this search. A computer does it on other threads, a browser in parts of 1,024 vertices a frame. A head of 9,000 strands, which is 190,000 vertices, takes 30 to 45 ms on a computer and about three seconds in a browser that draws 60 frames a second. A film or a still waits for it.

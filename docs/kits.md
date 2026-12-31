@@ -29,7 +29,7 @@ A kit can hold a parts library for [modeler recipes](modeler.md#parts-libraries)
 
 ## Gameplay, migration and rollback
 
-Use `sdk.components`, `sdk.events`, `sdk.queries`, `sdk.behaviors`, [shared gameplay libraries](libraries.md), `sdk.scripts`, `sdk.routes` and `sdk.prefabs`. Prefix these names with the kit ID and a dot. Behaviors use the standard [Psychoscript gameplay contracts](sdk.md). The installer checks its ownership of project declarations on later edits. A component override on a prefab instance belongs to that instance. A change to inherited fields propagates to existing instances when their prefab updates.
+Use `sdk.components`, `sdk.events`, `sdk.queries`, `sdk.behaviors`, [shared gameplay libraries](libraries.md), `sdk.scripts`, `sdk.routes` and `sdk.prefabs`. Prefix these names with the kit ID and a dot. Behaviors use the standard [gameplay contracts](sdk.md). The installer checks its ownership of project declarations on later edits. A component override on a prefab instance belongs to that instance. A change to inherited fields propagates to existing instances when their prefab updates.
 
 [Cadence 2.0.0](../kits/cadence/2.0.0.json) renames the clock field and changes the marker default. Each migration names `from`, `to`, `component` and a `target` of `component`, `state` or `params`. State and parameter conversions match the binding module ID. A `rename` map moves existing fields, and `defaults` fills absent values. These migrations affect authored source. For an already running behavior, use the SDK reload and replay epoch APIs. Commit a successful change or use `revision.revert` with the upgrade revision to roll it back.
 

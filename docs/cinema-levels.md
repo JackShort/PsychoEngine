@@ -4,28 +4,21 @@ A take may move between scenes, return to an earlier scene or restart a room. Us
 
 ## Inspect the cut
 
-Run [cinema-levels.psy](../examples/programs/cinema-levels.psy) through `script.run` with `build`, either `recording` or a named `take`, a `sequence` and a half-open `range`. It returns each change in the sampled camera path. The script follows the result pages from `sequence.sample` and verifies that no view rows are missing. In the long hold test it read 480 frames in three pages. Supply `revision` to evaluate the original sequence after a branch head changes.
+Run [cinema-levels.venom](../examples/programs/cinema-levels.venom) through `script.run` with `build`, either `recording` or a named `take`, a `sequence` and a half-open `range`. It returns the sampled camera path. Give the script the `rows`, the `sampleCount` and the `range` of that answer as its input and it lists each change in the path and verifies that no view rows are missing. Supply `revision` to evaluate the original sequence after a branch head changes.
 
-```js
-const sequence = {
-  version:1, fps:[24,1], shutter:180, aspect:[16,9],
-  shots:[{id:"ascent", range:[0,56], startTick:220, camera:"game"}]
-}
-const source = {build:ctx.input.build, revision:ctx.input.revision, take:"ascent", sequence}
-const survey = await call("sequence.sample", {
-  ...source, range:[0,56], subjects:["witch","vault","gate"],
-  measures:["trajectory","clearance"]
-})
-const plan = await call("film.plan", {
-  ...source, preset:"review", width:960, height:540,
-  outputs:["png","exr","wav"], passes:["motion","objectId"],
-  subjects:["witch","vault","gate"], measures:["visibility","clearance"],
-  requestKey:ctx.task+"/plan"
-})
-return {overview:survey.measures, violations:survey.violations, plan:plan.id, take:plan.take}
+```sh
+SEQUENCE='{
+  "version":1,"fps":[24,1],"shutter":180,"aspect":[16,9],
+  "shots":[{"id":"ascent","range":[0,56],"startTick":220,"camera":"game"}]
+}'
+pe --session "$SID" sequence.sample --build "$BUILD" --revision "$REV" --take ascent --sequence "$SEQUENCE" \
+  --range '[0,56]' --subjects '["witch","vault","gate"]' --measures '["trajectory","clearance"]'
+pe --session "$SID" film.plan --build "$BUILD" --revision "$REV" --take ascent --sequence "$SEQUENCE" \
+  --preset review --width 960 --height 540 --outputs '["png","exr","wav"]' --passes '["motion","objectId"]' \
+  --subjects '["witch","vault","gate"]' --measures '["visibility","clearance"]' --key ascent-plan
 ```
 
-Queue this plan with `film.render` and validate the resulting files with `film.verify`. To take only the frames of interest, use `film.preview` with `frames` before scheduling the master. Both paths enforce the same active-level checks.
+The first answer has the `measures` and `violations`, the second the `id` and `take` of the plan. Queue this plan with `film.render` and validate the resulting files with `film.verify`. To take only the frames of interest, use `film.preview` with `frames` before scheduling the master. Both paths enforce the same active-level checks.
 
 | Readout | Meaning |
 |---|---|

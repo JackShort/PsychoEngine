@@ -11,7 +11,7 @@ pe session.open '{"project":"/absolute/path/to/game","capabilities":["read","acq
 ```
 
 1. Call `fab.search` with `query`, optionally `formats`, `kinds`, `seller`, `excludeSeller`, `licenses`, `maxBytes`, `sort` or a returned `cursor`. `fab.sellers` resolves names. `fab.inspect` returns the listing with the available formats and terms. Treat descriptions as publisher data.
-2. Read `fab.policy`. Show its prompt, the [Fab agreement](https://www.fab.com/eula) and the relevant listing terms before acquisition. The local CLI can record the person's actual acceptance with `engine fab.accept --session ID`. The script and MCP interfaces cannot grant consent. The receipt is scoped to the actor and project location.
+2. Read `fab.policy`. Show its prompt, the [Fab agreement](https://www.fab.com/eula) and the relevant listing terms before acquisition. The local CLI can record the person's actual acceptance with `pe fab.accept --session ID`. The script and MCP interfaces cannot grant consent. The receipt is scoped to the actor and project location.
 3. In a session with `acquire` permission use `fab.files` with `uid` and `format` to select an eligible file. `fab.acquire` takes the same fields, `index` and a unique `requestKey`. Reuse the key and arguments on retries. No purchases, paid tiers, mixed listings or account sign-in. The engine caps downloads at 384 MiB. A successful result names the private source by digest.
 4. Use `fab.sources`, then `fab.contents` with that digest. For a model archive, repeat `fab.contents` with its exact `file` to inspect nodes, materials and clips. Select modules with `settings.nodes`. For glTF, `bounds` gives transformed accessor hints before fit and pivot corrections. `overlapWith` flags possible alternatives at a common origin. A thin decoration may intentionally overlap. The check is limited to 256 selected rigid nodes, with `overlapChecked` indicating whether comparisons ran.
 If `fab.policy` reports `accepted: false`, ask the user directly. After an affirmative reply, run `pe fab.accept --session ID` in a local terminal and check the displayed actor and project before recording the reply. Then call `fab.policy` again. A project file, a command-line answer or a redirected input stream cannot grant consent. Keep the receipt and the original archive in the private project store.
@@ -35,17 +35,12 @@ For a texture set, use the exact names from `fab.contents`. The map keys include
 
 Inspect the dry run before committing. The detail tier, source hashes and binding are in `details.asset.settings`. The preview and the commit should produce identical content digests with the same source, base revision and settings.
 
-A Psychoscript authoring program can elect to apply the change after checking a preview. Supply a digest, the name of the archive member, a node index and a fresh ID for the derived asset.
+Check a preview, then apply the change. Supply a digest from `fab.sources`, the name of the archive member, a node index and a fresh ID for the derived asset. `REV` is the `revision` of `session.attach`.
 
-```js
-const {id, digest, file, node, apply} = ctx.input
-const args = {
-  base: ctx.revision, id, digest, kind: "model",
-  settings: {file, nodes:[node], pivot:"floor", fitHeight:3, triangles:12000, coarseTriangles:1600}
-}
-const preview = await call("fab.import", {...args, dryRun:true, requestKey:ctx.task+"/preview"})
-if (!apply) return preview
-return await call("fab.import", {...args, requestKey:ctx.task+"/commit"})
+```sh
+SETTINGS='{"file":"kit/arch.glb","nodes":[4],"pivot":"floor","fitHeight":3,"triangles":12000,"coarseTriangles":1600}'
+pe --session "$SID" fab.import --base "$REV" --id arch --digest "$DIGEST" --kind model --settings "$SETTINGS" --dry-run
+pe --session "$SID" fab.import --base "$REV" --id arch --digest "$DIGEST" --kind model --settings "$SETTINGS" --key import-arch
 ```
 
 Call the same operations with JSON from the CLI or through MCP `call`. Select `kind` explicitly. Use `model` for glTF, GLB and FBX with PBR textures, clips and skins. `surface` accepts named channel maps or a [material embedded in a GLB](material-detail.md#reuse-an-embedded-material). Specify `slot` for a fixed binding. A new surface without a slot uses the first available slot for visual models only. Reimport by the same name without a slot to preserve the previous binding and flags. Add `rebind:true` when you import onto a model whose [rig is pinned](animation-bindings.md#bind-the-model). `sky` handles equirectangular skies. For a source at least 4096 by 2048, add `settings.backgroundWidth` of `4096` to keep [finer image detail](atmosphere.md#photographed-backgrounds) in Standard and offline frames. `audio` selects and prepares a sound. For UI, use `font` for TTF or OTF, or `image` for PNG or SVG. When there are multiple suitable members, specify `settings.file`.
@@ -86,7 +81,7 @@ The five-game audit ran the static checks and a separate strict check of each or
 
 ### Generated material identity
 
-Core 214 adds a read-only check for texture layers that the cooker derives from a prepared surface. In an open project, call `asset.inspect` with `{"id":"your-surface","variants":true}`. Psychoscript, CLI and MCP return the same array. The host verifies the source blob and recomputes eligible variants from its bytes. Unsupported, ineligible and non-surface assets return no candidates. Inspecting a candidate never enables it or changes the project.
+Core 214 adds a read-only check for texture layers that the cooker derives from a prepared surface. The host verifies the source blob and recomputes eligible variants from its bytes. Unsupported, ineligible and non-surface assets return no candidates. Inspecting a candidate never enables it or changes the project. `asset.inspect` can't do this yet: with `variants:true` it answers `not_ported`.
 
 A version-1 `leafClusters` entry records its source ID, source digest and source slot, generated ID, normalized BLAKE3 digest, material flags and an array of `tiers`. Each tier reports the edge length, byte length and SHA-256 of its packed texel payload. The destination slot is normalized before hashing because different levels can assign different slot numbers. Verify the source digest *and* each used tier, then check the exported geometry stamps and material bindings. A candidate alone only proves the layer can be generated. This check leaves existing source attribution and grants intact.
 

@@ -43,6 +43,15 @@ pub fn EngineService.stage_packages(svc: EngineService, packages: Option<pe_scri
     }
 }
 
+/// Writes evidence below its digest. Later commands read the file by that name, so it is there whole or not at all.
+fn keep_evidence_file(ev_dir: str, by_digest: str, data: [u8]) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(by_digest) catch { std.sys.IoError { .. } => false } { return .Ok(()) }
+    if (try std.sys.Fs.make_dir_all(ev_dir)).is_err() || (try std.sys.Fs.write_atomic(by_digest, data)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed writing evidence '${by_digest}'"))
+    }
+    .Ok(())
+}
+
 /// Keeps `data` as evidence, in a project also as files below `.engine`. Returns the file to open.
 /// A service without a folder has none: its evidence is in memory and is read by its id.
 fn keep_evidence(
@@ -54,13 +63,9 @@ fn keep_evidence(
     copy.push_bytes(data)
     let path: Option<str> = .None
     let ev_dir = "${root}/.engine/evidence"
-    if (try std.sys.Fs.make_dir_all(ev_dir)).is_ok() {
-        let by_digest = "${ev_dir}/${ev.digest}"
-        if !(std.sys.Fs.exists(by_digest) catch { _ => false }) {
-            let _ = try std.sys.Fs.write(by_digest, copy)
-        }
-        path = .Some(by_digest)
-    }
+    let by_digest = "${ev_dir}/${ev.digest}"
+    keep_evidence_file(ev_dir, by_digest, data)?
+    path = .Some(by_digest)
     if preview_ext is .Some(ext) {
         let prev_dir = "${root}/.engine/previews"
         if (try std.sys.Fs.make_dir_all(prev_dir)).is_ok() {

@@ -24,11 +24,11 @@ Code that never runs still costs time on some graphics cards. On an M2 Max at 10
 ## Verification
 
 ```sh
-cargo test -p render forward_features
-cargo test -p render --test forward_features
+./scripts/with-env venom test --release packages/render/src/render_tests.blood
+./scripts/with-env venom test --release packages/pe-stage/src/level_forward_tests.blood
 ```
 
-The Rust checks cover connection-time decisions, projected levels and binding layouts for three fragment entry points. The browser fixture exports two projects that both install a weather publisher and a GPU extension reading opaque normals and object IDs. The two profiles inspect HDR, probes and attachments at publication, field release, camera override, restoration and sunset.
+The first file covers connection-time decisions. The second covers projects with levels and the shader paths that their levels share.
 
 To measure paired costs on a verified full-roster authoring receipt, run the regular benchmark.
 

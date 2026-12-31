@@ -2,7 +2,7 @@
 
 Start from the blank template. The authoring surface is a project revision and three editable files. Use `ui.read` to fetch their combined source. Use `ui.set` with `base`, `source` and `requestKey` to stage the replacement. The source has `jsx`, `css` and the fields from `ui/config.json` at the same level. `workspace.sync` on the main branch materializes the files. A running build stays pinned until an explicit update.
 
-The compiler transforms JSX to Psychoscript, compiles the stylesheet and checks input bindings. It rasterizes supported SVGs, validates PNGs and bundles selected fonts into `interface.pui`. Rust computes layout with Taffy, resolves input and focus, shapes text with rustybuzz and submits one shared WebGPU draw list. The browser supplies device events, an accessibility mirror, text composition, startup messages, local storage and audio. The engine provides no visual editor. Native desktop adapters have not been qualified.
+The compiler lowers JSX to plain calls, compiles the stylesheet and checks input bindings. It rasterizes supported SVGs, validates PNGs and bundles selected fonts into `interface.pui`. The engine computes the layout, resolves input and focus, shapes text and submits one shared WebGPU draw list. The browser supplies device events, an accessibility mirror, text composition, startup messages, local storage and audio. The engine provides no visual editor. Native desktop adapters have not been qualified.
 
 If the opening view requires higher-resolution textures, the [startup loading phase](material-detail.md#wait-for-selected-materials-in-the-opening-screen) can hold the menu while the stock player uploads selected materials. Use the `loading` model to show progress in the same portable interface.
 
@@ -30,14 +30,16 @@ button:focus { border:2px solid #fff; }
 @media(max-height:450px) { button { padding:9px 18px; } }
 ```
 
-In the gameplay module, read the mark from `frame.uiEvents`. `send` queues a data record for the next tick. In the exported player, call `command("start")` or `command("restart")` before `send({kind:"options", mode:state.mode})` in the same handler to pass settings to tick one. A paused menu can send settings for the first tick after resume. Starting a new run, restoring a save or returning to the menu discards events from the previous run. `emit("jump")` queues a one-tick action. `command("axis",{name:"moveX",value:1})` holds a level until released by value 0. End it on cancellation as well. `command` also handles platform actions such as start, pause, resume, sound, settings, select, camera, save and replay. See [the shared player components](../examples/programs/lib/play.jsx) for pause, controls, import and export. The library is expanded into project source by [the example authoring tool](../scripts/author.py).
+In the gameplay module, read the mark from `f.ui_events<T>()`, where `T` is a struct with the fields of the record. `send` queues a data record for the next tick. In the exported player, call `command("start")` or `command("restart")` before `send({kind:"options", mode:state.mode})` in the same handler to pass settings to tick one. A paused menu can send settings for the first tick after resume. Starting a new run, restoring a save or returning to the menu discards events from the previous run. `emit("jump")` queues a one-tick action. `command("axis",{name:"moveX",value:1})` holds a level until released by value 0. End it on cancellation as well. `command` also handles platform actions such as start, pause, resume, sound, settings, select, camera, save and replay. See [the shared player components](../examples/programs/lib/play.jsx) for pause, controls, import and export. The library is expanded into project source by [the example authoring tool](../scripts/author.py).
 
-Use `command("start",{seed:"session"})` to ask the stock desktop or web player for a positive 32-bit seed picked once per window or page load. The same request on `restart` reuses that seed. Combine it with a recorded run number in `send` to vary consecutive attempts. An explicit numeric `seed`, including zero, selects that exact value. Omitting it uses the project default. The game receives the resolved number as `frame.seed`, and the recording stores the number so replay and restore require no new draw.
+Use `command("start",{seed:"session"})` to ask the stock desktop or web player for a positive 32-bit seed picked once per window or page load. The same request on `restart` reuses that seed. Combine it with a recorded run number in `send` to vary consecutive attempts. An explicit numeric `seed`, including zero, selects that exact value. Omitting it uses the project default. The game receives the resolved number as `f.seed`, and the recording stores the number so replay and restore require no new draw.
 
 The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to obtain a new tree. Component functions receive props and the same view context. Use stable IDs and event names, for example `onPress="open"`. Keep interface data in `ui.state` or `local(id,initial)`. Gameplay state, timers, progression and item ownership belong in [the deterministic SDK](sdk.md). `ui.game.state`, `ui.game.hud`, `ui.game.tick` and `ui.game.outcome` expose committed values. `ui.game.phase`, `settings`, `input`, `selected` and `hasSave` belong to the player.
 
 ## Formatting and resources
 
+- `ui/game.jsx` runs in an interpreter for a part of JavaScript. It knows functions and arrow functions with plain parameter names, `const` and `let`, `if`, `for`, `while`, `? :`, `&&`, `||`, `??`, `?.`, arithmetic, objects with `...`, and lists. Lists have `length`, `map`, `filter`, `find`, `some`, `includes`, `concat`, `join` and `push`. Texts have `length`, `includes`, `startsWith`, `endsWith`, `slice`, `trim`, `toUpperCase`, `toLowerCase` and `replace` for the first match. There are also `toFixed`, `String`, `Number`, `JSON`, `structuredClone`, `Object.keys`, `values`, `entries` and `assign`, and `Math.min`, `max`, `floor`, `ceil`, `round`, `sqrt` and `abs`.
+- Anything else usually gives `undefined` without an error. That goes for template text in backticks, destructuring, default parameters, `...` in a list, classes, `Map`, regular expressions, `Date`, and methods such as `indexOf`, `sort` and `split`. Join texts with `+`, and check each new expression with `ui.test`.
 - `ui.schema` returns the exact CSS properties, available lengths, selectors, helpers and event names. Use element, class, ID, descendant and state selectors, CSS custom properties, flex, grid, block and absolute layouts. Width and height conditions use `@media(min-width:700px) and (max-height:640px)`. The same block accepts `(prefers-contrast: more)` and `(prefers-reduced-motion: reduce)`, each also with `no-preference`. Unsupported properties and unsupported layout values are errors. This is a subset of CSS.
 - Use `transition` for changed properties and `@keyframes` with `animation` for timed motion. Supply deterministic `timeMs` and `atMs` in inspections. Test `reducedMotion` independently. The viewport supports `size` in CSS pixels, `scale`, `pixelRatio`, `textScale`, `safeArea` in top/right/bottom/left order, `theme`, `locale`, `variables` and `contrast`.
 - `background` takes a color or a gradient of two colors, such as `linear-gradient(to top, #000c 20%, #0000 70%)`. Give a side or an angle in degrees first, or leave it out to go down. Each color can have a position from 0% to 100%. Without one they sit at the two ends.
@@ -47,7 +49,7 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 - Use `world={[x,y,z]}` to anchor a node in the shared world. The default depth test respects scene occlusion. `depth="always"` keeps a marker readable through surfaces. World-anchored nodes and `surface={...}` panels project cleanly into every stereo eye and split-screen view using each view's own camera projection and depth texture. Pointer handlers receive `event.detail.world` and `event.detail.ray` (plus `event.detail.hand` when triggered by a 3D WebXR ray).
 - For drag and drop use `draggable`, `dropTarget` and `onDrop`. The source is `event.detail.from`. See [drag and drop](#drag-and-drop) for payloads, typed targets and the keyboard and controller equivalent.
 - Tabs, selects, multi-line fields, dialogs and rich text are described under [controls for menus, inventories and chat](#controls-for-menus-inventories-and-chat).
-- `view` runs again when something it read has changed, such as `ui.game.tick`, `ui.game.state` or `ui.scroll`. After an event it also runs when `handle` changed something. When `handle` left everything as it was, for example because it does nothing for a scroll, only the elements move. The engine can tell this apart if what the script keeps outside its functions is plain data, such as a table of names. With a `class`, a `Map`, a getter or a function that another call made there, `view` runs after every event. An element that `view` returns the same as before is kept with all that it holds. The style of an element is worked out again only when its own classes, states such as `:hover` or inline `style` changed, when something above it did that its rules or inherited values can depend on, or while its own transition or animation runs. A new window size, scale, theme, language or preference does it for every element. So give a value that changes in every frame to the element that shows it, as text or inline `style`. A class on the screen that changes in every frame costs the most.
+- `view` runs again when something it read has changed, such as `ui.game.tick`, `ui.game.state` or `ui.scroll`. After an event it also runs when `handle` changed something. When `handle` left everything as it was, for example because it does nothing for a scroll, only the elements move. An element that `view` returns the same as before is kept with all that it holds. The style of an element is worked out again only when its own classes, states such as `:hover` or inline `style` changed, when something above it did that its rules or inherited values can depend on, or while its own transition or animation runs. A new window size, scale, theme, language or preference does it for every element. So give a value that changes in every frame to the element that shows it, as text or inline `style`. A class on the screen that changes in every frame costs the most.
 
 ## Captions
 
@@ -59,19 +61,17 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 
 ## Agent authoring and inspection
 
-Call `ui.transform({jsx})` with draft JSX or omit the argument to lower the saved revision. The returned `transformed` string contains the calls and source positions used by the compiler. Both `ui.transform` and `ui.schema` publish the ambient [type declarations](../crates/interface/src/ui.d.ts). Editors can use these declarations. Builds check the executable module, style grammar and packaged resources. `ui/game.jsx` has no size limit of its own. Its compiled code counts towards the size of the interface package. Elements can nest 32 levels deep.
+Call `ui.transform({jsx})` with draft JSX or omit the argument to lower the saved revision. The returned `transformed` string contains the calls and source positions used by the compiler. Both `ui.transform` and `ui.schema` publish the ambient [type declarations](../plugins/ui/src/ui_types.blood). Editors can use these declarations. Builds check the executable module, style grammar and packaged resources. `ui/game.jsx` has no size limit of its own. Its compiled code counts towards the size of the interface package. Elements can nest 128 levels deep.
 
 Use `virtualize(id,items,rowHeight,visibleCount,renderRow,overscan,keyOf)` inside a scroll container with fixed-height rows. The final two arguments are optional. Keep selection in interface state by stable key. The engine mounts the visible window and overscan, representing the remaining rows with spacers. Keys for up to 4,096 items come from `keyOf(item,index)`, an object's `key` or `id`, a primitive string or integer, or the object's index. Require unique keys after conversion to strings. Larger collections use positional indices and reject an explicit key function.
 
-```js
-const item={list:"volumes",key:93}
-const before=await call("runtime.ui",{attachment,item})
-if(before.ui.item.found && before.ui.item.available){
-  const actions=[{type:"reveal",node:item.list,key:item.key}]
-  await call("runtime.input",{attachment,actions,requestKey:ctx.task+"/scroll"})
-}
-const visible=await call("runtime.ui",{attachment,item,details:true})
+```sh
+./pe --session "$SID" runtime.ui '{"attachment":"'"$ATTACHMENT"'","item":{"list":"volumes","key":93}}'
+./pe --session "$SID" runtime.input '{"attachment":"'"$ATTACHMENT"'","actions":[{"type":"reveal","node":"volumes","key":93}],"requestKey":"scroll-93"}'
+./pe --session "$SID" runtime.ui '{"attachment":"'"$ATTACHMENT"'","item":{"list":"volumes","key":93},"details":true}'
 ```
+
+`ATTACHMENT` is the attachment of a [running game](live.md). Reveal the row only if the first answer has `ui.item.found` and `ui.item.available`.
 
 Both `ui.test` and `runtime.ui` accept `item` and report logical offsets plus a CSS-pixel wheel target even before the item mounts. Inspect `ui.windows` for mounted keys, indices and IDs. Live reveal moves the pointer and dispatches a wheel event. Its receipt reports the observed item before and after scrolling. A blocker can prevent the reveal. In `ui.test` the same action is a direct scroll. Tab and controller traversal can scroll adjacent rows across the mounting boundary. Direct focus, activation, controller simulation, viewport previews and test screens are labeled experiments. Live `click` by node uses the inspected hit point and ordinary browser input.
 
@@ -89,7 +89,7 @@ function Ticket(p) {
 }
 ```
 
-Rust projects the layout and inverts the same transform for picking. The GPU interpolates the glyphs, fills and images in perspective. Each row reports projected corners in logical screen pixels and a candidate `hitPoint`. A spatial pointer event supplies `detail.surface` with the surface ID, `local` coordinates, normalized `uv` and a world `point`. Keyboard activation has no pointer coordinates. Use `detail.ray` for additional collision checks.
+The engine projects the layout and inverts the same transform for picking. The GPU interpolates the glyphs, fills and images in perspective. Each row reports projected corners in logical screen pixels and a candidate `hitPoint`. A spatial pointer event supplies `detail.surface` with the surface ID, `local` coordinates, normalized `uv` and a world `point`. Keyboard activation has no pointer coordinates. Use `detail.ray` for additional collision checks.
 
 After temporal resolve, the UI uses the camera's stable projection. Only scene depth lookups apply the current camera sample offset. In a live capture inspect `renderer.interface.projection` and `renderer.interface.sceneDepthOffset`. The latter is a pair of normalized texture offsets. A stationary panel should keep the same inspected corners as the renderer cycles through samples.
 
@@ -99,7 +99,7 @@ Up to 32 surfaces share the instance budget. A back face is hidden unless `twoSi
 
 During a WebXR session, pausing, opening a dialog, or visiting the menu or result screen keeps the session alive and projects the portable JSX tree onto a **diegetic 3D curved or planar headset panel** (by default anchored 1.5 m in front of the viewer with level horizon, 1.5 m wide, 2.0 m cylinder curvature radius across 8 chord strips, and `depth="always"`). Configure it with `command("xr", {diegetic: {mode, distance, width, curvatureRadius, segments, depth, twoSided, follow}})`, inspect headset status via `ui.game.display.xr`, and annotate VR entry triggers with `xr="enter"` or `onPress="xr"` so the browser opens the session synchronously inside the triggering user gesture.
 
-3D pointer and wheel events carrying `xrRay` (from a WebXR controller aim ray, articulated hand pinch ray, or gaze fallback) run deterministic 3D ray intersection in `crates/interface/src/pick.rs` against curved/planar diegetic panels, world-space `surface={...}` panels, and `world={[x,y,z]}` billboards—respecting backface culling and committed terrain/physics occlusion—and draw a per-eye reticle at the hit point. Hover, focus, press, slider drag, drag-and-drop (`detail.input === "xr"`), and thumbstick wheel scrolling all work inside VR without a keyboard or mouse. See [multi-view and WebXR](multi-view.md#stereo-webxr) for controller poses, hand tracking, haptics, and comfort options.
+3D pointer and wheel events carrying `xrRay` (from a WebXR controller aim ray, articulated hand pinch ray, or gaze fallback) run deterministic 3D ray intersection in `packages/interface/src/pick.blood` against curved/planar diegetic panels, world-space `surface={...}` panels, and `world={[x,y,z]}` billboards—respecting backface culling and committed terrain/physics occlusion—and draw a per-eye reticle at the hit point. Hover, focus, press, slider drag, drag-and-drop (`detail.input === "xr"`), and thumbstick wheel scrolling all work inside VR without a keyboard or mouse. See [multi-view and WebXR](multi-view.md#stereo-webxr) for controller poses, hand tracking, haptics, and comfort options.
 
 ## Input and accessibility
 
@@ -141,22 +141,21 @@ Type into a selection to replace it. During IME composition, the engine underlin
 
 Reproduce an edit in `ui.test` with a focused field containing at least three graphemes.
 
-```js
-const result = await call("ui.test", {inputs: [
-  {type:"focus", node:"visitor"},
-  {type:"selection", anchor:3, caret:1},
-  {type:"composition", text:"ni"},
-  {type:"compositionend", text:"你"},
-  {type:"key", key:"End", shift:true}
-]})
-return result.ui.rows.find(row => row.id === "visitor").selection
+```sh
+./pe --session "$SID" ui.test '{"inputs":[
+  {"type":"focus","node":"visitor"},
+  {"type":"selection","anchor":3,"caret":1},
+  {"type":"composition","text":"ni"},
+  {"type":"compositionend","text":"你"},
+  {"type":"key","key":"End","shift":true}
+]}'
 ```
 
-Both `anchor` and `caret` are zero-based offsets in the committed value, measured in extended grapheme clusters. The active end is `caret`. A backward selection has `anchor > caret`. Send `node` with text, selection or keyboard events to discard delayed input for a field that has lost focus. Invalid selection offsets are rejected. When a controlled value shrinks, saved offsets clamp to its new length. Snapshots include the directed selection and current preedit.
+The answer has the resulting `selection` in the row `visitor` of `ui.rows`. Both `anchor` and `caret` are zero-based offsets in the committed value, measured in extended grapheme clusters. The active end is `caret`. A backward selection has `anchor > caret`. Send `node` with text, selection or keyboard events to discard delayed input for a field that has lost focus. Invalid selection offsets are rejected. When a controlled value shrinks, saved offsets clamp to its new length. Snapshots include the directed selection and current preedit.
 
 `onSelect` receives `detail.anchor` and `detail.caret` on explicit selections and movement. Text changes carry the resulting pair in `onInput`'s `detail.selection`. Inspect `row.value` for committed text and `row.text` for displayed text. `row.selection` includes `length`, `composing`, a parallel `utf16` pair for platform integrations, and logical-screen `caretBounds` and `highlights`. During composition the rectangles describe the preview caret and underline. The player draws the same rectangles and clips glyphs to the field. Values and input events are limited to 4 KiB each in UTF-8. A `paste` event inserts its text at the selection, and pasted line breaks are stripped from a single-line field. Control+C and Control+X on a selection raise a `clipboard` platform command carrying the text. In the browser the native copy, cut and paste of the platform text entry do the same work. This model has no undo history, and an editable field holds plain text only.
 
-In Venom, `onPointerDown`, `onDrag` and `onPointerUp` also get `detail.fraction` as `[x, y]` in the box of the node handling the event. The top left is `[0, 0]` and the bottom right is `[1, 1]`. Captured drags clamp to those edges, and a bubbling event uses each ancestor’s own box. When a point cannot be projected onto the box, `fraction` is absent. `detail.point` remains unchanged.
+`onPointerDown`, `onDrag` and `onPointerUp` also get `detail.fraction` as `[x, y]` in the box of the node handling the event. The top left is `[0, 0]` and the bottom right is `[1, 1]`. Captured drags clamp to those edges, and a bubbling event uses each ancestor’s own box. When a point cannot be projected onto the box, `fraction` is absent. `detail.point` remains unchanged.
 
 A contact owns its capture by pointer `id` until release or cancellation. Up to 16 contacts can interact concurrently. A new modal scope cancels captures outside the scope. Use `onCancel` and `onPointerUp` to release any held action. A controller Back uses an authored Back binding or falls back to the Escape shortcut. Text entry suppresses game hotkeys while editing.
 
@@ -258,11 +257,20 @@ if(e.action==="cancelLoad")command("cancelLoad")
 
 Read `u.game.display` on each frame. Use `desktopWindow === true` to limit a settings page to native desktop windows. Show a selector when `windowModes` contains more than one choice. Translate `windowed`, `borderless` and `fullscreen` to **Windowed**, **Windowed fullscreen** and **Fullscreen**. Use `windowMode` for the current value. Disable the control while `windowPending` is true and show `windowError` if the host declined the request. A system shortcut can change the current value independently of the UI.
 
-```js
-const d = u.game.display
-if (e.action === "next-mode" && d?.windowModes?.length > 1 && !d.windowPending) {
-  const next = (d.windowModes.indexOf(d.windowMode) + 1) % d.windowModes.length
-  command("windowMode", {mode:d.windowModes[next]})
+```jsx
+function nextMode(d){
+  let first=null, found=false
+  for(const mode of d.windowModes){
+    if(found)return mode
+    if(first===null)first=mode
+    if(mode===d.windowMode)found=true
+  }
+  return first
+}
+function handle(e,s,u){
+  const d=u.game.display
+  if(e.action==="next-mode" && d?.windowModes?.length>1 && !d.windowPending)
+    command("windowMode",{mode:nextMode(d)})
 }
 ```
 
@@ -318,13 +326,13 @@ Desktop remembers the choices per game (`game.renderer.*` in the player data fol
 
 In `game.play.controls` or `presentation.controls`, use `Control`, `Shift`, `Alt` or `Meta` for either side. Append `Left` or `Right` for a particular key. The aliases `Ctrl`, `Option`, `Command` and `Cmd` work with the same suffixes. `ui.bindings` returns the canonical names.
 
-```js
-const controls = {actions:[
-  {id:"sprint", key:"Shift"},
-  {id:"inspect", key:"KeyI", mouse:0},
-  {id:"remove", key:["Option+Mouse0", "KeyB"]},
-  {id:"mark", key:"Control+Shift+KeyK"},
-  {id:"map", key:"MetaRight"}
+```json
+{"actions":[
+  {"id":"sprint","key":"Shift"},
+  {"id":"inspect","key":"KeyI","mouse":0},
+  {"id":"remove","key":["Option+Mouse0","KeyB"]},
+  {"id":"mark","key":"Control+Shift+KeyK"},
+  {"id":"map","key":"MetaRight"}
 ]}
 ```
 
@@ -350,9 +358,12 @@ Set `controls.cursor` in the project’s gameplay controls or in `presentation.c
 | `hidden` | Hide the cursor over the game surface. Screen coordinates still work. |
 | `captured` | Request [Pointer Lock](https://developer.mozilla.org/en-US/docs/Web/API/Pointer_Lock_API) on a real mouse or keyboard gesture. Hide the cursor and read relative movement across screen edges. Set `look:true` to route it into `lookX` and `lookY`. Add [`lookDelta:true`](presentation.md#input) for tick-based displacement on `lookDX` and `lookDY`. |
 
+```json
+{"cursor":"captured","look":true,"move":true,
+ "actions":[{"id":"inspect","key":"KeyE","mouse":0}]}
+```
+
 ```js
-const controls = {cursor:"captured", look:true, move:true,
-                  actions:[{id:"inspect",key:"KeyE",mouse:0}]}
 // From a portable JSX event handler
 command("cursor", {mode:"hidden"})                  // change for this play session
 command("cursor", {mode:"captured", persist:true})  // remember for this game in this browser
@@ -530,11 +541,11 @@ A span takes part in the cascade by tag, class, id and ancestors, and inherits f
 
 [Camp](../tests/fixtures/toolkit.ui/game.jsx) is one screen that uses all of the above, with [its stylesheet](../tests/fixtures/toolkit.ui/game.css) and [configuration](../tests/fixtures/toolkit.ui/config.json). Tabs switch between a pack, a journal and options. The pack is two `spatial` grids of draggable slots. The journal is a `textarea`. The options are two selects that raise platform settings for text size and theme. Labels use spans and an inline icon, and emptying the pack asks first in a dialog with a backdrop. Its stylesheet restyles for more contrast, reduced motion and narrow screens. Import one image as the `coin` icon, then stage the three files with `ui.set`.
 
-[A Rust test](../crates/interface/src/tests/example.rs) drives that source with pointer, touch, keyboard and controller events.
+[A test](../packages/interface/src/text_editing_xr_tests.blood) drives that source with pointer, touch, keyboard and controller events.
 
 ### Compiled Venom menus (`venom:<pkg>`)
 
-Instead of bundling JSX/JS in `ui/game.jsx`, an interface can set `"entry": "venom:<pkg>"` in `ui/config.json` (with no `ui/game.jsx` / `pkg.code`; mixing both is rejected) and implement `view(game, frame, state) -> Vec<interface.Piece>` and `handle(event, game, frame, mut state) -> Vec<std.json.Value>` in a pure-Venom (`caps: []`) package placed under the project (e.g. `menu/package.blood` or `packages/<pkg>/package.blood`, with **zero `link.json` required** — or explicitly declared under `menu: { "package": "<pkg>", "namespace": "<ns>" }` in `link.json`):
+Instead of bundling JSX in `ui/game.jsx`, an interface can set `"entry": "venom:<pkg>"` in `ui/config.json` (with no `ui/game.jsx` / `pkg.code`; mixing both is rejected) and implement `view(game, frame, state) -> Vec<interface.Piece>` and `handle(event, game, frame, mut state) -> Vec<std.json.Value>` in a pure-Venom (`caps: []`) package placed under the project (e.g. `menu/package.blood` or `packages/<pkg>/package.blood`, with **zero `link.json` required** — or explicitly declared under `menu: { "package": "<pkg>", "namespace": "<ns>" }` in `link.json`):
 
 - **Development hot-reload (`pe play --edit` / `psychoengine-player`, with optional `PE_DEV_GAME` / `--dev-game` override):** On the stock unlinked desktop player, `DevLink.discover` automatically discovers the local `package.blood` matching `ui/config.json`'s `"entry": "venom:<pkg>"` (alongside single-file `scripts/`, multi-file `scripts/`, or multi-package gameplay), and `pe_script.compile_dev_menu` compiles only the menu package closure into a BLAKE3-cached incremental `cdylib` (`pe_script.MenuLibrary`) bridged into pure-Venom `packages/pe-menu` (`caps: []`, zero FFI / `std.Storable` / Wasm32-clean) via `pe_menu.DynamicMenuHost`. Saving an edit to any menu `.blood` file hot-reloads the menu `cdylib` in place, preserves `UiScriptRuntime.state`, leaves gameplay ticks untouched, and retains the previous menu `cdylib` in one rollback slot so runtime traps or mount errors revert cleanly without leaking handles or restarting the game.
 - **Production static linking (`PE_LINK_GAME`):** `scripts/link_game.py` accepts either the project directory (auto-discovering the convention menu package) or an explicit `link.json` and statically links the exact same menu package into `packages/pe-menu/src/linked.blood` for zero-import Wasm32 and native release players. Static `PE_LINK_GAME` entries always take precedence over dynamic dev menus.
@@ -597,15 +608,16 @@ Before the projection fix, two frames of a stationary ticket in build `000d2f8af
 ## Repeat the checks
 
 ```sh
-cargo test --offline -p interface --features compiler --lib
-cargo test --offline -p render --test portable_ui
-cargo test --offline -p render --lib input::
+./scripts/with-env venom test --release packages/interface/src/interface_tests.blood packages/interface/src/widgets_groups_input_tests.blood
+./scripts/with-env venom test --release packages/interface/src/text_editing_xr_tests.blood packages/pe-menu/src/runtime_tests.blood
+./scripts/with-env python3 -B tests/e2e/ui_trial.py --engine target/release/engine
+python3 scripts/author.py tests/fixtures/folio.venom --out target/folio-example --browser
 ```
 
-Use a fresh output folder and the local Chromium environment. The first public workflow creates [Folio](../tests/fixtures/folio.ui/game.jsx) from the blank template. It exercises the animated menu, keyboard focus, virtual inventory, drag and drop, dialogue, HUD, deterministic replay, live edits and rollback. The second runs [a Psychoscript program](../tests/fixtures/panel-check.psy) on a private branch. It lowers JSX, tests and restores a headless projected click, seals the edit and exercises a standalone WebGPU export with touch, text composition and assistive activation. The final command independently checks the recorded results. See [the planar renderer](planar.md) for UI-only projects and batched 2D worlds.
+Use a fresh output folder and the local Chromium environment. The last command creates [Folio](../tests/fixtures/folio.ui/game.jsx) from the blank template with an [authoring program](../tests/fixtures/folio.venom): an animated menu, a virtual inventory, drag and drop, dialogue and a HUD. [panel-check.venom](../tests/fixtures/panel-check.venom) runs the same way. It lowers JSX, tests and restores a headless projected click and seals the edit. See [the planar renderer](planar.md) for UI-only projects and batched 2D worlds.
 
-The text field test authors a fresh field through [Psychoscript](../tests/fixtures/text-field.psy), replays 20 device events through the CLI and restores the snapshot over MCP. Its browser pass compares rendered selection pixels, Unicode keyboard edits, IME replacement, tab focus and the final UI digest against those events. The test also checks live text insertion across the former 1,024-unit cutoff and rejects malformed batches. Omit both options to run the headless check alone.
+[text-field.venom](../tests/fixtures/text-field.venom) authors a fresh field. In an earlier check, 20 device events were replayed through the CLI and the snapshot was restored over MCP. Its browser pass compared rendered selection pixels, Unicode keyboard edits, IME replacement, tab focus and the final UI digest against those events.
 
-The toolkit test imports one icon, stages [Camp](../tests/fixtures/toolkit.ui/game.jsx) with `ui.set` and replays 47 device events through `ui.test` in stages, each from the previous snapshot. It checks roles, the drag results for pointer, touch, controller and keyboard, the three dismissal reasons, a multi-line edit with an IME commit and a right-to-left paste, both selects, and that nothing overflows under contrast, 1.5 text scale and a narrow scaled view. Its browser pass runs the unmodified export with a real mouse drag, a touch drag sent through the debugging protocol, a virtual controller, the keyboard and a Chromium IME. It compares rendered pixels for the gold span, the lit drop target, the multi-line selection and the theme change, and reads the ARIA mirror for the tab, grabbed and multi-line states. On 2026-12-18 it passed in Chromium 147.0.7727.15 on WebGPU. The bundled font has no Han glyphs, so the committed `明` is drawn as a missing-glyph box in the journal. Its value is checked through the state. No screen reader or physical controller took part.
+`ui_trial.py` imports one icon, stages [Camp](../tests/fixtures/toolkit.ui/game.jsx) with `ui.set` and replays 47 device events through `ui.test` in stages, each from the previous snapshot. It checks roles, the drag results for pointer, touch, controller and keyboard, the three dismissal reasons, a multi-line edit with an IME commit and a right-to-left paste, both selects, and that nothing overflows under contrast, 1.5 text scale and a narrow scaled view. On 2026-12-18 a browser pass ran the unmodified export with a real mouse drag, a touch drag sent through the debugging protocol, a virtual controller, the keyboard and a Chromium IME. It compared rendered pixels for the gold span, the lit drop target, the multi-line selection and the theme change, and read the ARIA mirror for the tab, grabbed and multi-line states. It passed in Chromium 147.0.7727.15 on WebGPU. The bundled font has no Han glyphs, so the committed `明` is drawn as a missing-glyph box in the journal. Its value is checked through the state. No screen reader or physical controller took part.
 
-The panel browser test includes a virtual controller injected through the Gamepad API. It exercises connection while Accept is held, directional focus, a slider, a switch, disconnection, reconnection, neutral input and a fresh Accept edge. Its Chromium IME test commits `你` and checks that the value returns from the portable state after a focus change. The bundled test fonts do not cover all scripts. The narrow right-to-left capture verifies layout using fallback English strings. A separate mixed Hebrew, Latin and Arabic sample checks missing-glyph reporting.
+An earlier browser test of the panel included a virtual controller injected through the Gamepad API. It exercised connection while Accept is held, directional focus, a slider, a switch, disconnection, reconnection, neutral input and a fresh Accept edge. Its Chromium IME test commits `你` and checks that the value returns from the portable state after a focus change. The bundled test fonts do not cover all scripts. The narrow right-to-left capture verifies layout using fallback English strings. A separate mixed Hebrew, Latin and Arabic sample checks missing-glyph reporting.

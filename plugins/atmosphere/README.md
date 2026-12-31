@@ -5,19 +5,14 @@ Regional weather for a game: wind, gusts, rain, snow, hail, clouds, lightning an
 ## Use it
 
 - `atmosphere.configure` turns the plugin on for a project and `atmosphere.clear` removes it. `atmosphere.create` starts a weather document from a preset (`harbour`, `mountain` or `thunder`), and `atmosphere.compile` turns it into the calls for the game script.
-- Every command is listed by `engine api`. `sdk.types` lists the methods of the game script with their arguments.
-- In the game script, `f.plugin("atmosphere").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
+- Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
+- In the game script, `f.plugin("atmosphere")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
 ## Examples
 
-- [use.psy](examples/use.psy) starts rain and reads the weather at one point.
-- [weather.psy](examples/weather.psy) lets a storm front cross a harbour, with lightning and thunder that arrives after its delay.
+- [use.venom](examples/use.venom) starts rain and reads the weather at one point.
 
-Run `use.psy` with `script.run` in a blank project. The others are whole scenes. This builds one, plays its routes and opens a preview.
-
-```sh
-./scripts/with-env python3 scripts/author.py plugins/atmosphere/examples/weather.psy --out target/scene --preview
-```
+Run it with `script.run` in a blank project.
 
 [METHODS.md](METHODS.md) lists every method with its ranges.
 

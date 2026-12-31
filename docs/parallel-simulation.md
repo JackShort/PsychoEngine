@@ -6,24 +6,20 @@ Use it to compare counterfactuals at one point of a run, to scan seeds, or to tu
 
 ## Run a sweep
 
-```js
-const sweep = await call("run.sweep", {
-  run, requestKey: ctx.task + "/gravity",
-  ticks: 600, every: 6,
-  probes: [
-    { name: "height", entity: "crate", field: "/translation/1", test: "lt", value: 0.5 },
-    { name: "score", field: "/state/score" }
-  ],
-  variants: [
-    { name: "stock" },
-    { name: "moon", interventions: [{ changes: { gravity: [0, -1.62, 0] } }] },
-    { name: "late", interventions: [{ tick: 900, changes: { gravity: [0, -20, 0] } }] },
-    { name: "jump", inputs: [{ id: "jump", action: "input", input: { jump: 1 } }] },
-    { name: "seed 7", seed: 7, tick: 0, ticks: 1200 }
-  ]
-})
-return sweep.variants.map(v => [v.name, v.status, v.summary.height.firstMatchTick])
+```sh
+pe --session "$SID" run.sweep --run "$RUN" --ticks 600 --every 6 --key gravity \
+  --probes '[
+    {"name":"height","entity":"crate","field":"/translation/1","test":"lt","value":0.5},
+    {"name":"score","field":"/state/score"}]' \
+  --variants '[
+    {"name":"stock"},
+    {"name":"moon","interventions":[{"changes":{"gravity":[0,-1.62,0]}}]},
+    {"name":"late","interventions":[{"tick":900,"changes":{"gravity":[0,-20,0]}}]},
+    {"name":"jump","inputs":[{"id":"jump","action":"input","input":{"jump":1}}]},
+    {"name":"seed 7","seed":7,"tick":0,"ticks":1200}]'
 ```
+
+`RUN` is the `run` that `run.start` returned. In the result each entry of `variants` has a `status` and a `summary`, for example `summary.height.firstMatchTick`.
 
 `run` is any active run of the session. `probes` are `run.measure` probes: 1 to 32, each with a JSON pointer `field`, an optional `entity`, `reduce` and `test`. The request takes these fields.
 
@@ -125,9 +121,9 @@ A worker holds one run at a time. Its size is estimated as 52 copies of the seri
 
 ## Threads and panics
 
-A run holds a script session and cannot move between threads, so no run is ever shared. The calling thread reads the ledger and every program it names from the journal, checks the plan against the rebuilt base run, and hands plain data to scoped worker threads. Sweep-level threading lives in the `engine` crate, while intra-tick world parallelism lives in `crates/world/src/parallel.rs` (see [Intra-tick world parallelism](#intra-tick-world-parallelism) below). Because `world`'s persistent worker pool serializes outer dispatches, concurrent `run.sweep` workers never oversubscribe the machine.
+A run holds a script session and cannot move between threads, so no run is ever shared. The calling thread reads the ledger and every program it names from the journal, checks the plan against the rebuilt base run, and hands plain data to scoped worker threads. Sweep-level threading lives in [run_sweep.blood](../packages/engine/src/run_sweep.blood), while intra-tick parallelism lives in the `world` package and the plugins (see [Intra-tick world parallelism](#intra-tick-world-parallelism) below). Both use the same thread pool, and a parallel call inside a worker runs on that worker alone, so concurrent `run.sweep` workers never oversubscribe the machine.
 
-In test and development builds a panic inside a variant is caught. That variant reports `failed` and the rest continue. Release builds are compiled with `panic = "abort"`, so a panic there ends the process: an inline sweep takes the calling process down and a job's worker exits, leaving the job `interrupted` until `job.wait` restarts it. Script errors, rejected interventions and invariant failures are ordinary results in every build and never panic.
+Script errors, rejected interventions and invariant failures are ordinary results of that variant, and the rest continue.
 
 ## Measuring one run
 
@@ -137,15 +133,9 @@ One run is not split across threads. Each tick starts from the state the previou
 
 ## Benchmark
 
-The benchmark sweeps 24 seed variants and 24 intervention forks at each worker count, checks that every count gives the same reports, and times one full-length `run.measure` against the earlier two-pass path.
+The measurement swept 24 seed variants and 24 intervention forks at each worker count, checked that every count gives the same reports, and timed one full-length `run.measure` against the earlier two-pass path.
 
-```sh
-./scripts/with-env cargo test --locked --release -p engine --lib runner::sweep_tests::benchmark -- --ignored --nocapture
-```
-
-Set `SWEEP_BENCH_TICKS` to change the variant length and `SWEEP_BENCH_BODIES` to add falling bodies to the scene. The output is JSON.
-
-Two optimized runs on a 12-core Apple silicon Mac gave the figures below. Four other sessions were compiling on the same machine at the time, with a load average between 13 and 30, so treat the scaling as a lower bound and repeat the command on a quiet machine before quoting it. The scene is the small test fixture: one script, four bodies, seven probes read every tick.
+Two optimized runs on a 12-core Apple silicon Mac gave the figures below. Four other sessions were compiling on the same machine at the time, with a load average between 13 and 30, so treat the scaling as a lower bound. The scene is the small test fixture: one script, four bodies, seven probes read every tick.
 
 | Workers | 24 seed variants of 3000 ticks | Speed-up | 24 forks at tick 600 plus 600 ticks | Speed-up |
 | --- | --- | --- | --- | --- |
@@ -161,49 +151,40 @@ Throughput stops scaling linearly well before twelve workers here. Workers share
 
 ## Tests
 
-The first command below runs the [sweep tests](../crates/engine/src/runner/sweep_tests.rs). They compare 1, 2, 5 and 16 workers, compare each variant's digest, summary and stored ledger with the single-run commands, cover seeds, staged interventions, kept inputs, experimental bases, module reloads, script failures and an injected panic, exercise every limit, run and cancel sweep jobs, and compare the one-pass `run.measure` with the two-pass reference over 75 windows.
-
-The Rust tests run a queued sweep on a thread inside the test process. The command-line check drives a built `engine` binary instead, so a queued sweep runs in the detached worker process that a real client gets. It compares one and four workers, rebuilds one variant with the single-run commands, waits for a queued and persisted sweep, measures each stored variant again with `run.measure`, and cancels a sweep that was queued because of its size. It needs `cargo build --locked -p engine` first.
-
 ```sh
-./scripts/with-env cargo test --locked -p engine --lib runner::
-./scripts/with-env cargo test --locked -p world --lib
-./scripts/with-env cargo test --locked --workspace --no-fail-fast
+./scripts/with-env venom test --release packages/engine/src/core_ops_tests.blood
+./scripts/with-env venom test --release targets/pe/src/job_worker_tests.blood
 ```
+
+The first runs `run.sweep` and `run.measure` on a small game. The second runs a queued sweep in the detached worker process that a real client gets, and publishes its result once.
 
 ## Intra-tick world parallelism
 
-In addition to multi-variant `run.sweep` parallelism in `engine`, the `world` crate parallelizes independent read-only and disjoint-mutable work **within a single simulation tick** on native targets while preserving **100% bit-identical digests, physics states, NPC facts/stats/traces, animation poses, and replay recordings** across `1, 2, 4, 8, ...` native threads and WebAssembly (`wasm32-unknown-unknown`).
+In addition to multi-variant `run.sweep` parallelism in `engine`, the `world` package and some plugins parallelize independent read-only and disjoint-mutable work **within a single simulation tick** on native targets while preserving **100% bit-identical digests, physics states, NPC facts/stats/traces, animation poses, and replay recordings** across `1, 2, 4, 8, ...` native threads and WebAssembly (`wasm32`).
 
-### Deterministic worker pool (`crates/world/src/parallel.rs`)
+### Deterministic worker pool (`std.sync.SimPool`)
 
-- **Zero external dependencies:** built strictly on Rust's standard library (`std::thread`, `std::sync::{Arc, Condvar, Mutex, OnceLock}`, `std::sync::atomic`). No external runtime crates (such as `rayon`) are added to the locked workspace.
-- **Persistent bounded spin-before-park pool:** worker threads (`pe-world-1..N`, capped at `MAX_THREADS = 16`) are spawned lazily on first parallel dispatch and reused across 60 Hz ticks so substeps never pay OS `pthread_create` latency. A worker spins for ~1024 `spin_loop` iterations before it parks, so consecutive passes of one tick rarely need a system call and an idle pool uses 0% CPU. Each thread wakes at most two others. A worker joins a job by one atomic step on a packed state word (generation, running workers, open places). When the caller finds no work left it closes the job and waits only for the workers that joined, so a worker the system has not scheduled yet holds nobody up. Work is handed out in about twelve pieces per worker, because the cores of one processor can differ several times in speed.
-- **Re-entrancy & panic safety:** thread-local `IN_PARALLEL_SCOPE` forces any nested parallel call onto the inline serial path (preventing self-deadlock and nested oversubscription). Worker panics are caught with `catch_unwind`, synchronized before the caller's stack frame exits, and resumed on the caller thread.
+- **No extra packages:** the pool is part of Venom's standard library, `std.sync.SimPool`. Work is handed out with `par_chunks_mut`, which gives each piece its own slice to write, so two threads never write the same data.
+- **Persistent bounded spin-before-park pool:** up to 16 threads, the caller among them, start on the first parallel call and are reused across 60 Hz ticks. A worker spins for a moment before it parks, so consecutive passes of one tick rarely need a system call and an idle pool uses 0% CPU. Work is handed out in about twelve pieces per thread, because the cores of one processor can differ several times in speed.
+- **Re-entrancy:** a parallel call from inside a worker runs on that worker alone. This prevents self-deadlock and nested oversubscription.
 - **Configuration & WebAssembly parity:**
-  - Native thread count precedence: scoped thread-local override `parallel::with_threads(n, f)` (race-free deterministic testing) → process-wide `parallel::set_threads(n)` / `physics::set_threads(n)` → `PSYCHOENGINE_WORLD_THREADS` environment variable → `std::thread::available_parallelism().clamp(1, 16)`.
-  - On `wasm32-unknown-unknown`, all thread spawning is compiled out under `#[cfg(not(target_arch = "wasm32"))]` and `configured_threads()` always returns `1`, executing the identical serial path.
+  - The number of threads is the scoped override `SimPool.with_threads(n, f)`, which the tests use, else the process-wide `SimPool.set_threads(n)`, else the number of cores, from 1 to 16.
+  - On `wasm32` the number is always 1, and the same code runs serially.
   - Work-item thresholds gate every subsystem so small scenes pay zero synchronization overhead.
 
 ### Parallelized subsystems vs. serial boundaries
 
 | Subsystem | Parallel phase (native above threshold) | Serial phase & bit-parity guarantee |
 | --- | --- | --- |
-| **Physics (`crates/world/src/physics/`)** | Narrowphase contact patch evaluation (`Scene::examine`), CCD swept pair casts (`Scene::travel`), **connected-component dynamic island solving** (`solve_islands` via Union-Find where static/kinematic bodies never merge islands, heaviest first; each task builds the contact rows of its islands, warm-starts and solves them and writes the bodies back), the padded pair search, and passes over 1024+ bodies (setup, bounds, kicks, drift, position correction, publication), and batched read-only `MoveAndSlide` / `Wheel` sweeps against an immutable `FrameTree`. | Pair sorting and filtering, contact recording, supports of kinematic bodies and contact events run serially in exact canonical order. Within each island, `JointRow` and `ContactRow` preserve exact global canonical order; non-dynamic bodies have zero inverse mass and zero inverse inertia, so independent islands commute bit-for-bit with single-threaded Gauss–Seidel. |
-| **NPC perception (`plugins/npc/src/runtime/perception.rs`)** | `NpcStorage::observe` looks up every watched actor once per tick (`Marks`). Each due agent then checks range, cone, proximity, occlusion, exposure and atmosphere against that table and one shared immutable `QueryIndex`, with exposure caches per chunk. Once an agent's 64 probes are full, a grid over the samples gives it only what it can reach. `NpcStorage::emit` evaluates per-listener sound attenuation and occlusion raycasts in parallel. | `observe` has one path for one and many threads. It commits views, probes, heard queues, and `Stats` in exact canonical group/agent order, and `seen_lights` counts the light rays of a target once. `emit` validates sounds serially first and applies `pending` pushes and `trim_sounds` in canonical order. |
-| **Followers of `navigate` (`plugins/navigation/src/walk/`)** | Avoidance (`steer` in `drive.rs`) reads frozen positions and wishes, and finds neighbours in a grid (`avoid::Grid`). The revision of each follower that is an obstacle itself (`Shared::rest` in `live.rs`) hashes one common text. | Neighbours are sorted by distance and ID, so the grid's order never shows. Routes are still searched one after another, because they share `expansionsPerTick`. |
-| **Frame of the world script (`frame_with_xr_counted` in `crates/world/src/arcade.rs`)** | One JSON value for each actor and for each NPC observation. | The values are put together in the order of the names. |
-| **Animation & rig evaluation (`crates/world/src/visual/`)** | `evaluator::evaluate_poses`, `Rig::evaluate_batch`, `Rig::evaluate_batch_staged`, and `ClipSamples::sample_batch` evaluate independent actor skeletons (clips, fades, C² quintic inertialization, layers, morphs, facial expressions, foot planting, look-at, 2-bone IK, FBIK, rig constraints, ragdoll blend, joint palettes) into disjoint `&mut Pose` slots. `animation.rs` also parallelizes `advance_animations`, `interpolate_batch`, and `Timelines::evaluate_markers_batch`. The native player poses the characters of a picture the same way before it plans the picture (`crates/render/src/visual_ready.rs`), once the poses of the picture before took about 0.15 ms on one thread. While another thread uses the pool, it does not wait and poses them alone. | `ClipSamples::sample_batch` assigns cache hit/population slots in canonical index order before parallel evaluation and fills cache entries/reused outputs in exact index order. All batch APIs return `PoseStats` and outputs in exact input index order. |
-| **SDK read-phase (`crates/world/src/sdk/dispatch.rs`)** | `Turn::new` parallelizes pending contact JSON projection and bound animated actor marker extraction. `Turn::frame` parallelizes pure read-only behavior batch row assembly (`Turn::row`) for `batch: true` modules (up to 128 owners per frame). | **Psychoscript VM execution** (`rules.bounded` / `rules.timed_frame`), pool handle reservation, and transactional `commit::Changeset::apply` remain **strictly serial** in canonical `(priority, module, owner)` order because the Psychoscript VM is `!Send` and state writes must commit atomically. |
-| **Formation simulation (`crates/world/src/sim.rs`)** | `State::steer` parallelizes target selection and independent per-formation steering, A* `nav.path` queries, obstacle separation, and compression checks (snapshotting immutable `g.center` first). `State::plans` precomputes multi-group `Move`/`Regroup` paths in parallel. `State::resolve` evaluates per-pair contest distributions in parallel. | Events, contest damage hits, unit gestures, trace contributions, morale updates, and elimination checks commit in exact canonical formation/pair/unit index order. |
+| **Physics ([packages/world/src/physics](../packages/world/src/physics))** | Contact patches of the candidate pairs (`solver_pairs.blood`), the pair search from 256 bodies (`broad.blood`), CCD (`ccd.blood`), **island solving** (`solver.blood`: small islands side by side, large ones by a graph colouring in `solver_large_island.blood`), and batched `MoveAndSlide` and `Wheel` sweeps (`walk.blood`, `wheel.blood`). | Pairs are sorted into canonical order. Static and kinematic bodies never merge islands, so islands do not depend on each other. Contacts and contact events are written in canonical order. |
+| **NPC perception ([perception_sense.blood](../plugins/npc/src/perception_sense.blood))** | `NpcStorage.observe` checks range, cone, proximity, occlusion, exposure and atmosphere for each due agent. `NpcStorage.emit` evaluates sound attenuation and occlusion for each listener. | Views, probes, heard queues and `Stats` are committed in canonical group and agent order. |
+| **NPC decisions (`policy_evaluate.blood`, `statetree_tick.blood`, `spots_score.blood` in [plugins/npc/src](../plugins/npc/src))** | Policies and state trees of the agents, and the scores of spots from 128 candidates. | The results are applied in the order of the agents. |
+| **Walk meshes ([packages/pe-walk/src](../packages/pe-walk/src))** | Baking of floor columns and tiles (`bake_columns.blood`, `tiles_update.blood`) and batched path costs (`mesh_queries.blood`). | Steering of followers and their route searches run one after another. |
+| **Animation ([clip_samples.blood](../packages/world/src/clip_samples.blood), [world_visual.blood](../packages/world/src/world_visual.blood))** | `ClipSamples.sample_batch` from 12 clips and `motion_match_batch` from 16 actors. | `sample_batch` assigns cache slots in canonical index order before the parallel part. |
+| **Entities by archetype ([archetype_schedule.blood](../packages/world/src/archetype_schedule.blood))** | Systems of one wave that touch different columns, and the chunks of one system. | Waves run one after another. |
+| **Gameplay modules** | None. | Modules run strictly one after another in canonical order, because state writes must commit atomically. |
 
 ### Intra-tick benchmark
-
-Run the release benchmark (which also asserts exact bit-identical digests across `threads = 1, 2, 4, 8`):
-
-```sh
-./scripts/with-env cargo test --locked --release -p world --features compiler --lib parallel::tests::benchmark -- --ignored --nocapture
-```
 
 Measured on Apple silicon (`--release`, `bitIdentical: true` across all thread counts) on a combined workload of:
 - **Physics:** 24 independent islands (272 bodies: box stacks, hinged/cone-twist/ball jointed chains, bouncing spheres/capsules, 8 wheeled chassis, 8 `MoveAndSlide` characters) × 150 ticks (`substeps = 2`, `iterations = 8`)
@@ -222,7 +203,8 @@ These times are from before islands were solved in place. The [physics table](ph
 ### Intra-tick determinism tests
 
 ```sh
-./scripts/with-env cargo test --locked -p world --features compiler --lib parallel
-./scripts/with-env cargo test --locked -p world --features compiler --lib physics::tests::joint_tests::every_joint_kind_ignores_the_contact_thread_count
-./scripts/with-env cargo test --locked -p world --features compiler --lib physics::tests::ragdoll_tests::thread_count_never_changes_a_result
+./scripts/with-env venom test --release packages/world/src/world_tests.blood
+./scripts/with-env venom test --release packages/world/src/physics_parity_tests.blood
+./scripts/with-env venom test --release packages/world/src/physics_groups_tests.blood
+./scripts/with-env venom test --release packages/world/src/clip_samples_tests.blood
 ```

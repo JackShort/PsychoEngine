@@ -1,10 +1,10 @@
 # Quests
 
-The `quest` kit runs quests with ordered stages, counted objectives, prerequisites, completion, failure and time limits, and answers progress queries. It is a Psychoscript [library](libraries.md) named `quest.rules`. The catalog is data and the state belongs to the game. Time is the tick the game passes in, so a quest advances identically in a replay.
+The `quest` kit runs quests with ordered stages, counted objectives, prerequisites, completion, failure and time limits, and answers progress queries. It is a [library](libraries.md) named `quest.rules`. The catalog is data and the state belongs to the game. Time is the tick the game passes in, so a quest advances identically in a replay.
 
 ## Install
 
-Apply [saves](../kits/saves/1.1.0.json) and then [the quest manifest](../kits/quest/1.0.0.json) with `kit.apply`. Run `python3 kits/quest/bundle.py` after editing [rules.psy](../kits/quest/rules.psy).
+Apply [saves](../kits/saves/1.1.0.json) and then [the quest manifest](../kits/quest/1.0.0.json) with `kit.apply`. Run `python3 kits/quest/bundle.py` after editing [rules.venom](../kits/quest/rules.venom).
 
 ## Catalog
 
@@ -55,14 +55,14 @@ A catalog has up to 4,096 quests. Objective IDs are unique within a quest. Each 
 
 `initial(book)` returns one record per quest: `status`, `stage`, `counts` per objective, `started`, `ended`, `runs` and `reason`. The stored status is `idle`, `active`, `completed` or `failed`. `schema(book)` returns the closed typed-state schema.
 
-Each function edits the state in place and replies `{ok:true,...,events}` or `{ok:false,reason,id}`. A rejected call changes nothing.
+Each function edits the state in place and returns a `Reply`: `ok` is true and `events` lists what changed, or `ok` is false and `reason` and `id` say why. A rejected call changes nothing.
 
 | Call | Behavior |
 | --- | --- |
 | `start(book,s,quest,tick)` | Starts an available quest from its first stage with zeroed counts. |
 | `notify(book,s,signal,amount,tick)` | Reports that something happened. Every active quest whose current stage listens for the signal advances. `matched` counts the objectives it reached. No match is still a success. |
 | `progress(book,s,quest,objective,amount,tick)` | Advances one objective of the current stage directly. |
-| `fail(book,s,quest,reason,tick)` | Fails an active quest. |
+| `fail_quest(book,s,quest,reason,tick)` | Fails an active quest. |
 | `abandon(book,s,quest)` | Returns an active quest to idle and clears its counts. |
 | `expire(book,s,tick)` | Fails every active quest past its `limit`. Call it once a tick if any quest has one. |
 
@@ -70,7 +70,7 @@ A count stops at its target. When every required objective of a stage is done th
 
 Rejection reasons are `quest`, `active`, `locked`, `completed`, `failed`, `inactive`, `stage`, `objective`, `done`, `quantity`, `signal`, `reason`, `tick` and `command`. `locked` names the first unfinished prerequisite in `id`. `stage` means the objective belongs to a different stage.
 
-`command(book,s,cmd,tick)` dispatches on `cmd.kind`, one of `start`, `progress`, `notify`, `fail`, `abandon` or `expire`, with `quest`, `objective`, `signal`, `amount` and `reason` fields. The tick always comes from the caller. A player request should reach only `start` and `abandon`, as in the [example game](../kits/quest/example.psy). What happened in the world is for game rules to report.
+`command(book,s,cmd,tick)` dispatches on `cmd.kind`, one of `start`, `progress`, `notify`, `fail`, `abandon` or `expire`, with `quest`, `objective`, `signal`, `amount` and `reason` fields. The tick always comes from the caller. A player request should reach only `start` and `abandon`, as in the [example game](../kits/quest/example.venom). What happened in the world is for game rules to report.
 
 ## Progress queries
 
@@ -81,13 +81,13 @@ Rejection reasons are `quest`, `active`, `locked`, `completed`, `failed`, `inact
 | `objective(book,s,quest,id)` | `count`, `target`, `done`, `optional` and `fail`. |
 | `available(book,s)` | IDs that `start` would accept now. |
 | `describe(book,s,quest,tick)` | One journal row. |
-| `journal(book,s,{status,tick})` | A row per quest in ID order, optionally only one status. |
+| `journal(book,s,JournalOptions)` | A row per quest in ID order. `status` picks one status, `tick` gives the time for `remaining`. |
 
 A journal row holds `quest`, `status`, `stage`, `index`, `stages`, `done`, `required`, `started`, `ended`, `runs`, `reason`, `remaining` and the `objectives` of the current stage. `done` and `required` count the required objectives across all stages. `remaining` is the ticks left before the limit, or -1 when the quest has no limit, is not active or no tick was given. The rows are plain data for a UI.
 
 ## Events
 
-`publish(f,reply)` forwards the events of a reply as game events and SDK messages.
+`publish(mut f, reply.events)` forwards the events of a reply as game events and SDK messages.
 
 | Event | Detail |
 | --- | --- |
@@ -102,11 +102,18 @@ A journal row holds `quest`, `status`, `stage`, `index`, `stages`, `done`, `requ
 
 `save(s)` returns the section for a [save slot](saves.md), `contract()` the version this release reads, and `restore(book,section)` a checked `state`. A status outside the four stored values, a stage index past the last stage, a count above its target or a missing quest or objective rejects the section.
 
-```js
-saves.write(s.saves,"camp",{quest:quests.save(s.quests)},{tick:f.tick})
-const slot=saves.load(s.saves,"camp",{quest:quests.contract()})
-const back=quests.restore(book,slot.sections.quest)
-if(back.ok)s.quests=back.state
+```venom
+let sections = std.Map.new<str, saves_slots.Section>()
+let _ = sections.insert("quest", quest_rules.save(s.quests))
+let _ = saves_slots.write(mut s.saves, "camp", sections, f.tick.to_u64(), .None)
+
+let contract = std.Map.new<str, saves_slots.SectionContract>()
+let _ = contract.insert("quest", quest_rules.contract())
+let slot = saves_slots.load(s.saves, "camp", .Some(contract))
+if (try slot.sections.get("quest")).ok() is .Some(part) {
+    let back = quest_rules.restore(book, part)
+    if back.ok && back.state is .Some(restored) { s.quests = restored.clone() }
+}
 ```
 
 Loading an earlier slot can return a completed quest to an earlier stage. Quests that depend on it read as `locked` again.
@@ -118,7 +125,8 @@ Measured with `sdk.invoke` on the example catalog: `notify` about 730 steps, `ex
 ## Tests
 
 ```sh
-./scripts/with-env cargo test --locked -p engine --lib kit::gameplay
+./scripts/with-env venom test --release packages/pe-kits/src/kits_tests.blood -k quest
+./scripts/with-env venom test --release packages/engine/src/kits_tests.blood
 ```
 
-The Rust tests cover prerequisites, stage hand-over, capped counts, optional and failure objectives, repeat runs, abandonment, the time limit, journal rows, the typed-state schema, catalog faults, rejected sections, and a save slot restoring quests inside a run that then replays by recording and by seeking. The Python check runs 24 commands through `sdk.invoke`, then replays the same series in a sealed build on the native and browser runners and compares the final state, the restored slot and every event count. It needs `target/release/engine` and the WebAssembly player from `scripts/build.sh`.
+The first command tests the same rules as part of the engine, in [`quest.blood`](../packages/pe-kits/src/quest.blood): prerequisites, cycles, stage hand-over, failure objectives, repeat runs, abandonment, the time limit, rewards, and save and restore. The second installs, describes, upgrades and removes the kits. The Python check of the [dialogue kit](dialogue.md#tests) plays this kit in a running game, with a save slot that restores the quests.

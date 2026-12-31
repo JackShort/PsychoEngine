@@ -3,25 +3,30 @@
 Use `models.mesh` to build an attachment, clothing panel or another derived asset against an exact local mesh. This read-only authoring operation needs the project's `read` grant. It checks the bytes of a registered `model`, `glb` or `gltf` before decoding. Import FBX, archives and other model sources through the [model pipeline](models.md) first. A prepared `model` avoids reconverting glTF on every page. The original source's license and distribution conditions still apply to derived assets.
 
 ```sh
-engine describe '{"name":"models.mesh"}'
-engine models.mesh '{"session":"SESSION","id":"coat"}'
-engine models.mesh '{"session":"SESSION","id":"coat","revision":"REVISION","pin":"PIN","table":"vertices","piece":0,"lod":"fine","limit":128}'
+pe describe models.mesh
+pe --session "$SID" models.mesh --id coat
+pe --session "$SID" models.mesh --id coat --revision "$REV" --pin "$PIN" --table vertices --piece 0 --lod fine --limit 128
 ```
 
-MCP exposes `models_mesh` with `engine mcp --tools models`. Use the same JSON arguments and take the response from `structuredContent`. In an authoring Psychoscript, `call` binds the session. This short example retrieves a triangle and its vertices in piece-local order. It relies on the first-reference numbering described below.
+`REV` and `PIN` are the `revision` and the `pin` of the answer before.
 
-```js
-const q = {revision:ctx.revision, id:ctx.input.id, piece:0, lod:"fine"}
-const first = await call("models.mesh", {...q, table:"triangles", limit:1})
-const vertices = await call("models.mesh", {...q, pin:first.pin, table:"vertices", limit:3})
-return {
-  meshId:first.meshId,
-  stream:first.stream,
-  triangle:first.rows[0].indices.map(i => vertices.rows[i].restPosition)
+MCP exposes `models_mesh` with `pe mcp --tools models`. Use the same JSON arguments and take the response from `structuredContent`. In an authoring script the session is filled in. This short example for `script.run` retrieves a triangle and its vertices in piece-local order. It relies on the first-reference numbering described below.
+
+```venom
+@deterministic
+pub fn run(_s: str, _i: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[
+  {"op":"models.mesh","args":{"id":"$input.id","revision":"$revision","piece":0,"lod":"fine","table":"triangles","limit":1}},
+  {"op":"models.mesh","args":{"id":"$input.id","revision":"$revision","piece":0,"lod":"fine","pin":"$calls.0.pin","table":"vertices","limit":3}}
+],"return":{
+  "meshId":"$calls.0.meshId",
+  "stream":"$calls.0.stream",
+  "triangle":["$calls.1.rows.0.restPosition","$calls.1.rows.1.restPosition","$calls.1.rows.2.restPosition"]
+}}"#)
 }
 ```
 
-Use a host-side loop for bulk reads. A single Psychoscript invocation has separate limits on host calls and total reply bytes. This Python example takes a callable `call(name, **args)` bound to one session.
+Use a host-side loop for bulk reads. A single script run has separate limits on host calls and total reply bytes. This Python example takes a callable `call(name, **args)` bound to one session.
 
 ```python
 header = call("models.mesh", id="coat")
@@ -106,4 +111,9 @@ The render catalog stores `mesh_id` before relocating indices and animation keys
 
 The host 171 result covers 2,514 vertices across both streams. Maximum positional error was under 0.000000064 m at rest and 0.000000152 m while animated. The test checks a nested placement's asset and part keys, rig identity and all eight words of the cooked mesh ID through `plugin.animation.bind` and `plugin.animation.inspect`. It also rejects a different mesh's ID on that binding.
 
-Run `python3 tests/e2e/model_mesh.py --engine target/release/engine` against a built host. The test generates an original skinned glTF, reconstructs both levels from public pages, checks sampled and rest positions against the engine, compares all three transports and rejects stale cursors and pins. It uses a temporary project and requires no GPU. The filtered Rust suite `cargo test -p engine prep::mesh::tests` also covers duplicate bone names, seam preservation, cross-model range rejection, material remapping, byte limits and legacy metadata.
+Run `python3 tests/e2e/model_mesh.py --engine ./pe` against a built host. The test generates an original skinned glTF, reconstructs both levels from public pages, checks sampled and rest positions against the engine, compares all three transports and rejects stale cursors and pins. It uses a temporary project and requires no GPU. The Venom tests in `plugins/importers/src/model_morphs_tests.blood` and `plugins/importers/src/rigging_tests.blood` also check pages, stale pins, refused arguments and the exchange of a cooked mesh:
+
+```sh
+./scripts/with-env venom test --release plugins/importers/src/model_morphs_tests.blood
+./scripts/with-env venom test --release plugins/importers/src/rigging_tests.blood
+```
