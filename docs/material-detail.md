@@ -108,9 +108,11 @@ The browser player keeps its opening screen up until the first view is whole, so
 
 * no model in it shows coarser than its detail limit for want of a page,
 * every texture in it has its base map (512 on Standard, 256 on Compact),
-* bounced light has taken shape. Behind the screen it takes eight times the usual rays. Lamps that flicker do not hold it up.
+* bounced light has taken shape. Behind the screen it takes twelve times the usual rays. Lamps that flicker do not hold it up.
 
 Finer 1K and 2K pyramids and virtual tiles come later, as always. Gameplay stands still and takes no input meanwhile. A slow connection does not hold the player up for long: the screen goes after 3,000 ms at the latest and the rest streams in as before. `presentation.startup.viewTimeoutMs` sets another limit from 0 to 60,000 ms. With 0 the first picture shows at once. A project that also waits for marked materials loads those first.
+
+What stands on that screen can come from the project, see [a loading page of your own](delivery.md#a-loading-page-of-your-own).
 
 `firstView` in the web player's `inspect()` result tells how long it took (`elapsedMs`), whether time ran out (`timedOut`) and what was still missing then (`pages`, `maps`, `light`).
 

@@ -1,0 +1,43 @@
+/// A surface that shifts what lies behind it does so in metres, and right before the lens by an angle at most.
+/// Else a shock wave that passes the camera throws the whole picture about for one frame.
+namespace pe_player_desktop
+
+/// Where a glowing red box stands in the picture of a project, seen from 8.5 m through the pane `pane`.
+priv fn bent_box_column(mut b: NativeGpuBackend, name: str, pane: str) -> Result<f32, str> needs { std.sys.Fs, std.sys.Env, pe.ffi.wgpu.WgpuRaw } {
+    let dir = test_folder.fresh(name)
+    let box = |id: str, at: str, size: str, material: str| "{\"id\":\"${id}\",\"name\":\"${id}\",\"components\":{\"Transform\":{\"translation\":${at}},\"Visual\":{\"kind\":\"box\",\"size\":${size},\"color\":\"#ffffff\",\"material\":\"${material}\"}}}"
+    let shown = if pane.is_empty() { "" } else { ",${box("pane", pane, "[14,0.002,14]", "bend")}" }
+    own_ground_project(dir, ",${box("post", "[0,0.2,0]", "[0.5,0.4,0.5]", "paint")}${shown}")?
+    let bend = "{\"blend\":\"translucent\",\"unlit\":true,\"surface\":\"var o = oe_surface(p);\\noe_bend_scene(vec2f(0.1, 0.0));\\no.opacity = 0.0;\\nreturn o;\"}"
+    std.sys.Fs.write("${dir}/materials/bend.json", std.bytes.of_str(bend)) catch { _ => return .Err("could not write the pane") }
+    let rgba = own_live_picture(mut b, dir)?
+    let (sum, count) = (0.0f32, 0.0f32)
+    for i in 0u64..OWN_LOOKS_SIZE[0u64].to_u64() * OWN_LOOKS_SIZE[1u64].to_u64() {
+        let (red, green) = (rgba[4u64 * i], rgba[4u64 * i + 1u64])
+        if red > 120u8 && red / 2u8 > green { sum += (i % OWN_LOOKS_SIZE[0u64].to_u64()).to_f32(); count += 1.0f32 }
+    }
+    if count < 40.0f32 { return .Err("the box covers ${count} pixels") }
+    .Ok(sum / count)
+}
+
+test "a pane shifts the view behind it by metres, and close to the lens by a small angle" {
+    provide {
+        std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.Threads.Live, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let b = NativeGpuBackend.open_headless(OWN_LOOKS_SIZE[0u64], OWN_LOOKS_SIZE[1u64], .None)
+        defer { b.close() }
+        let column = |mut b: NativeGpuBackend, name: str, pane: str| -> f32 {
+            match bent_box_column(mut b, name, pane) { .Ok(at) => at, .Err(why) => { std.test.assert_eq(name, why, ""); 0.0f32 } }
+        }
+        let plain = column(mut b, "bend-none", "")
+        // The camera looks down at 45 degrees from a height of 6 m, 217 pixels to a tangent of one.
+        let far = column(mut b, "bend-far", "[0,2.4645,2.4645]")
+        let near = column(mut b, "bend-near", "[0,5.788,5.788]")
+        let (far, near) = (pe_math.f32_max(far - plain, plain - far), pe_math.f32_max(near - plain, plain - near))
+        std.sys.Stdio.eprintln("[bent view] five metres away ${far} pixels, right before the lens ${near}")
+        // 0.1 m at 5 m is a tangent of 0.02. At 0.3 m it would be 0.33, which is held below 0.15.
+        assert far > 3.0f32 && far < 6.0f32
+        assert near > 22.0f32 && near < 33.0f32
+    }
+}

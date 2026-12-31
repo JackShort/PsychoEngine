@@ -3556,11 +3556,16 @@ struct Held{
 // material of a game can still give its surface a coat of its own.
 @fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
 @fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
+const MOST_BEND=.15; // tangent of the largest angle by which a surface shifts what is behind it
 // The scene behind a surface that shifts it by `bend` metres.
 fn bent_view(v:Varying,bend:vec2f)->vec3f{
    let size=vec2f(textureDimensions(scene_color));
    let here=v.pos.xy/size;
-   let uv=here+vec2f(bend.x,-bend.y)*f.lens.x*v.pos.w/size;
+   // The shift is in metres where the surface is. Close to the lens that would be
+   // any angle at all and throw the whole picture about for one frame.
+   let turn=bend*v.pos.w;
+   let held=turn/sqrt(1.+dot(turn,turn)/(MOST_BEND*MOST_BEND));
+   let uv=here+vec2f(held.x,-held.y)*f.lens.x/size;
    let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
    let bent=mix(here,uv,smoothstep(0.,.03,border));
    let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
