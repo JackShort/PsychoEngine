@@ -75,6 +75,8 @@ pub struct LiveProbe {
     pub measured: u64 = 0u64
     pub deferred: u64 = 0u64
     pub peak: u32 = 0u32
+    /// The voices that needed rays, all together.
+    pub followed: u64 = 0u64
 }
 
 pub fn LiveProbe.new(bank: GraphBank) -> Option<LiveProbe> {
@@ -93,6 +95,7 @@ pub fn LiveProbe.jump(mut p: LiveProbe, bank: GraphBank) {
     p.measured = 0u64
     p.deferred = 0u64
     p.peak = 0u32
+    p.followed = 0u64
 }
 
 priv fn LiveProbe.discard(mut p: LiveProbe, sample: u64) {
@@ -165,7 +168,9 @@ fn LiveProbe.observe(mut p: LiveProbe, bank: GraphBank, row: std.json.Value, tic
     }
     let pitch = std.f32.clamp((sound_number(e, "pitch") ?? 1.0f64).to_f32() * bind.pitch, 0.22f32, 4.0f32)
     let end = if plan.continuous { 0xffffffffffffffffu64 }
+        else if sound_part(sound_part(e, "window"), "untilSample").as_u64() is .Some(until) { until }
         else { sample.saturating_add((plan.samples.to_f64() / pitch.to_f64() * 2.0f64).to_u64() + SAMPLES_PER_TICK) }
+    p.followed += 1u64
     p.sources.push(ProbeVoice { name: move name, voice: move voice, start: sample, end, at: origin, velocity, epoch: sample, source })
 }
 
@@ -318,8 +323,10 @@ fn LiveProbe.trace_ordered(mut p: LiveProbe, bank: GraphBank, game: world.Arcade
     .Ok(move rows)
 }
 
-pub fn LiveProbe.measure(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, tick: u32, listener: [f32;3],
-    events: str) -> Result<str, str> {
+/// Brings the rooms and the voices to `tick` and measures. The flag says whether the bank has rooms
+/// that follow an entity.
+fn LiveProbe.step(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, tick: u32, listener: [f32; 3],
+    events: std.json.Value) -> Result<(bool, Vec<ProbeRow>), str> {
     if tick < p.clock {
         p.sources.clear()
         p.scene = if bank.probe_settings.enabled { BankScene.new(bank.routing) } else { .None }
@@ -327,36 +334,64 @@ pub fn LiveProbe.measure(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, 
     p.clock = tick
     let shift = acoustic_shift(game)
     let ear = bv3_arr(listener).sub(shift)
-    let out = world.JsonBuf.with_capacity(512u64)
-    out.push_byte(91u8)
-    let comma = false
-    if p.rooms is .Some(_) {
+    let has_rooms = p.rooms is .Some(_)
+    if has_rooms {
         let .Some(rooms) = std.mem.replace(mut p.rooms, Option<RoomTracker>.None) else { return .Err("missing room tracker") }
         rooms.tick(game, tick)
-        RoomTracker.write(mut out, rooms, ear)
         if p.scene is .Some(_) {
             let .Some(scene) = std.mem.replace(mut p.scene, Option<BankScene>.None) else { return .Err("missing acoustic scene") }
             scene.places.set(scene.zones.view_of(), rooms.rooms(), 0u64)
             p.scene = .Some(move scene)
         }
         p.rooms = .Some(move rooms)
+    }
+    if p.scene is .None { return .Ok((has_rooms, [])) }
+    let .List { items } = events else { return .Err("sounds must be a JSON array") }
+    for i in 0u64..items.len() { p.observe(bank, items[i], tick) }
+    let now = tick.to_u64() * SAMPLES_PER_TICK
+    let rows = p.trace_ordered(bank, game, now, ear, shift, true)?
+    p.discard(now)
+    .Ok((has_rooms, move rows))
+}
+
+fn LiveProbe.has_rooms(p: LiveProbe) -> bool { p.rooms is .Some(_) }
+fn LiveProbe.has_scene(p: LiveProbe) -> bool { p.scene is .Some(_) }
+
+fn LiveProbe.drop_voice(mut p: LiveProbe, voice: str) {
+    for i in 0u64..p.sources.len() {
+        if p.sources[i].voice == voice { let _ = p.sources.remove(i) catch { _ => return }; return }
+    }
+}
+
+/// Where the rooms stand now, as a JSON list. True when the listener jumps with them.
+fn LiveProbe.write_poses(p: LiveProbe, mut out: world.JsonBuf) -> bool {
+    let .Some(rooms) = p.rooms else { out.push_raw("[]"); return false }
+    rooms.write_poses(mut out)
+    rooms.shifted
+}
+
+pub fn LiveProbe.measure(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, tick: u32, listener: [f32;3],
+    events: str) -> Result<str, str> {
+    let news = std.json.Value.Null
+    if p.scene is .Some(_) {
+        news = std.json.Value.parse(events) catch { _ => return .Err("sounds must be a JSON array") }
+    }
+    let (has_rooms, rows) = p.step(bank, game, tick, listener, news)?
+    let out = world.JsonBuf.with_capacity(512u64)
+    out.push_byte(91u8)
+    let comma = false
+    if has_rooms && p.rooms is .Some(rooms) {
+        RoomTracker.write(mut out, rooms, bv3_arr(listener).sub(acoustic_shift(game)))
         comma = true
     }
-    if p.scene is .Some(_) {
-        let .Ok(.List { items }) = (try std.json.Value.parse(events)) else { return .Err("sounds must be a JSON array") }
-        for i in 0u64..items.len() { p.observe(bank, items[i], tick) }
-        let now = tick.to_u64() * SAMPLES_PER_TICK
-        let rows = p.trace_ordered(bank, game, now, ear, shift, true)?
-        p.discard(now)
-        for i in 0u64..rows.len() {
-            if comma { out.push_byte(44u8) }
-            comma = true
-            out.push_raw("{\"voice\":")
-            out.push_str(rows[i].voice)
-            out.push_raw(",\"obstruction\":")
-            probe_numbers(mut out, rows[i].obstruction)
-            out.push_byte(125u8)
-        }
+    for i in 0u64..rows.len() {
+        if comma { out.push_byte(44u8) }
+        comma = true
+        out.push_raw("{\"voice\":")
+        out.push_str(rows[i].voice)
+        out.push_raw(",\"obstruction\":")
+        probe_numbers(mut out, rows[i].obstruction)
+        out.push_byte(125u8)
     }
     out.push_byte(93u8)
     .Ok(out.into_str())

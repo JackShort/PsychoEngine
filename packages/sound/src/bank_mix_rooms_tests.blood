@@ -1,0 +1,44 @@
+/// Checks that `mix.rooms` moves the zones of an offline mix.
+namespace sound
+
+/// A bank with one zone. `entity` ties it, and then its box is around the entity.
+priv fn room_test_bank(zone: str, spatial: bool) -> Result<GraphBank, str> {
+    let space = if spatial { "\"spatial\":{\"occlusion\":{\"enabled\":false}}," } else { "" }
+    let spec = "{\"graphs\":{\"clap\":{\"duration\":0.05,\"nodes\":[{\"type\":\"noise\",\"id\":\"n\"}]}},\"cues\":{\"clap\":{\"graph\":\"clap\",\"gain\":0.5}},\"graphMix\":{${space}\"zones\":[${zone}]}}"
+    GraphBank.compile(spec)
+}
+
+priv fn room_test_mix(zone: str, spatial: bool, rooms: str) -> Result<BankMixOutput, str> {
+    let bank = room_test_bank(zone, spatial)?
+    let at = if spatial { ",\"at\":[42,1,0]" } else { "" }
+    bank_mix_render(mut bank, "{\"samples\":24000,\"loops\":false,\"events\":[{\"tick\":0,\"cue\":\"clap\"${at}}],\"listeners\":[{\"tick\":0,\"eye\":[40,1,0],\"target\":[42,1,0]}]${rooms}}")
+}
+
+test "mix.rooms puts a zone where its entity stands, as a fixed zone at that place sounds" {
+    let tied = "{\"id\":\"van\",\"entity\":\"post\",\"center\":[0,0,0],\"halfExtents\":[4,4,4],\"send\":0.8,\"decay\":0.6}"
+    let fixed = "{\"id\":\"van\",\"center\":[40,0,0],\"halfExtents\":[4,4,4],\"send\":0.8,\"decay\":0.6}"
+    let here = ",\"rooms\":[{\"tick\":0,\"rooms\":[{\"zone\":\"van\",\"at\":[40,0,0]}]}]"
+    let away = ",\"rooms\":[{\"tick\":0,\"rooms\":[{\"zone\":\"van\",\"at\":[-90,0,0]}]}]"
+    let left = ",\"rooms\":[{\"tick\":0,\"rooms\":[{\"zone\":\"van\",\"at\":[40,0,0]}]},{\"tick\":1,\"rooms\":[]}]"
+    for spatial in [false, true] {
+        let .Ok(want) = room_test_mix(fixed, spatial, "") else { assert false; return }
+        let .Ok(got) = room_test_mix(tied, spatial, here) else { assert false; return }
+        let .Ok(dry) = room_test_mix(tied, spatial, "") else { assert false; return }
+        let .Ok(far) = room_test_mix(tied, spatial, away) else { assert false; return }
+        let .Ok(gone) = room_test_mix(tied, spatial, left) else { assert false; return }
+        assert got.digest == want.digest
+        assert got.digest != dry.digest && dry.digest == far.digest
+        assert gone.digest != got.digest && gone.digest != dry.digest
+    }
+}
+
+test "mix.rooms refuses what no zone can take" {
+    let tied = "{\"id\":\"van\",\"entity\":\"post\",\"center\":[0,0,0],\"halfExtents\":[4,4,4],\"send\":0.8}"
+    let fixed = "{\"id\":\"van\",\"center\":[40,0,0],\"halfExtents\":[4,4,4],\"send\":0.8}"
+    let van = "{\"zone\":\"van\",\"at\":[0,0,0]}"
+    assert room_test_mix(fixed, false, ",\"rooms\":[{\"tick\":0,\"rooms\":[${van}]}]") is .Err(_)
+    assert room_test_mix(tied, false, ",\"rooms\":[{\"tick\":0,\"rooms\":[${van},${van}]}]") is .Err(_)
+    assert room_test_mix(tied, false, ",\"rooms\":[{\"tick\":3,\"rooms\":[]},{\"tick\":3,\"rooms\":[]}]") is .Err(_)
+    assert room_test_mix(tied, false, ",\"rooms\":[{\"tick\":0,\"rooms\":[{\"zone\":\"van\",\"at\":[0,0,0],\"level\":2}]}]") is .Err(_)
+    assert room_test_mix(tied, false, ",\"rooms\":[{\"tick\":0,\"rooms\":[]}]") is .Ok(_)
+}

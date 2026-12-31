@@ -1,0 +1,158 @@
+/// `mix.rooms`: where the zones that are tied to an entity stand during an offline mix, and how
+/// much of what the listener hears goes into their reverb.
+namespace sound
+
+/// The rooms of one report: `[{"zone":"van","at":[40,0,8],"rotation":[0,0,0,1],"level":1}]`.
+fn bank_room_poses(v: std.json.Value) -> Result<Vec<BankRoomPose>, str> {
+    let poses = Vec.new<BankRoomPose>()
+    let .List { items } = v else { return .Ok(move poses) }
+    for i in 0u64..items.len() {
+        let r = items[i]
+        let .Some(z) = sound_text(r, "zone") else { return .Err("room missing zone") }
+        let .Some(a64) = vec3_of(r, "at") else { return .Err("room missing at") }
+        let rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        if sound_part(r, "rotation") is .List { items: rits } && rits.len() == 4u64 {
+            for k in 0u64..4u64 { rot[k] = (rits[k].as_f64() ?? rot[k].to_f64()).to_f32() }
+        }
+        let v64 = vec3_of(r, "velocity") ?? [0.0f64; 3]
+        let level = (sound_number(r, "level") ?? 1.0f64).to_f32()
+        poses.push(BankRoomPose {
+            zone: z, at: [a64[0u64].to_f32(), a64[1u64].to_f32(), a64[2u64].to_f32()]
+            rotation: rot, velocity: [v64[0u64].to_f32(), v64[1u64].to_f32(), v64[2u64].to_f32()], level
+        })
+    }
+    .Ok(move poses)
+}
+
+priv struct MixRoomKey {
+    sample: u64
+    poses: Vec<BankRoomPose>
+}
+
+/// The reports of a mix in time order. Each holds until the next one.
+struct MixRooms {
+    keys: Vec<MixRoomKey>
+    next: u64 = 0u64
+    places: BankPlaces
+    /// The listener's share of each tied zone now, its change in each sample, and where it goes.
+    now: Vec<f32>
+    step: Vec<f32>
+    to: Vec<f32>
+}
+
+priv fn check_rooms(zones: [BankZone], poses: [BankRoomPose]) -> Result<(), str> {
+    for i in 0u64..poses.len() {
+        let r = poses[i]
+        let tied = false
+        for z in 0u64..zones.len() { if zones[z].id == r.zone && zones[z].entity is .Some(_) { tied = true; break } }
+        for k in 0u64..i { if poses[k].zone == r.zone { tied = false; break } }
+        if !tied { return .Err("room ${r.zone} must name a graphMix.zones entry with an entity, once per report") }
+        let turn = r.rotation[0u64] * r.rotation[0u64] + r.rotation[1u64] * r.rotation[1u64]
+            + r.rotation[2u64] * r.rotation[2u64] + r.rotation[3u64] * r.rotation[3u64]
+        if !point_valid(r.at, BANK_REACH) || !point_valid(r.velocity, 1000.0f32) || !std.f32.is_finite(turn) || turn < 1e-6f32
+            || !(r.level >= 0.0f32 && r.level <= 1.0f32) {
+            return .Err("invalid room ${r.zone} (at, rotation quaternion, velocity up to 1000 m/s, level 0-1)")
+        }
+    }
+    .Ok(())
+}
+
+/// Nothing for a bank that ties no zone to an entity.
+fn MixRooms.read(zones: [BankZone], rows: std.json.Value) -> Result<Option<MixRooms>, str> {
+    let keys = Vec.new<MixRoomKey>()
+    if rows is .List { items } {
+        for i in 0u64..items.len() {
+            let poses = bank_room_poses(sound_part(items[i], "rooms"))?
+            check_rooms(zones, poses.view_of())?
+            let sample = bank_when(items[i])?
+            if !keys.is_empty() && sample <= keys[keys.len() - 1u64].sample { return .Err("mix.rooms must be strictly increasing in time") }
+            keys.push(MixRoomKey { sample, poses: move poses })
+        }
+    } else if !(rows is .Null) {
+        return .Err("mix.rooms must be a list")
+    }
+    let places = BankPlaces.new(zones)
+    if !places.any() {
+        return if keys.is_empty() { .Ok(.None) } else { .Err("mix.rooms requires a graphMix.zones entry with an entity") }
+    }
+    let n = zones.len()
+    .Ok(.Some(MixRooms {
+        keys: move keys, places: move places
+        now: Vec.filled<f32>(n, 0.0f32), step: Vec.filled<f32>(n, 0.0f32), to: Vec.filled<f32>(n, 0.0f32)
+    }))
+}
+
+/// The reports as commands of the stream, which carries its own rooms.
+fn MixRooms.commands(r: MixRooms, mut samples: Vec<u64>, mut cmds: Vec<StreamCmd>) {
+    for i in 0u64..r.keys.len() {
+        let poses = Vec.with_capacity<BankRoomPose>(r.keys[i].poses.len())
+        for k in 0u64..r.keys[i].poses.len() {
+            let p = r.keys[i].poses[k]
+            poses.push(BankRoomPose { zone: p.zone.clone(), at: p.at, rotation: p.rotation, velocity: p.velocity, level: p.level })
+        }
+        samples.push(r.keys[i].sample)
+        cmds.push(StreamCmd.Rooms { poses: move poses, cut: false })
+    }
+}
+
+/// The listener at `sample` as rooms that stand still from `now` on meet it. A cut on the way there
+/// may lead to another frame, so it waits just before.
+fn mix_head_ahead(keys: [SpatialKey], now: u64, sample: u64) -> BankHead {
+    for i in 0u64..keys.len() {
+        if keys[i].sample > sample { break }
+        if keys[i].cut && keys[i].sample > now { return SpatialKey.at(keys, keys[i].sample - 1u64) }
+    }
+    SpatialKey.at(keys, sample)
+}
+
+/// Comes to `sample`, one at a time. True when a room moved since the one before.
+fn MixRooms.advance(mut r: MixRooms, zones: [BankZone], keys: [SpatialKey], sample: u64) -> bool {
+    let moved = false
+    while r.next < r.keys.len() && r.keys[r.next].sample <= sample {
+        r.places.set(zones, r.keys[r.next].poses.view_of(), sample)
+        r.next += 1u64
+        moved = true
+    }
+    let block = BANK_ACOUSTIC_BLOCK.to_u64()
+    if sample % block != 0u64 {
+        for i in 0u64..r.now.len() { r.now[i] += r.step[i] }
+        return moved
+    }
+    if r.places.settle(sample + block) { moved = true }
+    let eye = mix_head_ahead(keys, sample, sample + block).eye
+    for i in 0u64..zones.len() {
+        r.now[i] = r.to[i]
+        if r.places.tied(i) && zones[i].send > 0.0f32 {
+            r.to[i] = r.places.level(i) * zones[i].amount(r.places.local(i, eye).to_arr()) / zones[i].send
+        }
+        if sample == 0u64 { r.now[i] = r.to[i] }
+        r.step[i] = (r.to[i] - r.now[i]) / block.to_f32()
+    }
+    moved
+}
+
+/// Joins the tied zones to the sends of the fixed ones at equal power, and answers the strongest
+/// send. With no tied room around the listener they stay as they are.
+fn MixRooms.join(r: MixRooms, zones: [BankZone], mut sends: [f32], raw: f32) -> f32 {
+    let any = false
+    // A ramp down to nothing can end a rounding error above it
+    for i in 0u64..zones.len() { if r.now[i] > 1e-6f32 { any = true; break } }
+    if !any { return raw }
+    let strongest = raw
+    let power = 0.0f32
+    for i in 0u64..zones.len() {
+        if r.now[i] > 0.0f32 {
+            sends[i] = r.now[i] * zones[i].send
+            strongest = std.f32.max(strongest, sends[i])
+        }
+        if zones[i].send > 0.0f32 {
+            let share = sends[i] / zones[i].send
+            power += share * share
+        }
+    }
+    if power > 1.0f32 {
+        let scale = 1.0f32 / std.f32.sqrt(power)
+        for i in 0u64..zones.len() { sends[i] *= scale }
+    }
+    strongest
+}
