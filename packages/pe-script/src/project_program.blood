@@ -1,0 +1,151 @@
+/// The program of a project: where its code is, how it is built and what its runs are called. The engine, the
+/// players and the preview worker all ask here, so a recording of one of them fits the others.
+namespace pe_script
+
+/// Where the packages of a project may be looked for. Only the person who starts the engine or a player decides
+/// that. A build, a recording or a request can never name code to run.
+pub struct ProgramPlace {
+    /// The folder of the project, or nothing when only its records are known.
+    pub root: str = ""
+    /// The packages that the person at the computer named, see `named_packages`.
+    pub named: Option<str> = .None
+    /// A finished build. Nothing in its folder is looked at.
+    pub sealed: bool = false
+    /// The project is a stored revision. Its scripts are the ones of the revision and only the packages beside
+    /// them come from the folder.
+    pub stored: bool = false
+}
+
+/// The packages that the person at the computer chose: `--dev-game`, otherwise `PE_DEV_GAME`.
+pub fn named_packages(given: Option<str> = .None) -> Option<str> needs { std.sys.Env } {
+    if given is .Some(p) && !p.trim().is_empty() { return .Some(p.clone()) }
+    if std.sys.Env.var("PE_DEV_GAME") is .Some(p) && !p.trim().is_empty() { return .Some(p) }
+    .None
+}
+
+/// The packages with the rules of `proj`: the named ones, then `link.json` of the project, then packages in its
+/// folder, then its scripts together. The answer is `.None` when `compile_game` builds the scripts as they are.
+pub fn ProgramPlace.link(at: ProgramPlace, proj: world.Project) -> Result<Option<DevLink>, str> needs { std.sys.Fs } {
+    // One engine serves many projects. Packages named for another game leave this one alone.
+    if DevLink.discover_for_project("", proj, at.named, false)? is .Some(link) { return .Ok(.Some(move link)) }
+    if at.sealed { return .Ok(.None) }
+    if at.stored { DevLink.discover_stored(at.root, proj) } else { DevLink.discover_for_project(at.root, proj) }
+}
+
+/// The SDK block of the project in its own words
+fn project_sdk(proj: world.Project) -> str {
+    if proj.game.play is .Some(play) { (play.sdk_json ?? "{}").clone() } else { "{}" }
+}
+
+/// Whether the rules of `proj` are typed `pe.Frame` scripts. One with `step(state: str, input: str)` alone is not.
+pub fn project_needs_frame(proj: world.Project) -> bool {
+    scripts_need_frame(proj.game.rules, proj.scripts, project_sdk(proj))
+}
+
+/// The rules, behaviors and helper scripts of a project as `compile_game` takes them
+pub fn project_game_scripts(proj: world.Project) -> Result<GameScripts, str> {
+    let config = world.ScriptConfig.parse(project_sdk(proj))?
+    if !proj.game.rules.is_empty() { config.main = proj.game.rules.clone() }
+    let files = Vec.with_capacity<GameFile>(proj.scripts.len())
+    for i in 0u64..proj.scripts.len() {
+        if proj.scripts.key_at(i) is .Some(id) && proj.scripts.val_at_view(i) is .Some(src) {
+            files.push(GameFile { name: id.to_owned(), text: src.to_owned() })
+        }
+    }
+    .Ok(GameScripts.of(config, files))
+}
+
+/// Whether `link` holds exactly the `.venom` files that `proj.program_identity()` covers already, with a state
+/// in JSON. Such a game keeps the identity of its saves and recordings.
+priv fn has_only_project_scripts(proj: world.Project, link: DevLink) -> bool {
+    if link.origin != .ScriptsAuto || link.state_mode != .Json { return false }
+    if link.packages.is_empty() { return false }
+    let staged = 0u64
+    for pkg in link.packages {
+        if pkg.name != "scripts" { continue }
+        for f in pkg.files {
+            if f.rel_path == "package.blood" { continue }
+            if !f.rel_path.starts_with("src/") || !f.rel_path.ends_with(".venom.blood") { return false }
+            let b: [u8] = f.rel_path
+            let stem = std.text.from_utf8_lossy(b[4u64..(b.len() - 12u64)])
+            if !proj.scripts.contains(stem) { return false }
+            staged += 1u64
+        }
+    }
+    staged == proj.scripts.len()
+}
+
+/// What a run of `proj` with these packages is called. Recordings carry it, and only the same program takes them.
+pub fn DevLink.simulation(link: DevLink, proj: world.Project) -> str {
+    let own = proj.program_identity()
+    if link.game_digest.is_empty() || has_only_project_scripts(proj, link) { return own }
+    pe_codec.sha256_str("${own}:dev:${link.game_digest}")
+}
+
+/// The same for a project that may have no packages
+pub fn program_simulation(proj: world.Project, link: Option<DevLink>) -> str {
+    match link { .Some(l) => l.simulation(proj), .None => proj.program_identity() }
+}
+
+/// Builds the rules of `proj`, from its packages when it has some. `cache` empty takes the usual folder.
+pub fn build_program(
+    proj: world.Project, link: Option<DevLink>, cache: str = "",
+) -> Result<CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let folder = if cache.is_empty() { script_cache_folder() } else { cache.clone() }
+    let opts = CompileOptions.default(folder, proj.game.id, "")
+    if link is .Some(l) { return compile_dev_game(opts, l) }
+    let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
+    if extract_linked_pkg_hint(source) is .Some(name) {
+        return .Err("The rules of '${proj.game.id}' are in the package '${name}', which is not here. Put a link.json into the folder of the project, or start the engine with PE_DEV_GAME=<link.json>.")
+    }
+    compile_game(opts, project_game_scripts(proj)?)
+}
+
+/// How another program that knows no more than the revision is told where these packages are: with a path as for
+/// `PE_DEV_GAME`. Nothing is to be told about packages that were named that way, or about scripts of the revision.
+pub fn DevLink.path_to_name(link: DevLink) -> Option<str> {
+    match link.origin {
+        .ProjectManifest => .Some(link.manifest_path.clone())
+        .ConventionPackages => .Some(link.project_dir.clone())
+        .Explicit | .ScriptsAuto => .None
+    }
+}
+
+/// Puts the packages of a stored revision beside its scripts in the folder `copy`, so that a player finds them
+/// there. What the person at the computer named needs no copy, since a player asks for it in the same way.
+pub fn DevLink.stage(link: DevLink, root: str, copy: str) -> Result<(), str> needs { std.sys.Fs } {
+    match link.origin {
+        .Explicit => {}
+        .ProjectManifest => put_staged("${copy}/link.json", link.manifest_text())?
+        .ConventionPackages => {
+            for p in link.packages {
+                let place = if p.root.starts_with(link.project_dir) { p.root[link.project_dir.len()..p.root.len()].clone() } else { "/${p.name}" }
+                for f in p.files { put_staged("${copy}${place}/${f.rel_path}", f.content)? }
+            }
+        }
+        .ScriptsAuto => {
+            for f in loose_script_files(root)? { put_staged("${copy}/${f.rel_path}", f.content)? }
+        }
+    }
+    .Ok(())
+}
+
+priv fn put_staged(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let old: Option<str> = try std.sys.Fs.read_text(path)
+    if old == .Some(text.clone()) { return .Ok(()) }
+    if (try std.sys.Fs.make_dir_all(parent_of(path))).is_err() || (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_err() {
+        return .Err("cannot write '${path}'")
+    }
+    .Ok(())
+}
+
+/// The `link.json` that leads to the same packages from anywhere
+priv fn DevLink.manifest_text(link: DevLink) -> str {
+    let text = |t: str| std.json.encode<str>(t)
+    let menu = match link.menu {
+        .Some(m) => ",\"menu\":{\"package\":${text(m.package)},\"namespace\":${text(m.ns)}}"
+        .None => ""
+    }
+    let packages = [ "${text(p.name)}:${text(p.root)}" for p in link.packages ]
+    "{\"game\":${text(link.game)},\"rules\":${text(link.rules)},\"package\":${text(link.package)},\"namespace\":${text(link.ns)}${menu},\"level\":${link.level},\"state\":${text(link.state_mode.label())},\"packages\":{${std.text.join(packages, ",")}}}\n"
+}

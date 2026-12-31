@@ -307,31 +307,7 @@ pub fn EngineService.play_route_revision(
 
 /// Follow the rules entry point's calling convention. Both JSON hooks and typed games can
 /// declare SDK behaviors. A module declaration alone cannot change a JSON entry point's ABI.
-pub fn project_uses_typed_pe_scripts(proj: world.Project) -> bool {
-    let sdk = if proj.game.play is .Some(play) { play.sdk_json ?? "{}" } else { "{}" }
-    scripts_need_frame(proj.game.rules, proj.scripts, sdk)
-}
-
-/// Builds `pe_script.GameScripts` directly from a `world.Project` for native or Wasm32 compilation.
-pub fn project_game_scripts(proj: world.Project) -> Result<pe_script.GameScripts, str> {
-    let config = match proj.game.play {
-        .Some(play) => match play.sdk_json {
-            .Some(sdk_text) => world.ScriptConfig.parse(sdk_text)?
-            .None => world.ScriptConfig.empty()
-        }
-        .None => world.ScriptConfig.empty()
-    }
-    if !proj.game.rules.is_empty() {
-        config.main = proj.game.rules.clone()
-    }
-    let files = Vec.with_capacity<pe_script.GameFile>(proj.scripts.len())
-    for i in 0u64..proj.scripts.len() {
-        if proj.scripts.key_at(i) is .Some(id) && proj.scripts.val_at_view(i) is .Some(src) {
-            files.push(pe_script.GameFile { name: id.to_owned(), text: src.to_owned() })
-        }
-    }
-    .Ok(pe_script.GameScripts.of(config, files))
-}
+pub fn project_uses_typed_pe_scripts(proj: world.Project) -> bool { pe_script.project_needs_frame(proj) }
 
 priv fn concat_project_script_sources(proj: world.Project) -> str {
     let out = std.bytes.Bytes.new()
@@ -344,15 +320,13 @@ priv fn concat_project_script_sources(proj: world.Project) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Compiles `proj`'s typed `pe.Frame` scripts into a BLAKE3-cached native `GameLibrary` cdylib.
+/// Builds the typed game of `proj` as a native library, with its packages when it has some in `place`.
 pub fn compile_project_game_library(
     proj: world.Project,
     cache_dir: str,
+    place: pe_script.ProgramPlace,
 ) -> Result<pe_script.CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let scripts = project_game_scripts(proj)?
-    let dir = if cache_dir.is_empty() { pe_script.script_cache_folder() } else { cache_dir.clone() }
-    let opts = pe_script.CompileOptions.default(dir, proj.game.id, "")
-    pe_script.compile_game(opts, scripts)
+    pe_script.build_program(proj, place.link(proj)?, cache_dir)
 }
 
 /// Compiles `proj`'s typed `pe.Frame` scripts into a freestanding 0-import Wasm32 `.wasm` artifact.
@@ -360,7 +334,7 @@ pub fn compile_project_game_wasm(
     proj: world.Project,
     cache_dir: str,
 ) -> Result<pe_script.CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let scripts = project_game_scripts(proj)?
+    let scripts = pe_script.project_game_scripts(proj)?
     let dir = if cache_dir.is_empty() { pe_script.script_cache_folder() } else { cache_dir.clone() }
     let opts = pe_script.CompileOptions.default(dir, proj.game.id, "")
     pe_script.compile_game_wasm(opts, scripts)
@@ -369,20 +343,26 @@ pub fn compile_project_game_wasm(
 /// Compiles `proj`'s typed `pe.Frame` scripts, loads the compiled `pe_script.GameLibrary`, and
 /// starts a live `world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>` ready for
 /// `step_compiled` / `step` / `save_snapshot` / `restore_snapshot` / `seek` / `fork` / `digest`.
-/// Call `run.close_compiled()` when finished to unload the native library cleanly.
+/// Call `run.close_compiled()` when finished to unload the native library cleanly. `place` tells
+/// where the packages of the game may be.
 pub fn start_compiled_game_run<P: world.PluginSet + std.Storable>(
     proj: world.Project,
     like: P,
     seed: Option<u32>,
     cache_dir: str,
+    place: pe_script.ProgramPlace,
 ) -> Result<world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    let built = compile_project_game_library(proj, cache_dir)?
+    let link = place.link(proj)?
+    let built = pe_script.build_program(proj, link, cache_dir)?
     let lib = pe_script.GameLibrary.load(built.path)?
     let effective_seed = match seed { .Some(s) => s, .None => proj.game.seed }
     let all_src = concat_project_script_sources(proj)
     match world.Run.start_compiled_with<pe_script.GameLibrary, P>(proj, all_src, move lib, like, effective_seed) {
-        .Ok(run) => .Ok(move run)
+        .Ok(run) => {
+            run.simulation = pe_script.program_simulation(proj, link)
+            .Ok(move run)
+        }
         .Err(issues) => .Err(world.all_reasons(issues))
     }
 }
@@ -396,8 +376,9 @@ pub fn PlayedProject.uses_typed_pe_scripts(p: PlayedProject) -> bool {
 pub fn PlayedProject.compile_game_library(
     p: PlayedProject,
     cache_dir: str,
+    place: pe_script.ProgramPlace,
 ) -> Result<pe_script.CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    compile_project_game_library(p.reading.project, cache_dir)
+    compile_project_game_library(p.reading.project, cache_dir, place)
 }
 
 /// Compiles, loads, and starts `p` as a live `world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>`.
@@ -406,11 +387,12 @@ pub fn PlayedProject.start_compiled_game<P: world.PluginSet + std.Storable>(
     like: P,
     seed: Option<u32>,
     cache_dir: str,
+    place: pe_script.ProgramPlace,
 ) -> Result<world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>, Vec<world.Issue>>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let stops = pe_project.playable_issues(p.reading)
     if !stops.is_empty() { return .Err(move stops) }
-    match start_compiled_game_run<P>(p.reading.project, like, seed, cache_dir) {
+    match start_compiled_game_run<P>(p.reading.project, like, seed, cache_dir, place) {
         .Ok(run) => .Ok(move run)
         .Err(why) => .Err([world.Issue { path: "scripts", message: why }])
     }
@@ -426,7 +408,7 @@ pub fn EngineService.start_compiled_game_project<P: world.PluginSet + std.Storab
 ) -> Result<world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>, EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let p = svc.played_playable_at(revision)?
-    match p.start_compiled_game<P>(like, seed, cache_dir) {
+    match p.start_compiled_game<P>(like, seed, cache_dir, svc.program_place()) {
         .Ok(run) => .Ok(move run)
         .Err(stops) => .Err(not_playable(stops))
     }

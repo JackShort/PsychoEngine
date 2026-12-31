@@ -1,0 +1,122 @@
+/// Games that keep their state to themselves, and games whose code lies beside the project's history.
+///
+/// A private state never leaves the guest. A run holds only what the game reports, so no snapshot can give the
+/// state back. The way to a tick is always the same: the recorded inputs, played from the start.
+namespace engine
+
+/// Tells the states of a guest apart. A private state can't be read and so not compared. Each one is marked with
+/// the time at which the guest reached it, and the run that belongs to it takes the mark along
+/// (`world.SimState.guest_mark`). The opening of a game is 0.
+struct GuestMarks {
+    now: u64 = 0u64
+    last: u64 = 0u64
+}
+
+fn GuestMarks.new() -> GuestMarks { GuestMarks {} }
+
+/// The guest is at a state that no other mark stands for.
+fn GuestMarks.arrive(mut m: GuestMarks) {
+    m.last = std.num.max(std.perf.now_ns(), m.last + 1u64)
+    m.now = m.last
+}
+
+/// The guest begins a tick. If the tick fails, no run belongs to what is left.
+fn GuestMarks.leave(mut m: GuestMarks) { m.arrive() }
+
+/// Whether the state of the game stays in the guest
+pub fn EngineCompiledSession.is_private(s: EngineCompiledSession) -> bool { s.script_run.program.recording_only() }
+
+/// What runs of `project` are called when `link` holds more than the scripts of the project
+fn packaged_simulation(project: world.Project, link: Option<pe_script.DevLink>) -> Option<str> {
+    if link is .None { return .None }
+    let name = pe_script.program_simulation(project, link)
+    if name == project.program_identity() { .None } else { .Some(move name) }
+}
+
+/// Gives a run the name of the code that plays it
+pub fn EngineCompiledSession.name_run<M, P>(s: EngineCompiledSession, mut run: world.Run<M, P>) {
+    if s.packaged is .Some(name) { run.simulation = name.clone() }
+}
+
+/// Packages may change while a run waits in the history. Only the code that a run began with can go on with it.
+fn EngineCompiledSession.check_simulation(s: EngineCompiledSession, began: str) -> Result<(), EngineFault> {
+    if s.packaged is .Some(now) && now != began {
+        return .Err(EngineFault.new("restart_required", "The packages of this game have changed since the run began. Start a new run."))
+    }
+    .Ok(())
+}
+
+/// A new version of the code goes into a run only when the history of the project holds the code and the state
+/// can be carried over.
+fn check_reload(before: world.Project, after: world.Project, place: pe_script.ProgramPlace) -> Result<(), EngineFault>
+needs { std.sys.Fs } {
+    check_reloads(before, place)?
+    check_reloads(after, place)
+}
+
+priv fn check_reloads(project: world.Project, place: pe_script.ProgramPlace) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    match place.link(project) {
+        .Ok(.None) => .Ok(())
+        .Ok(.Some(link)) => {
+            let why = if link.state_mode == .Recorded { "A game with a private state" } else { "A game whose code is in packages beside the project" }
+            .Err(EngineFault.new("restart_required", "${why} takes new code only from its start. Start a new run."))
+        }
+        .Err(why) => .Err(EngineFault.new("restart_required", why))
+    }
+}
+
+/// Puts the guest back to the opening of the game. The code stays the one that was loaded.
+priv fn EngineCompiledSession.restart(mut s: EngineCompiledSession, project: world.Project, seed: u32) -> Result<(), str> {
+    let fresh = s.worker_edition(s.active_index, project, seed)?
+    s.script_run.close()
+    s.script_run = move fresh.script_run
+    s.seen = move fresh.seen
+    s.initial_save = move fresh.initial_save
+    s.last_save = move fresh.last_save
+    s.seed = seed
+    s.marks.now = 0u64
+    .Ok(())
+}
+
+priv fn check_way_back<M: world.GameplayModule, P: world.PluginSet>(run: world.Run<M, P>, replayed: world.Run<M, P>) -> Result<(), str> {
+    if replayed.state.tick == run.state.tick && replayed.digest() == run.digest() { return .Ok(()) }
+    .Err("the recorded inputs do not lead back to tick ${run.state.tick} of this run, and the state of the game is private")
+}
+
+/// Leads a private guest to the state that belongs to `run`, if it is elsewhere: after a restore, a seek or a
+/// failed tick, or because another run used the guest in between.
+fn follow_project_run<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>, hooks: Option<WorldPluginHooks>, mut guests: Vec<EngineCompiledSession>,
+) -> Result<(), str> {
+    if run.state.guest_mark == guests[0u64].marks.now || !guests[0u64].is_private() { return .Ok(()) }
+    let .Some(project) = run.template() else { return .Err("missing game template") }
+    guests[0u64].restart(project, run.state.seed)?
+    if run.state.tick != 0u32 {
+        let (replayed, handle) = replay_project_run(run, run.state.tick, hooks, mut guests)?
+        if handle != 0u64 && hooks is .Some(h) { h.call_close_session(handle) }
+        check_way_back<M, world.NoPlugins>(run, replayed)?
+    }
+    run.state.guest_mark = guests[0u64].marks.now
+    .Ok(())
+}
+
+/// The same for a run that owns its plugins
+fn EngineCompiledSession.follow_script_run<P: world.PluginSet + std.Storable>(
+    mut s: EngineCompiledSession, mut run: world.Run<world.VenomScriptModule, P>,
+) -> Result<(), str> {
+    if run.state.guest_mark == s.marks.now || !s.is_private() { return .Ok(()) }
+    let .Some(project) = run.template() else { return .Err("missing game template") }
+    s.restart(project, run.state.seed)?
+    if run.state.tick != 0u32 {
+        let replayed = run.fork_empty()?
+        replayed.rewind_program(.None)
+        replayed.cross_program()?
+        let tape = run.inputs.clone_tape()
+        tape.cut(run.state.tick)
+        replayed.inputs = move tape
+        while replayed.state.tick < run.state.tick { step_compiled_venom_one<P>(mut replayed, mut s)? }
+        check_way_back<world.VenomScriptModule, P>(run, replayed)?
+    }
+    run.state.guest_mark = s.marks.now
+    .Ok(())
+}

@@ -1,0 +1,126 @@
+/// Where the program of a project is found, what its runs are called and what is said when it is missing.
+namespace pe_script
+
+/// A project as the history of the engine holds it
+priv fn stored_project(id: str, scripts: [(str, str)]) -> world.Project {
+    let texts = world.ProjectTexts.new("{\"schema\":1,\"id\":\"${id}\",\"name\":\"${id}\",\"scene\":\"main\",\"rules\":\"game\",\"play\":{\"state\":{},\"sdk\":{\"version\":1}}}")
+    for s in scripts { let _ = texts.scripts.insert(s.0.clone(), s.1.clone()) }
+    world.read_project_playable(texts).project
+}
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    assert (try std.sys.Fs.make_dir_all(parent_of(path))).is_ok()
+    assert (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+/// A package whose state is private, and the `link.json` that names it
+priv fn put_vault(folder: str, game: str, step: i64) needs { std.sys.Fs, std.test.Asserts } {
+    put_file("${folder}/link.json", "{\"game\":\"${game}\",\"rules\":\"game\",\"package\":\"vault\",\"namespace\":\"vault\",\"level\":true,\"packages\":{\"vault\":\"vault\"}}")
+    put_file("${folder}/vault/package.blood", "Package { name: \"vault\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }] }\n")
+    put_file("${folder}/vault/src/game.blood", "namespace vault\npub struct Level { pub add: i64 }\npub struct State { pub n: i64 }\npub fn level() -> Level { Level { add: ${step}i64 } }\npub fn start(_lv: Level) -> State { State { n: 0i64 } }\npub fn step(lv: Level, mut s: State, mut _f: pe.Frame) { s.n += lv.add }\npub fn report(_lv: Level, s: State) -> str { \"{\\\"n\\\":$${s.n}}\" }\n")
+}
+
+priv const LINKED: str = "// @linked vault 0000\npub fn step(mut _f: pe.Frame) {}\n"
+priv const PLAIN: str = "@derive(std.Json)\npub struct State { n: i64 = 0i64 }\npub fn step(mut s: State, mut _f: pe.Frame) { s.n += 1i64 }\n"
+priv const PRIVATE: str = "pub struct State { n: Vec<i64> }\npub fn start() -> State { State { n: [] } }\npub fn step(mut s: State, mut _f: pe.Frame) { s.n.push(1i64) }\npub fn report(s: State) -> str { \"{\\\"n\\\":$${s.n.len()}}\" }\n"
+
+priv fn found(at: ProgramPlace, p: world.Project) -> Option<DevLink> needs { std.sys.Fs, std.test.Asserts } {
+    match at.link(p) { .Ok(l) => move l, .Err(why) => { std.test.assert_eq("link", why, ""); .None } }
+}
+
+test "a stored revision finds the packages of its project, and the named ones come first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = test_folder.fresh("program-place")
+        put_vault("${root}/project", "vault-game", 1i64)
+        put_vault("${root}/named", "vault-game", 2i64)
+        put_vault("${root}/other", "another-game", 3i64)
+        let p = stored_project("vault-game", [("game", LINKED)])
+        let folder = "${root}/project"
+
+        let own = found(ProgramPlace { root: folder.clone(), stored: true }, p)
+        assert own is .Some(l) && l.origin == .ProjectManifest && l.state_mode == .Recorded
+        let named = found(ProgramPlace { root: folder.clone(), named: .Some("${root}/named/link.json"), stored: true }, p)
+        assert named is .Some(l) && l.origin == .Explicit
+        assert own is .Some(a) && named is .Some(b) && a.game_digest != b.game_digest
+
+        // Named for another game: the engine serves this one with its own packages
+        for stored in [true, false] {
+            let l = found(ProgramPlace { root: folder.clone(), named: .Some("${root}/other/link.json"), stored }, p)
+            assert l is .Some(x) && own is .Some(a) && x.game_digest == a.game_digest
+        }
+        // A finished build takes nothing from its folder
+        assert found(ProgramPlace { root: folder.clone(), sealed: true }, p) is .None
+        assert found(ProgramPlace { root: folder.clone(), sealed: true, stored: true }, p) is .None
+        assert found(ProgramPlace { root: folder.clone(), named: .Some("${root}/named/link.json"), sealed: true, stored: true }, p) is .Some(_)
+    }
+}
+
+test "a player and the engine give a game the same name, and other code gives it another" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = test_folder.fresh("program-name")
+        put_vault(root, "vault-game", 1i64)
+        put_file("${root}/scripts/game.venom", LINKED)
+        put_file("${root}/game.json", "{\"schema\":1,\"id\":\"vault-game\",\"rules\":\"game\"}")
+        let p = stored_project("vault-game", [("game", LINKED)])
+        let name = program_simulation(p, found(ProgramPlace { root: root.clone(), stored: true }, p))
+        std.test.assert_eq("player", program_simulation(p, found(ProgramPlace { root: root.clone() }, p)), name)
+        assert name != p.program_identity()
+        put_vault(root, "vault-game", 5i64)
+        assert program_simulation(p, found(ProgramPlace { root: root.clone(), stored: true }, p)) != name
+    }
+}
+
+test "the scripts of a revision count, not those that lie in the folder now" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = test_folder.fresh("program-scripts")
+        put_file("${root}/game.json", "{\"schema\":1,\"id\":\"plain\",\"rules\":\"game\"}")
+        put_file("${root}/scripts/game.venom", PRIVATE)
+        let at = ProgramPlace { root: root.clone(), stored: true }
+
+        // Scripts with a state in JSON are built as they are and keep their name
+        let plain = stored_project("plain", [("game", PLAIN)])
+        assert found(at, plain) is .None
+        assert found(ProgramPlace { stored: true }, plain) is .None
+
+        // A private state needs the packaged build, with or without a folder
+        let private = stored_project("plain", [("game", PRIVATE)])
+        let here = found(at, private)
+        let nowhere = found(ProgramPlace { stored: true }, private)
+        assert here is .Some(l) && l.origin == .ScriptsAuto && l.state_mode == .Recorded
+        std.test.assert_eq("same name", program_simulation(private, here), program_simulation(private, nowhere))
+        std.test.assert_eq("player", program_simulation(private, found(ProgramPlace { root: root.clone() }, private)), program_simulation(private, here))
+    }
+}
+
+test "a copy of a revision leads to the same packages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = test_folder.fresh("program-stage")
+        put_vault("${root}/linked", "vault-game", 1i64)
+        put_vault("${root}/loose", "vault-game", 1i64)
+        assert (try std.sys.Fs.remove("${root}/loose/link.json")).is_ok()
+        put_file("${root}/loose/game.json", "{\"schema\":1,\"id\":\"vault-game\",\"rules\":\"game\"}")
+        put_file("${root}/helped/scripts/help.blood", "namespace help\npub fn one() -> i64 { 1i64 }\n")
+        let linked = stored_project("vault-game", [("game", LINKED)])
+        let helped = stored_project("vault-game", [("game", "@derive(std.Json)\npub struct State { n: i64 = 0i64 }\npub fn step(mut s: State, mut _f: pe.Frame) { s.n += help.one() }\n")])
+        for (name, p, origin) in [("linked", linked.clone_project(), DevOrigin.ProjectManifest), ("loose", linked, DevOrigin.ConventionPackages), ("helped", helped, DevOrigin.ScriptsAuto)] {
+            let copy = "${root}/copy-${name}"
+            put_file("${copy}/game.json", "{\"schema\":1,\"id\":\"vault-game\",\"rules\":\"game\"}")
+            put_file("${copy}/scripts/game.venom", p.scripts.get_cloned("game") ?? "")
+            let link = found(ProgramPlace { root: "${root}/${name}", stored: true }, p)
+            assert link is .Some(l) && l.origin == origin && l.stage("${root}/${name}", copy) is .Ok(_)
+            std.test.assert_eq(name, program_simulation(p, found(ProgramPlace { root: copy }, p)), program_simulation(p, link))
+            // One that knows the revision alone is told where the packages are
+            if link is .Some(l) && l.path_to_name() is .Some(path) {
+                std.test.assert_eq("named ${name}", program_simulation(p, found(ProgramPlace { named: .Some(path) }, p)), program_simulation(p, link))
+            } else { assert name == "helped" }
+        }
+    }
+}
+
+test "rules without their package say what is missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let p = stored_project("vault-game", [("game", LINKED)])
+        let .Err(why) = build_program(p, .None, test_folder.fresh("program-missing")) else { assert false; return }
+        assert why.contains("package 'vault'") && why.contains("link.json") && why.contains("PE_DEV_GAME")
+    }
+}

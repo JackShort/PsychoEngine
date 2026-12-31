@@ -309,6 +309,9 @@ priv fn sw_apply_intervention(
     mut guests: Vec<EngineCompiledSession>,
 ) -> Result<std.json.Value, EngineFault> {
     if !guests.is_empty() && (changes.get_view("state") is .Some(_) || changes.get_view("components") is .Some(_)) {
+        if guests[0u64].is_private() {
+            return .Err(EngineFault.new("invalid_request", "The state of this game is private, so only its inputs can change it. An intervention can change gravity, camera, weather, actors and freeze here."))
+        }
         let candidate = match run.twin() {
             .Ok(r) => move r
             .Err(why) => return .Err(EngineFault.new("invalid_request", why))
@@ -1049,14 +1052,15 @@ fn ProgramReplacement.source_change(mut p: ProgramReplacement, source: str) -> R
 
 fn ProgramReplacement.compiled_change(
     mut p: ProgramReplacement, run: world.Run<world.StillModule, world.NoPlugins>,
-    hooks: Option<WorldPluginHooks>, handle: u64,
+    hooks: Option<WorldPluginHooks>, handle: u64, place: pe_script.ProgramPlace,
 ) -> Result<EngineCompiledSession, EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    check_reload(p.previous, p.project, place)?
     let provider = hooks ?? WorldPluginHooks.noop()
     let copy = if handle != 0u64 { provider.call_clone_session(handle) } else { 0u64 }
     defer { if copy != 0u64 { provider.call_close_session(copy) } }
     let result = migrate_compiled_program(
-        p.previous, p.project, mut p.play, hooks, copy, run.state.tick, run.state.player, run.state.seed,
+        p.previous, p.project, mut p.play, hooks, copy, run.state.tick, run.state.player, run.state.seed, place,
     )
     match move result {
         .Err(why) => .Err(p.rejected(run.simulation, why))
@@ -1143,7 +1147,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let edit = svc.requested_replacement(sid, args, id)?
     let .Some(mr) = svc.runner.run_of(sid, id) else { return .Err(no_such_run(id)) }
     let index = mr.run.applied_programs
-    let next = edit.compiled_change(mr.run, svc.runner.world_hooks, mr.plugin_handle)?
+    let next = edit.compiled_change(mr.run, svc.runner.world_hooks, mr.plugin_handle, svc.program_place())?
     let .Some(current) = svc.runner.compiled.remove(id) else {
         next.close()
         return .Err(EngineFault.new("sim_error", "compiled guest is not open"))

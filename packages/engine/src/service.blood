@@ -9,6 +9,8 @@ pub struct EngineService {
     pub store: ProjectStore
     /// The folder of the open project, if the host has one.
     pub folder: Option<ProjectFolder>
+    /// The folder of the project for a worker that only has a copy of it. Packages of the game may lie there.
+    pub package_root: str = ""
     pub plugins: EnginePluginHost
     pub toolsets: ToolsetState
     pub jobs: JobQueue
@@ -3998,6 +4000,16 @@ priv fn EngineService.dispatch_audio_render(
         }
         replay_run.state.player = run_seat
         replay_run.inputs = move run_tape
+        // A typed game sounds only when it is played, so the copy gets a guest of its own.
+        let guests = Vec.new<EngineCompiledSession>()
+        defer { if !guests.is_empty() { guests[0u64].close() } }
+        if svc.runner.compiled.get_view(rid) is .Some(session) && svc.runner.run_of(sid, rid) is .Some(mr) && replay_run.template() is .Some(played) {
+            match session.worker_edition(mr.run.applied_programs, played, run_seed) {
+                .Ok(guest) => guests.push(move guest)
+                .Err(why) => return .Err(EngineFault.new("sim_error", why))
+            }
+            svc_sync_compiled_initial_state(mut replay_run, mut guests[0u64])
+        }
 
         let is_wide = !(bank.routing.spatial is .None)
         let occ_cfg = svc_parse_audio_occ_cfg(audio_val)
@@ -4014,7 +4026,7 @@ priv fn EngineService.dispatch_audio_render(
 
         for t in 0u32..=until_tick {
             if t > 0u32 {
-                if step_project_run_one_live(mut replay_run, svc.plugins.world_hooks, mut replay_handle) is .Err(why) {
+                if step_project_run_n_live(mut replay_run, 1u32, svc.plugins.world_hooks, mut replay_handle, mut guests) is .Err(why) {
                     return .Err(EngineFault.new("sim_error", why))
                 }
                 if replay_run.state.tick != t { break }
@@ -5310,15 +5322,7 @@ priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
     out
 }
 
-priv fn svc_open_compiled_session(
-    proj: world.Project,
-    seed: u32,
-    hooks: Option<WorldPluginHooks>,
-) -> Result<EngineCompiledSession, str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    EngineCompiledSession.open(proj, seed, hooks)
-}
-
+/// Shows the opening of the guest in a fresh run, and names the run after the code that plays it.
 pub fn svc_sync_compiled_initial_state<M: world.GameplayModule, P: world.PluginSet>(
     mut run: world.Run<M, P>,
     mut sess: EngineCompiledSession,
@@ -5327,6 +5331,7 @@ pub fn svc_sync_compiled_initial_state<M: world.GameplayModule, P: world.PluginS
         let _ = run.module.restore_state_json(ws)
         let _ = run.initial_module.restore_state_json(ws)
     }
+    sess.name_run(mut run)
 }
 
 fn EngineService.svc_route_execute_native(
@@ -5497,7 +5502,7 @@ fn EngineService.svc_route_execute_native_host(
         }
         hydrate_project_sdk(full_proj, mut run.state.play)
         hydrate_project_sdk(full_proj, mut run.initial.play)
-        let sess = match svc_open_compiled_session(full_proj, rec.seed, svc.plugins.world_hooks) {
+        let sess = match EngineCompiledSession.open(full_proj, rec.seed, svc.plugins.world_hooks, svc.program_place()) {
             .Ok(s) => move s
             .Err(why) => return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
         }
@@ -5534,7 +5539,7 @@ fn EngineService.svc_route_execute_native_host(
             .None => default_ticks
         }
         let ticks = tick_of(args, "ticks", route_ticks)?
-        let sess = match svc_open_compiled_session(full_proj, run.state.seed, svc.plugins.world_hooks) {
+        let sess = match EngineCompiledSession.open(full_proj, run.state.seed, svc.plugins.world_hooks, svc.program_place()) {
             .Ok(s) => move s
             .Err(why) => return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
         }
@@ -6108,6 +6113,7 @@ fn run_record_json(mr: ManagedRun<world.StillModule>) -> str {
     jb.push_raw(",\"version\":"); jb.push_u64(mr.version.to_u64())
     jb.push_raw(",\"stream\":"); jb.push_u64(mr.stream.to_u64())
     jb.push_raw(",\"experiment\":"); jb.push_bool(mr.experiment)
+    jb.push_raw(",\"simulation\":"); jb.push_str(mr.run.simulation)
     jb.push_raw(",\"origin\":")
     match mr.origin { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
     jb.push_raw(",\"inputs\":")
@@ -6139,6 +6145,19 @@ priv fn EngineService.mark_run_stopped_in_store(mut svc: EngineService, sid: str
     }
 }
 
+/// Ends a run that can't be opened any more
+priv fn EngineService.stop_stored_run(
+    mut svc: EngineService, sid: str, run_id: str, args: std.json.Value, args_json: str,
+) -> Result<str, EngineFault> {
+    let op = "run.stop"
+    svc.check_change(op, args)?
+    let _ = svc.session_with(args, .Execute)?
+    let (key, rhash) = (extract_request_key(args)?, request_hash(args_json))
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    svc.mark_run_stopped_in_store(sid, run_id)
+    svc.store.commit_receipt(svc.actor, op, key, rhash, "{\"run\":${json_str_literal(run_id)},\"stopped\":true}")
+}
+
 priv fn EngineService.persist_snapshot_to_store(mut svc: EngineService, snap_id: str) {
     let payload_opt: Option<(str, str, str)> = .None
     for i in 0u64..svc.runner.snapshots.len() {
@@ -6151,6 +6170,7 @@ priv fn EngineService.persist_snapshot_to_store(mut svc: EngineService, snap_id:
             jb.push_raw(",\"seat\":"); jb.push_raw(world.seat_text(kr.run.state.player))
             jb.push_raw(",\"ticks\":"); jb.push_u64(kr.run.state.tick.to_u64())
             jb.push_raw(",\"experiment\":"); jb.push_bool(kr.experiment)
+            jb.push_raw(",\"simulation\":"); jb.push_str(kr.run.simulation)
             jb.push_raw(",\"inputs\":")
             svc_encode_run_inputs(mut jb, kr.run.inputs)
             push_program_edits(mut jb, kr.run)
@@ -6302,6 +6322,7 @@ pub fn is_compiled_run_op(op: str) -> bool {
         || op == "run.wait"
         || op == "run.cancel"
         || op == "run.profile"
+        || op == "audio.render"
         || op == "play.bindings"
         || op == "play.why"
 }
@@ -6315,7 +6336,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     if svc.runner.runs.contains(run_id) {
         if !svc.runner.compiled.contains(run_id) {
             if svc.runner.run_of(sid, run_id) is .Some(mr) {
-                let editions = compiled_editions(mr.run, svc.runner.world_hooks)?
+                let editions = compiled_editions(mr.run, svc.runner.world_hooks, svc.program_place())?
                 if (try editions.pop()) is .Ok(live) {
                     let _ = svc.runner.compiled.insert(run_id.clone(), move live)
                 }
@@ -6354,7 +6375,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     for command in move sent { run.inputs.push(move command) }
     let compiled_opt: Option<EngineCompiledSession> = .None
     if run.template() is .Some(proj) && project_uses_compiled_pe_frame(proj) {
-        let sess = match svc_open_compiled_session(proj, seed, svc.plugins.world_hooks) {
+        let sess = match EngineCompiledSession.open(proj, seed, svc.plugins.world_hooks, svc.program_place()) {
             .Ok(s) => move s
             .Err(why) => {
                 if handle != 0u64 {
@@ -6362,6 +6383,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
                 }
                 return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
             }
+        }
+        if sess.check_simulation(j_opt_str(v, "simulation") ?? run.simulation) is .Err(fault) {
+            sess.close()
+            svc.runner.close_plugin_handle(handle)
+            return .Err(move fault)
         }
         svc_sync_compiled_initial_state(mut run, mut sess)
         let cvec = Vec.new<EngineCompiledSession>()
@@ -6434,7 +6460,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     }
     for command in move sent { run.inputs.push(move command) }
     if run.template() is .Some(proj) && project_uses_compiled_pe_frame(proj) {
-        let sess = match svc_open_compiled_session(proj, seed, svc.plugins.world_hooks) {
+        let sess = match EngineCompiledSession.open(proj, seed, svc.plugins.world_hooks, svc.program_place()) {
             .Ok(s) => move s
             .Err(why) => {
                 if handle != 0u64 {
@@ -6442,6 +6468,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
                 }
                 return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
             }
+        }
+        if sess.check_simulation(j_opt_str(v, "simulation") ?? run.simulation) is .Err(fault) {
+            sess.close()
+            svc.runner.close_plugin_handle(handle)
+            return .Err(move fault)
         }
         svc_sync_compiled_initial_state(mut run, mut sess)
         let cvec = Vec.new<EngineCompiledSession>()
@@ -6518,7 +6549,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
             return svc.call(op, args_json)
         }
     }
-    let csess = match svc_open_compiled_session(full_proj, run.state.seed, svc.plugins.world_hooks) {
+    let csess = match EngineCompiledSession.open(full_proj, run.state.seed, svc.plugins.world_hooks, svc.program_place()) {
         .Ok(s) => move s
         .Err(why) => {
             if handle != 0u64 {
@@ -6595,7 +6626,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     }
     if sessions.try_pop() is .Some(s) { let _ = svc.runner.compiled.insert(rid.clone(), move s) }
     let new_mr = forked_res?
-    let editions = match compiled_editions(new_mr.run, svc.runner.world_hooks) {
+    let editions = match compiled_editions(new_mr.run, svc.runner.world_hooks, svc.program_place()) {
         .Ok(sessions) => move sessions
         .Err(fault) => {
             svc.runner.close_plugin_handle(new_mr.plugin_handle)
@@ -6647,7 +6678,12 @@ needs { Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, 
         } else if op == "run.forget" {
             if j_opt_str(args, "snapshot") is .Some(sp) { svc.hydrate_compiled_snapshot_from_store(sid, sp)? }
         } else {
-            if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_compiled_run_from_store(sid, rid)? }
+            if j_opt_str(args, "run") is .Some(rid) {
+                if svc.hydrate_compiled_run_from_store(sid, rid) is .Err(fault) {
+                    if op == "run.stop" && fault.code == "restart_required" { return svc.stop_stored_run(sid, rid, args, args_json) }
+                    return .Err(move fault)
+                }
+            }
             if op == "run.restore" {
                 if j_opt_str(args, "snapshot") is .Some(sp) { svc.hydrate_compiled_snapshot_from_store(sid, sp)? }
             }
@@ -6661,7 +6697,7 @@ needs { Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, 
             if svc.store.check_receipt(svc.actor, op, key, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
             for kept in svc.runner.snapshots {
                 if kept.id != snap || kept.session_id != sid { continue }
-                let editions = compiled_editions(kept.run, svc.runner.world_hooks)?
+                let editions = compiled_editions(kept.run, svc.runner.world_hooks, svc.program_place())?
                 let result = svc.run(op, args_json)
                 if result is .Ok(_) {
                     svc.runner.close_compiled(rid)

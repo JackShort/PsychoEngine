@@ -579,10 +579,11 @@ fn step_venom_run_n<P: world.PluginSet + std.Storable>(mut run: world.Run<world.
 pub fn step_venom_run_compiled_n<P: world.PluginSet + std.Storable>(
     mut run: world.Run<world.VenomScriptModule, P>,
     ticks: u32,
+    place: pe_script.ProgramPlace,
 ) -> Result<u32, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     if run.template() is .Some(proj) && project_uses_compiled_pe_frame(proj) {
-        let sess = EngineCompiledSession.open_with_methods(proj, run.state.seed, world.plugin_script_methods(run.plugins))?
+        let sess = EngineCompiledSession.open_with_methods(proj, run.state.seed, world.plugin_script_methods(run.plugins), place)?
         for _ in 0u32..ticks {
             if !(run.state.result is .None) { break }
             if step_compiled_venom_one(mut run, mut sess) is .Err(why) {
@@ -605,12 +606,13 @@ pub fn step_venom_session<P: world.PluginSet + std.Storable>(
     step_compiled_venom_one(mut run, mut sessions[0u64])
 }
 
-priv fn step_compiled_venom_one<P: world.PluginSet + std.Storable>(
+fn step_compiled_venom_one<P: world.PluginSet + std.Storable>(
     mut run: world.Run<world.VenomScriptModule, P>,
     mut sess: EngineCompiledSession,
 ) -> Result<(), str> {
     if !(run.state.result is .None) { return .Err("match_finished") }
     let .Some(_) = run.template() else { return run.step() }
+    sess.follow_script_run(mut run)?
     let level = run.begin_guest_level()?
     let stepped = step_compiled_venom_guest(mut run, mut sess)
     run.finish_guest_level(move level, move stepped)
@@ -624,7 +626,7 @@ priv fn step_compiled_venom_guest<P: world.PluginSet + std.Storable>(
     let saved_play = run.state.play.clone()
     let saved_mod = run.module.snapshot_state_json()
     let cur_save = take_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY)
-    if cur_save.is_empty() {
+    if cur_save.is_empty() && !sess.is_private() {
         match run.guest_opening(sess.initial_save) {
             .Ok(opening) => cur_save = move opening
             .Err(why) => {
@@ -683,6 +685,7 @@ priv fn step_compiled_venom_guest<P: world.PluginSet + std.Storable>(
     }
     let _ = run.module.restore_state_json(world_state_json)
     put_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY, next_save)
+    run.state.guest_mark = sess.marks.now
     if finish_out is .Some(me) {
         run.state.result = .Some(move me)
     }
@@ -781,11 +784,12 @@ fn EngineCompiledSession.replace_program(mut s: EngineCompiledSession, move next
 fn migrate_compiled_program(
     before: world.Project, after: world.Project, mut play: world.Arcade,
     hooks: Option<WorldPluginHooks>, handle: u64, tick: u32, seat: u32, seed: u32,
+    place: pe_script.ProgramPlace,
 ) -> Result<(EngineCompiledSession, str), str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let plan = world.ScriptPlan.from_project_full(after)?
-    let artifact = compile_project_game_library(after, "")?
-    let candidate = EngineCompiledSession.open(before, seed, hooks)?
+    let artifact = compile_project_game_library(after, "", place)?
+    let candidate = EngineCompiledSession.open(before, seed, hooks, place)?
     let library = match pe_script.GameLibrary.load(artifact.path) {
         .Ok(lib) => move lib
         .Err(why) => { candidate.close(); return .Err(why) }
@@ -817,6 +821,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
 
 
 /// Persistent compiled native `pe.Frame` `GameLibrary` session owned by `RunnerHost` or a batch step.
+/// A game whose state is JSON hands it over after every tick and goes on from any saved one. The state of
+/// a private one stays in the guest, see run_private.blood.
 pub struct EngineCompiledSession {
     active_index: u64 = 0u64
     editions: Vec<EngineCompiledEdition> = []
@@ -826,29 +832,36 @@ pub struct EngineCompiledSession {
     pub initial_save: str
     pub last_save: str
     pub seed: u32
+    /// What runs are called when the code is more than the scripts of the revision (`program_simulation`)
+    packaged: Option<str> = .None
+    /// Which private state the guest holds, see `world.SimState.guest_mark`
+    marks: GuestMarks
 }
 
-/// Compiles `proj`'s typed `pe.Frame` scripts via `pe_script.compile_game` and loads the native
-/// `pe_script.GameLibrary` cdylib cleanly into a `world.ScriptRun<pe_script.GameLibrary>`.
+/// Builds the game of `proj`, with its packages when it has some in `place`, and loads it. Opening a run and
+/// playing it are the same for every way to write a game.
 pub fn EngineCompiledSession.open(
     proj: world.Project,
     seed: u32,
     hooks: Option<WorldPluginHooks>,
+    place: pe_script.ProgramPlace,
 ) -> Result<EngineCompiledSession, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    EngineCompiledSession.open_with_methods(proj, seed, hooks_to_script_methods(hooks, proj))
+    EngineCompiledSession.open_with_methods(proj, seed, hooks_to_script_methods(hooks, proj), place)
 }
 
 pub fn EngineCompiledSession.open_with_methods(
-    proj: world.Project, seed: u32, move methods: Vec<world.ScriptMethod>,
+    proj: world.Project, seed: u32, move methods: Vec<world.ScriptMethod>, place: pe_script.ProgramPlace,
 ) -> Result<EngineCompiledSession, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let plan = world.ScriptPlan.from_project_full(proj)?
-    let built = compile_project_game_library(proj, "")?
+    let link = place.link(proj)?
+    let built = pe_script.build_program(proj, link)?
     let lib = pe_script.GameLibrary.load(built.path)?
     let seen = world.ScriptSeen.of(plan)
     let initial_state = proj.initial_state_json()?
     let script_run = world.ScriptRun.start<pe_script.GameLibrary>(move plan, move lib, seed, move methods)?
+    if script_run.program.recording_only() { world.register_initial_terms(proj, mut script_run) }
     if proj.game.play is .Some(_) {
         if script_run.apply_initial_world_state(initial_state) is .Some(why) {
             script_run.close()
@@ -862,6 +875,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         initial_save: initial_save.clone()
         last_save: initial_save
         seed
+        packaged: packaged_simulation(proj, link)
+        marks: GuestMarks.new()
     })
 }
 
@@ -889,9 +904,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     if !project_uses_compiled_pe_frame(proj) { return .Ok(false) }
     let seed = mr.run.state.seed
     let hooks = svc.runner.world_hooks
-    let sess = match EngineCompiledSession.open(proj, seed, hooks) {
+    let sess = match EngineCompiledSession.open(proj, seed, hooks, svc.program_place()) {
         .Ok(s) => move s
         .Err(why) => return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+    }
+    if svc.runner.runs.index_of(run_id) is .Some(at) && svc.runner.runs.val(at).run.untouched() {
+        svc_sync_compiled_initial_state(mut svc.runner.runs.vals[at].run, mut sess)
     }
     svc.runner.close_compiled(run_id)
     let _ = svc.runner.compiled.insert(run_id.clone(), move sess)
@@ -911,8 +929,11 @@ pub fn EngineCompiledSession.step_tick<P: world.PluginSet + std.Storable>(
     mut events: Vec<world.SimEvent>,
     mut finish_out: Option<world.MatchEnd>,
 ) -> Result<(str, str), str> {
+    // The runner has led a private state to this tick already
+    let recorded = s.is_private()
+    s.marks.leave()
     let target_save = if cur_save.is_empty() { s.initial_save.clone() } else { cur_save.clone() }
-    if target_save != s.last_save {
+    if !recorded && target_save != s.last_save {
         if s.script_run.restore(target_save) is .Some(why) {
             return .Err("compiled script restore failed: ${why}")
         }
@@ -971,6 +992,9 @@ pub fn EngineCompiledSession.step_tick<P: world.PluginSet + std.Storable>(
     play.apply_intents(intents.view_of(), tick, mut finish_out)?
     play.apply_script_changes_full(s.script_run.plan, changes, tick, mut events, mut finish_out)?
     let (world_state_json, next_save) = s.script_run.state_and_save_for_play(mut play)?
+    s.marks.arrive()
+    // What a private game gives is a report. A run that kept it as a save would try to go back to it.
+    if recorded { return .Ok((move world_state_json, "")) }
     s.last_save = next_save.clone()
     .Ok((move world_state_json, move next_save))
 }
@@ -1600,7 +1624,10 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
         return run.step()
     }
 
-    if !compiled_vec.is_empty() { compiled_vec[0u64].select_program(run.applied_programs)? }
+    if !compiled_vec.is_empty() {
+        compiled_vec[0u64].select_program(run.applied_programs)?
+        follow_project_run(mut run, hooks, mut compiled_vec)?
+    }
     let observation = run.profile.begin()
     let next_tick = run.state.tick + 1u32
     let cmds = run.inputs.at_tick(next_tick)
@@ -1791,7 +1818,7 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
     let step_events = Vec.new<world.SimEvent>()
     let step_receipts = Vec.new<world.Receipt>()
     if is_compiled {
-        if cur_compiled_save.is_empty() {
+        if cur_compiled_save.is_empty() && !compiled_vec[0u64].is_private() {
             match run.guest_opening(compiled_vec[0u64].initial_save) {
                 .Ok(opening) => cur_compiled_save = move opening
                 .Err(why) => {
@@ -2073,6 +2100,7 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
 
     if is_compiled {
         put_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY, next_compiled_save)
+        run.state.guest_mark = compiled_vec[0u64].marks.now
     }
 
     if finish_out is .Some(me) {
@@ -2094,7 +2122,8 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
         })
     }
     if run.state.tick > run.horizon { run.horizon = run.state.tick }
-    if run.state.tick % 60u32 == 0u32 {
+    let keep_seeks = if run.template is .Some(own) { own.game.cache_seeks ?? true } else { true }
+    if run.state.tick % 60u32 == 0u32 && keep_seeks {
         let has_snap = false
         for ci in 0u64..run.cache.len() {
             if run.cache[ci].tick() == run.state.tick {
@@ -3840,11 +3869,12 @@ pub fn step_project_run_compiled_n<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     ticks: u32,
     hooks: Option<WorldPluginHooks>,
+    place: pe_script.ProgramPlace,
 ) -> Result<u32, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let compiled_vec = Vec.new<EngineCompiledSession>()
     if run.template() is .Some(proj) && project_uses_compiled_pe_frame(proj) {
-        let sess = EngineCompiledSession.open(proj, run.state.seed, hooks)?
+        let sess = EngineCompiledSession.open(proj, run.state.seed, hooks, place)?
         compiled_vec.push(move sess)
     }
     let res = step_project_run_n_with_session(mut run, ticks, hooks, mut compiled_vec)
@@ -4036,6 +4066,20 @@ fn fork_project_run_live<M: world.GameplayModule + std.Storable>(
         }
         return .Ok((move child, child_handle))
     }
+    let (child, child_handle) = replay_project_run(run, tick, hooks, mut compiled_vec)?
+    child.program_epochs.truncate(child.applied_programs)
+    child.truncate_interventions()
+    child.state.play.poses.jumped()
+    .Ok((move child, child_handle))
+}
+
+/// A run with the same program and inputs, played from its start to `tick`, and its plugin session
+fn replay_project_run<M: world.GameplayModule + std.Storable>(
+    run: world.Run<M, world.NoPlugins>,
+    tick: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<(world.Run<M, world.NoPlugins>, u64), str> {
     let child = run.fork_empty()?
     child.rewind_program(.None)
     child.cross_program()?
@@ -4057,9 +4101,6 @@ fn fork_project_run_live<M: world.GameplayModule + std.Storable>(
             return .Err(move why)
         }
     }
-    child.program_epochs.truncate(child.applied_programs)
-    child.truncate_interventions()
-    child.state.play.poses.jumped()
     .Ok((move child, child_handle))
 }
 

@@ -1473,34 +1473,6 @@ priv fn PlayerUi.handle_menu_id(mut ui: PlayerUi, id: str, mut settings: PlayerS
 // Real Compiled Native `pe.Frame` `GameLibrary` Runner for Desktop (`pe_script.compile_game`)
 // ---------------------------------------------------------------------------
 
-/// Returns `true` when `proj`'s rules script is a typed `pe.Frame` game script compiled via
-/// `pe_script.compile_game` (leaving legacy `step(state: str, input: str)` scripts on `world.VenomScriptModule`).
-pub fn desktop_project_uses_compiled_pe_frame(proj: world.Project) -> bool {
-    let sdk = if proj.game.play is .Some(play) { play.sdk_json ?? "{}" } else { "{}" }
-    pe_script.scripts_need_frame(proj.game.rules, proj.scripts, sdk)
-}
-
-/// Builds `pe_script.GameScripts` from a `world.Project` (rules + SDK behaviors + helper libraries).
-pub fn desktop_project_game_scripts(proj: world.Project) -> Result<pe_script.GameScripts, str> {
-    let config = match proj.game.play {
-        .Some(play) => match play.sdk_json {
-            .Some(sdk_text) => world.ScriptConfig.parse(sdk_text)?
-            .None => world.ScriptConfig.empty()
-        }
-        .None => world.ScriptConfig.empty()
-    }
-    if !proj.game.rules.is_empty() {
-        config.main = proj.game.rules.clone()
-    }
-    let files = Vec.with_capacity<pe_script.GameFile>(proj.scripts.len())
-    for i in 0u64..proj.scripts.len() {
-        if proj.scripts.key_at(i) is .Some(id) && proj.scripts.val_at_view(i) is .Some(src) {
-            files.push(pe_script.GameFile { name: id.to_owned(), text: src.to_owned() })
-        }
-    }
-    .Ok(pe_script.GameScripts.of(config, files))
-}
-
 /// Compiles `proj`'s typed `pe.Frame` scripts via `pe_script.compile_game`, loads the native
 /// `pe_script.GameLibrary` cdylib, and starts a full `world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, pe_stock.DesktopPluginSet>`
 /// backed by ALL 14 live `pe_stock.DesktopPluginSet` plugins!
@@ -1548,7 +1520,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let initial_save = module.saved_state()
     .Ok(DesktopCompiledBridge {
         module: move module
-        simulation: desktop_simulation_identity(proj, dev_link)
+        simulation: pe_script.program_simulation(proj, dev_link)
         initial_save: initial_save.clone()
         last_save: initial_save
     })
@@ -2168,8 +2140,8 @@ pub fn PlaySession.open(
                     .Ok(bytes) => { if !bytes.is_empty() { let _ = r.install_navigation(bytes.view_of()) } }
                     .Err(why) => { stops.push(why.clone()) }
                 }
-                if desktop_project_uses_compiled_pe_frame(project_for_snap) || (dev_link is .Some(_)) {
-                    r.simulation = desktop_simulation_identity(project_for_snap, dev_link)
+                if pe_script.project_needs_frame(project_for_snap) || (dev_link is .Some(_)) {
+                    r.simulation = pe_script.program_simulation(project_for_snap, dev_link)
                 }
                 if stops.is_empty() { .Some(move r) } else { .None }
             }
@@ -2272,7 +2244,7 @@ pub fn PlaySession.open(
 /// `pe.Frame` scripts, `enter_recorded`, or discovered packages (returning `.Ok(true)` if attached, `.Ok(false)` for legacy scripts).
 pub fn PlaySession.attach_compiled_game(mut s: PlaySession) -> Result<bool, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    let dev_path = desktop_dev_game_path(s.dev_game)
+    let dev_path = pe_script.named_packages(s.dev_game)
     let sealed = s.live_current.sealed
     let .Some(run) = s.run.take() else { return .Ok(false) }
     let opened: Result<Vec<DesktopCompiledBridge>,str> = match run.template() {
@@ -2310,7 +2282,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
             .Some(proj) => {
                 let libs = desktop_load_dev_menu(s.root, proj, pui_bytes, s.dev_game, sealed)?
                 if !libs.is_empty() && s.dev_menu_digest.is_empty() {
-                    if desktop_discover_dev_menu_link(s.root, proj, desktop_dev_game_path(s.dev_game), sealed) is .Ok(.Some(ml)) {
+                    if desktop_discover_dev_menu_link(s.root, proj, pe_script.named_packages(s.dev_game), sealed) is .Ok(.Some(ml)) {
                         s.dev_menu_digest = ml.menu_digest.clone()
                     }
                 }
@@ -2328,7 +2300,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
 pub fn PlaySession.dev_reload_pending(s: PlaySession) -> bool needs { std.sys.Env, std.sys.Fs, pe_script.GameDlRaw } {
     if pe_script.linked_native_game() is .Ok(.Some(_)) { return false }
     if !s.compiled.is_empty() && s.compiled[0u64].module.run.program.is_built_in() { return false }
-    let explicit = desktop_dev_game_path(s.dev_game)
+    let explicit = pe_script.named_packages(s.dev_game)
     let allow_local = !s.live_current.sealed
     if !allow_local && (explicit is .None) { return false }
     match pe_script.dev_project_digests(s.root, explicit, allow_local) {
@@ -2349,7 +2321,7 @@ pub fn PlaySession.poll_dev_reload(mut s: PlaySession) -> Result<bool, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     if pe_script.linked_native_game()? is .Some(_) { return .Ok(false) }
     if !s.compiled.is_empty() && s.compiled[0u64].module.run.program.is_built_in() { return .Ok(false) }
-    let explicit = desktop_dev_game_path(s.dev_game)
+    let explicit = pe_script.named_packages(s.dev_game)
     let allow_local = !s.live_current.sealed
     if !allow_local && (explicit is .None) { return .Ok(false) }
     let (g_dig, m_dig) = match pe_script.dev_project_digests(s.root, explicit, allow_local) {
@@ -2394,7 +2366,7 @@ pub fn PlaySession.open_compiled(
     dev_game: Option<str> = .None,
 ) -> PlaySession
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    let effective_dev = desktop_dev_game_path(dev_game)
+    let effective_dev = pe_script.named_packages(dev_game)
     let s = PlaySession.open(root, read, data_dir, build, now_ns, std.sys.Env.var("ENGINE_HOME"), effective_dev)
     if s.attach_compiled_game() is .Err(why) {
         s.stops.push("compiled script: ${why}")
@@ -5345,7 +5317,7 @@ needs {
     let root = resolve_sealed_content_root(root_in)
     let initial_ui_bytes: Option<Vec<u8>> = .None
     let build_id = PLAYER_BUILD_ID.clone()
-    let dev_game = desktop_dev_game_path(cli.dev_game)
+    let dev_game = pe_script.named_packages(cli.dev_game)
     let read = match read_live_target(root, std.sys.Env.var("ENGINE_HOME"), dev_game) {
         .Ok(target) => {
             initial_ui_bytes = target.ui_bytes

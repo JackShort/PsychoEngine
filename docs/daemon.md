@@ -77,7 +77,20 @@ pe play.actors '{"session":"...","run":"run_1","near":[0,1,0],"radius":5}'
 - **Seats.** A run starts from seat 0. With `seat: 255` nobody plays it, and it is only watched. A command in `run.input` counts if its `seat` is the one that the run is played from. Seats go from 0 to 1023, and the number 255 means nobody in commands, recordings and states, as it always has. Seat 255 itself is written as the text `"255"`.
 - **Comparing.** `state.diff` plays two runs from their start and names the first tick and the first field that differ. `trace.explain` tells why an input was accepted or rejected.
 - **Two clients, one run.** With `expectedTick` a change fails with `tick_conflict` if somebody else has moved the run. `version` counts the changes, and `stream` how often the run went back.
+- **Games in packages** play here too, see [below](#games-in-packages).
 - **Nothing of it is saved.** Runs and snapshots live in the memory of the service. They end with it, with `session.close`, and with `run.stop` or `run.forget`. A session keeps 64 snapshots at most.
+
+### Games in packages
+
+The rules of a game can lie in Venom packages (`package.blood`) beside the project's history. Runs, routes, sweeps, replays, stills and films then look for them like the [desktop player](native-player.md#unified-venom-scripting-dev-auto-discovery-vs-production-linking): first what `PE_DEV_GAME` names, then `link.json` of the project, then packages in its folder. Set `PE_DEV_GAME` for the process that plays, so for the service if there is one:
+
+```sh
+PE_DEV_GAME=/abs/path/to/link.json pe serve --project ./my-game
+```
+
+- **Only you choose the code.** A request, a recording or a finished build can't name packages. Packages for another game are left alone.
+- **A recording belongs to its code.** Its `simulation` covers the packages. Other packages refuse it, and a run that began before they changed says `restart_required`.
+- **A private state stays private.** A game with `level()`, `report` or a `State` that is no JSON shows only its report. `run.restore`, `run.seek` and `run.fork` play the recorded inputs again from the start, so going back takes longer the later the tick is. `run.reload` and changes of `state` or `components` with `run.intervene` are refused, because nothing outside the game can carry its state over.
 
 ## Running games
 
@@ -87,7 +100,7 @@ pe play.actors '{"session":"...","run":"run_1","near":[0,1,0],"radius":5}'
 pe --socket /tmp/pe/engine.sock runtime.open '{"session":"ID","controls":true,"requestKey":"play"}'
 ```
 
-- **It plays what the player with a window plays:** the `.venom` scripts of the project, also those for `pe.Frame` that are compiled first, and the plugins that come with the engine. What `run.start` refuses is refused here with the same words. A revision holds no `.blood` files, so a game made of those, or one that starts with `enter_recorded`, plays in the window of `pe play` only.
+- **It plays what the player with a window plays:** the `.venom` scripts of the project, also those for `pe.Frame` that are compiled first, and the plugins that come with the engine. What `run.start` refuses is refused here with the same words. [Games in packages](#games-in-packages) play too. Loose `.blood` files in `scripts/` belong to no revision and to no package, so a game that needs them plays with `run.start` and in the window of `pe play` only.
 - **No build, no browser.** `revision` picks another revision than the newest of the session, and `seed` another start. With `build`, `profile`, `visible: true` or `editable: true` the game runs [in a browser](live.md) instead. `width`, `height` and `idleMs` only count there.
 - **It has no picture.** Commands that look into a page, such as `runtime.input`, `runtime.capture` or `parts` of `runtime.query`, are refused with `invalid_request`.
 

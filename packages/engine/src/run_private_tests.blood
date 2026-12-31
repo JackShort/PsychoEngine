@@ -1,0 +1,185 @@
+/// Runs of a game that lies in packages beside its project and keeps its state to itself.
+namespace engine
+
+priv const VAULT_GAME: str = r##"{"schema":1,"id":"vault-game","name":"Vault","scene":"main","seed":7,"tickLimit":200,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{},"sdk":{"version":1},"controls":{"move":false,"actions":[{"id":"strike","label":"Strike","key":"Space"}]}}}"##
+priv const VAULT_SCENE: str = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"hero","name":"hero","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}}]}"##
+/// The state is a list that nothing outside can read, and the hero stands where the list says.
+priv const VAULT_CODE: str = r##"namespace vault
+pub struct Level { pub weights: Vec<i64> }
+pub struct State { pub hits: Vec<i64>, pub total: i64 }
+pub fn level() -> Level { Level { weights: [i.to_i64() % 7i64 + 1i64 for i in 0u64..512u64] } }
+pub fn start(lv: Level) -> State { State { hits: [], total: lv.weights[0u64] } }
+pub fn step(lv: Level, mut s: State, mut f: pe.Frame) {
+    let add = lv.weights[f.tick.to_u64() % 512u64] * SCALE + (if f.pressed("strike") { 100i64 } else { 0i64 })
+    s.hits.push(add)
+    s.total += add + s.hits.len().to_i64()
+    f.set_translation("hero", [s.total.to_f32() * 0.01f32, 1.0f32, 0.0f32])
+}
+pub fn report(_lv: Level, s: State) -> str { "{\"total\":${s.total},\"count\":${s.hits.len()}}" }
+"##
+
+priv fn put_vault_file(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let folder = parent_dir(path) ?? "."
+    assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
+    assert (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+priv fn put_vault_code(root: str, scale: i64) needs { std.sys.Fs, std.test.Asserts } {
+    put_vault_file("${root}/link.json", "{\"game\":\"vault-game\",\"rules\":\"game\",\"package\":\"vault\",\"namespace\":\"vault\",\"level\":true,\"packages\":{\"vault\":\"vault\"}}")
+    put_vault_file("${root}/vault/package.blood", "Package { name: \"vault\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }] }\n")
+    put_vault_file("${root}/vault/src/game.blood", "${VAULT_CODE}priv const SCALE: i64 = ${scale}i64\n")
+}
+
+/// An engine on the project, whose packages lie in `root`, and a session with it
+priv fn vault_service(root: str) -> (EngineService, str) needs { std.test.Asserts } {
+    let p = Project.blank("vault-game", "Vault")
+    assert p.put_record("game.json", .Some(VAULT_GAME)) is .Ok(_)
+    assert p.put_record("scenes/main.scene.json", .Some(VAULT_SCENE)) is .Ok(_)
+    assert p.put_record("scripts/game.venom", .Some("// @linked vault 0000\npub fn step(mut _f: pe.Frame) {}\n")) is .Ok(_)
+    let svc = EngineService.local("vault-game", p)
+    svc.package_root = root.clone()
+    let sid = match svc.call("session.open", "{}") { .Ok(answer) => value_in(answer, "session"), .Err(_) => "" }
+    assert !sid.is_empty()
+    (move svc, sid)
+}
+
+/// The answer, or the code of the error and its message. Each request has a key of its own, so no answer is an old one.
+priv fn vault_ask(mut svc: EngineService, sid: str, op: str, more: str) -> str needs { Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let key = if is_run_read(op) { "" } else { ",\"requestKey\":\"k${std.perf.now_ns()}\"" }
+    match svc.run_compiled_op_with_host("", op, "{\"session\":\"${sid}\"${more}${key}}") {
+        .Ok(answer) => answer
+        .Err(f) => "${f.code}: ${f.message}"
+    }
+}
+
+/// Starts a run and gives its name
+priv fn vault_start(mut svc: EngineService, sid: str, more: str = "") -> str needs { std.test.Asserts, Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let answer = vault_ask(mut svc, sid, "run.start", ",\"seat\":0${more}")
+    let run = value_in(answer, "run")
+    if run.is_empty() { std.test.assert_eq("run.start: ${answer}", "", "a run") }
+    run
+}
+
+/// Steps a run and gives its digest
+priv fn vault_step(mut svc: EngineService, sid: str, run: str, from: u32, ticks: u32) -> str needs { std.test.Asserts, Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let answer = vault_ask(mut svc, sid, "run.step", ",\"run\":\"${run}\",\"expectedTick\":${from},\"ticks\":${ticks}")
+    let digest = value_in(answer, "digest")
+    if digest.is_empty() || !answer.contains("\"tick\":${from + ticks},") { std.test.assert_eq("run.step from ${from}: ${answer}", "", "a digest") }
+    digest
+}
+
+priv fn vault_recording(mut svc: EngineService, sid: str, run: str) -> str needs { std.test.Asserts, Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let answer = vault_ask(mut svc, sid, "run.recording", ",\"run\":\"${run}\"")
+    let recording = match parse_json_obj(answer) { .Ok(v) => j_field_json(v, "recording") ?? "", .Err(_) => "" }
+    if recording.is_empty() { std.test.assert_eq("run.recording: ${answer}", "", "a recording") }
+    recording
+}
+
+/// Strikes in this tick and lets go in the next
+priv fn vault_strike(mut svc: EngineService, sid: str, run: str, tick: u32) needs { std.test.Asserts, Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    for (at, input) in [(tick, "{\"strike\":1}"), (tick + 1u32, "{}")] {
+        let answer = vault_ask(mut svc, sid, "run.input", ",\"run\":\"${run}\",\"id\":\"s${at}\",\"tick\":${at},\"input\":${input}")
+        if !answer.contains("\"tick\"") { std.test.assert_eq("run.input: ${answer}", "", "a receipt") }
+    }
+}
+
+test "a game in packages with a private state is run, recorded, replayed and led back" {
+    provide { Errands.Folderless, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let root = test_folder.fresh("run-private")
+        put_vault_code(root, 1i64)
+        let (svc, sid) = vault_service(root)
+        defer { svc.close_all_compiled_runs() }
+
+        // In several parts, with an input on the way
+        let run = vault_start(mut svc, sid)
+        let start = svc.runner.runs.get_view(run)
+        assert start is .Some(mr) && mr.run.template() is .Some(played) && mr.run.simulation != played.program_identity()
+        let at_3 = vault_step(mut svc, sid, run, 0u32, 3u32)
+        vault_strike(mut svc, sid, run, 5u32)
+        let kept = value_in(vault_ask(mut svc, sid, "run.snapshot", ",\"run\":\"${run}\",\"name\":\"three\""), "snapshot")
+        let _ = vault_step(mut svc, sid, run, 3u32, 1u32)
+        let at_8 = vault_step(mut svc, sid, run, 4u32, 4u32)
+        let seen = vault_ask(mut svc, sid, "play.inspect", ",\"run\":\"${run}\"")
+        // 1 + the weights 2+3+4+5+6+7+1+2 + the counts 1..8 + one strike of 100
+        if !seen.contains("\"total\":167") || !seen.contains("\"count\":8") { std.test.assert_eq("play.inspect: ${seen}", "", "167 and 8") }
+        let recording = vault_recording(mut svc, sid, run)
+
+        // The recording gives the same run in one part, and it goes on in the same way
+        let again = vault_start(mut svc, sid, ",\"recording\":${recording}")
+        assert svc.runner.runs.get_view(again) is .Some(mr) && mr.run.state.tick == 8u32 && mr.run.digest() == at_8
+        let at_9 = vault_step(mut svc, sid, again, 8u32, 1u32)
+
+        // Back to an earlier tick, and on from there
+        let back = vault_ask(mut svc, sid, "run.restore", ",\"run\":\"${run}\",\"snapshot\":\"${kept}\"")
+        std.test.assert_eq("restored", value_in(back, "digest"), at_3)
+        std.test.assert_eq("on from there", vault_step(mut svc, sid, run, 3u32, 5u32), at_8)
+        let sought = vault_ask(mut svc, sid, "run.seek", ",\"run\":\"${run}\",\"tick\":3")
+        std.test.assert_eq("sought", value_in(sought, "digest"), at_3)
+        std.test.assert_eq("on from the seek", vault_step(mut svc, sid, run, 3u32, 5u32), at_8)
+
+        std.test.assert_eq("as the replayed one", vault_step(mut svc, sid, run, 8u32, 1u32), at_9)
+
+        // A fork has the inputs up to its tick, and neither run disturbs the other
+        let fork = value_in(vault_ask(mut svc, sid, "run.fork", ",\"run\":\"${run}\",\"tick\":3"), "run")
+        assert vault_step(mut svc, sid, fork, 3u32, 1u32) != at_3
+        vault_strike(mut svc, sid, fork, 5u32)
+        let on = vault_step(mut svc, sid, run, 9u32, 1u32)
+        std.test.assert_eq("fork", vault_step(mut svc, sid, fork, 4u32, 6u32), on)
+    }
+}
+
+test "a private game is measured and compared like others, but its state can't be written" {
+    provide { Errands.Folderless, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let root = test_folder.fresh("run-private-sweep")
+        put_vault_code(root, 1i64)
+        let (svc, sid) = vault_service(root)
+        defer { svc.close_all_compiled_runs() }
+        let run = vault_start(mut svc, sid)
+        let at_6 = vault_step(mut svc, sid, run, 0u32, 6u32)
+
+        let measured = vault_ask(mut svc, sid, "run.measure", ",\"run\":\"${run}\",\"from\":0,\"to\":6,\"every\":6,\"probes\":[{\"name\":\"n\",\"field\":\"/module/world/count\"}]")
+        assert measured.contains("6")
+        let swept = vault_ask(mut svc, sid, "run.sweep", ",\"run\":\"${run}\",\"every\":2,\"persist\":true,\"probes\":[{\"name\":\"t\",\"field\":\"/tick\"}],\"variants\":[{\"name\":\"same\",\"tick\":2,\"ticks\":4},{\"name\":\"strike\",\"tick\":2,\"ticks\":4,\"inputs\":[{\"id\":\"s\",\"tick\":4,\"input\":{\"strike\":1}}]}]")
+        assert swept.contains("\"same\"") && swept.contains(at_6)
+        // The run that was measured goes on where it was
+        let other = vault_start(mut svc, sid)
+        std.test.assert_eq("goes on", vault_step(mut svc, sid, run, 6u32, 2u32), vault_step(mut svc, sid, other, 0u32, 8u32))
+
+        let fork = value_in(vault_ask(mut svc, sid, "run.fork", ",\"run\":\"${run}\",\"tick\":2,\"experiment\":true"), "run")
+        let written = vault_ask(mut svc, sid, "run.intervene", ",\"run\":\"${fork}\",\"changes\":{\"state\":{\"total\":1}}")
+        assert written.starts_with("invalid_request: The state of this game is private")
+        assert !vault_step(mut svc, sid, fork, 2u32, 1u32).is_empty()
+    }
+}
+
+test "other packages refuse the runs and recordings of the ones before" {
+    provide { Errands.Folderless, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let root = test_folder.fresh("run-private-changed")
+        put_vault_code(root, 1i64)
+        let (svc, sid) = vault_service(root)
+        defer { svc.close_all_compiled_runs() }
+        let run = vault_start(mut svc, sid)
+        let _ = vault_step(mut svc, sid, run, 0u32, 4u32)
+        let recording = vault_recording(mut svc, sid, run)
+
+        put_vault_code(root, 2i64)
+        // A run that is open keeps the code that it began with
+        let _ = vault_step(mut svc, sid, run, 4u32, 1u32)
+        let refused = vault_ask(mut svc, sid, "run.start", ",\"seat\":0,\"recording\":${recording}")
+        assert value_in(refused, "run").is_empty() && refused.contains(": ")
+        // One that has to be opened again does not go on with other code, and can still be ended
+        svc.close_all_compiled_runs()
+        let closed = vault_ask(mut svc, sid, "run.step", ",\"run\":\"${run}\",\"ticks\":1")
+        assert closed.starts_with("restart_required: The packages of this game have changed")
+        assert vault_ask(mut svc, sid, "run.stop", ",\"run\":\"${run}\"").contains("\"stopped\":true")
+        assert !vault_step(mut svc, sid, vault_start(mut svc, sid), 0u32, 2u32).is_empty()
+    }
+}
+
+test "without its packages a game says what is missing" {
+    provide { Errands.Folderless, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let (svc, sid) = vault_service(test_folder.fresh("run-private-missing"))
+        let answer = vault_ask(mut svc, sid, "run.start", ",\"seat\":0")
+        if !answer.contains("package 'vault'") || !answer.contains("link.json") { std.test.assert_eq(answer, "", "the missing package") }
+    }
+}

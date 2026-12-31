@@ -19,31 +19,6 @@ priv fn desktop_shipped_library(executable: str, stamp: pe_script.NativeGameStam
     .Ok(move file)
 }
 
-/// Resolves the developer-controlled `PE_DEV_GAME` manifest path (explicit `--dev-game` flag
-/// takes precedence over `PE_DEV_GAME` env var). Project files can never supply this path.
-pub fn desktop_dev_game_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env } {
-    if explicit is .Some(p) && !p.trim().is_empty() { return .Some(p.clone()) }
-    if std.sys.Env.var("PE_DEV_GAME") is .Some(p) && !p.trim().is_empty() { return .Some(p) }
-    .None
-}
-
-priv fn desktop_simulation_identity_of(proj: world.Project, link: pe_script.DevLink) -> str {
-    if dev_link_uses_base_identity(proj, link) {
-        return proj.program_identity()
-    }
-    if !link.game_digest.is_empty() {
-        return pe_codec.sha256_str("${proj.program_identity()}:dev:${link.game_digest}")
-    }
-    proj.program_identity()
-}
-
-pub fn desktop_simulation_identity(proj: world.Project, dev_link: Option<pe_script.DevLink>) -> str {
-    match dev_link {
-        .Some(link) => desktop_simulation_identity_of(proj, link)
-        .None => proj.program_identity()
-    }
-}
-
 /// Returns the discovered `DevLink` when the player is NOT a statically linked (`PE_LINK_GAME`)
 /// match and NOT a shipped stamped native player.
 pub fn desktop_uses_dev_game(
@@ -55,7 +30,7 @@ pub fn desktop_uses_dev_game(
     let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
     if pe_linked.accepts(proj, source) is .Ok(true) { return .Ok(.None) }
     if pe_script.linked_native_game()? is .Some(_) { return .Ok(.None) }
-    desktop_discover_dev_link(root, proj, desktop_dev_game_path(dev_game), sealed)
+    desktop_discover_dev_link(root, proj, pe_script.named_packages(dev_game), sealed)
 }
 
 /// Compiles and loads the dynamic `venom:<pkg>` menu `cdylib` when `pui_bytes` declares a
@@ -74,7 +49,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     if !pkg.config.entry.starts_with("venom:") { return .Ok(Vec.new<pe_script.MenuLibrary>()) }
     if pe_menu.has_static_entry(pkg.config.entry) { return .Ok(Vec.new<pe_script.MenuLibrary>()) }
     if pe_script.linked_native_game()? is .Some(_) { return .Ok(Vec.new<pe_script.MenuLibrary>()) }
-    let .Some(link) = desktop_discover_dev_menu_link(root, proj, desktop_dev_game_path(dev_game), sealed)? else {
+    let .Some(link) = desktop_discover_dev_menu_link(root, proj, pe_script.named_packages(dev_game), sealed)? else {
         return .Ok(Vec.new<pe_script.MenuLibrary>())
     }
     if link.menu_entry() != .Some(pkg.config.entry.clone()) {
@@ -100,13 +75,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     }
     let shipped_stamp = pe_script.linked_native_game()?
     if shipped_stamp is .None {
-        if desktop_discover_dev_link(root, proj, desktop_dev_game_path(dev_game), sealed)? is .Some(link) {
+        if desktop_discover_dev_link(root, proj, pe_script.named_packages(dev_game), sealed)? is .Some(link) {
             let _ = world.ScriptPlan.from_project_full(proj)?
             if link.state_mode == .Json {
                 let _ = proj.initial_state_json()?
             }
-            let opts = pe_script.CompileOptions.default(pe_script.script_cache_folder(), proj.game.id, "")
-            let built = pe_script.compile_dev_game(opts, link)?
+            let built = pe_script.build_program(proj, .Some(move link))?
             let lib = pe_script.GameLibrary.load(built.path)?
             return .Ok(DesktopProgram { lib: [move lib] })
         }
@@ -115,7 +89,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     // Report script-plan errors before opening a native library handle.
     let _ = world.ScriptPlan.from_project_full(proj)?
     let _ = proj.initial_state_json()?
-    let scripts = desktop_project_game_scripts(proj)?
+    let scripts = pe_script.project_game_scripts(proj)?
     if shipped_stamp is .Some(stamp) {
         let exe = std.sys.Process.self_path() catch { _ => return .Err("Cannot locate the exported program") }
         if exe.is_empty() { return .Err("Cannot locate the exported program") }
@@ -159,7 +133,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     }
     fresh.state.player = seat
     fresh.initial.player = seat
-    let sim = desktop_simulation_identity_of(proj, link)
+    let sim = link.simulation(proj)
     fresh.simulation = sim.clone()
     fresh.inputs = live.inputs.clone_tape()
     fresh.horizon = live.horizon
@@ -201,7 +175,7 @@ fn open_desktop_guest(
 ) -> Result<Vec<DesktopCompiledBridge>,str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let guests = Vec.new<DesktopCompiledBridge>()
-    if !desktop_project_uses_compiled_pe_frame(proj) && desktop_uses_dev_game(root, proj, dev_game, sealed)? is .None {
+    if !pe_script.project_needs_frame(proj) && desktop_uses_dev_game(root, proj, dev_game, sealed)? is .None {
         return .Ok(move guests)
     }
     let cb = DesktopCompiledBridge.open(proj, run.state.seed, run.plugins, run.state.play, dev_game, root, sealed)?
@@ -267,7 +241,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         copy.close()
         return .Err(why)
     }
-    copy.simulation = desktop_simulation_identity(next, dev_link)
+    copy.simulation = pe_script.program_simulation(next, dev_link)
     copy.initial_save = move initial
     copy.last_save = copy.module.saved_state()
     .Ok(move copy)
@@ -308,7 +282,7 @@ priv fn stage_live_program(
     sealed: bool = false,
 ) -> Result<Vec<DesktopCompiledBridge>,str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    let compiled = desktop_project_uses_compiled_pe_frame(proj) || (dev_link is .Some(_))
+    let compiled = pe_script.project_needs_frame(proj) || (dev_link is .Some(_))
     same_script_runtime(guests, compiled)?
     // `stage_dev_game_reload` does that for a player that watches the project's folder.
     if takes_code_by_replay(guests, dev_link) {
@@ -322,7 +296,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let native = Vec.new<DesktopCompiledBridge>()
     let state = staged.module.snapshot_state_json()
     let sim_id = if compiled {
-        desktop_simulation_identity(proj, dev_link)
+        pe_script.program_simulation(proj, dev_link)
     } else {
         world.gameplay_identity(proj.simulation_identity(), next)
     }

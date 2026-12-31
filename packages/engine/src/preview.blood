@@ -2737,9 +2737,11 @@ priv fn execute_render_capture_impl(
     let build_id = j_opt_str(args, "build") ?? stage_key.clone()
     let work_base = work_folder(folder_root(svc), "preview-${cap_id}")
     defer { let _ = try std.sys.Fs.remove_tree(work_base) }
+    let packages = svc.packages_of(proj)?
+    let packages_key = match packages { .Some(link) => link.digest[0u64..12u64].clone(), .None => "" }
     let cacheable_stage = (svc.folder is .Some(_)) && proj.assets.is_empty() && (settings.interface_mode is .None)
     let stage_dir = match svc.folder {
-        .Some(folder) if cacheable_stage => "${folder.root}/.engine/work/stage-${stage_key}"
+        .Some(folder) if cacheable_stage => "${folder.root}/.engine/work/stage-${stage_key}${packages_key}"
         _ => "${work_base}/project"
     }
     let passes_dir = "${work_base}/passes"
@@ -2758,6 +2760,7 @@ priv fn execute_render_capture_impl(
             stage_exchange_models(folder.root, stage_dir, proj, svc.plugins.model_reader)?
         }
     }
+    svc.stage_packages(packages, stage_dir)?
     // Written again at each use: `sweep_forgotten_work_dirs` removes a stage that nobody has used for a day.
     if cacheable_stage {
         let _ = try std.sys.Fs.write(stage_ready_path, std.bytes.of_str("1\n"))
@@ -3491,6 +3494,7 @@ priv fn execute_render_sweep_impl(
         stage_project_blobs_if_present(folder.root, stage_dir)
         stage_exchange_models(folder.root, stage_dir, proj, svc.plugins.model_reader)?
     }
+    svc.stage_packages(svc.packages_of(proj)?, stage_dir)?
 
     let req_jb = JsonOut.with_capacity(1024u64)
     req_jb.push_raw("{\"op\":\"sweep\",\"id\":")
@@ -4175,6 +4179,7 @@ pub fn execute_view_diagnose_with_hosts(
             stage_project_blobs_if_present(proj_root, stage_dir)
             stage_exchange_models(proj_root, stage_dir, proj, svc.plugins.model_reader)?
         }
+        svc.stage_packages(svc.packages_of(proj)?, stage_dir)?
         let build_id = req.build_id ?? compute_preview_cook_key(proj, req.width, req.height)
         let njb = JsonOut.with_capacity(1024u64)
         njb.push_raw("{\"op\":\"diagnose\",\"id\":")

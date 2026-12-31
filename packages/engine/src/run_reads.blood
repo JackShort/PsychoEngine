@@ -30,7 +30,8 @@ fn RunnerHost.read<M: world.GameplayModule + std.Storable>(host: RunnerHost<M>, 
         let (a, b) = (j_req_str(args, "left")?, j_req_str(args, "right")?)
         let .Some(left) = host.run_of(session_id, a) else { return .Err(no_such_run(a)) }
         let .Some(right) = host.run_of(session_id, b) else { return .Err(no_such_run(b)) }
-        return compare_runs(left.run, right.run, host.world_hooks)
+        let (left_guest, right_guest) = (host.compiled.get_view(a), host.compiled.get_view(b))
+        return compare_runs(left.run, right.run, host.world_hooks, left_guest, right_guest)
     }
     let id = j_req_str(args, "run")?
     let .Some(mr) = host.run_of(session_id, id) else { return .Err(no_such_run(id)) }
@@ -370,10 +371,24 @@ priv fn compare_runs<M: world.GameplayModule + std.Storable>(
     a: world.Run<M, world.NoPlugins>,
     b: world.Run<M, world.NoPlugins>,
     hooks: Option<WorldPluginHooks>,
+    left_guest: Option<view EngineCompiledSession>,
+    right_guest: Option<view EngineCompiledSession>,
 ) -> Result<str, EngineFault> {
     let failed = |why: str| EngineFault.new("sim_error", why)
     let left = match a.at_start() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
     let right = match b.at_start() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
+    let left_guests = Vec.new<EngineCompiledSession>()
+    let right_guests = Vec.new<EngineCompiledSession>()
+    defer {
+        if !left_guests.is_empty() { left_guests[0u64].close() }
+        if !right_guests.is_empty() { right_guests[0u64].close() }
+    }
+    if left_guest is .Some(guest) {
+        match guest.worker_session(left, left.state.seed) { .Ok(own) => left_guests.push(move own), .Err(why) => return .Err(failed(why)) }
+    }
+    if right_guest is .Some(guest) {
+        match guest.worker_session(right, right.state.seed) { .Ok(own) => right_guests.push(move own), .Err(why) => return .Err(failed(why)) }
+    }
     let left_handle = 0u64
     let right_handle = 0u64
     defer {
@@ -409,8 +424,8 @@ priv fn compare_runs<M: world.GameplayModule + std.Storable>(
             }
         }
         if t < end {
-            if step_project_run_one_live(mut left, hooks, mut left_handle) is .Err(why) { return .Err(failed(why)) }
-            if step_project_run_one_live(mut right, hooks, mut right_handle) is .Err(why) { return .Err(failed(why)) }
+            if step_project_run_n_live(mut left, 1u32, hooks, mut left_handle, mut left_guests) is .Err(why) { return .Err(failed(why)) }
+            if step_project_run_n_live(mut right, 1u32, hooks, mut right_handle, mut right_guests) is .Err(why) { return .Err(failed(why)) }
         }
     }
     let (ins, others) = (a.saved_recording(), b.saved_recording())

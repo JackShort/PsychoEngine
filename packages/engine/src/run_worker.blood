@@ -4,11 +4,12 @@
 namespace engine
 
 priv fn worker_edition(
-    source: world.ScriptRun<pe_script.GameLibrary>, project: world.Project, seed: u32,
+    source: world.ScriptRun<pe_script.GameLibrary>, project: world.Project, seed: u32, packaged: Option<str>,
 ) -> Result<EngineCompiledSession, str> {
     let initial = project.initial_state_json()?
     let program = source.program.worker_program()?
     let script_run = source.with_program(move program, seed)?
+    if script_run.program.recording_only() { world.register_initial_terms(project, mut script_run) }
     if project.game.play is .Some(_) && script_run.apply_initial_world_state(initial) is .Some(why) {
         script_run.close()
         return .Err(why)
@@ -20,22 +21,23 @@ priv fn worker_edition(
     let seen = world.ScriptSeen.of(script_run.plan)
     .Ok(EngineCompiledSession {
         script_run: move script_run, seen: move seen, initial_save: save.clone(), last_save: move save, seed
+        packaged: packaged.clone(), marks: GuestMarks.new()
     })
 }
 
-priv fn EngineCompiledSession.worker_edition(
+fn EngineCompiledSession.worker_edition(
     s: EngineCompiledSession, index: u64, project: world.Project, seed: u32,
 ) -> Result<EngineCompiledSession, str> {
-    if s.active_index == index { return worker_edition(s.script_run, project, seed) }
+    if s.active_index == index { return worker_edition(s.script_run, project, seed, s.packaged) }
     for i in 0u64..s.editions.len() {
         let ed = s.editions[i]
-        if ed.index == index { return worker_edition(ed.script_run, project, seed) }
+        if ed.index == index { return worker_edition(ed.script_run, project, seed, s.packaged) }
     }
     .Err("missing compiled program for epoch ${index}")
 }
 
-fn EngineCompiledSession.worker_session(
-    s: EngineCompiledSession, run: world.Run<world.StillModule, world.NoPlugins>, seed: u32,
+fn EngineCompiledSession.worker_session<M: world.GameplayModule>(
+    s: EngineCompiledSession, run: world.Run<M, world.NoPlugins>, seed: u32,
 ) -> Result<EngineCompiledSession, str> {
     let .Some(project) = run.template else { return .Err("missing game template") }
     if run.program_epochs.is_empty() { return s.worker_edition(0u64, project, seed) }

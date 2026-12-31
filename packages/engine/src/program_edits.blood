@@ -82,7 +82,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         if edit.before != epoch.before || run.simulation != epoch.source || edit.target != epoch.target {
             return .Err(EngineFault.new("incompatible_recording", "pre-migration state mismatch"))
         }
-        let candidate = edit.compiled_change(run, svc.plugins.world_hooks, handle)?
+        let candidate = edit.compiled_change(run, svc.plugins.world_hooks, handle, svc.program_place())?
         sessions[0u64].replace_program(move candidate)
         let applied = apply_program_replacement(mut run, move edit)
         if !applied.equals(epoch) { return .Err(EngineFault.new("incompatible_recording", "post-migration state mismatch")) }
@@ -197,7 +197,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
 /// Forked and restored runs own independent libraries for every retained
 /// edition. Each step restores the selected edition's checkpoint on demand.
 fn compiled_editions(
-    run: world.Run<world.StillModule, world.NoPlugins>, hooks: Option<WorldPluginHooks>,
+    run: world.Run<world.StillModule, world.NoPlugins>, hooks: Option<WorldPluginHooks>, place: pe_script.ProgramPlace,
 ) -> Result<Vec<EngineCompiledSession>, EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let .Some(project) = run.template() else { return .Ok([]) }
@@ -205,10 +205,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let out = Vec.new<EngineCompiledSession>()
     for i in 0u64..(run.program_epochs.len() + 1u64) {
         let opened = if i == 0u64 {
-            if run.program_epochs.is_empty() { EngineCompiledSession.open(project, run.state.seed, hooks) }
-            else { EngineCompiledSession.open(run.program_epochs[0u64].previous, run.state.seed, hooks) }
+            if run.program_epochs.is_empty() { EngineCompiledSession.open(project, run.state.seed, hooks, place) }
+            else { EngineCompiledSession.open(run.program_epochs[0u64].previous, run.state.seed, hooks, place) }
         } else {
-            EngineCompiledSession.open(run.program_epochs[i - 1u64].next, run.state.seed, hooks)
+            EngineCompiledSession.open(run.program_epochs[i - 1u64].next, run.state.seed, hooks, place)
         }
         match move opened {
             .Ok(next) => {
@@ -220,6 +220,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
                 return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
             }
         }
+    }
+    if out[0u64].check_simulation(run.simulation) is .Err(fault) {
+        out[0u64].close()
+        return .Err(move fault)
     }
     if out[0u64].select_program(run.applied_programs) is .Err(why) {
         out[0u64].close()

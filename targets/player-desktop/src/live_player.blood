@@ -2,7 +2,8 @@
 /// edited live while it runs: `player-desktop --live`.
 ///
 /// The service writes one line to its input, `{"port":4178,"token":"..."}`. The token is not on the
-/// command line, where other programs could read it. The player connects to that port of this
+/// command line, where other programs could read it. `packages` names the packages of the game when they lie
+/// in the folder of its project, which this player does not know. The player connects to that port of this
 /// computer, sends `{"token":"...","sources":"..."}` and then answers one JSON line with another via [[LiveSession]]:
 /// - `start`: starts any valid project the way the player with a window does: with its `.venom` scripts
 ///   (`world.VenomScriptModule`, or compiled for `pe.Frame`, see `live_program.blood`) and the stock
@@ -20,6 +21,8 @@ namespace pe_player_desktop
 struct LiveDoor {
     port: u16
     token: str
+    /// The packages of the game, as for `PE_DEV_GAME`
+    packages: Option<str> = .None
 }
 
 /// The connection to the service.
@@ -49,7 +52,8 @@ fn LiveDoor.of_line(line: str) -> Option<LiveDoor> {
     let .Some(.Str { value: token }) = v.get_view("token") else { return .None }
     let n = std.num.parse_u64(port.text) catch { _ => 0u64 }
     if n == 0u64 || n > 65535u64 || token.is_empty() { return .None }
-    .Some(LiveDoor { port: n.to_u16(), token: token.clone() })
+    let packages: Option<str> = match v.get_view("packages") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+    .Some(LiveDoor { port: n.to_u16(), token: token.clone(), packages: move packages })
 }
 
 /// Connects to the service and has the token ready to send.
@@ -543,10 +547,13 @@ pub struct LiveSession {
     pub fault: str
     carry: u64
     next_input_id: u64
+    /// The packages that the service named, see `LiveDoor`
+    packages: Option<str>
 }
 
-pub fn LiveSession.new() -> LiveSession {
+pub fn LiveSession.new(packages: Option<str> = .None) -> LiveSession {
     LiveSession {
+        packages: packages.clone()
         run: .None
         guests: Vec.new<DesktopCompiledBridge>()
         base_project: .None
@@ -661,13 +668,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
 }
 
 /// Starts the game of a project, with its compiled script if it has one.
-priv fn start_live_run(project: world.Project, seed: u32) -> Result<(world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, Vec<DesktopCompiledBridge>), Vec<world.Issue>>
+priv fn start_live_run(project: world.Project, seed: u32, packages: Option<str>) -> Result<(world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, Vec<DesktopCompiledBridge>), Vec<world.Issue>>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let rules = project.game.rules
     let script = project.scripts.get_cloned(rules) ?? ""
     let module = world.VenomScriptModule.for_script(script, rules)
     let run = world.Run.start_with(project, script, move module, pe_stock.DesktopPluginSet.new(), seed)?
-    match open_desktop_guest(mut run, project, desktop_dev_game_path(.None)) {
+    match open_desktop_guest(mut run, project, pe_script.named_packages(packages)) {
         .Ok(guests) => .Ok((move run, move guests))
         .Err(why) => .Err([world.Issue { path: "scripts/${rules}", message: why }])
     }
@@ -691,7 +698,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let stops = pe_project.game_stops(read)
     if !stops.is_empty() { return .Err(not_playable(move stops)) }
     let seed = match seed_opt { .Some(sv) => sv, .None => read.project.game.seed }
-    match start_live_run(read.project, seed) {
+    match start_live_run(read.project, seed, s.packages) {
         .Ok((run, guests)) => {
             let rev = live_text_in(m, "revision")
             s.base_project = .Some(read.project.clone_project())
@@ -988,6 +995,7 @@ priv fn apply_change_to_run(
     mut guests: Vec<DesktopCompiledBridge>,
     next_project: world.Project,
     mode: world.PoseMode,
+    packages: Option<str>,
 ) -> Result<(Vec<str>, Vec<str>, Vec<world.SettledPoseOp>, bool), str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let .Some(before) = run.template() else { return .Err("this game knows no project") }
@@ -1013,7 +1021,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let changed_params = sync_authored_params(before, next_project, mut staged.state.play.params)
     if program {
         let source = next_project.scripts.get_cloned(next_project.game.rules) ?? ""
-        let dev_game = desktop_dev_game_path(.None)
+        let dev_game = pe_script.named_packages(packages)
         let dev_link = desktop_uses_dev_game("", next_project, dev_game)?
         let fresh = stage_live_program(run, guests.view_of(), mut staged, next_project, source, dev_link, dev_game)?
         close_desktop_guests(mut guests)
@@ -1080,7 +1088,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
             needs_restart: sc.needs_restart
         })
     }
-    let applied = apply_change_to_run(mut run, mut s.guests, next_read.project, mode)
+    let applied = apply_change_to_run(mut run, mut s.guests, next_read.project, mode, s.packages)
     match move applied {
         .Ok((changed_entities, changed_params, baked, fast_path)) => {
             let at_tick = run.state.tick
@@ -1320,7 +1328,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let saved_tape = run.inputs.clone_tape()
     let saved_horizon = run.horizon
     let seed = run.state.seed
-    let (rebuilt, guests) = match start_live_run(base_proj, seed) {
+    let (rebuilt, guests) = match start_live_run(base_proj, seed, s.packages) {
         .Ok(pair) => move pair
         .Err(issues) => {
             s.run = .Some(move run)
@@ -1336,7 +1344,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let ep_idx: u64 = 0u64
     while ep_idx < s.epochs.len() && s.epochs[ep_idx].tick == 0u32 {
         rebuilt.state.play.params = clone_param_store(replay_params)
-        if apply_epoch_on_run(mut rebuilt, mut guests, s.epochs[ep_idx]) is .Err(why) {
+        if apply_epoch_on_run(mut rebuilt, mut guests, s.epochs[ep_idx], s.packages) is .Err(why) {
             close_desktop_guests(mut guests)
             s.run = .Some(move run)
             return .Err(live_refusal("seek_failed", why))
@@ -1354,7 +1362,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         rebuilt.state.play.params = clone_param_store(replay_params)
         let cur_t = rebuilt.state.tick
         while ep_idx < s.epochs.len() && s.epochs[ep_idx].tick == cur_t {
-            if apply_epoch_on_run(mut rebuilt, mut guests, s.epochs[ep_idx]) is .Err(why) {
+            if apply_epoch_on_run(mut rebuilt, mut guests, s.epochs[ep_idx], s.packages) is .Err(why) {
                 close_desktop_guests(mut guests)
                 s.run = .Some(move run)
                 return .Err(live_refusal("seek_failed", why))
@@ -1379,11 +1387,12 @@ priv fn apply_epoch_on_run(
     mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
     mut guests: Vec<DesktopCompiledBridge>,
     ep: LiveEpoch,
+    packages: Option<str>,
 ) -> Result<(), str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     if ep.kind == "change" {
         if ep.project is .Some(proj) {
-            let _ = apply_change_to_run(mut run, mut guests, proj, ep.pose_mode)?
+            let _ = apply_change_to_run(mut run, mut guests, proj, ep.pose_mode, packages)?
         }
         return .Ok(())
     }
@@ -1598,7 +1607,7 @@ needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.s
         return .Err("the system cannot wait for the connection")
     }
     let events = Vec.new<std.sys.PollEvent>()
-    let session = LiveSession.new()
+    let session = LiveSession.new(door.packages)
     let last = std.perf.now_ns()
     while link.is_open() {
         let now = std.perf.now_ns()

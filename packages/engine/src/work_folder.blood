@@ -19,6 +19,30 @@ fn folder_root(svc: EngineService) -> Option<str> {
     }
 }
 
+/// Where the packages of the game may be: in the folder of the project, or where the person who started the
+/// engine said with `PE_DEV_GAME`. No request and no recording can name another place.
+pub fn EngineService.program_place(svc: EngineService) -> pe_script.ProgramPlace needs { std.sys.Env } {
+    pe_script.ProgramPlace { root: folder_root(svc) ?? svc.package_root.clone(), named: pe_script.named_packages(), stored: true }
+}
+
+/// The packages with the rules of a revision, if its game has some
+pub fn EngineService.packages_of(svc: EngineService, proj: Project) -> Result<Option<pe_script.DevLink>, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if proj.game.rules.is_empty() { return .Ok(.None) }
+    match svc.program_place().link(PlayedProject.of_playable(proj).reading.project) {
+        .Ok(found) => .Ok(move found)
+        .Err(why) => .Err(EngineFault.new("sim_error", "The packages of the game: ${why}"))
+    }
+}
+
+/// Puts them into the copy of a revision that a preview worker or a film plays. It then plays the same game as a run.
+pub fn EngineService.stage_packages(svc: EngineService, packages: Option<pe_script.DevLink>, copy: str) -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(link) = packages else { return .Ok(()) }
+    match link.stage(svc.program_place().root, copy) {
+        .Ok(_) => .Ok(())
+        .Err(why) => .Err(EngineFault.new("io_error", "The packages of the game: ${why}"))
+    }
+}
+
 /// Keeps `data` as evidence, in a project also as files below `.engine`. Returns the file to open.
 /// A service without a folder has none: its evidence is in memory and is read by its id.
 fn keep_evidence(
