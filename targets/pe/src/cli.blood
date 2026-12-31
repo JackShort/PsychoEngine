@@ -167,6 +167,7 @@ needs {
     std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe.ffi.net_tls.NetTlsRaw } {
     let mcp = engine.McpServer.compact(domains, initial_session, include_output_schema)
+    mcp.notifies = true
     let home = engine.discover_engine_home(.None)
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let pending = std.bytes.Bytes.with_capacity(4096u64)
@@ -242,6 +243,7 @@ needs {
                                             }
                                         }
                                     }
+                                    mcp.note_calls(mut req_svc, trimmed)
                                     req_svc.close_all_compiled_runs()
                                     let save_err = save_changes(db_opt, mut req_svc)
                                     if save_err is .None && db_opt is .Some(_) {
@@ -262,7 +264,11 @@ needs {
                 }
                 .Ok((.None, _)) => match try_mcp_profile_gpu_call(mcp, svc, home, trimmed) {
                     .Some(pr) => .Some(pr)
-                    .None => handle_plain_tools(mut mcp, mut svc, bundle, trimmed)
+                    .None => {
+                        let answer = handle_plain_tools(mut mcp, mut svc, bundle, trimmed)
+                        mcp.note_calls(mut svc, trimmed)
+                        answer
+                    }
                 }
             }
 
@@ -275,6 +281,10 @@ needs {
             if mcp.tools_changed_pending {
                 mcp.tools_changed_pending = false
                 let _ = try std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+            }
+            if mcp.resources_changed_pending {
+                mcp.resources_changed_pending = false
+                let _ = try std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n")
             }
         }
     }
@@ -464,7 +474,13 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
         return CliOutcome { exit_code: 0u8, output_json: .Some(engine.profile_gpu_describe_json(svc.plugins)), output_text: .None, pretty }
     }
     if op == "mcp" {
+        if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
+            return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CLI_HELP), pretty: false }
+        }
         let domains = parse_mcp_cli_domains(args.view_of(), lead_direct)
+        if engine.check_tool_names(svc, domains.view_of()) is .Err(f) {
+            return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("mcp")), output_text: .None, pretty }
+        }
         let include_output_schema = !lead_no_output_schema && !has_flag(args.view_of(), "--no-output-schema")
         if has_flag(args.view_of(), "--self-test") {
             return match run_mcp_self_test(mut svc, bundle, reg_summary, domains.view_of()) {
