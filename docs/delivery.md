@@ -137,7 +137,7 @@ Use the same player binary and scripts for a collection. The optional [collectio
   --session SESSION --out target/flight --browser
 ```
 
-That example assumes a session on the local project with its licensed assets available. For the complete collection, set the positional arguments to the five receipt directories in any order and run the following from the engine directory. Set `out` to an unused directory.
+That example assumes a session on the local project with its licensed assets available. The program replaces the entities that its last run made, which have the tag `staged`, and leaves the rest of the project alone. For the complete collection, set the positional arguments to the five receipt directories in any order and run the following from the engine directory. Set `out` to an unused directory.
 
 ```sh
 set -- target/four-banners12 target/periastron16 target/after-hours10 target/witchlight08 target/low-signal06

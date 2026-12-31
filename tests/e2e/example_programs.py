@@ -1,0 +1,270 @@
+"""Run every authoring program of the examples and look at what each one did.
+
+A program runs with script.run on a project of its own, on the stage of cinema-arch.venom or in a copy of an example game.
+One that builds something must change the project, and its game must then play for a second without an error. A new file
+under examples/programs or plugins/*/examples runs on a blank project, so it only needs a row here if it wants input.
+Run with scripts/with-env after scripts/build.sh. Names after the options choose single programs.
+"""
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
+from author import Client, program_inputs, root, with_libraries, workplace  # noqa: E402
+from model_import_levels import grid  # noqa: E402
+from model_locomotion import robot  # noqa: E402
+
+PROGRAMS = root / "examples/programs"
+
+# These cannot run here. A test that runs one of them is named, and has to mention it.
+LEFT_OUT = {
+    "default": "a game script, not an authoring program",
+    "audio-loop": "tests/plugins/audio.py",
+    "dress-character": "tests/plugins/model_character_script.py",
+    "light-study": "draws with the authoring player",
+    "vfx/sweep": "draws with the authoring player",
+    "vfx/compare": "draws with the authoring player",
+    "cinema-cues": "needs a rendered film",
+    "cinema-monitor": "needs a rendered film",
+    "audio-graph-ab": "needs a game that runs in a player",
+    "network-game": "needs an exported build for the browser",
+    "network-check": "needs an exported build for the browser",
+}
+
+# Programs that work on the film and the take of cinema-arch.venom, with their input.
+ON_STAGE = {
+    "camera-arm": {}, "cinema-attach": {}, "cinema-clipping": {}, "cinema-contact": {}, "cinema-focus": {},
+    "cinema-lighting": {}, "cinema-motion": {}, "cinema-render": {}, "cinema-review": {}, "cinema-sampling": {},
+}
+
+# Programs that work in a copy of an example game.
+IN_GAME = {"cinema-check": "periastron", "cinema-levels": "witchlight"}
+
+# Programs that build an example game anew in a copy of it. The cooked witch is not in the repository, so the program
+# takes her as she is instead of making an index of her motion.
+BUILDERS = {"after-hours": {}, "low-signal": {}, "periastron": {}, "witchlight": {"walker": "witch"}}
+
+# Whole scenes with a game script and libraries, which scripts/author.py puts together. Each row is one input.
+SCENES = {"fluids/study": [{"data": {"name": name}} for name in ("fountain", "fire", "mud")]}
+
+# Programs that measure something and change nothing, with what the answer must show.
+MEASURES = {
+    "vfx/field": lambda answer: answer["withField"]["rise"] > 2 * answer["withFallback"]["rise"] > 0,
+    "vfx/repair": lambda answer: answer["after"]["pass"] and not answer["before"]["pass"],
+}
+
+# A description of a site for the planner of districts.
+HOLLOW = {
+    "map": True,
+    "recipe": {
+        "version": 1, "id": "hollow", "bounds": [-24, -18, 24, 18], "seed": 490, "season": "summer",
+        "roads": [{"id": "way", "points": [[-21, 0], [1, 0], [21, 4]], "width": 3.6, "segments": 36}],
+        "blocks": [{"id": "cottages", "lots": 2, "region": [-20, -13, -4, -3]}],
+    },
+}
+
+
+class Stage:
+    """One project with a session, and script.run in it."""
+
+    def __init__(self, engine, folder, copy=None):
+        self.client = Client(engine, folder / "state")
+        project = folder / "project"
+        if copy:
+            shutil.copytree(root / "examples" / copy, project)
+        else:
+            self.client("project.create", template="blank", id="scratch", path=str(project), requestKey="create")
+        self.client.session = self.client("session.open", project=str(project), branch="main", requestKey="open")["session"]
+        self.runs = 0
+
+    def head(self):
+        return self.client("session.attach")["revision"]
+
+    def run(self, source, given):
+        """Returns the answer of the program and whether the project changed."""
+        self.runs += 1
+        before = self.head()
+        answer = self.client("script.run", source=source, input=given, requestKey=f"run-{self.runs}")["result"]
+        # The last run.step of a program says how far its game was meant to come.
+        steps = re.findall(r'"op": ?"run\.step", ?"args": ?\{[^{}]*"ticks": ?(\d+)', source)
+        if len(steps) == 1 and isinstance(answer, dict) and "tick" in answer:
+            assert answer["tick"] == int(steps[0]), f"the game stopped at tick {answer['tick']} of {steps[0]}"
+        return answer, self.head() != before
+
+    def plays(self, ticks=60):
+        """The game of the project runs without an error."""
+        run = self.client("run.start", revision=self.head(), requestKey=f"play-{self.runs}")["run"]
+        end = self.client("run.step", run=run, expectedTick=0, ticks=ticks, requestKey=f"step-{self.runs}")
+        assert end["error"] is None and (end["tick"] == ticks or end["ended"]), (end["tick"], end["error"])
+
+
+def name_of(path):
+    """`cutscene` for a program of the engine and `vfx/rosette` for one of a plugin."""
+    return path.stem if path.parent == PROGRAMS else f"{path.parents[1].name}/{path.stem}"
+
+
+def programs():
+    paths = [*PROGRAMS.glob("*.venom"), *root.glob("plugins/*/examples/*.venom")]
+    return {name_of(path): path for path in sorted(paths) if not path.name.endswith(".game.venom")}
+
+
+def check_left_out(found):
+    for name, reason in LEFT_OUT.items():
+        assert name in found, f"{name} is gone, remove it from LEFT_OUT"
+        if reason.endswith(".py"):
+            assert name in (root / reason).read_text(), f"{reason} does not run {name}"
+    for name in (*ON_STAGE, *IN_GAME, *BUILDERS, *SCENES):
+        assert name in found, f"{name} is gone, remove it from this test"
+
+
+def run(engine, out, only):
+    found = programs()
+    check_left_out(found)
+    failed = []
+    count = 0
+
+    def tried(name, work):
+        nonlocal count
+        if only and name not in only:
+            return
+        start = time.monotonic()
+        try:
+            work()
+        except (RuntimeError, AssertionError) as error:
+            failed.append(name)
+            print("FAILED", name, str(error).replace("\\n", "\n")[:1500], flush=True)
+        else:
+            count += 1
+            print(f"{name} {time.monotonic() - start:.1f} s", flush=True)
+
+    def folder(name):
+        path = out / name.replace("/", "-")
+        path.mkdir()
+        return path
+
+    def builds(name, given=None, label=None):
+        """On a blank project: the program must change it, or return an effect to put into it. Then the game must play."""
+        stage = Stage(engine, folder(label or name))
+        answer, changed = stage.run(found[name].read_text(), given or {})
+        if name in MEASURES:
+            assert MEASURES[name](answer) and not changed, answer
+            return
+        if not changed:
+            effect = answer.get("effect") or answer.get("settings", {}).get("effect")
+            assert effect, "it left the project as it was and returned no effect"
+            stage.client("vfx.configure", base=stage.head(), value={"effect": effect}, requestKey="effect")
+        stage.plays()
+
+    def scene(name, given, label):
+        stage = Stage(engine, folder(label))
+        _, changed = stage.run(with_libraries(found[name]), {**program_inputs(found[name]), **given})
+        assert changed, "it left the project as it was"
+        stage.plays()
+
+    if not only or only & {"cinema-arch", *ON_STAGE}:
+        arch = Stage(engine, folder("arch"))
+
+        def stage():
+            _, changed = arch.run(found["cinema-arch"].read_text(), {})
+            assert changed, "it left the project as it was"
+            arch.plays()
+
+        tried("cinema-arch", stage) if not only or "cinema-arch" in only else stage()
+        for name, given in ON_STAGE.items():
+            def on_stage(name=name, given=given):
+                source = found[name].read_text()
+                answer, changed = arch.run(source, given)
+                # A plan of a film is a document of the project. Nothing else may change.
+                assert answer and changed == ("film.plan" in source), answer
+            tried(name, on_stage)
+
+    for name, game in IN_GAME.items():
+        def in_game(name=name, game=game):
+            answer, changed = Stage(engine, folder(name), game).run(found[name].read_text(), {})
+            assert answer and not changed, answer
+        tried(name, in_game)
+
+    def builder(name, given):
+        """Twice, because the second run replaces what the first one made. The routes of the game must pass after it."""
+        stage = Stage(engine, folder(name), name)
+        source, given = with_libraries(found[name]), {**program_inputs(found[name]), **given}
+        counts = []
+        for _ in range(2):
+            _, changed = stage.run(source, given)
+            assert changed or counts, "it left the project as it was"
+            counts.append(stage.client("scene.query", tag="staged", limit=1)["total"])
+        assert counts[0] == counts[1] > 90, counts
+        stage.plays()
+        for route in stage.client("route.list")["routes"]:
+            assert stage.client("route.play", route=route["id"], requestKey=route["id"])["verdict"] == "pass", route["id"]
+
+    for name, given in BUILDERS.items():
+        tried(name, lambda name=name, given=given: builder(name, given))
+
+    for name, inputs in SCENES.items():
+        for i, given in enumerate(inputs):
+            tried(name, lambda name=name, given=given, i=i: scene(name, given, f"{name}-{i}"))
+
+    def smaller_mesh():
+        stage = Stage(engine, folder("model-lod"))
+        model = out / "model-lod/project/assets/grid.gltf"
+        model.parent.mkdir(exist_ok=True)
+        grid(model)
+        stage.client("asset.import", path="assets/grid.gltf", id="original", base=stage.head(), author="Fixture",
+                     license="Generated geometry", distribute=False, requestKey="import",
+                     settings=dict(visual=True, mergeStatic=False, triangles=2500, coarseTriangles=2500))
+        wish = dict(id="original", coarseTriangles=400, maxStreamBytes=95000, maxAddedStretch=.05, maxSilhouetteError=.1)
+        source = found["model-lod"].read_text()
+        answer, changed = stage.run(source, dict(assets=[wish]))
+        assert answer and not changed, answer
+        answer, changed = stage.run(source, dict(assets=[wish], apply=True))
+        assert changed and stage.client("asset.inspect", id="original-startup"), answer
+
+    tried("model-lod", smaller_mesh)
+
+    def motion_index():
+        stage = Stage(engine, folder("index-locomotion"))
+        actor = robot()
+        actor["id"] = "robot"
+        actor["settings"].pop("locomotion")
+        stage.client("models.prepare", base=stage.head(), requestKey="robot", **actor)
+        source = found["index-locomotion"].read_text()
+        answer, changed = stage.run(source, dict(source="robot", id="walker"))
+        assert changed and stage.client("asset.inspect", id="walker")["asset"]["settings"]["report"]["locomotion"]["samples"], answer
+        answer, changed = stage.run(source, dict(source="robot", id="walker"))
+        assert answer and not changed, answer
+
+    tried("index-locomotion", motion_index)
+
+    def district():
+        source = (PROGRAMS / "lib/district.venom").read_text()
+        answer, _ = Stage(engine, folder("district")).run(source, HOLLOW)
+        assert len(answer["lots"]) == 2 and answer["svg"].startswith("<svg"), answer
+
+    tried("district", district)
+
+    known = {*LEFT_OUT, *ON_STAGE, *IN_GAME, *BUILDERS, *SCENES, "cinema-arch", "model-lod", "index-locomotion"}
+    for name in found:
+        if name not in known:
+            tried(name, lambda name=name: builds(name))
+
+    for name in sorted(only - {*found, "district"}):
+        failed.append(name)
+        print("FAILED", name, "no such program")
+    print(f"{count} programs ran, {len(LEFT_OUT)} left out" if not only else f"{count} programs ran")
+    assert not failed, "failed: " + ", ".join(failed)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("names", nargs="*", help="only these, such as cutscene or vfx/rosette")
+    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
+    parser.add_argument("--out", type=Path)
+    options = parser.parse_args()
+    with workplace(options.out, "example-programs-") as directory:
+        run(options.engine.resolve(), directory, set(options.names))
