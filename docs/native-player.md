@@ -632,7 +632,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 ### Scripted runs
 
-`--script FILE` takes a JSON array of steps and exits after the last one. The test window uses ordinary stacking. The player ignores physical keyboard, mouse, focus and visibility changes during the run. It simulates cursor capture without hiding or locking the system pointer. If the graphics backend reports a fully covered window, scripted frames and captures continue into a texture at the same size. Interactive play still pauses when hidden. On macOS the run also holds a process activity, so App Nap cannot slow it. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
+`--script FILE` takes a JSON array of steps and exits after the last one. It ends at once with the reason if the build's scene does not open. `errors` in an inspection names everything that is missing in the picture. The test window uses ordinary stacking. The player ignores physical keyboard, mouse, focus and visibility changes during the run. It simulates cursor capture without hiding or locking the system pointer. If the graphics backend reports a fully covered window, scripted frames and captures continue into a texture at the same size. Interactive play still pauses when hidden. On macOS the run also holds a process activity, so App Nap cannot slow it. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
 
 | Step | Effect |
 | --- | --- |
