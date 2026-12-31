@@ -127,6 +127,19 @@ run_venom_lint_ro() {
   return "$rc"
 }
 
+# Builds the players that the tests listed in $1 need, if they are missing or outdated. scripts/player_tests.txt names
+# those tests. Without one of them this is a single awk over the list: no Python, no digest and no compiler.
+ready_players() {
+  needs=$(awk -F '\t' '
+    NR == FNR { if ($0 !~ /^#/ && NF == 2) kinds[$2] = kinds[$2] " " $1; next }
+    { sub(/ \(depth [0-9]+, [A-Za-z]+\)$/, ""); if ($0 in kinds) want = want kinds[$0] }
+    END { if (want ~ /native/) print "native"; if (want ~ /web/) print "web" }
+  ' "$ROOT/scripts/player_tests.txt" "$1") || return 1
+  [ -n "$needs" ] || return 0
+  # shellcheck disable=SC2086
+  python3 -B "$ROOT/scripts/ready_players.py" $needs
+}
+
 require_venom() {
   if [ ! -x "$VENOM_BIN" ]; then
     echo "error: Venom compiler not found at VENOM_BIN=$VENOM_BIN" >&2
@@ -361,7 +374,14 @@ run_changed() {
         # A time for a test that is not among them is refused.
         slow="pe.every recipe gives the document that it always gave"
         if grep -qF "$slow" "$list_out"; then set -- --timeout="$slow=400" "$@"; fi
+        players_rc=0
+        ready_players "$list_out" || players_rc=$?
         run_venom_slot test test "--$test_mode" --all-reaching --timeout=300 "$@"
+        # The other tests ran all the same, but without its players the check has not passed.
+        if [ "$players_rc" -ne 0 ]; then
+          echo "error: a player could not be built, see above" >&2
+          exit "$players_rc"
+        fi
       elif [ "$list_rc" -eq 2 ] && grep -q '^refused .*: no matching tests$' "$list_out" && ! grep -q 'unknown test target' "$list_out"; then
         if grep -q '^refused --skip-tag ' "$list_out"; then
           echo "==> [changed] 0 non-soak/gpu-bench Venom tests reached (only tagged soak/gpu-bench tests matched; re-run with --all-tags to include them)"
