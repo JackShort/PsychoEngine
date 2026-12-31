@@ -25,7 +25,7 @@ For existing work use `pe session.list` and attach. Connect the `psychoengine` M
 
 Use `pe guide start` and `pe guide scripts` for pure-Venom scripting (`pe run *.venom` + `--fuel`), `pe guide gameplay` to add mechanics, `pe guide terrain` for Partitioned 3D Mesh Terrain (GPU erosion, caves/arches/overhangs, pads, switchback roads, rivers, 3D PCG coupling & topo maps), `pe guide materials` for custom programmable materials, WPO vertex displacement and texture baking, `pe guide ui` for JSX and portable styles, `pe guide audio` for procedural and spatial audio, `pe guide animation` for graphs/IK/FBIK/ragdolls, `pe guide navigation` for navmesh/crowds, `pe guide npc` for perception/policies, `pe guide model` to make your own 3D models, `pe guide diagnostics` for live F1 and offline GPU inspection, or `pe guide plugins` to inspect the compiled Venom plugins (`plugins/*`) and pure-Venom kits (`packages/pe-kits/`, `kits/*`). Before acquiring Fab assets, inspect the listing, present its terms and obtain the user’s agreement for the project. Preserve license records through export.
 
-**Architecture rule:** Psychoscript is retired. Keep authoritative gameplay (physics, AI, navigation, audio cues, inventory, UI state) inside confined pure-Venom `@deterministic` modules (`caps: []`, `--fuel`-metered) installed with `script.set` / compiled via `pe-script`, not external browser JS over `embed.mjs`.
+**Architecture rule:** Keep authoritative gameplay (physics, AI, navigation, audio cues, inventory, UI state) inside confined pure-Venom `@deterministic` modules (`caps: []`, `--fuel`-metered) installed with `script.set` / compiled via `pe-script`, not external browser JS over `embed.mjs`.
 
 ### Built-in capabilities (use before rolling custom code)
 

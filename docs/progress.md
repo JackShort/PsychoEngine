@@ -4,36 +4,51 @@ A save is the list of what the player did, so it belongs to one version of a gam
 
 ## Read and store it
 
-The document arrives as `f.progress` on one tick. Join it with the state, and return what to keep as `progress`.
+The document arrives as `f.progress` on one tick. Join it with the state, and store what to keep with `f.set_progress`. The example uses the [saves kit](saves.md) to read the sections.
 
-```js
-const saves=useLibrary("saves.slots")
-const contract={purse:{version:1}}
-function step(f){
-  const s=f.state
-  let keep=false
-  if(f.progress){
-    const known=saves.progress(f.progress,contract).sections
-    s.coins=Math.max(s.coins,known.purse?.data.coins??0)
-    keep=true
-  }
-  if(tookCoin(f)){s.coins++;keep=true}
-  return {state:s,...(keep&&{progress:{sections:{purse:{version:1,data:{coins:s.coins}}}}})}
+```venom
+@derive(std.Json)
+pub struct State { pub coins: u32 = 0u32 }
+
+@derive(std.Json)
+struct Purse { coins: u32 = 0u32 }
+@derive(std.Json)
+struct Kept { sections: std.Map<str, saves_slots.Section> }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let keep = f.pressed("coin")
+    if keep { s.coins += 1u32 }
+    if f.progress<std.json.Value>() is .Some(stored) {
+        let contract = std.Map.new<str, saves_slots.SectionContract>()
+        let _ = contract.insert("purse", saves_slots.SectionContract { version: .Some(1u64) })
+        let known = saves_slots.progress(stored, contract)
+        if (try known.sections.get("purse")).ok() is .Some(part) {
+            if (try std.json.decode<Purse>(std.json.encode(part.data))).ok() is .Some(purse) { s.coins = std.num.max(s.coins, purse.coins) }
+        }
+        keep = true
+    }
+    if keep {
+        let data = std.json.object()
+        data.push("coins", std.json.Value.from_u64(s.coins.to_u64()))
+        let sections = std.Map.new<str, saves_slots.Section>()
+        let _ = sections.insert("purse", saves_slots.Section { version: 1u64, data: data.finish() })
+        f.set_progress(Kept { sections })
+    }
 }
 ```
 
 `f.progress` is there on the first tick of a run if something was stored, and absent if nothing was. It also comes later, with `resumed:true`:
 
 - **After a save was opened.** The save may be older than what the player has earned since. Without the join, the old numbers would be stored over the new ones.
-- **When another window of the same game stored something newer.** Nothing that this run returns is stored until its game has seen that document.
+- **When another window of the same game stored something newer.** Nothing that this run gives to `f.set_progress` is stored until its game has seen that document.
 
-So handle `f.progress` on any tick, join both sides, and return the result. How to join is up to the game: the larger number, both lists of unlocked levels, the better time.
+So handle `f.progress` on any tick, join both sides, and store the result. How to join is up to the game: the larger number, both lists of unlocked levels, the better time.
 
-Return `progress` when something changed. Returning it on every tick works too: an equal answer is not passed on, and the store writes at most once a second, and when the player leaves the run or the page.
+Call `f.set_progress` when something changed. Calling it on every tick works too: an equal document is not passed on, and the store writes at most once a second, and when the player leaves the run or the page.
 
 ## Sections and updates
 
-Each section has a `version` of its own and an object as `data`. When the form of the data changes, raise the version and say in the contract how to get there. `saves.progress(document,contract)` from the [saves kit](saves.md) applies the same [migrations](saves.md#versions-and-migration) as a save slot and answers `{ok,sections,migrated,refused}`. A section that can't be read is named in `refused` with its reason, and the others still come through.
+Each section has a `version` of its own and an object as `data`. When the form of the data changes, raise the version and say in the contract how to get there. `saves_slots.progress(document, contract)` from the [saves kit](saves.md) applies the same [migrations](saves.md#versions-and-migration) as a save slot and answers `{ok,sections,migrated,refused}`. A section that can't be read is named in `refused` with its reason, and the others still come through.
 
 | Case | What the store does |
 | --- | --- |
@@ -68,4 +83,4 @@ An engine from before this feature refuses a recording with a document in it. It
 
 ## In tests
 
-Hand a document in with any run: `{"progress":{"format":1,"serial":1,"sections":{...}}}` as the `input` of a command. In Rust, `Run::offer_progress` does this on the next live tick and `Run::take_progress` gives what the game returned. `tests/fixtures/progress.json` lists what the store does, and both players run it.
+Hand a document in with any run: `{"progress":{"format":1,"serial":1,"sections":{...}}}` as the `input` of a command. In the engine, `Run.offer_progress` does this on the next live tick and `Run.take_progress` gives what the game stored. `tests/fixtures/progress.json` lists what the store does, and both players run it.

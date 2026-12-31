@@ -3,6 +3,7 @@
 A program runs with script.run on a project of its own, on the stage of cinema-arch.venom or in a copy of an example game.
 One that builds something must change the project, and its game must then play for a second without an error. A new file
 under examples/programs or plugins/*/examples runs on a blank project, so it only needs a row here if it wants input.
+The programs and scripts that the engine prints in its guides and descriptions run too, under the name printed.
 Run with scripts/with-env after scripts/build.sh. Names after the options choose single programs.
 """
 import argparse
@@ -101,6 +102,48 @@ class Stage:
         run = self.client("run.start", revision=self.head(), requestKey=f"play-{self.runs}")["run"]
         end = self.client("run.step", run=run, expectedTick=0, ticks=ticks, requestKey=f"step-{self.runs}")
         assert end["error"] is None and (end["tick"] == ticks or end["ended"]), (end["tick"], end["error"])
+
+
+def between(text, start, end):
+    """The part of a guide from `start` up to `end`."""
+    at = text.index(start)
+    return text[at:text.index(end, at)]
+
+
+def check_printed(stage):
+    """The engine shows these to an agent, which copies them."""
+    ask = stage.client
+    answer, changed = stage.run(ask("sdk.types", part="authoring")["declarations"], {})
+    assert changed and "box" in [row["id"] for row in answer["actors"]], answer
+    for source in (ask("describe", name="script.run")["examples"][0]["source"],
+                   re.search(r"```venom\n(.*?)```", ask("guide", topic="scripts")["guide"], re.S)[1]):
+        answer, changed = stage.run(source, {})
+        assert [row["id"] for row in answer["rows"]] == ["box"] and not changed, answer
+
+    seat = ask("describe", name="model.build")["examples"][0]
+    built = ask("model.build", base=stage.head(), id=seat["id"], source=seat["source"], views=[], dryRun=True)
+    assert built["partCount"] == 2 and built["report"]["ok"], built
+    fire = ask("describe", name="fluid.build")["examples"][0]
+    assert ask("fluid.build", base=stage.head(), id=fire["id"], source=fire["source"], dryRun=True)["dryRun"]
+
+    controls = ask("describe", name="gameplay.controls")
+    travel = between(ask("guide", topic="levels")["guide"], "@derive(std.Json)\nstruct Ref", "\n\nSending")
+    scripts = [
+        between(ask("guide", topic="gameplay")["guide"], "@derive(std.Json)\npub struct State", "\n\nState keeps"),
+        "@derive(std.Json)\npub struct State { pub turns: f32 = 0.0f32, pub open: bool = false }\n"
+        "pub fn step(mut s: State, mut f: pe.Frame) {\n" + controls["script"] + "\n}\n",
+        "@derive(std.Json)\npub struct State { pub key: bool = false }\n" + travel,
+    ]
+    keys = [{"id": "use", "label": "Use", "key": "KeyE"}, *controls["example"]["value"]["actions"]]
+    for i, source in enumerate(scripts):
+        ask("scene.patch", base=stage.head(), requestKey=f"script-{i}", ops=[
+            {"op": "script.set", "id": "game", "source": source},
+            {"op": "game.set", "field": "play.controls", "value": {"move": False, "actions": keys}},
+            {"op": "game.set", "field": "play.state", "value": {}},
+            *([] if i else [{"op": "create", "id": "gate", "components": {"Visual": {"kind": "box"}, "Driver": {}}}]),
+        ])
+        stage.runs += 1
+        stage.plays()
 
 
 def name_of(path):
@@ -253,7 +296,9 @@ def run(engine, out, only):
         if name not in known:
             tried(name, lambda name=name: builds(name))
 
-    for name in sorted(only - {*found, "district"}):
+    tried("printed", lambda: check_printed(Stage(engine, folder("printed"))))
+
+    for name in sorted(only - {*found, "district", "printed"}):
         failed.append(name)
         print("FAILED", name, "no such program")
     print(f"{count} programs ran, {len(LEFT_OUT)} left out" if not only else f"{count} programs ran")
