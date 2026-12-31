@@ -9,7 +9,6 @@ Use the engine's built-in visual evidence tools to diagnose lighting, material, 
 | `runtime.open` (`editable: true`) / `pe play --edit` | Launches a local development browser with the interactive **F1** 60 fps live GPU buffer inspector, free-fly camera, 1-pixel GPU picker, entity isolation, X-ray overlays, and Sun cache readout (dev-only; never bundled in standalone exports). |
 | `runtime.edit` / `runtime.selection` | Programmatically toggles live-edit pause, free-fly camera, any of the 20 GPU buffer `viewMode` channels, spatial overlays, `xray`, `isolate`, GPU picking, and annotated selection captures. |
 | `runtime.graphics` | Reads or changes live graphics and display settings on a running game (quality tier, resolution, render scale, anti-aliasing, frame cap, shadows, AO, reflections, geometry LOD, surface detail, post-processing) in sync with the F1 **Graphics** drawer. |
-| `runtime.graphics` | Reads or changes live graphics and display settings on a running game (quality tier, resolution, render scale, anti-aliasing, frame cap, shadows, AO, reflections, geometry LOD, surface detail, post-processing) in sync with the F1 **Graphics** drawer. |
 | `view.diagnose` | Renders one committed tick in isolation and in context with lossless passes (`color`, `albedo`, `normals`, `material`, `direct`, `indirect`, `specular`, `shadow`, `fog`, `emission`, `depth`, `ids`, `cost`, `wireframe`) and overlays (`bounds`, `colliders`, `skeleton`, `joints`, `navigation`). Defaults to `backend: "auto"` on the warm native headless GPU worker directly from `revision` (no sealed `build` or Chromium required); pass `backend: "browser"` for browser parity. |
 | `terrain.inspect` | Audits authored Partitioned 3D Mesh Terrain (`pe-terrain`): pad flatness & flood margin, road max-grade compliance, river monotonicity, cave vertical headroom, 3D landmark sightlines, elevation profiles, slope histograms, and renders an annotated 2×2 composite or single-channel topographic PNG (`topo: true`, attached inline over MCP). |
 | `scene.audit` | Runs deterministic spatial & gameplay checks across an authored revision or live run: `floating`, `overlaps`, `clearance`, `sightlines`, `reachability`, and `terrain`. |
@@ -33,7 +32,6 @@ Launch a local development session with `pe play <project> --edit` or `runtime.o
 - **Entity isolation & X-ray overlays**: Press **I** (`isolate: true`) to isolate selected entities on the GPU without re-running the scene. Press **X** (`xray: true`) to draw overlays through opaque geometry, and toggle spatial overlays (`bounds`, `colliders`, `navigation`, `skeleton`, `joints`) from the bar or `runtime.edit({attachment, overlays, xray, isolate})`.
 - **Sun shadow cache inspector (`F1 → Sun cache`)**: Shows estimated GPU memory, cached cascade layer counts/names, reuse and eviction counters, and separate near/far GPU timings when timestamp queries are supported. Toggle **Show in play** to keep a compact HUD readout during gameplay, or switch between **Auto**, **Off**, and fixed MiB budgets.
 - **Live graphics drawer (`F1 → Graphics`)**: Adjusts quality tier, resolution, render scale, anti-aliasing, frame cap, shadows, AO, reflections, geometry LOD, surface detail, and post-processing toggles session-scoped in the running window, staying in sync with `runtime.graphics`.
-- **Live graphics drawer (`F1 → Graphics`)**: Adjusts quality tier, resolution, render scale, anti-aliasing, frame cap, shadows, AO, reflections, geometry LOD, surface detail, and post-processing toggles session-scoped in the running window, staying in sync with `runtime.graphics`.
 - **Activity Feed & live revert (`H`)**: Opens revision diffs, `view.compare` visual diffs, and transactional one-click revert + `runtime.apply` live hot-swap (see `docs/live.md`).
 
 ## Comparing Against an External Reference Render
@@ -42,13 +40,8 @@ Launch a local development session with `pe play <project> --edit` or `runtime.o
 2. Capture the PsychoEngine frame at the matching camera lens, aspect, and tick (`render.capture` or `view.diagnose`).
 3. Call `view.compare` with `left` (capture artifact ID) and `reference` (project-relative PNG path):
 
-```js
-const diff = await call("view.compare", {
-  left: capture.image.id,
-  reference: "refs/shot-01.png",
-  threshold: 4
-})
-return { verdict: diff.verdict, difference: diff.difference, analysis: diff.analysis }
+```sh
+pe --session "$SID" view.compare --left "$IMAGE" --reference refs/shot-01.png --threshold 4
 ```
 
 ## Interpreting `analysis` Before Changing Anything

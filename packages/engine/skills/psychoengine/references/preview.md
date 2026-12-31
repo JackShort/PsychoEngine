@@ -4,24 +4,16 @@ Use a fresh key for a new observation. Identical retries can return the original
 
 ## Capture
 
-In a .psy authoring program, start with `const {scene,render}=studio()`. The initial revision is ctx.revision. Use scene.snapshot() for the current revision ID, await scene.update(ops) to commit and await scene.undo() to invert the last update. An explicit undo argument identifies the **edit to revert**. Earlier commits survive a later script error.
+Use scene.query to inspect a revision and scene.patch to commit an edit. To undo an edit, pass that edit to revision.revert. Later edits stay. Pass the same tick and lens to each capture for a direct comparison. The following shell examples use a session ID in $SID.
 
-```js
-const {scene, render} = studio()
-const bow = {eye:[12,1.98,11], target:[5,1.4,0], fov:38}
-const shot = await render.capture({camera:bow,tick:160,warmup:16})
-const sheet = await render.capture({
-    views:["camera","$game",bow,{eye:[0,24,18],target:[0,0,0]}],
-    tick:160, resolution:[640,360]
-})
-const clip = await render.capture({
-    camera:bow, tick:80, duration:2, fps:24, audio:true, format:"mp4"
-})
-await render.close()
-return {image:shot.image.id, sheet:sheet.image.id, video:clip.videoPath, audio:clip.audioPath}
+```sh
+pe --session "$SID" render.capture --camera '{"eye":[12,1.98,11],"target":[5,1.4,0],"fov":38}' --tick 160 --warmup 16 --key bow-1
+pe --session "$SID" render.capture --views '["camera","$game",{"eye":[12,1.98,11],"target":[5,1.4,0],"fov":38},{"eye":[0,24,18],"target":[0,0,0]}]' --tick 160 --resolution '[640,360]' --key sheet-1
+pe --session "$SID" render.capture --camera camera --tick 80 --duration 2 --fps 24 --audio true --format mp4 --key clip-1
+pe --session "$SID" render.close
 ```
 
-A camera ID uses its authored transform. $game uses the gameplay camera. Omit camera to use gameplay with an opening camera fallback. Use an inline lens for a temporary view, fov in degrees. Name additional cameras by creating entities with a Camera component. Captures start at the opening state or use a supplied recording. Ticks are absolute at 60 Hz. Clips sample the nearest tick for each frame. Verify digest and tick before comparing.
+A camera ID uses its authored transform. $game uses the gameplay camera. Omit camera to use gameplay with an opening camera fallback. Use an inline lens for a temporary view. The fov is vertical in degrees. To preserve the horizontal span of a 16:10 shot, set referenceAspect to 1.6. Narrower views widen up to 155 vertical degrees. Wider views stay unchanged. Name additional cameras by creating entities with a Camera component. Captures start at the opening state or use a supplied recording. Ticks are absolute at 60 Hz. Clips sample the nearest tick for each frame. Verify digest and tick before comparing.
 
 On the default native backend (`backend: "auto"` or `"native"`), omitting `build` stages `world.json`, compiled `orders.venom`, and cooked assets directly from the revision without bundling `player_bg.wasm` or Brotli archives. Subsequent captures reuse the warm `psychoengine-player` GPU worker (keeping `wgpu::Device` and compiled shader pipelines resident) and hot-reload only the changed tier—scripts/lighting, materials, visual models, or full level commit—in place. When `build` is explicitly pinned or `backend: "browser"` is selected, the host seals/loads the web build instead. Check `backend`, `warm`, `loaded`, `reloaded`, `build`, and `elapsedMs`. The worker expires after three idle minutes; `render.close` releases it early and stops a capture in progress. A capture can start in any level and cross into another.
 
@@ -33,7 +25,7 @@ For a long still or clip set `background:true`. The call seals the build and ret
 
 ```sh
 pe --session "$SID" render.capture --camera '$game' --duration 22 --audio true --format mp4 --resolution '[992,558]' --background true --key long-1
-pe --session "$SID" job.status --job "$JOB"
+pe --session "$SID" job.status "$JOB"
 ```
 
 For a picture with exact light, soft shadows, reflections of everything and real refraction, add `pathTrace:true` or its settings to a still. It is slow and never what players see. Read `pathTrace[0].notTraced` in the result before you trust it: it names what the picture leaves out. The first picture of a project compiles its shader, 10 to 30 seconds. `film.*` and `runtime.capture` take the same setting. It needs the native authoring player: run `./scripts/native.sh` once. See `docs/path-tracer.md`.
@@ -42,7 +34,7 @@ For a picture with exact light, soft shadows, reflections of everything and real
 pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[1280,720]' --path-trace '{"samples":256,"denoise":true}' --key traced-1
 ```
 
-Use `await render.compare(before,after)` for equal-size images. A fail verdict reports visible differences, which may be intended. Check `conditionsMatch`, `mismatches` and `difference.changed`. CLI preview paths point to project-local evidence (`previews`, `videoPath`, `audioPath`). MCP includes up to four recent JPEG thumbnails for image-only models plus `resource_link` references (`video/mp4`, `video/webm`, `audio/wav`) on MCP 2025-06-18+ so native video/audio models can consume clips directly. Use `artifact.read` for original bytes. Direct CLI examples follow.
+Use `view.compare` for equal-size images. A fail verdict reports visible differences, which may be intended. Check `conditionsMatch`, `mismatches` and `difference.changed`. CLI preview paths point to project-local evidence (`previews`, `videoPath`, `audioPath`). MCP includes up to four recent JPEG thumbnails for image-only models plus `resource_link` references (`video/mp4`, `video/webm`, `audio/wav`) on MCP 2025-06-18+ so native video/audio models can consume clips directly. Use `artifact.read` for original bytes. Direct CLI examples follow.
 
 ```sh
 pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key preview-1
@@ -56,34 +48,39 @@ pe --session "$SID" render.capture --camera camera --tick 80 --duration 2 --fps 
 | script.run | 10,000,000 / 64 / 190,000 | 20,000,000 / 128 / 190,000 |
 | script.submit | 100,000,000 / 128 / 600,000 | 500,000,000 / 512 / 1,800,000 |
 
-Use --max-steps, --heap-mib (or JSON heapMiB) and --timeout-ms. Script execution uses thread CPU time. The host also checks elapsed time before each call. An in-flight host call has its own deadline. Keep source within 128 KiB, each call under 1 MiB, total host results within 8 MiB and at most 128 calls. Inspect usage and subtract hostLines from error line numbers. Gameplay limits are independent.
+Use --max-steps, --heap-mib (or JSON heapMiB) and --timeout-ms. Script execution uses thread CPU time. The host also checks elapsed time before each call. An in-flight host call has its own deadline. A script may be 4 MiB long, make 4,096 calls and continue 16 times. The results of its calls count toward the heap. Inspect usage. Gameplay limits are independent.
 
 ```sh
-pe --session "$SID" script.submit ship.psy --max-steps 150000000 --key ship-1
-pe --session "$SID" job.status --job "$JOB"
-pe --session "$SID" job.wait --job "$JOB" --timeout-ms 120000
+pe --session "$SID" script.submit ship.venom --max-steps 150000000 --key ship-1
+pe --session "$SID" job.status "$JOB"
+pe --session "$SID" job.wait "$JOB" --timeout-ms 120000
 ```
 
-Use `await checkpoint(25,{next:4})` in submitted scripts. Store a small JSON cursor within 64 KiB. Poll progress.checkpoint, then read result.result and result.previews on success. Repeat job.wait if still running. To cancel use `job.cancel "$JOB" --key stop-1`. Cancellation withdraws the lease. Work already running may finish, but the worker checks its lease at host calls and before publishing. Resume from progress.checkpoint or error.lastProgress.checkpoint by passing the cursor as input to a new submission and reading ctx.input. Verify any previously committed edits first. Checkpoints store only the JSON data you supply.
+A script cannot wait for a call. It returns a list of calls, and the engine makes them in order. A later call can use an earlier result: `$last` is the one before it, `$calls.0` the first, and a path such as `$last.rows.0.id` reads a part. This script finds the first camera and takes a picture through it.
+
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[{"op":"scene.query","args":{"component":"Camera"}},{"op":"render.capture","args":{"camera":"$last.rows.0.id","tick":"$input.tick"}}],"return":{"camera":"$calls.0.rows.0.id","image":"$last.image.id"}}"#)
+}
+```
+
+To compute something from the results, return `"continue":true` with the calls. The engine then runs the script again, with `lastResults` in its input: a list of `{index,step,op,ok,result}`. The fields of `nextInput` come along if you return that too.
+
+In a submitted script the call `{"op":"script.checkpoint","args":{"percent":25,"data":{"next":4}}}` saves a small JSON cursor of at most 64 KiB. Poll job.status for progress.checkpoint, then read result.result and result.previews on success. Repeat job.wait if the script is still running. Use `job.cancel "$JOB" --key stop-1` to cancel. Work already running may finish, but the worker looks for the cancellation before each call. To resume, submit again and pass the cursor as input. A script that fails or runs out of its budget leaves the project as it was.
 
 ## Inspect a synchronized frame
 
-Use `passes` for diagnostic capture. Without that option the regular preview, sheet and clip workflow is unchanged. Run this as a `script.run` body in a session with read and execute access.
+Use `passes` for diagnostic capture. Without that option the regular preview, sheet and clip workflow is unchanged. Run these commands in a session with read and execute access.
 
-```js
-const {render} = studio()
-const frame = await render.capture({
-  tick: 360, resolution: [960, 540],
-  passes: ["beauty","depth","normals","albedo","objectIds","direct","indirect","shadows"],
-  previewStops: {indirect: 4}
-})
-const pixel = await frame.inspectPixel(480, 270)
-const region = await frame.inspectRegion({x: 450, y: 240, width: 60, height: 60})
-const files = await frame.export("./diagnostics")
-return {capture: frame.data, pixel, region, files}
+```sh
+pe --session "$SID" render.capture --tick 360 --resolution '[960,540]' --passes '["beauty","depth","normals","albedo","objectIds","direct","indirect","shadows"]' --preview-stops '{"indirect":4}' --key layers-1
+pe --session "$SID" render.export --manifest "$MANIFEST" --path diagnostics --key export-layers-1
+pe --session "$SID" view.buffer --artifact "$BUFFER" --points '[[480,270]]'
+pe --session "$SID" view.buffer --artifact "$BUFFER" --region '[450,240,60,60]'
 ```
 
-Use `passes:"all"` for the complete renderer set, including cost, velocity, wireframe and `skin`, which shows how thin skin is and how much of its scattering the screen pass takes. Each request pins one build, camera and replay. Supply `build` and either `recording` or `run` to reproduce inputs. Set `camera.alpha` for sub-tick interpolation. A camera override is an object, not a camera ID. For frame comparison call `await frame.compare(previousFrame, "beauty", {threshold:2})` and inspect both differences and mismatched conditions. Return `frame.data` for JSON without methods.
+Use `passes:"all"` for the complete renderer set, including cost, velocity, wireframe and `skin`, which shows how thin skin is and how much of its scattering the screen pass takes. Each request pins one build, camera and replay. Supply `build` and either `recording` or `run` to reproduce inputs. Set `camera.alpha` for sub-tick interpolation. A camera override is an object, not a camera ID. To compare two frames, give the evidence IDs of their pictures to `view.compare` as `left` and `right`, and check that both have the same tick, camera and build.
 
 `previews` lists the PNG files with the beauty picture first, and `paths` gives the file of each pass by name. `captures` holds their evidence IDs. Read the raw `buffers` handles with `view.buffer`. Top-left pixel coordinates are zero based. Object IDs, material IDs and depths share the sight buffer. Geometry samples refer to the front surface. Particles and postprocessing can affect the displayed beauty image independently. The 128 MiB readback limit applies to all requested channels together. Reduce resolution or request fewer passes if necessary. Optional `previewStops` adjusts only the PNG displays of selected direct, indirect, specular, localRadiance, bounce, emission and fog channels by up to 12 stops in either direction.
 
@@ -105,6 +102,6 @@ With `pathTrace` a still gives the same passes from the path tracer. `direct`, `
 
 CLI and MCP use `render.capture` and `render.export` with a session and unique request keys. Export takes the returned `manifest` ID and a fresh single folder name. It writes PNGs, zlib-compressed numeric buffers and frame.json with channel layouts and checksums under the project's private .engine/captures directory.
 
-For a running instance use `render.capture({source:"live",attachment:ctx.input.attachment,passes:"all",hdrPoints:[[0.5,0.5]]})`. This captures the next presented image, frame stamp, camera and requested normalized HDR samples on the attached instance. Replay-only channels appear in `unavailable`. Live capture never starts a replay, changes the camera or pauses gameplay.
+For a running instance use `render.capture({source:"live",attachment:"<attachment ID>",passes:"all",hdrPoints:[[0.5,0.5]]})`. This captures the next presented image, frame stamp, camera and requested normalized HDR samples on the attached instance. Replay-only channels appear in `unavailable`. Live capture never starts a replay, changes the camera or pauses gameplay.
 
 To capture a synchronized live video + audio clip from a running development game (for motion, gameplay feel, VFX, UI transitions and live Web Audio inspection), pass `frames` (`2..300`), `durationMs` (`100..10000`) or `duration` (`0.1..10` s) with optional `fps` (`1..60`, default 24), `audio: true`, `buses` (default `["master"]`) and `format: "mp4" | "webm"` to either `runtime.capture` or `render.capture({source:"live", attachment, ...})`. If the game's `AudioContext` is not active yet (for example before a user gesture unlocks playback), the video still captures cleanly and reports `hasAudio: false` with the exact reason in `audioUnavailable`.
