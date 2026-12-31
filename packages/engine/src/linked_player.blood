@@ -1,0 +1,162 @@
+/// The player of a game with code in packages of its own.
+///
+/// The stock players hold no such code, so each of these games has players that `scripts/wasm.sh` and
+/// `scripts/native.sh` link it into. An export looks for one that fits the packages and this engine, and
+/// builds it when there is none. It lies in a folder of the game, so the stock players stay as they are.
+namespace engine
+
+pub enum LinkedKind { Web, Desktop }
+
+/// What an export of a game in packages needs to know about its player
+struct LinkedPlayer {
+    kind: LinkedKind
+    /// The rules script that names the packages as they are now
+    binding: str
+    /// The folder with a player that fits, or the one that a build goes to
+    folder: str
+    /// Whether that player is there
+    ready: bool
+    /// What `PE_LINK_GAME` has to name for a build. Nothing if the packages were not found.
+    packages: Option<str>
+}
+
+priv fn LinkedKind.sources(kind: LinkedKind) -> str {
+    match kind { .Web => world.web_player_sources(), .Desktop => world.player_sources() }
+}
+
+priv fn LinkedKind.prefix(kind: LinkedKind) -> str {
+    match kind { .Web => world.WEB_PLAYER_SOURCES_PREFIX.clone(), .Desktop => world.PLAYER_SOURCES_PREFIX.clone() }
+}
+
+priv fn LinkedKind.program(kind: LinkedKind) -> str {
+    match kind { .Web => "player_bg.wasm", .Desktop => DesktopTarget.host().player_filename() }
+}
+
+priv fn LinkedKind.label(kind: LinkedKind) -> str { match kind { .Web => "browser", .Desktop => "desktop" } }
+
+priv fn web_ending() -> str needs { std.sys.Env } { if web_threads_enabled() { "-threaded" } else { "" } }
+
+/// The player of `p`, or nothing if a stock player runs it. A player that the person at the computer chose is
+/// not replaced: `PE_WEB_CLIENT` and `ENGINE_NATIVE_PLAYER` name one.
+fn linked_player(kind: LinkedKind, home: str, project_dir: str, p: Project, sources: Option<str> = .None) -> Result<Option<LinkedPlayer>, EngineFault>
+needs { std.sys.Env, std.sys.Fs } {
+    let .Some(old) = linked_binding(p.game.rules, p.scripts)? else { return .Ok(.None) }
+    let own = sources ?? kind.sources()
+    let (stock, folder) = match kind {
+        .Web => ("${home}/target/client${web_ending()}", "${home}/target/games/${p.game.id}/client${web_ending()}")
+        .Desktop => (DesktopTarget.host().player_folder(home), "${home}/target/games/${p.game.id}/native")
+    }
+    let chosen = match kind {
+        .Web => web_client_dir(home)? != stock
+        .Desktop => match std.sys.Env.var("ENGINE_NATIVE_PLAYER") { .Some(v) => !v.trim().is_empty(), .None => false }
+    }
+    if chosen { return .Ok(.None) }
+    let place = pe_script.ProgramPlace {
+        root: project_dir.clone(), named: pe_script.named_packages(std.sys.Env.var("PE_LINK_GAME")), stored: true
+    }
+    let link: Option<pe_script.DevLink> = match place.link(PlayedProject.of_playable(p).reading.project) {
+        // The scripts of the project are no packages. The rules name one that is not here.
+        .Ok(.Some(l)) if l.origin == .ScriptsAuto => .None
+        .Ok(l) => move l
+        .Err(why) => return .Err(EngineFault.new("invalid_project", why))
+    }
+    let binding = match link { .Some(l) => l.script().trim(), .None => old }
+    let packages: Option<str> = match link {
+        .Some(l) => match l.path_to_name() { .Some(path) => .Some(path), .None => place.named.clone() }
+        .None => .None
+    }
+    for candidate in [folder.clone(), stock] {
+        if kind.fits(candidate, binding, own) {
+            return .Ok(.Some(LinkedPlayer { kind: kind.clone(), binding, folder: candidate.clone(), ready: true, packages }))
+        }
+    }
+    .Ok(.Some(LinkedPlayer { kind: kind.clone(), binding, folder, ready: false, packages }))
+}
+
+/// Whether the player in this folder has this game and was built from the sources of this engine
+priv fn LinkedKind.fits(kind: LinkedKind, folder: str, binding: str, own: str) -> bool needs { std.sys.Fs } {
+    let program = std.sys.Fs.read("${folder}/${kind.program()}") catch { _ => return false }
+    find_bytes_substr(program.view_of(), binding, 0u64) is .Some(_)
+        && (own.is_empty() || world.player_sources_in(program.view_of(), kind.prefix()) == .Some(own.clone()))
+}
+
+/// Whether an export of `p` begins with the build of its player, which takes minutes. For whoever shows progress.
+pub fn builds_linked_player(kind: LinkedKind, engine_home: Option<str>, project_dir: str, p: Project) -> bool
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match linked_player(kind, discover_engine_home(engine_home), project_dir, p) { .Ok(.Some(l)) => !l.ready, _ => false }
+}
+
+/// `p` with the rules script that names its packages as they are now, or nothing if it has it already. The
+/// folder of the project keeps the old one, which says no more than which package to look for.
+fn LinkedPlayer.renewed(l: LinkedPlayer, p: Project) -> Result<Option<Project>, EngineFault> {
+    if p.scripts.get_cloned(p.game.rules) is .Some(old) && old.trim() == l.binding { return .Ok(.None) }
+    let next = p.clone_project()
+    next.put_record("scripts/${p.game.rules}.venom", .Some("${l.binding}\n"))?
+    .Ok(.Some(move next))
+}
+
+/// The folder of the player. Builds it if it is not there.
+fn LinkedPlayer.open(l: LinkedPlayer, home: str, p: Project, sources: Option<str> = .None) -> Result<str, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if l.ready { return .Ok(l.folder.clone()) }
+    let own = sources ?? l.kind.sources()
+    let which = l.kind.label()
+    let .Some(packages) = l.packages else {
+        return .Err(EngineFault.new("invalid_project", "The rules of '${p.game.id}' are in packages that are not here. Put their link.json into the folder of the project, or name it with PE_LINK_GAME=<link.json>"))
+    }
+    let script = match l.kind { .Web => "wasm.sh", .Desktop => "native.sh" }
+    if !is_regular_file("${home}/scripts/${script}") {
+        return .Err(EngineFault.new("missing_player", "'${p.game.id}' has code in packages, and its ${which} player is built from the sources of PsychoEngine. Export it from a checkout of them"))
+    }
+    if !own.is_empty() && !l.kind.sources_unchanged(home, own) {
+        return .Err(EngineFault.new(OUTDATED_PLAYER, "The sources of the ${which} player changed after this engine was built. Build the engine again with ./scripts/build.sh, then export '${p.game.id}'"))
+    }
+    let linked = std.sys.Fs.resolve(packages) catch { _ => return .Err(EngineFault.new("io_error", "cannot open '${packages}'")) }
+    // wasm.sh adds the ending for threads itself
+    let out = match l.kind { .Web => l.folder[0u64..(l.folder.len() - web_ending().len())].clone(), .Desktop => l.folder.clone() }
+    let started = match l.kind {
+        .Web => "PE_CLIENT_OUT=\"$$2\" exec sh scripts/wasm.sh release"
+        .Desktop => "PE_NATIVE_OPT=3 PE_PLAYER_OUT=\"$$2\" exec sh scripts/native.sh --game-only"
+    }
+    let cmd = std.sys.command("sh")
+    // The shell sets the two values, so this is the same on every system
+    for word in ["-c", "PE_LINK_GAME=\"$$1\" ${started}", script, linked, out] { std.sys.arg(mut cmd, word) }
+    std.sys.in_dir(mut cmd, home)
+    let done = std.sys.Process.run_status(cmd) catch {
+        e => return .Err(EngineFault.new("missing_player", "the build of the ${which} player did not start: ${e.kind.message()}"))
+    }
+    if !(done.status is std.sys.Exit.Code { code: 0u8 }) {
+        return .Err(EngineFault.new("compile_failed", "The ${which} player of '${p.game.id}' does not build:\n${last_lines(done.stderr, 60u64)}"))
+    }
+    if !l.kind.fits(l.folder, l.binding, own) {
+        return .Err(EngineFault.new("invalid_player", "The ${which} player in '${l.folder}' was built, but it does not hold '${p.game.id}' as its packages are now. If they changed during the build, export again"))
+    }
+    .Ok(l.folder.clone())
+}
+
+/// The program that a desktop export of `p` takes, and `p` with its packages as they are now if it names older
+/// ones. Nothing for a game that the stock player runs.
+fn linked_desktop_player(home: str, project_dir: str, p: Project, target: Option<DesktopTarget>) -> Result<Option<(str, Option<Project>)>, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(linked) = linked_player(.Desktop, home, project_dir, p)? else { return .Ok(.None) }
+    if target is .Some(t) && t != DesktopTarget.host() {
+        return .Err(EngineFault.new("unsupported_target", "'${p.game.id}' has code in packages. Export it for ${t.label()} on that system"))
+    }
+    let folder = linked.open(home, p)?
+    .Ok(.Some(("${folder}/${DesktopTarget.host().player_filename()}", linked.renewed(p)?)))
+}
+
+/// Whether a player built now would belong to this engine. Asked before the minutes of a build are spent.
+priv fn LinkedKind.sources_unchanged(kind: LinkedKind, home: str, own: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    for word in ["-B", "scripts/player_sources.py"] { std.sys.arg(mut cmd, word) }
+    std.sys.in_dir(mut cmd, home)
+    let said = std.sys.Process.run_status(cmd) catch { _ => return true }
+    !(said.status is std.sys.Exit.Code { code: 0u8 }) || said.stdout.contains(own)
+}
+
+priv fn last_lines(text: str, most: u64) -> str {
+    let lines = text.trim().split("\n")
+    let from = if lines.len() > most { lines.len() - most } else { 0u64 }
+    std.text.join(lines[from..lines.len()].to_vec(), "\n")
+}

@@ -80,6 +80,8 @@ The page itself, its modules, styles, fonts and pictures cannot be split, becaus
 
 Use the directory containing the player's `manifest.json`. The hosted check requires matching manifests, the HTML entry, declared originals and every declared Brotli stream. For `brotli.only` entries it requires only the stream and rejects an extra original or gzip copy. It verifies the decoded content and checks any remaining gzip sidecars. The report counts physical files and omitted gzip copies separately. Limits apply to the physical player files on disk. Check unrelated host assets, URL versioning and HTTP headers in the site's own build. Use the strict verifier for complete exports, collections and local serving.
 
+Every file can be right and the game can still stop before its first picture. `./pe verify --play ./game/dist/site` checks the files, opens the export in a browser without a window, presses start and lets the game run for five seconds. It fails if the page reports an error, asks another server for something or the simulation stands still, and it says how long the first picture took. How fast the game runs decides nothing, use `profile.measure` for that. `--seconds 20` lets it run longer, `--start ID` names another start button than `begin`, and `--pictures DIR` keeps a picture of the menu and one of the running game.
+
 See the [browser embedding SDK](embed.md) to mount the player inside a host page. To ship the same build as a desktop program instead, see the [native player](native-player.md).
 
 ## A loading page of your own

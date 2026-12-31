@@ -1,0 +1,62 @@
+/// Whether a finished export starts and runs: `pe verify --play`.
+///
+/// The files of an export can all be right while the game stops before its first picture. So the folder is
+/// opened in a browser without a window, its start button is pressed and the game runs for some seconds.
+namespace engine
+
+pub struct ExportPlay {
+    /// The exported folder
+    pub folder: str
+    pub seconds: u64 = 5u64
+    /// The node of the interface that starts the game. Nothing for the one that the game names, or `begin`.
+    pub start: Option<str> = .None
+    /// Where pictures of the menu and of the running game go. Nothing for none.
+    pub pictures: Option<str> = .None
+}
+
+/// What came of it, as JSON, and whether the game ran without an error.
+pub fn ExportPlay.run(play: ExportPlay, engine_home: str) -> Result<(str, bool), EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if play.seconds < 3u64 || play.seconds > 600u64 { return .Err(EngineFault.new("invalid_request", "choose 3 to 600 seconds")) }
+    let folder = std.sys.Fs.resolve(play.folder) catch { _ => return .Err(EngineFault.new("verify_failed", "cannot open '${play.folder}'")) }
+    let manifest = std.sys.Fs.read_text("${folder}/manifest.json") catch { _ => return .Err(EngineFault.new("verify_failed", "missing manifest.json in '${folder}'")) }
+    let build = j_req_str(parse_json_obj(manifest)?, "build")?
+    let home = std.sys.Fs.resolve(engine_home) catch { _ => engine_home.clone() }
+
+    let start = match play.start { .Some(id) => ",\"start\":${std.json.encode<str>(check_id(id)?)}", .None => "" }
+    let input = parse_json_obj("{\"operation\":\"export.play\",\"args\":{\"build\":${std.json.encode<str>(build)},\"seconds\":${play.seconds},\"width\":1280,\"height\":720${start}}}")?
+    let work = work_folder(.None, "play")
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let report = run_browser_harness(home, folder, "", work, input)?
+
+    let runs = j_opt_str(report, "verdict") == .Some("pass")
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"path\":"); jb.push_str(folder)
+    for key in ["build", "verdict", "reason", "failed", "errors", "external", "firstPlayableMs", "ticks", "framesPerSecond", "browser", "adapter"] {
+        if report.get_view(key) is .Some(v) { jb.push_raw(",\"${key}\":${std.json.encode<std.json.Value>(v.to_owned())}") }
+    }
+    if play.pictures is .Some(place) {
+        jb.push_raw(",\"pictures\":[")
+        let said = keep_pictures(report, work, place)?
+        for i in 0u64..said.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(said[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(125u8)
+    .Ok((jb.into_str(), runs))
+}
+
+priv fn keep_pictures(report: std.json.Value, work: str, place: str) -> Result<Vec<str>, EngineFault> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(place) catch { _ => return .Err(EngineFault.new("io_error", "cannot make '${place}'")) }
+    let kept: Vec<str> = []
+    let .Some(.List { items }) = report.get_view("captures") else { return .Ok(kept) }
+    for i in 0u64..items.len() {
+        let .Some(file) = j_opt_str(items[i], "file") else { continue }
+        let bytes = std.sys.Fs.read("${work}/${file}") catch { _ => continue }
+        std.sys.Fs.write("${place}/${file}", bytes) catch { _ => return .Err(EngineFault.new("io_error", "cannot write '${place}/${file}'")) }
+        kept.push("${place}/${file}")
+    }
+    .Ok(kept)
+}

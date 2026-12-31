@@ -189,7 +189,8 @@ export function startupTransfer(manifest,files,firstBytes){
   const wire=valid?Math.max(received+estimated,firstBytes):null
   return {wire,encoding,received,estimated,firstBytes,repeats,direct,estimates,records:files.length}
 }
-export async function profileRelease({page,report,url,manifest,args,transfer}){
+// `show(label)` takes a picture of the menu and of the running game. A picture holds the page up, so a measurement has none.
+export async function profileRelease({page,report,url,manifest,args,transfer,show}){
   const compact=report.profile==='compact', warm=!!args.warm
   const duration=Math.max(3,args.seconds??15)
   const link=compact?{mbps:10,rtt:80}:{mbps:20,rtt:50}
@@ -269,6 +270,7 @@ export async function profileRelease({page,report,url,manifest,args,transfer}){
      if(!(width>0&&height>0))throw Error('Empty player node '+id)
      return page.mouse.click(x+width/2,y+height/2)
   }
+  await show?.('menu')
   const beginInput=await timed(page)
   await click(startNode)
   await page.waitForFunction(()=>['game','playing','failure'].includes(document.body.dataset.phase),null,{timeout:6000})
@@ -299,6 +301,7 @@ export async function profileRelease({page,report,url,manifest,args,transfer}){
      return last?.[1]>=end+(compact?2150:1110)||['result','failure','paused'].includes(document.body.dataset.phase)
   },{end,compact},{timeout:5500}).catch(()=>{})
   const raw=await page.evaluate(()=>window.sampled)
+  await show?.('playing')
   if(!raw.frames.length||!raw.load)throw Error('No timing marks recorded')
   const frames=raw.frames.filter(r=>r[1]>accepted&&r[1]<end&&r[15]>0&&r[3]>0)
   if(!frames.length)throw Error('No active gameplay frames')

@@ -94,7 +94,7 @@ A player with another digest, or none, is not used for previews, films, light ba
 
 The web player has a digest of its own sources in the same way, and the engine that of both players. It is read from the file:
 
-- **Before a build.** `build.create`, `build.plan` and `export.web` refuse a player in `target/client` from other sources and name `./scripts/wasm.sh web`. With `PE_WEB_THREADS=1` they look at the player with threads and name its command.
+- **Before a build.** `build.create`, `build.plan` and `export.web` refuse a player in `target/client` from other sources and name `./scripts/wasm.sh web`. With `PE_WEB_THREADS=1` they look at the player with threads and name its command. A game in packages has a player of its own, which the export builds again by itself.
 - **Before a build is played or drawn.** A finished build keeps the player it was made with. Games in the browser, browser previews, browser routes, measurements and multiplayer rooms refuse a build with a player from other sources, and `build.create` makes a new one of the same revision. `export.web` with `build` still copies the older build, and a page on a web server never asks.
 
 - A build of unchanged sources has the same digest, on every computer. Tests, documents and code that only the engine uses are not part of it.
@@ -520,7 +520,7 @@ Single `.venom` files, multi-file `scripts/` trees, multi-package `package.blood
 | Workflow | Activation | Player binary | Hot-reload |
 | --- | --- | --- | --- |
 | **Development** | `pe play ./my-game --edit` or `psychoengine-player ./my-game` (optional override: `--dev-game PATH` / `PE_DEV_GAME=PATH`) | Stock unlinked `psychoengine-player` (zero player rebuilds) | Automatic 250 ms polling of all discovered `.venom`, `.blood`, `package.blood`, and `link.json` files into BLAKE3-cached incremental `cdylib`s; in-place state preservation for JSON state, atomic `0..tick` replay for recorded state, and state-preserving swaps for compiled `venom:<pkg>` menus |
-| **Production** | `PE_LINK_GAME=./my-game` (project dir, `game.json`, or explicit `link.json`) when running `scripts/native.sh` / `scripts/wasm.sh` | Statically linked desktop & Wasm32 players (peak LTO performance) | Disabled (`restart_required`); rebuild player and regenerate `// @linked` binding |
+| **Production** | `pe export --project ./my-game --target web` or `--target native` | Statically linked desktop & Wasm32 players (peak LTO performance), built by the export when none fits | Disabled (`restart_required`); the next export notices a change |
 
 ```sh
 # Development iteration (auto-discovers single file, multi-file scripts/, convention package.blood, or project link.json):
@@ -531,9 +531,18 @@ target/native/psychoengine-player ./my-game
 PE_DEV_GAME=/abs/path/to/link.json target/native/psychoengine-player ./my-game
 target/native/psychoengine-player ./my-game --dev-game /abs/path/to/link.json
 
-# Production static linking from the exact same project directory (or explicit link.json):
-PE_LINK_GAME=/abs/path/to/my-game ./scripts/native.sh
+# Production, from the exact same project directory:
+pe export --project ./my-game --target web --output ./out
 ```
+
+**A game in packages gets players of its own.** When the rules script starts with `// @linked`, `pe export`, `build.create`, `export.web` and `export.native` look for a player that holds the packages as they are now and that was built from the sources of this engine. If there is none, the export builds it with `scripts/wasm.sh` or `scripts/native.sh`, which takes a few minutes, and keeps it in `target/games/<game>/`. The stock players in `target/client` and `target/native` stay as they are. The export also renews the `// @linked` line in what it writes, so nobody has to regenerate it. The file in the project keeps its old line.
+
+- The packages come from `link.json` in the project or from its folders. If they lie elsewhere, name them with `PE_LINK_GAME=/abs/path/to/link.json`.
+- `PE_WEB_THREADS=1` builds and packs the browser player with threads.
+- A player named with `PE_WEB_CLIENT`, `ENGINE_NATIVE_PLAYER` or `--player` is used as it is, and refused if it holds another game.
+- Such a player needs the sources of the engine, so an installed release without them says so. A desktop player of a game in packages is built on the system it is for.
+- An export compiles for speed: `scripts/wasm.sh release` for a page, and `scripts/native.sh` with `PE_NATIVE_OPT=3` for a desktop game.
+- By hand it is `PE_LINK_GAME=/abs/path/to/my-game ./scripts/native.sh` or `./scripts/wasm.sh release`. `PE_PLAYER_OUT` and `PE_CLIENT_OUT` name another folder for the result.
 
 **Security & confinement boundary:** Unsealed project directories auto-discover only pure-Venom sources inside the project (`caps: []`, no `ffi:`/`allow_ffi:`, confined script APIs). Sealed exports (`manifest.json`), shipped stamped native exports, and statically linked `PE_LINK_GAME` builds never auto-discover local files — statically linked and stamped players always take priority and never consult `PE_DEV_GAME`, while sealed exports accept only an explicit developer-controlled `--dev-game` / `PE_DEV_GAME` override.
 

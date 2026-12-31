@@ -216,7 +216,7 @@ The four shipped example games are compiled in pure Venom (`caps: []`, `@determi
 Verify and serve any exported player or packaged collection locally with:
 
 ```sh
-./pe verify <export-or-collection-dir>
+./pe verify [--play] <export-or-collection-dir>
 ./pe serve <export-or-collection-dir> --port 4180
 ```
 

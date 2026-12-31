@@ -320,6 +320,16 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
         self.assertTrue((self.root / "target/native/psychoengine-player.json").is_file())
         self.assertEqual(self.ran[-1], ["psychoengine-player", "--headless", "--self-test"])
 
+    def test_a_player_of_a_game_leaves_the_stock_player_alone(self):
+        stock = Path(self.build("macos-arm64", "macos-arm64")["player"])
+        before = stock.read_bytes()
+        own = self.root / "target/games/table/native"
+        with mock.patch.dict(os.environ, {"PE_PLAYER_OUT": str(own)}):
+            out = self.build("macos-arm64", "macos-arm64", payload=b"player with a table")
+        self.assertEqual(Path(out["player"]).parent, own)
+        self.assertTrue((own / "psychoengine-player.json").is_file())
+        self.assertEqual(stock.read_bytes(), before)
+
     def test_wasm32_build_returns_wasm_receipt(self):
         out = self.build("macos-arm64", "wasm32")
         self.assertEqual(out["toolchain"], "venom")

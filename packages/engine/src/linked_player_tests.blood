@@ -1,0 +1,127 @@
+/// A game in packages is exported with a player that holds these packages. The build scripts here are small
+/// ones that note what they were asked for.
+namespace engine
+
+priv fn put_linked(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    if rsplit_os_path(path) is .Some((dir, _)) { assert (try std.sys.Fs.make_dir_all(dir)).is_ok() }
+    assert (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+priv fn linked_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "" } }
+
+/// A project whose rules are in the package `vault`. The script that names it is an old one.
+priv fn vault_game(root: str, step: i64) -> Project needs { std.sys.Fs, std.test.Asserts } {
+    put_linked("${root}/game.json", "{\"schema\":1,\"id\":\"vault-game\",\"name\":\"Vault\",\"scene\":\"main\",\"rules\":\"game\",\"play\":{\"state\":{},\"sdk\":{\"version\":1}}}")
+    put_linked("${root}/scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}")
+    put_linked("${root}/scripts/game.venom", "// @linked vault ${std.text.repeat("0", 64u64)}\npub fn step(mut _f: pe.Frame) {}\n")
+    put_linked("${root}/link.json", "{\"game\":\"vault-game\",\"rules\":\"game\",\"package\":\"vault\",\"namespace\":\"vault\",\"level\":true,\"packages\":{\"vault\":\"vault\"}}")
+    put_linked("${root}/vault/package.blood", "Package { name: \"vault\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }] }\n")
+    put_linked("${root}/vault/src/game.blood", "namespace vault\npub struct Level { pub add: i64 }\npub struct State { pub n: i64 }\npub fn level() -> Level { Level { add: ${step}i64 } }\npub fn enter_recorded(level: Level) -> State { State { n: level.add } }\npub fn step(level: Level, mut s: State, mut _f: pe.Frame) { s.n += level.add }\npub fn report(s: State) -> str { \"$${s.n}\" }\n")
+    match read_project_dir(root) { .Ok(p) => move p, .Err(f) => { std.test.assert_eq("project", f.message, ""); Project.blank("none", "None") } }
+}
+
+/// The sources of an engine: its build scripts put `next` into the player and write down each build.
+priv fn engine_home(root: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let build = "set -e\nmkdir -p \"$$OUT\"\ncat next > \"$$OUT/$$FILE\"\necho \"$$NAME $$* $$PE_LINK_GAME\" >> built\n"
+    put_linked("${root}/scripts/wasm.sh", "OUT=\"$$PE_CLIENT_OUT\" FILE=player_bg.wasm NAME=web\n${build}")
+    put_linked("${root}/scripts/native.sh", "OUT=\"$$PE_PLAYER_OUT\" FILE=${DesktopTarget.host().player_filename()} NAME=desktop\n${build}")
+    put_linked("${root}/scripts/player_sources.py", "print(open('digests').read())\n")
+    root.clone()
+}
+
+priv fn found_linked(kind: LinkedKind, home: str, root: str, p: Project, sources: Option<str> = .None) -> LinkedPlayer needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    match linked_player(kind, home, root, p, sources) {
+        .Ok(.Some(l)) => move l
+        .Ok(.None) => { std.test.assert_eq("a linked player", "none", ""); no_player() }
+        .Err(f) => { std.test.assert_eq("a linked player", f.message, ""); no_player() }
+    }
+}
+
+priv fn no_player() -> LinkedPlayer { LinkedPlayer { kind: .Web, binding: "", folder: "", ready: false, packages: .None } }
+
+priv fn outcome(r: Result<str, EngineFault>) -> str { match r { .Ok(folder) => folder.clone(), .Err(f) => "${f.code}: ${f.message}" } }
+
+test "an export builds the player of a game in packages once, and again when the packages change" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if web_threads_enabled() { return }
+        for (kind, place, asked) in [(LinkedKind.Web, "client", "web release"), (LinkedKind.Desktop, "native", "desktop --game-only")] {
+            let root = test_folder.fresh("linked-player-${place}")
+            let home = engine_home("${root}/home")
+            let project = "${root}/project"
+            let p = vault_game(project, 1i64)
+            assert has_linked_rules(p) && !has_linked_rules(Project.blank("plain", "Plain"))
+
+            let first = found_linked(kind, home, project, p)
+            assert !first.ready && first.binding.starts_with("// @linked vault ")
+            put_linked("${home}/next", "code ${first.binding} code")
+            std.test.assert_eq("built", outcome(first.open(home, p)), "${home}/target/games/vault-game/${place}")
+            assert linked_text("${home}/built").starts_with("${asked} /") && linked_text("${home}/built").trim().ends_with("/project/link.json")
+
+            let again = found_linked(kind, home, project, p)
+            assert again.ready && again.open(home, p) is .Ok(_)
+            std.test.assert_eq("builds", linked_text("${home}/built").trim().split("\n").len(), 1u64)
+
+            // The rules script of the folder may be old: the export takes the packages as they are
+            assert first.renewed(p) is .Ok(.Some(now)) && now.scripts.get_cloned("game") == .Some("${first.binding}\n") && first.renewed(now) is .Ok(.None)
+            assert linked_text("${project}/scripts/game.venom").contains(std.text.repeat("0", 64u64))
+
+            let changed = found_linked(kind, home, project, vault_game(project, 2i64))
+            assert !changed.ready && changed.binding != first.binding
+        }
+    }
+}
+
+test "a player that somebody linked by hand is taken, and one of other sources is not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if web_threads_enabled() { return }
+        let root = test_folder.fresh("linked-player-by-hand")
+        let home = engine_home("${root}/home")
+        let project = "${root}/project"
+        let p = vault_game(project, 1i64)
+        let own = std.text.repeat("a", 64u64)
+        let binding = found_linked(.Web, home, project, p).binding
+        put_linked("${home}/target/client/player_bg.wasm", "${world.WEB_PLAYER_SOURCES_PREFIX}${own} ${binding}")
+        let by_hand = found_linked(.Web, home, project, p, .Some(own.clone()))
+        assert by_hand.ready
+        std.test.assert_eq("folder", by_hand.folder, "${home}/target/client")
+        let other = std.text.repeat("b", 64u64)
+        let old = found_linked(.Web, home, project, p, .Some(other.clone()))
+        assert !old.ready
+
+        // A build of changed sources would be refused, so it does not start
+        put_linked("${home}/digests", "player-web ${own}")
+        put_linked("${home}/next", binding)
+        assert outcome(old.open(home, p, .Some(other))).starts_with("outdated_player: The sources of the browser player changed")
+        assert linked_text("${home}/built") == ""
+    }
+}
+
+test "what keeps the player of a game from being built is said" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if web_threads_enabled() || pe_script.named_packages(std.sys.Env.var("PE_LINK_GAME")) is .Some(_) { return }
+        let root = test_folder.fresh("linked-player-faults")
+        let home = engine_home("${root}/home")
+        let project = "${root}/project"
+        let p = vault_game(project, 1i64)
+        let l = found_linked(.Web, home, project, p)
+
+        put_linked("${home}/next", "a player without the game")
+        assert outcome(l.open(home, p)).starts_with("invalid_player: The browser player in ")
+        put_linked("${home}/scripts/wasm.sh", "echo 'vault/src/game.blood:4: no such name' >&2\nexit 1\n")
+        std.test.assert_eq("compiler", outcome(l.open(home, p)), "compile_failed: The browser player of 'vault-game' does not build:\nvault/src/game.blood:4: no such name")
+        assert (try std.sys.Fs.remove("${home}/scripts/wasm.sh")).is_ok()
+        assert outcome(l.open(home, p)).starts_with("missing_player: 'vault-game' has code in packages")
+
+        // The code of a desktop player is built on the system that it is for
+        let elsewhere = if DesktopTarget.host().os == .Linux { "macos-arm64" } else { "linux-x64" }
+        assert DesktopTarget.parse(elsewhere) is .Ok(t) && linked_desktop_player(home, project, p, .Some(t)) is .Err(f) && f.code == "unsupported_target"
+
+        // Rules that name a package which is nowhere
+        for gone in ["link.json", "vault/package.blood"] { assert (try std.sys.Fs.remove("${project}/${gone}")).is_ok() }
+        let lost = found_linked(.Web, home, project, p)
+        assert !lost.ready
+        assert outcome(lost.open(home, p)).contains("Put their link.json into the folder of the project")
+        // A game that keeps its rules in scripts needs none of this
+        assert linked_player(.Web, home, project, Project.blank("plain", "Plain")) is .Ok(.None)
+    }
+}

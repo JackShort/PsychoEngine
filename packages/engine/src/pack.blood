@@ -1808,10 +1808,30 @@ priv fn move_map_into_overwrite(mut src: pe_codec.SortedMap<Vec<u8>>, mut dst: p
     }
 }
 
+///
+/// A game with code in packages gets a player of its own, which is built first if none fits.
 pub fn export_web_project(
     p: Project,
     req: WebExportRequest,
     reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<WebExportReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    if !req.include_frontend { return export_web_files(p, req, reader, "") }
+    let home = discover_engine_home(req.engine_home)
+    let .Some(linked) = linked_player(.Web, home, req.project_dir, p)? else {
+        return export_web_files(p, req, reader, web_client_dir(home)?)
+    }
+    check_distribution_rights(p)?
+    let client = linked.open(home, p)?
+    if linked.renewed(p)? is .Some(now) { return export_web_files(now, req, reader, client) }
+    export_web_files(p, req, reader, client)
+}
+
+/// The export with the player in the folder `client_dir`.
+priv fn export_web_files(
+    p: Project,
+    req: WebExportRequest,
+    reader: Option<pe_plugin.ModelReader>,
+    client_dir: str,
 ) -> Result<WebExportReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
     check_distribution_rights(p)?
     let opts = req.options
@@ -1861,7 +1881,6 @@ pub fn export_web_project(
     let transfer = PlayerTransfer {}
 
     if req.include_frontend {
-        let client_dir = web_client_dir(home.clone())?
         let threaded = web_threads_enabled()
         let fe = load_target_frontend(home.clone(), client_dir, threaded, p, audio.has_graphs, audio.has_continuous_or_spatial, scenery.is_native_target)?
         template = with_loading_page(fe.template, req.project_dir, p, mut inputs)?
@@ -1898,7 +1917,7 @@ pub fn export_web_project(
     }
 
     if req.include_frontend && !scenery.is_native_target && !is_planar {
-        if add_program_lists(p, web_client_dir(home.clone())?, mut inputs) is .Some(why) { warnings.push(why) }
+        if add_program_lists(p, client_dir, mut inputs) is .Some(why) { warnings.push(why) }
     }
 
     // 6. Compute deterministic build ID, BLAKE3/SHA-256 digests (once per file in parallel),

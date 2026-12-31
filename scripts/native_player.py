@@ -450,7 +450,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
 
     here = host()
     triple = target_triple(target, here)
-    out = folder(target)
+    out = Path(os.environ.get("PE_PLAYER_OUT") or folder(target))
     out.mkdir(parents=True, exist_ok=True)
     binary = out / (NAME + (".exe" if target.startswith("windows-") else ""))
     force = force or os.environ.get("PE_FORCE_NATIVE", "0") == "1"

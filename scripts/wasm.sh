@@ -19,6 +19,8 @@ Build the freestanding 0-import Pure-Venom wasm32 WebGPU player (`targets/player
 and install player_bg.wasm, player.js and the standalone transfer.wasm in target/client.
 Set `PE_WEB_THREADS=1` to package the opt-in threaded client separately into
 `target/client-threaded/` with a shared env.memory import. This preserves the default `target/client/` release seed.
+Set `PE_LINK_GAME` to link a game in packages, and `PE_CLIENT_OUT` for another folder than `target/client`.
+`pe export` does both for such a game by itself and keeps its player in `target/games/<game>/`.
 EOF
     exit 0
     ;;
@@ -43,7 +45,7 @@ EOF
     ;;
 esac
 
-out="$ROOT/target/client"
+out="${PE_CLIENT_OUT:-$ROOT/target/client}"
 if [ "${2:-}" = "--verification" ]; then
   out="$ROOT/target/verification"
   sym_flag="--symbols"

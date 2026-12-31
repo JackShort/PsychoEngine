@@ -204,7 +204,7 @@ During development, run `pe play ./my-game --edit` or `psychoengine-player ./my-
   - **Recorded / private state (`enter_recorded` + `step`, optional zero-copy `level()`):** Works across single `.venom`, multi-file `scripts/`, and multi-package projects — compiles the new BLAKE3-cached `cdylib`, starts a fresh run at tick 0 with fresh `Level`, and deterministically replays recorded inputs `0..target_tick` before swapping.
   - **Compiled `venom:<pkg>` menus:** Editing menu `.blood` files recompiles only the menu `cdylib` (`compile_dev_menu`), hot-swapping `UiScriptRuntime` while preserving live UI state (`rt.state`) without interrupting gameplay ticks.
   - **Safe failure recovery:** If compilation, confinement, migration, or replay fails, the failed digest is deduplicated and the previous live `GameLibrary`, simulation state, and menu remain completely intact.
-- **Same source for shipping:** When ready to ship, pass the project directory (or `<project>/game.json`, or an optional explicit `link.json`) to `PE_LINK_GAME` when running `scripts/native.sh` / `scripts/wasm.sh` (see [Run a game as a desktop program](native-player.md#unified-venom-scripting-dev-auto-discovery-vs-production-linking)).
+- **Same source for shipping:** When ready to ship, run `pe export --project <project> --target web` or `--target native`. A game in packages gets its player built on the way (see [Run a game as a desktop program](native-player.md#unified-venom-scripting-dev-auto-discovery-vs-production-linking)).
 
 ## Reproduce
 

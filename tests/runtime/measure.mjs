@@ -5,13 +5,15 @@ import crypto from 'node:crypto'
 import os from 'node:os'
 import { openGPU, serve, initFixture, delay, heartbeat } from './harness.mjs'
 import { shots } from './shots.mjs'
+import { startReport } from './start-report.mjs'
 
 const [root, output]=process.argv.slice(2)
 const {operation,args,route,recording,recordingText}=JSON.parse(fs.readFileSync(0,'utf8'))
 const manifest=JSON.parse(fs.readFileSync(path.join(root,'manifest.json')))
 if(args.build!==manifest.build)throw Error('Build pin does not match manifest')
 const folder='app-'+manifest.build
-const release=operation==='profile.measure', cost=operation==='gi.cost', forward=operation==='profile.forward'
+// export.play asks whether a finished export starts and runs. It takes the way of a measurement, on a line without limits.
+const starts=operation==='export.play', release=starts||operation==='profile.measure', cost=operation==='gi.cost', forward=operation==='profile.forward'
 const profile=args.profile||'standard', compact=profile==='compact'
 const width=args.width??(operation==='gi.measure'?560:(release||cost||forward)&&!compact?1920:1280)
 const height=args.height??(operation==='gi.measure'?324:(release||cost||forward)&&!compact?1080:720)
@@ -106,7 +108,7 @@ async function capture(){
   if(!reached)report.reason='The simulation ended before the requested tick'
 }
 try{
-  server=await serve(root,{fixture:!release,cache:release,link:release?compact?{mbps:10,rtt:80}:{mbps:20,rtt:50}:null})
+  server=await serve(root,{fixture:!release,cache:release,link:release&&!starts?compact?{mbps:10,rtt:80}:{mbps:20,rtt:50}:null})
   browser=await openGPU()
   report.browser=browser.version()
   const context=await browser.newContext({viewport:{width,height},deviceScaleFactor:1,serviceWorkers:'block'})
@@ -117,7 +119,8 @@ try{
   page.on('request',r=>{moved();if(!r.url().startsWith(server.url)&&!r.url().startsWith('data:')&&!r.url().startsWith('blob:'))report.external.push(new URL(r.url()).origin)})
   if(release){
     const {profileRelease}=await import('./profile.mjs')
-    await profileRelease({page,report,url:server.url,manifest,args,transfer:server.transfer})
+    await profileRelease({page,report,url:server.url,manifest,args,transfer:server.transfer,...starts&&{show:snap}})
+    if(starts)Object.assign(report,startReport(report))
   }else{
     await page.goto(server.url)
     moved(operation)
