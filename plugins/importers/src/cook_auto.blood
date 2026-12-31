@@ -1,0 +1,473 @@
+/// Picks the importer of a file, cooks it with a budget, and cooks batches in parallel.
+namespace pe_importers
+
+// ============================================================================
+// Unified Auto-Dispatch Importer + `std.fuel` Metering + `SimPool` Parallel Batch
+// ============================================================================
+
+/// Auto-detects format (GLB, glTF, Alembic `.abc` `IPolyMesh`, USDA, USDC, USDZ, OBJ, STL, PLY, FBX via seam, ZIP)
+/// and parses into `ImportedScene`.
+pub fn import_scene_auto<C: ImporterCodecSeam>(
+    file: str,
+    bytes: [u8],
+    archive: Option<view ArchiveMap>,
+    limits: ImportLimits,
+    seam: C,
+) -> ImportedScene fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes {
+        fail .LimitExceeded { reason: "input asset exceeds max_file_bytes" }
+    }
+    if is_alembic_source(file, bytes) {
+        let arch = parse_alembic_ogawa(bytes, limits)?
+        if !arch.meshes.is_empty() {
+            return arch.to_imported_scene(file, limits)?
+        }
+        if !arch.curves.is_empty() {
+            fail .InvalidFormat { reason: "Alembic archive '${file}' contains ICurves hair groom curves; cook via cook_hair_groom_hgrm" }
+        }
+        fail .ValidationFailed { reason: "Alembic archive '${file}' contains no IPolyMesh or ICurves geometry" }
+    }
+    let fmt = detect_format(file, bytes)
+    match fmt {
+        .Glb | .Gltf => parse_gltf_scene(file, bytes, archive, limits, seam)?
+        .Usda | .Usdc | .Usdz => parse_usd_scene(file, bytes, limits)?
+        .Obj => parse_obj_scene(file, bytes, archive, limits)?
+        .StlBinary | .StlAscii => parse_stl(file, bytes, limits)?
+        .PlyAscii | .PlyBinaryLe | .PlyBinaryBe => parse_ply(file, bytes, limits)?
+        .FbxBinary | .FbxAscii => ImporterCodecSeam.decode_fbx(seam, file, bytes)?
+        .Zip => {
+            let arch = parse_zip_archive(bytes, limits.max_file_bytes)?
+            // Select primary model in archive (tier priority: glb/gltf/fbx -> obj -> usd/usda/usdc/abc -> stl/ply)
+            let chosen: Option<str> = .None
+            let best_tier: u32 = 99u32
+            let n = arch.files.len()
+            for i in 0u64..n {
+                if arch.files.key_at(i) is .Some(k) {
+                    let low = ascii_lower(k)
+                    let tier: u32 = if low.ends_with(".glb") || low.ends_with(".gltf") || low.ends_with(".fbx") { 0u32 }
+                        else if low.ends_with(".obj") { 1u32 }
+                        else if low.ends_with(".usd") || low.ends_with(".usda") || low.ends_with(".usdc") || low.ends_with(".abc") { 2u32 }
+                        else if low.ends_with(".stl") || low.ends_with(".ply") { 3u32 }
+                        else { 99u32 }
+                    if tier < best_tier {
+                        best_tier = tier
+                        chosen = .Some(k.to_owned())
+                    }
+                }
+            }
+            let .Some(member) = chosen else {
+                fail .InvalidFormat { reason: "ZIP archive contains no supported 3D model file" }
+            }
+            let .Some(mbytes) = arch.files.get_view(member) else {
+                fail .InvalidData { reason: "missing selected archive member" }
+            }
+            import_scene_auto(member, mbytes.view_of(), .Some(arch), limits, seam)?
+        }
+        _ => fail .Unsupported { reason: "unsupported model format: ${fmt.name()}" }
+    }
+}
+
+/// Cooked `HGRM` v1 binary hair groom asset + full metadata emitted by `cook_hair_groom_hgrm`.
+pub struct CookedHairGroomOutput {
+    pub hgrm_bytes: Vec<u8>
+    pub digest: str
+    pub source_format: str
+    pub name: str
+    pub guide_count: u32
+    pub strand_count: u32
+    pub cvs_per_strand: u32
+    pub total_cvs: u32
+    pub total_segments: u32
+    pub scalp_center: [f32; 3]
+    pub scalp_radius_m: f32
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+    pub report_json: str
+    pub fuel_consumed: u64
+}
+
+priv fn build_hair_groom_report_json(
+    digest: str,
+    source_format: str,
+    name: str,
+    groom: view CookedHairGroom,
+    byte_len: u64,
+) -> str {
+    let j = MoJson.with_capacity(384u64)
+    j.raw("{\"format\":\"hair\",\"kind\":\"hair\",\"codec\":\"HGRM\",\"version\":1")
+    j.raw(",\"sourceFormat\":"); j.str_val(source_format)
+    j.raw(",\"name\":"); j.str_val(name)
+    j.raw(",\"digest\":"); j.str_val(digest)
+    j.raw(",\"guideCount\":"); j.u64_val(groom.guide_count.to_u64())
+    j.raw(",\"strandCount\":"); j.u64_val(groom.strand_count.to_u64())
+    j.raw(",\"cvsPerStrand\":"); j.u64_val(groom.cvs_per_strand.to_u64())
+    j.raw(",\"totalCvs\":"); j.u64_val(groom.total_cvs.to_u64())
+    j.raw(",\"totalSegments\":"); j.u64_val(groom.total_segments.to_u64())
+    j.raw(",\"bytes\":"); j.u64_val(byte_len)
+    j.raw(",\"scalpCenter\":"); j.f32_slice(groom.scalp_center)
+    j.raw(",\"scalpRadiusM\":"); j.f32_val(groom.scalp_radius_m)
+    j.raw(",\"boundsMin\":"); j.f32_slice(groom.bounds_min)
+    j.raw(",\"boundsMax\":"); j.f32_slice(groom.bounds_max)
+    j.byte(125u8)
+    j.into_str()
+}
+
+/// Metered Alembic `.abc` (`ICurves`) / OpenUSD (`UsdGeomBasisCurves`) -> canonical `HGRM` v1 binary cooker.
+/// Runs inside `std.fuel.MemoryBudget` and `std.fuel.run_metered` and returns verified `HGRM` bytes,
+/// BLAKE3 digest, and full metadata (`strandCount`, `guideCount`, `cvsPerStrand`, `bytes`).
+@deterministic
+pub fn cook_hair_groom_hgrm(
+    file: str,
+    bytes: [u8],
+    settings_json: str = "{}",
+    limits: ImportLimits = ImportLimits.default(),
+) -> CookedHairGroomOutput fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes {
+        fail .LimitExceeded { reason: "input hair groom exceeds max_file_bytes" }
+    }
+    let mem = std.fuel.MemoryBudget.new(limits.memory_budget)
+    let est_bytes = bytes.len() * 4u64 + 4096u64
+    match mem.try_reserve(est_bytes) {
+        .Ok(_) => {}
+        .Err(_) => fail .LimitExceeded { reason: "hair groom exceeds deterministic MemoryBudget (${limits.memory_budget} B)" }
+    }
+    let settings_val = if settings_json.trim().is_empty() {
+        std.json.object().finish()
+    } else {
+        std.json.Value.parse(settings_json) catch {
+            std.json.Bad { .. } => std.json.object().finish()
+        }
+    }
+    let cfg = parse_hair_groom_cook_config(settings_val)
+    let err_msg: Option<ImportError> = .None
+    let metered = std.fuel.run_metered<Option<(ImportedHairCurves, CookedHairGroom, Vec<u8>)>>(limits.fuel_budget, || {
+        match try import_hair_curves_auto(file, bytes, limits) {
+            .Ok(curves) => match try cook_hair_groom(curves, cfg) {
+                .Ok(groom) => {
+                    let hgrm = groom.encode_hgrm()
+                    .Some((move curves, move groom, move hgrm))
+                }
+                .Err(e) => { err_msg = .Some(move e); .None }
+            }
+            .Err(e) => { err_msg = .Some(move e); .None }
+        }
+    })
+    let used = std.fuel.consumed()
+    match metered {
+        .Ok(.Some((curves, groom, hgrm))) => {
+            let digest = pe_codec.digest(hgrm.view_of())
+            let rep = build_hair_groom_report_json(digest, curves.source_format, curves.name, groom, hgrm.len())
+            CookedHairGroomOutput {
+                hgrm_bytes: move hgrm
+                digest
+                source_format: curves.source_format
+                name: curves.name
+                guide_count: groom.guide_count
+                strand_count: groom.strand_count
+                cvs_per_strand: groom.cvs_per_strand
+                total_cvs: groom.total_cvs
+                total_segments: groom.total_segments
+                scalp_center: groom.scalp_center
+                scalp_radius_m: groom.scalp_radius_m
+                bounds_min: groom.bounds_min
+                bounds_max: groom.bounds_max
+                report_json: move rep
+                fuel_consumed: used
+            }
+        }
+        .Ok(.None) => match err_msg {
+            .Some(e) => fail e
+            .None => fail .InvalidData { reason: "metered hair groom import failed" }
+        }
+        .Err(_) => fail .FuelExhausted { consumed: used, limit: limits.fuel_budget }
+    }
+}
+
+/// Auto-dispatched metered import outcome distinguishing polygonal `VMD1` models from `HGRM` hair grooms.
+pub enum MeteredAssetOutcome {
+    Model(MeteredImportOutcome)
+    Hair(CookedHairGroomOutput)
+}
+
+/// Auto-dispatches `.abc` (`IPolyMesh` -> `VMD1`, `ICurves` -> `HGRM`) and `.usda`/`.usdc`/`.usdz`
+/// (`Mesh` -> `VMD1`, `BasisCurves` / `settings.hairGroom` -> `HGRM`) plus all standard 3D model formats
+/// under deterministic `std.fuel` and `MemoryBudget` metering.
+@deterministic
+pub fn import_and_cook_asset_metered<C: ImporterCodecSeam>(
+    file: str,
+    bytes: [u8],
+    settings_json: str,
+    settings: CookSettings,
+    limits: ImportLimits,
+    seam: C,
+) -> MeteredAssetOutcome fails { ImportError } {
+    let settings_val = if settings_json.trim().is_empty() {
+        std.json.object().finish()
+    } else {
+        std.json.Value.parse(settings_json) catch {
+            std.json.Bad { .. } => std.json.object().finish()
+        }
+    }
+    if is_hair_groom_source(file, bytes, settings_val, limits) {
+        return .Hair(cook_hair_groom_hgrm(file, bytes, settings_json, limits)?)
+    }
+    .Model(import_and_cook_metered(file, bytes, settings, limits, seam)?)
+}
+
+pub struct MeteredImportOutcome {
+    pub package: CookedModelPackage
+    pub fuel_consumed: u64
+    pub bytes_reserved: u64
+}
+
+/// Runs untrusted asset parsing, validation, and cooking inside Venom v4's deterministic
+/// `std.fuel.run_metered` step budget AND `std.fuel.MemoryBudget` allocation cap.
+@deterministic
+pub fn import_and_cook_metered<C: ImporterCodecSeam>(
+    file: str,
+    bytes: [u8],
+    settings: CookSettings,
+    limits: ImportLimits,
+    seam: C,
+) -> MeteredImportOutcome fails { ImportError } {
+    let mem = std.fuel.MemoryBudget.new(limits.memory_budget)
+    let est_bytes = bytes.len() * 4u64 + 4096u64
+    match mem.try_reserve(est_bytes) {
+        .Ok(_) => {}
+        .Err(_) => fail .LimitExceeded { reason: "input exceeds deterministic MemoryBudget (${limits.memory_budget} B)" }
+    }
+    let err_msg: Option<ImportError> = .None
+    let metered = std.fuel.run_metered<Option<CookedModelPackage>>(limits.fuel_budget, || {
+        match try import_scene_auto(file, bytes, .None, limits, seam) {
+            .Ok(sc) => match try cook_scene(mut sc, settings, limits, seam) {
+                .Ok(pkg) => .Some(move pkg)
+                .Err(e) => { err_msg = .Some(move e); .None }
+            }
+            .Err(e) => { err_msg = .Some(move e); .None }
+        }
+    })
+    let used = std.fuel.consumed()
+    match metered {
+        .Ok(opt_pkg) => match opt_pkg {
+            .Some(pkg) => MeteredImportOutcome {
+                package: move pkg
+                fuel_consumed: used
+                bytes_reserved: est_bytes
+            }
+            .None => match err_msg {
+                .Some(e) => fail e
+                .None => fail .InvalidData { reason: "metered import failed" }
+            }
+        }
+        .Err(_) => fail .FuelExhausted { consumed: used, limit: limits.fuel_budget }
+    }
+}
+
+/// Input item for deterministic `SimPool` parallel batch cooking.
+pub struct BatchImportItem {
+    pub file: str
+    pub bytes: Vec<u8>
+}
+
+pub struct BatchCookResult {
+    pub file: str
+    pub ok: bool
+    pub format: AssetFormat
+    pub vertices: u64
+    pub triangles: u64
+    pub pieces: u64
+    pub digest_hex: str
+    pub error: str
+}
+
+/// Deterministic `std.sync.SimPool` parallel batch asset importer & cooker.
+/// Bit-exact identical results across 1, 2, 4, and 8 worker threads!
+@deterministic
+pub fn cook_batch_parallel(
+    items: [BatchImportItem],
+    settings: CookSettings,
+    limits: ImportLimits,
+) -> Vec<BatchCookResult> {
+    let n = items.len()
+    let out = Vec.with_capacity<BatchCookResult>(n)
+    for i in 0u64..n {
+        out.push(BatchCookResult {
+            file: items[i].file.clone()
+            ok: false
+            format: .Unknown
+            vertices: 0u64
+            triangles: 0u64
+            pieces: 0u64
+            digest_hex: ""
+            error: ""
+        })
+    }
+    if n == 0u64 { return out }
+    std.sync.SimPool.par_chunks_mut<BatchCookResult>(mut out.items.slice_mut(0u64, n), 1u64, |chunk_idx, mut dst| {
+        let item = items[chunk_idx]
+        let seam = PureFallbackCodecSeam {}
+        match try import_scene_auto(item.file, item.bytes.view_of(), .None, limits, seam) {
+            .Ok(sc) => {
+                let fmt = sc.format
+                match try cook_scene(mut sc, settings, limits, seam) {
+                    .Ok(pkg) => {
+                        dst[0u64] = BatchCookResult {
+                            file: item.file.clone()
+                            ok: true
+                            format: fmt
+                            vertices: pkg.vertices.len()
+                            triangles: pkg.indices.len() / 3u64
+                            pieces: pkg.pieces.len()
+                            digest_hex: pkg.digest_hex.clone()
+                            error: ""
+                        }
+                    }
+                    .Err(e) => {
+                        dst[0u64] = BatchCookResult {
+                            file: item.file.clone()
+                            ok: false
+                            format: fmt
+                            vertices: 0u64
+                            triangles: 0u64
+                            pieces: 0u64
+                            digest_hex: ""
+                            error: e.message()
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                dst[0u64] = BatchCookResult {
+                    file: item.file.clone()
+                    ok: false
+                    format: detect_format(item.file, item.bytes.view_of())
+                    vertices: 0u64
+                    triangles: 0u64
+                    pieces: 0u64
+                    digest_hex: ""
+                    error: e.message()
+                }
+            }
+        }
+    })
+    out
+}
+
+// ============================================================================
+// W13-WIRE-2 Verification Tests: Alembic `.abc` & USD `BasisCurves` Live Dispatch
+// ============================================================================
+
+test "W13-WIRE-2: Alembic .abc IPolyMesh -> VMD1 and ICurves + USD BasisCurves -> HGRM metered cook" {
+    let limits = ImportLimits.default()
+    let seam = PureFallbackCodecSeam {}
+
+    // 1. Real binary Ogawa `.abc` containing IPolyMesh -> standard VMD1 model pipeline via import_and_cook_metered
+    let mesh_arch = AlembicArchive.new()
+    let pm = AlembicPolyMesh.new("BustQuad", "/BustQuad")
+    pm.positions = [
+        [-0.5f32, 0.0f32, 0.0f32],
+        [ 0.5f32, 0.0f32, 0.0f32],
+        [ 0.5f32, 1.0f32, 0.0f32],
+        [-0.5f32, 1.0f32, 0.0f32],
+    ]
+    pm.face_counts = [4i32]
+    pm.face_indices = [0i32, 1i32, 2i32, 3i32]
+    pm.uvs = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]]
+    pm.bounds_min = [-0.5f32, 0.0f32, 0.0f32]
+    pm.bounds_max = [ 0.5f32, 1.0f32, 0.0f32]
+    mesh_arch.meshes.push(move pm)
+    let abc_mesh_bytes = write_alembic_ogawa(mesh_arch)
+    let m_out = import_and_cook_metered("bust.abc", abc_mesh_bytes.view_of(), CookSettings.default(), limits, seam)?
+    assert m_out.package.indices.len() == 6u64
+    let vmd_bytes = encode_vmd1(m_out.package)
+    let vmd_sum = decode_vmd1_summary(vmd_bytes.view_of())?
+    assert vmd_sum.index_count == 6u32
+
+    // 2. Real binary Ogawa `.abc` containing ICurves -> HGRM via import_and_cook_asset_metered + cook_hair_groom_hgrm
+    let hair_arch = AlembicArchive.new()
+    let curves = AlembicCurves.new("HeroGroomAbc", "/HeroGroomAbc")
+    curves.curve_type = .Cubic
+    curves.basis = .CatmullRom
+    curves.n_vertices = [4u32, 4u32, 5u32, 5u32, 6u32]
+    for ci in 0u32..5u32 {
+        let nv = curves.n_vertices[ci.to_u64()]
+        let ang = ci.to_f32() * 1.1f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        for k in 0u32..nv {
+            let s = k.to_f32() / pe_math.f32_max((nv - 1u32).to_f32(), 1.0f32)
+            curves.points.push([ca * (0.09f32 + 0.04f32 * s), 1.70f32 - 0.28f32 * s * s, sa * (0.09f32 + 0.04f32 * s)])
+            curves.widths.push(0.00009f32 * (1.0f32 - 0.6f32 * s))
+            curves.uvs.push([ci.to_f32() / 5.0f32, s])
+        }
+    }
+    curves.bounds_min = [-0.15f32, 1.40f32, -0.15f32]
+    curves.bounds_max = [ 0.15f32, 1.75f32,  0.15f32]
+    hair_arch.curves.push(move curves)
+    let abc_hair_bytes = write_alembic_ogawa(hair_arch)
+
+    let abc_outcome = import_and_cook_asset_metered(
+        "hero_hair.abc",
+        abc_hair_bytes.view_of(),
+        r#"{"cvsPerStrand":6,"childStrandsPerGuide":3}"#,
+        CookSettings.default(),
+        limits,
+        seam,
+    )?
+    match move abc_outcome {
+        .Hair(h) => {
+            assert h.guide_count == 5u32
+            assert h.strand_count == 20u32 // 5 guides + 5*3 children
+            assert h.cvs_per_strand == 6u32
+            assert h.source_format == "alembic"
+            assert h.hgrm_bytes.len() >= 64u64
+            assert h.hgrm_bytes[0u64] == 72u8 && h.hgrm_bytes[1u64] == 71u8 && h.hgrm_bytes[2u64] == 82u8 && h.hgrm_bytes[3u64] == 77u8
+            assert h.report_json.contains("\"format\":\"hair\"")
+            assert h.report_json.contains("\"strandCount\":20")
+            assert h.report_json.contains("\"guideCount\":5")
+            assert h.report_json.contains("\"cvsPerStrand\":6")
+        }
+        .Model(_) => { assert false }
+    }
+
+    // 3. Real OpenUSD `.usda` with `def BasisCurves` -> HGRM auto-dispatch!
+    let usda_hair = """
+#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 1.0
+)
+def BasisCurves "HeroUsdHair"
+{
+    uniform token type = "cubic"
+    uniform token basis = "catmullRom"
+    int[] curveVertexCounts = [4, 4, 4]
+    point3f[] points = [
+        (0.08, 1.72, 0.00), (0.11, 1.66, 0.00), (0.13, 1.54, 0.00), (0.12, 1.40, 0.00),
+        (-0.08, 1.72, 0.00), (-0.11, 1.66, 0.00), (-0.13, 1.54, 0.00), (-0.12, 1.40, 0.00),
+        (0.00, 1.72, -0.08), (0.00, 1.66, -0.11), (0.00, 1.54, -0.13), (0.00, 1.40, -0.12)
+    ]
+    float[] widths = [0.00010, 0.00009, 0.00008] (interpolation = "uniform")
+}
+"""
+    let usda_bytes: [u8] = usda_hair
+    let usd_outcome = import_and_cook_asset_metered(
+        "hero_hair.usda",
+        usda_bytes,
+        r#"{"hairGroom":{"cvsPerStrand":8,"childStrandsPerGuide":4}}"#,
+        CookSettings.default(),
+        limits,
+        seam,
+    )?
+    match move usd_outcome {
+        .Hair(h) => {
+            assert h.guide_count == 3u32
+            assert h.strand_count == 15u32 // 3 guides + 3*4 children
+            assert h.cvs_per_strand == 8u32
+            assert h.source_format == "usd"
+            assert h.hgrm_bytes[0u64] == 72u8 && h.hgrm_bytes[1u64] == 71u8 && h.hgrm_bytes[2u64] == 82u8 && h.hgrm_bytes[3u64] == 77u8
+            assert h.report_json.contains("\"strandCount\":15")
+            assert h.report_json.contains("\"guideCount\":3")
+        }
+        .Model(_) => { assert false }
+    }
+}

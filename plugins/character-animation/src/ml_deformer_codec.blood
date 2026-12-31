@@ -1,0 +1,214 @@
+/// Encodes and decodes a learned deformer, and builds the demo asset.
+namespace pe_animation
+
+// ============================================================================
+// Binary Serialization (`MLD1` Magic, Bit-Exact Round-Trip)
+// ============================================================================
+
+priv fn encode_ml_layer(l: view MlLinearLayer, mut w: BinWriter) {
+    w.u32(l.in_dim)
+    w.u32(l.out_dim)
+    w.bool(l.quantized)
+    if l.quantized {
+        w.u32(l.weights_i8.len().to_u32())
+        for i in 0u64..l.weights_i8.len() { w.u8(l.weights_i8[i].to_u8()) }
+        w.vec_f32(l.row_scales.view_of())
+    } else {
+        w.vec_f32(l.weights_f32.view_of())
+    }
+    w.vec_f32(l.bias.view_of())
+}
+
+priv fn decode_ml_layer(mut r: BinReader, data: [u8]) -> MlLinearLayer fails { AnimError } {
+    let in_dim = r.u32(data)?
+    let out_dim = r.u32(data)?
+    let quantized = r.bool(data)?
+    if quantized {
+        let nw = r.seq_len(data, 1u64)?
+        let wi8 = Vec.with_capacity<i8>(nw)
+        for _ in 0u64..nw { wi8.push(r.u8(data)?.to_i8()) }
+        let row_scales = r.vec_f32(data)?
+        let bias = r.vec_f32(data)?
+        return MlLinearLayer {
+            in_dim, out_dim, quantized: true,
+            weights_f32: Vec.new<f32>(), weights_i8: move wi8,
+            row_scales: move row_scales, bias: move bias,
+        }
+    }
+    let weights_f32 = r.vec_f32(data)?
+    let bias = r.vec_f32(data)?
+    MlLinearLayer {
+        in_dim, out_dim, quantized: false,
+        weights_f32: move weights_f32, weights_i8: Vec.new<i8>(),
+        row_scales: Vec.new<f32>(), bias: move bias,
+    }
+}
+
+pub fn MlDeformerAsset.encode_mld1(a: view MlDeformerAsset) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.u32(ML_DEFORMER_MAGIC)
+    w.u32(ML_DEFORMER_VERSION)
+    w.str(a.name)
+    w.u8(a.feature_mode.to_u8())
+    w.u8(a.activation.to_u8())
+    w.vec_u32(a.active_bones.view_of())
+    w.vec_v4(a.rest_local_rots.view_of())
+    w.vec_f32(a.input_mean.view_of())
+    w.vec_f32(a.input_inv_std.view_of())
+    w.u32(a.hidden_dim)
+    w.u32(a.pca_dim)
+    w.u32(a.vertex_count)
+    w.f32(a.residual_scale)
+    w.f32(a.max_delta_m)
+    w.bool(a.subtract_rest_coeffs)
+    encode_ml_layer(a.layer1, mut w)
+    encode_ml_layer(a.layer2, mut w)
+    encode_ml_layer(a.layer3, mut w)
+    w.vec_f32(a.pca_mean.view_of())
+    w.vec_f32(a.pca_basis.view_of())
+    w.into_vec()
+}
+
+pub fn MlDeformerAsset.decode_mld1(bytes: [u8]) -> MlDeformerAsset fails { AnimError } {
+    let r = BinReader.new()
+    if r.u32(bytes)? != ML_DEFORMER_MAGIC { fail anim_err("invalid MLD1 magic") }
+    if r.u32(bytes)? != ML_DEFORMER_VERSION { fail anim_err("unsupported MLD1 version") }
+    let name = r.string(bytes, MAX_STRING_LEN)?
+    let feature_mode = MlFeatureMode.from_u8(r.u8(bytes)?)?
+    let activation = MlActivation.from_u8(r.u8(bytes)?)?
+    let active_bones = r.vec_u32(bytes)?
+    let rest_local_rots = r.vec_v4(bytes)?
+    let input_mean = r.vec_f32(bytes)?
+    let input_inv_std = r.vec_f32(bytes)?
+    let hidden_dim = r.u32(bytes)?
+    let pca_dim = r.u32(bytes)?
+    let vertex_count = r.u32(bytes)?
+    let residual_scale = r.f32(bytes)?
+    let max_delta_m = r.f32(bytes)?
+    let subtract_rest_coeffs = r.bool(bytes)?
+    let layer1 = decode_ml_layer(mut r, bytes)?
+    let layer2 = decode_ml_layer(mut r, bytes)?
+    let layer3 = decode_ml_layer(mut r, bytes)?
+    let pca_mean = r.vec_f32(bytes)?
+    let pca_basis = r.vec_f32(bytes)?
+    if r.remaining(bytes) != 0u64 { fail anim_err("trailing bytes in MLD1 asset") }
+    let asset = MlDeformerAsset {
+        name: move name, feature_mode, activation, active_bones: move active_bones,
+        rest_local_rots: move rest_local_rots, input_mean: move input_mean,
+        input_inv_std: move input_inv_std, hidden_dim, pca_dim, vertex_count,
+        residual_scale, max_delta_m, subtract_rest_coeffs,
+        layer1: move layer1, layer2: move layer2, layer3: move layer3,
+        pca_mean: move pca_mean, pca_basis: move pca_basis,
+    }
+    asset.validate()?
+    move asset
+}
+
+// ============================================================================
+// Realistic Synthetic Muscle-Bulge / Shoulder-Volume / Cloth-Fold Demo Asset
+// ============================================================================
+
+/// Builds a deterministic neural ML deformer model trained on 2 active arm bones
+/// (bone 0 = shoulder, bone 1 = elbow) with `Rot6D` features (12D -> 16 -> 16 residual -> 4 PCA modes):
+/// - Mode 0: Bicep radial bulge driven by elbow flexion (`r21` of elbow Rot6D)
+/// - Mode 1: Deltoid / shoulder volume preservation driven by shoulder elevation (`r10` of shoulder Rot6D)
+/// - Mode 2: Elbow crease cloth-fold tuck driven by nonlinear flexion synergy
+/// - Mode 3: Coupled shoulder+elbow twist compensation
+pub fn MlDeformerAsset.demo_muscle_cloth(vertex_count: u32) -> MlDeformerAsset {
+    let vc = std.num.max(vertex_count, 8u32)
+    let active_bones: Vec<u32> = [0u32, 1u32]
+    let rest_local_rots: Vec<[f32; 4]> = [IDENTITY, IDENTITY]
+    let in_dim: u32 = 12u32 // 2 bones * 6D rotation features
+    let hd: u32 = 16u32
+    let pd: u32 = 4u32
+
+    // Deterministic structured weights producing clear, physically interpretable muscle & cloth PCA modes
+    let w1 = Vec.filled<f32>((hd * in_dim).to_u64(), 0.0f32)
+    let b1 = Vec.filled<f32>(hd.to_u64(), 0.0f32)
+    // Neuron 0..3 respond to elbow X-flexion (bone 1 features 6..11, especially feat 11 = r21 = sin(theta))
+    w1[0u64 * 12u64 + 11u64] = 1.6f32
+    w1[1u64 * 12u64 + 10u64] = -1.2f32 // r11 - 1 = cos(theta) - 1 < 0 on bend
+    w1[2u64 * 12u64 + 7u64] = 0.8f32
+    w1[3u64 * 12u64 + 11u64] = -1.0f32
+    // Neuron 4..7 respond to shoulder elevation / abduction (bone 0 features 0..5)
+    w1[4u64 * 12u64 + 1u64] = 1.5f32
+    w1[5u64 * 12u64 + 0u64] = -1.1f32
+    w1[6u64 * 12u64 + 5u64] = 1.3f32
+    w1[7u64 * 12u64 + 2u64] = -0.9f32
+    // Neurons 8..15 couple shoulder + elbow nonlinearly for cloth fold & twist preservation
+    for r in 8u64..16u64 {
+        let a = (r - 8u64) % 6u64
+        let b = 6u64 + ((r - 8u64) % 6u64)
+        w1[r * 12u64 + a] = 0.45f32
+        w1[r * 12u64 + b] = 0.55f32
+        b1[r] = 0.05f32
+    }
+
+    let w2 = Vec.filled<f32>((hd * hd).to_u64(), 0.0f32)
+    let b2 = Vec.filled<f32>(hd.to_u64(), 0.0f32)
+    for r in 0u64..16u64 {
+        w2[r * 16u64 + r] = 0.65f32
+        w2[r * 16u64 + ((r + 1u64) % 16u64)] = 0.20f32
+    }
+
+    let w3 = Vec.filled<f32>((pd * hd).to_u64(), 0.0f32)
+    let b3 = Vec.filled<f32>(pd.to_u64(), 0.0f32)
+    // Mode 0 (Bicep bulge)
+    w3[0u64 * 16u64 + 0u64] = 0.70f32; w3[0u64 * 16u64 + 1u64] = 0.55f32
+    // Mode 1 (Shoulder volume preservation)
+    w3[1u64 * 16u64 + 4u64] = 0.65f32; w3[1u64 * 16u64 + 5u64] = 0.50f32; w3[1u64 * 16u64 + 6u64] = 0.35f32
+    // Mode 2 (Cloth fold crease)
+    w3[2u64 * 16u64 + 8u64] = 0.40f32; w3[2u64 * 16u64 + 9u64] = 0.35f32; w3[2u64 * 16u64 + 1u64] = 0.30f32
+    // Mode 3 (Twist counter-bulge)
+    w3[3u64 * 16u64 + 12u64] = 0.35f32; w3[3u64 * 16u64 + 13u64] = -0.25f32
+
+    let v3 = vc.to_u64() * 3u64
+    let pca_mean = Vec.filled<f32>(v3, 0.0f32)
+    let pca_basis = Vec.filled<f32>(pd.to_u64() * v3, 0.0f32)
+    for v in 0u64..vc.to_u64() {
+        let u = v.to_f32() / pe_math.f32_max((vc - 1u32).to_f32(), 1.0f32)
+        let ang = u * TAU_F32
+        let (sa, ca) = pe_math.libm_sin_cos_f32(ang)
+        let bicep_env = pe_math.libm_sin_f32(u * PI_F32)
+        let o = v * 3u64
+        // Mode 0: Radial bicep outward bulge (+Y/+Z)
+        pca_basis[0u64 * v3 + o + 0u64] = 0.008f32 * ca * bicep_env
+        pca_basis[0u64 * v3 + o + 1u64] = 0.022f32 * bicep_env
+        pca_basis[0u64 * v3 + o + 2u64] = 0.014f32 * sa * bicep_env
+        // Mode 1: Shoulder deltoid outward lift
+        let sh_env = (1.0f32 - u) * (1.0f32 - u)
+        pca_basis[1u64 * v3 + o + 0u64] = 0.016f32 * sh_env
+        pca_basis[1u64 * v3 + o + 1u64] = 0.018f32 * sh_env
+        pca_basis[1u64 * v3 + o + 2u64] = 0.006f32 * ca * sh_env
+        // Mode 2: Cloth crease ripple along mid-limb
+        let fold = pe_math.libm_sin_f32(u * 4.0f32 * PI_F32) * bicep_env
+        pca_basis[2u64 * v3 + o + 0u64] = 0.004f32 * fold
+        pca_basis[2u64 * v3 + o + 1u64] = -0.007f32 * fold
+        pca_basis[2u64 * v3 + o + 2u64] = 0.005f32 * fold
+        // Mode 3: Twist shear compensation
+        pca_basis[3u64 * v3 + o + 0u64] = -0.005f32 * sa
+        pca_basis[3u64 * v3 + o + 1u64] = 0.003f32 * ca
+        pca_basis[3u64 * v3 + o + 2u64] = 0.005f32 * ca
+    }
+
+    MlDeformerAsset {
+        name: "Demo_BicepShoulderCloth_MLD"
+        feature_mode: .Rot6D
+        activation: .Silu
+        active_bones: move active_bones
+        rest_local_rots: move rest_local_rots
+        input_mean: Vec.filled<f32>(in_dim.to_u64(), 0.0f32)
+        input_inv_std: Vec.filled<f32>(in_dim.to_u64(), 1.0f32)
+        hidden_dim: hd
+        pca_dim: pd
+        vertex_count: vc
+        residual_scale: 1.0f32
+        max_delta_m: 0.12f32
+        subtract_rest_coeffs: true
+        layer1: MlLinearLayer.new_f32(in_dim, hd, move w1, move b1)
+        layer2: MlLinearLayer.new_f32(hd, hd, move w2, move b2)
+        layer3: MlLinearLayer.new_f32(hd, pd, move w3, move b3)
+        pca_mean: move pca_mean
+        pca_basis: move pca_basis
+    }
+}

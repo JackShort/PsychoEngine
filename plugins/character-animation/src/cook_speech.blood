@@ -1,0 +1,211 @@
+/// Cooks speech: visemes and timed frames.
+namespace pe_animation
+
+// ============================================================================
+// 1. Rig Cooker (`cook/rig.rs`)
+// ============================================================================
+
+// ============================================================================
+// 2. Speech Cooker (`cook/speech.rs`)
+// ============================================================================
+
+priv fn cook_viseme(label: str) -> [f64; 4] fails { AnimError } {
+    if label == "rest" { return [0.0, 0.0, 0.0, 0.0] }
+    if label == "AA" { return [0.94, 0.05, 0.12, 0.0] }
+    if label == "AE" { return [0.69, 0.03, 0.63, 0.0] }
+    if label == "EE" { return [0.40, 0.02, 0.89, 0.0] }
+    if label == "OH" { return [0.64, 0.88, 0.02, 0.0] }
+    if label == "OO" { return [0.26, 0.98, 0.04, 0.0] }
+    if label == "MBP" { return [0.0, 0.0, 0.0, 1.0] }
+    if label == "FV" { return [0.17, 0.05, 0.19, 0.52] }
+    if label == "TL" { return [0.34, 0.06, 0.23, 0.08] }
+    if label == "SZ" { return [0.14, 0.22, 0.48, 0.18] }
+    fail anim_err("cues.label: unsupported viseme ${label}")
+}
+
+@derive(Copy)
+priv struct SpeechFrame {
+    mouth: [f64; 4]
+    weights: f64
+    seal: f64
+    strongest: f64
+    cue: u64
+    overlap: u64
+}
+
+priv fn SpeechFrame.zero() -> SpeechFrame {
+    SpeechFrame { mouth: [0.0; 4], weights: 0.0, seal: 0.0, strongest: 0.0, cue: 0u64, overlap: 0u64 }
+}
+
+priv fn parse_hex_u32_prefix(hex: str) -> u32 {
+    let b: [u8] = hex
+    let lim = if b.len() < 8u64 { b.len() } else { 8u64 }
+    let out: u32 = 0u32
+    for i in 0u64..lim {
+        let c = b[i]
+        let nib: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+            else { 0u32 }
+        out = (out << 4u32) | nib
+    }
+    out
+}
+
+priv fn fmt_pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn cook_speech(v: std.json.Value, label: str, compile: bool, probe: Option<std.json.Value>, sha: str) -> CookReply fails { AnimError } {
+    let s_allowed: [str; 6] = ["id", "version", "kind", "duration", "fps", "cues"]
+    cook_keys_allowed(v, "speech", s_allowed)?
+    let .Some(fv) = json_get(v, "fps") else { fail anim_err("fps: required") }
+    let rate = cook_uint(fv, "fps", 10u64, 120u64)?
+    let fps = rate.to_f64()
+    let .Some(dv) = json_get(v, "duration") else { fail anim_err("duration: required") }
+    let duration = cook_num(dv, "duration", 0.0001, 86400.0)?
+    let n = std.f64.ceil(duration * fps).to_u64() + 1u64
+    cook_need(n <= MAX_UTTERANCE_FRAMES, "duration", "exceeds ${MAX_UTTERANCE_FRAMES} frames")?
+    let .Some(cv) = json_get(v, "cues") else { fail anim_err("cues: required") }
+    let .List { items: cues } = cv else { fail anim_err("cues: expected an array") }
+    cook_need(cues.len() >= 1u64 && cues.len() <= 65536u64, "cues", "expected 1..65536 cues")?
+
+    let frames = Vec.filled<SpeechFrame>(n, SpeechFrame.zero())
+    let work: u64 = 0u64
+    let last: f64 = 0.0
+    let first_centre: f64 = 0.0
+    let labels = pe_codec.SortedMap.new<u64>()
+    for index in 0u64..cues.len() {
+        let cpath = "cues[${index}]"
+        let .List { items: crow } = cues[index] else { fail anim_err("${cpath}: expected array") }
+        cook_need(crow.len() >= 3u64 && crow.len() <= 4u64, cpath, "expected 3..4 elements")?
+        let centre = cook_num(crow[0u64], "${cpath}.centre", 0.0, duration)?
+        if index == 0u64 { first_centre = centre }
+        cook_need(centre >= last, cpath, "out of order cue centres")?
+        last = centre
+        let symbol = cook_name(crow[1u64], "${cpath}.label")?
+        let shape = cook_viseme(symbol)?
+        let prev_cnt: u64 = match labels.get_view(symbol) { .Some(c) => c + 0u64, .None => 0u64 }
+        let _ = labels.insert(symbol.clone(), prev_cnt + 1u64)
+        let radius = cook_num(crow[2u64], "${cpath}.radius", 0.0001, 86400.0)?
+        let gain = if crow.len() > 3u64 { cook_num(crow[3u64], "${cpath}.gain", 0.0, 1.0)? } else { 1.0 }
+        let lead = if symbol == "OH" || symbol == "OO" || symbol == "MBP" { radius * 1.34 } else { radius }
+        let start_f = std.f64.floor((centre - lead) * fps)
+        let start: u64 = if start_f <= 0.0 { 0u64 } else { start_f.to_u64() }
+        let stop_raw = std.f64.ceil((centre + radius) * fps).to_u64() + 1u64
+        let stop = if stop_raw < n { stop_raw } else { n }
+        if stop > start { work += stop - start }
+        cook_need(work <= 8388608u64, cpath, "cue overlap budget exceeded")?
+        let closure = symbol == "MBP"
+        for f_idx in start..stop {
+            let dt = f_idx.to_f64() / fps - centre
+            let r = if dt < 0.0 { lead } else { radius }
+            let w = pe_math.f64_clamp(1.0 - std.f64.abs(dt) / r, 0.0, 1.0)
+            let sw = w * w * (3.0 - 2.0 * w)
+            if sw > 0.0 {
+                let fr = frames[f_idx]
+                fr.weights = fr.weights + sw
+                fr.overlap += 1u64
+                for k in 0u64..4u64 { fr.mouth[k] = fr.mouth[k] + sw * (shape[k] * gain) }
+                if closure { fr.seal = pe_math.f64_max(fr.seal, sw * gain) }
+                if sw >= fr.strongest { fr.cue = index + 1u64; fr.strongest = sw }
+                frames[f_idx] = fr
+            }
+        }
+    }
+
+    let peak: [f64; 4] = [0.0; 4]
+    let voiced: u64 = 0u64
+    let max_ov: u64 = 0u64
+    let closures: u64 = 0u64
+    for i in 0u64..n {
+        let fr = frames[i]
+        let denom = pe_math.f64_max(fr.weights, 1.0)
+        for k in 0u64..4u64 { fr.mouth[k] = fr.mouth[k] / denom }
+        fr.mouth[3u64] = pe_math.f64_max(fr.mouth[3u64], fr.seal)
+        for k in 0u64..3u64 { fr.mouth[k] = fr.mouth[k] * (1.0 - fr.seal) }
+        for k in 0u64..4u64 { peak[k] = pe_math.f64_max(peak[k], fr.mouth[k]) }
+        if fr.overlap > max_ov { max_ov = fr.overlap }
+        if fr.mouth[3u64] >= 0.9 { closures += 1u64 }
+        if fr.cue != 0u64 { voiced += 1u64 }
+        frames[i] = fr
+    }
+    let page_count = (n + 63u64) / 64u64
+    cook_need(page_count <= MAX_UTTERANCE_PAGES, "duration", "utterance exceeds ${MAX_UTTERANCE_PAGES} pages")?
+
+    let preview_str = ""
+    let products = Vec.new<CookProduct>()
+    if compile || probe.is_some() {
+        let has_sel = false
+        let sel_a: u64 = 0u64
+        let sel_b: u64 = 0u64
+        let who_json = ""
+        let calls_json = ""
+        if probe is .Some(pargs) {
+            let pa: [str; 2] = ["source", "time"]
+            cook_keys_allowed(pargs, "args", pa)?
+            let time = cook_scalar(pargs, "time", first_centre, 0.0, duration)?
+            let pos = time.to_f32() * rate.to_f32()
+            let a_raw = pos.to_u64()
+            let a = if a_raw < n - 1u64 { a_raw } else { n - 1u64 }
+            let b = if a + 1u64 < n - 1u64 { a + 1u64 } else { n - 1u64 }
+            let t = (pos - a.to_f32()).to_f64()
+            let mouth: [f64; 4] = [
+                frames[a].mouth[0u64] + t * (frames[b].mouth[0u64] - frames[a].mouth[0u64]),
+                frames[a].mouth[1u64] + t * (frames[b].mouth[1u64] - frames[a].mouth[1u64]),
+                frames[a].mouth[2u64] + t * (frames[b].mouth[2u64] - frames[a].mouth[2u64]),
+                frames[a].mouth[3u64] + t * (frames[b].mouth[3u64] - frames[a].mouth[3u64]),
+            ]
+            let cue = if t < 0.5 { frames[a].cue } else { frames[b].cue }
+            let act = cook_actor_name(label)
+            preview_str = ",\"preview\":{\"time\":${cook_fmt_f64_ryu(time)},\"frame\":${a},\"cue\":${cue},\"mouth\":${cook_fmt_v4_f64(mouth)}}"
+            who_json = "{\"id\":${json_esc(act)},\"components\":{\"Dialogue\":{\"line\":${json_esc(label)},\"requested\":2,\"allowed\":2,\"channels\":15,\"source\":${cook_fmt_f64_ryu(time)},\"manual\":true}}}"
+            calls_json = "[{\"tick\":2,\"method\":\"face\",\"args\":{\"actor\":${json_esc(act)}}}]"
+            has_sel = true; sel_a = a / 64u64; sel_b = b / 64u64
+        }
+        let page_names = Vec.with_capacity<Option<str>>(page_count)
+        for _ in 0u64..page_count { page_names.push(.None) }
+        let page_ents = Vec.new<str>()
+        for page in 0u64..page_count {
+            if has_sel && page != sel_a && page != sel_b { continue }
+            let key = "${label}Page${fmt_pad3(page)}"
+            let data = Vec.filled<[f64; 4]>(256u64, [0.0; 4])
+            let base = page * 64u64
+            let end = if base + 64u64 < n { base + 64u64 } else { n }
+            for k in 0u64..(end - base) {
+                let fr = frames[base + k]
+                data[k * 4u64] = fr.mouth
+                data[k * 4u64 + 2u64] = [0.0, 0.0, fr.cue.to_f64(), (base + k).to_f64() / fps]
+            }
+            page_names[page] = .Some(key.clone())
+            page_ents.push("{\"id\":${json_esc(key)},\"components\":{\"SpeechPage\":{\"frames\":${cook_fmt_v4_f64_slice(data.view_of())}}}}")
+        }
+        let track = parse_hex_u32_prefix(sha)
+        let utt_ent = "{\"id\":${json_esc(label)},\"components\":{\"Utterance\":{\"pages\":${json_fmt_opt_str_slice(page_names.view_of())},\"size\":${n},\"fps\":${rate},\"quality\":2,\"track\":${track}}}}"
+        let eb = std.bytes.Bytes.with_capacity(512u64)
+        eb.push_byte(91u8)
+        eb.push_str(utt_ent)
+        for i in 0u64..page_ents.len() { eb.push_byte(44u8); eb.push_str(page_ents[i]) }
+        if !compile { eb.push_byte(44u8); eb.push_str(who_json) }
+        eb.push_byte(93u8)
+        let ent_json = std.text.from_utf8_lossy(eb.view_of())
+        if compile {
+            products.push(CookProduct { id: "entities", mime: COOK_JSON_MIME, data: move ent_json })
+        } else {
+            products.push(CookProduct { id: "case", mime: COOK_JSON_MIME, data: "{\"seed\":1978,\"ticks\":2,\"entities\":${ent_json},\"calls\":${calls_json}}" })
+        }
+    }
+    let lbl_b = std.bytes.Bytes.with_capacity(64u64)
+    lbl_b.push_byte(123u8)
+    for i in 0u64..labels.len() {
+        if i > 0u64 { lbl_b.push_byte(44u8) }
+        if labels.key_at(i) is .Some(lk) && labels.val_at_view(i) is .Some(lv) {
+            lbl_b.push_str("${json_esc(lk)}:${lv + 0u64}")
+        }
+    }
+    lbl_b.push_byte(125u8)
+    let labels_json = std.text.from_utf8_lossy(lbl_b.view_of())
+
+    let report = "{\"fps\":${rate},\"duration\":${cook_fmt_f64_ryu(duration)},\"frames\":${n},\"pages\":${page_count},\"quality\":2,\"channels\":[\"jaw\",\"round\",\"spread\",\"seal\"],\"labels\":${labels_json},\"peak\":${cook_fmt_v4_f64(peak)},\"overlap\":${max_ov},\"coveredFrames\":${voiced},\"closureFrames\":${closures},\"windowSamples\":${work}${preview_str}}"
+    CookReply { report_json: move report, products: move products }
+}

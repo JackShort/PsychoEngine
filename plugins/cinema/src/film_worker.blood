@@ -1,0 +1,446 @@
+/// The browser that renders the frames of a film, and the metrics and receipts of a run.
+namespace pe_cinema
+
+// ============================================================================
+// Pipelined Next Browser Worker (`plugins/cinema/src/{render,worker}.rs`, commit `a403915f3`)
+// ============================================================================
+
+/// Two browsers side by side may take this much GPU memory (4 GiB total -> 2 GiB each).
+/// A game needing more than 2 GiB waits for the next browser instead.
+pub const FILM_BROWSER_BESIDE_BYTES: u64 = 4u64 << 30u64
+
+/// Per-browser readback budget before recycling to a fresh browser (2 GiB).
+pub const FILM_BROWSER_BUDGET_BYTES: u64 = 2u64 << 30u64
+
+/// Remaining film readback bytes expected by the browser worker (`render.rs::Crew::expect`).
+/// `interface` contributes 4 bytes/px; other planes contribute 0 if `traced` (handled by native
+/// path tracer) or 16 bytes/px (`RGBA32F`) if rendered by the browser.
+@deterministic
+pub fn expected_film_readback_bytes(
+    frames_left: u64,
+    planes: [str],
+    traced: bool,
+    width: u32,
+    height: u32,
+) -> u64 {
+    let bytes_per_pixel: u64 = 0u64
+    for i in 0u64..planes.len() {
+        let p = planes[i]
+        if p == "interface" {
+            bytes_per_pixel += 4u64
+        } else if !traced {
+            bytes_per_pixel += 16u64
+        }
+    }
+    frames_left * bytes_per_pixel * width.to_u64() * height.to_u64()
+}
+
+/// Whether to open the next browser now so it is ready when the current one hits `budget` bytes.
+/// Exact port of `plugins/cinema/src/worker.rs::due` (commit `a403915f3`).
+@deterministic
+pub fn next_browser_due(
+    budget: u64,
+    done: u64,
+    left: u64,
+    since_secs: f64,
+    opening_secs: f64,
+) -> bool {
+    if done == 0u64 || done >= budget || left <= (budget - done) {
+        return false
+    }
+    let until = since_secs * (budget - done).to_f64() / done.to_f64()
+    until < opening_secs * 1.25
+}
+
+/// A spare browser worker pre-opened beside the active browser; holds no pixels until its turn.
+pub struct SpareBrowser {
+    pub worker_id: u64
+    pub open_sent: bool
+    pub setup_sent: bool
+    pub holds_pixels: bool
+    pub alive: bool
+}
+
+/// Pipelined film worker coordinator (`plugins/cinema/src/worker.rs::Worker`, commit `a403915f3`).
+/// Pre-opens a spare browser ahead of the 2 GiB readback budget when `gpuBytes <= 2 GiB`,
+/// promotes it seamlessly while retiring the old browser in the background, and falls back to
+/// a fresh browser if the spare exits early or if VRAM exceeds 2 GiB.
+pub struct FilmBrowserWorker {
+    pub active_id: u64
+    pub next_id: u64
+    pub is_browser: bool
+    pub budget: u64
+    pub batch: u64
+    pub ready_secs: f64
+    pub opening_secs: f64
+    pub left: u64
+    pub readback_bytes: u64
+    pub batches: u32
+    pub gone: bool
+    pub gpu_bytes: Option<u64>
+    pub setup_expected: Option<std.json.Value>
+    pub spare: Option<SpareBrowser>
+    pub closing_ids: Vec<u64>
+    pub closed_ids: Vec<u64>
+}
+
+pub fn FilmBrowserWorker.new_browser(budget: u64, now_secs: f64) -> FilmBrowserWorker {
+    FilmBrowserWorker {
+        active_id: 1u64
+        next_id: 2u64
+        is_browser: true
+        budget
+        batch: 0u64
+        ready_secs: now_secs
+        opening_secs: 0.0
+        left: 0u64
+        readback_bytes: 0u64
+        batches: 1u32
+        gone: false
+        gpu_bytes: .None
+        setup_expected: .None
+        spare: .None
+        closing_ids: Vec.new<u64>()
+        closed_ids: Vec.new<u64>()
+    }
+}
+
+pub fn FilmBrowserWorker.new_player(now_secs: f64) -> FilmBrowserWorker {
+    FilmBrowserWorker {
+        active_id: 1u64
+        next_id: 2u64
+        is_browser: false
+        budget: 18446744073709551615u64
+        batch: 0u64
+        ready_secs: now_secs
+        opening_secs: 0.0
+        left: 0u64
+        readback_bytes: 0u64
+        batches: 1u32
+        gone: false
+        gpu_bytes: .None
+        setup_expected: .None
+        spare: .None
+        closing_ids: Vec.new<u64>()
+        closed_ids: Vec.new<u64>()
+    }
+}
+
+/// Updates how many bytes of film remain (`render.rs::Crew::expect`).
+pub fn FilmBrowserWorker.expect_frames(
+    mut w: FilmBrowserWorker,
+    frames_left: u64,
+    planes: [str],
+    traced: bool,
+    width: u32,
+    height: u32,
+) {
+    w.left = expected_film_readback_bytes(frames_left, planes, traced, width, height)
+}
+
+/// Records completion of the initial `start` RPC, measuring browser open time and GPU memory.
+pub fn FilmBrowserWorker.record_start(
+    mut w: FilmBrowserWorker,
+    move report: std.json.Value,
+    began_secs: f64,
+    now_secs: f64,
+) {
+    let since_ready = if now_secs >= w.ready_secs { now_secs - w.ready_secs } else { 0.0 }
+    let capped = (if now_secs >= began_secs { now_secs - began_secs } else { 0.0 }) + 10.0
+    w.opening_secs = if since_ready < capped { since_ready } else { capped }
+    w.ready_secs = now_secs
+    w.gpu_bytes = match jget(report, "gpuBytes") {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+    w.setup_expected = .Some(move report)
+}
+
+/// Opens the spare browser when `gpuBytes <= BESIDE / 2` (2 GiB) and `next_browser_due` is true.
+/// Returns `true` if a new spare browser was spawned.
+pub fn FilmBrowserWorker.look_ahead(mut w: FilmBrowserWorker, now_secs: f64) -> bool {
+    if !w.is_browser || w.setup_expected is .None || w.spare is .Some(_) {
+        return false
+    }
+    let small = match w.gpu_bytes {
+        .Some(n) => n <= (FILM_BROWSER_BESIDE_BYTES / 2u64)
+        .None => false
+    }
+    let since = if now_secs >= w.ready_secs { now_secs - w.ready_secs } else { 0.0 }
+    if !small || !next_browser_due(w.budget, w.batch, w.left, since, w.opening_secs) {
+        return false
+    }
+    let id = w.next_id
+    w.next_id += 1u64
+    w.spare = .Some(SpareBrowser {
+        worker_id: id
+        open_sent: true
+        setup_sent: true
+        holds_pixels: false
+        alive: true
+    })
+    true
+}
+
+/// Records a completed readback stripe/plane (`worker.rs::ask`) and triggers `look_ahead`.
+pub fn FilmBrowserWorker.record_readback(mut w: FilmBrowserWorker, bytes: u64, now_secs: f64) -> bool {
+    w.readback_bytes += bytes
+    w.batch += bytes
+    w.left = if w.left > bytes { w.left - bytes } else { 0u64 }
+    w.look_ahead(now_secs)
+}
+
+/// Whether the active browser must be recycled before the next request (`worker.rs::attempt`).
+pub fn FilmBrowserWorker.needs_renew(w: FilmBrowserWorker) -> bool {
+    w.gone || w.batch >= w.budget
+}
+
+/// Drains any previously background-closing worker handles (`worker.rs::closed`).
+pub fn FilmBrowserWorker.join_closing(mut w: FilmBrowserWorker) {
+    for i in 0u64..w.closing_ids.len() {
+        w.closed_ids.push(w.closing_ids[i])
+    }
+    w.closing_ids.clear()
+}
+
+/// Recycles to the pre-opened spare browser if available & healthy, or falls back to a fresh
+/// browser (`worker.rs::renew`). Returns `true` when the spare was promoted.
+pub fn FilmBrowserWorker.renew(
+    mut w: FilmBrowserWorker,
+    now_secs: f64,
+    fresh_open_secs: f64,
+    move spare_report: Option<std.json.Value>,
+    move fresh_report: Option<std.json.Value>,
+) -> bool fails { CinemaError } {
+    w.gone = false
+    w.batch = 0u64
+    w.batches += 1u32
+    let actual: Option<std.json.Value> = .None
+    let promoted_spare = false
+
+    let taken_spare = move w.spare
+    w.spare = .None
+    if taken_spare is .Some(sp) {
+        if w.setup_expected is .Some(_) {
+            let old_id = w.active_id
+            w.active_id = sp.worker_id
+            // Finish closing any previous worker, then retire `old_id` in the background.
+            w.join_closing()
+            w.closing_ids.push(old_id)
+            if sp.alive {
+                if spare_report is .Some(rep) {
+                    actual = .Some(move rep)
+                    promoted_spare = true
+                }
+            }
+        }
+    }
+
+    if actual is .None {
+        // Retire current worker synchronously and spawn a fresh one.
+        w.closed_ids.push(w.active_id)
+        let id = w.next_id
+        w.next_id += 1u64
+        w.active_id = id
+        if w.setup_expected is .Some(_) {
+            if fresh_report is .Some(rep) {
+                actual = .Some(move rep)
+                w.opening_secs = fresh_open_secs
+            }
+        }
+    }
+
+    if w.setup_expected is .Some(exp) {
+        let matched = match actual {
+            .Some(act) => jencode_canonical(act) == jencode_canonical(exp)
+            .None => false
+        }
+        if !matched {
+            fail cin_err("player, replay or GPU changed between film batches")
+        }
+    }
+    w.ready_secs = now_secs
+    promoted_spare
+}
+
+/// Clean shutdown of active, spare, and background-closing workers (`worker.rs::Drop`).
+pub fn FilmBrowserWorker.drop_all(mut w: FilmBrowserWorker) {
+    w.closed_ids.push(w.active_id)
+    let taken_spare = move w.spare
+    w.spare = .None
+    if taken_spare is .Some(sp) {
+        w.closed_ids.push(sp.worker_id)
+    }
+    w.join_closing()
+}
+
+/// Compare two level visit lists including same-room restarts (`audit.rs::level_difference`).
+pub fn level_difference(saved: [TakeLevelChange], expected: [TakeLevelChange]) -> Option<std.json.Value> {
+    let n = if saved.len() > expected.len() { saved.len() } else { expected.len() }
+    for i in 0u64..n {
+        let has_s = i < saved.len()
+        let has_e = i < expected.len()
+        if has_s && has_e && saved[i] == expected[i] { continue }
+        let reason = if !has_s { "missing visit" } else if !has_e { "unexpected visit" } else { "visit differs" }
+        let o = JObj.new()
+        o.put("visit", ju64(i))
+        o.put("reason", jstr(reason))
+        if has_s {
+            let so = JObj.new()
+            so.put("level", jstr(saved[i].level))
+            so.put("tick", ju32(saved[i].tick))
+            o.put("recorded", so.build())
+        }
+        if has_e {
+            let eo = JObj.new()
+            eo.put("level", jstr(expected[i].level))
+            eo.put("tick", ju32(expected[i].tick))
+            o.put("headless", eo.build())
+        }
+        return .Some(o.build())
+    }
+    .None
+}
+
+/// Compare two runtime component hash maps (`preflight.rs::runtime`).
+pub fn runtime_diff(current: pe_codec.SortedMap<str>, pinned: pe_codec.SortedMap<str>) -> std.json.Value {
+    let all_keys = pe_codec.SortedMap.new<u8>()
+    for i in 0u64..current.len() {
+        if current.key_at(i) is .Some(k) { let _ = all_keys.insert(k.to_owned(), 1u8) }
+    }
+    for i in 0u64..pinned.len() {
+        if pinned.key_at(i) is .Some(k) { let _ = all_keys.insert(k.to_owned(), 1u8) }
+    }
+    let changed = Vec.new<std.json.Value>()
+    for i in 0u64..all_keys.len() {
+        if all_keys.key_at(i) is .Some(k) {
+            let cv: Option<str> = match current.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+            let pv: Option<str> = match pinned.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+            if cv != pv {
+                let co = JObj.new()
+                co.put("file", jstr(k.to_owned()))
+                co.put("pinned", match pv { .Some(s) => jstr(s), .None => jnull() })
+                co.put("current", match cv { .Some(s) => jstr(s), .None => jnull() })
+                changed.push(co.build())
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("matches", jbool(changed.is_empty()))
+    o.put("changedFiles", jlist(move changed))
+    o.build()
+}
+
+/// Metric streaming summary (`metrics.rs::Statistic` & `Test`).
+@derive(Copy, Eq, Show)
+pub struct MetricPoint {
+    pub frame: u32
+    pub value: f64
+}
+
+@derive(Eq, Show)
+pub struct MetricStat {
+    pub samples: u32
+    pub mean: f64
+    pub first: Option<MetricPoint>
+    pub last: Option<MetricPoint>
+    pub low: Option<MetricPoint>
+    pub high: Option<MetricPoint>
+}
+
+@deterministic
+pub fn MetricStat.new() -> MetricStat {
+    MetricStat { samples: 0u32, mean: 0.0, first: .None, last: .None, low: .None, high: .None }
+}
+
+@deterministic
+pub fn MetricStat.observe(mut s: MetricStat, pt: MetricPoint) {
+    s.samples += 1u32
+    s.mean = s.mean + (pt.value - s.mean) / s.samples.to_f64()
+    if s.first is .None { s.first = .Some(pt) }
+    s.last = .Some(pt)
+    let is_low = match s.low { .Some(p) => p.value > pt.value, .None => true }
+    if is_low { s.low = .Some(pt) }
+    let is_high = match s.high { .Some(p) => p.value < pt.value, .None => true }
+    if is_high { s.high = .Some(pt) }
+}
+
+/// Canonical Edit Decision List (EDL) / Shot Manifest builder.
+@derive(Eq, Show)
+pub struct EdlEntry {
+    pub index: u32
+    pub shot_id: str
+    pub start_frame: u32
+    pub end_frame: u32
+    pub dissolve: u32
+    pub start_tc: str
+    pub end_tc: str
+    pub start_sample: u64
+    pub end_sample: u64
+    pub speed: f64
+}
+
+pub fn build_edl_manifest(seq: Sequence) -> Vec<EdlEntry> {
+    let out = Vec.with_capacity<EdlEntry>(seq.shots.len())
+    for i in 0u64..seq.shots.len() {
+        let s = seq.shots[i]
+        out.push(EdlEntry {
+            index: (i + 1u64).to_u32()
+            shot_id: s.id.clone()
+            start_frame: s.range[0u64]
+            end_frame: s.range[1u64]
+            dissolve: s.dissolve
+            start_tc: timecode(s.range[0u64], seq.fps)
+            end_tc: timecode(s.range[1u64], seq.fps)
+            start_sample: seq.sample(s.range[0u64])
+            end_sample: seq.sample(s.range[1u64])
+            speed: s.speed
+        })
+    }
+    out
+}
+
+/// Deterministic checkpoint stride helper (`plugins/cinema/src/checkpoint.rs::every`).
+@deterministic
+pub fn checkpoint_every(non_empty_flags: [bool]) -> u64 {
+    let every: u64 = 1u64
+    let n = non_empty_flags.len()
+    while every <= 2u64 * n + 1u64 {
+        let any_empty = false
+        let idx = every - 1u64
+        while idx < n {
+            if !non_empty_flags[idx] {
+                any_empty = true
+                break
+            }
+            idx += every
+        }
+        if !any_empty { return every }
+        every *= 2u64
+    }
+    every
+}
+
+/// Inputs for sealing a canonical v2 frame receipt (`plugins/cinema/src/records.rs::signature`).
+@derive(Eq, Show)
+pub struct ReceiptSealInput {
+    pub plan_id: str
+    pub frame: u32
+    pub files_json: str
+    pub schedule_json: str
+    pub sample_json: str
+    pub timecode: str
+}
+
+/// Compute canonical receipt seal matching `plugins/cinema/src/records.rs::signature` (v2).
+pub fn seal_frame_receipt(inp: ReceiptSealInput) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("cinema.receipt.v2:")
+    h.update_str(inp.plan_id)
+    h.update_u32_le(inp.frame)
+    h.update_str(inp.files_json)
+    h.update_str(inp.schedule_json)
+    h.update_str(inp.sample_json)
+    h.update_str(inp.timecode)
+    h.finish_hex()
+}

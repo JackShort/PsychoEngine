@@ -1,0 +1,726 @@
+/// Cooks surfaces, presentations, grids and the bank of pictures.
+namespace pe_vfx
+
+// ============================================================================
+// Surfaces (`plugins/vfx/src/cook/surfaces.rs`)
+// ============================================================================
+
+pub fn surfaces_parse(rule: std.json.Value) -> SurfaceFilter fails { VfxError } {
+    check_fields(rule, "version mode ids")?
+    let _ = check_uint(rule, "version", 0u32, 1u32, 1u32)?
+    let mode_s = check_string(rule, "mode")?
+    let marker: u32 = if mode_s == "allow" { 1u32 } else if mode_s == "deny" { 2u32 } else { fail vfx_err("mode must be allow or deny") }
+    let list = check_arr(rule, "ids", 1u64, DECAL_FILTER_LIMIT)?
+    let ids = [0u32; 128]
+    for i in 0u64..list.len() {
+        let .Some(d) = list[i].as_f64() else { fail vfx_err("ids[${i}] must be a positive u32 materialIds value") }
+        if !std.f64.is_finite(d) || d < 1.0 || d > 4294967295.0 || std.f64.floor(d) != d {
+            fail vfx_err("ids[${i}] must be a positive u32 materialIds value")
+        }
+        let id = d.to_u32()
+        for prev in 0u64..i {
+            if ids[prev] == id { fail vfx_err("ids[${i}] duplicates ${id}") }
+        }
+        ids[i] = id
+    }
+    // Sort ascending
+    let n = list.len()
+    let a: u64 = 1u64
+    while a < n {
+        let b = a
+        while b > 0u64 && ids[b - 1u64] > ids[b] {
+            let tmp = ids[b - 1u64]; ids[b - 1u64] = ids[b]; ids[b] = tmp
+            b -= 1u64
+        }
+        a += 1u64
+    }
+    SurfaceFilter { marker, count: n.to_u32(), ids }
+}
+
+pub fn surfaces_describe(f: SurfaceFilter, ei: u64) -> std.json.Value {
+    let ids_v = Vec.with_capacity<std.json.Value>(f.count.to_u64())
+    for k in 0u64..f.count.to_u64() { ids_v.push(ju32(f.ids[k])) }
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("mode", jstr(if f.marker == 1u32 { "allow" } else { "deny" }))
+    o.put("ids", jlist(move ids_v))
+    o.put("signal", jstr("@materialIds"))
+    o.put("marker", ju32(f.marker))
+    o.put("markerOffset", ju64(4u64 * ei))
+    o.put("idsOffset", ju64(4u64 * (PLAN_EMITTERS + ei * DECAL_FILTER_LIMIT)))
+    o.build()
+}
+
+pub fn surfaces_product(s: CookSystem, mut report: std.json.Value, mut products: Vec<CookProduct>) {
+    if !s.has_surfaces() { return }
+    let words = PLAN_EMITTERS * (1u64 + DECAL_FILTER_LIMIT)
+    let values = Vec.filled<u32>(words, 0u32)
+    let em_names = Vec.new<std.json.Value>()
+    for i in 0u64..PLAN_EMITTERS {
+        if s.surfaces[i] is .Some(f) {
+            values[i] = f.marker
+            let base = PLAN_EMITTERS + i * DECAL_FILTER_LIMIT
+            for k in 0u64..DECAL_FILTER_LIMIT { values[base + k] = f.ids[k] }
+            if i < s.names.len() { em_names.push(jstr(s.names[i])) }
+        }
+    }
+    let bytes = Vec.with_capacity<u8>(words * 4u64)
+    for i in 0u64..words { push_u32_le(mut bytes, values[i]) }
+    let info = JObj.new()
+    info.put("product", jstr("surfaces"))
+    info.put("bytes", ju64(bytes.len()))
+    info.put("sha256", jstr(pe_codec.sha256(bytes.view_of())))
+    info.put("emitters", jlist(move em_names))
+    info.put("stage", jstr("decal projection"))
+    info.put("signal", jstr("@materialIds"))
+    let graphics = match jget(report, "graphics") {
+        .Some(g) => if g.is_object() { g } else { jobj_empty() }
+        .None => jobj_empty()
+    }
+    jset(mut graphics, "surfaces", info.build())
+    jset(mut report, "graphics", move graphics)
+    products.push(CookProduct.new("surfaces", COOK_MIME_RAW, move bytes))
+}
+
+// ============================================================================
+// Presentation & Grid (`plugins/vfx/src/cook/{presentation,grid}.rs`)
+// ============================================================================
+
+priv fn pres_writer(field: u32) -> Option<u64> {
+    if field == VIR_FIELD_POSITION { return .Some(1u64) }
+    if field == VIR_FIELD_VELOCITY { return .Some(2u64) }
+    if field == VIR_FIELD_SIZE { return .Some(3u64) }
+    if field == VIR_FIELD_ROTATION { return .Some(4u64) }
+    if field == VIR_FIELD_TINT { return .Some(5u64) }
+    .None
+}
+
+pub fn presentation_program(
+    def: std.json.Value,
+    definitions: std.json.Value,
+    offset: u64,
+    producer: bool,
+    consumer: bool,
+) -> (VirProgram, std.json.Value) fails { VfxError } {
+    if jhas(def, "attributes") {
+        fail vfx_err("presentation has no persistent attributes. Use a particleUpdate module for state")
+    }
+    if jget(def, "inputs") is .Some(inps) {
+        if inps is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if jhas(values[i], "slot") {
+                    fail vfx_err("inputs.${keys[i]}: use a symbolic param binding")
+                }
+            }
+        }
+    }
+    let checked = vir_bind_module(def, definitions)?
+    jset(mut checked, "stage", jstr("particleUpdate"))
+    if producer || consumer {
+        let fd = JObj.new()
+        fd.put("type", jstr("vec4")); fd.put("slot", ju32(0u32))
+        fd.put("initial", jvec4([0.0f32; 4]))
+        fd.put("min", jf32(-10000.0f32)); fd.put("max", jf32(10000.0f32))
+        fd.put("writable", jbool(producer))
+        let attrs = JObj.new(); attrs.put("field", fd.build())
+        jset(mut checked, "attributes", attrs.build())
+    }
+    let compiled = vir_compile_module(checked)?
+    let prog = compiled.program
+    let meta = compiled.report
+    let op_count = prog.words[1u64].to_u64()
+    let pc: u64 = VIR_HEADER
+    let sm = jget_or_null(meta, "sourceMap")
+    let sm_out = Vec.with_capacity<std.json.Value>(op_count)
+    for step in 0u64..op_count {
+        let loc = match sm {
+            .List { items } => if step < items.len() { jclone(items[step]) } else { jobj_empty() }
+            _ => jobj_empty()
+        }
+        let line = jget_or_null(loc, "line").as_u64().unwrap_or(1u64)
+        let col = jget_or_null(loc, "column").as_u64().unwrap_or(1u64)
+        let site = "source:${line}:${col}"
+        if step >= PRESENTATION_REGISTERS {
+            fail vfx_err("${site}: display programs permit ${PRESENTATION_REGISTERS} instructions including writes")
+        }
+        let .Some(ins) = vir_decode(prog, mut pc) else { fail vfx_err("invalid register program") }
+        if ins.op == VIR_OP_GET && producer {
+            if ins.arg != VIR_FIELD_DT && ins.arg != VIR_FIELD_POSITION && ins.arg != VIR_FIELD_AGE && ins.arg != VIR_FIELD_ORDINAL {
+                fail vfx_err("${site}: grid programs can read only p.position, p.age, p.id, inputs and dt")
+            }
+        } else if ins.op == VIR_OP_PUT && producer {
+            if ins.arg != VIR_FIELD_CUSTOM || ins.ty != 4u32 {
+                fail vfx_err("${site}: grid programs return only field as a vec4")
+            }
+        } else if ins.op == VIR_OP_PUT {
+            if pres_writer(ins.arg) is .None {
+                fail vfx_err("${site}: write only position, velocity, size, rotation or tint. Change lifetime in particleUpdate")
+            }
+        } else if ins.op == VIR_OP_CURVE || ins.op == VIR_OP_GRADIENT || ins.op == VIR_OP_TEXTURE || ins.op == VIR_OP_FIELD {
+            fail vfx_err("${site}: table sampling is available in particleUpdate only")
+        } else if !((ins.op >= 1u32 && ins.op <= 39u32) || ins.op == VIR_OP_STEP || ins.op == VIR_OP_SMOOTH) {
+            fail vfx_err("${site}: unsupported GPU operation")
+        }
+        let _ = jremove(mut loc, "wgslLine")
+        let _ = jremove(mut loc, "wgslThrough")
+        let _ = jremove(mut loc, "offset")
+        jset(mut loc, "productOffset", ju64((offset + 8u64 + step * 8u64) * 4u64))
+        sm_out.push(move loc)
+    }
+    jset(mut meta, "sourceMap", jlist(move sm_out))
+    (move prog, move meta)
+}
+
+pub fn presentation_encode(prog: VirProgram, mut dst: Vec<u32>, base_off: u64) {
+    let n = prog.words[1u64].to_u64()
+    dst[base_off] = prog.words[1u64]
+    let pc: u64 = VIR_HEADER
+    for i in 0u64..n {
+        let .Some(ins) = vir_decode(prog, mut pc) else { break }
+        if ins.op == VIR_OP_PUT {
+            let slot = if ins.arg == VIR_FIELD_CUSTOM {
+                6u64
+            } else {
+                match pres_writer(ins.arg) { .Some(w) => w, .None => 0u64 }
+            }
+            if slot != 0u64 { dst[base_off + slot] = ins.ids[0u64].to_u32() + 1u32 }
+        }
+        let b = base_off + 8u64 + i * 8u64
+        dst[b] = ins.op
+        dst[b + 1u64] = ins.arg
+        dst[b + 2u64] = ins.ids[0u64].to_u32()
+            | (ins.ids[1u64].to_u32() << 8u32)
+            | (ins.ids[2u64].to_u32() << 16u32)
+            | (ins.ids[3u64].to_u32() << 24u32)
+        dst[b + 3u64] = vir_lanes(ins.ty).to_u32()
+        if ins.op == VIR_OP_LITERAL {
+            let plen = ins.payload_end - ins.payload_start
+            for k in 0u64..plen {
+                dst[b + 4u64 + k] = prog.words[ins.payload_start + k]
+            }
+        }
+    }
+}
+
+pub fn grid_compile(mut s: CookSystem, ei: u64, def: std.json.Value) fails { VfxError } {
+    if s.grid_count() >= GRID_LIMIT {
+        fail vfx_err("up to ${GRID_LIMIT} grids per plan, including linked members")
+    }
+    check_fields(def, "version stage id plane origin extent iterations source inputs writes")?
+    if jget_or_null(def, "version").as_u64().unwrap_or(0u64) != 1u64
+        || jget_or_null(def, "stage").as_str().unwrap_or("") != "grid" {
+        fail vfx_err("expected version 1 and stage grid")
+    }
+    let id = check_name(check_string(def, "id")?)?
+    let plane = check_selector(def, "plane", "xy xz yz", "xy")?
+    let origin = check_xyz(def, "origin", [0.0f32; 3])?
+    let extent = check_vec2(jget_or_null(def, "extent"), "extent")?
+    if extent[0u64] < 0.001f32 || extent[1u64] < 0.001f32 {
+        fail vfx_err("extent: both axes must span at least 0.001 m")
+    }
+    let iterations = check_uint(def, "iterations", 0u32, 0u32, 4u32)?
+    let writes_arr = check_arr(def, "writes", 1u64, 1u64)?
+    if writes_arr[0u64].as_str().unwrap_or("") != "field" {
+        fail vfx_err("writes: declare [\"field\"] and return a vec4")
+    }
+    let module_doc = jclone(def)
+    let _ = jremove(mut module_doc, "plane")
+    let _ = jremove(mut module_doc, "origin")
+    let _ = jremove(mut module_doc, "extent")
+    let _ = jremove(mut module_doc, "iterations")
+    let slot = s.grid_count()
+    let offset = GRID_BASE + slot * GRID_STRIDE
+    let (prog, meta) = presentation_program(module_doc, s.definitions, offset, true, false)?
+    let plane_name = if plane == 0u32 { "xy" } else if plane == 1u32 { "xz" } else { "yz" }
+    let g_info = JObj.new()
+    g_info.put("id", jstr(id)); g_info.put("version", ju32(1u32)); g_info.put("stage", jstr("grid"))
+    g_info.put("slot", ju64(slot))
+    g_info.put("execution", jstr("WebGPU update before publish. Derived visual values only."))
+    g_info.put("dependencies", jstrs(["looks", "controls"]))
+    g_info.put("output", jstr("fields")); g_info.put("consumer", jstr("publish"))
+    g_info.put("dimensions", ju32x2([8u32, 8u32]))
+    g_info.put("origin", jvec3(origin)); g_info.put("extent", jvec2(extent)); g_info.put("plane", jstr(plane_name))
+    g_info.put("sample", jstr("bilinear at committed world position, clamp edges"))
+    let flt = JObj.new()
+    flt.put("iterations", ju32(iterations)); flt.put("center", jf32(0.5f32))
+    flt.put("perAxialNeighbor", jf32(0.125f32)); flt.put("boundary", jstr("clamp"))
+    g_info.put("filter", flt.build())
+    g_info.put("bounds", jvec2([-10000.0f32, 10000.0f32]))
+    g_info.put("sourceMap", jget_or_null(meta, "sourceMap"))
+    g_info.put("inputs", jget_or_null(meta, "inputs"))
+    g_info.put("reads", jget_or_null(meta, "reads"))
+    g_info.put("writes", jget_or_null(meta, "writes"))
+    g_info.put("instructions", ju32(prog.words[1u64]))
+    let pi = JObj.new()
+    pi.put("cells", ju64(GRID_CELLS))
+    pi.put("programInstructions", ju64(GRID_CELLS * prog.words[1u64].to_u64()))
+    pi.put("filterCells", ju64(GRID_CELLS * iterations.to_u64()))
+    g_info.put("perInstance", pi.build())
+    let st = JObj.new()
+    st.put("resource", jstr("fields")); st.put("tileBytes", ju64(GRID_TILE_BYTES))
+    st.put("firstByte", ju64(slot * GRID_TILE_BYTES * ENGINE_INSTANCES))
+    st.put("instanceStride", ju64(GRID_TILE_BYTES)); st.put("headerBytes", ju32(32u32))
+    st.put("format", jstr("vec4f, x fastest"))
+    g_info.put("storage", st.build())
+    g_info.put("clock", jstr("instance tick / 60, held on pause"))
+    g_info.put("reducedFlash", jstr("bypass"))
+    g_info.put("reference", jstr("previewDisplay with instanceTick"))
+    g_info.put("stateful", jbool(false))
+
+    let pres = jget_or_null(s.info[ei], "presentation")
+    jset(mut pres, "grid", g_info.build())
+    jset(mut s.info[ei], "presentation", move pres)
+    s.grids[ei] = .Some(GridSpec { program: move prog, origin, extent, plane, iterations })
+    s.plan.flags = s.plan.flags | FLAG_VISUAL_GRID
+}
+
+pub fn presentation_compile(mut s: CookSystem, ei: u64, e: PlanEmitter, def: std.json.Value) fails { VfxError } {
+    if jget_or_null(def, "version").as_u64().unwrap_or(0u64) != 1u64
+        || jget_or_null(def, "stage").as_str().unwrap_or("") != "presentation" {
+        fail vfx_err("expected version 1 and stage presentation")
+    }
+    if (e.flags & NATIVE_LIGHT) != 0u32 {
+        fail vfx_err("native lights use committed positions. Put visual-only motion on a separate emitter")
+    }
+    let display = jclone(def)
+    let stage = jget(display, "grid")
+    let _ = jremove(mut display, "grid")
+    let has_stage = stage is .Some(_)
+    let (prog, meta) = presentation_program(display, s.definitions, ei * PRESENTATION_WORDS, false, has_stage)?
+    let p_info = JObj.new()
+    p_info.put("version", ju32(1u32)); p_info.put("stage", jstr("presentation"))
+    p_info.put("id", jget_or_null(meta, "id")); p_info.put("ir", jstr("VIR1"))
+    p_info.put("execution", jstr("WebGPU particle pass"))
+    p_info.put("reads", jget_or_null(meta, "reads")); p_info.put("writes", jget_or_null(meta, "writes"))
+    p_info.put("inputs", jget_or_null(meta, "inputs")); p_info.put("sourceMap", jget_or_null(meta, "sourceMap"))
+    p_info.put("instructions", ju32(prog.words[1u64]))
+    p_info.put("limit", ju64(PRESENTATION_REGISTERS))
+    p_info.put("upperInstructions", ju32(e.capacity * prog.words[1u64]))
+    p_info.put("stateful", jbool(false)); p_info.put("reference", jstr("previewDisplay"))
+    p_info.put("reducedFlash", jstr("committed row")); p_info.put("simulation", jstr("unchanged"))
+    p_info.put("timing", jnull())
+    jset(mut s.info[ei], "presentation", p_info.build())
+    if stage is .Some(gdef) {
+        let reads_field = match jget_or_null(meta, "reads") {
+            .List { items } => {
+                let ok = false
+                for k in 0u64..items.len() {
+                    if items[k].as_str().unwrap_or("") == "field" { ok = true; break }
+                }
+                ok
+            }
+            _ => false
+        }
+        if !reads_field {
+            fail vfx_err("grid: consume the generated vec4 using p.field in the presentation function")
+        }
+        grid_compile(mut s, ei, gdef) catch { VfxError { message } => fail vfx_err("grid.${message}") }
+    }
+    s.display[ei] = .Some(move prog)
+    s.plan.flags = s.plan.flags | FLAG_PRESENTATION
+}
+
+pub fn presentation_product(s: CookSystem, mut report: std.json.Value, mut products: Vec<CookProduct>) {
+    let last: i64 = -1i64
+    let disp_count: u64 = 0u64
+    for i in 0u64..PLAN_EMITTERS {
+        if s.display[i] is .Some(_) { last = i.to_i64(); disp_count += 1u64 }
+    }
+    if last < 0i64 { return }
+    let gcount = s.grid_count()
+    let word_len = if gcount > 0u64 {
+        GRID_BASE + GRID_STRIDE * gcount
+    } else {
+        PRESENTATION_WORDS * (last.to_u64() + 1u64)
+    }
+    let words = Vec.filled<u32>(word_len, 0u32)
+    for i in 0u64..PLAN_EMITTERS {
+        if s.display[i] is .Some(prog) {
+            presentation_encode(prog, mut words, i * PRESENTATION_WORDS)
+        }
+    }
+    if gcount > 0u64 {
+        let slot: u64 = 0u64
+        for i in 0u64..PLAN_EMITTERS {
+            if s.grids[i] is .Some(g) {
+                words[i * PRESENTATION_WORDS + 6u64] = slot.to_u32() + 1u32
+                let start = GRID_BASE + slot * GRID_STRIDE
+                presentation_encode(g.program, mut words, start)
+                let meta = start + PRESENTATION_WORDS
+                words[meta] = std.f32.to_bits(g.origin[0u64])
+                words[meta + 1u64] = std.f32.to_bits(g.origin[1u64])
+                words[meta + 2u64] = std.f32.to_bits(g.origin[2u64])
+                words[meta + 3u64] = g.plane
+                words[meta + 4u64] = std.f32.to_bits(g.extent[0u64])
+                words[meta + 5u64] = std.f32.to_bits(g.extent[1u64])
+                words[meta + 6u64] = g.iterations
+                words[meta + 7u64] = s.plan.visual_owner(s.plan.members[i])
+                slot += 1u64
+            }
+        }
+    }
+    let bytes = Vec.with_capacity<u8>(words.len() * 4u64)
+    for i in 0u64..words.len() { push_u32_le(mut bytes, words[i]) }
+    let looks = JObj.new()
+    looks.put("product", jstr("presentation"))
+    looks.put("sha256", jstr(pe_codec.sha256(bytes.view_of())))
+    looks.put("bytes", ju64(bytes.len()))
+    looks.put("emitters", ju64(disp_count))
+    looks.put("controlBytes", ju64(ENGINE_INSTANCES * 17u64 * 16u64))
+    looks.put("headless", jstr("fixed-step measurements exclude visual-only programs. previewDisplay evaluates supplied rows."))
+    let graphics = match jget(report, "graphics") {
+        .Some(g) => if g.is_object() { g } else { jobj_empty() }
+        .None => jobj_empty()
+    }
+    jset(mut graphics, "looks", looks.build())
+    jset(mut report, "graphics", move graphics)
+    products.push(CookProduct.new("presentation", COOK_MIME_RAW, move bytes))
+}
+
+@deterministic
+priv fn v4_mix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0u64] + (b[0u64] - a[0u64]) * t,
+        a[1u64] + (b[1u64] - a[1u64]) * t,
+        a[2u64] + (b[2u64] - a[2u64]) * t,
+        a[3u64] + (b[3u64] - a[3u64]) * t,
+    ]
+}
+
+pub fn GridSpec.sample(g: GridSpec, position: [f32; 3], tick: u32, params: [[f32; 4]]) -> ([f32; 4], std.json.Value) fails { VfxError } {
+    let ax0: u64 = if g.plane == 2u32 { 1u64 } else { 0u64 }
+    let ax1: u64 = if g.plane == 0u32 { 1u64 } else { 2u64 }
+    let age = tick.to_f32() * VFX_DT
+    let data = [[0.0f32; 4]; 64]
+    for j in 0u64..64u64 {
+        let p = VirParticle.default()
+        p.age = age
+        p.position = g.origin
+        p.position[ax0] = p.position[ax0] + g.extent[0u64] * ((j % 8u64).to_f32() / 7.0f32)
+        p.position[ax1] = p.position[ax1] + g.extent[1u64] * ((j / 8u64).to_f32() / 7.0f32)
+        if !vir_evaluate_bound(g.program, mut p, VFX_DT, j.to_u32(), params) {
+            fail vfx_err("grid: non-finite result at cell ${j}")
+        }
+        data[j] = p.attrs
+    }
+    let initial = data
+    for _ in 0u32..g.iterations {
+        let prev = data
+        for j in 0u64..64u64 {
+            let x = j % 8u64
+            let y = j / 8u64
+            let xl = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let xr = if x < 7u64 { x + 1u64 } else { 7u64 }
+            let yd = if y > 0u64 { y - 1u64 } else { 0u64 }
+            let yu = if y < 7u64 { y + 1u64 } else { 7u64 }
+            let a = prev[xl + 8u64 * y]
+            let b = prev[xr + 8u64 * y]
+            let c = prev[x + 8u64 * yd]
+            let d = prev[x + 8u64 * yu]
+            for k in 0u64..4u64 {
+                data[j][k] = prev[j][k] * 0.5f32 + ((a[k] + b[k]) + (c[k] + d[k])) * 0.125f32
+            }
+        }
+    }
+    let u = pe_math.f32_clamp((position[ax0] - g.origin[ax0]) / g.extent[0u64], 0.0f32, 1.0f32) * 7.0f32
+    let v = pe_math.f32_clamp((position[ax1] - g.origin[ax1]) / g.extent[1u64], 0.0f32, 1.0f32) * 7.0f32
+    let xi = u.to_u64()
+    let yi = v.to_u64()
+    let x1 = if xi + 1u64 < 7u64 { xi + 1u64 } else { 7u64 }
+    let y1 = if yi + 1u64 < 7u64 { yi + 1u64 } else { 7u64 }
+    let r0 = v4_mix(data[xi + 8u64 * yi], data[x1 + 8u64 * yi], u - xi.to_f32())
+    let r1 = v4_mix(data[xi + 8u64 * y1], data[x1 + 8u64 * y1], u - xi.to_f32())
+    let sampled = v4_mix(r0, r1, v - yi.to_f32())
+
+    let init_list = Vec.with_capacity<std.json.Value>(64u64)
+    let cells_list = Vec.with_capacity<std.json.Value>(64u64)
+    for j in 0u64..64u64 {
+        init_list.push(jvec4(initial[j]))
+        cells_list.push(jvec4(data[j]))
+    }
+    let trace = JObj.new()
+    trace.put("applied", jbool(true)); trace.put("instanceTick", ju32(tick))
+    trace.put("seconds", jf32(age)); trace.put("initial", jlist(move init_list))
+    trace.put("cells", jlist(move cells_list)); trace.put("coordinate", jvec2([u, v]))
+    trace.put("sample", jvec4(sampled))
+    (sampled, trace.build())
+}
+
+// ============================================================================
+// Graphics Bank (`plugins/vfx/src/cook/graphics.rs`)
+// ============================================================================
+
+priv fn graphics_stream(d: std.json.Value, field: str) -> Vec<[f32; 3]> fails { VfxError } {
+    let rows = check_arr(d, field, 3u64, 196_608u64)?
+    if (rows.len() % 3u64) != 0u64 { fail vfx_err("${field} needs whole triangles") }
+    let out = Vec.with_capacity<[f32; 3]>(rows.len())
+    for i in 0u64..rows.len() {
+        out.push(check_vec3(rows[i], "${field}[${i}]")?)
+    }
+    out
+}
+
+priv fn graphics_geometry(d: std.json.Value) -> (std.json.Value, Vec<u8>) fails { VfxError } {
+    check_fields(d, "fine coarse material provenance file sha256")?
+    let material = match jget(d, "material") {
+        .Some(v) => check_color(v)?
+        .None => [1.0f32, 1.0f32, 1.0f32, 0.28f32]
+    }
+    for i in 0u64..4u64 {
+        if material[i] > 16.0f32 { fail vfx_err("expected RGB in 0..16 and roughness in 0..1") }
+    }
+    if jget(d, "provenance") is .Some(r) {
+        check_fields(r, "asset revision digest meshId pin piece")?
+        let _ = check_name(check_string(r, "asset")?)?
+        let _ = check_string(r, "revision")?; let _ = check_string(r, "digest")?
+        let _ = check_string(r, "meshId")?; let _ = check_string(r, "pin")?
+        let _ = check_uint(r, "piece", 0u32, 0u32, 65535u32)?
+    } else if jhas(d, "sha256") || jhas(d, "file") {
+        fail vfx_err("external meshes require models.mesh provenance")
+    }
+    let fine = graphics_stream(d, "fine")?
+    let coarse = if jhas(d, "coarse") {
+        graphics_stream(d, "coarse")?
+    } else {
+        let c = Vec.with_capacity<[f32; 3]>(fine.len())
+        for i in 0u64..fine.len() { c.push(fine[i]) }
+        c
+    }
+    let lo = [3.4028235e38f32, 3.4028235e38f32, 3.4028235e38f32]
+    let hi = [-3.4028235e38f32, -3.4028235e38f32, -3.4028235e38f32]
+    for i in 0u64..fine.len() {
+        for a in 0u64..3u64 { lo[a] = pe_math.f32_min(lo[a], fine[i][a]); hi[a] = pe_math.f32_max(hi[a], fine[i][a]) }
+    }
+    for i in 0u64..coarse.len() {
+        for a in 0u64..3u64 { lo[a] = pe_math.f32_min(lo[a], coarse[i][a]); hi[a] = pe_math.f32_max(hi[a], coarse[i][a]) }
+    }
+    let center: [f32; 3] = [0.5f32 * (lo[0u64] + hi[0u64]), 0.5f32 * (lo[1u64] + hi[1u64]), 0.5f32 * (lo[2u64] + hi[2u64])]
+    let r2: f32 = 0.0f32
+    for i in 0u64..fine.len() {
+        let d0 = fine[i][0u64] - center[0u64]; let d1 = fine[i][1u64] - center[1u64]; let d2 = fine[i][2u64] - center[2u64]
+        r2 = pe_math.f32_max(r2, d0 * d0 + d1 * d1 + d2 * d2)
+    }
+    for i in 0u64..coarse.len() {
+        let d0 = coarse[i][0u64] - center[0u64]; let d1 = coarse[i][1u64] - center[1u64]; let d2 = coarse[i][2u64] - center[2u64]
+        r2 = pe_math.f32_max(r2, d0 * d0 + d1 * d1 + d2 * d2)
+    }
+    let diameter = 2.0f32 * std.f32.sqrt(r2)
+    if diameter < 1.0e-7f32 { fail vfx_err("degenerate mesh") }
+    let count = if fine.len() > coarse.len() { fine.len() } else { coarse.len() }
+    let raw = Vec.with_capacity<u8>(32u64 + 2u64 * count * 16u64)
+    for k in 0u64..4u64 { push_f32_raw_le(mut raw, material[k]) }
+    push_f32_raw_le(mut raw, fine.len().to_f32())
+    push_f32_raw_le(mut raw, coarse.len().to_f32())
+    push_f32_raw_le(mut raw, count.to_f32())
+    push_f32_raw_le(mut raw, 0.0f32)
+    for i in 0u64..fine.len() {
+        push_f32_raw_le(mut raw, (fine[i][0u64] - center[0u64]) / diameter)
+        push_f32_raw_le(mut raw, (fine[i][1u64] - center[1u64]) / diameter)
+        push_f32_raw_le(mut raw, (fine[i][2u64] - center[2u64]) / diameter)
+        push_f32_raw_le(mut raw, 1.0f32)
+    }
+    for _ in 0u64..(16u64 * (count - fine.len())) { raw.push(0u8) }
+    for i in 0u64..coarse.len() {
+        push_f32_raw_le(mut raw, (coarse[i][0u64] - center[0u64]) / diameter)
+        push_f32_raw_le(mut raw, (coarse[i][1u64] - center[1u64]) / diameter)
+        push_f32_raw_le(mut raw, (coarse[i][2u64] - center[2u64]) / diameter)
+        push_f32_raw_le(mut raw, 1.0f32)
+    }
+    for _ in 0u64..(16u64 * (count - coarse.len())) { raw.push(0u8) }
+    let info = JObj.new()
+    info.put("fine", ju64(fine.len())); info.put("coarse", ju64(coarse.len()))
+    info.put("vertices", ju64(count)); info.put("material", jvec4(material))
+    info.put("center", jvec3(center)); info.put("diameter", jf32(diameter))
+    info.put("model", jget_or_null(d, "provenance"))
+    (info.build(), move raw)
+}
+
+priv fn graphics_extent(d: std.json.Value) -> [u32; 4] fails { VfxError } {
+    let w = check_uint(d, "tileWidth", 0u32, 1u32, 8192u32)?
+    let h = check_uint(d, "tileHeight", 0u32, 1u32, 8192u32)?
+    let cols = check_uint(d, "columns", 1u32, 1u32, 256u32)?
+    let rows = check_uint(d, "rows", 1u32, 1u32, 256u32)?
+    let width = w.to_u64() * cols.to_u64()
+    let height = h.to_u64() * rows.to_u64()
+    if width > 8192u64 || height > 8192u64 || width * height > 8192u64 * 8192u64 {
+        fail vfx_err("expected at most 67108864 pixels (8192x8192) and axes <=8192")
+    }
+    [w, h, width.to_u32(), height.to_u32()]
+}
+
+priv fn graphics_checked_file(d: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> Vec<u8> fails { VfxError } {
+    let label = check_name(check_string(d, "file")?)?
+    let .Some(bytes) = files.get_view(label) else {
+        fail vfx_err("missing input ${label}")
+    }
+    let hash = pe_codec.sha256(bytes.view_of())
+    let expected = check_string(d, "sha256")?
+    if expected != hash { fail vfx_err("input ${label} has sha256 ${hash}") }
+    let out = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() { out.push(bytes[i]) }
+    out
+}
+
+priv fn graphics_pack_pixels(d: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> std.json.Value fails { VfxError } {
+    let ext = graphics_extent(d)?
+    let width = ext[2u64]; let height = ext[3u64]
+    let data = graphics_checked_file(d, files)?
+    let rgba = decode_png_rgba(data.view_of(), width, height, false)?
+    if jget(d, "mask") is .Some(matte) {
+        check_fields(matte, "file sha256 channel invert")?
+        let channel = check_selector(matte, "channel", "red green blue alpha", "alpha")?.to_u64()
+        let reverse = check_flag(matte, "invert")?
+        let raw = graphics_checked_file(matte, files)?
+        let mb = decode_png_rgba(raw.view_of(), width, height, false)?
+        let px_count = width.to_u64() * height.to_u64()
+        for px in 0u64..px_count {
+            let idx = px * 4u64
+            let mv: u32 = if reverse { 255u32 - mb[idx + channel].to_u32() } else { mb[idx + channel].to_u32() }
+            rgba[idx + 3u64] = ((rgba[idx + 3u64].to_u32() * mv + 127u32) / 255u32).to_u8()
+        }
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(rgba.view_of(), 8u8)
+    jstr(pe_codec.base64_encode(compressed.view_of()))
+}
+
+priv fn graphics_sheet(d: std.json.Value) -> (std.json.Value, Vec<u8>) fails { VfxError } {
+    check_fields(d, "file sha256 columns rows frames tileWidth tileHeight padding fps colorSpace loop interpolate mask pixels")?
+    let ext = graphics_extent(d)?
+    let w = ext[0u64]; let h = ext[1u64]; let width = ext[2u64]; let height = ext[3u64]
+    let columns = width / w
+    let rows = height / h
+    let frames = check_uint(d, "frames", columns * rows, 1u32, columns * rows)?
+    let min_dim = if w < h { w } else { h }
+    let pad = check_uint(d, "padding", 0u32, 0u32, (min_dim - 1u32) / 2u32)?
+    let fps = check_num(d, "fps", 0.0f32, 0.0f32, 480.0f32)?
+    let space = check_selector(d, "colorSpace", "linear srgb", "srgb")?
+    let fl_loop: u32 = if check_flag(d, "loop")? { 2u32 } else { 0u32 }
+    let fl_interp: u32 = if check_flag(d, "interpolate")? { 4u32 } else { 0u32 }
+    let flags = space | fl_loop | fl_interp
+    let .Some(packed) = jget(d, "pixels") else {
+        fail vfx_err("the pictures are missing. Pass the PNG in files to vfx.create and use the effect that it returns")
+    }
+    let .Some(b64) = packed.as_str() else {
+        fail vfx_err("pixels do not hold ${width}x${height} pixels. Pass the PNG in files again")
+    }
+    let zbytes = pe_codec.base64_decode(b64) catch {
+        std.Malformed => fail vfx_err("pixels do not hold ${width}x${height} pixels. Pass the PNG in files again")
+    }
+    let size = width.to_u64() * height.to_u64() * 4u64
+    let opts = std.compress.deflate.Options { max_out: size, max_blocks: 1_000_000u64, size_hint: size }
+    let rgba = std.compress.deflate.inflate_zlib(zbytes.view_of(), opts) catch {
+        _ => fail vfx_err("pixels do not hold ${width}x${height} pixels. Pass the PNG in files again")
+    }
+    if rgba.len() != size {
+        fail vfx_err("pixels do not hold ${width}x${height} pixels. Pass the PNG in files again")
+    }
+    let raw = Vec.with_capacity<u8>(32u64 + size)
+    push_u32_le(mut raw, w); push_u32_le(mut raw, h)
+    push_u32_le(mut raw, columns); push_u32_le(mut raw, rows)
+    push_u32_le(mut raw, frames); push_u32_le(mut raw, pad)
+    push_u32_le(mut raw, std.f32.to_bits(fps)); push_u32_le(mut raw, flags)
+    for i in 0u64..rgba.len() { raw.push(rgba[i]) }
+    let info = JObj.new()
+    info.put("asset", jget_or_null(d, "file")); info.put("source", jget_or_null(d, "sha256"))
+    info.put("mask", jget_or_null(d, "mask")); info.put("frames", ju32(frames))
+    info.put("columns", ju32(columns)); info.put("rows", ju32(rows))
+    info.put("width", ju32(width)); info.put("height", ju32(height))
+    info.put("fps", jf32(fps)); info.put("loop", jbool((flags & 2u32) != 0u32))
+    info.put("interpolate", jbool((flags & 4u32) != 0u32)); info.put("padding", ju32(pad))
+    info.put("colorSpace", jstr(if space == 0u32 { "linear" } else { "srgb" }))
+    (info.build(), move raw)
+}
+
+pub fn graphics_include(mut doc: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) fails { VfxError } {
+    if jget(doc, "members") is .Some(mems) {
+        if mems is .List { items } {
+            let new_items = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                let m = jclone(items[i])
+                if jget(m, "source") is .Some(src) {
+                    graphics_include(mut src, files)?
+                    jset(mut m, "source", move src)
+                }
+                new_items.push(move m)
+            }
+            jset(mut doc, "members", jlist(move new_items))
+        }
+    }
+    if jget(doc, "graphics") is .Some(gfx) {
+        let g = jclone(gfx)
+        if jget(g, "geometry") is .Some(geo) && jhas(geo, "provenance") {
+            let _ = graphics_checked_file(geo, files) catch {
+                VfxError { message } => fail vfx_err("graphics.geometry.${message}")
+            }
+        }
+        if jget(g, "sheet") is .Some(sh) {
+            let given = match jget_or_null(sh, "file").as_str() {
+                .Some(f) => files.contains(f)
+                .None => false
+            }
+            if given || !jhas(sh, "pixels") {
+                let packed = graphics_pack_pixels(sh, files) catch {
+                    VfxError { message } => fail vfx_err("graphics.sheet.${message}")
+                }
+                let sh2 = jclone(sh)
+                jset(mut sh2, "pixels", move packed)
+                jset(mut g, "sheet", move sh2)
+                jset(mut doc, "graphics", move g)
+            }
+        }
+    }
+}
+
+pub fn graphics_compile(doc: std.json.Value, mut report: std.json.Value) -> GraphicsBank fails { VfxError } {
+    let bank = GraphicsBank.default()
+    let merged = pe_codec.SortedMap.new<std.json.Value>()
+    let sources = Vec.new<std.json.Value>()
+    sources.push(jclone(doc))
+    if jget(doc, "members") is .Some(mems) {
+        if mems is .List { items } {
+            for i in 0u64..items.len() {
+                if jget(items[i], "source") is .Some(src) { sources.push(move src) }
+            }
+        }
+    }
+    for si in 0u64..sources.len() {
+        let .Some(row) = jget(sources[si], "graphics") else { continue }
+        check_fields(row, "geometry sheet")?
+        match row {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for k in 0u64..n {
+                    let key = keys[k]
+                    let recipe = values[k]
+                    if merged.get_view(key) is .Some(prev) {
+                        if !jequal(prev, recipe) {
+                            fail vfx_err("graphics.${key}: linked assets require the same bank or an explicit shared recipe")
+                        }
+                    }
+                    let _ = merged.insert(key.clone(), jclone(recipe))
+                }
+            }
+            _ => fail vfx_err("graphics: expected object")
+        }
+    }
+    let items = JObj.new()
+    let mkeys = merged.keys_cloned()
+    for i in 0u64..mkeys.len() {
+        let name = mkeys[i]
+        let .Some(dv) = merged.get_view(name) else { continue }
+        let d = jclone(dv)
+        let target = if name == "geometry" { "forms" } else { "atlas" }
+        let (info, bytes) = if name == "geometry" {
+            graphics_geometry(d) catch { VfxError { message } => fail vfx_err("graphics.geometry.${message}") }
+        } else {
+            graphics_sheet(d) catch { VfxError { message } => fail vfx_err("graphics.sheet.${message}") }
+        }
+        jset(mut info, "sha256", jstr(pe_codec.sha256(bytes.view_of())))
+        jset(mut info, "bytes", ju64(bytes.len()))
+        if name == "geometry" { bank.forms = move bytes } else { bank.atlas = move bytes }
+        items.put(target, move info)
+    }
+    jset(mut report, "graphics", items.build())
+    bank
+}

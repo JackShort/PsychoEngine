@@ -1,0 +1,674 @@
+/// Friends, presence, player statistics and achievements.
+namespace pe_network
+
+// ============================================================================
+// 1. Friends & Rich Presence (`SocialService`)
+// ============================================================================
+
+pub const SOCIAL_MAX_FRIENDS: u64            = 512u64
+pub const SOCIAL_MAX_BLOCKS: u64             = 1024u64
+pub const SOCIAL_MAX_INVITES_PER_SENDER: u64 = 32u64
+pub const SOCIAL_MAX_INVITES: u64            = 4096u64
+pub const SOCIAL_MAX_ACTIVITY_BYTES: u64     = 128u64
+pub const SOCIAL_MAX_META_KEYS: u64          = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum PresenceStatus {
+    Offline
+    Online
+    Away
+    InLobby
+    InMatch
+}
+
+@deterministic
+pub fn PresenceStatus.as_str(s: PresenceStatus) -> str {
+    match s {
+        .Offline => "offline"
+        .Online => "online"
+        .Away => "away"
+        .InLobby => "in_lobby"
+        .InMatch => "in_match"
+    }
+}
+
+@derive(Eq)
+pub struct RichPresence {
+    pub puid: str
+    pub status: PresenceStatus
+    pub activity: str
+    pub lobby_id: Option<str>
+    pub joinable: bool
+    pub friends_only: bool
+    pub party_size: u32
+    pub party_max: u32
+    pub updated_at_ms: u64
+    pub metadata: pe_codec.SortedMap<str>
+}
+
+@deterministic
+pub fn RichPresence.new(puid: str, status: PresenceStatus, activity: str, now_ms: u64) -> RichPresence {
+    RichPresence {
+        puid: puid.clone()
+        status
+        activity: activity.clone()
+        lobby_id: .None
+        joinable: false
+        friends_only: true
+        party_size: 1u32
+        party_max: 1u32
+        updated_at_ms: now_ms
+        metadata: pe_codec.SortedMap.new<str>()
+    }
+}
+
+@deterministic
+pub fn RichPresence.validate(p: RichPresence) fails { NetworkError } {
+    if p.puid.is_empty() || p.puid.len() > ONLINE_MAX_PUID_BYTES {
+        fail net_fault("invalid_presence", "presence puid invalid")
+    }
+    if p.activity.len() > SOCIAL_MAX_ACTIVITY_BYTES {
+        fail net_fault("invalid_presence", "presence activity exceeds length limit")
+    }
+    if p.lobby_id is .Some(lid) {
+        if lid.is_empty() || lid.len() > 64u64 {
+            fail net_fault("invalid_presence", "presence lobby_id invalid length")
+        }
+    }
+    if p.party_max > 0u32 && p.party_size > p.party_max {
+        fail net_fault("invalid_presence", "party_size cannot exceed party_max")
+    }
+    if p.metadata.len() > SOCIAL_MAX_META_KEYS {
+        fail net_fault("invalid_presence", "too many presence metadata keys")
+    }
+}
+
+@derive(Eq, Show)
+pub struct FriendInvite {
+    pub from_puid: str
+    pub to_puid: str
+    pub sent_at_ms: u64
+}
+
+@deterministic
+pub fn FriendInvite.duplicate(inv: FriendInvite) -> FriendInvite {
+    FriendInvite {
+        from_puid: inv.from_puid.clone()
+        to_puid: inv.to_puid.clone()
+        sent_at_ms: inv.sent_at_ms
+    }
+}
+
+/// Deterministic bidirectional friends, pending invites, blocklist, and rich presence store.
+@derive(Eq)
+pub struct SocialService {
+    pub friends: pe_codec.SortedMap<Vec<str>>
+    pub pending_invites: Vec<FriendInvite>
+    pub blocks: pe_codec.SortedMap<Vec<str>>
+    pub presences: pe_codec.SortedMap<RichPresence>
+}
+
+@deterministic
+pub fn SocialService.new() -> SocialService {
+    SocialService {
+        friends: pe_codec.SortedMap.new<Vec<str>>()
+        pending_invites: Vec.new<FriendInvite>()
+        blocks: pe_codec.SortedMap.new<Vec<str>>()
+        presences: pe_codec.SortedMap.new<RichPresence>()
+    }
+}
+
+@deterministic
+priv fn map_vec_contains(m: pe_codec.SortedMap<Vec<str>>, key: str, value: str) -> bool {
+    let .Some(list) = m.get_view(key) else { return false }
+    for i in 0u64..list.len() {
+        if list[i] == value { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn map_vec_can_insert(m: pe_codec.SortedMap<Vec<str>>, key: str, value: str, cap: u64) -> bool {
+    let .Some(lv) = m.get_view(key) else { return cap > 0u64 }
+    for i in 0u64..lv.len() {
+        if lv[i] == value { return true }
+    }
+    lv.len() < cap
+}
+
+@deterministic
+priv fn map_vec_insert_sorted(mut m: pe_codec.SortedMap<Vec<str>>, key: str, value: str, cap: u64) fails { NetworkError } {
+    if m.index_of(key) is .Some(idx) {
+        if m.val_at_view(idx) is .Some(lv) {
+            for i in 0u64..lv.len() {
+                if lv[i] == value { return }
+            }
+            if lv.len() >= cap {
+                fail net_fault("capacity_reached", "social relation list at capacity")
+            }
+        }
+        let val_copy = value.clone()
+        m.with_val_mut_arg(idx, move val_copy, |mut list: Vec<str>, move v: str| {
+            list.push(move v)
+            pe_codec.sort_strings(mut list)
+        })
+    } else {
+        let list = Vec.with_capacity<str>(1u64)
+        list.push(value.clone())
+        let _ = m.insert(key.clone(), move list)
+    }
+}
+
+@deterministic
+priv fn map_vec_remove(mut m: pe_codec.SortedMap<Vec<str>>, key: str, value: str) -> bool {
+    let .Some(idx) = m.index_of(key) else { return false }
+    let target = value.clone()
+    let removed = m.with_val_mut_arg(idx, move target, |mut list: Vec<str>, move v: str| -> bool {
+        let found = false
+        let kept = Vec.with_capacity<str>(list.len())
+        for i in 0u64..list.len() {
+            if list[i] == v { found = true } else { kept.push(list[i].clone()) }
+        }
+        if found { list = move kept }
+        found
+    })
+    removed
+}
+
+/// Returns true if `a` has blocked `b` OR `b` has blocked `a`.
+@deterministic
+pub fn SocialService.is_blocked_either(s: SocialService, a: str, b: str) -> bool {
+    map_vec_contains(s.blocks, a, b) || map_vec_contains(s.blocks, b, a)
+}
+
+@deterministic
+pub fn SocialService.are_friends(s: SocialService, a: str, b: str) -> bool {
+    map_vec_contains(s.friends, a, b) && map_vec_contains(s.friends, b, a)
+}
+
+@deterministic
+pub fn SocialService.friends_of(s: SocialService, puid: str) -> Vec<str> {
+    let .Some(list) = s.friends.get_view(puid) else { return Vec.new<str>() }
+    let out = Vec.with_capacity<str>(list.len())
+    for i in 0u64..list.len() { out.push(list[i].clone()) }
+    out
+}
+
+@deterministic
+pub fn SocialService.blocked_by(s: SocialService, puid: str) -> Vec<str> {
+    let .Some(list) = s.blocks.get_view(puid) else { return Vec.new<str>() }
+    let out = Vec.with_capacity<str>(list.len())
+    for i in 0u64..list.len() { out.push(list[i].clone()) }
+    out
+}
+
+/// Blocks `target` for `blocker`: immediately severs any existing friendship and
+/// cancels all pending friend invites in either direction.
+@deterministic
+pub fn SocialService.block_user(mut s: SocialService, blocker: str, target: str) fails { NetworkError } {
+    if blocker.is_empty() || target.is_empty() || blocker == target {
+        fail net_fault("invalid_block", "blocker and target must be distinct non-empty PUIDs")
+    }
+    map_vec_insert_sorted(mut s.blocks, blocker, target, SOCIAL_MAX_BLOCKS)?
+    let _ = map_vec_remove(mut s.friends, blocker, target)
+    let _ = map_vec_remove(mut s.friends, target, blocker)
+    let kept = Vec.with_capacity<FriendInvite>(s.pending_invites.len())
+    for i in 0u64..s.pending_invites.len() {
+        let inv = s.pending_invites[i]
+        let drop_it = (inv.from_puid == blocker && inv.to_puid == target)
+            || (inv.from_puid == target && inv.to_puid == blocker)
+        if !drop_it {
+            kept.push(inv.duplicate())
+        }
+    }
+    s.pending_invites = move kept
+}
+
+@deterministic
+pub fn SocialService.unblock_user(mut s: SocialService, blocker: str, target: str) -> bool {
+    map_vec_remove(mut s.blocks, blocker, target)
+}
+
+/// Sends a friend invite (auto-accepts into bidirectional friendship if reverse invite exists).
+/// Enforces blocklist in BOTH directions.
+@deterministic
+pub fn SocialService.send_friend_invite(
+    mut s: SocialService,
+    from_puid: str,
+    to_puid: str,
+    now_ms: u64,
+) -> bool fails { NetworkError } {
+    if from_puid.is_empty() || to_puid.is_empty() || from_puid == to_puid {
+        fail net_fault("invalid_invite", "cannot invite self or empty PUID")
+    }
+    if s.is_blocked_either(from_puid, to_puid) {
+        fail net_fault("blocked", "friend invite refused due to blocklist")
+    }
+    if s.are_friends(from_puid, to_puid) {
+        fail net_fault("already_friends", "users are already friends")
+    }
+    // Check duplicate, reciprocal pending invite, and per-sender invite cap.
+    let reciprocal_found = false
+    let sender_pending: u64 = 0u64
+    for i in 0u64..s.pending_invites.len() {
+        let inv = s.pending_invites[i]
+        if inv.from_puid == from_puid && inv.to_puid == to_puid {
+            return false // Idempotent pending invite
+        }
+        if inv.from_puid == to_puid && inv.to_puid == from_puid {
+            reciprocal_found = true
+        }
+        if inv.from_puid == from_puid {
+            sender_pending += 1u64
+        }
+    }
+    if reciprocal_found {
+        s.accept_friend_invite(from_puid, to_puid)?
+        return true // Auto-accepted into friendship!
+    }
+    if sender_pending >= SOCIAL_MAX_INVITES_PER_SENDER {
+        fail net_fault("sender_invite_limit", "per-sender pending friend invite cap reached")
+    }
+    if s.pending_invites.len() >= SOCIAL_MAX_INVITES {
+        fail net_fault("invite_limit", "pending friend invite cap reached")
+    }
+    s.pending_invites.push(FriendInvite {
+        from_puid: from_puid.clone()
+        to_puid: to_puid.clone()
+        sent_at_ms: now_ms
+    })
+    false
+}
+
+/// Accepts a pending friend invite, creating a symmetric bidirectional friendship.
+@deterministic
+pub fn SocialService.accept_friend_invite(
+    mut s: SocialService,
+    acceptor_puid: str,
+    from_puid: str,
+) fails { NetworkError } {
+    if s.is_blocked_either(acceptor_puid, from_puid) {
+        fail net_fault("blocked", "cannot accept invite from or to a blocked user")
+    }
+    let found = false
+    let kept = Vec.with_capacity<FriendInvite>(s.pending_invites.len())
+    for i in 0u64..s.pending_invites.len() {
+        let inv = s.pending_invites[i]
+        if inv.from_puid == from_puid && inv.to_puid == acceptor_puid {
+            found = true
+        } else {
+            kept.push(inv.duplicate())
+        }
+    }
+    if !found {
+        fail net_fault("invite_not_found", "no pending friend invite from '${from_puid}'")
+    }
+    // Pre-check capacity for BOTH users BEFORE mutating `s.friends` (atomic bidirectional invariant).
+    if !map_vec_can_insert(s.friends, acceptor_puid, from_puid, SOCIAL_MAX_FRIENDS)
+        || !map_vec_can_insert(s.friends, from_puid, acceptor_puid, SOCIAL_MAX_FRIENDS)
+    {
+        fail net_fault("capacity_reached", "social relation list at capacity")
+    }
+    map_vec_insert_sorted(mut s.friends, acceptor_puid, from_puid, SOCIAL_MAX_FRIENDS)?
+    map_vec_insert_sorted(mut s.friends, from_puid, acceptor_puid, SOCIAL_MAX_FRIENDS)?
+    s.pending_invites = move kept
+}
+
+@deterministic
+pub fn SocialService.decline_friend_invite(mut s: SocialService, decliner_puid: str, from_puid: str) -> bool {
+    let found = false
+    let kept = Vec.with_capacity<FriendInvite>(s.pending_invites.len())
+    for i in 0u64..s.pending_invites.len() {
+        let inv = s.pending_invites[i]
+        if inv.from_puid == from_puid && inv.to_puid == decliner_puid {
+            found = true
+        } else {
+            kept.push(inv.duplicate())
+        }
+    }
+    if found { s.pending_invites = move kept }
+    found
+}
+
+@deterministic
+pub fn SocialService.remove_friend(mut s: SocialService, a: str, b: str) -> bool {
+    let r1 = map_vec_remove(mut s.friends, a, b)
+    let r2 = map_vec_remove(mut s.friends, b, a)
+    r1 || r2
+}
+
+@deterministic
+pub fn SocialService.set_presence(mut s: SocialService, move presence: RichPresence) fails { NetworkError } {
+    presence.validate()?
+    let puid = presence.puid.clone()
+    let _ = s.presences.insert(move puid, move presence)
+}
+
+@deterministic
+pub fn SocialService.presence_view(s: SocialService, puid: str) -> Option<view RichPresence> {
+    s.presences.get_view(puid)
+}
+
+/// Checks whether `requester` may join `target`'s advertised lobby presence, enforcing
+/// bidirectional blocklist, joinability, open party capacity, and friends-only visibility.
+@deterministic
+pub fn SocialService.can_join_lobby(s: SocialService, requester: str, target: str) -> bool {
+    if requester == target || s.is_blocked_either(requester, target) { return false }
+    let .Some(p) = s.presences.get_view(target) else { return false }
+    if !p.joinable { return false }
+    if p.status != .InLobby && p.status != .InMatch { return false }
+    if p.lobby_id is .None { return false }
+    if p.party_max > 0u32 && p.party_size >= p.party_max { return false }
+    if p.friends_only && !s.are_friends(requester, target) { return false }
+    true
+}
+
+/// Synchronizes all active social blocks into a `MatchmakingQueue` so blocked players
+/// can never be placed into the same match or backfill slot.
+@deterministic
+pub fn SocialService.sync_blocks_to_queue(s: SocialService, mut q: MatchmakingQueue) {
+    q.blocked_by = pe_codec.SortedMap.new<Vec<str>>()
+    for i in 0u64..s.blocks.len() {
+        if s.blocks.key_at(i) is .Some(bk) && s.blocks.val_at_view(i) is .Some(bv) {
+            let blocker = bk.to_owned()
+            for j in 0u64..bv.len() {
+                q.set_block(blocker, bv[j])
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Typed Stats Aggregators & Multi-Condition Achievements
+// ============================================================================
+
+pub const STATS_MAX_DEFINITIONS: u64 = 512u64
+pub const ACHIEVEMENT_MAX_CONDS: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum StatAggregation {
+    Sum
+    Max
+    Min
+    Latest
+}
+
+@derive(Copy, Eq, Show)
+pub enum ComparisonOp {
+    Gte
+    Gt
+    Lte
+    Lt
+    Eq
+}
+
+@derive(Eq, Show)
+pub struct StatDefinition {
+    pub stat_id: str
+    pub aggregation: StatAggregation
+    pub default_value: i64
+    pub min_bound: i64
+    pub max_bound: i64
+}
+
+@derive(Eq, Show)
+pub struct AchievementCondition {
+    pub stat_id: str
+    pub op: ComparisonOp
+    pub threshold: i64
+}
+
+@derive(Eq, Show)
+pub struct AchievementDef {
+    pub achievement_id: str
+    pub title: str
+    pub conditions: Vec<AchievementCondition>
+    pub hidden: bool
+}
+
+@derive(Eq, Show)
+pub struct AchievementProgress {
+    pub achievement_id: str
+    pub unlocked: bool
+    pub unlocked_at_ms: Option<u64>
+    pub progress_pct: f32
+}
+
+@derive(Eq)
+pub struct PlayerStatRecord {
+    pub values: pe_codec.SortedMap<i64>
+    pub achievements: pe_codec.SortedMap<AchievementProgress>
+}
+
+@deterministic
+fn PlayerStatRecord.new() -> PlayerStatRecord {
+    PlayerStatRecord {
+        values: pe_codec.SortedMap.new<i64>()
+        achievements: pe_codec.SortedMap.new<AchievementProgress>()
+    }
+}
+
+/// Deterministic stats & achievements evaluator with saturating aggregation and
+/// monotonic multi-condition unlock evaluation.
+@derive(Eq)
+pub struct StatsAchievementService {
+    pub stat_defs: pe_codec.SortedMap<StatDefinition>
+    pub achievement_defs: pe_codec.SortedMap<AchievementDef>
+    pub players: pe_codec.SortedMap<PlayerStatRecord>
+}
+
+@deterministic
+pub fn StatsAchievementService.new() -> StatsAchievementService {
+    StatsAchievementService {
+        stat_defs: pe_codec.SortedMap.new<StatDefinition>()
+        achievement_defs: pe_codec.SortedMap.new<AchievementDef>()
+        players: pe_codec.SortedMap.new<PlayerStatRecord>()
+    }
+}
+
+@deterministic
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@deterministic
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    let i64_max: i64 = 9223372036854775807i64
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    if b > 0i64 && a > i64_max - b { return i64_max }
+    if b < 0i64 && a < i64_min - b { return i64_min }
+    a + b
+}
+
+@deterministic
+pub fn StatsAchievementService.define_stat(mut s: StatsAchievementService, move def: StatDefinition) fails { NetworkError } {
+    if def.stat_id.is_empty() || def.stat_id.len() > 64u64 {
+        fail net_fault("invalid_stat", "stat_id must be 1..64 bytes")
+    }
+    if def.min_bound > def.max_bound || def.default_value < def.min_bound || def.default_value > def.max_bound {
+        fail net_fault("invalid_stat", "stat bounds/default inconsistent")
+    }
+    if s.stat_defs.len() >= STATS_MAX_DEFINITIONS && !s.stat_defs.contains(def.stat_id) {
+        fail net_fault("stat_limit", "maximum stat definitions reached")
+    }
+    let key = def.stat_id.clone()
+    let _ = s.stat_defs.insert(move key, move def)
+}
+
+@deterministic
+pub fn StatsAchievementService.define_achievement(mut s: StatsAchievementService, move def: AchievementDef) fails { NetworkError } {
+    if def.achievement_id.is_empty() || def.achievement_id.len() > 64u64 {
+        fail net_fault("invalid_achievement", "achievement_id must be 1..64 bytes")
+    }
+    if def.conditions.is_empty() || def.conditions.len() > ACHIEVEMENT_MAX_CONDS {
+        fail net_fault("invalid_achievement", "achievement must have 1..16 conditions")
+    }
+    for i in 0u64..def.conditions.len() {
+        if !s.stat_defs.contains(def.conditions[i].stat_id) {
+            fail net_fault("unknown_stat", "achievement references undefined stat '${def.conditions[i].stat_id}'")
+        }
+    }
+    let key = def.achievement_id.clone()
+    let _ = s.achievement_defs.insert(move key, move def)
+}
+
+@deterministic
+priv fn condition_satisfied(val: i64, cond: AchievementCondition) -> bool {
+    match cond.op {
+        .Gte => val >= cond.threshold
+        .Gt => val > cond.threshold
+        .Lte => val <= cond.threshold
+        .Lt => val < cond.threshold
+        .Eq => val == cond.threshold
+    }
+}
+
+@deterministic
+priv fn condition_progress_fraction(val: i64, default_v: i64, cond: AchievementCondition) -> f64 {
+    if condition_satisfied(val, cond) { return 1.0 }
+    match cond.op {
+        .Gte | .Gt => {
+            let target = if cond.op == .Gt { saturating_add_i64(cond.threshold, 1i64) } else { cond.threshold }
+            let span = target.to_f64() - default_v.to_f64()
+            if span <= 0.0 || !std.f64.is_finite(span) { return 0.0 }
+            pe_math.f64_clamp((val.to_f64() - default_v.to_f64()) / span, 0.0, 1.0)
+        }
+        .Lte | .Lt => {
+            let target = if cond.op == .Lt { saturating_add_i64(cond.threshold, -1i64) } else { cond.threshold }
+            let span = default_v.to_f64() - target.to_f64()
+            if span <= 0.0 || !std.f64.is_finite(span) { return 0.0 }
+            pe_math.f64_clamp((default_v.to_f64() - val.to_f64()) / span, 0.0, 1.0)
+        }
+        .Eq => 0.0
+    }
+}
+
+/// Ingests one stat sample for `puid`, applies the configured aggregation (`Sum`/`Max`/`Min`/`Latest`),
+/// re-evaluates all achievements deterministically, and returns any newly unlocked achievement IDs.
+@deterministic
+pub fn StatsAchievementService.ingest_stat(
+    mut s: StatsAchievementService,
+    puid: str,
+    stat_id: str,
+    sample: i64,
+    now_ms: u64,
+) -> Vec<str> fails { NetworkError } {
+    if puid.is_empty() || puid.len() > ONLINE_MAX_PUID_BYTES {
+        fail net_fault("invalid_puid", "puid invalid")
+    }
+    let .Some(def_v) = s.stat_defs.get_view(stat_id) else {
+        fail net_fault("unknown_stat", "stat '${stat_id}' is not defined")
+    }
+    let agg = def_v.aggregation
+    let def_val = def_v.default_value
+    let lo = def_v.min_bound
+    let hi = def_v.max_bound
+
+    if !s.players.contains(puid) {
+        let _ = s.players.insert(puid.clone(), PlayerStatRecord.new())
+    }
+    let .Some(p_idx) = s.players.index_of(puid) else {
+        fail net_fault("internal_error", "player stat record missing")
+    }
+
+    // Update aggregated stat value.
+    let sid_copy = stat_id.clone()
+    s.players.with_val_mut_arg(p_idx, move sid_copy, |mut rec: PlayerStatRecord, move k: str| {
+        let cur = match rec.values.get_view(k) {
+            .Some(v) => v
+            .None => def_val
+        }
+        let next = match agg {
+            .Sum => clamp_i64(saturating_add_i64(cur, sample), lo, hi)
+            .Max => clamp_i64(if sample > cur { sample } else { cur }, lo, hi)
+            .Min => clamp_i64(if sample < cur { sample } else { cur }, lo, hi)
+            .Latest => clamp_i64(sample, lo, hi)
+        }
+        let _ = rec.values.insert(move k, next)
+    })
+
+    // Evaluate all achievements in sorted canonical order.
+    let newly_unlocked = Vec.new<str>()
+    let updates = Vec.new<AchievementProgress>()
+    let .Some(rec_v) = s.players.val_at_view(p_idx) else { return newly_unlocked }
+    for ai in 0u64..s.achievement_defs.len() {
+        let .Some(adef) = s.achievement_defs.val_at_view(ai) else { continue }
+        let already_unlocked = match rec_v.achievements.get_view(adef.achievement_id) {
+            .Some(prev) => prev.unlocked
+            .None => false
+        }
+        if already_unlocked { continue }
+
+        let all_met = true
+        let frac_sum: f64 = 0.0
+        for ci in 0u64..adef.conditions.len() {
+            let cond = adef.conditions[ci]
+            let sdef_def = match s.stat_defs.get_view(cond.stat_id) {
+                .Some(sd) => sd.default_value
+                .None => 0i64
+            }
+            let cur_v = match rec_v.values.get_view(cond.stat_id) {
+                .Some(v) => v
+                .None => sdef_def
+            }
+            if !condition_satisfied(cur_v, cond) { all_met = false }
+            frac_sum += condition_progress_fraction(cur_v, sdef_def, cond)
+        }
+        let pct = if all_met {
+            100.0f32
+        } else {
+            pe_math.f32_clamp(((frac_sum / adef.conditions.len().to_f64()) * 100.0).to_f32(), 0.0f32, 99.99f32)
+        }
+        if all_met {
+            newly_unlocked.push(adef.achievement_id.clone())
+        }
+        updates.push(AchievementProgress {
+            achievement_id: adef.achievement_id.clone()
+            unlocked: all_met
+            unlocked_at_ms: if all_met { .Some(now_ms) } else { .None }
+            progress_pct: pct
+        })
+    }
+
+    s.players.with_val_mut_arg(p_idx, move updates, |mut rec: PlayerStatRecord, move upds: Vec<AchievementProgress>| {
+        for i in 0u64..upds.len() {
+            let u = upds[i]
+            let aid = u.achievement_id.clone()
+            let _ = rec.achievements.insert(move aid, AchievementProgress {
+                achievement_id: u.achievement_id.clone()
+                unlocked: u.unlocked
+                unlocked_at_ms: u.unlocked_at_ms
+                progress_pct: u.progress_pct
+            })
+        }
+    })
+    newly_unlocked
+}
+
+@deterministic
+pub fn StatsAchievementService.get_stat(s: StatsAchievementService, puid: str, stat_id: str) -> Option<i64> {
+    let .Some(def_v) = s.stat_defs.get_view(stat_id) else { return .None }
+    match s.players.get_view(puid) {
+        .Some(rec) => match rec.values.get_view(stat_id) {
+            .Some(v) => .Some(v)
+            .None => .Some(def_v.default_value)
+        }
+        .None => .Some(def_v.default_value)
+    }
+}
+
+@deterministic
+pub fn StatsAchievementService.get_achievement(
+    s: StatsAchievementService,
+    puid: str,
+    achievement_id: str,
+) -> Option<AchievementProgress> {
+    let .Some(rec) = s.players.get_view(puid) else { return .None }
+    let .Some(p) = rec.achievements.get_view(achievement_id) else { return .None }
+    .Some(AchievementProgress {
+        achievement_id: p.achievement_id.clone()
+        unlocked: p.unlocked
+        unlocked_at_ms: p.unlocked_at_ms
+        progress_pct: p.progress_pct
+    })
+}

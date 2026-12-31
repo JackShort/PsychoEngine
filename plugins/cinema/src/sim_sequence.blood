@@ -1,0 +1,298 @@
+/// Evaluates, seeks and steps the sequence of the cinema state, and moves its origin.
+namespace pe_cinema
+
+/// Syncs `CinemaWorldAnchor` (`@world_coord`) from all current camera, keyframe, and light world positions.
+@deterministic
+pub fn CinemaSimState.sync_anchor(mut s: CinemaSimState) {
+    s.anchor.frame = std.WorldPos.new(s.frame_origin[0u64], s.frame_origin[1u64], s.frame_origin[2u64])
+    s.anchor.camera_eye = std.WorldPos.new(s.last_pose.eye.x, s.last_pose.eye.y, s.last_pose.eye.z)
+    s.anchor.camera_target = std.WorldPos.new(s.last_pose.target.x, s.last_pose.target.y, s.last_pose.target.z)
+    s.anchor.keyframe_eyes.clear()
+    s.anchor.keyframe_targets.clear()
+    s.anchor.light_positions.clear()
+    s.anchor.light_targets.clear()
+    s.anchor.rail_waypoints.clear()
+    if s.sequence is .Some(seq) {
+        for si in 0u64..seq.shots.len() {
+            let shot = seq.shots[si]
+            if shot.follow is .None {
+                if shot.tracks.get_view("eye") is .Some(tr) {
+                    collect_track_world_positions(tr, mut s.anchor.keyframe_eyes)
+                }
+            }
+            if shot.look_at is .None {
+                if shot.tracks.get_view("target") is .Some(tr) {
+                    collect_track_world_positions(tr, mut s.anchor.keyframe_targets)
+                }
+            }
+            if shot.rig is .Some(rg) {
+                if rg.rail is .Some(rl) {
+                    for wi in 0u64..rl.waypoints.len() {
+                        let p = rl.waypoints[wi].position
+                        s.anchor.rail_waypoints.push(std.WorldPos.new(p[0u64], p[1u64], p[2u64]))
+                    }
+                }
+            }
+            for li in 0u64..shot.lights.len() {
+                if shot.lights.val_at_view(li) is .Some(lamp) {
+                    if !lamp.camera_relative && lamp.follow is .None {
+                        if lamp.tracks.get_view("position") is .Some(tr) {
+                            collect_track_world_positions(tr, mut s.anchor.light_positions)
+                        }
+                    }
+                    if lamp.look_at is .None {
+                        if lamp.tracks.get_view("target") is .Some(tr) {
+                            collect_track_world_positions(tr, mut s.anchor.light_targets)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn collect_track_world_positions(tr: Track, mut dst: Vec<std.WorldPos>) {
+    match tr {
+        .Constant { value } => {
+            if value is .Vector { v } {
+                dst.push(std.WorldPos.new(v[0u64], v[1u64], v[2u64]))
+            }
+        }
+        .Animated { curve } => {
+            for i in 0u64..curve.keys.len() {
+                if curve.keys[i].value is .Vector { v } {
+                    dst.push(std.WorldPos.new(v[0u64], v[1u64], v[2u64]))
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates the sequence at `frame` and updates `s.last_pose` and `s.anchor`.
+@deterministic
+pub fn CinemaSimState.evaluate_at(mut s: CinemaSimState, frame: f64) -> FramePoseSummary fails { CinemaError } {
+    let .Some(seq_view) = s.sequence else {
+        s.last_pose = FramePoseSummary.empty()
+        return s.last_pose.clone_pose()
+    }
+    let seq = seq_view.clone_seq()
+    let end = seq.end()
+    if end == 0u32 {
+        s.last_pose = FramePoseSummary.empty()
+        return s.last_pose.clone_pose()
+    }
+    let clamped_f = pe_math.f64_clamp(frame, 0.0, (end - 1u32).to_f64())
+    let frame_idx = std.f64.floor(clamped_f).to_u32()
+    let take = Take.from_scene(s.scene.clone_scene(), seq.clone_seq(), seq.take_end(), s.seed)?
+    let d = Director { scene: s.scene.clone_scene(), seq: seq.clone_seq(), take: move take, width: s.config.width, height: s.config.height }
+    let .Some(vs) = d.seq.dominant_view(frame_idx) else {
+        s.last_pose = FramePoseSummary.empty()
+        return s.last_pose
+    }
+    let shot = d.seq.shots[vs.shot_index]
+    let cam = d.camera(shot, clamped_f)?
+    let pose = FramePoseSummary {
+        frame: frame_idx
+        tick: cam.tick
+        ok: true
+        eye: cam.eye
+        target: cam.target
+        fov: cam.fov
+        focal: cam.focal
+        focus: cam.focus
+        aperture: cam.aperture
+        shutter: cam.shutter
+        roll: cam.roll
+        exposure: cam.exposure
+    }
+    s.last_pose = pose.clone_pose()
+    s.sync_anchor()
+    pose
+}
+
+/// Loads a validated sequence into live runtime state, activating the sequencer.
+pub fn CinemaSimState.load_sequence(mut s: CinemaSimState, move seq: Sequence, autoplay: bool) fails { CinemaError } {
+    seq.validate(s.scene)?
+    s.sequence = .Some(move seq)
+    s.active = true
+    s.config.enabled = true
+    s.playing = autoplay
+    s.playhead_frame = 0.0
+    s.last_fired_frame = -1i64
+    s.fired_events.clear()
+    let _ = s.evaluate_at(0.0)?
+}
+
+/// Deterministic seek/scrub to exact fractional frame `target_frame`.
+@deterministic
+pub fn CinemaSimState.seek_frame(mut s: CinemaSimState, target_frame: f64) -> FramePoseSummary fails { CinemaError } {
+    if !s.active { return FramePoseSummary.empty() }
+    let end: u32 = match s.sequence { .Some(seq) => seq.end(), .None => 0u32 }
+    if end == 0u32 { return FramePoseSummary.empty() }
+    let clamped = pe_math.f64_clamp(target_frame, 0.0, (end - 1u32).to_f64())
+    s.playhead_frame = clamped
+    s.last_fired_frame = std.f64.floor(clamped).to_i64() - 1i64
+    s.evaluate_at(clamped)?
+}
+
+/// Fires markers and audio cues whose frame falls in `(prev_frame, cur_frame]`.
+@deterministic
+priv fn CinemaSimState.fire_interval_events(mut s: CinemaSimState, prev_i: i64, cur_i: i64) {
+    let .Some(seq) = s.sequence else { return }
+    for i in 0u64..seq.markers.len() {
+        let m = seq.markers[i]
+        let mf = m.frame.to_i64()
+        if mf > prev_i && mf <= cur_i {
+            s.fired_events.push(FiredCueEvent { kind: "marker", frame: m.frame, label: m.label.clone() })
+        }
+    }
+    for i in 0u64..seq.cues.len() {
+        let c = seq.cues[i]
+        let cf = c.frame.to_i64()
+        if cf > prev_i && cf <= cur_i {
+            s.fired_events.push(FiredCueEvent { kind: "cue", frame: c.frame, label: c.cue.clone() })
+        }
+    }
+}
+
+/// Advances playhead by `dt` seconds deterministically (zero-cost no-op when dormant!).
+@deterministic
+pub fn CinemaSimState.step(mut s: CinemaSimState, tick: u32, dt: f32) fails { CinemaError } {
+    if !s.active || !s.playing { return }
+    s.tick = tick
+    let fps: [u32; 2] = match s.sequence { .Some(seq) => seq.fps, .None => return }
+    let end: u32 = match s.sequence { .Some(seq) => seq.end(), .None => return }
+    if end == 0u32 { return }
+    let df = dt.to_f64() * fps[0u64].to_f64() / fps[1u64].to_f64()
+    let next_f = s.playhead_frame + df
+    let end_f = end.to_f64()
+    if next_f >= end_f {
+        if s.config.looping {
+            next_f = next_f - end_f * std.f64.floor(next_f / end_f)
+            s.last_fired_frame = -1i64
+        } else {
+            next_f = (end - 1u32).to_f64()
+            s.playing = false
+        }
+    }
+    let cur_i = std.f64.floor(next_f).to_i64()
+    s.fire_interval_events(s.last_fired_frame, cur_i)
+    s.last_fired_frame = cur_i
+    s.playhead_frame = next_f
+    let _ = s.evaluate_at(next_f)?
+}
+
+/// Compiler-checked floating-origin rebase shifting all world-space camera keyframes,
+/// lights, entities, last_pose, and `@world_coord` `CinemaWorldAnchor` by `+delta`.
+@deterministic
+pub fn CinemaSimState.shift_origin(mut s: CinemaSimState, delta: pe_math.Vec3) {
+    let d64 = delta.as_dvec3()
+    // Compiler-checked `@world_coord` shift: `std.WorldPos.shift` subtracts delta, so pass `-delta`.
+    let neg_delta = std.WorldPos.new(-d64.x, -d64.y, -d64.z)
+    std.WorldCoord.shift_frame(mut s.anchor, neg_delta)
+    s.frame_origin = [
+        s.frame_origin[0u64] + d64.x,
+        s.frame_origin[1u64] + d64.y,
+        s.frame_origin[2u64] + d64.z,
+    ]
+    if s.last_pose.ok {
+        s.last_pose.eye = s.last_pose.eye.add(d64)
+        s.last_pose.target = s.last_pose.target.add(d64)
+    }
+    // Shift all root entities in scene and camera targets
+    for i in 0u64..s.scene.entities.len() {
+        if s.scene.entities[i].parent is .None {
+            s.scene.entities[i].translation = [
+                s.scene.entities[i].translation[0u64] + delta.x,
+                s.scene.entities[i].translation[1u64] + delta.y,
+                s.scene.entities[i].translation[2u64] + delta.z,
+            ]
+        }
+        if s.scene.entities[i].camera is .Some(cam) {
+            let shifted = cam.clone_cam()
+            shifted.target = [cam.target[0u64] + delta.x, cam.target[1u64] + delta.y, cam.target[2u64] + delta.z]
+            s.scene.entities[i].camera = .Some(move shifted)
+        }
+    }
+    // Shift authored non-following eye/target/light tracks in active sequence
+    if s.sequence is .Some(seq_v) {
+        let seq = seq_v.clone_seq()
+        for si in 0u64..seq.shots.len() {
+            let shot = seq.shots[si].clone_shot()
+            if shot.follow is .None {
+                if shot.tracks.remove("eye") is .Some(tr) {
+                    tr.shift_world_in_place(d64)
+                    let _ = shot.tracks.insert("eye", move tr)
+                }
+            }
+            if shot.look_at is .None {
+                if shot.tracks.remove("target") is .Some(tr) {
+                    tr.shift_world_in_place(d64)
+                    let _ = shot.tracks.insert("target", move tr)
+                }
+            }
+            if std.mem.replace(mut shot.rig, Option<ShotRigSpec>.None) is .Some(rg) {
+                let own_rg = move rg
+                own_rg.shift_world_in_place(d64)
+                shot.rig = .Some(move own_rg)
+            }
+            let light_keys = shot.lights.keys_cloned()
+            for li in 0u64..light_keys.len() {
+                let lk = light_keys[li]
+                if shot.lights.remove(lk) is .Some(lamp) {
+                    if !lamp.camera_relative && lamp.follow is .None {
+                        if lamp.tracks.remove("position") is .Some(tr) {
+                            tr.shift_world_in_place(d64)
+                            let _ = lamp.tracks.insert("position", move tr)
+                        }
+                    }
+                    if lamp.look_at is .None {
+                        if lamp.tracks.remove("target") is .Some(tr) {
+                            tr.shift_world_in_place(d64)
+                            let _ = lamp.tracks.insert("target", move tr)
+                        }
+                    }
+                    let _ = shot.lights.insert(lk.clone(), move lamp)
+                }
+            }
+            seq.shots[si] = move shot
+        }
+        s.sequence = .Some(move seq)
+    }
+    if s.gameplay_cameras is .Some(_) {
+        if std.mem.replace(mut s.gameplay_cameras, Option<std.Cow<GameplayCameraStack>>.None) is .Some(gc_in) {
+            let gc = move gc_in
+            if !gc.view().is_dormant() || gc.view().last_pose.active {
+                let own = gc.edit()
+                own[0u64].shift_frame(d64)
+            }
+            s.gameplay_cameras = .Some(move gc)
+        }
+    }
+    if s.take_recorder is .Some(_) {
+        if std.mem.replace(mut s.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+            let tc = move tc_in
+            if tc.view().has_buffered_tracks() {
+                let own = tc.edit()
+                own[0u64].shift_frame(delta)
+            }
+            s.take_recorder = .Some(move tc)
+        }
+    }
+    if s.vp is .Some(_) {
+        let needs_vp_shift = match s.vp {
+            .Some(vp_c) => vp_c.view().has_active_livelink()
+            .None => false
+        }
+        if needs_vp_shift {
+            if std.mem.replace(mut s.vp, Option<std.Cow<VirtualProductionSession>>.None) is .Some(vp_in) {
+                let vp_c = move vp_in
+                let own = vp_c.edit()
+                own[0u64].shift_frame(delta)
+                s.vp = .Some(move vp_c)
+            }
+        }
+    }
+    s.sync_anchor()
+}

@@ -1,0 +1,624 @@
+/// Inheritance and patches of effects, and libraries with several members.
+namespace pe_vfx
+
+// ============================================================================
+// Inheritance, Patching & Multi-Member Library Composition
+// ============================================================================
+
+priv fn path_split(path: str) -> Vec<str> {
+    let b: [u8] = path
+    let start: u64 = 0u64
+    while start < b.len() && b[start] == 47u8 { start += 1u64 }
+    let parts = Vec.new<str>()
+    let i = start
+    while i <= b.len() {
+        let j = i
+        while j < b.len() && b[j] != 47u8 { j += 1u64 }
+        parts.push(std.text.from_utf8_lossy(b[i..j]))
+        if j >= b.len() { break }
+        i = j + 1u64
+    }
+    parts
+}
+
+priv fn path_first_seg(path: str) -> str {
+    let parts = path_split(path)
+    if parts.is_empty() { "" } else { parts[0u64].clone() }
+}
+
+priv fn patch_rec(mut cur: std.json.Value, parts: [str], depth: u64, full_path: str, change: std.json.Value) fails { VfxError } {
+    let step = parts[depth]
+    if step.is_empty() { fail vfx_err("${full_path}: empty component") }
+    let is_last = depth + 1u64 == parts.len()
+    if is_last {
+        let old = match cur {
+            .Object { .. } => jget_or_null(cur, step)
+            .List { items } => {
+                let idx_opt = parse_ascii_u64(step)
+                match idx_opt {
+                    .Some(i) => if i < items.len() { jclone(items[i]) } else { jnull() }
+                    .None => {
+                        let f = jnull()
+                        for k in 0u64..items.len() {
+                            if jget_or_null(items[k], "id").as_str().unwrap_or("") == step { f = jclone(items[k]); break }
+                        }
+                        f
+                    }
+                }
+            }
+            _ => jnull()
+        }
+        if jget(change, "expected") is .Some(exp) && !jequal(exp, old) {
+            fail vfx_err("${full_path}: override conflict with ${jbrief(old)}")
+        }
+        if check_flag(change, "remove")? {
+            if cur.is_object() {
+                if !jremove(mut cur, step) { fail vfx_err("${full_path}: no field to remove") }
+                return
+            }
+            let replaced = std.mem.replace(mut cur, jnull())
+            match move replaced {
+                .List { items } => {
+                    let found: i64 = -1i64
+                    for k in 0u64..items.len() {
+                        if jget_or_null(items[k], "id").as_str().unwrap_or("") == step { found = k.to_i64(); break }
+                    }
+                    if found < 0i64 {
+                        cur = std.json.Value.List { items: move items }
+                        fail vfx_err("${full_path}: no item to remove")
+                    }
+                    let nl = Vec.with_capacity<std.json.Value>(items.len() - 1u64)
+                    for k in 0u64..items.len() {
+                        if k != found.to_u64() { nl.push(jclone(items[k])) }
+                    }
+                    cur = jlist(move nl)
+                }
+                other => {
+                    cur = move other
+                    fail vfx_err("${full_path}: expected field or item name")
+                }
+            }
+            return
+        }
+        let .Some(val) = jget(change, "value") else { fail vfx_err("expected patch value") }
+        if cur.is_object() {
+            jset(mut cur, step, move val)
+            return
+        }
+        let replaced = std.mem.replace(mut cur, jnull())
+        match move replaced {
+            .List { items } => {
+                if step == "-" {
+                    items.push(move val)
+                    cur = std.json.Value.List { items: move items }
+                    return
+                }
+                let idx_opt = parse_ascii_u64(step)
+                let target: i64 = match idx_opt {
+                    .Some(i) => if i < items.len() { i.to_i64() } else { -1i64 }
+                    .None => {
+                        let f: i64 = -1i64
+                        for k in 0u64..items.len() {
+                            if jget_or_null(items[k], "id").as_str().unwrap_or("") == step { f = k.to_i64(); break }
+                        }
+                        f
+                    }
+                }
+                if target < 0i64 {
+                    cur = std.json.Value.List { items: move items }
+                    fail vfx_err("${full_path}: missing item")
+                }
+                items[target.to_u64()] = move val
+                cur = std.json.Value.List { items: move items }
+            }
+            other => {
+                cur = move other
+                fail vfx_err("expected ordered list")
+            }
+        }
+        return
+    }
+    if cur.is_object() {
+        let .Some(child) = jget(cur, step) else { fail vfx_err("${full_path}: unknown ${step}") }
+        patch_rec(mut child, parts, depth + 1u64, full_path, change)?
+        jset(mut cur, step, move child)
+        return
+    }
+    let replaced = std.mem.replace(mut cur, jnull())
+    match move replaced {
+        .List { items } => {
+            let idx_opt = parse_ascii_u64(step)
+            let target: i64 = match idx_opt {
+                .Some(i) => if i < items.len() { i.to_i64() } else { -1i64 }
+                .None => {
+                    let f: i64 = -1i64
+                    for k in 0u64..items.len() {
+                        if jget_or_null(items[k], "id").as_str().unwrap_or("") == step { f = k.to_i64(); break }
+                    }
+                    f
+                }
+            }
+            if target < 0i64 {
+                cur = std.json.Value.List { items: move items }
+                fail vfx_err("${full_path}: unknown ${step}")
+            }
+            let child = jclone(items[target.to_u64()])
+            patch_rec(mut child, parts, depth + 1u64, full_path, change)?
+            items[target.to_u64()] = move child
+            cur = std.json.Value.List { items: move items }
+        }
+        other => {
+            cur = move other
+            fail vfx_err("${full_path}: unknown ${step}")
+        }
+    }
+}
+
+pub fn assets_patch(mut doc: std.json.Value, change: std.json.Value) fails { VfxError } {
+    check_fields(change, "path value expected remove")?
+    let path = check_string(change, "path")?
+    let parts = path_split(path)
+    if parts.is_empty() { fail vfx_err("missing override path") }
+    patch_rec(mut doc, parts.view_of(), 0u64, path, change)?
+}
+
+priv fn inheritance_entries(doc: std.json.Value) -> Vec<std.json.Value> fails { VfxError } {
+    let list = check_arr(doc, "overrides", 0u64, 128u64)?
+    let out = Vec.with_capacity<std.json.Value>(list.len())
+    for i in 0u64..list.len() {
+        let ch = jclone(list[i])
+        let path = check_string(ch, "path")?
+        let first = path_first_seg(path)
+        if first.is_empty() || first == "id" || first == "schema" || first == "overrides" || first == "parent" {
+            fail vfx_err("variant cannot override ${path}")
+        }
+        let _ = jremove(mut ch, "expected")
+        out.push(move ch)
+    }
+    out
+}
+
+pub fn inheritance_validate(doc: std.json.Value) fails { VfxError } {
+    if jget(doc, "parent") is .Some(parent) {
+        check_fields(parent, "id digest ancestors")?
+        let rows = check_arr(parent, "ancestors", 1u64, 16u64)?
+        let seen = pe_codec.SortedMap.new<bool>()
+        let _ = seen.insert(check_string(doc, "id")?, true)
+        for i in 0u64..rows.len() {
+            let .Some(s) = rows[i].as_str() else { fail vfx_err("invalid ancestor") }
+            let label = check_name(s)?
+            if seen.contains(label) { fail vfx_err("cyclic parent IDs") }
+            let _ = seen.insert(move label, true)
+        }
+        let dg_ok = match jget_or_null(parent, "digest").as_str() {
+            .Some(s) => {
+                let b: [u8] = s
+                if b.len() != 64u64 { false } else {
+                    let ok = true
+                    for k in 0u64..64u64 { if !is_ascii_hexdigit(b[k]) { ok = false; break } }
+                    ok
+                }
+            }
+            .None => false
+        }
+        if !jequal(rows[rows.len() - 1u64], jget_or_null(parent, "id")) || !dg_ok {
+            fail vfx_err("invalid parent ID or digest")
+        }
+        let _ = inheritance_entries(doc)?
+    } else if jhas(doc, "overrides") {
+        fail vfx_err("overrides require a pinned parent")
+    }
+}
+
+priv fn inheritance_starting_point(move parent_in: std.json.Value, id: std.json.Value) -> std.json.Value fails { VfxError } {
+    let parent = move parent_in
+    let ancestors = Vec.new<std.json.Value>()
+    if jget(jget_or_null(parent, "parent"), "ancestors") is .Some(a) {
+        if a is .List { items } {
+            for i in 0u64..items.len() { ancestors.push(jclone(items[i])) }
+        }
+    }
+    ancestors.push(jget_or_null(parent, "id"))
+    let hash = doc_digest(parent)
+    let p_obj = JObj.new()
+    p_obj.put("id", jget_or_null(parent, "id"))
+    p_obj.put("digest", jstr(hash))
+    p_obj.put("ancestors", jlist(move ancestors))
+    jset(mut parent, "parent", p_obj.build())
+    jset(mut parent, "id", jclone(id))
+    jset(mut parent, "overrides", jlist(Vec.new<std.json.Value>()))
+    inheritance_validate(parent)?
+    parent
+}
+
+priv fn value_info_json(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        .Some(val) => {
+            let o = JObj.new()
+            o.put("value", jstr(jbrief(val)))
+            o.put("hash", jstr(doc_digest(val)))
+            o.build()
+        }
+        .None => {
+            let o = JObj.new()
+            o.put("missing", jbool(true))
+            o.build()
+        }
+    }
+}
+
+pub fn inheritance_rebase(local: std.json.Value, a: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> (std.json.Value, std.json.Value) fails { VfxError } {
+    inheritance_validate(local)?
+    let before = assets_read_file(files, "before")?
+    let incoming = assets_read_file(files, "parent")?
+    let lp = jget_or_null(local, "parent")
+    if jget_or_null(lp, "digest").as_str().unwrap_or("") != doc_digest(before)
+        || !jequal(jget_or_null(lp, "id"), jget_or_null(before, "id")) {
+        fail vfx_err("before must be the pinned parent document")
+    }
+    if jget_or_null(a, "parentDigest").as_str().unwrap_or("") != doc_digest(incoming)
+        || !jequal(jget_or_null(incoming, "id"), jget_or_null(before, "id")) {
+        fail vfx_err("new parent ID or parentDigest mismatch")
+    }
+    let _ = lower_compile(incoming)?
+    inheritance_validate(incoming)?
+    let local_id = jget_or_null(local, "id")
+    let b_copy = jclone(before)
+    let i_copy = jclone(incoming)
+    let replay = inheritance_starting_point(move b_copy, local_id)?
+    let next = inheritance_starting_point(move i_copy, local_id)?
+    let choices = jget(a, "resolutions")
+    if choices is .Some(c) { check_obj(c, "resolutions")? }
+    let overrides = Vec.new<std.json.Value>()
+    let conflicts = Vec.new<std.json.Value>()
+    let blocked = false
+    let used = pe_codec.SortedMap.new<bool>()
+    let all = inheritance_entries(local)?
+    for i in 0u64..all.len() {
+        let c = all[i]
+        let path = check_string(c, "path")?
+        let old = jpointer(replay, path)
+        assets_patch(mut replay, c)?
+        let ours = jpointer(replay, path)
+        let theirs = jpointer(next, path)
+        let trial = jclone(next)
+        let applied: Result<(), VfxError> = try { assets_patch(mut trial, c)? }
+        let keep = true
+        let ours_eq_theirs = match (ours, theirs) {
+            (.Some(x), .Some(y)) => jequal(x, y)
+            (.None, .None) => true
+            _ => false
+        }
+        let old_eq_theirs = match (old, theirs) {
+            (.Some(x), .Some(y)) => jequal(x, y)
+            (.None, .None) => true
+            _ => false
+        }
+        let redundant = !path.ends_with("/-") && ours_eq_theirs
+        if redundant {
+            keep = false
+        } else if !old_eq_theirs || (applied is .Err(_)) {
+            let kstr = "${i}"
+            let choice: Option<str> = match choices {
+                .Some(cm) => match jget(cm, kstr) {
+                    .Some(cv) => match cv.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
+                    .None => .None
+                }
+                .None => .None
+            }
+            if choice is .Some(_) { let _ = used.insert(kstr.clone(), true) }
+            let co = JObj.new()
+            co.put("index", ju64(i)); co.put("path", jstr(path))
+            co.put("before", value_info_json(old))
+            co.put("incoming", value_info_json(theirs))
+            co.put("local", value_info_json(ours))
+            co.put("resolution", match choice { .Some(s) => jstr(s), .None => jnull() })
+            co.put("blockedBy", match applied { .Err(VfxError { message }) => jstr(message), .Ok(_) => jnull() })
+            conflicts.push(co.build())
+            match choice {
+                .Some(ch) => {
+                    if ch == "parent" { keep = false }
+                    else if ch == "local" {
+                        if applied is .Err(VfxError { message }) { fail vfx_err("cannot keep ${path}: ${message}") }
+                    } else {
+                        fail vfx_err("resolution must be local or parent")
+                    }
+                }
+                .None => {
+                    blocked = true
+                    keep = applied is .Ok(_)
+                }
+            }
+        }
+        if keep { overrides.push(jclone(c)); next = move trial }
+    }
+    jset(mut replay, "overrides", jget_or_null(local, "overrides"))
+    if !jequal(replay, local) { fail vfx_err("local fields differ from the pinned parent plus its overrides") }
+    if choices is .Some(cm) {
+        if cm is .Object { keys, .. } {
+            if keys.len() != used.len() { fail vfx_err("resolution targets an unknown conflict") }
+        }
+    }
+    jset(mut next, "overrides", jlist(move overrides))
+    let rep = JObj.new()
+    rep.put("applicable", jbool(!blocked))
+    rep.put("conflicts", jlist(move conflicts))
+    rep.put("from", jget_or_null(lp, "digest"))
+    rep.put("proposed", jget_or_null(jget_or_null(next, "parent"), "digest"))
+    rep.put("expected", jget_or_null(a, "expected"))
+    (move next, rep.build())
+}
+
+priv fn bind_alias_field(mut x: std.json.Value, k: str, alias: str) {
+    if jget(x, k) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            jset(mut x, k, jstr("${alias}.${s}"))
+        }
+    }
+}
+
+priv fn bind_inputs_map(mut obj: std.json.Value, alias: str) {
+    let cur = std.mem.replace(mut obj, jnull())
+    match move cur {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let nv = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                let row = jclone(values[i])
+                bind_alias_field(mut row, "param", alias)
+                nv.push(move row)
+            }
+            obj = std.json.Value.Object { keys: move keys, values: move nv.items }
+        }
+        other => { obj = move other }
+    }
+}
+
+pub fn library_compose(a: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> std.json.Value fails { VfxError } {
+    check_fields(a, "id members description")?
+    let list = check_arr(a, "members", 1u64, PLAN_EMITTERS)?
+    let members = Vec.with_capacity<std.json.Value>(list.len())
+    for i in 0u64..list.len() {
+        let item = list[i]
+        check_fields(item, "id preset effect file digest")?
+        let alias = check_name(check_string(item, "id")?)?
+        let input = jclone(item)
+        if jget(item, "file") is .Some(f) {
+            if jhas(item, "effect") { fail vfx_err("use one source per member") }
+            let .Some(fs) = f.as_str() else { fail vfx_err("expected a file id") }
+            jset(mut input, "effect", assets_read_file(files, fs)?)
+        }
+        if jget(item, "digest") is .Some(exp) { jset(mut input, "expected", move exp) }
+        let source = assets_document("validate", input, cook_files_new()) catch {
+            VfxError { message } => fail vfx_err("members.${alias}: ${message}")
+        }
+        let mo = JObj.new()
+        mo.put("id", jstr(alias)); mo.put("source", move source)
+        members.push(mo.build())
+    }
+    let out = JObj.new()
+    out.put("schema", ju32(1u32))
+    out.put("id", jstr(check_name(check_string(a, "id")?)?))
+    out.put("description", jstr(check_text(a, "description", "")?))
+    out.put("members", jlist(move members))
+    out.build()
+}
+
+priv struct MemberPartition {
+    pub id: u32
+    pub seed: u32
+    pub salt: u32
+    pub flags: u32
+    pub period: u32
+}
+
+pub fn library_compile(doc: std.json.Value) -> CookSystem fails { VfxError } {
+    check_fields(doc, "schema id description members parent overrides graphics")?
+    let _ = check_uint(doc, "schema", 1u32, 1u32, 1u32)?
+    let ids = Vec.new<u32>()
+    let lock = Vec.new<std.json.Value>()
+    let resources = Vec.new<std.json.Value>()
+    let variants = pe_codec.SortedMap.new<VariantChoice>()
+    let params = jobj_empty()
+    let emitters = Vec.new<std.json.Value>()
+    let modules = Vec.new<std.json.Value>()
+    let partition = Vec.new<MemberPartition>()
+    let owners = pe_codec.SortedMap.new<u32>()
+
+    let mem_list = check_arr(doc, "members", 1u64, PLAN_EMITTERS)?
+    for mi in 0u64..mem_list.len() {
+        let item = mem_list[mi]
+        check_fields(item, "id source")?
+        let alias = check_name(check_string(item, "id")?)?
+        let id = vfx_key(alias)
+        let dup_id = false
+        for k in 0u64..ids.len() { if ids[k] == id { dup_id = true; break } }
+        if alias.contains(".") || dup_id {
+            fail vfx_err("member ${alias} needs a unique key without dots")
+        }
+        ids.push(id)
+        let original = jget_or_null(item, "source")
+        inheritance_validate(original)?
+        let (expanded, local) = resolve_validated(original) catch {
+            VfxError { message } => fail vfx_err("members.${alias}.source.${message}")
+        }
+        let vks = local.variants.keys_cloned()
+        for vi in 0u64..vks.len() {
+            let vk = vks[vi]
+            if local.variants.get_view(vk) is .Some(vc_ref) {
+                let vc = vc_ref.duplicate()
+                let new_items = Vec.with_capacity<std.json.Value>(vc.items.len())
+                for ci in 0u64..vc.items.len() {
+                    let row = jclone(vc.items[ci])
+                    bind_alias_field(mut row, "param", alias)
+                    new_items.push(move row)
+                }
+                let _ = variants.insert("${alias}.${vk}", VariantChoice {
+                    param: "${alias}.${vc.param}"
+                    items: move new_items
+                })
+            }
+        }
+        for ri in 0u64..local.resources.len() {
+            let rc = jclone(local.resources[ri])
+            jset(mut rc, "member", jstr(alias))
+            resources.push(move rc)
+        }
+        let first = emitters.len()
+        if jget(expanded, "params") is .Some(pobj) {
+            if pobj is .Object { keys, values } {
+                let pn = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for k in 0u64..pn {
+                    let label = "${alias}.${keys[k]}"
+                    jset(mut params, label, jclone(values[k]))
+                    let _ = owners.insert(move label, id)
+                }
+            }
+        }
+        let src_mods = check_arr(expanded, "modules", 0u64, PLAN_PROGRAMS)?
+        for k in 0u64..src_mods.len() {
+            let m = jclone(src_mods[k])
+            bind_alias_field(mut m, "id", alias)
+            if jget(m, "inputs") is .Some(inps) {
+                bind_inputs_map(mut inps, alias)
+                jset(mut m, "inputs", move inps)
+            }
+            modules.push(move m)
+        }
+        let src_ems = check_arr(expanded, "emitters", 1u64, PLAN_EMITTERS)?
+        for k in 0u64..src_ems.len() {
+            let e = jclone(src_ems[k])
+            let spec = local.plan.emitters[partition.len() - first]
+            partition.push(MemberPartition {
+                id, seed: local.plan.seed, salt: vfx_key(check_string(e, "id")?),
+                flags: spec.flags, period: spec.period,
+            })
+            bind_alias_field(mut e, "id", alias)
+            if jget(e, "presentation") is .Some(pres) {
+                if jget(pres, "inputs") is .Some(pi) {
+                    bind_inputs_map(mut pi, alias); jset(mut pres, "inputs", move pi)
+                }
+                if jget(pres, "grid") is .Some(gr) {
+                    if jget(gr, "inputs") is .Some(gi) {
+                        bind_inputs_map(mut gi, alias); jset(mut gr, "inputs", move gi)
+                    }
+                    jset(mut pres, "grid", move gr)
+                }
+                jset(mut e, "presentation", move pres)
+            }
+            if !jhas(e, "duration") && jhas(expanded, "duration") { jset(mut e, "duration", jget_or_null(expanded, "duration")) }
+            if !jhas(e, "period") && jhas(expanded, "period") { jset(mut e, "period", jget_or_null(expanded, "period")) }
+            if jget(e, "spawn") is .Some(sp) {
+                if jget(sp, "rate") is .Some(rt) && rt.is_object() {
+                    bind_alias_field(mut rt, "param", alias); jset(mut sp, "rate", move rt)
+                }
+                if jget(sp, "modules") is .Some(sm) && sm is .List { items: smi } {
+                    let out = Vec.with_capacity<std.json.Value>(smi.len())
+                    for j in 0u64..smi.len() {
+                        let row = jclone(smi[j]); bind_alias_field(mut row, "module", alias); out.push(move row)
+                    }
+                    jset(mut sp, "modules", jlist(move out))
+                }
+                jset(mut e, "spawn", move sp)
+            }
+            if jget(e, "init") is .Some(ini) {
+                for fk in ["tint", "width", "scalePosition"] {
+                    if jget(ini, fk) is .Some(fv) && fv.is_object() {
+                        bind_alias_field(mut fv, "param", alias); jset(mut ini, fk, move fv)
+                    }
+                }
+                jset(mut e, "init", move ini)
+            }
+            if jget(e, "shape") is .Some(sh) {
+                for fk in ["scale", "radius"] {
+                    if jget(sh, fk) is .Some(fv) && fv.is_object() {
+                        bind_alias_field(mut fv, "param", alias); jset(mut sh, fk, move fv)
+                    }
+                }
+                jset(mut e, "shape", move sh)
+            }
+            if jget(e, "update") is .Some(up) && up is .List { items: ui } {
+                let out = Vec.with_capacity<std.json.Value>(ui.len())
+                for j in 0u64..ui.len() {
+                    let row = jclone(ui[j])
+                    bind_alias_field(mut row, "module", alias)
+                    bind_alias_field(mut row, "param", alias)
+                    out.push(move row)
+                }
+                jset(mut e, "update", jlist(move out))
+            }
+            if jget(e, "events") is .Some(ev) && ev is .List { items: evi } {
+                let out = Vec.with_capacity<std.json.Value>(evi.len())
+                for j in 0u64..evi.len() {
+                    let row = jclone(evi[j]); bind_alias_field(mut row, "emit", alias); out.push(move row)
+                }
+                jset(mut e, "events", jlist(move out))
+            }
+            emitters.push(move e)
+        }
+        let lk = JObj.new()
+        lk.put("id", jstr(alias)); lk.put("key", ju32(id))
+        lk.put("source", jget_or_null(expanded, "id"))
+        lk.put("digest", jstr(doc_digest(original)))
+        lk.put("seed", ju32(local.plan.seed))
+        lk.put("seedPolicy", jstr(check_text(expanded, "seedPolicy", "instance")?))
+        lk.put("quality", jstr(check_text(expanded, "quality", "adaptive")?))
+        lk.put("bounds", jget_or_null(expanded, "bounds"))
+        lk.put("slots", ju32(local.slots))
+        lk.put("emitterStart", ju64(first))
+        lk.put("emitterCount", ju64(emitters.len() - first))
+        lk.put("path", jstr("members/${alias}/source"))
+        lk.put("dependencies", jget_or_null(original, "dependencies"))
+        lock.push(lk.build())
+    }
+    let flat = JObj.new()
+    flat.put("schema", ju32(1u32))
+    flat.put("id", jget_or_null(doc, "id"))
+    flat.put("params", move params)
+    flat.put("modules", jlist(move modules))
+    flat.put("emitters", jlist(move emitters))
+    let sys = lower_with_variants(flat.build(), move variants)?
+    for i in 0u64..partition.len() {
+        let part = partition[i]
+        let em = sys.plan.emitters[i]
+        em.flags = em.flags | (part.flags & (FLAG_FIXED_SEED | FLAG_FIXED_QUALITY))
+        em.period = part.period
+        sys.plan.emitters[i] = em
+        jset(mut sys.info[i], "periodTicks", ju32(part.period))
+        sys.plan.members[i] = part.id
+        sys.plan.member_seeds[i] = part.seed
+        sys.plan.emitter_salts[i] = part.salt
+        jset(mut sys.info[i], "effect", ju32(part.id))
+    }
+    let pks = sys.params.keys_cloned()
+    for i in 0u64..pks.len() {
+        let label = pks[i]
+        let slot = match sys.params.get_cloned(label) { .Some(v) => v, .None => 0u32 }
+        let .Some(ow) = owners.get_cloned(label) else { fail vfx_err("missing parameter owner") }
+        sys.plan.param_members[slot.to_u64()] = ow
+    }
+    if !plan_valid(sys.plan) { fail vfx_err("invalid cross-member reference") }
+    for i in 0u64..resources.len() {
+        if jget_or_null(resources[i], "fallback").as_bool().unwrap_or(false) {
+            let w = JObj.new()
+            w.put("rule", jstr("asset.fallback"))
+            w.put("member", jget_or_null(resources[i], "member"))
+            w.put("resource", jclone(resources[i]))
+            sys.warnings.push(w.build())
+        }
+    }
+    sys.resources = move resources
+    sys.members = move lock
+    sys
+}
+
+pub fn lower_compile(doc: std.json.Value) -> CookSystem fails { VfxError } {
+    if jhas(doc, "members") {
+        library_compile(doc)?
+    } else if resolve_needed(doc) {
+        let (_, sys) = resolve_validated(doc)?
+        sys
+    } else {
+        lower_single(doc)?
+    }
+}

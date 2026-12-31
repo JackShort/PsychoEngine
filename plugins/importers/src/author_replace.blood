@@ -1,0 +1,622 @@
+/// Plans the replacement of a model and serves the refinement command.
+namespace pe_importers
+
+priv struct PlannedModelReplace {
+    id: str
+    repl: str
+    mode: str
+    compatible: bool
+    report_val: std.json.Value
+    target_digest: str
+    out_bytes: Vec<u8>
+    out_digest: str
+    out_author: str
+    out_license: str
+    out_distribute: bool
+    next_settings: std.json.Value
+}
+
+priv fn imp_visual_uses_asset(v: std.json.Value, key: str) -> bool {
+    if v.is_object() {
+        if mo_json_str(v, "asset", "") == key { return true }
+        if v.get_view("parts") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if imp_visual_uses_asset(items[i], key) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Scans the active scene for entity users of `key`, ancestor collider IDs, and legacy `Prop` references.
+priv fn imp_scan_scene_asset_users(
+    mut ctx: pe_plugin.AuthorCtx,
+    key: str,
+) -> (Vec<str>, Vec<str>, bool) fails { pe_plugin.PluginError } {
+    let users = pe_codec.SortedMap.new<bool>()
+    let colliders = pe_codec.SortedMap.new<bool>()
+    let has_legacy_prop = false
+    let .Some(game_txt) = ctx.record("game.json")? else { return (Vec.new<str>(), Vec.new<str>(), false) }
+    let gv = std.json.Value.parse(game_txt) catch { _ => return (Vec.new<str>(), Vec.new<str>(), false) }
+    let scene_name = mo_json_str(gv, "scene", "main")
+    let .Some(scene_txt) = ctx.record("scenes/${scene_name}.scene.json")? else { return (Vec.new<str>(), Vec.new<str>(), false) }
+    let sv = std.json.Value.parse(scene_txt) catch { _ => return (Vec.new<str>(), Vec.new<str>(), false) }
+    let .Some(.List { items }) = sv.get_view("entities") else { return (Vec.new<str>(), Vec.new<str>(), false) }
+
+    // Index entities by id for parent-chain traversal
+    let by_id = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..items.len() {
+        let eid = mo_json_str(items[i], "id", "")
+        if !eid.is_empty() { let _ = by_id.insert(eid, i) }
+    }
+    for i in 0u64..items.len() {
+        let e = items[i]
+        let eid = mo_json_str(e, "id", "")
+        let .Some(comp) = e.get_view("components") else { continue }
+        let uses_vis = if comp.get_view("Visual") is .Some(vis) {
+            imp_visual_uses_asset(vis.to_owned(), key)
+        } else if comp.get_view("visual") is .Some(vis) {
+            imp_visual_uses_asset(vis.to_owned(), key)
+        } else { false }
+        let uses_prop = if comp.get_view("Prop") is .Some(pr) {
+            mo_json_str(pr.to_owned(), "asset", "") == key
+        } else if comp.get_view("prop") is .Some(pr) {
+            mo_json_str(pr.to_owned(), "asset", "") == key
+        } else { false }
+        if uses_prop {
+            has_legacy_prop = true
+            if !eid.is_empty() { let _ = users.insert(eid.clone(), true) }
+        }
+        if uses_vis {
+            if !eid.is_empty() { let _ = users.insert(eid.clone(), true) }
+            let cur_idx = i
+            for _step in 0u64..=items.len() {
+                let anc = items[cur_idx]
+                let anc_id = mo_json_str(anc, "id", "")
+                if anc.get_view("components") is .Some(acomp) {
+                    let has_col = (acomp.get_view("Body") is .Some(bv) && !bv.is_null())
+                        || (acomp.get_view("body") is .Some(bv) && !bv.is_null())
+                        || (acomp.get_view("Collider") is .Some(cv) && !cv.is_null())
+                        || (acomp.get_view("collider") is .Some(cv) && !cv.is_null())
+                    if has_col {
+                        if !anc_id.is_empty() { let _ = colliders.insert(anc_id, true) }
+                        break
+                    }
+                }
+                let par = mo_json_str(anc, "parent", "")
+                if par.is_empty() { break }
+                match by_id.get_view(par) {
+                    .Some(pi) => { cur_idx = pi }
+                    .None => break
+                }
+            }
+        }
+    }
+    (users.keys_cloned(), colliders.keys_cloned(), has_legacy_prop)
+}
+
+priv fn imp_replace_invalidates_json() -> std.json.Value {
+    let ks: [str; 7] = [
+        "visuals", "materials", "motionVectors", "shadows",
+        "depthHistory", "temporalAA", "indirectLighting",
+    ]
+    let out = Vec.with_capacity<std.json.Value>(7u64)
+    for i in 0u64..7u64 { out.push(j_str(ks[i])) }
+    j_list(move out)
+}
+
+priv fn plan_model_replacement(
+    mut ctx: pe_plugin.AuthorCtx,
+    args: std.json.Value,
+) -> PlannedModelReplace fails { pe_plugin.PluginError } {
+    let id = mo_json_str(args, "id", mo_json_str(args, "fromBuild", ""))
+    let repl = mo_json_str(args, "replacement", mo_json_str(args, "build", ""))
+    if id == repl && !id.is_empty() {
+        fail pe_plugin.refused("invalid_request", "choose a different replacement asset", "{}")
+    }
+    let mode = mo_json_str(args, "mode", "all")
+    if mode != "all" && mode != "mesh" && mode != "materials" && mode != "textures" && mode != "animations" {
+        fail pe_plugin.refused("invalid_request", "choose all, mesh, materials, textures or animations", "{}")
+    }
+    let rebind = mo_json_bool(args, "rebind", false)
+    let keep_collider = mo_json_bool(args, "keepCollider", false)
+    let target = load_project_model(mut ctx, id)?
+    let donor = load_project_model(mut ctx, repl)?
+    // A legacy GLB or glTF will be published as a newly cooked model.
+    donor.digest = pe_codec.digest(donor.raw_bytes.view_of())
+
+    let (users_list, colliders_list, has_legacy_prop) = imp_scan_scene_asset_users(mut ctx, id)?
+    let (issues, warnings, models_list) = plan_model_compat_review(
+        id, target.model_file, repl, donor.model_file, mode, colliders_list.view_of(), keep_collider,
+    )?
+    if has_legacy_prop {
+        let io = std.json.object()
+        io.push("id", j_str(id))
+        io.push("code", j_str("legacy_prop"))
+        io.push("message", j_str("Only Visual references support live mesh replacement. Convert this Prop to Visual before rebuilding"))
+        issues.push(io.finish())
+    }
+
+    let target_settings = imp_json_parse(target.settings_json)
+    let donor_settings = imp_json_parse(donor.settings_json)
+    if mo_has_motion_basis_mismatch(mode, target.model_file, target_settings, donor.model_file, donor_settings) {
+        let io = std.json.object()
+        io.push("id", j_str(id))
+        io.push("code", j_str("incompatible_motion_basis"))
+        io.push("message", j_str("Motion data uses a different fitted coordinate frame. Prepare matching dimensions and orientation, or replace the whole model."))
+        issues.push(io.finish())
+    }
+
+    // Apply real partial replacement when `mode != "all"` and structural checks passed!
+    let out_bytes = donor.raw_bytes.clone()
+    let out_digest = donor.digest.clone()
+    let next_settings = donor_settings.clone()
+    let out_author = donor.author.clone()
+    let out_license = donor.license.clone()
+    let out_distribute = donor.distribute
+
+    let bind_mf = if mode != "all" && issues.is_empty() {
+        let (mbytes, mdig, mmf, msettings) = apply_model_partial_replace(
+            mode, move target.model_file, target_settings.clone(), move donor.model_file, donor_settings.clone(), repl,
+        )?
+        out_bytes = move mbytes
+        out_digest = move mdig
+        next_settings = move msettings
+        out_distribute = target.distribute && donor.distribute
+        move mmf
+    } else {
+        if mode == "mesh" {
+            if target_settings.get_view("motion") is .Some(tm) && !tm.is_null() {
+                next_settings = imp_json_obj_set(next_settings, "motion", tm.to_owned())
+            }
+        }
+        move donor.model_file
+    }
+
+    if target_settings.get_view("character") is .Some(cv) && !cv.is_null()
+        && !(next_settings.get_view("character") is .Some(ncv) && !ncv.is_null())
+    {
+        let cw = std.json.object()
+        cw.push("id", j_str(id))
+        cw.push("code", j_str("character_recipe_removed"))
+        cw.push("message", j_str("The result is a standalone model. To retain character assembly, sockets, fit and cast discovery as editable metadata, assemble the requested variant and use all mode."))
+        warnings.push(cw.finish())
+    }
+    if !out_distribute {
+        let pw = std.json.object()
+        pw.push("id", j_str(id))
+        pw.push("code", j_str("private_source"))
+        pw.push("message", j_str("The replacement can be staged locally. Its inputs lack a distribution grant."))
+        warnings.push(pw.finish())
+    }
+
+    let binding_opt: Option<std.json.Value> = .None
+    match try imp_settle_replace_binding(id, target_settings, out_digest, next_settings, bind_mf, rebind) {
+        .Ok((ns, bopt)) => {
+            next_settings = ns
+            binding_opt = bopt
+        }
+        .Err(e) => {
+            let emsg = match e {
+                .Refused { message, .. } => message.clone()
+                .ValidationFailed { reason } | .InvalidCommand { reason } | .RestoreFailed { reason } | .InvalidSchema { reason } => reason.clone()
+                _ => "pose binding failed"
+            }
+            let io = std.json.object()
+            io.push("id", j_str(id))
+            io.push("code", j_str("pose_binding"))
+            io.push("message", j_str(emsg))
+            issues.push(io.finish())
+        }
+    }
+
+    let preview_rec = imp_build_asset_record_val(
+        out_digest,
+        out_bytes.len(),
+        out_author,
+        out_license,
+        out_distribute,
+        next_settings.clone(),
+    )
+    if imp_check_preview_hit_regions(mut ctx, id, encode_json_val(preview_rec))? is .Some(why) {
+        let io = std.json.object()
+        io.push("id", j_str(id))
+        io.push("code", j_str("hit_regions"))
+        io.push("message", j_str(why))
+        issues.push(io.finish())
+    }
+
+    let users_vals = Vec.with_capacity<std.json.Value>(users_list.len())
+    for ui in 0u64..users_list.len() { users_vals.push(j_str(users_list[ui])) }
+
+    let compatible = issues.is_empty()
+    let rep = std.json.object()
+    rep.push("revision", j_str(ctx.revision))
+    rep.push("id", j_str(id))
+    rep.push("replacement", j_str(repl))
+    rep.push("mode", j_str(mode))
+    rep.push("compatible", j_bool(compatible))
+    rep.push("issues", j_list(move issues))
+    rep.push("warnings", j_list(move warnings))
+    rep.push("models", j_list(move models_list))
+    rep.push("invalidates", imp_replace_invalidates_json())
+    rep.push("users", j_list(move users_vals))
+    rep.push("digest", j_str(target.digest))
+    rep.push("nextDigest", j_str(out_digest))
+    rep.push("distribute", j_bool(out_distribute))
+    rep.push("license", j_str(out_license))
+    rep.push("bytes", j_u64(out_bytes.len()))
+    if binding_opt is .Some(brow) {
+        rep.push("binding", brow)
+    }
+    rep.push("preservedSources", std.json.object().finish())
+    rep.push("staleInactiveInputs", j_list(Vec.new<std.json.Value>()))
+    PlannedModelReplace {
+        id
+        repl
+        mode
+        compatible
+        report_val: rep.finish()
+        target_digest: target.digest
+        out_bytes: move out_bytes
+        out_digest
+        out_author
+        out_license
+        out_distribute
+        next_settings
+    }
+}
+
+priv fn imp_json_parse(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.object().finish() }
+}
+
+priv fn imp_json_obj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let replaced = false
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                o.push(key.clone(), val)
+                replaced = true
+            } else {
+                o.push(keys[i].clone(), values[i])
+            }
+        }
+    }
+    if !replaced {
+        o.push(key.clone(), val)
+    }
+    o.finish()
+}
+
+priv fn imp_json_obj_remove(v: std.json.Value, key: str) -> (std.json.Value, Option<std.json.Value>) {
+    let o = std.json.object()
+    let removed: Option<std.json.Value> = .None
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                removed = .Some(values[i].clone())
+            } else {
+                o.push(keys[i].clone(), values[i])
+            }
+        }
+    }
+    (o.finish(), move removed)
+}
+
+priv fn imp_prop_set(props: std.json.Value, prop_key: str, field: str, val: std.json.Value) -> std.json.Value {
+    let cur = match props.get_view(prop_key) {
+        .Some(v) if v.is_object() => v.to_owned()
+        _ => std.json.object().finish()
+    }
+    imp_json_obj_set(props, prop_key, imp_json_obj_set(cur, field, val))
+}
+
+priv fn imp_art_error_msg(e: art.ArtError) -> str {
+    match e {
+        .InvalidData(s) | .InvalidFormat(s) | .InvalidDimensions(s)
+        | .Truncated(s) | .Unsupported(s) | .LimitExceeded(s) => s.clone()
+    }
+}
+
+/// JSON Schema for `models.refinement` `settings` matching `origin/main:plugins/importers/src/model/prep/refinement.rs::options()`.
+pub const MODELS_REFINEMENT_OPTIONS_SCHEMA_JSON: str = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"leafTriangles\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":512,\"default\":192},\"pixelError\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":64,\"default\":1.25},\"pageKiB\":{\"type\":\"integer\",\"minimum\":32,\"maximum\":2048,\"default\":144},\"nearSupportKiB\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":32,\"default\":0,\"description\":\"Additional raw KiB per asset for whole source faces or cutout patches during a detail page miss. A shared budget may limit or skip this request.\"},\"canopySupportKiB\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":8,\"default\":0,\"description\":\"Extra raw KiB for opaque branches and overhead leaf coverage on eligible mixed cutout prototypes. All canopies share an 8 KiB scenery limit.\"},\"contourSupport\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Preserve additional source faces on outlines until the fine page arrives.\"}}}"
+
+/// Enriches importer command JSON Schema `inputSchema` matching `origin/main:plugins/importers/src/model/prep/{guide.rs, refinement.rs, mesh/schema.rs}`.
+pub fn importers_enrich_input_schema(name: str, schema: std.json.Value) -> std.json.Value {
+    if !name.starts_with("models.") { return schema.clone() }
+    let props = match schema.get_view("properties") {
+        .Some(pv) if pv.is_object() => pv.to_owned()
+        _ => std.json.object().finish()
+    }
+    if name == "models.refinement" {
+        props = imp_prop_set(props, "mode", "enum", imp_json_parse("[\"auto\",\"on\",\"off\"]"))
+        props = imp_prop_set(props, "mode", "description", j_str("on asks for clusters, off writes clustered:false and auto removes the setting, which keeps conventional levels like off. Explicit options require on."))
+        props = imp_prop_set(props, "digest", "description", j_str("Prepared digest from asset.inspect.asset.digest, distinct from the Fab acquisition digest."))
+        props = imp_json_obj_set(props, "settings", imp_json_parse(MODELS_REFINEMENT_OPTIONS_SCHEMA_JSON))
+        return imp_json_obj_set(schema, "properties", props)
+    }
+    if name == "models.mesh" {
+        props = imp_prop_set(props, "table", "enum", imp_json_parse("[\"pieces\",\"nodes\",\"joints\",\"vertices\",\"triangles\",\"targets\",\"morphs\"]"))
+        props = imp_prop_set(props, "table", "default", j_str("pieces"))
+        props = imp_prop_set(props, "table", "description", j_str("Pieces, nodes and joints cover the model. Vertices, triangles, targets and morphs cover one piece at one LOD."))
+        props = imp_prop_set(props, "piece", "default", j_u64(0u64))
+        props = imp_prop_set(props, "piece", "description", j_str("Zero-based piece. Its vertices use first-reference order with explicit streamIndex for the packed model."))
+        props = imp_prop_set(props, "lod", "enum", imp_json_parse("[\"coarse\",\"fine\"]"))
+        props = imp_prop_set(props, "lod", "default", j_str("fine"))
+        props = imp_prop_set(props, "pin", "pattern", j_str("^[a-f0-9]{64}$"))
+        props = imp_prop_set(props, "pin", "description", j_str("Repeat the first response's pin on every request to reject changes to the asset or cooked mesh."))
+        props = imp_json_obj_set(props, "limit", imp_json_parse("{\"type\":\"integer\",\"minimum\":1,\"maximum\":4096,\"default\":128,\"description\":\"Maximum rows. A page also stops at 512 KiB of row data.\"}"))
+        props = imp_prop_set(props, "cursor", "description", j_str("Opaque continuation token. Keep revision, id, table, lod and piece unchanged."))
+        return imp_json_obj_set(schema, "properties", props)
+    }
+    let root = schema.clone()
+    if name == "models.prepare" {
+        root = imp_json_obj_set(root, "oneOf", imp_json_parse("[{\"required\":[\"source\"]},{\"required\":[\"geometry\",\"author\",\"license\"]}]"))
+        props = imp_prop_set(props, "id", "description", j_str("A new model ID. Keeps every input and its provenance."))
+        props = imp_prop_set(props, "source", "description", j_str("An existing model, GLB or glTF asset ID."))
+        props = imp_json_obj_set(props, "derivedFrom", imp_json_parse("{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"uniqueItems\":true,\"description\":\"Additional immutable project inputs such as meshes read by a cooker. Contributes provenance and distribution restrictions. Declare each ID once.\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"digest\"],\"properties\":{\"id\":{\"type\":\"string\"},\"digest\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{64}$\"}}}}"))
+        props = imp_prop_set(props, "geometry", "description", j_str("Inline Visual primitives, mesh, group, or a pinned panel with kind drape. Supply author, license and the applicable distribute grant."))
+        let settings_schema = match props.get_view("settings") {
+            .Some(sv) if sv.is_object() => sv.to_owned()
+            _ => imp_json_parse("{\"type\":\"object\"}")
+        }
+        let settings_props = match settings_schema.get_view("properties") {
+            .Some(sp) if sp.is_object() => sp.to_owned()
+            _ => std.json.object().finish()
+        }
+        settings_props = imp_json_obj_set(settings_props, "mergeStatic", imp_json_parse("{\"type\":\"boolean\",\"default\":true,\"description\":\"Merge rigid static primitives by material and deduplicate exact-attribute vertices. Large conventional opaque pieces (> 32 m, >= 4,096 triangles) are automatically split into spatially tight chunks with shared vertices so frustum and shadow culling remain effective unless spatialChunks is false.\"}"))
+        settings_props = imp_json_obj_set(settings_props, "spatialChunks", imp_json_parse("{\"type\":\"boolean\",\"default\":true,\"description\":\"Split large merged conventional opaque static pieces (> 32 m, >= 4,096 triangles) into spatially tight chunks with shared vertices for culling. Set false to keep one continuous welded piece per source material.\"}"))
+        props = imp_json_obj_set(props, "settings", imp_json_obj_set(settings_schema, "properties", settings_props))
+    }
+    if props.get_view("keepCollider") is .Some(_) {
+        props = imp_prop_set(props, "keepCollider", "description", j_str("Keep the running collider after reviewing a fit warning. Cannot replace actual collision geometry."))
+    }
+    if props.get_view("rebind") is .Some(_) {
+        props = imp_prop_set(props, "rebind", "description", j_str("Pin the rig of the new model in the same revision, as plugin.animation.bind does. Without it, details.binding.dropped reports a pin that is lost."))
+    }
+    if props.get_view("mode") is .Some(_) {
+        props = imp_prop_set(props, "mode", "enum", imp_json_parse("[\"all\",\"mesh\",\"materials\",\"textures\",\"animations\"]"))
+        props = imp_prop_set(props, "mode", "default", j_str("all"))
+    }
+    if props.get_view("table") is .Some(_) && name != "models.character" {
+        props = imp_prop_set(props, "table", "enum", imp_json_parse("[\"pieces\",\"nodes\",\"bones\",\"weights\",\"morphs\",\"vertices\",\"triangles\",\"clips\",\"motion\",\"materials\",\"uv\",\"charts\",\"seams\",\"overlaps\"]"))
+        props = imp_prop_set(props, "table", "default", j_str(if name == "models.pose" { "nodes" } else { "pieces" }))
+        props = imp_prop_set(props, "lod", "enum", imp_json_parse("[\"fine\",\"coarse\"]"))
+        props = imp_prop_set(props, "lod", "default", j_str("fine"))
+        props = imp_prop_set(props, "piece", "description", j_str("Zero-based piece for triangles, weights or vertices."))
+        props = imp_prop_set(props, "cursor", "description", j_str("Continue with the same revision, table and pose."))
+    }
+    if name == "models.match" {
+        props = imp_json_obj_set(props, "iterations", imp_json_parse("{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"default\":1}"))
+        props = imp_prop_set(props, "seconds", "description", j_str("Current time in the outgoing clip, in seconds."))
+        props = imp_prop_set(props, "rate", "description", j_str("Current playback rate, used to compare landmark velocities."))
+    }
+    imp_json_obj_set(root, "properties", props)
+}
+
+priv fn imp_is_known_clustered_key(k: str) -> bool {
+    k == "leafTriangles" || k == "pixelError" || k == "pageKiB" || k == "pageKib"
+        || k == "contourSupport" || k == "nearSupportKiB" || k == "canopySupportKiB"
+}
+
+priv fn imp_surface_support_kib(settings: std.json.Value) -> u64 fails { pe_plugin.PluginError } {
+    let sources: [Option<std.json.Value>; 3] = [
+        .Some(settings.clone()),
+        match settings.get_view("recipe") { .Some(v) => .Some(v.to_owned()), .None => .None },
+        match settings.get_view("settings") { .Some(v) => .Some(v.to_owned()), .None => .None },
+    ]
+    for i in 0u64..3u64 {
+        let .Some(rec) = sources[i] else { continue }
+        let .Some(sec) = rec.get_view("clustered") else { continue }
+        match sec {
+            .Bool { .. } => return 0u64
+            .Str { value } if value == "auto" => return 0u64
+            _ => {
+                let wrap = imp_json_obj_set(std.json.object().finish(), "clustered", sec.to_owned())
+                let cs_opt = art_cook.ClusterSettings.resolve(wrap) catch {
+                    e => fail pe_plugin.refused("invalid_request", imp_art_error_msg(e), "{}")
+                }
+                return match cs_opt { .Some(cs) => cs.near_support_kib, .None => 0u64 }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn imp_asset_users(mut ctx: pe_plugin.AuthorCtx, id: str, fmt: str, settings: std.json.Value) -> Vec<std.json.Value> fails { pe_plugin.PluginError } {
+    let out = Vec.new<std.json.Value>()
+    let needle = "\"${id}\""
+    let scene_name = "main"
+    if ctx.record("game.json")? is .Some(gtxt) {
+        if (try std.json.Value.parse(gtxt)) is .Ok(gv) {
+            scene_name = mo_json_str(gv, "scene", "main")
+            if gv.get_view("environment") is .Some(env) {
+                if env.get_view("sky") is .Some(sky) {
+                    if mo_json_str(sky, "asset", "") == id {
+                        out.push(j_str("environment.sky"))
+                    }
+                }
+            }
+        }
+    }
+    if ctx.record("scenes/${scene_name}.scene.json")? is .Some(stxt) {
+        if (try std.json.Value.parse(stxt)) is .Ok(sv) {
+            if sv.get_view("entities") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let ent = items[i]
+                    let eid = mo_json_str(ent, "id", "")
+                    if !eid.is_empty() && ent.get_view("components") is .Some(cv) {
+                        if std.json.encode<std.json.Value>(cv.to_owned()).contains(needle) {
+                            out.push(j_str(eid))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ctx.record("ui.json")? is .Some(utxt) {
+        if utxt.contains(needle) {
+            out.push(j_str("ui:resource"))
+        }
+    }
+    if fmt == "prototype" {
+        let role = mo_json_str(settings, "role", "")
+        if !role.is_empty() { out.push(j_str("model:${role}")) }
+    } else if fmt == "surface" {
+        if settings.get_view("slot") is .Some(slv) && slv.as_u64() is .Some(slot) {
+            out.push(j_str("material:${slot}"))
+        }
+    }
+    out
+}
+
+/// Implements `models.refinement` 1:1 with `origin/main:plugins/importers/src/model/prep/refinement.rs`.
+/// Keeps the packed asset bytes, digest, textures, and rights immutable; updates only `settings.clustered`.
+priv fn handle_models_refinement(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Stage, "models.refinement")?
+    let id = mo_json_str(args, "id", "")
+    if id.is_empty() || !world.valid_id(id) {
+        fail pe_plugin.refused("invalid_request", "invalid asset id", "{}")
+    }
+    let rec_path = "assets/${id}.asset.json"
+    let .Some(rec_text) = ctx.record(rec_path)? else {
+        fail pe_plugin.refused("not_found", "unknown model asset", "{}")
+    }
+    let rec = std.json.Value.parse(rec_text) catch {
+        _ => fail pe_plugin.refused("invalid_data", "expected a prepared model record", "{}")
+    }
+    let fmt = mo_json_str(rec, "format", "")
+    let surface = fmt == "surface"
+    if !(surface || fmt == "model" || fmt == "prototype") {
+        fail pe_plugin.refused("invalid_request", "select a prepared model, static prototype or leaf cutout surface", "{}")
+    }
+    let cur_digest = mo_json_str(rec, "digest", "")
+    let req_digest = mo_json_str(args, "digest", "")
+    if req_digest.is_empty() || cur_digest != req_digest {
+        fail pe_plugin.refused("invalid_request", "prepared model digest changed. Check asset.inspect", "{}")
+    }
+    let mode = mo_json_str(args, "mode", "")
+    let options_opt: Option<std.json.Value> = match args.get_view("settings") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    if !(mode == "on" || (options_opt is .None)) {
+        fail pe_plugin.refused("invalid_request", "streaming options require mode on", "{}")
+    }
+    let cur_settings = match rec.get_view("settings") {
+        .Some(sv) if sv.is_object() => sv.to_owned()
+        _ => fail pe_plugin.refused("invalid_data", "expected a prepared model record", "{}")
+    }
+    let (next_settings, before_opt) = imp_json_obj_remove(cur_settings.clone(), "clustered")
+    if mode == "auto" {
+        // Leave `clustered` absent.
+    } else if mode == "off" {
+        next_settings = imp_json_obj_set(next_settings, "clustered", j_bool(false))
+    } else if mode == "on" {
+        let clust_val = match options_opt {
+            .Some(v) => {
+                if !v.is_object() {
+                    fail pe_plugin.refused("invalid_request", "refinement settings must be an object", "{}")
+                }
+                if !surface {
+                    if v is .Object { keys, values: _ } {
+                        for i in 0u64..keys.len() {
+                            if !imp_is_known_clustered_key(keys[i]) {
+                                fail pe_plugin.refused("invalid_request", "invalid clustered settings: unknown field '${keys[i]}'", "{}")
+                            }
+                        }
+                    }
+                }
+                v
+            }
+            .None => j_bool(true)
+        }
+        next_settings = imp_json_obj_set(next_settings, "clustered", clust_val)
+    } else {
+        fail pe_plugin.refused("invalid_request", "mode must be auto, on or off", "{}")
+    }
+
+    let .Some(raw) = ctx.stored(cur_digest, fmt)? else {
+        fail pe_plugin.refused("not_found", "stored ${fmt} payload missing for ${id} (${cur_digest})", "{}")
+    }
+    let resolved_val = if surface {
+        let tiles = art.parse_material_stream(raw.view_of()) catch {
+            e => fail pe_plugin.refused("invalid_request", imp_art_error_msg(e), "{}")
+        }
+        let mask = art.MAT_FLAG_ALPHA | art.MAT_FLAG_LEAVES
+        let set_flags = mo_json_u64(next_settings, "flags", 0xffffffffu64)
+        let set_slot = mo_json_u64(next_settings, "slot", 0xffffffffu64)
+        let ok_sheet = !tiles.is_empty()
+        for i in 0u64..tiles.len() {
+            let t = tiles[i]
+            if (t.flags & mask) != mask || t.flags.to_u64() != set_flags || t.slot.to_u64() != set_slot {
+                ok_sheet = false
+                break
+            }
+        }
+        if !ok_sheet {
+            fail pe_plugin.refused("invalid_request", "surface refinement requires a verified leaf cutout sheet", "{}")
+        }
+        if mode == "on" {
+            let only_near = match next_settings.get_view("clustered") {
+                .Some(.Object { keys, values: _ }) => keys.len() == 1u64 && keys[0u64] == "nearSupportKiB"
+                _ => false
+            }
+            if !only_near {
+                fail pe_plugin.refused("invalid_request", "cutout sheets take only settings.nearSupportKiB in on mode", "{}")
+            }
+        }
+        let kib = imp_surface_support_kib(next_settings)?
+        let ro = std.json.object()
+        ro.push("nearSupportKiB", j_u64(kib))
+        ro.finish()
+    } else {
+        let resolved_opt = art_cook.ClusterSettings.resolve(next_settings) catch {
+            e => fail pe_plugin.refused("invalid_request", imp_art_error_msg(e), "{}")
+        }
+        match resolved_opt {
+            .None => std.json.Value.Null
+            .Some(cs) => {
+                let ro = std.json.object()
+                ro.push("leafTriangles", j_u64(cs.leaf_triangles))
+                ro.push("pixelError", mo_f32_json(cs.pixel_error))
+                ro.push("pageKiB", j_u64(cs.page_kib))
+                ro.push("contourSupport", j_bool(cs.contour_support))
+                if cs.near_support_kib > 0u64 { ro.push("nearSupportKiB", j_u64(cs.near_support_kib)) }
+                if cs.canopy_support_kib > 0u64 { ro.push("canopySupportKiB", j_u64(cs.canopy_support_kib)) }
+                ro.finish()
+            }
+        }
+    }
+
+    let users = imp_asset_users(mut ctx, id, fmt, next_settings)?
+    let changed = encode_json_val(next_settings) != encode_json_val(cur_settings)
+    if changed {
+        let updated_rec = imp_json_obj_set(rec, "settings", next_settings.clone())
+        ctx.write(rec_path, encode_json_val(updated_rec))
+    } else {
+        // Always register a record write so `save_edit` / `commit_plugin_changes` wraps `details`
+        // and returns `revision: base, unchanged: true` (or `dryRun: true`) matching `origin/main::Db::edit`.
+        ctx.write(rec_path, rec_text)
+    }
+
+    let prev_val = match before_opt { .Some(v) => v, .None => std.json.Value.Null }
+    let conf_val = match next_settings.get_view("clustered") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    let sha = pe_codec.sha256(raw.view_of())
+    let resp = std.json.object()
+    resp.push("id", j_str(id))
+    resp.push("digest", j_str(cur_digest))
+    resp.push("sha256", j_str(sha))
+    resp.push("format", j_str(fmt))
+    resp.push("mode", j_str(mode))
+    resp.push("changed", j_bool(changed))
+    resp.push("previous", prev_val)
+    resp.push("configured", conf_val)
+    resp.push("resolved", resolved_val)
+    resp.push("users", j_list(move users))
+    resp.push("appliesAt", j_str("build"))
+    resp.push("eligibility", j_str("evaluated at build time"))
+    encode_json_val(resp.finish())
+}

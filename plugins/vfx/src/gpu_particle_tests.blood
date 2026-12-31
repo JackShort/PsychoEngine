@@ -1,0 +1,144 @@
+/// Tests of the particles that live on the card.
+namespace pe_vfx
+
+// ============================================================================
+// Pure-Venom Unit Tests (Struct ABI Lockstep, Sort Schedule & Zero-Leak Lifecycle)
+// ============================================================================
+
+test "gpu_niagara_pod_struct_layouts_and_wgsl_contracts" {
+    assert std.mem.size_of<NiagaraParticleGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<NiagaraParticleGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<NiagaraParticleGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraCountersGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<NiagaraCountersGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<NiagaraCountersGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraIndirectArgsGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<NiagaraIndirectArgsGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<NiagaraIndirectArgsGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraSimParamsGpu>() == 256u64
+    assert std.GpuLayout.gpu_size<NiagaraSimParamsGpu>() == 256u64
+    assert std.GpuLayout.gpu_align<NiagaraSimParamsGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraCamProjGpu>() == 128u64
+    assert std.GpuLayout.gpu_size<NiagaraCamProjGpu>() == 128u64
+    assert std.GpuLayout.gpu_align<NiagaraCamProjGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraSortStepGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<NiagaraSortStepGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<NiagaraSortStepGpu>() == 16u64
+
+    assert validate_niagara_wgsl_contracts()
+
+    // Verify bitonic sort schedule for 512, 1024, 4096
+    assert niagara_bitonic_schedule(512u32).is_empty()
+    let s1024 = niagara_bitonic_schedule(1024u32)
+    assert s1024.len() == 2u64
+    assert s1024[0u64] == [1024u32, 512u32]
+    assert s1024[1u64] == [1024u32, 0u32]
+    let s4096 = niagara_bitonic_schedule(4096u32)
+    assert s4096.len() == 9u64
+    assert s4096[8u64] == [4096u32, 0u32]
+}
+
+test "gpu_niagara_stage_encode_and_zero_leaked_gpu_leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 240u32, 42u64)
+    dev.begin_frame()
+    let frame_bgl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_UNIFORM),
+    ]) catch { _ => { assert false; return } }
+    let frame_buf = dev.create_buffer("test_frame", gpu.BufferDesc {
+        size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { _ => { assert false; return } }
+    let frame_bg = dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, frame_buf),
+    ]) catch { _ => { assert false; return } }
+
+    let baseline_leases = dev.leases.live_count()
+    let stage = GpuNiagaraStage.create(mut dev, frame_bgl, GpuNiagaraConfig.default_for(4096u32, true))?
+    assert dev.leases.live_count() > baseline_leases
+
+    let params = NiagaraSimParamsGpu.default_for(4096u32)
+    params.counts = std.simd.u32x4.from_array([
+        4096u32, 1024u32, 7u32,
+        NIAGARA_FLAG_CURL_NOISE | NIAGARA_FLAG_PLANE_COLLIDE | NIAGARA_FLAG_DEPTH_SORT,
+    ])
+    let cam = NiagaraCamProjGpu.default_for(320u32, 240u32)
+    stage.prepare(mut dev, params, cam)?
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    stage.encode_compute(mut enc)
+    stage.encode_render_pass(mut enc, frame_bg, 0u32, 0u32, true)
+    let fence = dev.queue_submit(enc) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(fence)
+    let hdr = dev.finish_frame()
+    assert hdr.compute_dispatches >= 15u32
+    assert hdr.draw_calls == 3u32
+
+    // Retire every Niagara resource -> exact return to baseline lease count (0 leaks!)
+    dev.begin_frame()
+    stage.retire_all(mut dev)
+    let _ = dev.finish_frame()
+    let _ = dev.retire_resource(frame_bg.lease)
+    let _ = dev.retire_resource(frame_buf.lease)
+    let _ = dev.retire_resource(frame_bgl.lease)
+    std.test.assert_eq("niagara zero leaked leases", dev.leases.live_count(), 0u64)
+}
+
+test "w13b5_niagara_camera_from_clip_recovers_rotated_basis_and_reverse_z" {
+    let eye = pe_math.Vec3.new(7.5f32, 4.2f32, 6.8f32)
+    let target = pe_math.Vec3.new(-1.0f32, 0.8f32, -2.0f32)
+    let fwd_exp = target.sub(eye).normalize()
+    let right_exp = fwd_exp.cross(pe_math.Vec3.unit_y()).normalize()
+    let up_exp = right_exp.cross(fwd_exp).normalize()
+    let view_m = pe_math.Mat4.look_at_rh(eye, target, pe_math.Vec3.unit_y())
+
+    // 1. Infinite Reverse-Z projection
+    let near_inf = 0.12f32
+    let proj_inf = pe_math.Mat4.perspective_infinite_reverse_rh(50.0f32 * (3.14159265f32 / 180.0f32), 16.0f32 / 9.0f32, near_inf)
+    let (cam_inf, p23_inf) = niagara_camera_from_clip(proj_inf.mul_mat4(view_m), 1280u32, 720u32)
+    let fi = cam_inf.cam_fwd.to_array()
+    let ri = cam_inf.cam_right.to_array()
+    let ui = cam_inf.cam_up.to_array()
+    assert std.f32.abs(fi[0u64] - fwd_exp.x) < 1.0e-4f32 && std.f32.abs(fi[1u64] - fwd_exp.y) < 1.0e-4f32 && std.f32.abs(fi[2u64] - fwd_exp.z) < 1.0e-4f32
+    assert std.f32.abs(ri[0u64] - right_exp.x) < 1.0e-4f32 && std.f32.abs(ri[1u64] - right_exp.y) < 1.0e-4f32 && std.f32.abs(ri[2u64] - right_exp.z) < 1.0e-4f32
+    assert std.f32.abs(ui[0u64] - up_exp.x) < 1.0e-4f32 && std.f32.abs(ui[1u64] - up_exp.y) < 1.0e-4f32 && std.f32.abs(ui[2u64] - up_exp.z) < 1.0e-4f32
+    assert std.f32.abs(fi[3u64]) < 1.0e-5f32
+    assert std.f32.abs(p23_inf - near_inf) < 1.0e-4f32
+
+    // 2. Finite Reverse-Z projection (matching Painter's `perspective_reverse_rh`) + TAA jitter!
+    let near_fin = 0.25f32
+    let far_fin = 200.0f32
+    let f = 1.0f32 / pe_math.camera_tan(0.5f32 * 50.0f32 * (3.14159265f32 / 180.0f32))
+    let inv_span = 1.0f32 / (far_fin - near_fin)
+    let proj_fin = pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(f / (16.0f32 / 9.0f32), 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, f, 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new(0.0f32, 0.0f32, near_fin * inv_span, -1.0f32)
+        w_axis: pe_math.Vec4.new(0.0f32, 0.0f32, (near_fin * far_fin) * inv_span, 0.0f32)
+    }
+    let jitter = pe_math.Mat4.from_cols(
+        pe_math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        pe_math.Vec4.new(0.008f32, -0.005f32, 0.0f32, 1.0f32),
+    )
+    let clip_fin = jitter.mul_mat4(proj_fin.mul_mat4(view_m))
+    let (cam_fin, p23_fin) = niagara_camera_from_clip(clip_fin, 1280u32, 720u32)
+    let ff = cam_fin.cam_fwd.to_array()
+    let rf = cam_fin.cam_right.to_array()
+    let uf = cam_fin.cam_up.to_array()
+    assert std.f32.abs(ff[0u64] - fwd_exp.x) < 1.0e-4f32 && std.f32.abs(ff[1u64] - fwd_exp.y) < 1.0e-4f32 && std.f32.abs(ff[2u64] - fwd_exp.z) < 1.0e-4f32
+    assert std.f32.abs(rf[0u64] - right_exp.x) < 1.0e-4f32 && std.f32.abs(rf[1u64] - right_exp.y) < 1.0e-4f32 && std.f32.abs(rf[2u64] - right_exp.z) < 1.0e-4f32
+    assert std.f32.abs(uf[0u64] - up_exp.x) < 1.0e-4f32 && std.f32.abs(uf[1u64] - up_exp.y) < 1.0e-4f32 && std.f32.abs(uf[2u64] - up_exp.z) < 1.0e-4f32
+    assert std.f32.abs(ff[3u64] - near_fin * inv_span) < 1.0e-5f32
+    assert std.f32.abs(p23_fin - near_fin * far_fin * inv_span) < 1.0e-4f32
+    // Verify depth linearization `d = p23 / (ndc.z + p22)` at known 5.0m world point!
+    let p_test = eye.add(fwd_exp.scale(5.0f32))
+    let cp = clip_fin.mul_vec4(pe_math.Vec4.new(p_test.x, p_test.y, p_test.z, 1.0f32))
+    let ndc_z = cp.z / cp.w
+    let lin_d = p23_fin / (ndc_z + ff[3u64])
+    assert std.f32.abs(lin_d - 5.0f32) < 1.0e-3f32
+}

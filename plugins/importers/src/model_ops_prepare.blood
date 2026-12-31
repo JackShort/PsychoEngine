@@ -1,0 +1,232 @@
+/// Prepares a stored or a source model again.
+namespace pe_importers
+
+/// Applies full `models.prepare` pipeline (`clips`/`morphs`, `fits`, `rig`, `animations`, `retarget`,
+/// `markers`/`rootMotion`, `locomotion`, `coarseTriangles`/`threshold`) onto a source `art.ModelFile`.
+/// Returns `(vmd1_bytes, digest, report_json_val, optional_motion_json_val)`.
+pub fn prepare_model_file(
+    mut mf: art.ModelFile,
+    settings: std.json.Value,
+    mut inherited: std.json.Value,
+    donor_opt: Option<(art.ModelFile, std.json.Value)>,
+) -> (Vec<u8>, str, std.json.Value, Option<std.json.Value>) fails { pe_plugin.PluginError } {
+    prepare_source_model_with<ParExec>(ParExec {}, mut mf, settings, mut inherited, donor_opt, SourceGeometry { rows: [] }, "derived", [])?
+}
+
+fn prepare_source_model(
+    mut mf: art.ModelFile,
+    settings: std.json.Value,
+    mut inherited: std.json.Value,
+    donor_opt: Option<(art.ModelFile, std.json.Value)>,
+    move incoming: SourceGeometry,
+    source_file: str,
+    source_warnings: [str],
+) -> (Vec<u8>, str, std.json.Value, Option<std.json.Value>) fails { pe_plugin.PluginError } {
+    prepare_source_model_with<SeqExec>(SeqExec {}, mut mf, settings, mut inherited, donor_opt, move incoming, source_file, source_warnings)?
+}
+
+fn prepare_source_model_with<E: ImpExec + Copy>(
+    exec: E,
+    mut mf: art.ModelFile,
+    settings: std.json.Value,
+    mut inherited: std.json.Value,
+    donor_opt: Option<(art.ModelFile, std.json.Value)>,
+    move incoming: SourceGeometry,
+    source_file: str,
+    source_warnings: [str],
+) -> (Vec<u8>, str, std.json.Value, Option<std.json.Value>) fails { pe_plugin.PluginError } {
+    let warnings = Vec.new<str>()
+    for row in source_warnings { warnings.push(row.clone()) }
+
+    // 1. Track selection (`settings.clips` & `settings.morphs: false`)
+    mo_select_tracks(mut mf, settings, mut inherited, mut warnings)?
+
+    // 2. Coordinate / dimension fitting (`fits`) + inherited motion transform on basis change
+    let old_basis = mo_correction(mf.model)
+    let (matrix, _, _) = mo_compute_fits(mf, settings)?
+    if inherited.is_object() && mo_has_pose_basis_change(settings) {
+        if std.f32.abs(loco_mat4_determinant(old_basis)) <= 1.0e-26f32 {
+            fail pe_plugin.refused("invalid_request", "cannot resize a singular root transform", "{}")
+        }
+        let delta = matrix.mul_mat4(loco_mat4_inverse(old_basis))
+        let has_loco_req = match settings.get_view("locomotion") {
+            .Some(lv) if !lv.is_null() => true
+            _ => false
+        }
+        let tracks = loco_parse_motion_map(inherited)?
+        let tkeys = tracks.keys_cloned()
+        let next_inh = std.json.object()
+        for i in 0u64..tkeys.len() {
+            let tn = tkeys[i]
+            let .Some(mc) = tracks.get_cloned(tn) else { continue }
+            if mc.locomotion is .Some(_) {
+                mc.locomotion = .None
+                if !has_loco_req {
+                    warnings.push("Pose basis changed. Supply settings.locomotion to regenerate the locomotion index.")
+                }
+            }
+            for ri in 0u64..mc.root.len() {
+                mc.root[ri] = delta.transform_vector3(pe_math.Vec3.from_array(mc.root[ri])).to_array()
+            }
+            let cv = std.json.Value.parse(loco_motion_clip_to_json_str(mc)) catch { _ => std.json.object().finish() }
+            next_inh.push(tn, cv)
+        }
+        inherited = next_inh.finish()
+    }
+    if mo_has_pose_basis_change(settings) || !loco_mat4_abs_diff_eq(matrix, pe_math.Mat4.identity(), 0.0f32) {
+        mf.model.correction = .Some(matrix)
+    }
+
+    // 3. Procedural rigging (bakes `mf.model.correction` into vertices & clears `inherited`)
+    let rigging_report: Option<std.json.Value> = match settings.get_view("rig") {
+        .Some(rv) if !rv.is_null() => {
+            if rv.get_view("weightCopies") is .Some(_) &&
+                (settings.get_view("topology") is .Some(_) || settings.get_view("uv") is .Some(_)) {
+                fail pe_plugin.refused("invalid_request", "rig.weightCopies requires authored mesh topology and UVs. Omit settings.topology and settings.uv", "{}")
+            }
+            let rr = mo_apply_rig_with<E>(exec, mut mf, rv)?
+            inherited = std.json.Value.Null
+            .Some(rr)
+        }
+        _ => .None
+    }
+
+    // 4. Authored animation clips
+    let authored: Vec<std.json.Value> = []
+    if settings.get_view("animations") is .Some(av) {
+        let first = mf.model.rig.clips.len()
+        mo_author_animations(mut mf, av)?
+        for i in first..mf.model.rig.clips.len() {
+            let clip = mf.model.rig.clips[i]
+            let item = std.json.object()
+            item.push("name", j_str(clip.name))
+            item.push("seconds", report_f32(clip.length))
+            item.push("channels", j_u64(clip.channels.len()))
+            authored.push(item.finish())
+        }
+    }
+
+    // 5. Retargeting from external donor asset (with inherited timing transfer)
+    let retarget_report: Option<std.json.Value> = match settings.get_view("retarget") {
+        .Some(rv) if !rv.is_null() => {
+            let .Some((donor_mf, donor_settings)) = donor_opt else {
+                fail pe_plugin.refused("invalid_request", "retarget requires models.prepare with an imported source", "{}")
+            }
+            .Some(mo_retarget_clips(mut mf, donor_mf, donor_settings, rv, mut inherited)?)
+        }
+        _ => .None
+    }
+
+    // 6. Final pose basis & rest bounds
+    let final_matrix = mo_correction(mf.model)
+    let (final_lo, final_hi) = mo_rest_bounds_under(mf, final_matrix)?
+
+    let edited = move incoming
+    if !edited.rows.is_empty() { edited.refresh(mf)? }
+    let baseline = model_baseline_with<E>(exec, mf, edited.rows.view_of())?
+
+    // 7. Markers + rootMotion extraction/stripping
+    let motion = build_motion_tracks(mut mf, settings, final_matrix)?
+
+    // 8. Locomotion indexing (`settings.locomotion`)
+    let loco_report = index_motion_tracks(mf, settings, final_matrix, final_lo, mut motion, inherited)?
+
+    // 9. Keep inherited timing (`markers` & `root`) on matching-duration clips
+    mo_merge_inherited_timing(mut motion, inherited, settings)
+
+    // The same island budgets, transforms, attributes and vertex order
+    // apply whether geometry came from an exchange file or a derived asset.
+    let plan = ImportLevels.read(settings) catch {
+        e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+    }
+    let _ = spatial_chunks_enabled(settings) catch {
+        e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+    }
+    let source_nodes = mf.model.rig.nodes.len()
+    let source_pieces = mf.model.pieces.len()
+    let topology: Option<std.json.Value> = .None
+    if settings.get_view("topology") is .Some(request) {
+        if edited.rows.is_empty() { edited = SourceGeometry.capture(mf)? }
+        topology = .Some(topology_rebuild(mut edited, mf, request.to_owned())?)
+        source_pieces = edited.pieces
+    }
+    let atlas: Option<std.json.Value> = .None
+    if settings.get_view("uv") is .Some(request) {
+        if edited.rows.is_empty() { edited = SourceGeometry.capture(mf)? }
+        atlas = .Some(atlas_generate(mut edited, mut mf, request.to_owned(), plan)?)
+        source_pieces = edited.pieces
+    }
+    let original_triangles = edited.original_triangles
+    let original_vertices = edited.original_vertices
+    let (input_triangles, source_vertices, welded, coarse_error, spatial) = rebuild_levels_with<E>(exec, mut mf, settings, plan, [], move edited.rows, move edited.grown, move edited.atlas_coarse) catch {
+        e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+    }
+    level_warnings(mut warnings, mf, plan)
+
+    // 11. Serialize & roundtrip-verify the standalone VMD1.
+    let vmd1 = mf.write()
+    let verified = art.ModelFile.read(vmd1.view_of()) catch {
+        e => fail pe_plugin.refused("internal", "prepared VMD1 failed validation: ${e}", "{}")
+    }
+    let digest = pe_codec.digest(vmd1.view_of())
+    let report = build_model_report_json(verified, input_triangles, digest, warnings.view_of())
+    report = import_clip_report(move report, verified.model.rig, motion, final_lo, final_hi)
+    report = level_report(move report, verified.model, plan, welded, coarse_error,
+        source_file, source_nodes, source_pieces)
+    report = spatial.attach(move report)
+    report = material_summary(move report, verified.model, .Null)
+    let prep = std.json.object()
+    prep.push("sourceTriangles", j_u64(if original_triangles > 0u64 { original_triangles } else { input_triangles }))
+    prep.push("sourceVertices", j_u64(if original_vertices > 0u64 { original_vertices } else { source_vertices }))
+    if rigging_report is .Some(rr) {
+        report = imp_json_obj_set(report, "rigging", rr.clone())
+        prep.push("rigging", rr)
+    }
+    if !authored.is_empty() { prep.push("authored", j_list(move authored)) }
+    if retarget_report is .Some(rt) { prep.push("retarget", rt) }
+    if topology is .Some(t) { prep.push("topology", t) }
+    if move atlas is .Some(uv) {
+        // The captured reference images already contain the input colours.
+        // A rebaked atlas changes both the layer count and each texture.
+        if mo_json_bool(uv, "baked", false) { baseline.maps = measure_maps(verified)? }
+        prep.push("uv", atlas_report(move uv, verified)?)
+    }
+    prep.push("variants", level_variants(variant_metrics_with<E>(exec, baseline, verified, true, false),
+        variant_metrics_with<E>(exec, baseline, verified, false, false)))
+    report = imp_json_obj_set(report, "preparation", prep.finish())
+    if loco_report is .Some(lr) {
+        report = imp_json_obj_set(report, "locomotion", lr)
+    }
+
+    // 12. Encode derived `motion` map for `asset.settings["motion"]` (outside `report`)
+    let motion_opt: Option<std.json.Value> = if motion.is_empty() {
+        .None
+    } else {
+        .Some(loco_motion_map_to_json_val(motion))
+    }
+
+    (move vmd1, digest, ordered_model_report(report), move motion_opt)
+}
+
+/// Checks `incompatible_motion_basis` 1:1 with `origin/main:plugins/importers/src/model/prep/replace.rs:300-312`.
+pub fn mo_has_motion_basis_mismatch(
+    mode: str,
+    target: art.ModelFile,
+    target_settings: std.json.Value,
+    donor: art.ModelFile,
+    donor_settings: std.json.Value,
+) -> bool {
+    if mode != "mesh" && mode != "animations" { return false }
+    if loco_mat4_abs_diff_eq(mo_correction(target.model), mo_correction(donor.model), 1.0e-5f32) {
+        return false
+    }
+    let timing = if mode == "mesh" { target_settings } else { donor_settings }
+    if timing.get_view("motion") is .Some(.Object { values, .. }) {
+        for i in 0u64..values.len() {
+            let c = values[i]
+            if c.get_view("locomotion") is .Some(lv) && !lv.is_null() { return true }
+            if c.get_view("root") is .Some(.List { items }) && items.len() > 0u64 { return true }
+        }
+    }
+    false
+}

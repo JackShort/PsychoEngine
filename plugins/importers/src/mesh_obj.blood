@@ -1,0 +1,554 @@
+/// Reads OBJ scenes with groups, smoothing and materials.
+namespace pe_importers
+
+/// Parses a Wavefront OBJ file (plus optional companion MTL files via `archive`) into `ImportedScene`.
+pub fn parse_obj_scene(
+    file: str,
+    bytes: [u8],
+    archive: Option<view ArchiveMap>,
+    limits: ImportLimits,
+) -> ImportedScene fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes {
+        fail .LimitExceeded { reason: "OBJ file exceeds limit" }
+    }
+    let n_bytes = bytes.len()
+    let est_verts = n_bytes / 120u64 + 16u64
+    let positions = Vec.with_capacity<pe_math.Vec3>(est_verts)
+    let colors = Vec.new<[u8; 3]>()
+    let uvs = Vec.with_capacity<pe_math.Vec2>(est_verts)
+    let normals = Vec.with_capacity<pe_math.Vec3>(256u64)
+    let part_names = Vec.new<str>()
+    let mat_names = Vec.new<str>()
+    let mtl_libs = Vec.new<str>()
+    let buckets = Vec.new<ObjGroupBucket>()
+
+    let smooth_map = ObjSmoothMap.new()
+
+    let cur_part: Option<u32> = .None
+    let cur_mat: Option<u32> = .None
+    let last_bucket_part: u32 = 0xffff_ffffu32
+    let last_bucket_mat: u32 = 0xffff_ffffu32
+    let last_bucket_idx: u64 = 0u64
+    let smoothing: u32 = 0u32
+    let tri_total: u64 = 0u64
+    let skipped_lines: bool = false
+    let skipped_points: bool = false
+    let skipped_freeform: bool = false
+    let fanned: bool = false
+
+    let face_corners = Vec.with_capacity<ObjCorner>(8u64)
+    let face_pts = Vec.with_capacity<pe_math.Vec3>(8u64)
+    let tri_order = Vec.with_capacity<[u64; 3]>(8u64)
+    let cont_buf = Vec.new<u8>()
+    let tok_s = Vec.with_capacity<u64>(16u64)
+    let tok_e = Vec.with_capacity<u64>(16u64)
+
+    let pos: u64 = 0u64
+    let line_num: u64 = 0u64
+    while pos <= n_bytes {
+        let lstart = pos
+        while pos < n_bytes && bytes[pos] != 10u8 { pos += 1u64 }
+        let lend = pos
+        if lend - lstart > OBJ_MAX_LINE {
+            fail .LimitExceeded { reason: "OBJ/MTL line exceeds 1 MiB" }
+        }
+        // Trim trailing CR/spaces/tabs to detect backslash line continuation
+        let tend = lend
+        while tend > lstart && (bytes[tend - 1u64] == 13u8 || bytes[tend - 1u64] == 32u8 || bytes[tend - 1u64] == 9u8) {
+            tend -= 1u64
+        }
+        if tend > lstart && bytes[tend - 1u64] == 92u8 {
+            push_bytes(mut cont_buf, bytes[lstart..tend - 1u64])
+            cont_buf.push(32u8)
+            if cont_buf.len() > OBJ_MAX_LINE {
+                fail .LimitExceeded { reason: "continued OBJ/MTL line exceeds 1 MiB" }
+            }
+            if pos == n_bytes { break }
+            pos += 1u64
+            continue
+        }
+
+        // Zero-copy slice in the normal (non-continued) case!
+        let use_cont = !cont_buf.is_empty()
+        if use_cont {
+            push_bytes(mut cont_buf, bytes[lstart..tend])
+        }
+        let line_raw: [u8] = if use_cont { cont_buf.view_of() } else { bytes[lstart..tend] }
+        let ln = line_raw.len()
+        // Trim leading whitespace
+        let a: u64 = 0u64
+        while a < ln && obj_is_ws(line_raw[a]) { a += 1u64 }
+        // Strip `#` comment at start or after ASCII whitespace
+        let b = ln
+        let ck = a
+        while ck < ln {
+            if line_raw[ck] == 35u8 && (ck == a || obj_is_ws(line_raw[ck - 1u64])) {
+                b = ck
+                break
+            }
+            ck += 1u64
+        }
+        while b > a && obj_is_ws(line_raw[b - 1u64]) { b -= 1u64 }
+
+        if a < b {
+            line_num += 1u64
+            if (line_num & 255u64) == 0u64 { std.fuel.charge(1u64) }
+            // Split key [a..ke] and rest [rs..b]
+            let ke = a
+            while ke < b && !obj_is_ws(line_raw[ke]) { ke += 1u64 }
+            let rs = ke
+            while rs < b && obj_is_ws(line_raw[rs]) { rs += 1u64 }
+            let klen = ke - a
+            let k0 = line_raw[a]
+
+            if klen == 1u64 && k0 == 118u8 {
+                // "v" — register-direct fast path for standard 3-float vertex
+                let cur = rs
+                let s0 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e0 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let s1 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e1 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let s2 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e2 = cur
+                if s2 >= e2 { fail .InvalidData { reason: "OBJ vertex needs at least 3 coordinates" } }
+                let x = parse_f32_bytes(line_raw, s0, e0)?
+                let y = parse_f32_bytes(line_raw, s1, e1)?
+                let z = parse_f32_bytes(line_raw, s2, e2)?
+                positions.push(pe_math.Vec3.new(x, y, z))
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                if cur < b {
+                    let s3 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e3 = cur
+                    while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    let s4 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e4 = cur
+                    while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    let s5 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e5 = cur
+                    if s5 < e5 {
+                        while colors.len() + 1u64 < positions.len() { colors.push([255u8, 255u8, 255u8]) }
+                        let cr = pe_math.f32_clamp(parse_f32_bytes(line_raw, s3, e3)?, 0.0f32, 1.0f32)
+                        let cg = pe_math.f32_clamp(parse_f32_bytes(line_raw, s4, e4)?, 0.0f32, 1.0f32)
+                        let cb = pe_math.f32_clamp(parse_f32_bytes(line_raw, s5, e5)?, 0.0f32, 1.0f32)
+                        colors.push([
+                            std.f32.round(cr * 255.0f32).to_u8(),
+                            std.f32.round(cg * 255.0f32).to_u8(),
+                            std.f32.round(cb * 255.0f32).to_u8(),
+                        ])
+                    } else if !colors.is_empty() {
+                        colors.push([255u8, 255u8, 255u8])
+                    }
+                } else if !colors.is_empty() {
+                    colors.push([255u8, 255u8, 255u8])
+                }
+            } else if klen == 1u64 && k0 == 102u8 {
+                // "f"
+                let cur = rs
+                let v_cnt = positions.len()
+                let vt_cnt = uvs.len()
+                let vn_cnt = normals.len()
+                // Register-direct scan of first 3 corners
+                let fs0 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let fe0 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let fs1 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let fe1 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let fs2 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let fe2 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                if fs2 >= fe2 { fail .InvalidData { reason: "OBJ face needs at least 3 corners" } }
+                let c0 = parse_obj_corner_bytes(line_raw, fs0, fe0, v_cnt, vt_cnt, vn_cnt)?
+                let c1 = parse_obj_corner_bytes(line_raw, fs1, fe1, v_cnt, vt_cnt, vn_cnt)?
+                let c2 = parse_obj_corner_bytes(line_raw, fs2, fe2, v_cnt, vt_cnt, vn_cnt)?
+                let is_tri_only = cur >= b
+
+                // Resolve active (part, mat) bucket with O(1) fast cache
+                let pid = match cur_part {
+                    .Some(p) => p
+                    .None => {
+                        part_names.push("default")
+                        let p = (part_names.len() - 1u64).to_u32()
+                        cur_part = .Some(p)
+                        p
+                    }
+                }
+                let mid = match cur_mat {
+                    .Some(m) => m
+                    .None => {
+                        mat_names.push("default")
+                        let m = (mat_names.len() - 1u64).to_u32()
+                        cur_mat = .Some(m)
+                        m
+                    }
+                }
+                let target_bi = if pid == last_bucket_part && mid == last_bucket_mat {
+                    last_bucket_idx
+                } else {
+                    let found_bi: Option<u64> = .None
+                    for bi in 0u64..buckets.len() {
+                        if buckets[bi].part_idx == pid && buckets[bi].mat_idx == mid {
+                            found_bi = .Some(bi)
+                            break
+                        }
+                    }
+                    let tbi = match found_bi {
+                        .Some(bi) => bi
+                        .None => {
+                            buckets.push(ObjGroupBucket {
+                                part_idx: pid
+                                mat_idx: mid
+                                corners: Vec.with_capacity<ObjCorner>(est_verts * 6u64)
+                            })
+                            buckets.len() - 1u64
+                        }
+                    }
+                    last_bucket_part = pid
+                    last_bucket_mat = mid
+                    last_bucket_idx = tbi
+                    tbi
+                }
+
+                if is_tri_only {
+                    if tri_total + 1u64 > limits.max_triangles {
+                        fail .LimitExceeded { reason: "OBJ exceeds triangle limit" }
+                    }
+                    if smoothing != 0u32 && (c0.n == OBJ_NONE || c1.n == OBJ_NONE || c2.n == OBJ_NONE) {
+                        let p0 = positions[c0.v.to_u64()]
+                        let p1 = positions[c1.v.to_u64()]
+                        let p2 = positions[c2.v.to_u64()]
+                        let fnorm = pe_math.Vec3.new(
+                            (p0.y - p1.y) * (p0.z + p1.z) + (p1.y - p2.y) * (p1.z + p2.z) + (p2.y - p0.y) * (p2.z + p0.z),
+                            (p0.z - p1.z) * (p0.x + p1.x) + (p1.z - p2.z) * (p1.x + p2.x) + (p2.z - p0.z) * (p2.x + p0.x),
+                            (p0.x - p1.x) * (p0.y + p1.y) + (p1.x - p2.x) * (p1.y + p2.y) + (p2.x - p0.x) * (p2.y + p0.y),
+                        )
+                        if c0.n == OBJ_NONE { smooth_map.add((c0.v.to_u64() << 32u64) | smoothing.to_u64(), fnorm) }
+                        if c1.n == OBJ_NONE { smooth_map.add((c1.v.to_u64() << 32u64) | smoothing.to_u64(), fnorm) }
+                        if c2.n == OBJ_NONE { smooth_map.add((c2.v.to_u64() << 32u64) | smoothing.to_u64(), fnorm) }
+                    }
+                    let tag = if smoothing == 0u32 { OBJ_FLAT_BIT | tri_total.to_u32() } else { smoothing }
+                    if c0.n == OBJ_NONE { c0.tag = tag }
+                    if c1.n == OBJ_NONE { c1.tag = tag }
+                    if c2.n == OBJ_NONE { c2.tag = tag }
+                    buckets[target_bi].corners.push(c0)
+                    buckets[target_bi].corners.push(c1)
+                    buckets[target_bi].corners.push(c2)
+                    tri_total += 1u64
+                } else {
+                    face_corners.clear()
+                    face_corners.push(c0); face_corners.push(c1); face_corners.push(c2)
+                    while cur < b {
+                        let ts = cur
+                        while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                        face_corners.push(parse_obj_corner_bytes(line_raw, ts, cur, v_cnt, vt_cnt, vn_cnt)?)
+                        while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    }
+                    let nfc = face_corners.len()
+                    if nfc > OBJ_MAX_CORNERS { fail .LimitExceeded { reason: "OBJ face exceeds corner limit" } }
+                    let new_tris = nfc - 2u64
+                    if tri_total + new_tris > limits.max_triangles {
+                        fail .LimitExceeded { reason: "OBJ exceeds triangle limit" }
+                    }
+                    if smoothing != 0u32 {
+                        let has_unauthored = for ci in 0u64..nfc {
+                            if face_corners[ci].n == OBJ_NONE { break true }
+                        } else { false }
+                        if has_unauthored {
+                            let fnorm = pe_math.Vec3.zero()
+                            for ci in 0u64..nfc {
+                                let pa = positions[face_corners[ci].v.to_u64()]
+                                let pb = positions[face_corners[(ci + 1u64) % nfc].v.to_u64()]
+                                fnorm = fnorm.add(pe_math.Vec3.new(
+                                    (pa.y - pb.y) * (pa.z + pb.z),
+                                    (pa.z - pb.z) * (pa.x + pb.x),
+                                    (pa.x - pb.x) * (pa.y + pb.y),
+                                ))
+                            }
+                            for ci in 0u64..nfc {
+                                if face_corners[ci].n == OBJ_NONE {
+                                    let skey = (face_corners[ci].v.to_u64() << 32u64) | smoothing.to_u64()
+                                    smooth_map.add(skey, fnorm)
+                                }
+                            }
+                        }
+                    }
+                    face_pts.clear()
+                    for ci in 0u64..nfc { face_pts.push(positions[face_corners[ci].v.to_u64()]) }
+                    if !triangulate_polygon(face_pts.view_of(), mut tri_order) { fanned = true }
+                    for ti in 0u64..tri_order.len() {
+                        let tri = tri_order[ti]
+                        let tag = if smoothing == 0u32 { OBJ_FLAT_BIT | tri_total.to_u32() } else { smoothing }
+                        for k in 0u64..3u64 {
+                            let c = face_corners[tri[k]]
+                            if c.n == OBJ_NONE { c.tag = tag }
+                            buckets[target_bi].corners.push(c)
+                        }
+                        tri_total += 1u64
+                    }
+                }
+            } else if klen == 2u64 && k0 == 118u8 && line_raw[a + 1u64] == 116u8 {
+                // "vt"
+                let cur = rs
+                if cur >= b { fail .InvalidData { reason: "OBJ vt needs at least 1 coordinate" } }
+                let s0 = cur
+                while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let u = parse_f32_bytes(line_raw, s0, cur)?
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let v = if cur < b {
+                    let s1 = cur
+                    while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    parse_f32_bytes(line_raw, s1, cur)?
+                } else { 0.0f32 }
+                uvs.push(pe_math.Vec2.new(u, v))
+            } else if klen == 2u64 && k0 == 118u8 && line_raw[a + 1u64] == 110u8 {
+                // "vn"
+                let cur = rs
+                tok_s.clear(); tok_e.clear()
+                while cur < b {
+                    let ts = cur
+                    while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    tok_s.push(ts); tok_e.push(cur)
+                    while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                }
+                if tok_s.len() < 3u64 { fail .InvalidData { reason: "OBJ vn needs 3 coordinates" } }
+                normals.push(pe_math.Vec3.new(
+                    parse_f32_bytes(line_raw, tok_s[0u64], tok_e[0u64])?,
+                    parse_f32_bytes(line_raw, tok_s[1u64], tok_e[1u64])?,
+                    parse_f32_bytes(line_raw, tok_s[2u64], tok_e[2u64])?,
+                ))
+            } else if klen == 1u64 && (k0 == 111u8 || k0 == 103u8) {
+                // "o" or "g"
+                let pname = if rs >= b { "default" } else { std.text.from_utf8_lossy(line_raw[rs..b]) }
+                let found: Option<u32> = .None
+                for k in 0u64..part_names.len() {
+                    if part_names[k] == pname { found = .Some(k.to_u32()); break }
+                }
+                cur_part = match found {
+                    .Some(idx) => .Some(idx)
+                    .None => {
+                        part_names.push(move pname)
+                        .Some((part_names.len() - 1u64).to_u32())
+                    }
+                }
+            } else if klen == 6u64 && obj_bytes_eq_lit(line_raw, a, ke, "usemtl") {
+                let mname = if rs >= b { "default" } else { std.text.from_utf8_lossy(line_raw[rs..b]) }
+                let found: Option<u32> = .None
+                for k in 0u64..mat_names.len() {
+                    if mat_names[k] == mname { found = .Some(k.to_u32()); break }
+                }
+                cur_mat = match found {
+                    .Some(idx) => .Some(idx)
+                    .None => {
+                        mat_names.push(move mname)
+                        .Some((mat_names.len() - 1u64).to_u32())
+                    }
+                }
+            } else if klen == 1u64 && k0 == 115u8 {
+                // "s"
+                if rs >= b {
+                    smoothing = 0u32
+                } else {
+                    let rest_str = std.text.from_utf8_lossy(line_raw[rs..b])
+                    let low = ascii_lower(rest_str)
+                    if low == "off" || low == "0" {
+                        smoothing = 0u32
+                    } else {
+                        let sg = parse_u64_strict(rest_str)?
+                        if sg >= OBJ_FLAT_BIT.to_u64() { fail .InvalidData { reason: "invalid OBJ smoothing group" } }
+                        smoothing = sg.to_u32()
+                    }
+                }
+            } else if klen == 6u64 && obj_bytes_eq_lit(line_raw, a, ke, "mtllib") {
+                if rs < b { mtl_libs.push(std.text.from_utf8_lossy(line_raw[rs..b])) }
+            } else if klen == 1u64 && k0 == 108u8 {
+                skipped_lines = true
+            } else if klen == 1u64 && k0 == 112u8 {
+                skipped_points = true
+            } else if obj_bytes_eq_lit(line_raw, a, ke, "curv")
+                || obj_bytes_eq_lit(line_raw, a, ke, "curv2")
+                || obj_bytes_eq_lit(line_raw, a, ke, "surf")
+                || obj_bytes_eq_lit(line_raw, a, ke, "cstype")
+                || obj_bytes_eq_lit(line_raw, a, ke, "vp")
+            {
+                skipped_freeform = true
+            }
+        }
+
+        if use_cont { cont_buf.clear() }
+        if pos == n_bytes { break }
+        pos += 1u64
+    }
+
+    let scene = ImportedScene.new(.Obj, file)
+    if skipped_lines { scene.add_warning("Line elements omitted from the OBJ.") }
+    if skipped_points { scene.add_warning("Point elements omitted from the OBJ.") }
+    if skipped_freeform { scene.add_warning("Free-form curve and surface elements omitted from the OBJ.") }
+    if fanned { scene.add_warning("Faces above 32 corners use fan triangulation.") }
+
+    // Load referenced MTL libraries from archive
+    let mtl_lib = Vec.new<MtlMaterial>()
+    for li in 0u64..mtl_libs.len() {
+        let lib_ref = mtl_libs[li]
+        match archive {
+            .Some(arch) => match arch.lookup_view(file, lib_ref) {
+                .Some(mbytes) => {
+                    let parsed = parse_mtl_library(mbytes.view_of())?
+                    for pm in move parsed {
+                        mtl_lib.push(move pm)
+                    }
+                }
+                .None => scene.add_warning("Material library ${lib_ref} is missing from the archive.")
+            }
+            .None => scene.add_warning("Material library ${lib_ref} is missing from the archive.")
+        }
+    }
+
+    // Build PBR materials for each referenced OBJ material name
+    for mi in 0u64..mat_names.len() {
+        let mname = mat_names[mi]
+        let matched: Option<u64> = .None
+        for k in 0u64..mtl_lib.len() {
+            if mtl_lib[k].name == mname { matched = .Some(k); break }
+        }
+        let pbr = match matched {
+            .Some(idx) => mtl_to_pbr(mname, .Some(mtl_lib[idx]))
+            .None => mtl_to_pbr(mname, .None)
+        }
+        scene.materials.push(move pbr)
+    }
+
+    // Create one rigid SceneNode per part
+    for pi in 0u64..part_names.len() {
+        scene.nodes.push(SceneNode.new(part_names[pi], .None))
+    }
+
+    // Emit meshes per (part, material) bucket using O(1) open-addressed corner dedup table!
+    let pos_v = positions.view_of()
+    let uv_v = uvs.view_of()
+    let nrm_v = normals.view_of()
+    let col_v = colors.view_of()
+    let has_colors = !col_v.is_empty()
+    let norm_unit_cache = Vec.with_capacity<[f32; 3]>(nrm_v.len())
+    for ni in 0u64..nrm_v.len() {
+        norm_unit_cache.push(art.vec3_normalize_or(nrm_v[ni], pe_math.Vec3.unit_y()).to_array())
+    }
+    let norm_unit_v = norm_unit_cache.view_of()
+
+    for bi in 0u64..buckets.len() {
+        let b = buckets[bi]
+        let bc_v = b.corners.view_of()
+        let n_corners = bc_v.len()
+        if n_corners == 0u64 { continue }
+        let im = ImportMesh.new("${part_names[b.part_idx.to_u64()]}/${mat_names[b.mat_idx.to_u64()]}")
+        im.node_index = .Some(b.part_idx)
+        im.material_index = .Some(b.mat_idx)
+        let slot = mat_names[b.mat_idx.to_u64()]
+        if !slot.is_empty() && slot != "default" { im.material_name = .Some(slot.clone()) }
+
+        // Open-addressed hash table sizing: power of 2 >= 2 * min(n_corners, max(positions.len() * 2, 16))
+        let est_unique = if n_corners < pos_v.len() * 2u64 { n_corners } else { pos_v.len() * 2u64 }
+        let ht_cap: u64 = 16u64
+        while ht_cap < est_unique * 2u64 { ht_cap = ht_cap << 1u64 }
+        let ht_mask = ht_cap - 1u64
+        let ht_slots = Vec.filled<u32>(ht_cap, 0xffff_ffffu32)
+        let ht_slots_m = ht_slots.items.slice_mut(0u64, ht_cap)
+
+        let seen_corners = Vec.with_capacity<ObjCorner>(est_unique)
+        im.positions.reserve(est_unique)
+        im.normals.reserve(est_unique)
+        im.uv0.reserve(est_unique)
+        if has_colors { im.colors.reserve(est_unique) }
+        im.indices = Vec.filled<u32>(n_corners, 0u32)
+        let idx_m = im.indices.items.slice_mut(0u64, n_corners)
+
+        let tris = n_corners / 3u64
+        for ti in 0u64..tris {
+            let base_c = ti * 3u64
+            let c0 = bc_v[base_c]
+            let c1 = bc_v[base_c + 1u64]
+            let c2 = bc_v[base_c + 2u64]
+            let facet_computed = false
+            let facet = pe_math.Vec3.zero()
+            let tri_c: [ObjCorner; 3] = [c0, c1, c2]
+            for k in 0u64..3u64 {
+                let c = tri_c[k]
+                let is_flat = (c.tag & OBJ_FLAT_BIT) != 0u32
+                let found_v: u32 = 0xffff_ffffu32
+                let insert_slot: u64 = 0u64
+                if !is_flat {
+                    // Grow hash table if load factor exceeds 50%
+                    if (seen_corners.len() + 1u64) * 2u64 >= ht_cap {
+                        ht_cap = ht_cap << 1u64
+                        ht_mask = ht_cap - 1u64
+                        let next_slots = Vec.filled<u32>(ht_cap, 0xffff_ffffu32)
+                        let ns_m = next_slots.items.slice_mut(0u64, ht_cap)
+                        let sc_v = seen_corners.view_of()
+                        for si in 0u64..sc_v.len() {
+                            let s_c = sc_v[si]
+                            if (s_c.tag & OBJ_FLAT_BIT) == 0u32 {
+                                let sl = obj_corner_hash(s_c) & ht_mask
+                                while ns_m[sl] != 0xffff_ffffu32 { sl = (sl + 1u64) & ht_mask }
+                                ns_m[sl] = si.to_u32()
+                            }
+                        }
+                        ht_slots = move next_slots
+                        ht_slots_m = ht_slots.items.slice_mut(0u64, ht_cap)
+                    }
+                    let sl = obj_corner_hash(c) & ht_mask
+                    loop {
+                        let existing = ht_slots_m[sl]
+                        if existing == 0xffff_ffffu32 {
+                            insert_slot = sl
+                            break
+                        }
+                        let sc = seen_corners[existing.to_u64()]
+                        if sc.v == c.v && sc.t == c.t && sc.n == c.n && sc.tag == c.tag {
+                            found_v = existing
+                            break
+                        }
+                        sl = (sl + 1u64) & ht_mask
+                    }
+                }
+                if found_v != 0xffff_ffffu32 {
+                    idx_m[base_c + k] = found_v
+                } else {
+                    let vi = im.positions.len().to_u32()
+                    im.positions.push(pos_v[c.v.to_u64()].to_array())
+                    let nrm_arr = if c.n != OBJ_NONE {
+                        norm_unit_v[c.n.to_u64()]
+                    } else {
+                        if !facet_computed {
+                            let p0 = pos_v[c0.v.to_u64()]
+                            let p1 = pos_v[c1.v.to_u64()]
+                            let p2 = pos_v[c2.v.to_u64()]
+                            facet = p1.sub(p0).cross(p2.sub(p0))
+                            facet_computed = true
+                        }
+                        if !is_flat && c.tag != 0u32 {
+                            let skey = (c.v.to_u64() << 32u64) | c.tag.to_u64()
+                            let sv = smooth_map.get_or(skey, facet)
+                            art.vec3_normalize_or(sv, pe_math.Vec3.unit_y()).to_array()
+                        } else {
+                            art.vec3_normalize_or(facet, pe_math.Vec3.unit_y()).to_array()
+                        }
+                    }
+                    im.normals.push(nrm_arr)
+                    if c.t != OBJ_NONE {
+                        let uv = uv_v[c.t.to_u64()]
+                        // Match PsychoEngine / glTF V-down convention (`1.0 - v`)
+                        im.uv0.push([uv.x, 1.0f32 - uv.y])
+                    } else {
+                        im.uv0.push([0.0f32, 0.0f32])
+                    }
+                    if has_colors {
+                        let col = col_v[c.v.to_u64()]
+                        im.colors.push([col[0u64], col[1u64], col[2u64], 255u8])
+                    }
+                    seen_corners.push(c)
+                    if !is_flat {
+                        ht_slots_m[insert_slot] = vi
+                    }
+                    idx_m[base_c + k] = vi
+                }
+            }
+        }
+        im.recompute_bounds()
+        scene.meshes.push(move im)
+    }
+
+    let _ = normalize_scene_bounds(mut scene, NormalizeSettings.default())?
+    scene
+}

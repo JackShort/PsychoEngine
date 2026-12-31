@@ -1,0 +1,601 @@
+/// Colour grade, clip planes and horizon stabilization of a shot.
+namespace pe_cinema
+
+// ============================================================================
+// Color Grading & Display Transform (`crates/world/src/grading.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum GradeCurve {
+    Film
+    Neutral
+    Linear
+}
+
+pub fn GradeCurve.name(c: GradeCurve) -> str {
+    match c {
+        .Film => "film"
+        .Neutral => "neutral"
+        .Linear => "linear"
+    }
+}
+
+pub fn GradeCurve.from_str(s: str) -> GradeCurve fails { CinemaError } {
+    if s == "film" { return .Film }
+    if s == "neutral" { return .Neutral }
+    if s == "linear" { return .Linear }
+    fail cin_err("unknown grade curve ${s}")
+}
+
+@derive(Copy, Eq, Show)
+pub struct AutoExposure {
+    pub key: f32
+    pub min_exposure: f32
+    pub max_exposure: f32
+    pub speed: f32
+}
+
+@deterministic
+pub fn AutoExposure.default() -> AutoExposure {
+    AutoExposure { key: 0.18f32, min_exposure: 0.25f32, max_exposure: 4.0f32, speed: 2.2f32 }
+}
+
+pub fn AutoExposure.validate(ae: AutoExposure) fails { CinemaError } {
+    check_f32_range("autoExposure.key", ae.key, 0.02f32, 1.0f32)?
+    check_f32_range("autoExposure.minExposure", ae.min_exposure, 0.01f32, 16.0f32)?
+    check_f32_range("autoExposure.maxExposure", ae.max_exposure, 0.01f32, 64.0f32)?
+    if ae.min_exposure > ae.max_exposure {
+        fail cin_err("autoExposure.minExposure must not exceed maxExposure")
+    }
+    check_f32_range("autoExposure.speed", ae.speed, 0.05f32, 30.0f32)?
+}
+
+@deterministic
+pub fn AutoExposure.blend(a: AutoExposure, b: AutoExposure, t: f32) -> AutoExposure {
+    let omt = 1.0f32 - t
+    AutoExposure {
+        key: a.key * omt + b.key * t
+        min_exposure: a.min_exposure * omt + b.min_exposure * t
+        max_exposure: a.max_exposure * omt + b.max_exposure * t
+        speed: a.speed * omt + b.speed * t
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionBlur {
+    pub shutter_angle: f32
+    pub max_radius_px: f32
+}
+
+@deterministic
+pub fn MotionBlur.default() -> MotionBlur {
+    MotionBlur { shutter_angle: 180.0f32, max_radius_px: 24.0f32 }
+}
+
+pub fn MotionBlur.validate(mb: MotionBlur) fails { CinemaError } {
+    check_f32_range("motionBlur.shutterAngle", mb.shutter_angle, 0.0f32, 360.0f32)?
+    check_f32_range("motionBlur.maxRadiusPx", mb.max_radius_px, 0.0f32, 64.0f32)?
+}
+
+@deterministic
+pub fn MotionBlur.blend(a: MotionBlur, b: MotionBlur, t: f32) -> MotionBlur {
+    let omt = 1.0f32 - t
+    MotionBlur {
+        shutter_angle: a.shutter_angle * omt + b.shutter_angle * t
+        max_radius_px: a.max_radius_px * omt + b.max_radius_px * t
+    }
+}
+
+@derive(Eq, Show)
+pub struct Grade {
+    pub curve: GradeCurve
+    pub stops: f32
+    pub white_balance: [f32; 3]
+    pub contrast: f32
+    pub saturation: f32
+    pub lift: [f32; 3]
+    pub gain: [f32; 3]
+    pub gamma: f32
+    pub vignette: f32
+    pub bloom: f32
+    pub bloom_threshold: f32
+    pub sharpen: f32
+    pub grain: f32
+    pub auto_exposure: Option<AutoExposure>
+    pub motion_blur: Option<MotionBlur>
+}
+
+@deterministic
+pub fn Grade.default() -> Grade {
+    Grade {
+        curve: .Film
+        stops: 0.0f32
+        white_balance: [1.0f32, 1.0f32, 1.0f32]
+        contrast: 1.0f32
+        saturation: 1.0f32
+        lift: [0.0f32, 0.0f32, 0.0f32]
+        gain: [1.0f32, 1.0f32, 1.0f32]
+        gamma: 1.0f32
+        vignette: 1.0f32
+        bloom: 0.129f32
+        bloom_threshold: 0.884f32
+        sharpen: 0.234f32
+        grain: 1.0f32
+        auto_exposure: .None
+        motion_blur: .None
+    }
+}
+
+priv fn check_f32_range(field: str, v: f32, lo: f32, hi: f32) fails { CinemaError } {
+    if !std.f32.is_finite(v) || v < lo || v > hi {
+        fail cin_err("${field} must be finite in [${lo}, ${hi}]")
+    }
+}
+
+pub fn Grade.validate(g: Grade) fails { CinemaError } {
+    for i in 0u64..3u64 {
+        check_f32_range("whiteBalance", g.white_balance[i], 0.05f32, 8.0f32)?
+        check_f32_range("gain", g.gain[i], 0.0f32, 8.0f32)?
+        check_f32_range("lift", g.lift[i], -1.0f32, 1.0f32)?
+    }
+    check_f32_range("stops", g.stops, -10.0f32, 10.0f32)?
+    check_f32_range("contrast", g.contrast, 0.0f32, 3.0f32)?
+    check_f32_range("saturation", g.saturation, 0.0f32, 3.0f32)?
+    check_f32_range("gamma", g.gamma, 0.2f32, 5.0f32)?
+    check_f32_range("vignette", g.vignette, 0.0f32, 4.0f32)?
+    check_f32_range("bloom", g.bloom, 0.0f32, 4.0f32)?
+    check_f32_range("bloomThreshold", g.bloom_threshold, 0.0f32, 256.0f32)?
+    check_f32_range("sharpen", g.sharpen, 0.0f32, 1.0f32)?
+    check_f32_range("grain", g.grain, 0.0f32, 16.0f32)?
+    if g.auto_exposure is .Some(ae) { ae.validate()? }
+    if g.motion_blur is .Some(mb) { mb.validate()? }
+}
+
+@deterministic
+pub fn Grade.clone_grade(g: Grade) -> Grade {
+    Grade {
+        curve: g.curve, stops: g.stops, white_balance: g.white_balance, contrast: g.contrast,
+        saturation: g.saturation, lift: g.lift, gain: g.gain, gamma: g.gamma,
+        vignette: g.vignette, bloom: g.bloom, bloom_threshold: g.bloom_threshold,
+        sharpen: g.sharpen, grain: g.grain, auto_exposure: g.auto_exposure, motion_blur: g.motion_blur
+    }
+}
+
+@deterministic
+pub fn Grade.blend(a: Grade, b: Grade, t: f32) -> Grade {
+    if a == b || t <= 0.0f32 { return a.clone_grade() }
+    if a.curve != b.curve || t >= 1.0f32 { return b.clone_grade() }
+    let omt = 1.0f32 - t
+    let ae: Option<AutoExposure> = match (a.auto_exposure, b.auto_exposure) {
+        (.Some(x), .Some(y)) => .Some(AutoExposure.blend(x, y, t))
+        (x, y) => if t < 0.5f32 { x } else { y }
+    }
+    let mb: Option<MotionBlur> = match (a.motion_blur, b.motion_blur) {
+        (.Some(x), .Some(y)) => .Some(MotionBlur.blend(x, y, t))
+        (x, y) => if t < 0.5f32 { x } else { y }
+    }
+    Grade {
+        curve: a.curve
+        stops: a.stops * omt + b.stops * t
+        white_balance: [
+            a.white_balance[0u64] * omt + b.white_balance[0u64] * t,
+            a.white_balance[1u64] * omt + b.white_balance[1u64] * t,
+            a.white_balance[2u64] * omt + b.white_balance[2u64] * t,
+        ]
+        contrast: a.contrast * omt + b.contrast * t
+        saturation: a.saturation * omt + b.saturation * t
+        lift: [
+            a.lift[0u64] * omt + b.lift[0u64] * t,
+            a.lift[1u64] * omt + b.lift[1u64] * t,
+            a.lift[2u64] * omt + b.lift[2u64] * t,
+        ]
+        gain: [
+            a.gain[0u64] * omt + b.gain[0u64] * t,
+            a.gain[1u64] * omt + b.gain[1u64] * t,
+            a.gain[2u64] * omt + b.gain[2u64] * t,
+        ]
+        gamma: a.gamma * omt + b.gamma * t
+        vignette: a.vignette * omt + b.vignette * t
+        bloom: a.bloom * omt + b.bloom * t
+        bloom_threshold: a.bloom_threshold * omt + b.bloom_threshold * t
+        sharpen: a.sharpen * omt + b.sharpen * t
+        grain: a.grain * omt + b.grain * t
+        auto_exposure: ae
+        motion_blur: mb
+    }
+}
+
+pub fn Grade.to_json(g: Grade) -> std.json.Value {
+    let o = JObj.new()
+    o.put("curve", jstr(g.curve.name()))
+    o.put("stops", jf32(g.stops))
+    o.put("whiteBalance", jvec3_f32(g.white_balance))
+    o.put("contrast", jf32(g.contrast))
+    o.put("saturation", jf32(g.saturation))
+    o.put("lift", jvec3_f32(g.lift))
+    o.put("gain", jvec3_f32(g.gain))
+    o.put("gamma", jf32(g.gamma))
+    o.put("vignette", jf32(g.vignette))
+    o.put("bloom", jf32(g.bloom))
+    o.put("bloomThreshold", jf32(g.bloom_threshold))
+    o.put("sharpen", jf32(g.sharpen))
+    o.put("grain", jf32(g.grain))
+    if g.auto_exposure is .Some(ae) {
+        let ao = JObj.new()
+        ao.put("key", jf32(ae.key))
+        ao.put("minExposure", jf32(ae.min_exposure))
+        ao.put("maxExposure", jf32(ae.max_exposure))
+        ao.put("speed", jf32(ae.speed))
+        o.put("autoExposure", ao.build())
+    }
+    if g.motion_blur is .Some(mb) {
+        let mo = JObj.new()
+        mo.put("shutterAngle", jf32(mb.shutter_angle))
+        mo.put("maxRadiusPx", jf32(mb.max_radius_px))
+        o.put("motionBlur", mo.build())
+    }
+    o.build()
+}
+
+pub fn Grade.from_json(v: std.json.Value) -> Grade fails { CinemaError } {
+    check_unknown_fields(v, [
+        "curve", "stops", "whiteBalance", "contrast", "saturation",
+        "lift", "gain", "gamma", "vignette", "bloom", "bloomThreshold",
+        "sharpen", "grain", "autoExposure", "motionBlur",
+    ], "grade")?
+    let base = Grade.default()
+    let curve = match jread_opt_str(v, "curve", "grade")? {
+        .Some(s) => GradeCurve.from_str(s)?
+        .None => base.curve
+    }
+    let ae: Option<AutoExposure> = match jget(v, "autoExposure") {
+        .None | .Some(.Null) => .None
+        .Some(av) => {
+            check_unknown_fields(av, ["key", "minExposure", "maxExposure", "speed"], "grade.autoExposure")?
+            let d = AutoExposure.default()
+            .Some(AutoExposure {
+                key: jread_f32(av, "key", d.key, "grade.autoExposure")?
+                min_exposure: jread_f32(av, "minExposure", d.min_exposure, "grade.autoExposure")?
+                max_exposure: jread_f32(av, "maxExposure", d.max_exposure, "grade.autoExposure")?
+                speed: jread_f32(av, "speed", d.speed, "grade.autoExposure")?
+            })
+        }
+    }
+    let mb: Option<MotionBlur> = match jget(v, "motionBlur") {
+        .None | .Some(.Null) => .None
+        .Some(mv) => {
+            check_unknown_fields(mv, ["shutterAngle", "maxRadiusPx"], "grade.motionBlur")?
+            let d = MotionBlur.default()
+            .Some(MotionBlur {
+                shutter_angle: jread_f32(mv, "shutterAngle", d.shutter_angle, "grade.motionBlur")?
+                max_radius_px: jread_f32(mv, "maxRadiusPx", d.max_radius_px, "grade.motionBlur")?
+            })
+        }
+    }
+    Grade {
+        curve
+        stops: jread_f32(v, "stops", base.stops, "grade")?
+        white_balance: jread_vec3_f32(v, "whiteBalance", base.white_balance, "grade")?
+        contrast: jread_f32(v, "contrast", base.contrast, "grade")?
+        saturation: jread_f32(v, "saturation", base.saturation, "grade")?
+        lift: jread_vec3_f32(v, "lift", base.lift, "grade")?
+        gain: jread_vec3_f32(v, "gain", base.gain, "grade")?
+        gamma: jread_f32(v, "gamma", base.gamma, "grade")?
+        vignette: jread_f32(v, "vignette", base.vignette, "grade")?
+        bloom: jread_f32(v, "bloom", base.bloom, "grade")?
+        bloom_threshold: jread_f32(v, "bloomThreshold", base.bloom_threshold, "grade")?
+        sharpen: jread_f32(v, "sharpen", base.sharpen, "grade")?
+        grain: jread_f32(v, "grain", base.grain, "grade")?
+        auto_exposure: ae
+        motion_blur: mb
+    }
+}
+
+@derive(Eq, Show)
+pub struct GradeTransform {
+    pub params: [pe_math.Vec4; 5]
+}
+
+@deterministic
+pub fn GradeTransform.clone_tr(tr: GradeTransform) -> GradeTransform {
+    GradeTransform { params: tr.params }
+}
+
+@deterministic
+@inline
+pub fn luma_f32(rgb: pe_math.Vec3) -> f32 {
+    rgb.dot(pe_math.Vec3 { x: 0.2126f32, y: 0.7152f32, z: 0.0722f32 })
+}
+
+@deterministic
+@inline
+pub fn srgb_extended(v_in: f32) -> f32 {
+    let v = pe_math.f32_max(v_in, 0.0f32)
+    if v <= 0.0031308f32 {
+        12.92f32 * v
+    } else {
+        1.055f32 * f32_powf(v, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+@deterministic
+@inline
+pub fn srgb_f32(v: f32) -> f32 {
+    srgb_extended(pe_math.f32_clamp(v, 0.0f32, 1.0f32))
+}
+
+@deterministic
+@inline
+pub fn film_highlight(raw: f32, headroom: f32) -> f32 {
+    let e = pe_math.f32_max(raw - FILM_KNEE, 0.0f32)
+    let t = e / (e + 0.5f32 * headroom)
+    t * t
+}
+
+@deterministic
+pub fn Grade.compile(g: Grade) -> GradeTransform {
+    let film = g.curve == .Film
+    let code = match g.curve {
+        .Film => 0.0f32
+        .Neutral => 1.0f32
+        .Linear => 2.0f32
+    }
+    let gain_mul = if film {
+        pe_math.Vec3 { x: 1.014f32, y: 1.006f32, z: 0.987f32 }
+    } else {
+        pe_math.Vec3.one()
+    }
+    let gain = pe_math.Vec3.from_array(g.gain).mul(gain_mul)
+    let lift_add = if film {
+        pe_math.Vec3 { x: 0.002f32, y: 0.004f32, z: 0.009f32 }
+    } else {
+        pe_math.Vec3.zero()
+    }
+    let lift = pe_math.Vec3.from_array(g.lift).add(lift_add)
+    let exp_factor = f32_exp2(g.stops) * (if film { 0.87f32 } else { 1.0f32 })
+    let balance = pe_math.Vec3.from_array(g.white_balance).scale(exp_factor)
+    let saturation = g.saturation * (if film { 1.018f32 } else { 1.0f32 })
+    let ae_flag = if g.auto_exposure is .Some(_) { 1.0f32 } else { 0.0f32 }
+    GradeTransform {
+        params: [
+            balance.extend(code),
+            gain.extend(saturation),
+            lift.extend(1.0f32 / g.gamma),
+            pe_math.Vec4 { x: g.vignette, y: g.sharpen, z: g.bloom, w: g.bloom_threshold },
+            pe_math.Vec4 { x: g.grain, y: g.contrast, z: ae_flag, w: 0.0f32 },
+        ]
+    }
+}
+
+@deterministic
+pub fn GradeTransform.with_headroom(tr: GradeTransform, headroom: f32) -> GradeTransform {
+    let p = tr.params
+    p[4u64].w = if headroom > 1.0f32 { pe_math.f32_min(headroom, MAX_HEADROOM) } else { 0.0f32 }
+    GradeTransform { params: p }
+}
+
+/// Exact port of `crates/world/src/grading.rs::Transform::apply`.
+@deterministic
+pub fn GradeTransform.apply(tr: GradeTransform, hdr: pe_math.Vec3, exposure: f32, r2: f32) -> pe_math.Vec3 {
+    let balance = tr.params[0u64]
+    let gain = tr.params[1u64]
+    let lift = tr.params[2u64]
+    let opt = tr.params[3u64]
+    let fin = tr.params[4u64]
+    let vignette = 1.0f32 - opt.x * (0.654f32 * r2 * r2 + 0.11f32 * r2)
+    let raw = hdr.scale(exposure * vignette).mul(balance.truncate()).max(pe_math.Vec3.zero())
+    let hdr_out = fin.w > 1.0f32
+    let peak_out = if hdr_out { fin.w } else { 1.0f32 }
+    let mapped = if balance.w == 0.0f32 {
+        let num = raw.mul(raw.scale(2.51f32).add(pe_math.Vec3.splat(0.03f32)))
+        let den = raw.mul(raw.scale(2.43f32).add(pe_math.Vec3.splat(0.59f32))).add(pe_math.Vec3.splat(0.14f32))
+        let film = num.div(den)
+        if hdr_out {
+            let hl = pe_math.Vec3 {
+                x: film_highlight(raw.x, fin.w)
+                y: film_highlight(raw.y, fin.w)
+                z: film_highlight(raw.z, fin.w)
+            }
+            film.min(pe_math.Vec3.one()).add(hl.scale(fin.w - 1.0f32))
+        } else {
+            film.max(pe_math.Vec3.zero()).min(pe_math.Vec3.one())
+        }
+    } else if balance.w == 1.0f32 {
+        let peak = raw.max_element()
+        if peak > NEUTRAL_KNEE {
+            let room = peak_out - NEUTRAL_KNEE
+            let cap = peak_out - room * room / (peak - (2.0f32 * NEUTRAL_KNEE - peak_out))
+            let over = peak - cap
+            let fade = over / (over + 3.0f32)
+            raw.scale(cap / peak).lerp(pe_math.Vec3.splat(cap), fade)
+        } else {
+            raw
+        }
+    } else {
+        raw
+    }
+    if fin.y != 1.0f32 {
+        let c18 = pe_math.Vec3.splat(0.18f32)
+        mapped = mapped.sub(c18).scale(fin.y).add(c18)
+    }
+    let display = pe_math.Vec3.splat(luma_f32(mapped)).lerp(mapped, gain.w)
+    display = display.mul(gain.truncate()).add(lift.truncate()).max(pe_math.Vec3.zero())
+    if hdr_out {
+        display = display.min(pe_math.Vec3.splat(peak_out))
+        if lift.w != 1.0f32 {
+            display = pe_math.Vec3 {
+                x: if display.x > 1.0f32 { display.x } else { f32_powf(display.x, lift.w) }
+                y: if display.y > 1.0f32 { display.y } else { f32_powf(display.y, lift.w) }
+                z: if display.z > 1.0f32 { display.z } else { f32_powf(display.z, lift.w) }
+            }
+        }
+    } else if lift.w != 1.0f32 {
+        display = pe_math.Vec3 {
+            x: f32_powf(display.x, lift.w)
+            y: f32_powf(display.y, lift.w)
+            z: f32_powf(display.z, lift.w)
+        }
+    }
+    display
+}
+
+@derive(Copy, Eq, Show)
+pub struct Optics {
+    pub focus_meters: f32
+    pub aperture: f32
+    pub sensor_height_mm: f32
+    pub max_radius_px: f32
+    pub blades: u32
+    pub shutter_angle: f32
+}
+
+@deterministic
+pub fn Optics.default() -> Optics {
+    Optics { focus_meters: 10.0f32, aperture: 4.0f32, sensor_height_mm: 24.0f32, max_radius_px: 10.0f32, blades: 0u32, shutter_angle: 0.0f32 }
+}
+
+// ============================================================================
+// Camera Clip Planes (`clip.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ClipPlanes {
+    pub near: f64
+    pub far: f64
+    pub enabled: bool
+}
+
+@deterministic
+pub fn ClipPlanes.default() -> ClipPlanes {
+    ClipPlanes { near: 0.07, far: 490.0, enabled: false }
+}
+
+@deterministic
+pub fn ClipPlanes.checked(near: f64, far: f64) -> ClipPlanes fails { CinemaError } {
+    if !std.f64.is_finite(near) || !std.f64.is_finite(far)
+        || near < 0.01 || far > 1e7 || far < near * 1.0001 {
+        fail cin_err("nearMeters and farMeters require 0.01 <= near < far <= 10000000 and a separation of at least 0.01% of near")
+    }
+    if far > 1e9 * near {
+        fail cin_err("farMeters / nearMeters exceeds 1000000000. Increase the near plane or shorten the shot's depth range")
+    }
+    ClipPlanes { near, far, enabled: true }
+}
+
+@deterministic
+@inline
+pub fn ClipPlanes.minimum_focus(p: ClipPlanes) -> f64 {
+    pe_math.f64_min(p.near, 0.07)
+}
+
+pub fn ClipPlanes.describe(p: ClipPlanes, mut row: std.json.Value, focus: f64) {
+    if p.enabled {
+        jset(mut row, "nearMeters", jf64(p.near))
+        jset(mut row, "farMeters", jf64(p.far))
+        jset(mut row, "focusOutsideClip", jbool(focus < p.near || focus > p.far))
+    }
+}
+
+pub fn ClipPlanes.wire(p: ClipPlanes, mut row: std.json.Value) {
+    if p.enabled {
+        jset(mut row, "filmClip", jvec2_f64([p.near, p.far]))
+    }
+}
+
+// ============================================================================
+// Horizon Stabilization (`stabilize.rs` & `world/src/sequence/steady.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SteadyMode {
+    Transport
+    WorldUp
+}
+
+pub fn SteadyMode.name(m: SteadyMode) -> str {
+    match m {
+        .Transport => "transport"
+        .WorldUp => "worldUp"
+    }
+}
+
+pub fn SteadyMode.from_str(s: str) -> SteadyMode fails { CinemaError } {
+    if s == "transport" { return .Transport }
+    if s == "worldUp" { return .WorldUp }
+    fail cin_err("stabilization.mode must be transport or worldUp")
+}
+
+@derive(Copy, Eq)
+pub struct StabilizationControl {
+    pub version: u32
+    pub mode: SteadyMode
+    pub up: Option<[f64; 3]>
+}
+
+@deterministic
+pub fn steady_pole(forward: pe_math.DVec3) -> pe_math.DVec3 {
+    if std.f64.abs(forward.y) > 0.99995 {
+        pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    } else {
+        pe_math.DVec3.unit_y()
+    }
+}
+
+@deterministic
+pub fn steady_carry(from: pe_math.DVec3, right: pe_math.DVec3, forward: pe_math.DVec3) -> pe_math.DVec3 fails { CinemaError } {
+    let denom = 1.0 + from.dot(forward)
+    if denom > 1e-8 {
+        let r = right.sub(from.add(forward).scale(right.dot(forward) / denom))
+        let proj = r.sub(forward.scale(r.dot(forward)))
+        let .Some(norm) = dvec3_try_normalize(proj) else {
+            fail cin_err("degenerate stabilization basis")
+        }
+        return norm
+    }
+    fail cin_err("ambiguous stabilization reversal. Add an intermediate look direction or a cut")
+}
+
+pub fn StabilizationControl.check(c: StabilizationControl, turned: bool) fails { CinemaError } {
+    if c.version != 1u32 { fail cin_err("stabilization.version must be 1") }
+    if turned { fail cin_err("stabilization controls a look-at shot. Use tracks.roll to bank or remove tracks.rotation") }
+    if c.up is .Some(axis) {
+        if dvec3_try_normalize(pe_math.DVec3.from_array(axis)) is .None {
+            fail cin_err("stabilization.up must be a finite nonzero world vector")
+        }
+    }
+}
+
+@deterministic
+pub fn StabilizationControl.seed(c: StabilizationControl, forward: pe_math.DVec3) -> pe_math.DVec3 fails { CinemaError } {
+    let up = match c.up {
+        .Some(axis) => pe_math.DVec3.from_array(axis).normalize()
+        .None => if c.mode == .Transport { steady_pole(forward) } else { pe_math.DVec3.unit_y() }
+    }
+    let right = forward.cross(up)
+    if right.length_squared() > 1e-10 {
+        return right.normalize()
+    }
+    fail cin_err("stabilization.up parallel to view. Set a different up vector or use transport before reaching the pole")
+}
+
+pub fn StabilizationControl.from_json(v: std.json.Value) -> StabilizationControl fails { CinemaError } {
+    check_unknown_fields(v, ["version", "mode", "up"], "stabilization")?
+    let version = jread_u32(v, "version", 0u32, "stabilization")?
+    let mode_s = jread_req_str(v, "mode", "stabilization")?
+    let mode = SteadyMode.from_str(mode_s)?
+    let up: Option<[f64; 3]> = if jhas(v, "up") {
+        match jget(v, "up") {
+            .Some(.Null) | .None => .None
+            _ => .Some(jread_vec3_f64(v, "up", [0.0, 1.0, 0.0], "stabilization")?)
+        }
+    } else { .None }
+    StabilizationControl { version, mode, up }
+}
+
+pub fn StabilizationControl.to_json(c: StabilizationControl) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju32(c.version))
+    o.put("mode", jstr(c.mode.name()))
+    if c.up is .Some(u) { o.put("up", jvec3_f64(u)) }
+    o.build()
+}

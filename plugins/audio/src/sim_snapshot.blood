@@ -1,0 +1,669 @@
+/// Writes and restores the binary snapshot of the audio state.
+namespace pe_audio
+
+// ============================================================================
+// Canonical `PEAU` v1 Binary Snapshot / Restore (`pe_plugin.PluginState`)
+// ============================================================================
+
+priv fn write_gate_bin(mut w: BinWriter, g: GateItem) {
+    w.push_bool(g.on); w.push_u64_le(g.sent); w.push_u64_le(g.sample)
+    w.push_u64_le(g.adjustment); w.push_bool(g.natural)
+}
+
+priv fn read_gate_bin(mut r: BinReader, data: [u8]) -> GateItem fails { AudioError } {
+    GateItem {
+        on: r.bool(data)?, sent: r.u64_le(data)?, sample: r.u64_le(data)?,
+        adjustment: r.u64_le(data)?, natural: r.bool(data)?,
+    }
+}
+
+priv fn str_map_to_json(m: pe_codec.SortedMap<str>) -> std.json.Value {
+    let o = JObj.new()
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) { o.put(k.to_owned(), jstr(v.to_owned())) }
+    }
+    o.build()
+}
+
+priv fn parse_str_map(v: std.json.Value) -> pe_codec.SortedMap<str> fails { AudioError } {
+    let out = pe_codec.SortedMap.new<str>()
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let .Some(s) = jas_str(values[i]) else { fail audio_err("expected string map value") }
+                let _ = out.insert(keys[i].clone(), move s)
+            }
+        }
+        _ => fail audio_err("expected string map object")
+    }
+    out
+}
+
+impl pe_plugin.PluginState for AudioState {
+    fn snapshot(s: AudioState) -> Vec<u8> {
+        let w = BinWriter.with_capacity(2048u64)
+        // "PEAU" = 80, 69, 65, 85
+        w.push_u8(80u8); w.push_u8(69u8); w.push_u8(65u8); w.push_u8(85u8)
+        w.push_u32_le(SNAPSHOT_VERSION)
+        w.push_u32_le(s.tick)
+        w.push_u32_le(s.world_seed)
+        w.push_u64_le(s.next_start_id)
+        w.push_u32_le(s.tick_queries)
+        w.push_u64_le(s.total_queries)
+        w.push_u64_le(s.total_commands)
+        w.push_bool(s.stepped_this_tick)
+
+        // Authoritative config & topology blobs
+        w.push_json_blob(s.config.view().to_json())
+        let rooms_o = JObj.new()
+        for i in 0u64..s.rooms.len() {
+            if s.rooms.key_at(i) is .Some(k) && s.rooms.val_at_view(i) is .Some(v) { rooms_o.put(k.to_owned(), v.to_json()) }
+        }
+        w.push_json_blob(rooms_o.build())
+        let portals_o = JObj.new()
+        for i in 0u64..s.portals.len() {
+            if s.portals.key_at(i) is .Some(k) && s.portals.val_at_view(i) is .Some(v) { portals_o.put(k.to_owned(), v.to_json()) }
+        }
+        w.push_json_blob(portals_o.build())
+        let barriers_o = JObj.new()
+        for i in 0u64..s.barriers.len() {
+            if s.barriers.key_at(i) is .Some(k) && s.barriers.val_at_view(i) is .Some(v) { barriers_o.put(k.to_owned(), v.to_json()) }
+        }
+        w.push_json_blob(barriers_o.build())
+        let zones_l = Vec.with_capacity<std.json.Value>(s.zones.view().len())
+        for i in 0u64..s.zones.view().len() { zones_l.push(s.zones.view()[i].to_json()) }
+        w.push_json_blob(jlist(move zones_l))
+        w.push_json_blob(str_map_to_json(s.zone_entities))
+        w.push_json_blob(str_map_to_json(s.portal_entities))
+
+        // Listener
+        w.push_bool(s.listener_auto_room)
+        w.push_opt_str(match s.listener.entity { .Some(v) => .Some(v.clone()), .None => .None })
+        w.push_str(s.listener.room)
+        w.push_f32x3_le(s.listener.at)
+        w.push_f32x3_le(s.listener.right)
+        w.push_f32x3_le(s.listener.offset)
+        w.push_opt_str(match s.listener.body { .Some(v) => .Some(v.clone()), .None => .None })
+        w.push_bool(s.listener.cut)
+
+        // Score runtime
+        match s.score {
+            .None => w.push_bool(false)
+            .Some(sc) => {
+                w.push_bool(true)
+                w.push_str(sc.current); w.push_bool(sc.wanted); w.push_bool(sc.playing); w.push_u64_le(sc.anchor)
+                match sc.pending {
+                    .None => w.push_bool(false)
+                    .Some(p) => { w.push_bool(true); w.push_str(p.section); w.push_u64_le(p.beat); w.push_u64_le(p.sample) }
+                }
+                match sc.last {
+                    .None => w.push_bool(false)
+                    .Some(l) => { w.push_bool(true); w.push_str(l.from); w.push_str(l.to); w.push_u64_le(l.beat); w.push_u64_le(l.sample); w.push_u64_le(l.end) }
+                }
+                w.push_u32_le(sc.changes); w.push_u32_le(sc.starts); w.push_u32_le(sc.active_voices)
+                w.push_u64_le(sc.beat); w.push_u64_le(sc.bar); w.push_u32_le(sc.beat_in_bar)
+            }
+        }
+
+        // Portal open states
+        w.push_u32_le(s.portal_open.len().to_u32())
+        for i in 0u64..s.portal_open.len() {
+            if s.portal_open.key_at(i) is .Some(k) && s.portal_open.val_at_view(i) is .Some(v) {
+                w.push_str(k.to_owned()); w.push_bool(v)
+            }
+        }
+
+        // Emitters
+        w.push_u32_le(s.emitters.len().to_u32())
+        for i in 0u64..s.emitters.len() {
+            if s.emitters.key_at(i) is .Some(id) && s.emitters.val_at_view(i) is .Some(em) {
+                w.push_str(id.to_owned()); w.push_str(em.voice)
+                w.push_opt_str(match em.entity { .Some(v) => .Some(v.clone()), .None => .None })
+                w.push_opt_str(match em.body { .Some(v) => .Some(v.clone()), .None => .None })
+                w.push_str(em.room); w.push_f32x3_le(em.at); w.push_str(em.bus)
+                w.push_bool(em.initial_enabled); w.push_bool(em.enabled); w.push_bool(em.playing)
+                w.push_opt_u64(em.pulse); w.push_f32_le(em.radius); w.push_f32_le(em.range)
+                w.push_f32_le(em.reference); w.push_f32_le(em.gain)
+                match em.doppler_cfg {
+                    .None => w.push_bool(false)
+                    .Some(dc) => { w.push_bool(true); w.push_f64_le(dc.max_ratio); w.push_f32_le(dc.smooth_ms) }
+                }
+                w.push_u32_le(em.next_probe); w.push_opt_u64(em.end_sample)
+                w.push_u32_le(em.queue.len().to_u32())
+                for qi in 0u64..em.queue.len() { write_gate_bin(mut w, em.queue[qi]) }
+                match em.last {
+                    .None => w.push_bool(false)
+                    .Some(g) => { w.push_bool(true); write_gate_bin(mut w, g) }
+                }
+                w.push_u32_le(em.total); w.push_opt_u64(em.active_start_id)
+                w.push_u32_le(em.controls.len().to_u32())
+                for ci in 0u64..em.controls.len() {
+                    if em.controls.key_at(ci) is .Some(ck) && em.controls.val_at_view(ci) is .Some(cv) {
+                        w.push_str(ck.to_owned()); w.push_f32_le(cv)
+                    }
+                }
+                match em.facts {
+                    .None => w.push_bool(false)
+                    .Some(f) => {
+                        w.push_bool(true)
+                        w.push_u32_le(f.hits.len().to_u32())
+                        for hi in 0u64..f.hits.len() { w.push_str(f.hits[hi]) }
+                        w.push_u32_le(f.queries); w.push_bool(f.hit_limit)
+                        w.push_f32_le(f.direct_metres); w.push_f32_le(f.metres); w.push_f32_le(f.obstruction)
+                        w.push_u32_le(f.path.len().to_u32())
+                        for pi in 0u64..f.path.len() { w.push_str(f.path[pi]) }
+                        w.push_u64_le(f.delay_samples)
+                        w.push_u32_le(f.controls.len().to_u32())
+                        for ci in 0u64..f.controls.len() {
+                            if f.controls.key_at(ci) is .Some(ck) && f.controls.val_at_view(ci) is .Some(cv) {
+                                w.push_str(ck.to_owned()); w.push_f32_le(cv)
+                            }
+                        }
+                    }
+                }
+                match em.doppler {
+                    .None => w.push_bool(false)
+                    .Some(d) => {
+                        w.push_bool(true); w.push_u32_le(d.tick); w.push_f32x3_le(d.at); w.push_f32x3_le(d.ear)
+                        w.push_f64_le(d.ratio); w.push_bool(d.limited); w.push_bool(d.deferred); w.push_str(d.reason)
+                        w.push_opt_f64(d.source_away_mps); w.push_opt_f64(d.listener_toward_mps); w.push_opt_f64(d.unclamped)
+                    }
+                }
+            }
+        }
+
+        // Parameters
+        w.push_u32_le(s.parameters.len().to_u32())
+        for i in 0u64..s.parameters.len() {
+            if s.parameters.key_at(i) is .Some(k) && s.parameters.val_at_view(i) is .Some(v) {
+                w.push_str(k.to_owned()); w.push_f32_le(v)
+            }
+        }
+
+        // Active cues
+        w.push_u32_le(s.active_cues.len().to_u32())
+        for i in 0u64..s.active_cues.len() {
+            if s.active_cues.key_at(i) is .Some(id) && s.active_cues.val_at_view(i) is .Some(c) {
+                w.push_str(id.to_owned()); w.push_str(c.cue); w.push_str(c.bus)
+                w.push_u64_le(c.start_id); w.push_u64_le(c.started_sample)
+                match c.at {
+                    .None => w.push_bool(false)
+                    .Some(p) => { w.push_bool(true); w.push_f32x3_le(p) }
+                }
+                w.push_f32_le(c.gain); w.push_f32_le(c.pitch); w.push_bool(c.playing); w.push_u32_le(c.restarts)
+            }
+        }
+
+        // Last zone eval
+        w.push_opt_str(match s.last_zone_eval.active_zone { .Some(v) => .Some(v.clone()), .None => .None })
+        w.push_opt_str(match s.last_zone_eval.active_soundscape { .Some(v) => .Some(v.clone()), .None => .None })
+        w.push_f32_le(s.last_zone_eval.peak_send)
+        w.push_opt_f32(s.last_zone_eval.lowpass_hz)
+        w.push_u32_le(s.last_zone_eval.sends.len().to_u32())
+        for i in 0u64..s.last_zone_eval.sends.len() {
+            if s.last_zone_eval.sends.key_at(i) is .Some(k) && s.last_zone_eval.sends.val_at_view(i) is .Some(v) {
+                w.push_str(k.to_owned()); w.push_f32_le(v)
+            }
+        }
+
+        // Environment
+        let e = s.environment
+        w.push_f32_le(e.wind_speed); w.push_f32_le(e.wind_norm); w.push_f32_le(e.rain); w.push_f32_le(e.snow)
+        w.push_f32_le(e.wetness); w.push_f32_le(e.fog); w.push_bool(e.submerged); w.push_f32_le(e.submersion_depth)
+        w.push_f32_le(e.water_proximity); w.push_f32_le(e.water_speed); w.push_f32_le(e.water_foam)
+        w.push_f32_le(e.waterfall_proximity); w.push_f32_le(e.underwater_cutoff_hz); w.push_f32_le(e.underwater_gain)
+        w.push_u32_le(e.soundscape_gains.len().to_u32())
+        for i in 0u64..e.soundscape_gains.len() {
+            if e.soundscape_gains.key_at(i) is .Some(k) && e.soundscape_gains.val_at_view(i) is .Some(v) {
+                w.push_str(k.to_owned()); w.push_f32_le(v)
+            }
+        }
+
+        // Last commands
+        let cmds_l = Vec.with_capacity<std.json.Value>(s.last_commands.len())
+        for i in 0u64..s.last_commands.len() { cmds_l.push(s.last_commands[i].to_json()) }
+        w.push_json_blob(jlist(move cmds_l))
+
+        // Optional ray-acoustics probe state extension ("RAYA" = 82, 65, 89, 65).
+        // Omitted completely when `.None` so legacy PEAU v1 snapshots remain 100% byte-identical!
+        if s.ray_acoustics is .Some(ra_cow) {
+            let ra = ra_cow.view()
+            w.push_u8(82u8); w.push_u8(65u8); w.push_u8(89u8); w.push_u8(65u8)
+            w.push_u32_le(ra.last_probe_tick)
+            w.push_u64_le(ra.probe_count)
+            w.push_u64_le(ra.geom_hash)
+            w.push_u64_le(ra.active_triangles)
+            w.push_str(ra.source_id)
+            w.push_f32x3_le(ra.source_at)
+            w.push_f32x3_le(ra.listener_at)
+            w.push_bool(ra.direct_visible)
+            w.push_f32_le(ra.direct_distance)
+            w.push_f32_le(ra.direct_delay_s)
+            w.push_f32x3_le(ra.direct_dir)
+            w.push_f32x3_le(ra.direct_gain)
+            w.push_f32_le(ra.rt60.low)
+            w.push_f32_le(ra.rt60.mid)
+            w.push_f32_le(ra.rt60.high)
+            w.push_f32_le(ra.rt60.early_to_late_ratio)
+            w.push_f32_le(ra.rt60.wet_gain)
+            w.push_f32_le(ra.rt60.mean_free_path)
+            w.push_f32_le(ra.rt60.escape_fraction)
+            w.push_u32_le(ra.rays_traced)
+            w.push_u64_le(ra.total_bounces)
+            w.push_u32_le(ra.early_taps.len().to_u32())
+            for ti in 0u64..ra.early_taps.len() {
+                let t = ra.early_taps[ti]
+                w.push_f32_le(t.delay_s)
+                w.push_f32_le(t.distance)
+                w.push_f32x3_le(t.dir)
+                w.push_f32_le(t.gain_low)
+                w.push_f32_le(t.gain_mid)
+                w.push_f32_le(t.gain_high)
+                w.push_u32_le(t.order)
+                w.push_u32_le(t.group_id)
+            }
+        }
+
+        // Optional Synesthesia analyzer extension ("SYNA" = 83, 89, 78, 65).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.synesthesia is .Some(syn_cow) {
+            w.push_u8(83u8); w.push_u8(89u8); w.push_u8(78u8); w.push_u8(65u8)
+            SynesthesiaState.encode_bin(syn_cow.view(), mut w)
+        }
+
+        // Optional SOFA HRTF catalog extension ("SOFA" = 83, 79, 70, 65).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.sofa_hrtf is .Some(sofa_cow) {
+            w.push_u8(83u8); w.push_u8(79u8); w.push_u8(70u8); w.push_u8(65u8)
+            SofaHrtfCatalog.encode_bin(sofa_cow.view(), mut w)
+        }
+
+        // Optional Audio Modulation Matrix extension ("MODM" = 77, 79, 68, 77).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.modulation is .Some(mod_cow) {
+            w.push_u8(77u8); w.push_u8(79u8); w.push_u8(68u8); w.push_u8(77u8)
+            ModulationMatrix.encode_bin(mod_cow.view(), mut w)
+        }
+
+        // Optional Soundscape Procedural Ambient Spawner extension ("SDSC" = 83, 68, 83, 67).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.soundscape is .Some(sc_cow) {
+            w.push_u8(83u8); w.push_u8(68u8); w.push_u8(83u8); w.push_u8(67u8)
+            SoundscapeRuntime.encode_bin(sc_cow.view(), mut w)
+        }
+
+        // Optional live MetaSoundBank extension ("MSBK" = 77, 83, 66, 75).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.metasounds is .Some(ms_cow) {
+            w.push_u8(77u8); w.push_u8(83u8); w.push_u8(66u8); w.push_u8(75u8)
+            MetaSoundBank.encode_bin(ms_cow.view(), mut w)
+        }
+        move w.data
+    }
+
+    fn restore(mut s: AudioState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        AudioState.restore_inner(mut s, bytes) catch {
+            AudioError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+    }
+}
+
+priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioError } {
+    let r = BinReader.new()
+    let magic = r.take_slice(bytes, 4u64)?
+    if !(magic[0u64] == 80u8 && magic[1u64] == 69u8 && magic[2u64] == 65u8 && magic[3u64] == 85u8) {
+        fail audio_err("invalid pe-audio snapshot magic")
+    }
+    let version = r.u32_le(bytes)?
+    if version != SNAPSHOT_VERSION { fail audio_err("unsupported pe-audio snapshot version ${version}") }
+    let tick = r.u32_le(bytes)?
+    let world_seed = r.u32_le(bytes)?
+    let next_start_id = r.u64_le(bytes)?
+    let tick_queries = r.u32_le(bytes)?
+    let total_queries = r.u64_le(bytes)?
+    let total_commands = r.u64_le(bytes)?
+    let stepped_this_tick = r.bool(bytes)?
+
+    let config = AudioPluginConfig.from_value(r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)?)?
+    config.validate()?
+
+    let rooms = pe_codec.SortedMap.new<RoomConfig>()
+    match r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n { let _ = rooms.insert(keys[i].clone(), RoomConfig.parse(values[i])?) }
+        }
+        _ => fail audio_err("pe-audio snapshot rooms blob must be JSON object")
+    }
+    let portals = pe_codec.SortedMap.new<PortalConfig>()
+    match r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n { let _ = portals.insert(keys[i].clone(), PortalConfig.parse(values[i])?) }
+        }
+        _ => fail audio_err("pe-audio snapshot portals blob must be JSON object")
+    }
+    let barriers = pe_codec.SortedMap.new<BarrierMaterial>()
+    match r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n { let _ = barriers.insert(keys[i].clone(), BarrierMaterial.parse(values[i])?) }
+        }
+        _ => fail audio_err("pe-audio snapshot barriers blob must be JSON object")
+    }
+    let zones = Vec.new<AcousticZoneConfig>()
+    match r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? {
+        .List { items } => {
+            for i in 0u64..items.len() { zones.push(AcousticZoneConfig.parse(items[i])?) }
+        }
+        _ => fail audio_err("pe-audio snapshot zones blob must be JSON array")
+    }
+    let zone_entities = parse_str_map(r.json_blob(bytes, 4u64 * 1024u64 * 1024u64)?)?
+    let portal_entities = parse_str_map(r.json_blob(bytes, 4u64 * 1024u64 * 1024u64)?)?
+
+    let listener_auto_room = r.bool(bytes)?
+    let listener = ListenerState {
+        entity: r.opt_str(bytes, 128u64)?,
+        room: r.string(bytes, 128u64)?,
+        at: r.f32x3_le(bytes)?,
+        right: r.f32x3_le(bytes)?,
+        offset: r.f32x3_le(bytes)?,
+        body: r.opt_str(bytes, 128u64)?,
+        cut: r.bool(bytes)?,
+    }
+
+    let score: Option<ScoreRuntime> = if r.bool(bytes)? {
+        let current = r.string(bytes, 128u64)?
+        let wanted = r.bool(bytes)?
+        let playing = r.bool(bytes)?
+        let anchor = r.u64_le(bytes)?
+        let pending: Option<PendingTransition> = if r.bool(bytes)? {
+            .Some(PendingTransition { section: r.string(bytes, 128u64)?, beat: r.u64_le(bytes)?, sample: r.u64_le(bytes)? })
+        } else { .None }
+        let last: Option<CompletedTransition> = if r.bool(bytes)? {
+            .Some(CompletedTransition { from: r.string(bytes, 128u64)?, to: r.string(bytes, 128u64)?, beat: r.u64_le(bytes)?, sample: r.u64_le(bytes)?, end: r.u64_le(bytes)? })
+        } else { .None }
+        .Some(ScoreRuntime {
+            current: move current, wanted, playing, anchor, pending: move pending, last: move last,
+            changes: r.u32_le(bytes)?, starts: r.u32_le(bytes)?, active_voices: r.u32_le(bytes)?,
+            beat: r.u64_le(bytes)?, bar: r.u64_le(bytes)?, beat_in_bar: r.u32_le(bytes)?,
+        })
+    } else { .None }
+
+    let portal_count = r.u32_le(bytes)?.to_u64()
+    if portal_count > MAX_PORTALS { fail audio_err("portal_open count exceeds limit") }
+    let portal_open = pe_codec.SortedMap.with_capacity<bool>(portal_count)
+    for _ in 0u64..portal_count {
+        let k = r.string(bytes, 128u64)?
+        let v = r.bool(bytes)?
+        let _ = portal_open.insert(move k, v)
+    }
+
+    let emitter_count = r.u32_le(bytes)?.to_u64()
+    if emitter_count > MAX_EMITTERS { fail audio_err("emitter count exceeds limit") }
+    let emitters = pe_codec.SortedMap.with_capacity<EmitterRuntime>(emitter_count)
+    for _ in 0u64..emitter_count {
+        let id = r.string(bytes, 128u64)?
+        let voice = r.string(bytes, 128u64)?
+        let entity = r.opt_str(bytes, 128u64)?
+        let body = r.opt_str(bytes, 128u64)?
+        let room = r.string(bytes, 128u64)?
+        let at = r.f32x3_le(bytes)?
+        let bus = r.string(bytes, 32u64)?
+        let initial_enabled = r.bool(bytes)?
+        let enabled = r.bool(bytes)?
+        let playing = r.bool(bytes)?
+        let pulse = r.opt_u64(bytes)?
+        let radius = r.f32_le(bytes)?
+        let range = r.f32_le(bytes)?
+        let reference = r.f32_le(bytes)?
+        let gain = r.f32_le(bytes)?
+        let doppler_cfg: Option<DopplerConfig> = if r.bool(bytes)? {
+            .Some(DopplerConfig { max_ratio: r.f64_le(bytes)?, smooth_ms: r.f32_le(bytes)? })
+        } else { .None }
+        let next_probe = r.u32_le(bytes)?
+        let end_sample = r.opt_u64(bytes)?
+        let q_len = r.u32_le(bytes)?.to_u64()
+        if q_len > MAX_QUEUE_PER_EMITTER { fail audio_err("emitter queue exceeds limit") }
+        let queue = Vec.with_capacity<GateItem>(q_len)
+        for _ in 0u64..q_len { queue.push(read_gate_bin(mut r, bytes)?) }
+        let last: Option<GateItem> = if r.bool(bytes)? { .Some(read_gate_bin(mut r, bytes)?) } else { .None }
+        let total = r.u32_le(bytes)?
+        let active_start_id = r.opt_u64(bytes)?
+        let ctrl_len = r.u32_le(bytes)?.to_u64()
+        if ctrl_len > 1024u64 { fail audio_err("emitter controls exceed limit") }
+        let controls = pe_codec.SortedMap.with_capacity<f32>(ctrl_len)
+        for _ in 0u64..ctrl_len {
+            let ck = r.string(bytes, 64u64)?
+            let cv = r.f32_le(bytes)?
+            let _ = controls.insert(move ck, cv)
+        }
+        let facts: Option<ProbeFacts> = if r.bool(bytes)? {
+            let h_len = r.u32_le(bytes)?.to_u64()
+            if h_len > 1024u64 { fail audio_err("probe hits exceed limit") }
+            let hits = Vec.with_capacity<str>(h_len)
+            for _ in 0u64..h_len { hits.push(r.string(bytes, 128u64)?) }
+            let queries = r.u32_le(bytes)?
+            let hit_limit = r.bool(bytes)?
+            let direct_metres = r.f32_le(bytes)?
+            let metres = r.f32_le(bytes)?
+            let obstruction = r.f32_le(bytes)?
+            let p_len = r.u32_le(bytes)?.to_u64()
+            if p_len > 64u64 { fail audio_err("probe path exceeds limit") }
+            let path = Vec.with_capacity<str>(p_len)
+            for _ in 0u64..p_len { path.push(r.string(bytes, 128u64)?) }
+            let delay_samples = r.u64_le(bytes)?
+            let fc_len = r.u32_le(bytes)?.to_u64()
+            if fc_len > 1024u64 { fail audio_err("probe controls exceed limit") }
+            let f_controls = pe_codec.SortedMap.with_capacity<f32>(fc_len)
+            for _ in 0u64..fc_len {
+                let ck = r.string(bytes, 64u64)?
+                let cv = r.f32_le(bytes)?
+                let _ = f_controls.insert(move ck, cv)
+            }
+            .Some(ProbeFacts { hits: move hits, queries, hit_limit, direct_metres, metres, obstruction, path: move path, delay_samples, controls: move f_controls })
+        } else { .None }
+        let doppler: Option<DopplerState> = if r.bool(bytes)? {
+            .Some(DopplerState {
+                tick: r.u32_le(bytes)?, at: r.f32x3_le(bytes)?, ear: r.f32x3_le(bytes)?,
+                ratio: r.f64_le(bytes)?, limited: r.bool(bytes)?, deferred: r.bool(bytes)?,
+                reason: r.string(bytes, 32u64)?, source_away_mps: r.opt_f64(bytes)?,
+                listener_toward_mps: r.opt_f64(bytes)?, unclamped: r.opt_f64(bytes)?,
+            })
+        } else { .None }
+        let _ = emitters.insert(id.clone(), EmitterRuntime {
+            id: move id, voice: move voice, entity: move entity, body: move body, room: move room,
+            at, bus: move bus, initial_enabled, enabled, playing, pulse, radius, range, reference, gain,
+            doppler_cfg, next_probe, end_sample, queue: move queue, last, total, active_start_id,
+            controls: move controls, facts: move facts, doppler: move doppler,
+        })
+    }
+
+    let param_len = r.u32_le(bytes)?.to_u64()
+    if param_len > 65_536u64 { fail audio_err("parameters exceed limit") }
+    let parameters = pe_codec.SortedMap.with_capacity<f32>(param_len)
+    for _ in 0u64..param_len {
+        let k = r.string(bytes, 128u64)?
+        let v = r.f32_le(bytes)?
+        let _ = parameters.insert(move k, v)
+    }
+
+    let cue_len = r.u32_le(bytes)?.to_u64()
+    if cue_len > 65_536u64 { fail audio_err("active cues exceed limit") }
+    let active_cues = pe_codec.SortedMap.with_capacity<ActiveCueState>(cue_len)
+    for _ in 0u64..cue_len {
+        let id = r.string(bytes, 128u64)?
+        let cue = r.string(bytes, 128u64)?
+        let bus = r.string(bytes, 32u64)?
+        let start_id = r.u64_le(bytes)?
+        let started_sample = r.u64_le(bytes)?
+        let at: Option<[f32; 3]> = if r.bool(bytes)? { .Some(r.f32x3_le(bytes)?) } else { .None }
+        let gain = r.f32_le(bytes)?
+        let pitch = r.f32_le(bytes)?
+        let playing = r.bool(bytes)?
+        let restarts = r.u32_le(bytes)?
+        let _ = active_cues.insert(move id, ActiveCueState { cue: move cue, bus: move bus, start_id, started_sample, at, gain, pitch, playing, restarts })
+    }
+
+    let active_zone = r.opt_str(bytes, 128u64)?
+    let active_soundscape = r.opt_str(bytes, 128u64)?
+    let peak_send = r.f32_le(bytes)?
+    let lowpass_hz = r.opt_f32(bytes)?
+    let send_len = r.u32_le(bytes)?.to_u64()
+    if send_len > MAX_ZONES * 2u64 { fail audio_err("zone sends exceed limit") }
+    let sends = pe_codec.SortedMap.with_capacity<f32>(send_len)
+    for _ in 0u64..send_len {
+        let k = r.string(bytes, 128u64)?
+        let v = r.f32_le(bytes)?
+        let _ = sends.insert(move k, v)
+    }
+    let last_zone_eval = ZoneEvaluation { active_zone: move active_zone, active_soundscape: move active_soundscape, peak_send, lowpass_hz, sends: move sends }
+
+    let wind_speed = r.f32_le(bytes)?
+    let wind_norm = r.f32_le(bytes)?
+    let rain = r.f32_le(bytes)?
+    let snow = r.f32_le(bytes)?
+    let wetness = r.f32_le(bytes)?
+    let fog = r.f32_le(bytes)?
+    let submerged = r.bool(bytes)?
+    let submersion_depth = r.f32_le(bytes)?
+    let water_proximity = r.f32_le(bytes)?
+    let water_speed = r.f32_le(bytes)?
+    let water_foam = r.f32_le(bytes)?
+    let waterfall_proximity = r.f32_le(bytes)?
+    let underwater_cutoff_hz = r.f32_le(bytes)?
+    let underwater_gain = r.f32_le(bytes)?
+    let sc_len = r.u32_le(bytes)?.to_u64()
+    if sc_len > MAX_SOUNDSCAPES { fail audio_err("soundscape gains exceed limit") }
+    let soundscape_gains = pe_codec.SortedMap.with_capacity<f32>(sc_len)
+    for _ in 0u64..sc_len {
+        let k = r.string(bytes, 128u64)?
+        let v = r.f32_le(bytes)?
+        let _ = soundscape_gains.insert(move k, v)
+    }
+    let environment = EnvironmentAudio {
+        wind_speed, wind_norm, rain, snow, wetness, fog, submerged, submersion_depth,
+        water_proximity, water_speed, water_foam, waterfall_proximity,
+        underwater_cutoff_hz, underwater_gain, soundscape_gains: move soundscape_gains,
+    }
+
+    let last_commands = Vec.new<AudioCommand>()
+    match r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? {
+        .List { items } => {
+            for i in 0u64..items.len() { last_commands.push(AudioCommand.parse(items[i])?) }
+        }
+        _ => fail audio_err("pe-audio snapshot last_commands blob must be JSON array")
+    }
+
+    let ray_acoustics: Option<std.Cow<RayAcousticsProbeState>> = .None
+    let synesthesia: Option<std.Cow<SynesthesiaState>> = .None
+    let sofa_hrtf: Option<std.Cow<SofaHrtfCatalog>> = .None
+    let modulation: Option<std.Cow<ModulationMatrix>> = .None
+    let soundscape: Option<std.Cow<SoundscapeRuntime>> = .None
+    let metasounds: Option<std.Cow<MetaSoundBank>> = .None
+    while r.pos < bytes.len() {
+        if r.pos + 4u64 > bytes.len() {
+            fail audio_err("trailing bytes in pe-audio snapshot")
+        }
+        let b0 = bytes[r.pos]
+        let b1 = bytes[r.pos + 1u64]
+        let b2 = bytes[r.pos + 2u64]
+        let b3 = bytes[r.pos + 3u64]
+        if b0 == 82u8 && b1 == 65u8 && b2 == 89u8 && b3 == 65u8 && ray_acoustics is .None {
+            r.pos += 4u64
+            let last_probe_tick = r.u32_le(bytes)?
+            let probe_count = r.u64_le(bytes)?
+            let geom_hash = r.u64_le(bytes)?
+            let active_triangles = r.u64_le(bytes)?
+            let source_id = r.string(bytes, 128u64)?
+            let source_at = r.f32x3_le(bytes)?
+            let listener_at = r.f32x3_le(bytes)?
+            let direct_visible = r.bool(bytes)?
+            let direct_distance = r.f32_le(bytes)?
+            let direct_delay_s = r.f32_le(bytes)?
+            let direct_dir = r.f32x3_le(bytes)?
+            let direct_gain = r.f32x3_le(bytes)?
+            let rt60 = pe_plugin.Rt60Estimate {
+                low: r.f32_le(bytes)?,
+                mid: r.f32_le(bytes)?,
+                high: r.f32_le(bytes)?,
+                early_to_late_ratio: r.f32_le(bytes)?,
+                wet_gain: r.f32_le(bytes)?,
+                mean_free_path: r.f32_le(bytes)?,
+                escape_fraction: r.f32_le(bytes)?,
+            }
+            let rays_traced = r.u32_le(bytes)?
+            let total_bounces = r.u64_le(bytes)?
+            let tap_len = r.u32_le(bytes)?.to_u64()
+            if tap_len > 256u64 { fail audio_err("ray acoustics early taps exceed limit") }
+            let early_taps = Vec.with_capacity<pe_plugin.EarlyReflectionTap>(tap_len)
+            for _ in 0u64..tap_len {
+                early_taps.push(pe_plugin.EarlyReflectionTap {
+                    delay_s: r.f32_le(bytes)?,
+                    distance: r.f32_le(bytes)?,
+                    dir: r.f32x3_le(bytes)?,
+                    gain_low: r.f32_le(bytes)?,
+                    gain_mid: r.f32_le(bytes)?,
+                    gain_high: r.f32_le(bytes)?,
+                    order: r.u32_le(bytes)?,
+                    group_id: r.u32_le(bytes)?,
+                })
+            }
+            ray_acoustics = .Some(std.Cow.new(RayAcousticsProbeState {
+                last_probe_tick, probe_count, geom_hash, active_triangles,
+                source_id: move source_id, source_at, listener_at,
+                direct_visible, direct_distance, direct_delay_s, direct_dir, direct_gain,
+                rt60, early_taps: move early_taps, rays_traced, total_bounces,
+            }))
+        } else if b0 == 83u8 && b1 == 89u8 && b2 == 78u8 && b3 == 65u8 && synesthesia is .None {
+            r.pos += 4u64
+            let syn = SynesthesiaState.decode_bin(mut r, bytes)?
+            synesthesia = .Some(std.Cow.new(move syn))
+        } else if b0 == 83u8 && b1 == 79u8 && b2 == 70u8 && b3 == 65u8 && sofa_hrtf is .None {
+            r.pos += 4u64
+            let cat = SofaHrtfCatalog.decode_bin(mut r, bytes)?
+            sofa_hrtf = .Some(std.Cow.new(move cat))
+        } else if b0 == 77u8 && b1 == 79u8 && b2 == 68u8 && b3 == 77u8 && modulation is .None {
+            r.pos += 4u64
+            let mm = ModulationMatrix.decode_bin(mut r, bytes)?
+            modulation = .Some(std.Cow.new(move mm))
+        } else if b0 == 83u8 && b1 == 68u8 && b2 == 83u8 && b3 == 67u8 && soundscape is .None {
+            r.pos += 4u64
+            let sc = SoundscapeRuntime.decode_bin(mut r, bytes)?
+            soundscape = .Some(std.Cow.new(move sc))
+        } else if b0 == 77u8 && b1 == 83u8 && b2 == 66u8 && b3 == 75u8 && metasounds is .None {
+            r.pos += 4u64
+            let ms = MetaSoundBank.decode_bin(mut r, bytes)?
+            metasounds = .Some(std.Cow.new(move ms))
+        } else {
+            fail audio_err("trailing bytes in pe-audio snapshot")
+        }
+    }
+    if r.pos != bytes.len() { fail audio_err("trailing bytes in pe-audio snapshot") }
+
+    let restored_cmd_count = last_commands.len()
+    s = AudioState {
+        tick, world_seed, next_start_id, config: std.Cow.new(move config), listener: move listener,
+        listener_auto_room, score: move score, rooms: move rooms, portals: move portals,
+        portal_open: move portal_open, barriers: move barriers, emitters: move emitters,
+        zones: std.Cow.new(move zones), zone_entities: move zone_entities, portal_entities: move portal_entities,
+        parameters: move parameters, active_cues: move active_cues, last_zone_eval: move last_zone_eval,
+        environment: move environment, last_commands: move last_commands, tick_queries, total_queries,
+        total_commands, stepped_this_tick,
+        routes: Routes.empty(),
+        compiled_rooms: pe_codec.SortedMap.new<CompiledRoom>(),
+        ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
+        anchor: AudioWorldAnchor.zero(),
+        ray_acoustics: move ray_acoustics,
+        synesthesia: move synesthesia,
+        sofa_hrtf: move sofa_hrtf,
+        modulation: move modulation,
+        soundscape: move soundscape,
+        metasounds: move metasounds,
+        pcm_tap_sidechain: "",
+        modulated_cmd_count: restored_cmd_count,
+    }
+    s.rebuild_derived()
+    s.sync_anchor()
+}

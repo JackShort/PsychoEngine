@@ -1,0 +1,440 @@
+/// Grows hair strands from groom cards, and reports the maps of a model.
+namespace pe_importers
+
+priv struct GroomLineSample {
+    pos: pe_math.Vec3
+    nrm: pe_math.Vec3
+    uv: pe_math.Vec2
+    anchor: GroomAnchor
+}
+
+priv fn groom_vec3_angle(a: pe_math.Vec3, b: pe_math.Vec3) -> f32 {
+    let denom = a.length() * b.length()
+    if denom <= 1e-12f32 { return 0.0f32 }
+    let d = pe_math.f32_clamp(a.dot(b) / denom, -1.0f32, 1.0f32)
+    std.f32.acos(d)
+}
+
+priv fn groom_sink_span(line: [GroomLineSample], a: u64, b: u64, sag: f32) -> f32 {
+    let p = line[a].pos
+    let q = line[b].pos
+    let under: f32 = 0.0f32
+    let j = a + 1u64
+    while j < b {
+        let straight = p.add(q.sub(p).scale((j - a).to_f32() / (b - a).to_f32()))
+        let d = line[j].pos.sub(straight).dot(line[j].nrm)
+        if d > under { under = d }
+        j += 1u64
+    }
+    let turn: f32 = 0.0f32
+    let k = a
+    while k < b {
+        let step = line[k + 1u64].pos.sub(line[k].pos)
+        let lean = line[k + 1u64].nrm.sub(line[k].nrm)
+        if lean.dot(step) > 0.0f32 {
+            let t = step.length() * groom_vec3_angle(line[k].nrm, line[k + 1u64].nrm) / 8.0f32
+            if t > turn { turn = t }
+        }
+        k += 1u64
+    }
+    pe_math.f32_min(under + turn, 3.0f32 * sag)
+}
+
+/// Grows hair strands on one card piece, matching `origin/main:crates/art/src/visual/groom.rs::grow`
+/// and `plugins/importers/src/model/strands.rs::grow`.
+pub fn mo_groom_grow_piece(
+    vertices: [art.ModelVertex],
+    indices: [u32],
+    card_material: art.Finish,
+    setting: GroomSetting,
+    unit_in: f32,
+    pigment: Option<view GroomPigment>,
+) -> Option<GrownStrandsResult> {
+    let unit = if std.f32.is_finite(unit_in) && unit_in > 0.0f32 { unit_in } else { 1.0f32 }
+    let segments = mo_min_u32(mo_max_u32(setting.segments, 1u32), art.GROOM_MAX_STRAND_SEGMENTS).to_u64()
+    let spec_width = setting.width / unit
+    let spec_widest = setting.widest / unit
+    let spec_sag = setting.sag / unit
+    let spec_depth = setting.depth / unit
+    let spec_density = 18000.0f32 * unit
+    let bare = pe_math.f32_max(0.25f32 * card_material.cutoff, 0.03f32)
+    if (setting.strands == 0u32 && !(std.f32.is_finite(spec_density) && spec_density > 0.0f32))
+        || !(std.f32.is_finite(spec_width) && spec_width > 0.0f32)
+        || vertices.is_empty()
+    {
+        return .None
+    }
+    let (islands, widths) = groom_extract_cards(vertices, indices)
+    let total: f32 = 0.0f32
+    for i in 0u64..widths.len() { total += widths[i].0 }
+    if !(std.f32.is_finite(total) && total > 0.0f32) { return .None }
+
+    let strands_u32: u32 = if setting.strands > 0u32 {
+        setting.strands
+    } else {
+        pe_math.f32_clamp(std.f32.round(total * spec_density), art.GROOM_MIN_DENSITY_STRANDS, art.GROOM_MAX_DENSITY_STRANDS.to_f32()).to_u32()
+    }
+    let run_sum: f32 = 0.0f32
+    for i in 0u64..widths.len() {
+        let (ac, lg) = widths[i]
+        let sp = if setting.spread < 0.0f32 { if ac > lg { 0.65f32 } else { 0.0f32 } } else { pe_math.f32_min(setting.spread, 1.0f32) }
+        run_sum += ac * (1.0f32 - 0.5f32 * sp)
+    }
+    let run = run_sum / total
+    let cover_w = pe_math.f32_min(pe_math.f32_max(setting.cover, 0.0f32) * total / (strands_u32.to_f32() * run), spec_widest)
+    let width = pe_math.f32_max(spec_width, cover_w)
+    let half = width * 0.5f32
+    let steps_per: u64 = 4u64
+    let fine = segments * steps_per
+
+    let out_verts = Vec.new<art.ModelVertex>()
+    let out_indices = Vec.new<u32>()
+    let out_anchors = Vec.new<GroomAnchor>()
+    let summary = GroomSummary.zero()
+    summary.width = width * unit
+    summary.pixels = setting.pixels
+
+    let owed: f32 = 0.5f32
+    let serial: u32 = 0u32
+    let tau = pe_math.PI_F32 * 2.0f32
+    let taper_clamped = pe_math.f32_clamp(setting.taper, 0.01f32, 1.0f32)
+    let clump = pe_math.f32_clamp(setting.clump, 0.0f32, 1.0f32)
+
+    for ii in 0u64..islands.len() {
+        let isl = islands[ii]
+        let (across, long) = widths[ii]
+        owed += strands_u32.to_f32() * across / total
+        let sp = if setting.spread < 0.0f32 { if across > long { 0.65f32 } else { 0.0f32 } } else { pe_math.f32_min(setting.spread, 1.0f32) }
+        let count = std.f32.floor(owed).to_u32()
+        owed -= count.to_f32()
+        if count == 0u32 { continue }
+        let span = isl.hi.sub(isl.lo)
+        let before = summary.strands
+        let locks_raw = pe_math.f32_max(std.f32.round(across / pe_math.f32_max(0.025f32 * long, 1e-12f32)), 1.0f32).to_u32()
+        let locks = mo_min_u32(locks_raw, count)
+        let spacing = span.x / count.to_f32()
+
+        for k in 0u32..count {
+            let id = serial
+            serial += 1u32
+            let home = isl.lo.x + (k.to_f32() + groom_chance(setting.seed, id, 0u32)) * spacing
+            let share = 1.0f32 - sp * (0.4f32 + 0.3f32 * groom_chance(setting.seed, id, 5u32))
+            let root = groom_chance(setting.seed, id, 6u32) * (1.0f32 - share)
+            let group = ((k.to_u64() * locks.to_u64()) / count.to_u64()).to_u32()
+            let lock_u = isl.lo.x + ((group.to_f32() + 0.5f32) / locks.to_f32()) * span.x
+            let phase = groom_chance(setting.seed, id.wrapping_sub(k).wrapping_mul(31u32).wrapping_add(group), 1u32)
+            let own = groom_chance(setting.seed, id, 7u32)
+            let swing = 0.03f32 * clump * long * share / pe_math.f32_max(across, 1e-12f32) * span.x
+
+            // Sample coverage along the strand
+            let cover_vals = Vec.with_capacity<Option<f32>>(fine + 1u64)
+            for j in 0u64..(fine + 1u64) {
+                let t = j.to_f32() / fine.to_f32()
+                let lean = clump * 0.8f32 * t * t
+                let sway = swing * t * (std.f32.sin(tau * (t * 1.3f32 + phase)) + 0.3f32 * std.f32.sin(tau * (t * 2.7f32 + own)))
+                let u = pe_math.f32_clamp(home + (lock_u - home) * lean + sway, isl.lo.x, isl.hi.x)
+                let v = isl.lo.y + span.y * (root + share * t)
+                let at = pe_math.Vec2.new(u, v)
+                if isl.locate(at, vertices) is .Some(_) {
+                    let c = match pigment {
+                        .Some(pig) => pig.sample(at).1
+                        .None => 1.0f32
+                    }
+                    cover_vals.push(.Some(c))
+                } else {
+                    cover_vals.push(.None)
+                }
+            }
+
+            // Longest painted stretch
+            let best_a: u64 = 0u64; let best_b: u64 = 0u64; let best_n: u64 = 0u64
+            let run_active = false
+            let run_a: u64 = 0u64; let run_b: u64 = 0u64; let run_n: u64 = 0u64
+            for j in 0u64..(fine + 2u64) {
+                let painted: Option<bool> = if j <= fine {
+                    match cover_vals[j] { .Some(cv) => .Some(cv >= bare), .None => .None }
+                } else { .None }
+                match painted {
+                    .Some(true) => {
+                        if run_active { run_b = j; run_n += 1u64 }
+                        else { run_active = true; run_a = j; run_b = j; run_n = 1u64 }
+                    }
+                    .Some(false) => {
+                        if run_active && (j - run_b) <= (fine / 4u64) {
+                            // bridge short gap
+                        } else if run_active {
+                            if run_n > best_n { best_a = run_a; best_b = run_b; best_n = run_n }
+                            run_active = false
+                        }
+                    }
+                    .None => {
+                        if run_active {
+                            if run_n > best_n { best_a = run_a; best_b = run_b; best_n = run_n }
+                            run_active = false
+                        }
+                    }
+                }
+            }
+            if best_b < best_a + 2u64 {
+                summary.bare += 1u64
+                continue
+            }
+            let c_sum: f32 = 0.0f32
+            for j in best_a..(best_b + 1u64) {
+                if cover_vals[j] is .Some(cv) { c_sum += cv }
+            }
+            let mean_c = c_sum / (best_b - best_a + 1u64).to_f32()
+            if groom_chance(setting.seed, id, 2u32) > pe_math.f32_clamp(mean_c / 0.3f32, 0.3f32, 1.0f32) {
+                summary.bare += 1u64
+                continue
+            }
+
+            let from_t = best_a.to_f32() / fine.to_f32()
+            let to_t = best_b.to_f32() / fine.to_f32()
+            let lift = width + pe_math.f32_max(spec_depth, 0.0f32) * groom_chance(setting.seed, id, 3u32)
+            let fluff = pe_math.f32_max(spec_depth, 0.0f32) * sp * (0.3f32 + 0.9f32 * groom_chance(setting.seed, id, 8u32))
+            let mark = (1u32 + (groom_hash(setting.seed ^ id.wrapping_mul(0x9e37_79b9u32)) % 255u32)).to_u8()
+            let shade = 1.0f32 + 0.18f32 * (groom_chance(setting.seed, id, 4u32) - 0.5f32)
+
+            let line = Vec.with_capacity<GroomLineSample>(fine + 1u64)
+            for j in 0u64..(fine + 1u64) {
+                let t = from_t + (to_t - from_t) * (j.to_f32() / fine.to_f32())
+                let lean = clump * 0.8f32 * t * t
+                let sway = swing * t * (std.f32.sin(tau * (t * 1.3f32 + phase)) + 0.3f32 * std.f32.sin(tau * (t * 2.7f32 + own)))
+                let u = pe_math.f32_clamp(home + (lock_u - home) * lean + sway, isl.lo.x, isl.hi.x)
+                let v = isl.lo.y + span.y * (root + share * t)
+                let at = pe_math.Vec2.new(u, v)
+                let .Some(anc) = isl.locate(at, vertices) else { break }
+                let (p0, n0) = groom_place(anc, vertices)
+                line.push(GroomLineSample { pos: p0.add(n0.scale(lift + fluff * t * t)), nrm: n0, uv: at, anchor: anc })
+            }
+            if line.len() < 2u64 {
+                summary.bare += 1u64
+                continue
+            }
+
+            // Adaptive subdivision on curved cards
+            let end_i = line.len() - 1u64
+            let keep = Vec.filled<bool>(line.len(), false)
+            let span_a = Vec.new<u64>()
+            let span_b = Vec.new<u64>()
+            let a_i: u64 = 0u64
+            while a_i < end_i {
+                keep[a_i] = true
+                let next_i = if a_i + steps_per < end_i { a_i + steps_per } else { end_i }
+                span_a.push(a_i); span_b.push(next_i)
+                a_i += steps_per
+            }
+            keep[end_i] = true
+            while !span_a.is_empty() {
+                let sa = span_a.pop() ?? 0u64
+                let sb = span_b.pop() ?? 0u64
+                let pa = line[sa].pos
+                let pb = line[sb].pos
+                let best_j: u64 = 0u64
+                let best_d: f32 = -1.0f32
+                let jj = sa + 1u64
+                while jj < sb {
+                    let straight = pa.add(pb.sub(pa).scale((jj - sa).to_f32() / (sb - sa).to_f32()))
+                    let d = line[jj].pos.sub(straight).dot(line[jj].nrm)
+                    if d > best_d { best_d = d; best_j = jj }
+                    jj += 1u64
+                }
+                if best_d > spec_sag && best_j > sa && best_j < sb {
+                    keep[best_j] = true
+                    span_a.push(sa); span_b.push(best_j)
+                    span_a.push(best_j); span_b.push(sb)
+                }
+            }
+            let kept = Vec.new<u64>()
+            for j in 0u64..(end_i + 1u64) { if keep[j] { kept.push(j) } }
+            let sinks = Vec.with_capacity<f32>(kept.len() - 1u64)
+            for ki in 0u64..(kept.len() - 1u64) {
+                sinks.push(groom_sink_span(line.view_of(), kept[ki], kept[ki + 1u64], spec_sag))
+            }
+            let pts_pos = Vec.with_capacity<pe_math.Vec3>(kept.len())
+            for ki in 0u64..kept.len() {
+                let idx_l = kept[ki]
+                let s_prev = if ki > 0u64 { sinks[ki - 1u64] } else { sinks[0u64] }
+                let s_next = if ki < sinks.len() { sinks[ki] } else { sinks[sinks.len() - 1u64] }
+                let rise = pe_math.f32_max(s_prev, s_next)
+                pts_pos.push(line[idx_l].pos.add(line[idx_l].nrm.scale(rise)))
+            }
+
+            let first_v = out_verts.len().to_u32()
+            let last_pt = kept.len() - 1u64
+            for j in 0u64..kept.len() {
+                let step_i = kept[j]
+                let p = pts_pos[j]
+                let prev_j = if j > 0u64 { j - 1u64 } else { 0u64 }
+                let next_j = if j < last_pt { j + 1u64 } else { last_pt }
+                let along_v = pts_pos[next_j].sub(pts_pos[prev_j])
+                if j > 0u64 { summary.length += p.sub(pts_pos[j - 1u64]).length() * unit }
+                let place_t = step_i.to_f32() / end_i.to_f32()
+                let x_t = pe_math.f32_clamp((place_t - (1.0f32 - taper_clamped)) / taper_clamped, 0.0f32, 1.0f32)
+                let narrow = 1.0f32 - 0.85f32 * x_t * x_t * (3.0f32 - 2.0f32 * x_t)
+
+                let sample = line[step_i]
+                let base_v = art.ModelVertex.new(p, sample.nrm, pe_math.Vec2.zero())
+                base_v.normal[3u64] = art_cook.flow_encode(base_v.normal, along_v)
+                let stored_n = pe_math.Vec3.new(base_v.normal[0u64].to_f32(), base_v.normal[1u64].to_f32(), base_v.normal[2u64].to_f32())
+                let sn_len = stored_n.length()
+                let sn = if sn_len > 1e-6f32 { stored_n.scale(1.0f32 / sn_len) } else { pe_math.Vec3.unit_y() }
+                let flow_d = match art_cook.flow_decode(base_v.normal) { .Some(fd) => fd, .None => along_v }
+                let side_raw = sn.cross(flow_d)
+                let slen = side_raw.length()
+                let side = if slen > 1e-6f32 { side_raw.scale(1.0f32 / slen) } else { pe_math.Vec3.unit_x() }
+                let (j4, w4) = groom_bind(sample.anchor, vertices)
+                base_v.joints = j4
+                base_v.weights = w4
+                let tint: [f32; 3] = match pigment {
+                    .Some(pig) => {
+                        let (rgb, _) = pig.sample(sample.uv)
+                        [groom_srgb_to_linear(rgb[0u64]), groom_srgb_to_linear(rgb[1u64]), groom_srgb_to_linear(rgb[2u64])]
+                    }
+                    .None => [1.0f32; 3]
+                }
+                for c in 0u64..3u64 {
+                    base_v.color[c] = pe_math.f32_clamp(std.f32.round(std.f32.sqrt(pe_math.f32_clamp(tint[c] * shade, 0.0f32, 1.0f32)) * 255.0f32), 0.0f32, 255.0f32).to_u8()
+                }
+                base_v.color[3u64] = mark
+
+                let signs: [f32; 2] = [-1.0f32, 1.0f32]
+                for si in 0u64..2u64 {
+                    let sgn = signs[si]
+                    let v = base_v
+                    let offset = sgn * half * narrow
+                    let pos_s = p.add(side.scale(offset))
+                    v.pos = [pos_s.x, pos_s.y, pos_s.z]
+                    v.uv = [offset, place_t]
+                    out_verts.push(v)
+                    out_anchors.push(sample.anchor)
+                }
+            }
+            for j in 0u64..last_pt {
+                let a = first_v + 2u32 * j.to_u32()
+                out_indices.push(a); out_indices.push(a + 2u32); out_indices.push(a + 1u32)
+                out_indices.push(a + 1u32); out_indices.push(a + 2u32); out_indices.push(a + 3u32)
+            }
+            summary.strands += 1u64
+        }
+        if summary.strands > before { summary.cards += 1u64 }
+    }
+
+    if summary.strands == 0u64 || out_verts.is_empty() || out_indices.is_empty() {
+        return .None
+    }
+    summary.vertices = out_verts.len()
+    summary.triangles = out_indices.len() / 3u64
+
+    // Strands carry colour directly in vertex colour & need no texture/cutout (`strands.rs:170-185`).
+    let mat = art.Finish {
+        color: [card_material.color[0u64], card_material.color[1u64], card_material.color[2u64], 1.0f32]
+        roughness: card_material.roughness
+        metallic: card_material.metallic
+        shading: card_material.shading
+        glow: card_material.glow
+        texture: .None
+        emissive_map: .None
+        relief_map: .None
+        height: 0.0f32
+        layer_map: .None
+        layer_edge: [0.0f32; 2]
+        stretched_map: .None
+        compressed_map: .None
+        emissive_average: .None
+        cutoff: 0.0f32
+        blend: false
+        repeat: card_material.repeat
+        average: card_material.average
+        wind: card_material.wind
+        wetness: card_material.wetness
+        load_early: card_material.load_early
+        material_ref: match card_material.material_ref { .Some(r) => .Some(r.clone()), .None => .None }
+        vertex_layers: card_material.vertex_layers
+    }
+
+    let stub_vertex = out_verts[0u64]
+    let stub_anchor = out_anchors[0u64]
+    .Some(GrownStrandsResult {
+        vertices: move out_verts
+        indices: move out_indices
+        anchors: move out_anchors
+        stub_vertex
+        stub_anchor
+        material: move mat
+        summary
+    })
+}
+
+// ============================================================================
+// 6. Model Report Detail & Virtual Texture Summary (`origin/main:maps.rs:154-184`)
+// ============================================================================
+
+/// Populates `textureDetail` and `virtualTexture` sections of a model import report
+/// from `mf.maps` (1:1 port of `origin/main:plugins/importers/src/model/maps.rs::report_detail`).
+pub fn mo_maps_detail_report(maps: [Vec<u8>]) -> (Option<std.json.Value>, Option<std.json.Value>) {
+    let detail_layers = Vec.new<std.json.Value>()
+    let tiled_layers = Vec.new<std.json.Value>()
+    let detail_gpu_bytes: u64 = 0u64
+
+    for idx in 0u64..maps.len() {
+        let raw = maps[idx].view_of()
+        let tiles = art.parse_material_stream(raw) catch { _ => continue }
+        if tiles.is_empty() { continue }
+        let flags0 = tiles[0u64].flags
+        let pages = art.stream_virtual_pages(raw) catch { _ => Vec.new<art.VirtualPage>() }
+        let v_edge = art.check_virtual_pages(pages.view_of(), flags0) catch { _ => .None }
+        if v_edge is .Some(ve) {
+            let encoded: u64 = 0u64
+            for pi in 0u64..pages.len() { encoded += pages[pi].packet_end - pages[pi].packet_start }
+            let dl = std.json.object()
+            dl.push("layer", j_u64(idx))
+            dl.push("edge", j_u64(ve.to_u64()))
+            dl.push("virtual", j_bool(true))
+            dl.push("bytes", j_u64(encoded))
+            dl.push("gpuBytes", j_u64(0u64))
+            dl.push("pages", j_u64(pages.len()))
+            dl.push("tiles", j_u64(art.vt_total_tiles(ve).to_u64()))
+            detail_layers.push(dl.finish())
+
+            let tl = std.json.object()
+            tl.push("layer", j_u64(idx))
+            tl.push("edge", j_u64(ve.to_u64()))
+            tl.push("pages", j_u64(pages.len()))
+            tl.push("bytes", j_u64(encoded))
+            tiled_layers.push(tl.finish())
+        }
+        let d_edge = art.check_detail_stack(tiles.view_of()) catch { _ => .None }
+        if d_edge is .Some(de) {
+            let last = tiles[tiles.len() - 1u64]
+            let storage = art.detail_paired_bytes(de)
+            let dl = std.json.object()
+            dl.push("layer", j_u64(idx))
+            dl.push("edge", j_u64(de.to_u64()))
+            dl.push("bytes", j_u64(last.packet_end - last.packet_start))
+            dl.push("gpuBytes", j_u64(storage))
+            detail_layers.push(dl.finish())
+            detail_gpu_bytes += storage
+        }
+    }
+
+    let detail_v: Option<std.json.Value> = if !detail_layers.is_empty() {
+        let o = std.json.object()
+        o.push("layers", j_list(move detail_layers))
+        o.push("gpuBytes", j_u64(detail_gpu_bytes))
+        .Some(o.finish())
+    } else {
+        .None
+    }
+    let virtual_v: Option<std.json.Value> = if !tiled_layers.is_empty() {
+        let o = std.json.object()
+        o.push("layers", j_list(move tiled_layers))
+        o.push("tile", j_u64(art.VT_TILE.to_u64()))
+        o.push("border", j_u64(art.VT_BORDER.to_u64()))
+        .Some(o.finish())
+    } else {
+        .None
+    }
+    (detail_v, virtual_v)
+}

@@ -1,0 +1,613 @@
+/// Serves pages of a model's nodes, clips and sampled poses.
+namespace pe_importers
+
+// ============================================================================
+// 4c. `models.inspect` / `models.pose` — Exact 1:1 Port of `origin/main:inspect.rs`
+// ============================================================================
+
+priv const MODEL_POSE_PAGE_BYTES: u64 = 65536u64
+
+priv fn mo_page_query_hash(revision: str, op: str, digest: str, args: std.json.Value) -> str {
+    let q = std.json.object()
+    if args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "cursor" || k == "limit" || k == "session" || k == "revision" || k == "op" { continue }
+            q.push(k.clone(), values[i].clone())
+        }
+    }
+    let q_canon = encode_json_val(q.finish())
+    let h = pe_codec.Blake3Hasher.new()
+    mo_hash_str_lp(mut h, "models.inspect.cursor")
+    mo_hash_str_lp(mut h, revision)
+    mo_hash_str_lp(mut h, op)
+    mo_hash_str_lp(mut h, digest)
+    mo_hash_str_lp(mut h, q_canon)
+    h.finish_hex()
+}
+
+priv fn mo_unique_u32(indices: [u32]) -> Vec<u32> {
+    let ids = Vec.with_capacity<u32>(indices.len())
+    for i in 0u64..indices.len() { ids.push(indices[i]) }
+    ids.sort()
+    let out = Vec.with_capacity<u32>(ids.len())
+    for i in 0u64..ids.len() {
+        if i == 0u64 || ids[i] != ids[i - 1u64] { out.push(ids[i]) }
+    }
+    out
+}
+
+/// Shared by inspection, posed mesh reads and modular character previews.
+/// Keep the selected time and effective clip aligned with the controlled pose.
+struct MoSample {
+    requested: Option<str>
+    clip: Option<str>
+    seconds: f32
+    decision: Option<LocoSelection>
+    locomotion: bool
+    pose: ControlledPose
+}
+
+fn mo_sample(mf: art.ModelFile,asset_settings: std.json.Value,args: std.json.Value) -> MoSample fails { pe_plugin.PluginError } {
+    let clip_opt = mo_json_opt_str(args, "clip")?
+    let seconds = mo_json_f32(args, "seconds", 0.0f32)
+    if !std.f32.is_finite(seconds) || std.f32.abs(seconds) > 1.0e6f32 {
+        fail pe_plugin.refused("invalid_request", "invalid pose time", "{}")
+    }
+    let looping = mo_json_bool(args, "looping", false)
+
+    let model = mf.model
+    let rig = model.rig
+    let xf = mo_correction(model)
+
+    let clip_idx: Option<u64> = match clip_opt {
+        .Some(cname) => {
+            if cname.is_empty() {
+                .None
+            } else {
+                match rig.clip(cname) {
+                    .Some(ci) => .Some(ci)
+                    .None => fail pe_plugin.refused("invalid_request", "unknown clip ${cname}", "{}")
+                }
+            }
+        }
+        .None => .None
+    }
+
+    let anim_opt: Option<PoseAnimationInput> = match args.get_view("animation") {
+        .Some(av) if !av.is_null() => .Some(PoseAnimationInput.parse_json(av.to_owned())?)
+        _ => .None
+    }
+
+    let eff_clip = clip_opt.clone()
+    let eff_seconds = seconds
+    let loco_decision: Option<LocoSelection> = .None
+    if anim_opt.take() is .Some(a) {
+        if a.locomotion.take() is .Some(gait) {
+            let motion = loco_tracks_from_settings(asset_settings)?
+            let db = MotionIndex.new(motion)?
+            let floor = mo_json_f32(args, "floor", 0.0f32)
+            let updated_gait = gait.clone_runtime()
+            let (p_clip, p_sec, p_rate) = db.preview(mut updated_gait, eff_clip.clone(), eff_seconds, a.rate, pe_math.Mat4.identity(), 1.0f32, floor)?
+            eff_clip = p_clip.clone()
+            eff_seconds = p_sec
+            a.rate = p_rate
+            clip_idx = match eff_clip {
+                .Some(cs) => rig.clip(cs)
+                .None => .None
+            }
+            if clip_idx is .None {
+                fail pe_plugin.refused("invalid_request", "motion index does not match the model", "{}")
+            }
+            loco_decision = match updated_gait.decision {
+                .Some(d) => .Some(d.clone_sel())
+                .None => .None
+            }
+            a.locomotion = .Some(move updated_gait)
+        }
+        anim_opt = .Some(move a)
+    }
+    let has_loco = match anim_opt {
+        .Some(a) => a.locomotion is .Some(_)
+        .None => false
+    }
+
+    let tracks = world.RigTracks {
+        exact: mf.stream.keys.clone()
+        packed: mf.stream.packed.clone()
+    }
+    let pose = eval_controlled_pose(rig, tracks, clip_idx, eff_seconds, looping, xf, anim_opt)
+
+    MoSample { requested: move clip_opt,clip: move eff_clip,seconds: eff_seconds,
+        decision: move loco_decision,locomotion: has_loco,pose: move pose }
+}
+
+/// Exact 1:1 port of `origin/main:plugins/importers/src/model/prep/inspect.rs::inspect`
+/// supporting `pieces`, `nodes`, `bones`, `morphs`, `clips`, `motion`, `triangles`, `vertices`, `weights`, `materials`
+/// with cursor pagination (`limit` 1..=250, 64 KiB page budget, `cursor_expired` enforcement),
+/// plus full controlled pose evaluation (`layers`, `look`, `ik`, `morphs`, `locomotion` + `floor` planting & sole surfaces).
+pub fn query_model_inspect_pose_json(
+    revision: str,
+    op: str,
+    asset_id: str,
+    digest: str,
+    asset_settings: std.json.Value,
+    mf: art.ModelFile,
+    args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    let default_table = if op == "models.pose" { "nodes" } else { "pieces" }
+    let table = mo_json_opt_str(args, "table")? ?? default_table
+    let lod = mo_json_opt_str(args, "lod")? ?? "fine"
+    if lod != "fine" && lod != "coarse" {
+        fail pe_plugin.refused("invalid_request", "lod must be coarse or fine", "{}")
+    }
+    let fine = lod == "fine"
+    let detail = fine && (mf.model.detail is .Some(_))
+    let piece_i = mo_json_opt_i64(args, "piece")? ?? 0i64
+    let model = mf.model
+    let rig = model.rig
+    let xf = mo_correction(model)
+    let sample = mo_sample(mf,asset_settings,args)?
+    let clip_opt = move sample.requested
+    let eff_clip = move sample.clip
+    let eff_seconds = sample.seconds
+    let loco_decision = move sample.decision
+    let has_loco = sample.locomotion
+    let pose = move sample.pose
+
+    // Evaluate deformed vertex bounds on requested LOD
+    let have_pt = false
+    let bounds_min = [0.0f32; 3]
+    let bounds_max = [0.0f32; 3]
+    let st_vlen = if detail { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
+    for pi in 0u64..model.pieces.len() {
+        let p = model.pieces[pi]
+        let (first, count) = mo_piece_range(model, detail, pi)
+        let seen = Vec.filled<bool>(st_vlen, false)
+        for ii in first..(first + count) {
+            let vi_u32 = if detail { mf.detail.indices[ii] } else { mf.stream.indices[ii] }
+            let vi = vi_u32.to_u64()
+            if seen[vi] { continue }
+            seen[vi] = true
+            let (local_p, _) = if detail {
+                pe_piece_deformed(p, rig, mf.detail, true, vi_u32, pose)
+            } else {
+                pe_piece_deformed(p, rig, mf.stream, false, vi_u32, pose)
+            }
+            let vert = if detail { mf.detail.vertices[vi] } else { mf.stream.vertices[vi] }
+            let wp = pe_model_point(xf, p, pose, vert, local_p).to_array()
+            if !have_pt {
+                bounds_min = wp; bounds_max = wp; have_pt = true
+            } else {
+                for c in 0u64..3u64 {
+                    if wp[c] < bounds_min[c] { bounds_min[c] = wp[c] }
+                    if wp[c] > bounds_max[c] { bounds_max[c] = wp[c] }
+                }
+            }
+        }
+    }
+
+    let bind = mo_page_query_hash(revision, op, digest, args)
+    let cursor_opt = mo_json_opt_str(args, "cursor")?
+    let start = mo_parse_cursor(cursor_opt, bind, "Model revision or sample changed", "invalid cursor")?
+    let raw_limit = mo_json_opt_i64(args, "limit")? ?? 25i64
+    let limit: u64 = if raw_limit < 1i64 { 1u64 } else if raw_limit > 250i64 { 250u64 } else { raw_limit.to_u64() }
+
+    let total: u64 = 0u64
+    let row_count: u64 = 0u64
+    let rows_json_str = ""
+    let uv_summary: Option<std.json.Value> = .None
+
+    if table == "motion" {
+        let (m_rows, m_total, m_cnt) = query_motion_table_rows(asset_settings, clip_opt.clone(), start, limit)?
+        rows_json_str = move m_rows
+        total = m_total
+        row_count = m_cnt
+    } else {
+        let rows_buf = MoJson.values(1024u64)
+        rows_buf.byte(91u8) // '['
+        let page_bytes: u64 = 0u64
+
+        let push_pose_row = |item_str: str| -> bool {
+            let len = item_str.len()
+            if row_count > 0u64 && page_bytes + len > MODEL_POSE_PAGE_BYTES {
+                return false
+            }
+            if row_count > 0u64 { rows_buf.byte(44u8) }
+            rows_buf.raw(item_str)
+            page_bytes += len
+            row_count += 1u64
+            true
+        }
+
+        if table == "nodes" || table == "joints" {
+            total = rig.nodes.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let n = rig.nodes[i]
+                let world_m = xf.mul_mat4(pose.nodes[i])
+                let rj = MoJson.values(384u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"name\":"); rj.str_val(n.name)
+                rj.raw(",\"key\":"); rj.str_val("#${i}")
+                rj.raw(",\"parent\":"); rj.opt_u64_val(n.parent)
+                rj.raw(",\"rest\":{\"translation\":"); rj.f32_slice(n.rest.translation)
+                rj.raw(",\"rotation\":"); rj.f32_slice(n.rest.rotation)
+                rj.raw(",\"scale\":"); rj.f32_slice(n.rest.scale)
+                rj.raw("},\"matrix\":"); rj.f32_slice(world_m.to_cols_array())
+                rj.raw(",\"position\":"); rj.f32_slice(world_m.w_axis.truncate().to_array())
+                rj.raw(",\"matrixOnly\":"); rj.bool_val(n.matrix is .Some(_))
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "morphs" {
+            let lookup_node = Vec.new<u64>()
+            let lookup_row = Vec.new<u64>()
+            let lookup_t = Vec.new<u64>()
+            for ri in 0u64..rig.morphs.len() {
+                let mr = rig.morphs[ri]
+                for ti in 0u64..mr.targets.len() {
+                    lookup_node.push(mr.node)
+                    lookup_row.push(ri)
+                    lookup_t.push(ti)
+                }
+            }
+            total = lookup_node.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let node = lookup_node[i]
+                let ri = lookup_row[i]
+                let ti = lookup_t[i]
+                let target = rig.morphs[ri].targets[ti]
+                let w = if ri < pose.weights.len() && ti < pose.weights[ri].len() { pose.weights[ri][ti] } else { target.weight }
+                let nname = if node < rig.nodes.len() { rig.nodes[node].name } else { "#${node}" }
+                let rj = MoJson.values(192u64)
+                rj.raw("{\"node\":"); rj.u64_val(node)
+                rj.raw(",\"name\":"); rj.str_val(nname)
+                rj.raw(",\"index\":"); rj.u64_val(ti)
+                rj.raw(",\"target\":"); rj.str_val(target.name)
+                rj.raw(",\"rest\":"); rj.f32_val(target.weight)
+                rj.raw(",\"weight\":"); rj.f32_val(w)
+                rj.raw(",\"key\":"); rj.str_val("#${ti}")
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "bones" {
+            total = mo_rig_joint_count(rig)
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let inf_verts = Vec.filled<u64>(total, 0u64)
+            let inf_wsum = Vec.filled<f32>(total, 0.0f32)
+            for pi in 0u64..model.pieces.len() {
+                let p = model.pieces[pi]
+                let .Some(si) = p.skin else { continue }
+                let sk_base = pose.starts[si]
+                let sk_len = rig.skins[si].joints.len()
+                let (r_first, r_count) = mo_piece_range(model, detail, pi)
+                let slice = if detail {
+                    mf.detail.indices.view_of()[r_first..(r_first + r_count)]
+                } else {
+                    mf.stream.indices.view_of()[r_first..(r_first + r_count)]
+                }
+                let uids = mo_unique_u32(slice)
+                for ui in 0u64..uids.len() {
+                    let v = if detail { mf.detail.vertices[uids[ui].to_u64()] } else { mf.stream.vertices[uids[ui].to_u64()] }
+                    for k in 0u64..4u64 {
+                        let w = v.weights[k]
+                        if w == 0u8 { continue }
+                        let ji = v.joints[k].to_u64()
+                        if ji < sk_len {
+                            let g = sk_base + ji
+                            inf_verts[g] += 1u64
+                            inf_wsum[g] += w.to_f32() / 255.0f32
+                        }
+                    }
+                }
+            }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let skin = mo_joint_skin_index(pose.starts.view_of(), i)
+                let joint = i - pose.starts[skin]
+                let s = rig.skins[skin]
+                let node = s.joints[joint]
+                let matrix = xf.mul_mat4(pose.nodes[node])
+                let rj = MoJson.values(512u64)
+                rj.raw("{\"skin\":"); rj.u64_val(skin)
+                rj.raw(",\"joint\":"); rj.u64_val(joint)
+                rj.raw(",\"node\":"); rj.u64_val(node)
+                rj.raw(",\"name\":"); rj.str_val(rig.nodes[node].name)
+                rj.raw(",\"parent\":"); rj.opt_u64_val(rig.nodes[node].parent)
+                rj.raw(",\"position\":"); rj.f32_slice(matrix.w_axis.truncate().to_array())
+                rj.raw(",\"matrix\":"); rj.f32_slice(matrix.to_cols_array())
+                rj.raw(",\"inverseBind\":"); rj.f32_slice(s.inverse[joint].to_cols_array())
+                rj.raw(",\"influencedVertices\":"); rj.u64_val(inf_verts[i])
+                rj.raw(",\"weightSum\":"); rj.f32_val(inf_wsum[i])
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "clips" {
+            total = rig.clips.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            let motion_obj_opt = asset_settings.get_view("motion")
+            for i in start..stop {
+                let cl = rig.clips[i]
+                let markers_json = "[]"
+                let root_samples: u64 = 0u64
+                if motion_obj_opt is .Some(mv) {
+                    if mv.get_view(cl.name) is .Some(tv) {
+                        if tv.get_view("markers") is .Some(mkv) && !mkv.is_null() {
+                            markers_json = encode_json_val(mkv.to_owned())
+                        }
+                        if tv.get_view("root") is .Some(.List { items }) {
+                            root_samples = items.len()
+                        }
+                    }
+                }
+                let rj = MoJson.values(192u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"name\":"); rj.str_val(cl.name)
+                rj.raw(",\"seconds\":"); rj.f32_val(cl.length)
+                rj.raw(",\"channels\":"); rj.u64_val(cl.channels.len())
+                rj.raw(",\"markers\":"); rj.raw(markers_json)
+                rj.raw(",\"rootSamples\":"); rj.u64_val(root_samples)
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "pieces" {
+            total = model.pieces.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            let has_det = model.detail is .Some(_)
+            for i in start..stop {
+                let p = model.pieces[i]
+                let (_hf, hc) = mo_piece_range(model, has_det, i)
+                let rj = MoJson.values(256u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"node\":"); rj.opt_u64_val(p.node)
+                rj.raw(",\"skin\":"); rj.opt_u64_val(p.skin)
+                rj.raw(",\"min\":"); rj.f32_slice(p.min)
+                rj.raw(",\"max\":"); rj.f32_slice(p.max)
+                rj.raw(",\"coarseTriangles\":"); rj.u64_val(p.count.to_u64() / 3u64)
+                rj.raw(",\"triangles\":"); rj.u64_val(hc / 3u64)
+                rj.raw(",\"material\":"); rj.finish_obj(p.material)
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "vertices" || table == "weights" {
+            if piece_i < 0i64 || piece_i.to_u64() >= model.pieces.len() {
+                fail pe_plugin.refused("invalid_request", "piece out of range", "{}")
+            }
+            let part_idx = piece_i.to_u64()
+            let piece = model.pieces[part_idx]
+            let (r_first, r_count) = mo_piece_range(model, detail, part_idx)
+            let slice = if detail {
+                mf.detail.indices.view_of()[r_first..(r_first + r_count)]
+            } else {
+                mf.stream.indices.view_of()[r_first..(r_first + r_count)]
+            }
+            let ids = mo_unique_u32(slice)
+            total = ids.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let vid = ids[i]
+                let v = if detail { mf.detail.vertices[vid.to_u64()] } else { mf.stream.vertices[vid.to_u64()] }
+                let (point, normal) = if detail {
+                    pe_piece_deformed(piece, rig, mf.detail, true, vid, pose)
+                } else {
+                    pe_piece_deformed(piece, rig, mf.stream, false, vid, pose)
+                }
+                let world_p = pe_model_point(xf, piece, pose, v, point)
+                let rj = MoJson.values(256u64)
+                rj.raw("{\"index\":"); rj.u64_val(vid.to_u64())
+                rj.raw(",\"piece\":"); rj.u64_val(part_idx)
+                rj.raw(",\"uv\":"); rj.f32_slice(v.uv)
+                rj.raw(",\"bind\":"); rj.f32_slice(v.pos)
+                rj.raw(",\"localNormal\":"); rj.f32_slice(normal.to_array())
+                rj.raw(",\"position\":"); rj.f32_slice(world_p.to_array())
+                rj.raw(",\"influences\":[")
+                if piece.skin is .Some(si) {
+                    let first_inf = true
+                    for k in 0u64..4u64 {
+                        let w = v.weights[k]
+                        if w == 0u8 { continue }
+                        let j_local = v.joints[k].to_u64()
+                        let node_k = rig.skins[si].joints[j_local]
+                        if !first_inf { rj.byte(44u8) }
+                        first_inf = false
+                        rj.raw("{\"joint\":"); rj.u64_val(j_local)
+                        rj.raw(",\"node\":"); rj.u64_val(node_k)
+                        rj.raw(",\"name\":"); rj.str_val(rig.nodes[node_k].name)
+                        rj.raw(",\"weight\":"); rj.f32_val(w.to_f32() / 255.0f32)
+                        rj.byte(125u8)
+                    }
+                }
+                rj.raw("]}")
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "triangles" {
+            if piece_i < 0i64 || piece_i.to_u64() >= model.pieces.len() {
+                fail pe_plugin.refused("invalid_request", "piece out of range", "{}")
+            }
+            let part_idx = piece_i.to_u64()
+            let piece = model.pieces[part_idx]
+            let (r_first, r_count) = mo_piece_range(model, detail, part_idx)
+            let slice = if detail {
+                mf.detail.indices.view_of()[r_first..(r_first + r_count)]
+            } else {
+                mf.stream.indices.view_of()[r_first..(r_first + r_count)]
+            }
+            total = r_count / 3u64
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let id0 = slice[i * 3u64]; let id1 = slice[i * 3u64 + 1u64]; let id2 = slice[i * 3u64 + 2u64]
+                let v0 = if detail { mf.detail.vertices[id0.to_u64()] } else { mf.stream.vertices[id0.to_u64()] }
+                let v1 = if detail { mf.detail.vertices[id1.to_u64()] } else { mf.stream.vertices[id1.to_u64()] }
+                let v2 = if detail { mf.detail.vertices[id2.to_u64()] } else { mf.stream.vertices[id2.to_u64()] }
+                let p0 = pe_model_point(xf, piece, pose, v0, (if detail { pe_piece_deformed(piece, rig, mf.detail, true, id0, pose) } else { pe_piece_deformed(piece, rig, mf.stream, false, id0, pose) }).0)
+                let p1 = pe_model_point(xf, piece, pose, v1, (if detail { pe_piece_deformed(piece, rig, mf.detail, true, id1, pose) } else { pe_piece_deformed(piece, rig, mf.stream, false, id1, pose) }).0)
+                let p2 = pe_model_point(xf, piece, pose, v2, (if detail { pe_piece_deformed(piece, rig, mf.detail, true, id2, pose) } else { pe_piece_deformed(piece, rig, mf.stream, false, id2, pose) }).0)
+                let nrm = p1.sub(p0).cross(p2.sub(p0))
+                let area = nrm.length() * 0.5f32
+                let unit_n = nrm.normalize_or_zero()
+                let rj = MoJson.values(256u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"piece\":"); rj.u64_val(part_idx)
+                rj.raw(",\"vertices\":"); rj.u32_3([id0, id1, id2])
+                rj.raw(",\"uv\":["); rj.f32_slice(v0.uv); rj.byte(44u8); rj.f32_slice(v1.uv); rj.byte(44u8); rj.f32_slice(v2.uv)
+                rj.raw("],\"positions\":["); rj.f32_slice(p0.to_array()); rj.byte(44u8); rj.f32_slice(p1.to_array()); rj.byte(44u8); rj.f32_slice(p2.to_array())
+                rj.raw("],\"area\":"); rj.f32_val(area)
+                rj.raw(",\"normal\":"); rj.f32_slice(unit_n.to_array())
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "uv" || table == "charts" || table == "seams" || table == "overlaps" {
+            let analysis = UvAnalysis.read(mf, fine)?
+            total = analysis.len(table)
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = lod_cap(start + limit, total)
+            for i in start..stop {
+                if !push_pose_row(encode_json_val(analysis.row(table, i))) { break }
+            }
+            uv_summary = .Some(move analysis.summary)
+        } else if table == "materials" {
+            total = mf.maps.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let rj = MoJson.values(128u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"digest\":"); rj.str_val(pe_codec.digest(mf.maps[i].view_of()))
+                rj.raw(",\"variants\":[")
+                if (try art.parse_material_stream(mf.maps[i].view_of())) is .Ok(spans) {
+                    for k in 0u64..spans.len() {
+                        if k > 0u64 { rj.byte(44u8) }
+                        let span = spans[k]
+                        rj.raw("{\"edge\":"); rj.u64_val(span.edge.to_u64())
+                        rj.raw(",\"bytes\":"); rj.u64_val(span.packet_end - span.packet_start)
+                        rj.raw(",\"flags\":"); rj.u64_val(span.flags.to_u64())
+                        rj.byte(125u8)
+                    }
+                }
+                rj.raw("]}")
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else {
+            fail pe_plugin.refused("invalid_request", "choose pieces, nodes, bones, clips, motion, triangles, vertices, weights, morphs, materials, uv, charts, seams or overlaps", "{}")
+        }
+        rows_buf.byte(93u8) // ']'
+        rows_json_str = rows_buf.into_str()
+    }
+
+    let end = start + row_count
+    let truncated = end < total
+    let coarse_tris = mf.stream.indices.len() / 3u64
+    let fine_tris = finest_triangles(mf)
+    let max_tris = if fine_tris > coarse_tris { fine_tris } else { coarse_tris }
+    let sz: [f32; 3] = [
+        bounds_max[0u64] - bounds_min[0u64],
+        bounds_max[1u64] - bounds_min[1u64],
+        bounds_max[2u64] - bounds_min[2u64],
+    ]
+    let lod_used = if detail { "fine" } else { "coarse" }
+
+    let report_v_opt = asset_settings.get_view("report")
+    let out = MoJson.values(rows_json_str.len() + 1024u64)
+    out.raw("{\"asset\":"); out.str_val(asset_id)
+    out.raw(",\"revision\":"); out.str_val(revision)
+    out.raw(",\"digest\":"); out.str_val(digest)
+    out.raw(",\"table\":"); out.str_val(table)
+    out.raw(",\"lod\":"); out.str_val(lod)
+    out.raw(",\"source\":"); out.str_val(bind)
+    if uv_summary is .Some(summary) { out.raw(",\"uv\":"); out.raw(encode_json_val(summary)) }
+    if report_v_opt is .Some(rv) && rv.get_view("preparation") is .Some(pv) && !pv.is_null() {
+        out.raw(",\"preparation\":"); out.raw(encode_json_val(pv.to_owned()))
+    }
+    out.raw(",\"summary\":{\"pieces\":"); out.u64_val(model.pieces.len())
+    out.raw(",\"clips\":"); out.u64_val(rig.clips.len())
+    out.raw(",\"nodes\":"); out.u64_val(rig.nodes.len())
+    out.raw(",\"skins\":"); out.u64_val(rig.skins.len())
+    out.raw(",\"joints\":"); out.u64_val(mo_rig_joint_count(rig))
+    out.raw(",\"maps\":"); out.u64_val(mf.maps.len())
+    out.raw(",\"triangles\":"); out.u64_val(max_tris)
+    out.raw(",\"coarseTriangles\":"); out.u64_val(coarse_tris)
+    out.raw(",\"min\":"); out.f32_slice(bounds_min)
+    out.raw(",\"max\":"); out.f32_slice(bounds_max)
+    out.raw(",\"size\":"); out.f32_slice(sz)
+    out.raw(",\"metres\":true,\"clip\":")
+    match eff_clip { .Some(c) => out.str_val(c), .None => out.raw("null") }
+    out.raw(",\"seconds\":"); out.f32_val(eff_seconds)
+    out.raw(",\"layers\":"); out.u64_val(pose.stats.layers)
+    out.raw(",\"look\":"); out.u64_val(pose.stats.look)
+    out.raw(",\"ik\":"); out.u64_val(pose.stats.ik)
+    out.raw(",\"morphTargets\":"); out.u64_val(mo_rig_morph_count(rig))
+    out.raw(",\"morphControls\":"); out.u64_val(pose.stats.morphs)
+    out.raw(",\"missingClips\":"); out.u64_val(pose.stats.missing_clips)
+    out.raw(",\"unresolvedTargets\":"); out.u64_val(pose.stats.unresolved)
+    if !model.steps.is_empty() {
+        out.raw(",\"levels\":[")
+        for i in 0u64..model.steps.len() {
+            if i > 0u64 { out.byte(44u8) }
+            let row = model.steps[i]
+            let count = 0u64
+            for range in row.ranges { count += range[1u64].to_u64() / 3u64 }
+            out.raw("{\"below\":"); out.f32_val(row.below)
+            out.raw(",\"triangles\":"); out.u64_val(count)
+            out.byte(125u8)
+        }
+        out.byte(93u8)
+    }
+    if report_v_opt is .Some(rv) && rv.get_view("vertexColors") is .Some(vc) && !vc.is_null() {
+        out.raw(",\"vertexColors\":"); out.raw(encode_json_val(vc.to_owned()))
+    }
+    let _ = lod_used
+    if has_loco {
+        out.raw(",\"locomotion\":{\"decision\":")
+        match loco_decision {
+            .Some(d) => loco_write_selection_json(mut out, d, .None)
+            .None => out.raw("null")
+        }
+        out.raw(",\"pelvisDrop\":"); out.f32_val(pose.stats.pelvis_drop)
+        out.raw(",\"plants\":"); out.u64_val(pose.stats.plants)
+        out.raw(",\"contacts\":[")
+        for fi in 0u64..pose.footprints.len() {
+            if fi > 0u64 { out.byte(44u8) }
+            pe_write_footprint_json(mut out, pose.footprints[fi])
+        }
+        out.raw("],\"surfaces\":[")
+        let first_s = true
+        for fi in 0u64..pose.footprints.len() {
+            if measure_sole_surface(mf, fine, xf, pose, pose.footprints[fi]) is .Some(sr) {
+                if !first_s { out.byte(44u8) }
+                first_s = false
+                pe_write_sole_surface_json(mut out, sr)
+            }
+        }
+        out.raw("]}")
+    }
+    out.raw("},\"rows\":"); out.raw(rows_json_str)
+    out.raw(",\"total\":"); out.u64_val(total)
+    out.raw(",\"truncated\":"); out.bool_val(truncated)
+    out.raw(",\"cursor\":")
+    if truncated { out.str_val("${bind}:${end}") } else { out.raw("null") }
+    out.byte(125u8)
+    out.into_str()
+}
+
+/// Legacy compatibility formatter delegating directly to `query_model_inspect_pose_json`.
+pub fn format_model_query_json(
+    revision: str,
+    digest: str,
+    mf: art.ModelFile,
+    _ev: ModelPoseEval,
+    table: str,
+) -> str {
+    let args = std.json.object()
+    args.push("table", j_str(if table.is_empty() { "pieces" } else { table }))
+    query_model_inspect_pose_json(revision, "models.inspect", mf.model.source, digest, std.json.object().finish(), mf, args.finish()) catch {
+        _ => "{\"rows\":[],\"total\":0}"
+    }
+}

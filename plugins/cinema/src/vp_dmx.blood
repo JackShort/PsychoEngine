@@ -1,0 +1,484 @@
+/// DMX universes and fixtures, and the network packets that carry them.
+namespace pe_cinema
+
+// ============================================================================
+// 2. DMX512 Universe, Fixture Patching & Art-Net 4 (`ArtDmx` OpCode `0x5000`)
+// ============================================================================
+
+/// 512-channel DMX512 universe buffer (1-indexed channel API `1..=512`; move-only, 0 large-copy).
+pub struct DmxUniverse {
+    pub net: u8
+    pub subnet: u8
+    pub universe: u8
+    pub channels: Vec<u8>
+}
+
+@deterministic
+pub fn DmxUniverse.new(net: u8, subnet: u8, universe: u8) -> DmxUniverse {
+    let ch = Vec.with_capacity<u8>(DMX_CHANNEL_COUNT)
+    for _ in 0u64..DMX_CHANNEL_COUNT { ch.push(0u8) }
+    DmxUniverse {
+        net: net & 0x7fu8
+        subnet: subnet & 0x0fu8
+        universe: universe & 0x0fu8
+        channels: move ch
+    }
+}
+
+@deterministic
+pub fn DmxUniverse.clone_universe(u: DmxUniverse) -> DmxUniverse {
+    let ch = Vec.with_capacity<u8>(u.channels.len())
+    for i in 0u64..u.channels.len() { ch.push(u.channels[i]) }
+    DmxUniverse { net: u.net, subnet: u.subnet, universe: u.universe, channels: move ch }
+}
+
+@deterministic
+pub fn DmxUniverse.sub_uni_byte(u: DmxUniverse) -> u8 {
+    ((u.subnet & 0x0fu8) << 4u8) | (u.universe & 0x0fu8)
+}
+
+@deterministic
+pub fn DmxUniverse.blackout(mut u: DmxUniverse) {
+    for i in 0u64..u.channels.len() { u.channels[i] = 0u8 }
+}
+
+/// Sets 1-based DMX channel (`1..=512`) to `val`. Returns `false` if out-of-range.
+@deterministic
+pub fn DmxUniverse.set_channel(mut u: DmxUniverse, ch_1based: u16, val: u8) -> bool {
+    if ch_1based == 0u16 || ch_1based.to_u64() > u.channels.len() { return false }
+    u.channels[ch_1based.to_u64() - 1u64] = val
+    true
+}
+
+/// Reads 1-based DMX channel (`1..=512`); returns `0` if out-of-range.
+@deterministic
+pub fn DmxUniverse.get_channel(u: DmxUniverse, ch_1based: u16) -> u8 {
+    if ch_1based == 0u16 || ch_1based.to_u64() > u.channels.len() { return 0u8 }
+    u.channels[ch_1based.to_u64() - 1u64]
+}
+
+/// Writes a 16-bit big-endian (coarse MSB at `ch`, fine LSB at `ch + 1`) DMX parameter.
+@deterministic
+pub fn DmxUniverse.set_u16_be(mut u: DmxUniverse, ch_1based: u16, val: u16) -> bool {
+    if ch_1based == 0u16 || (ch_1based.to_u64() + 1u64) > u.channels.len() { return false }
+    let idx = ch_1based.to_u64() - 1u64
+    u.channels[idx] = ((val >> 8u16) & 0xffu16).to_u8()
+    u.channels[idx + 1u64] = (val & 0xffu16).to_u8()
+    true
+}
+
+/// Reads a 16-bit big-endian (coarse MSB at `ch`, fine LSB at `ch + 1`) DMX parameter.
+@deterministic
+pub fn DmxUniverse.get_u16_be(u: DmxUniverse, ch_1based: u16) -> u16 {
+    if ch_1based == 0u16 || (ch_1based.to_u64() + 1u64) > u.channels.len() { return 0u16 }
+    let idx = ch_1based.to_u64() - 1u64
+    (u.channels[idx].to_u16() << 8u16) | u.channels[idx + 1u64].to_u16()
+}
+
+/// Smooth deterministic in-place crossfade `dst = lerp(a, b, alpha)` across all 512 channels (0 allocs).
+@deterministic
+pub fn DmxUniverse.crossfade_into(mut dst: DmxUniverse, a: DmxUniverse, b: DmxUniverse, alpha_in: f64) {
+    let t = if std.f64.is_finite(alpha_in) { pe_math.f64_clamp(alpha_in, 0.0, 1.0) } else { 0.0 }
+    let inv = 1.0 - t
+    let n = std.num.min(dst.channels.len(), std.num.min(a.channels.len(), b.channels.len()))
+    for i in 0u64..n {
+        let v = std.f64.round(a.channels[i].to_f64() * inv + b.channels[i].to_f64() * t)
+        dst.channels[i] = pe_math.f64_clamp(v, 0.0, 255.0).to_u8()
+    }
+}
+
+/// Smooth deterministic universe crossfade returning a newly blended `DmxUniverse`.
+@deterministic
+pub fn DmxUniverse.crossfade(a: DmxUniverse, b: DmxUniverse, alpha: f64) -> DmxUniverse {
+    let out = DmxUniverse.new(a.net, a.subnet, a.universe)
+    out.crossfade_into(a, b, alpha)
+    out
+}
+
+/// Deterministic BLAKE3 digest of a `DmxUniverse`.
+@deterministic
+pub fn DmxUniverse.digest(u: DmxUniverse) -> str {
+    let buf = Vec.with_capacity<u8>(516u64)
+    buf.push(u.net)
+    buf.push(u.subnet)
+    buf.push(u.universe)
+    for i in 0u64..u.channels.len() { buf.push(u.channels[i]) }
+    pe_codec.digest(buf.view_of())
+}
+
+// --- DMX512 Fixture Patching (`RgbFixture`, `RgbwFixture`, `MovingHeadFixture`) ---
+
+@deterministic
+priv fn dmx_norm_to_u8(v: f64) -> u8 {
+    let c = if std.f64.is_finite(v) { pe_math.f64_clamp(v, 0.0, 1.0) } else { 0.0 }
+    pe_math.f64_clamp(std.f64.round(c * 255.0), 0.0, 255.0).to_u8()
+}
+
+@deterministic
+priv fn dmx_norm_to_u16(v: f64) -> u16 {
+    let c = if std.f64.is_finite(v) { pe_math.f64_clamp(v, 0.0, 1.0) } else { 0.0 }
+    pe_math.f64_clamp(std.f64.round(c * 65535.0), 0.0, 65535.0).to_u16()
+}
+
+/// 3-channel RGB DMX fixture (`start_channel .. start_channel + 2`, 8 B).
+@derive(Copy, Eq, Show)
+pub struct RgbFixture {
+    pub start_channel: u16
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+@deterministic
+pub fn RgbFixture.from_normalized(start_channel: u16, r: f64, g: f64, b: f64) -> RgbFixture {
+    RgbFixture {
+        start_channel
+        r: dmx_norm_to_u8(r)
+        g: dmx_norm_to_u8(g)
+        b: dmx_norm_to_u8(b)
+    }
+}
+
+@deterministic
+pub fn RgbFixture.patch_into(f: RgbFixture, mut u: DmxUniverse) -> bool {
+    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 2u64) > DMX_CHANNEL_COUNT || (f.start_channel.to_u64() + 2u64) > u.channels.len() { return false }
+    let _ = u.set_channel(f.start_channel, f.r)
+    let _ = u.set_channel(f.start_channel + 1u16, f.g)
+    let _ = u.set_channel(f.start_channel + 2u16, f.b)
+    true
+}
+
+@deterministic
+pub fn RgbFixture.read_from(start_channel: u16, u: DmxUniverse) -> RgbFixture {
+    if start_channel == 0u16 || (start_channel.to_u64() + 2u64) > DMX_CHANNEL_COUNT || (start_channel.to_u64() + 2u64) > u.channels.len() {
+        return RgbFixture { start_channel, r: 0u8, g: 0u8, b: 0u8 }
+    }
+    RgbFixture {
+        start_channel
+        r: u.get_channel(start_channel)
+        g: u.get_channel(start_channel + 1u16)
+        b: u.get_channel(start_channel + 2u16)
+    }
+}
+
+/// 4-channel RGBW DMX fixture (`start_channel .. start_channel + 3`, 8 B).
+@derive(Copy, Eq, Show)
+pub struct RgbwFixture {
+    pub start_channel: u16
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub w: u8
+}
+
+@deterministic
+pub fn RgbwFixture.from_normalized(start_channel: u16, r: f64, g: f64, b: f64, w: f64) -> RgbwFixture {
+    RgbwFixture {
+        start_channel
+        r: dmx_norm_to_u8(r)
+        g: dmx_norm_to_u8(g)
+        b: dmx_norm_to_u8(b)
+        w: dmx_norm_to_u8(w)
+    }
+}
+
+@deterministic
+pub fn RgbwFixture.patch_into(f: RgbwFixture, mut u: DmxUniverse) -> bool {
+    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 3u64) > DMX_CHANNEL_COUNT || (f.start_channel.to_u64() + 3u64) > u.channels.len() { return false }
+    let _ = u.set_channel(f.start_channel, f.r)
+    let _ = u.set_channel(f.start_channel + 1u16, f.g)
+    let _ = u.set_channel(f.start_channel + 2u16, f.b)
+    let _ = u.set_channel(f.start_channel + 3u16, f.w)
+    true
+}
+
+@deterministic
+pub fn RgbwFixture.read_from(start_channel: u16, u: DmxUniverse) -> RgbwFixture {
+    if start_channel == 0u16 || (start_channel.to_u64() + 3u64) > DMX_CHANNEL_COUNT || (start_channel.to_u64() + 3u64) > u.channels.len() {
+        return RgbwFixture { start_channel, r: 0u8, g: 0u8, b: 0u8, w: 0u8 }
+    }
+    RgbwFixture {
+        start_channel
+        r: u.get_channel(start_channel)
+        g: u.get_channel(start_channel + 1u16)
+        b: u.get_channel(start_channel + 2u16)
+        w: u.get_channel(start_channel + 3u16)
+    }
+}
+
+/// 11-channel 16-bit Studio Moving-Head Fixture profile (72 B < 104 B, move-only for safety):
+/// - `+0,+1`: 16-bit Pan (MSB, LSB) over `[0 .. pan_range_deg]` (default 540 deg)
+/// - `+2,+3`: 16-bit Tilt (MSB, LSB) over `[0 .. tilt_range_deg]` (default 270 deg)
+/// - `+4`: Master Dimmer (`0..255` mapped from `0.0..1.0`)
+/// - `+5,+6,+7,+8`: RGBW (`0..255`)
+/// - `+9`: Color Temperature Kelvin (`min_kelvin .. max_kelvin`, default `2700 K .. 6500 K`)
+/// - `+10`: Strobe / Shutter (`0..255`)
+@derive(Eq, Show)
+pub struct MovingHeadFixture {
+    pub start_channel: u16
+    pub pan_deg: f64
+    pub tilt_deg: f64
+    pub dimmer: f64
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub w: u8
+    pub color_temp_kelvin: f64
+    pub strobe: u8
+    pub pan_range_deg: f64
+    pub tilt_range_deg: f64
+    pub min_kelvin: f64
+    pub max_kelvin: f64
+}
+
+@deterministic
+pub fn MovingHeadFixture.new(start_channel: u16) -> MovingHeadFixture {
+    MovingHeadFixture {
+        start_channel
+        pan_deg: 270.0
+        tilt_deg: 135.0
+        dimmer: 1.0
+        r: 255u8
+        g: 255u8
+        b: 255u8
+        w: 255u8
+        color_temp_kelvin: 5600.0
+        strobe: 0u8
+        pan_range_deg: 540.0
+        tilt_range_deg: 270.0
+        min_kelvin: 2700.0
+        max_kelvin: 6500.0
+    }
+}
+
+@deterministic
+pub fn MovingHeadFixture.clone_fixture(f: MovingHeadFixture) -> MovingHeadFixture {
+    MovingHeadFixture {
+        start_channel: f.start_channel
+        pan_deg: f.pan_deg
+        tilt_deg: f.tilt_deg
+        dimmer: f.dimmer
+        r: f.r
+        g: f.g
+        b: f.b
+        w: f.w
+        color_temp_kelvin: f.color_temp_kelvin
+        strobe: f.strobe
+        pan_range_deg: f.pan_range_deg
+        tilt_range_deg: f.tilt_range_deg
+        min_kelvin: f.min_kelvin
+        max_kelvin: f.max_kelvin
+    }
+}
+
+/// Patches all 11 channels (including 16-bit Pan/Tilt, Dimmer, RGBW, CTO Kelvin, Strobe)
+/// into `u`. Returns `false` if `start_channel + 10 > 512`.
+@deterministic
+pub fn MovingHeadFixture.patch_into(f: MovingHeadFixture, mut u: DmxUniverse) -> bool {
+    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 10u64) > DMX_CHANNEL_COUNT || (f.start_channel.to_u64() + 10u64) > u.channels.len() {
+        return false
+    }
+    let pan_max = pe_math.f64_max(f.pan_range_deg, 1.0)
+    let tilt_max = pe_math.f64_max(f.tilt_range_deg, 1.0)
+    let pan_u16 = dmx_norm_to_u16(f.pan_deg / pan_max)
+    let tilt_u16 = dmx_norm_to_u16(f.tilt_deg / tilt_max)
+    let dim_u8 = dmx_norm_to_u8(f.dimmer)
+    let k_span = pe_math.f64_max(f.max_kelvin - f.min_kelvin, 1.0)
+    let k_norm = (f.color_temp_kelvin - f.min_kelvin) / k_span
+    let k_u8 = dmx_norm_to_u8(k_norm)
+
+    let ch = f.start_channel
+    let _ = u.set_u16_be(ch, pan_u16)
+    let _ = u.set_u16_be(ch + 2u16, tilt_u16)
+    let _ = u.set_channel(ch + 4u16, dim_u8)
+    let _ = u.set_channel(ch + 5u16, f.r)
+    let _ = u.set_channel(ch + 6u16, f.g)
+    let _ = u.set_channel(ch + 7u16, f.b)
+    let _ = u.set_channel(ch + 8u16, f.w)
+    let _ = u.set_channel(ch + 9u16, k_u8)
+    let _ = u.set_channel(ch + 10u16, f.strobe)
+    true
+}
+
+/// Decodes a `MovingHeadFixture` back from 11 channels in `u`.
+@deterministic
+pub fn MovingHeadFixture.read_from(
+    start_channel: u16,
+    u: DmxUniverse,
+    pan_range_deg: f64,
+    tilt_range_deg: f64,
+    min_kelvin: f64,
+    max_kelvin: f64,
+) -> MovingHeadFixture {
+    let pan_max = pe_math.f64_max(pan_range_deg, 1.0)
+    let tilt_max = pe_math.f64_max(tilt_range_deg, 1.0)
+    let k_lo = min_kelvin
+    let k_hi = pe_math.f64_max(max_kelvin, k_lo + 1.0)
+
+    if start_channel == 0u16 || (start_channel.to_u64() + 10u64) > DMX_CHANNEL_COUNT || (start_channel.to_u64() + 10u64) > u.channels.len() {
+        return MovingHeadFixture {
+            start_channel
+            pan_deg: 0.0
+            tilt_deg: 0.0
+            dimmer: 0.0
+            r: 0u8
+            g: 0u8
+            b: 0u8
+            w: 0u8
+            color_temp_kelvin: k_lo
+            strobe: 0u8
+            pan_range_deg: pan_max
+            tilt_range_deg: tilt_max
+            min_kelvin: k_lo
+            max_kelvin: k_hi
+        }
+    }
+
+    let pan_u16 = u.get_u16_be(start_channel)
+    let tilt_u16 = u.get_u16_be(start_channel + 2u16)
+    let dim_u8 = u.get_channel(start_channel + 4u16)
+    let r = u.get_channel(start_channel + 5u16)
+    let g = u.get_channel(start_channel + 6u16)
+    let b = u.get_channel(start_channel + 7u16)
+    let w = u.get_channel(start_channel + 8u16)
+    let k_u8 = u.get_channel(start_channel + 9u16)
+    let strobe = u.get_channel(start_channel + 10u16)
+
+    MovingHeadFixture {
+        start_channel
+        pan_deg: (pan_u16.to_f64() / 65535.0) * pan_max
+        tilt_deg: (tilt_u16.to_f64() / 65535.0) * tilt_max
+        dimmer: dim_u8.to_f64() / 255.0
+        r
+        g
+        b
+        w
+        color_temp_kelvin: k_lo + (k_u8.to_f64() / 255.0) * (k_hi - k_lo)
+        strobe
+        pan_range_deg: pan_max
+        tilt_range_deg: tilt_max
+        min_kelvin: k_lo
+        max_kelvin: k_hi
+    }
+}
+
+// --- Art-Net 4 `ArtDmx` (OpCode `0x5000`, 18-Byte Header + DMX Payload) ---
+
+/// Decoded/authored Art-Net 4 `ArtDmx` UDP packet.
+pub struct ArtDmxPacket {
+    pub protocol_version: u16
+    pub sequence: u8
+    pub physical: u8
+    pub net: u8
+    pub subnet: u8
+    pub universe: u8
+    pub data: Vec<u8>
+}
+
+@deterministic
+pub fn ArtDmxPacket.from_universe(u: DmxUniverse, sequence: u8, physical: u8) -> ArtDmxPacket {
+    let data = Vec.with_capacity<u8>(u.channels.len())
+    for i in 0u64..u.channels.len() { data.push(u.channels[i]) }
+    ArtDmxPacket {
+        protocol_version: ARTNET_PROT_VER
+        sequence
+        physical
+        net: u.net & 0x7fu8
+        subnet: u.subnet & 0x0fu8
+        universe: u.universe & 0x0fu8
+        data: move data
+    }
+}
+
+@deterministic
+pub fn ArtDmxPacket.to_universe(p: ArtDmxPacket) -> DmxUniverse {
+    let u = DmxUniverse.new(p.net, p.subnet, p.universe)
+    let n = std.num.min(p.data.len(), DMX_CHANNEL_COUNT)
+    for i in 0u64..n { u.channels[i] = p.data[i] }
+    u
+}
+
+/// Encodes an exact Art-Net 4 `ArtDmx` datagram:
+/// - Bytes `0..8`: `"Art-Net\0"`
+/// - Bytes `8..10`: OpCode `0x5000` (little-endian: `0x00, 0x50`)
+/// - Bytes `10..12`: ProtVer `14` (big-endian: `0x00, 0x0E`)
+/// - Byte `12`: `Sequence`
+/// - Byte `13`: `Physical`
+/// - Byte `14`: `SubUni` (`(subnet << 4) | universe`)
+/// - Byte `15`: `Net` (`0..=127`)
+/// - Bytes `16..18`: `Length` (big-endian, even in `2..=512`)
+/// - Bytes `18..(18 + Length)`: DMX512 channel payload
+@deterministic
+pub fn encode_artnet_dmx(pkt: ArtDmxPacket) -> Vec<u8> fails { CinemaError } {
+    if pkt.net > 127u8 || pkt.subnet > 15u8 || pkt.universe > 15u8 {
+        fail cin_err("ArtDmx port-address out of range (net<=127, subnet<=15, universe<=15)")
+    }
+    let dlen = pkt.data.len()
+    if dlen < 2u64 || dlen > DMX_CHANNEL_COUNT || (dlen % 2u64) != 0u64 {
+        fail cin_err("ArtDmx data length must be even and in 2..=512")
+    }
+    let ver = if pkt.protocol_version < ARTNET_PROT_VER { ARTNET_PROT_VER } else { pkt.protocol_version }
+    let out = Vec.with_capacity<u8>(18u64 + dlen)
+    for i in 0u64..8u64 { out.push(ARTNET_ID[i]) }
+    // OpCode 0x5000 little-endian: Lo = 0x00, Hi = 0x50
+    out.push((ARTNET_OPCODE_DMX & 0xffu16).to_u8())
+    out.push(((ARTNET_OPCODE_DMX >> 8u16) & 0xffu16).to_u8())
+    // ProtVer big-endian (14 = 0x00, 0x0E)
+    vp_put_u16_be(mut out, ver)
+    out.push(pkt.sequence)
+    out.push(pkt.physical)
+    out.push(((pkt.subnet & 0x0fu8) << 4u8) | (pkt.universe & 0x0fu8))
+    out.push(pkt.net & 0x7fu8)
+    // Length big-endian
+    vp_put_u16_be(mut out, dlen.to_u16())
+    for i in 0u64..dlen { out.push(pkt.data[i]) }
+    out
+}
+
+/// Bounds-checked Art-Net 4 `ArtDmx` decoder validating ID, OpCode `0x5000`,
+/// ProtVer `>= 14`, Net bit 7 = 0, and exact even payload length `2..=512` BEFORE allocation.
+@deterministic
+pub fn decode_artnet_dmx(bytes: [u8]) -> ArtDmxPacket fails { CinemaError } {
+    if bytes.len() < 20u64 {
+        fail cin_err("ArtDmx packet shorter than 18-byte header + 2-byte minimum payload")
+    }
+    for i in 0u64..8u64 {
+        if bytes[i] != ARTNET_ID[i] { fail cin_err("invalid Art-Net magic header") }
+    }
+    // Little-endian OpCode check (`0x5000` -> bytes[8]=0x00, bytes[9]=0x50)
+    let opcode = bytes[8u64].to_u16() | (bytes[9u64].to_u16() << 8u16)
+    if opcode != ARTNET_OPCODE_DMX {
+        fail cin_err("Art-Net OpCode is not ArtDmx (0x5000)")
+    }
+    let off: u64 = 10u64
+    let prot_ver = vp_get_u16_be(bytes, mut off)?
+    if prot_ver < ARTNET_PROT_VER {
+        fail cin_err("ArtDmx protocol version below 14")
+    }
+    let sequence = bytes[12u64]
+    let physical = bytes[13u64]
+    let sub_uni = bytes[14u64]
+    let net_byte = bytes[15u64]
+    if (net_byte & 0x80u8) != 0u8 {
+        fail cin_err("ArtDmx Net byte bit 7 must be 0")
+    }
+    let len_off: u64 = 16u64
+    let dlen = vp_get_u16_be(bytes, mut len_off)?.to_u64()
+    if dlen < 2u64 || dlen > DMX_CHANNEL_COUNT || (dlen % 2u64) != 0u64 {
+        fail cin_err("ArtDmx declared length must be even and in 2..=512")
+    }
+    if 18u64 + dlen > bytes.len() {
+        fail cin_err("ArtDmx declared length exceeds received packet bytes")
+    }
+    let data = Vec.with_capacity<u8>(dlen)
+    for i in 0u64..dlen { data.push(bytes[18u64 + i]) }
+    ArtDmxPacket {
+        protocol_version: prot_ver
+        sequence
+        physical
+        net: net_byte & 0x7fu8
+        subnet: (sub_uni >> 4u8) & 0x0fu8
+        universe: sub_uni & 0x0fu8
+        data: move data
+    }
+}

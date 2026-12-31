@@ -1,0 +1,274 @@
+/// Tests of the live room host.
+namespace pe_network
+
+// ============================================================================
+// 7. Regression Tests: Projected Worker Stepping, Hotpatches & Standby Failover
+// ============================================================================
+
+test "ws_host_projected_worker_step_0xb1_hotpatch_and_inspect" {
+    let s0 = SeatConfig.default()
+    s0.axes.push("moveX")
+    s0.entities.push("p0")
+    s0.entities.push("p0Hand")
+    s0.entities.push("blueIntel")
+    s0.team = .Some("blue")
+    let s1 = SeatConfig.default()
+    s1.axes.push("moveY")
+    s1.entities.push("p1")
+    s1.entities.push("p1Hand")
+    s1.team = .Some("red")
+    let seats = Vec.new<SeatConfig>()
+    seats.push(move s0)
+    seats.push(move s1)
+
+    let cfg = RoomConfig.default_with_seats(move seats, 7u32)
+    cfg.mode = .Projected
+    cfg.diagnostics = .Off
+    cfg.snapshot_ticks = 1u32
+    cfg.relevancy.cell_size = 16.0f32
+    cfg.relevancy.radius = 40.0f32
+    cfg.relevancy.dormancy_ticks = 3u32
+    cfg.relevancy.byte_budget = 4096u64
+
+    let rules = NetworkRules.new()
+    let _ = rules.state_visibility.insert("serverOnly", .ServerOnly)
+    let _ = rules.entity_visibility.insert("p0Hand", .Owner)
+    let _ = rules.entity_visibility.insert("p1Hand", .Owner)
+    let _ = rules.entity_visibility.insert("blueIntel", .Team)
+    let _ = rules.entity_visibility.insert("serverVault", .ServerOnly)
+    let _ = rules.parents.insert("turretBarrel", "turretBase")
+    let _ = rules.parents.insert("turretTip", "turretBarrel")
+
+    let world = SimWorld.new(7u32, MAX_TICKS)
+    world.play_state_json = "{\"publicScore\":0,\"tick\":0}"
+    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u32)))
+    world.add_entity(SimEntity.new("p1", [1.0f32, 0.0f32, 0.0f32], .Some(1u32)))
+    let p0h = SimEntity.new("p0Hand", [0.0f32, 0.0f32, 0.0f32], .Some(0u32))
+    p0h.components.insert("data", "{\"cards\":\"royal-flush\"}")
+    world.add_entity(move p0h)
+    let p1h = SimEntity.new("p1Hand", [1.0f32, 0.0f32, 0.0f32], .Some(1u32))
+    p1h.components.insert("data", "{\"cards\":\"pair-of-twos\"}")
+    world.add_entity(move p1h)
+    let bi = SimEntity.new("blueIntel", [2.0f32, 0.0f32, 0.0f32], .Some(0u32))
+    bi.components.insert("data", "{\"plan\":\"flank-left\"}")
+    world.add_entity(move bi)
+    let sv = SimEntity.new("serverVault", [0.0f32, 0.0f32, 0.0f32], .None)
+    sv.components.insert("data", "{\"secret\":\"top-secret-42\"}")
+    world.add_entity(move sv)
+    world.add_entity(SimEntity.new("farActor", [200.0f32, 0.0f32, 0.0f32], .None))
+    world.add_entity(SimEntity.new("turretBase", [0.0f32, 0.0f32, -4.0f32], .None))
+    let tb = SimEntity.new("turretBarrel", [0.0f32, 1.0f32, 0.0f32], .None)
+    tb.parent_id = .Some("turretBase")
+    world.add_entity(move tb)
+    let tt = SimEntity.new("turretTip", [0.0f32, 0.0f32, -1.0f32], .None)
+    tt.parent_id = .Some("turretBarrel")
+    world.add_entity(move tt)
+
+    let room = Room.new(move cfg, move rules, move world)
+    let _ = room.join("alice", 0u32, Impairment.default(), Interest.default())?
+    let _ = room.join("bob", 1u32, Impairment.default(), Interest.default())?
+    let hs = room.config.handshake_json()
+    let rt_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let rt = RoomHostRuntime.new("net_proj_test", move room, Lobby.new(false, .None, 4u64, 0u64), .None, rt_secret)
+    let alice_key = rt.invitation_of("alice").unwrap_or("")
+    let bob_key = rt.invitation_of("bob").unwrap_or("")
+
+    // Sync Alice (binaryDelta: true) and Bob (JSON fallback)
+    let rep_a = rt.handle_request(.Message { invitation: alice_key.clone(), body: ws_str_to_vec("{\"op\":\"sync\",\"handshake\":${hs},\"binaryDelta\":true}") }, 1u64)
+    let rep_b = rt.handle_request(.Message { invitation: bob_key.clone(), body: ws_str_to_vec("{\"op\":\"sync\",\"handshake\":${hs}}") }, 1u64)
+    assert rep_a.status == 200u16 && rep_b.status == 200u16
+    let wire_a = std.text.from_utf8_lossy(rep_a.body.view_of())
+    let wire_b = std.text.from_utf8_lossy(rep_b.body.view_of())
+    assert !wire_a.contains("serverVault") && !wire_a.contains("top-secret-42")
+    assert !wire_a.contains("p1Hand") && !wire_a.contains("pair-of-twos") && !wire_a.contains("farActor")
+    assert wire_a.contains("p0Hand") && wire_a.contains("royal-flush") && wire_a.contains("blueIntel")
+    assert !wire_b.contains("serverVault") && !wire_b.contains("p0Hand") && !wire_b.contains("blueIntel") && !wire_b.contains("farActor")
+    assert wire_b.contains("p1Hand") && wire_b.contains("pair-of-twos")
+
+    // Step 24 ticks with exact Pure-Venom step output and verify 0xB1 binary << JSON & p0.x == 6.0
+    let sub_keys = Vec.new<str>()
+    sub_keys.push(alice_key.clone())
+    sub_keys.push(bob_key.clone())
+    let p0_nid: u32 = 0u32
+    let p0_qpos: [i32; 3] = [0i32, 0i32, 0i32]
+    let bin_bytes: u64 = 0u64
+    let bin_count: u64 = 0u64
+    let json_bytes: u64 = 0u64
+    let json_count: u64 = 0u64
+    let last_to: u32 = 0u32
+
+    for t in 1u32..25u32 {
+        let x = t.to_f64() * 0.25f64
+        let hx = x * 0.5f64
+        let score = t.to_u64() * 10u64
+        let evs = if t == 3u32 { "[{\"kind\":\"ping\",\"detail\":\"tick3\"}]" } else { "[]" }
+        let step_j = "{\"state\":{\"tick\":${t},\"publicScore\":${score},\"serverOnly\":{\"secret\":\"top-secret-42\"}},\"actors\":{\"p0\":{\"translation\":[${x},0,0]},\"p1\":{\"translation\":[1,0,${x}]},\"turretBase\":{\"translation\":[${hx},0,-4]},\"turretBarrel\":{\"translation\":[0,1,0]},\"turretTip\":{\"translation\":[0,0,-1]}},\"events\":${evs}}"
+        let pushes = rt.step_and_collect_pushes(.Some(step_j), sub_keys.view_of())?
+        for pi in 0u64..pushes.len() {
+            let p = pushes[pi]
+            if p.invitation == alice_key {
+                assert p.binary
+                assert p.payload.len() >= 3u64 && p.payload[0u64] == BINARY_MAGIC
+                bin_bytes += p.payload.len()
+                bin_count += 1u64
+                let dec = decode_delta(p.payload.view_of())?
+                last_to = dec.to_tick
+                for ni in 0u64..dec.names.len() {
+                    let nb = dec.names[ni]
+                    assert nb.name != "serverVault" && nb.name != "p1Hand" && nb.name != "farActor"
+                    if nb.name == "p0" { p0_nid = nb.net_id }
+                }
+                for ei in 0u64..dec.entities.len() {
+                    let ed = dec.entities[ei]
+                    if ed.net_id == p0_nid && (ed.field_mask & BIT_POS) != 0u16 {
+                        if (ed.field_mask & BIT_POS_DELTA) != 0u16 {
+                            p0_qpos[0u64] += ed.pos[0u64]
+                            p0_qpos[1u64] += ed.pos[1u64]
+                            p0_qpos[2u64] += ed.pos[2u64]
+                        } else {
+                            p0_qpos = ed.pos
+                        }
+                    }
+                }
+            } else if p.invitation == bob_key {
+                assert !p.binary
+                let txt = std.text.from_utf8_lossy(p.payload.view_of())
+                assert !txt.contains("serverVault") && !txt.contains("top-secret-42")
+                json_bytes += p.payload.len()
+                json_count += 1u64
+            }
+        }
+    }
+    assert bin_count == 24u64 && json_count == 24u64 && last_to == 24u32
+    assert bin_bytes * 2u64 < json_bytes
+
+    // Verify decoded p0 baseline pose reached x == 6.0 (24 * 0.25)
+    assert p0_nid != 0u32
+    let found_p0_x = dequantize_pos(p0_qpos)[0u64]
+    assert found_p0_x >= 5.998f32 && found_p0_x <= 6.002f32
+
+    // Verify inspect_json reports diagnostics:off and 0 replica steps
+    let insp = rt.inspect_json("finished", 0u32, 24u32, "lst_1")
+    assert insp.contains("\"mode\":\"projected\"") && insp.contains("\"diagnostics\":\"off\"")
+    assert insp.contains("\"replicas\":0") && insp.contains("\"authority\":24")
+
+    // Schedule hotpatches, rollback 'mistake', reject missing delayTicks, and apply 'balance' at tick 84
+    let hp1 = rt.schedule_hotpatch_from_args("{\"patch\":{\"patchId\":\"balance\",\"tuning\":{\"scoreMult\":2},\"tables\":{\"rewards\":{\"bonus\":25}}},\"delayTicks\":60}")?
+    assert hp1.contains("\"version\":1") && hp1.contains("\"applyTick\":84")
+    let _ = rt.schedule_hotpatch_from_args("{\"patch\":{\"patchId\":\"mistake\",\"tuning\":{\"scoreMult\":2}},\"delayTicks\":3000}")?
+    let rb = rt.rollback_hotpatch_from_args("{\"patchId\":\"mistake\",\"reason\":\"wrong table\"}")?
+    assert rb.contains("\"rolledBack\":true")
+    assert (try rt.schedule_hotpatch_from_args("{\"patch\":{\"patchId\":\"bad\"}}")) is .Err(_)
+
+    let hpushes = rt.drain_hotpatch_pushes(sub_keys.view_of())
+    let saw_balance = false
+    let saw_rollback = false
+    for hi in 0u64..hpushes.len() {
+        if hpushes[hi].invitation == bob_key {
+            let txt = std.text.from_utf8_lossy(hpushes[hi].payload.view_of())
+            if txt.contains("\"kind\":\"hotpatch\"") && txt.contains("\"patchId\":\"balance\"") { saw_balance = true }
+            if txt.contains("\"kind\":\"hotpatch_rollback\"") && txt.contains("\"patchId\":\"mistake\"") { saw_rollback = true }
+        }
+    }
+    assert saw_balance && saw_rollback
+
+    for _ in 0u32..60u32 {
+        let _ = rt.step_and_collect_pushes(.None, sub_keys.view_of())?
+    }
+    let insp2 = rt.inspect_json("running", 24u32, 3624u32, "lst_1")
+    assert insp2.contains("\"patchId\":\"balance\"") && insp2.contains("\"scheduled\":[]")
+}
+
+test "ws_host_rejoin_rotates_one_seat_and_replays_only_the_lost_receipt" {
+    let seat = SeatConfig.default()
+    seat.entities.push("p0")
+    let seats = Vec.new<SeatConfig>()
+    seats.push(move seat)
+    let cfg = RoomConfig.default_with_seats(move seats, 11u32)
+    cfg.build = "build-peer-1"
+    cfg.seal = "seal-peer-1"
+    cfg.grace_ticks = 3u32
+    let world = SimWorld.new(11u32, MAX_TICKS)
+    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u32)))
+    let room = Room.new(move cfg, NetworkRules.new(), move world)
+    let _ = room.join("alice", 0u32, Impairment.default(), Interest.default())?
+    room.peers[0u64].next_seq = 4u32
+    let hs = room.config.handshake_json()
+    let rt = RoomHostRuntime.new("net_rejoin", move room, Lobby.new(false, .None, 4u64, 1u64), .None, "listener-test")
+    let key = rt.invitation_of("alice").unwrap_or("")
+    let resume = "{\"op\":\"rejoin\",\"attempt\":\"try-1\",\"handshake\":${hs}}"
+    let leave = "{\"op\":\"disconnect\"}"
+    let sync = "{\"op\":\"sync\",\"handshake\":${hs}}"
+    let _ = rt.lobby.set_ready("alice", true)
+    assert rt.media_authorized(key)
+    assert rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(resume) }, 0u64).status != 200u16
+    let lost = rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(leave) }, 0u64)
+    assert lost.status == 200u16 && !rt.media_authorized(key)
+    assert rt.lobby.ready.get_view("alice") == .Some(false)
+    let retry = rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(leave) }, 1u64)
+    assert retry.status == 200u16 && std.text.from_utf8_lossy(lost.body.view_of()) == std.text.from_utf8_lossy(retry.body.view_of())
+    assert rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(sync) }, 1u64).status != 200u16
+    let bad = "{\"op\":\"rejoin\",\"attempt\":\"try-1\",\"handshake\":{}}"
+    assert rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(bad) }, 1u64).status != 200u16
+    let missing = "{\"op\":\"rejoin\",\"handshake\":${hs}}"
+    assert rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(missing) }, 1u64).status != 200u16
+    let first = rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(resume) }, 1u64)
+    let rotated = rt.invitation_of("alice").unwrap_or("")
+    assert first.status == 200u16 && key != rotated && rt.media_authorized(rotated) && !rt.media_authorized(key)
+    let receipt = std.text.from_utf8_lossy(first.body.view_of())
+    assert receipt.contains(rotated) && receipt.contains("\"generation\":2") && receipt.contains("\"ack\":3")
+    assert rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(sync) }, 1u64).status != 200u16
+    let other = "{\"op\":\"rejoin\",\"attempt\":\"try-2\",\"handshake\":${hs}}"
+    assert rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(other) }, 1u64).status != 200u16
+    let replay = rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(resume) }, 1u64)
+    assert replay.status == 200u16 && std.text.from_utf8_lossy(replay.body.view_of()) == receipt
+    assert rt.handle_request(.Message { invitation: rotated.clone(), body: ws_str_to_vec(sync) }, 1u64).status == 200u16
+    assert rt.room.peers[0u64].generation == 2u32 && rt.room.peers[0u64].next_seq == 4u32
+    assert rt.handle_request(.Message { invitation: rotated.clone(), body: ws_str_to_vec(leave) }, 1u64).status == 200u16
+    assert rt.handle_request(.Message { invitation: key.clone(), body: ws_str_to_vec(resume) }, 1u64).status != 200u16
+    let _ = rt.room.advance(3u32, true)?
+    assert rt.handle_request(.Message { invitation: rotated.clone(), body: ws_str_to_vec(other) }, 2u64).status != 200u16
+    assert !rt.media_authorized(rotated)
+}
+
+test "ws_host_standby_datagram_roster_and_promotion_accepts_original_invitation" {
+    let s0 = SeatConfig.default()
+    s0.axes.push("moveX")
+    s0.entities.push("p0")
+    let seats = Vec.new<SeatConfig>()
+    seats.push(move s0)
+    let cfg = RoomConfig.default_with_seats(move seats, 11u32)
+    cfg.build = "build-mig-1"
+    cfg.seal = "seal-mig-1"
+    let world = SimWorld.new(11u32, MAX_TICKS)
+    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u32)))
+    let room = Room.new(move cfg, NetworkRules.new(), move world)
+    let _ = room.join("alice", 0u32, Impairment.default(), Interest.default())?
+    let hs = room.config.handshake_json()
+    let primary_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let primary = RoomHostRuntime.new("net_mig_1", move room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_secret_tok"), primary_secret)
+    let alice_key = primary.invitation_of("alice").unwrap_or("")
+
+    let cert_h = cert_hash_base64("cert:standby:1")
+    let sb_req = "{\"op\":\"standby\",\"url\":\"http://127.0.0.1:45555/stby_1/\",\"wsUrl\":\"ws://127.0.0.1:45555/stby_1/ws\",\"datagram\":{\"url\":\"https://127.0.0.1:45556/stby_1/wt\",\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":1200}}"
+    let sb_rep = primary.handle_request(.Message { invitation: "stby_secret_tok", body: ws_str_to_vec(sb_req) }, 10u64)
+    assert sb_rep.status == 200u16
+    let sb_json = std.text.from_utf8_lossy(sb_rep.body.view_of())
+
+    // Primary roster advertises standby wsUrl + datagram metadata
+    let roster_j = primary.roster_json()
+    assert roster_j.contains("ws://127.0.0.1:45555/stby_1/ws")
+    assert roster_j.contains("https://127.0.0.1:45556/stby_1/wt")
+    assert roster_j.contains(cert_h)
+
+    // Promote standby from snapshot reply; returning Alice authenticates with ORIGINAL invitation key
+    let promoted_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let promoted = RoomHostRuntime.promote_from_standby_reply(sb_json, promoted_secret)?
+    let resumed = promoted.handle_request(.Message {
+        invitation: alice_key.clone()
+        body: ws_str_to_vec("{\"op\":\"sync\",\"after\":0,\"handshake\":${hs}}")
+    }, 15u64)
+    assert resumed.status == 200u16
+    let rtxt = std.text.from_utf8_lossy(resumed.body.view_of())
+    assert rtxt.contains("\"client\":\"alice\"") && rtxt.contains("\"network\":\"net_mig_1\"")
+}

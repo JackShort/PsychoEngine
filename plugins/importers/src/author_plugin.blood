@@ -1,0 +1,666 @@
+/// The author plugin of the importers: its commands and their handlers.
+namespace pe_importers
+
+// ============================================================================
+// `ImportersAuthorPlugin` (`pe_plugin.AuthorPlugin`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ImportersAuthorPlugin {}
+
+pub fn ImportersAuthorPlugin.new() -> ImportersAuthorPlugin { ImportersAuthorPlugin {} }
+
+impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(IMPORTERS_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: Self, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = importers_command_defs()
+        for d in move defs {
+            reg.register(move d)?
+        }
+    }
+
+    fn register_schemas(_p: Self, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked(IMPORTERS_PLUGIN_ID)
+        reg.register(pe_plugin.SchemaDef {
+            name: "importers.model"
+            plugin: pid.clone()
+            summary: "Cooked 3D model asset metadata and canonical digest."
+            schema_json: IMPORT_MODEL_SCHEMA_JSON
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "importers.material_slot"
+            plugin: pid.clone()
+            summary: "Imported PBR material slot binding and shading family metadata."
+            schema_json: IMPORT_MATERIAL_SLOT_SCHEMA_JSON
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "importers.rig"
+            plugin: move pid
+            summary: "Imported skeletal hierarchy, skin, clip and morph summary."
+            schema_json: IMPORT_RIG_SCHEMA_JSON
+        })?
+    }
+
+    fn enrich_input_schema(_p: Self, name: str, schema: std.json.Value) -> std.json.Value {
+        importers_enrich_input_schema(name, schema)
+    }
+
+    fn execute_command(_p: Self, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON arguments" }
+        }
+        if cmd == "import.probe" {
+            ctx.require_grant(.Read, cmd)?
+            let file = mo_json_str(args, "file", "asset.bin")
+            let raw = decode_arg_bytes(args)?
+            if is_alembic_source(file, raw.view_of()) {
+                let detail = match try parse_alembic_ogawa(raw.view_of(), ImportLimits.default()) {
+                    .Ok(arch) => {
+                        if !arch.curves.is_empty() && !arch.meshes.is_empty() {
+                            "Alembic Ogawa archive (${arch.meshes.len()} poly meshes, ${arch.curves.len()} hair curve sets)"
+                        } else if !arch.curves.is_empty() {
+                            "Alembic Ogawa hair groom archive (${arch.curves.len()} ICurves objects)"
+                        } else {
+                            "Alembic Ogawa mesh archive (${arch.meshes.len()} IPolyMesh objects)"
+                        }
+                    }
+                    .Err(_) => "Alembic Ogawa binary archive (.abc)"
+                }
+                let o = std.json.object()
+                o.push("file", j_str(file))
+                o.push("format", j_str("abc"))
+                o.push("byteLen", j_u64(raw.len()))
+                o.push("digest", j_str(pe_codec.digest(raw.view_of())))
+                o.push("isModel", j_bool(true))
+                o.push("needsNativeCodec", j_bool(false))
+                o.push("detail", j_str(detail))
+                return encode_json_val(o.finish())
+            }
+            let p = probe_asset(file, raw.view_of())
+            let o = std.json.object()
+            o.push("file", j_str(p.file))
+            o.push("format", j_str(p.format.name()))
+            o.push("byteLen", j_u64(p.byte_len))
+            o.push("digest", j_str(p.blake3_hex))
+            o.push("isModel", j_bool(p.is_model))
+            o.push("needsNativeCodec", j_bool(p.needs_native_codec))
+            o.push("detail", j_str(p.detail))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "import.validate" {
+            ctx.require_grant(.Read, cmd)?
+            let file = mo_json_str(args, "file", "model.glb")
+            let strict = mo_json_bool(args, "strict", false)
+            let raw = decode_arg_bytes(args)?
+            let limits = if strict { ImportLimits.strict_untrusted() } else { ImportLimits.default() }
+            let empty_settings = std.json.object().finish()
+            if is_hair_groom_source(file, raw.view_of(), empty_settings, limits) {
+                let o = std.json.object()
+                match try cook_hair_groom_hgrm(file, raw.view_of(), "{}", limits) {
+                    .Ok(h) => {
+                        o.push("valid", j_bool(true))
+                        o.push("format", j_str("hair"))
+                        o.push("sourceFormat", j_str(h.source_format))
+                        o.push("vertices", j_u64(h.total_cvs.to_u64()))
+                        o.push("triangles", j_u64(0u64))
+                        o.push("nodes", j_u64(1u64))
+                        o.push("materials", j_u64(0u64))
+                        o.push("guideCount", j_u64(h.guide_count.to_u64()))
+                        o.push("strandCount", j_u64(h.strand_count.to_u64()))
+                        o.push("cvsPerStrand", j_u64(h.cvs_per_strand.to_u64()))
+                        o.push("bytes", j_u64(h.hgrm_bytes.len()))
+                        o.push("issues", j_list(Vec.new<std.json.Value>()))
+                    }
+                    .Err(e) => {
+                        let iss = Vec.new<std.json.Value>()
+                        let io = std.json.object()
+                        io.push("severity", j_str("error"))
+                        io.push("code", j_str("hair_parse_error"))
+                        io.push("message", j_str(e.message()))
+                        iss.push(io.finish())
+                        o.push("valid", j_bool(false))
+                        o.push("format", j_str("hair"))
+                        o.push("vertices", j_u64(0u64))
+                        o.push("triangles", j_u64(0u64))
+                        o.push("nodes", j_u64(0u64))
+                        o.push("materials", j_u64(0u64))
+                        o.push("issues", j_list(move iss))
+                    }
+                }
+                return encode_json_val(o.finish())
+            }
+            let seam = PureFallbackCodecSeam {}
+            let o = std.json.object()
+            match try import_scene_auto(file, raw.view_of(), .None, limits, seam) {
+                .Ok(sc) => {
+                    let rep = validate_scene(sc, limits)
+                    let iss = Vec.with_capacity<std.json.Value>(rep.issues.len())
+                    for i in 0u64..rep.issues.len() {
+                        let io = std.json.object()
+                        io.push("severity", j_str(if rep.issues[i].severity == .Error { "error" } else { "warning" }))
+                        io.push("code", j_str(rep.issues[i].code))
+                        io.push("message", j_str(rep.issues[i].message))
+                        iss.push(io.finish())
+                    }
+                    o.push("valid", j_bool(rep.valid))
+                    o.push("format", j_str(sc.format.name()))
+                    o.push("vertices", j_u64(rep.vertex_count))
+                    o.push("triangles", j_u64(rep.triangle_count))
+                    o.push("nodes", j_u64(rep.node_count))
+                    o.push("materials", j_u64(rep.material_count))
+                    o.push("issues", j_list(move iss))
+                }
+                .Err(e) => {
+                    let iss = Vec.new<std.json.Value>()
+                    let io = std.json.object()
+                    io.push("severity", j_str("error"))
+                    io.push("code", j_str("parse_error"))
+                    io.push("message", j_str(e.message()))
+                    iss.push(io.finish())
+                    o.push("valid", j_bool(false))
+                    o.push("format", j_str(detect_format(file, raw.view_of()).name()))
+                    o.push("vertices", j_u64(0u64))
+                    o.push("triangles", j_u64(0u64))
+                    o.push("nodes", j_u64(0u64))
+                    o.push("materials", j_u64(0u64))
+                    o.push("issues", j_list(move iss))
+                }
+            }
+            return encode_json_val(o.finish())
+        }
+        if cmd == "import.model" {
+            ctx.require_grant(.Stage, cmd)?
+            let file = mo_json_str(args, "file", "model.glb")
+            let raw = decode_arg_bytes(args)?
+            let settings_val = match args.get_view("settings") {
+                .Some(sv) => sv.to_owned()
+                .None => std.json.object().finish()
+            }
+            let limits = ImportLimits.verified_model(raw.len())
+            // Route Alembic `.abc` `ICurves` and USD `UsdGeomBasisCurves` into canonical `HGRM` hair assets!
+            if is_hair_groom_source(file, raw.view_of(), settings_val, limits) {
+                let asset_id = mo_json_str(args, "id", "")
+                if !asset_id.is_empty() {
+                    let author = mo_json_str(args, "author", "Author")
+                    let license = mo_json_str(args, "license", "Custom")
+                    let distribute = mo_json_bool(args, "distribute", false)
+                    let dry_run = mo_json_bool(args, "dryRun", false)
+                    return stage_hair_groom_asset(
+                        mut ctx, asset_id, file, raw.view_of(), settings_val, author, license, distribute, dry_run, .None,
+                    )?
+                }
+                let settings_str = std.json.encode<std.json.Value>(settings_val)
+                let cooked = cook_hair_groom_hgrm(file, raw.view_of(), settings_str, limits) catch {
+                    e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
+                }
+                let o = std.json.object()
+                o.push("file", j_str(file))
+                o.push("format", j_str("hair"))
+                o.push("codec", j_str("HGRM"))
+                o.push("sourceFormat", j_str(cooked.source_format))
+                o.push("digest", j_str(cooked.digest))
+                o.push("guideCount", j_u64(cooked.guide_count.to_u64()))
+                o.push("strandCount", j_u64(cooked.strand_count.to_u64()))
+                o.push("cvsPerStrand", j_u64(cooked.cvs_per_strand.to_u64()))
+                o.push("totalCvs", j_u64(cooked.total_cvs.to_u64()))
+                o.push("totalSegments", j_u64(cooked.total_segments.to_u64()))
+                o.push("bytes", j_u64(cooked.hgrm_bytes.len()))
+                o.push("fuelConsumed", j_u64(cooked.fuel_consumed))
+                o.push("warnings", j_list(Vec.new<std.json.Value>()))
+                return encode_json_val(o.finish())
+            }
+            // When `id` is provided, cook a real project `VMD1` (`art.ModelFile`), store via `ctx.keep`,
+            // and write `assets/<id>.asset.json` via `ctx.write`!
+            let asset_id = mo_json_str(args, "id", "")
+            if !asset_id.is_empty() {
+                let settings_str = std.json.encode<std.json.Value>(settings_val)
+                let cooked = import_model_asset(file, raw.view_of(), settings_str) catch {
+                    e => fail pe_plugin.refused("import_failed", e.message(), "{}")
+                }
+                let byte_len = cooked.vmd1_bytes.len()
+                let digest = ctx.keep("model", move cooked.vmd1_bytes)
+                let author = mo_json_str(args, "author", "Author")
+                let license = mo_json_str(args, "license", "Custom")
+                let distribute = mo_json_bool(args, "distribute", false)
+                let asset_rec = write_project_model_record(mut ctx, asset_id, digest, byte_len, author, license, distribute, settings_val)
+                let rep_v = std.json.Value.parse(cooked.report_json) catch { _ => std.json.object().finish() }
+                let details = std.json.object()
+                details.push("id", j_str(asset_id))
+                details.push("digest", j_str(digest))
+                details.push("asset", asset_rec)
+                details.push("report", rep_v)
+                return encode_json_val(details.finish())
+            }
+            let cfg = CookSettings.default()
+            if args.get_view("mergeStatic") is .Some(v) { cfg.merge_static = v.as_bool() ?? true }
+            if args.get_view("weldVertices") is .Some(v) { cfg.weld_vertices = v.as_bool() ?? true }
+            if args.get_view("generateTangents") is .Some(v) { cfg.generate_tangents = v.as_bool() ?? true }
+            let outcome = import_and_cook_metered(file, raw.view_of(), cfg, limits, PureFallbackCodecSeam {}) catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
+            }
+            let pkg = outcome.package
+            let ws = Vec.with_capacity<std.json.Value>(pkg.warnings.len())
+            for i in 0u64..pkg.warnings.len() { ws.push(j_str(pkg.warnings[i])) }
+            let o = std.json.object()
+            o.push("file", j_str(pkg.source_file))
+            o.push("format", j_str(pkg.format.name()))
+            o.push("digest", j_str(pkg.digest_hex))
+            o.push("vertices", j_u64(pkg.vertices.len()))
+            o.push("triangles", j_u64(pkg.indices.len() / 3u64))
+            o.push("pieces", j_u64(pkg.pieces.len()))
+            o.push("weldedVertices", j_u64(pkg.welded_vertices))
+            o.push("tangentsGenerated", j_u64(pkg.tangents_generated))
+            o.push("fuelConsumed", j_u64(outcome.fuel_consumed))
+            o.push("warnings", j_list(move ws))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "import.batch" {
+            ctx.require_grant(.Stage, cmd)?
+            let items = Vec.new<BatchImportItem>()
+            if args.get_view("items") is .Some(iv) {
+                if iv is .List { items: raw_items } {
+                    for i in 0u64..raw_items.len() {
+                        let it = raw_items[i]
+                        let fname = mo_json_str(it, "file", "item-${i}.obj")
+                        let raw = decode_arg_bytes(it)?
+                        items.push(BatchImportItem { file: fname, bytes: move raw })
+                    }
+                }
+            }
+            let cfg = CookSettings.default()
+            if args.get_view("mergeStatic") is .Some(v) { cfg.merge_static = v.as_bool() ?? true }
+            let results = cook_batch_parallel(items.view_of(), cfg, ImportLimits.default())
+            let succeeded: u64 = 0u64
+            let failed: u64 = 0u64
+            let rows = Vec.with_capacity<std.json.Value>(results.len())
+            let h = pe_codec.Blake3Hasher.new()
+            for i in 0u64..results.len() {
+                let r = results[i]
+                if r.ok { succeeded += 1u64 } else { failed += 1u64 }
+                h.update_str(r.file)
+                h.update_str(r.digest_hex)
+                let ro = std.json.object()
+                ro.push("file", j_str(r.file))
+                ro.push("ok", j_bool(r.ok))
+                ro.push("format", j_str(r.format.name()))
+                ro.push("vertices", j_u64(r.vertices))
+                ro.push("triangles", j_u64(r.triangles))
+                ro.push("pieces", j_u64(r.pieces))
+                ro.push("digest", j_str(r.digest_hex))
+                if !r.error.is_empty() { ro.push("error", j_str(r.error)) }
+                rows.push(ro.finish())
+            }
+            let o = std.json.object()
+            o.push("count", j_u64(results.len()))
+            o.push("succeeded", j_u64(succeeded))
+            o.push("failed", j_u64(failed))
+            o.push("rows", j_list(move rows))
+            o.push("batchDigest", j_str(h.finish_hex()))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "import.ktx2" {
+            ctx.require_grant(.Read, cmd)?
+            let raw = decode_arg_bytes(args)?
+            let kh = validate_ktx2_header(raw.view_of()) catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
+            }
+            let dec = decode_ktx2_rgba(raw.view_of(), PureFallbackCodecSeam {}) catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
+            }
+            let o = std.json.object()
+            o.push("width", j_u64(kh.width.to_u64()))
+            o.push("height", j_u64(kh.height.to_u64()))
+            o.push("levels", j_u64(kh.levels.to_u64()))
+            o.push("vkFormat", j_u64(kh.vk_format.to_u64()))
+            o.push("supercompression", j_u64(kh.supercompression.to_u64()))
+            o.push("premultiplied", j_bool(kh.premultiplied))
+            o.push("rgbaDigest", j_str(pe_codec.digest(dec.pixels.view_of())))
+            return encode_json_val(o.finish())
+        }
+
+        // ====================================================================
+        // Real Project-Backed `models.*` Commands (via `AuthorCtx`/`ask`)
+        // ====================================================================
+        if cmd == "models.mesh" {
+            ctx.require_grant(.Read, cmd)?
+            validate_models_mesh_args(args)?
+            let id = mo_json_str(args, "id", "")
+            let loaded = load_project_model(mut ctx, id)?
+            return query_model_mesh_json(ctx.revision, id, loaded.digest, loaded.settings_json, loaded.model_file, args)?
+        }
+        if cmd == "models.inspect" || cmd == "models.pose" {
+            ctx.require_grant(.Read, cmd)?
+            let id = mo_json_str(args, "id", "")
+            let loaded = load_project_model(mut ctx, id)?
+            let settings_val = imp_json_parse(loaded.settings_json)
+            return query_model_inspect_pose_json(ctx.revision, cmd, id, loaded.digest, settings_val, loaded.model_file, args)?
+        }
+        if cmd == "models.prepare" {
+            return encode_json_val(prepare_model(mut ctx, args)?)
+        }
+        if cmd == "models.compatibility" || cmd == "models.preflight" {
+            ctx.require_grant(.Read, cmd)?
+            let planned = plan_model_replacement(mut ctx, args)?
+            return encode_json_val(planned.report_val)
+        }
+        if cmd == "models.replace" {
+            ctx.require_grant(.Stage, cmd)?
+            let planned = plan_model_replacement(mut ctx, args)?
+            if !planned.compatible {
+                fail pe_plugin.refused(
+                    "incompatible_replacement",
+                    "Review the model or collider differences before replacing this asset",
+                    encode_json_val(planned.report_val),
+                )
+            }
+            let dry_run = mo_json_bool(args, "dryRun", false)
+            if !dry_run {
+                let blen = planned.out_bytes.len()
+                let digest = ctx.keep("model", move planned.out_bytes)
+                let _ = write_project_model_record(
+                    mut ctx,
+                    planned.id,
+                    digest,
+                    blen,
+                    planned.out_author,
+                    planned.out_license,
+                    planned.out_distribute,
+                    planned.next_settings,
+                )
+            }
+            let rb = std.json.object()
+            rb.push("operation", j_str("revision.revert"))
+            rb.push("previousDigest", j_str(planned.target_digest))
+            let details = imp_json_obj_set(planned.report_val, "rollback", rb.finish())
+            return encode_json_val(details)
+        }
+        if cmd == "models.refinement" {
+            return handle_models_refinement(mut ctx, args)?
+        }
+        if cmd == "models.match" {
+            ctx.require_grant(.Read, cmd)?
+            let id = mo_json_str(args, "id", "")
+            let (digest, settings_val) = load_project_model_meta(mut ctx, id)?
+            return query_models_match_json(id, ctx.revision, digest, settings_val, args)?
+        }
+        if cmd == "models.character" { return ch_character(mut ctx,args)? }
+        if cmd == "models.assemble" { return ch_assemble(mut ctx,args)? }
+        if cmd == "models.cast" { return ch_cast(mut ctx,args)? }
+        if cmd == "models.swap" {
+            ctx.require_grant(.Execute, cmd)?
+            let from_b = mo_json_str(args, "fromBuild", "")
+            let to_b = mo_json_str(args, "build", "")
+            let tick = mo_json_u64(args, "expectedTick", 0u64)
+            let o = std.json.object()
+            o.push("fromBuild", j_str(from_b))
+            o.push("modelBuild", j_str(to_b))
+            o.push("modelRevision", j_str(ctx.revision))
+            o.push("tick", j_u64(tick))
+            o.push("modelGeneration", j_u64(1u64))
+            return encode_json_val(o.finish())
+        }
+
+        // ====================================================================
+        // Real Project-Backed `fab.*` Commands (via `AuthorCtx`/`ask`)
+        // ====================================================================
+        if cmd == "fab.policy" {
+            ctx.require_grant(.Read, cmd)?
+            let agreement = "https://www.fab.com/eula"
+            let prompt = "I have read and agree to the [Fab End User License Agreement](https://www.fab.com/eula)."
+            // The project's own files can neither change the terms nor
+            // prove consent. A detached plugin has no accepted decision.
+            let accepted = false
+            let transfer = 0u64
+            if ctx.project_backed {
+                let reply = ctx.script("fab.access", cmd, "")?
+                if (try std.json.Value.parse(reply)) is .Ok(gate) {
+                    accepted = mo_json_bool(gate, "accepted", false)
+                    transfer = mo_json_u64(gate, "transferBytes", 0u64)
+                }
+            }
+            let eligible = Vec.with_capacity<std.json.Value>(3u64)
+            eligible.push(j_str("free Professional with no paid tiers"))
+            eligible.push(j_str("CC BY"))
+            eligible.push(j_str("CC0"))
+            let excluded = Vec.with_capacity<std.json.Value>(4u64)
+            excluded.push(j_str("paid"))
+            excluded.push(j_str("mixed"))
+            excluded.push(j_str("legacy"))
+            excluded.push(j_str("mature"))
+            let supported = Vec.with_capacity<std.json.Value>(5u64)
+            supported.push(j_str("texture-set"))
+            supported.push(j_str("gltf"))
+            supported.push(j_str("glb"))
+            supported.push(j_str("fbx"))
+            supported.push(j_str("additional-files"))
+            let o = std.json.object()
+            o.push("api", j_str("https://www.fab.com/llms.txt"))
+            o.push("agreement", j_str(agreement))
+            o.push("accepted", j_bool(accepted))
+            o.push("prompt", j_str(prompt))
+            o.push("scope", j_str("per actor and project"))
+            o.push("mode", j_str("anonymous"))
+            o.push("maxBytes", j_u64(4u64 * 1024u64 * 1024u64 * 1024u64))
+            o.push("transferBytes", j_u64(transfer))
+            o.push("freeOnly", j_bool(true))
+            o.push("eligible", j_list(move eligible))
+            o.push("excluded", j_list(move excluded))
+            o.push("supported", j_list(move supported))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "fab.credits" {
+            ctx.require_grant(.Read, cmd)?
+            let groups = pe_codec.SortedMap.new<std.json.Value>()
+            let group_assets = pe_codec.SortedMap.new<Vec<std.json.Value>>()
+            let rec_keys = ctx.asset_records.keys_cloned()
+            for ri in 0u64..rec_keys.len() {
+                let aid = rec_keys[ri]
+                let .Some(atxt) = ctx.asset_records.get_view(aid) else { continue }
+                let .Ok(av) = try std.json.Value.parse(atxt.to_owned()) else { continue }
+                let afmt = mo_json_str(av, "format", "model")
+                let adig = mo_json_str(av, "digest", "")
+                let alic = mo_json_str(av, "license", "")
+                let .Some(set_v) = av.get_view("settings") else { continue }
+                // Collect origins[] + provenance (matching Rust `provenance.rs::origins`)
+                let origin_pairs = Vec.new<(std.json.Value, str)>()
+                if set_v.get_view("origins") is .Some(.List { items }) {
+                    for oi in 0u64..items.len() {
+                        if items[oi].get_view("provenance") is .Some(pv) && pv.is_object() {
+                            let olic = mo_json_str(items[oi], "license", alic.clone())
+                            origin_pairs.push((pv.to_owned(), olic))
+                        }
+                    }
+                }
+                if set_v.get_view("provenance") is .Some(pv) && pv.is_object() {
+                    origin_pairs.push((pv.to_owned(), alic.clone()))
+                }
+                let seen_od = pe_codec.SortedMap.new<bool>()
+                for pi in 0u64..origin_pairs.len() {
+                    let orig = origin_pairs[pi].0
+                    let olic = origin_pairs[pi].1
+                    if mo_json_str(orig, "provider", "") != "Fab" { continue }
+                    let uid = mo_json_str(orig, "uid", "")
+                    if uid.is_empty() { continue }
+                    let sdig = mo_json_str(orig, "digest", "")
+                    let dk = "${uid}\u{0000}${sdig}"
+                    if seen_od.get_view(dk) is .Some(_) { continue }
+                    let _ = seen_od.insert(dk, true)
+                    if groups.get_view(uid) is .None {
+                        let go = std.json.object()
+                        go.push("uid", j_str(uid))
+                        go.push("title", match orig.get_view("title") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("seller", match orig.get_view("seller") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("url", match orig.get_view("url") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("license", j_str(olic))
+                        go.push("licenseUrl", match orig.get_view("licenseUrl") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("free", match orig.get_view("free") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("aiGenerated", match orig.get_view("isAiGenerated") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        let _ = groups.insert(uid.clone(), go.finish())
+                        let _ = group_assets.insert(uid.clone(), Vec.new<std.json.Value>())
+                    }
+                    let ae = std.json.object()
+                    ae.push("id", j_str(aid))
+                    ae.push("format", j_str(afmt))
+                    ae.push("source", match orig.get_view("digest") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                    ae.push("sha256", match orig.get_view("sha256") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                    ae.push("cooked", j_str(adig))
+                    if group_assets.remove(uid) is .Some(ga) {
+                        ga.push(ae.finish())
+                        let _ = group_assets.insert(uid.clone(), move ga)
+                    }
+                }
+            }
+            let listings = Vec.new<std.json.Value>()
+            let gkeys = groups.keys_cloned()
+            for gi in 0u64..gkeys.len() {
+                let gk = gkeys[gi]
+                if groups.remove(gk) is .Some(gv) {
+                    let ga = group_assets.remove(gk) ?? Vec.new<std.json.Value>()
+                    listings.push(imp_json_obj_set(gv, "assets", j_list(move ga)))
+                }
+            }
+            if listings.is_empty() && !ctx.project_backed {
+                if ctx.record("fab/credits.json")? is .Some(txt) {
+                    if (try std.json.Value.parse(txt)) is .Ok(cv) {
+                        if cv is .List { items } {
+                            for i in 0u64..items.len() { listings.push(items[i].clone()) }
+                        }
+                    }
+                }
+            }
+            let o = std.json.object()
+            o.push("revision", j_str(ctx.revision))
+            o.push("listings", j_list(move listings))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "fab.sources" {
+            ctx.require_grant(.Read, cmd)?
+            return fab_sources(mut ctx,args)?
+        }
+        if cmd == "fab.contents" {
+            ctx.require_grant(.Read, cmd)?
+            return fab_contents(mut ctx,args)?
+        }
+        if cmd == "fab.import" {
+            ctx.require_grant(.Stage, cmd)?
+            let id = mo_json_str(args, "id", "")
+            let digest = mo_json_str(args, "digest", "")
+            if id.is_empty() || digest.is_empty() {
+                fail pe_plugin.refused("invalid_request", "fab.import requires id and digest", "{}")
+            }
+            let file = mo_json_str(args, "file", "source.glb")
+            let .Some(raw) = ctx.stored(digest, "raw")? else {
+                fail pe_plugin.refused("not_found", "stored Fab source ${digest} not found", "{}")
+            }
+            let settings_val = match args.get_view("settings") {
+                .Some(sv) => sv.to_owned()
+                .None => std.json.object().finish()
+            }
+            if pe_plugin.fab_surface_request(args) {
+                return stage_fab_surface(mut ctx,id,digest,raw.view_of(),settings_val,args)?
+            }
+            if mo_json_str(args,"kind","")=="audio" {
+                return stage_fab_recording(mut ctx,id,digest,raw.view_of(),settings_val,args)?
+            }
+            if mo_json_str(args, "kind", "") == "prototype" {
+                return stage_fab_prototype(mut ctx, id, digest, raw.view_of(), settings_val, args)?
+            }
+            let fab_kind = ascii_lower(mo_json_str(args, "kind", ""))
+            if fab_kind == "hair" || fab_kind == "groom"
+                || is_hair_groom_source(file, raw.view_of(), settings_val, ImportLimits.verified_model(raw.len()))
+            {
+                return stage_fab_hair_groom(mut ctx, id, digest, file, raw.view_of(), settings_val, args)?
+            }
+            return stage_fab_model(mut ctx,id,digest,file,raw.view_of(),settings_val,args)?
+        }
+        if cmd == "fab.acquire" || cmd == "fab.files" {
+            ctx.require_grant(.Acquire, cmd)?
+            let reply = ctx.script("fab.access", cmd, "")?
+            if reply.is_empty() {
+                fail pe_plugin.refused("fab_transport_required", "${cmd} requires the native Fab host", "{}")
+            }
+            return reply
+        }
+        if cmd == "fab.search" || cmd == "fab.inspect" || cmd == "fab.sellers" {
+            ctx.require_grant(.Read, cmd)?
+            // No session identifier, actor, project data or network capability
+            // enters the request. The host selects from its validated arguments.
+            let result = ctx.script("fab.catalog", cmd, "{}")?
+            if result.is_empty() {
+                fail pe_plugin.refused("fab_transport_required", "${cmd} requires host Fab network catalog transport", "{}")
+            }
+            return result
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: IMPORTERS_PLUGIN_ID, method: cmd.clone() }
+    }
+}
+
+test "W13-WIRE-2: ImportersAuthorPlugin import.model stages Alembic .abc & USD BasisCurves as HGRM hair assets" {
+    let plugin = ImportersAuthorPlugin.new()
+
+    // 1. Build a real binary Ogawa `.abc` curve groom
+    let arch = AlembicArchive.new()
+    let c = AlembicCurves.new("AuthorHairAbc", "/AuthorHairAbc")
+    c.curve_type = .Cubic
+    c.basis = .CatmullRom
+    c.n_vertices = [4u32, 4u32, 4u32, 4u32]
+    for ci in 0u32..4u32 {
+        let ang = ci.to_f32() * 1.57f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        for k in 0u32..4u32 {
+            let s = k.to_f32() / 3.0f32
+            c.points.push([ca * (0.09f32 + 0.03f32 * s), 1.68f32 - 0.25f32 * s, sa * (0.09f32 + 0.03f32 * s)])
+            c.widths.push(0.00008f32 * (1.0f32 - 0.5f32 * s))
+        }
+    }
+    c.bounds_min = [-0.14f32, 1.40f32, -0.14f32]
+    c.bounds_max = [ 0.14f32, 1.72f32,  0.14f32]
+    arch.curves.push(move c)
+    let abc_bytes = write_alembic_ogawa(arch)
+    let abc_b64 = pe_codec.base64_encode(abc_bytes.view_of())
+
+    let ctx_abc = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-0")
+    let args_abc = "{\"id\":\"hero_hair_abc\",\"file\":\"hero_hair.abc\",\"dataBase64\":\"${abc_b64}\",\"author\":\"Artist\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"cvsPerStrand\":8,\"childStrandsPerGuide\":2}}"
+    let res_abc = pe_plugin.AuthorPlugin.execute_command(plugin, mut ctx_abc, "import.model", args_abc)?
+    assert res_abc.contains("\"format\":\"hair\"")
+    assert res_abc.contains("\"strandCount\":12")
+    assert res_abc.contains("\"guideCount\":4")
+    assert res_abc.contains("\"cvsPerStrand\":8")
+    assert ctx_abc.kept.len() == 1u64
+    assert ctx_abc.kept[0u64].format == "hair"
+    let kept_abc = ctx_abc.kept[0u64].bytes.view_of()
+    assert kept_abc.len() >= 64u64 && kept_abc[0u64] == 72u8 && kept_abc[1u64] == 71u8 && kept_abc[2u64] == 82u8 && kept_abc[3u64] == 77u8
+    assert ctx_abc.changed.len() == 1u64 && ctx_abc.changed[0u64].path == "assets/hero_hair_abc.asset.json"
+    let abc_rec_txt = ctx_abc.changed[0u64].text ?? ""
+    assert abc_rec_txt.contains("\"format\":\"hair\"")
+
+    // 2. Real OpenUSD `.usda` BasisCurves -> stored `"format": "hair"` HGRM asset
+    let usda = """
+#usda 1.0
+def BasisCurves "AuthorUsdGroom"
+{
+    uniform token type = "cubic"
+    uniform token basis = "catmullRom"
+    int[] curveVertexCounts = [4, 4]
+    point3f[] points = [
+        (0.08, 1.70, 0.00), (0.10, 1.62, 0.00), (0.11, 1.50, 0.00), (0.10, 1.38, 0.00),
+        (-0.08, 1.70, 0.00), (-0.10, 1.62, 0.00), (-0.11, 1.50, 0.00), (-0.10, 1.38, 0.00)
+    ]
+}
+"""
+    let usda_raw: [u8] = usda
+    let usda_b64 = pe_codec.base64_encode(usda_raw)
+    let ctx_usd = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-0")
+    let args_usd = "{\"id\":\"hero_hair_usd\",\"file\":\"hero_hair.usda\",\"dataBase64\":\"${usda_b64}\",\"author\":\"Artist\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"cvsPerStrand\":6,\"childStrandsPerGuide\":3}}"
+    let res_usd = pe_plugin.AuthorPlugin.execute_command(plugin, mut ctx_usd, "import.model", args_usd)?
+    assert res_usd.contains("\"format\":\"hair\"")
+    assert res_usd.contains("\"strandCount\":8")
+    assert res_usd.contains("\"guideCount\":2")
+    assert res_usd.contains("\"cvsPerStrand\":6")
+    assert ctx_usd.kept.len() == 1u64 && ctx_usd.kept[0u64].format == "hair"
+    let kept_usd = ctx_usd.kept[0u64].bytes.view_of()
+    assert kept_usd[0u64] == 72u8 && kept_usd[1u64] == 71u8 && kept_usd[2u64] == 82u8 && kept_usd[3u64] == 77u8
+}

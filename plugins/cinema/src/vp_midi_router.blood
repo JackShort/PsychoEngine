@@ -1,0 +1,297 @@
+/// Routes MIDI controls to smoothed values.
+namespace pe_cinema
+
+// --- Deterministic `MidiRouter` (Normalized `0..1` Mapping + Exponential Smoothing) ---
+
+@derive(Copy, Eq, Show)
+pub enum MidiBindingKind {
+    ControlChange7 { channel: u8, controller: u8 }
+    ControlChange14 { channel: u8, cc_msb: u8 }
+    NoteVelocity { channel: u8, note: u8 }
+    NoteToggle { channel: u8, note: u8 }
+    PitchBend { channel: u8 }
+    PolyAftertouch { channel: u8, note: u8 }
+    ChannelAftertouch { channel: u8 }
+}
+
+/// One deterministic MIDI-to-parameter route (move-only).
+pub struct MidiRouteBinding {
+    pub target_id: str
+    pub kind: MidiBindingKind
+    pub smoothing_tau_sec: f64
+    pub target_norm: f64
+    pub smoothed_norm: f64
+    pub out_min: f64
+    pub out_max: f64
+    pub raw_msb: u8
+    pub toggle_state: bool
+}
+
+@deterministic
+pub fn MidiRouteBinding.clone_binding(b: MidiRouteBinding) -> MidiRouteBinding {
+    MidiRouteBinding {
+        target_id: b.target_id.clone()
+        kind: b.kind
+        smoothing_tau_sec: b.smoothing_tau_sec
+        target_norm: b.target_norm
+        smoothed_norm: b.smoothed_norm
+        out_min: b.out_min
+        out_max: b.out_max
+        raw_msb: b.raw_msb
+        toggle_state: b.toggle_state
+    }
+}
+
+/// Deterministic MIDI 1.0 + MIDI 2.0 UMP control router mapping triggers into normalized
+/// `[0.0, 1.0]` (and scaled `[out_min, out_max]`) parameter values with exponential smoothing.
+/// Strictly O(1) zero-alloc dormant when `bindings.is_empty()`.
+pub struct MidiRouter {
+    pub bindings: Vec<MidiRouteBinding>
+    pub mtc_decoder: MtcQuarterFrameDecoder
+    pub last_mtc: Option<SmpteTimecode>
+    pub messages_processed: u64
+}
+
+@deterministic
+pub fn MidiRouter.new(compensate_mtc_delay: bool) -> MidiRouter {
+    MidiRouter {
+        bindings: Vec.new<MidiRouteBinding>()
+        mtc_decoder: MtcQuarterFrameDecoder.new(compensate_mtc_delay)
+        last_mtc: .None
+        messages_processed: 0u64
+    }
+}
+
+@deterministic
+pub fn MidiRouter.clone_router(r: MidiRouter) -> MidiRouter {
+    let bs = Vec.with_capacity<MidiRouteBinding>(r.bindings.len())
+    for i in 0u64..r.bindings.len() { bs.push(r.bindings[i].clone_binding()) }
+    MidiRouter {
+        bindings: move bs
+        mtc_decoder: r.mtc_decoder
+        last_mtc: r.last_mtc
+        messages_processed: r.messages_processed
+    }
+}
+
+@deterministic
+@inline
+pub fn MidiRouter.is_dormant(r: MidiRouter) -> bool {
+    r.bindings.is_empty()
+}
+
+/// Adds a normalized `[0.0, 1.0]` route with optional output scaling `[out_min, out_max]`
+/// and exponential smoothing time constant `smoothing_tau_sec` (`0.0` = immediate).
+@deterministic
+pub fn MidiRouter.bind(
+    mut r: MidiRouter,
+    target_id: str,
+    kind: MidiBindingKind,
+    smoothing_tau_sec: f64,
+    out_min: f64,
+    out_max: f64,
+    initial_norm: f64,
+) {
+    let init = pe_math.f64_clamp(if std.f64.is_finite(initial_norm) { initial_norm } else { 0.0 }, 0.0, 1.0)
+    let tau = pe_math.f64_max(if std.f64.is_finite(smoothing_tau_sec) { smoothing_tau_sec } else { 0.0 }, 0.0)
+    r.bindings.push(MidiRouteBinding {
+        target_id: target_id.clone()
+        kind
+        smoothing_tau_sec: tau
+        target_norm: init
+        smoothed_norm: init
+        out_min: if std.f64.is_finite(out_min) { out_min } else { 0.0 }
+        out_max: if std.f64.is_finite(out_max) { out_max } else { 1.0 }
+        raw_msb: 0u8
+        toggle_state: init >= 0.5
+    })
+}
+
+/// Routes a single decoded `MidiMessage` (MIDI 1.0 or MIDI 2.0 UMP) through all bindings
+/// and the embedded MTC Quarter-Frame decoder.
+@deterministic
+pub fn MidiRouter.ingest_message(mut r: MidiRouter, msg: MidiMessage) fails { CinemaError } {
+    if msg is .MtcQuarterFrame { group: _, data } {
+        r.messages_processed += 1u64
+        if r.mtc_decoder.feed_byte(data)? is .Some(tc) {
+            r.last_mtc = .Some(tc)
+        }
+        return
+    }
+    if r.bindings.is_empty() { return }
+    r.messages_processed += 1u64
+
+    for i in 0u64..r.bindings.len() {
+        let updated = false
+        let new_val = r.bindings[i].target_norm
+
+        match r.bindings[i].kind {
+            .ControlChange7 { channel, controller } => {
+                if msg is .ControlChange { group: _, channel: mch, controller: mcc, value, value32, is_midi2 } {
+                    if mch == channel && mcc == controller {
+                        new_val = if is_midi2 {
+                            value32.to_f64() / 4294967295.0
+                        } else {
+                            (value & 0x7fu8).to_f64() / 127.0
+                        }
+                        updated = true
+                    }
+                }
+            }
+            .ControlChange14 { channel, cc_msb } => {
+                if msg is .ControlChange { group: _, channel: mch, controller: mcc, value, value32, is_midi2 } {
+                    if mch == channel {
+                        if is_midi2 && mcc == cc_msb {
+                            new_val = value32.to_f64() / 4294967295.0
+                            updated = true
+                        } else if !is_midi2 && mcc == cc_msb {
+                            r.bindings[i].raw_msb = value & 0x7fu8
+                            // Immediately update coarse estimate until LSB arrives
+                            let v14 = r.bindings[i].raw_msb.to_u16() << 7u16
+                            new_val = v14.to_f64() / 16383.0
+                            updated = true
+                        } else if !is_midi2 && cc_msb <= 31u8 && mcc == (cc_msb + 32u8) {
+                            let v14 = (r.bindings[i].raw_msb.to_u16() << 7u16) | (value & 0x7fu8).to_u16()
+                            new_val = v14.to_f64() / 16383.0
+                            updated = true
+                        }
+                    }
+                }
+            }
+            .NoteVelocity { channel, note } => {
+                if msg is .NoteOn { group: _, channel: mch, note: mn, velocity, velocity16, is_midi2 } {
+                    if mch == channel && mn == note {
+                        new_val = if is_midi2 {
+                            velocity16.to_f64() / 65535.0
+                        } else {
+                            (velocity & 0x7fu8).to_f64() / 127.0
+                        }
+                        updated = true
+                    }
+                } else if msg is .NoteOff { group: _, channel: mch, note: mn, velocity: _, velocity16: _, is_midi2: _ } {
+                    if mch == channel && mn == note {
+                        new_val = 0.0
+                        updated = true
+                    }
+                }
+            }
+            .NoteToggle { channel, note } => {
+                if msg is .NoteOn { group: _, channel: mch, note: mn, velocity, velocity16, is_midi2 } {
+                    let active_hit = if is_midi2 { velocity16 > 0u16 } else { velocity > 0u8 }
+                    if mch == channel && mn == note && active_hit {
+                        r.bindings[i].toggle_state = !r.bindings[i].toggle_state
+                        new_val = if r.bindings[i].toggle_state { 1.0 } else { 0.0 }
+                        updated = true
+                    }
+                }
+            }
+            .PitchBend { channel } => {
+                if msg is .PitchBend { group: _, channel: mch, value14, value32, is_midi2 } {
+                    if mch == channel {
+                        new_val = if is_midi2 {
+                            value32.to_f64() / 4294967295.0
+                        } else {
+                            (value14 & 0x3fffu16).to_f64() / 16383.0
+                        }
+                        updated = true
+                    }
+                }
+            }
+            .PolyAftertouch { channel, note } => {
+                if msg is .PolyAftertouch { group: _, channel: mch, note: mn, pressure, value32, is_midi2 } {
+                    if mch == channel && mn == note {
+                        new_val = if is_midi2 {
+                            value32.to_f64() / 4294967295.0
+                        } else {
+                            (pressure & 0x7fu8).to_f64() / 127.0
+                        }
+                        updated = true
+                    }
+                }
+            }
+            .ChannelAftertouch { channel } => {
+                if msg is .ChannelAftertouch { group: _, channel: mch, pressure, value32, is_midi2 } {
+                    if mch == channel {
+                        new_val = if is_midi2 {
+                            value32.to_f64() / 4294967295.0
+                        } else {
+                            (pressure & 0x7fu8).to_f64() / 127.0
+                        }
+                        updated = true
+                    }
+                }
+            }
+        }
+
+        if updated {
+            let clamped = pe_math.f64_clamp(new_val, 0.0, 1.0)
+            r.bindings[i].target_norm = clamped
+            if r.bindings[i].smoothing_tau_sec <= 1e-12 {
+                r.bindings[i].smoothed_norm = clamped
+            }
+        }
+    }
+}
+
+/// Advances deterministic exponential smoothing across all bindings by `dt_sec`.
+/// Strictly O(1) zero-alloc when dormant (`bindings.is_empty()`).
+@deterministic
+pub fn MidiRouter.step_smoothing(mut r: MidiRouter, dt_sec: f64) {
+    if r.bindings.is_empty() { return }
+    if !std.f64.is_finite(dt_sec) || dt_sec <= 0.0 { return }
+    for i in 0u64..r.bindings.len() {
+        let tau = r.bindings[i].smoothing_tau_sec
+        if tau <= 1e-12 {
+            r.bindings[i].smoothed_norm = r.bindings[i].target_norm
+        } else {
+            let alpha = 1.0 - std.f64.exp(-dt_sec / tau)
+            let cur = r.bindings[i].smoothed_norm
+            let dst = r.bindings[i].target_norm
+            r.bindings[i].smoothed_norm = pe_math.f64_clamp(cur + (dst - cur) * alpha, 0.0, 1.0)
+        }
+    }
+}
+
+/// Reads the current smoothed normalized value `[0.0, 1.0]` for `target_id`.
+@deterministic
+pub fn MidiRouter.get_normalized(r: MidiRouter, target_id: str) -> Option<f64> {
+    if r.bindings.is_empty() { return .None }
+    for i in 0u64..r.bindings.len() {
+        if r.bindings[i].target_id == target_id {
+            return .Some(r.bindings[i].smoothed_norm)
+        }
+    }
+    .None
+}
+
+/// Reads the current smoothed value scaled into `[out_min, out_max]` for `target_id`.
+@deterministic
+pub fn MidiRouter.get_scaled(r: MidiRouter, target_id: str) -> Option<f64> {
+    if r.bindings.is_empty() { return .None }
+    for i in 0u64..r.bindings.len() {
+        if r.bindings[i].target_id == target_id {
+            let n = r.bindings[i].smoothed_norm
+            return .Some(r.bindings[i].out_min + (r.bindings[i].out_max - r.bindings[i].out_min) * n)
+        }
+    }
+    .None
+}
+
+/// Deterministic BLAKE3 digest of `MidiRouter` state (for `std.Cow` rollback proofs).
+@deterministic
+pub fn MidiRouter.digest(r: MidiRouter) -> str {
+    let buf = Vec.with_capacity<u8>(64u64)
+    vp_put_u64_be(mut buf, r.messages_processed)
+    vp_put_u32_be(mut buf, r.bindings.len().to_u32())
+    for i in 0u64..r.bindings.len() {
+        let b = r.bindings[i]
+        let tb: [u8] = b.target_id
+        vp_put_u32_be(mut buf, tb.len().to_u32())
+        for k in 0u64..tb.len() { buf.push(tb[k]) }
+        vp_put_u64_be(mut buf, std.f64.to_bits(b.target_norm))
+        vp_put_u64_be(mut buf, std.f64.to_bits(b.smoothed_norm))
+        buf.push(b.raw_msb)
+        buf.push(if b.toggle_state { 1u8 } else { 0u8 })
+    }
+    pe_codec.digest(buf.view_of())
+}

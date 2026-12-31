@@ -1,0 +1,400 @@
+/// Traversal orders of Draco attributes, and the octahedral and wrap transforms.
+namespace pe_importers
+
+// ============================================================================
+// Attribute Traversals (DFS & MaxPredictionDegree)
+// ============================================================================
+
+priv struct DracoTraversal {
+    point_ids: Vec<u32>
+    data_to_corner: Vec<u32>
+    vert_to_data: Vec<i32>
+}
+
+priv fn draco_traverse_dfs(ct: DracoCornerTable, faces: [u32]) -> DracoTraversal {
+    let nv = ct.num_vertices()
+    let nf = ct.num_faces()
+    let point_ids = Vec.with_capacity<u32>(nv)
+    let data_to_corner = Vec.with_capacity<u32>(nv)
+    let vert_to_data = Vec.filled<i32>(nv, -1i32)
+    let vis_v = Vec.filled<bool>(nv, false)
+    let vis_f = Vec.filled<bool>(nf, false)
+    let stack = Vec.new<u32>()
+
+    for f in 0u64..nf {
+        if vis_f[f] { continue }
+        let start_c = (f * 3u64).to_u32()
+        let next_c = ct_next(start_c)
+        let prev_c = ct_prev(start_c)
+        let next_v = ct.vert(next_c)
+        let prev_v = ct.vert(prev_c)
+        if next_v == DRACO_INVALID_U32 || prev_v == DRACO_INVALID_U32 { continue }
+        if !vis_v[next_v.to_u64()] {
+            vis_v[next_v.to_u64()] = true
+            vert_to_data[next_v.to_u64()] = point_ids.len().to_i32()
+            point_ids.push(faces[next_c.to_u64()])
+            data_to_corner.push(next_c)
+        }
+        if !vis_v[prev_v.to_u64()] {
+            vis_v[prev_v.to_u64()] = true
+            vert_to_data[prev_v.to_u64()] = point_ids.len().to_i32()
+            point_ids.push(faces[prev_c.to_u64()])
+            data_to_corner.push(prev_c)
+        }
+        stack.push(start_c)
+        while !stack.is_empty() {
+            let cid = stack.pop() ?? DRACO_INVALID_U32
+            if cid == DRACO_INVALID_U32 { continue }
+            let fid = (cid / 3u32).to_u64()
+            if fid >= nf || vis_f[fid] { continue }
+            while true {
+                vis_f[fid] = true
+                let vid = ct.vert(cid)
+                if vid == DRACO_INVALID_U32 { break }
+                if !vis_v[vid.to_u64()] {
+                    let on_bnd = ct.is_vert_on_boundary(vid)
+                    vis_v[vid.to_u64()] = true
+                    vert_to_data[vid.to_u64()] = point_ids.len().to_i32()
+                    point_ids.push(faces[cid.to_u64()])
+                    data_to_corner.push(cid)
+                    if !on_bnd {
+                        cid = ct.right_corner(cid)
+                        if cid == DRACO_INVALID_U32 { break }
+                        fid = (cid / 3u32).to_u64()
+                        continue
+                    }
+                }
+                let rc = ct.right_corner(cid)
+                let lc = ct.left_corner(cid)
+                let rvis = rc == DRACO_INVALID_U32 || vis_f[(rc / 3u32).to_u64()]
+                let lvis = lc == DRACO_INVALID_U32 || vis_f[(lc / 3u32).to_u64()]
+                if rvis {
+                    if lvis { break }
+                    cid = lc
+                    fid = (lc / 3u32).to_u64()
+                } else if lvis {
+                    cid = rc
+                    fid = (rc / 3u32).to_u64()
+                } else {
+                    stack.push(lc)
+                    stack.push(rc)
+                    break
+                }
+            }
+        }
+    }
+    DracoTraversal { point_ids: move point_ids, data_to_corner: move data_to_corner, vert_to_data: move vert_to_data }
+}
+
+priv fn draco_traverse_max_pred_degree(ct: DracoCornerTable, faces: [u32]) -> DracoTraversal {
+    let nv = ct.num_vertices()
+    let nf = ct.num_faces()
+    let point_ids = Vec.with_capacity<u32>(nv)
+    let data_to_corner = Vec.with_capacity<u32>(nv)
+    let vert_to_data = Vec.filled<i32>(nv, -1i32)
+    let vis_v = Vec.filled<bool>(nv, false)
+    let vis_f = Vec.filled<bool>(nf, false)
+    let pred_deg = Vec.filled<i32>(nv, 0i32)
+    let st0 = Vec.new<u32>()
+    let st1 = Vec.new<u32>()
+    let st2 = Vec.new<u32>()
+    let best_p: u64 = 0u64
+
+    for f in 0u64..nf {
+        let start_c = (f * 3u64).to_u32()
+        st0.push(start_c)
+        best_p = 0u64
+        let pre: [u32; 3] = [ct_next(start_c), ct_prev(start_c), start_c]
+        for k in 0u64..3u64 {
+            let c = pre[k]
+            let v = ct.vert(c)
+            if v != DRACO_INVALID_U32 && !vis_v[v.to_u64()] {
+                vis_v[v.to_u64()] = true
+                vert_to_data[v.to_u64()] = point_ids.len().to_i32()
+                point_ids.push(faces[c.to_u64()])
+                data_to_corner.push(c)
+            }
+        }
+        while true {
+            let cid = DRACO_INVALID_U32
+            if best_p <= 0u64 && !st0.is_empty() { cid = st0.pop() ?? DRACO_INVALID_U32; best_p = 0u64 }
+            else if best_p <= 1u64 && !st1.is_empty() { cid = st1.pop() ?? DRACO_INVALID_U32; best_p = 1u64 }
+            else if !st2.is_empty() { cid = st2.pop() ?? DRACO_INVALID_U32; best_p = 2u64 }
+            if cid == DRACO_INVALID_U32 { break }
+            let f0 = (cid / 3u32).to_u64()
+            if f0 >= nf || vis_f[f0] { continue }
+
+            while true {
+                let fid = (cid / 3u32).to_u64()
+                if fid >= nf { break }
+                vis_f[fid] = true
+                let vid = ct.vert(cid)
+                if vid != DRACO_INVALID_U32 && !vis_v[vid.to_u64()] {
+                    vis_v[vid.to_u64()] = true
+                    vert_to_data[vid.to_u64()] = point_ids.len().to_i32()
+                    point_ids.push(faces[cid.to_u64()])
+                    data_to_corner.push(cid)
+                }
+                let rc = ct.right_corner(cid)
+                let lc = ct.left_corner(cid)
+                let rvis = rc == DRACO_INVALID_U32 || vis_f[(rc / 3u32).to_u64()]
+                let lvis = lc == DRACO_INVALID_U32 || vis_f[(lc / 3u32).to_u64()]
+
+                if !lvis {
+                    let lv = ct.vert(lc)
+                    let lp: u64 = if lv == DRACO_INVALID_U32 { 2u64 } else if vis_v[lv.to_u64()] { 0u64 } else {
+                        pred_deg[lv.to_u64()] += 1i32
+                        if pred_deg[lv.to_u64()] > 1i32 { 1u64 } else { 2u64 }
+                    }
+                    if rvis && lp <= best_p { cid = lc; continue }
+                    if lp == 0u64 { st0.push(lc) } else if lp == 1u64 { st1.push(lc) } else { st2.push(lc) }
+                    if lp < best_p { best_p = lp }
+                }
+                if !rvis {
+                    let rv = ct.vert(rc)
+                    let rp: u64 = if rv == DRACO_INVALID_U32 { 2u64 } else if vis_v[rv.to_u64()] { 0u64 } else {
+                        pred_deg[rv.to_u64()] += 1i32
+                        if pred_deg[rv.to_u64()] > 1i32 { 1u64 } else { 2u64 }
+                    }
+                    if rp <= best_p { cid = rc; continue }
+                    if rp == 0u64 { st0.push(rc) } else if rp == 1u64 { st1.push(rc) } else { st2.push(rc) }
+                    if rp < best_p { best_p = rp }
+                }
+                break
+            }
+        }
+    }
+    DracoTraversal { point_ids: move point_ids, data_to_corner: move data_to_corner, vert_to_data: move vert_to_data }
+}
+
+// ============================================================================
+// Octahedral Normal & Wrap Prediction Transforms
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct DracoOctBox {
+    qbits: i32
+    max_q: i32
+    max_val: i32
+    center: i32
+    dequant_scale: f32
+}
+
+fn DracoOctBox.from_bits(q: i32) -> DracoOctBox fails { ImportError } {
+    if q < 2i32 || q > 30i32 { fail .InvalidData { reason: "Draco stream rejected: invalid octahedron bits" } }
+    let max_q = (1i32 << q) - 1i32
+    let max_val = max_q - 1i32
+    DracoOctBox { qbits: q, max_q, max_val, center: max_val / 2i32, dequant_scale: 2.0f32 / max_val.to_f32() }
+}
+
+priv fn DracoOctBox.from_max_q(max_q: i32) -> DracoOctBox fails { ImportError } {
+    if max_q < 3i32 || ((max_q + 1i32) & max_q) != 0i32 {
+        fail .InvalidData { reason: "Draco stream rejected: invalid octahedron max_quantized_value" }
+    }
+    let q: i32 = 0i32
+    let tmp = max_q
+    while tmp > 0i32 { tmp = tmp >> 1i32; q += 1i32 }
+    DracoOctBox.from_bits(q)?
+}
+
+@overflow(wrap)
+priv fn DracoOctBox.is_in_diamond(o: DracoOctBox, s: i32, t: i32) -> bool {
+    let as_u = if s < 0i32 { (0i32 - s).to_u32() } else { s.to_u32() }
+    let at_u = if t < 0i32 { (0i32 - t).to_u32() } else { t.to_u32() }
+    (as_u + at_u) <= o.center.to_u32()
+}
+
+@overflow(wrap)
+priv fn DracoOctBox.invert_diamond(o: DracoOctBox, s: i32, t: i32) -> (i32, i32) {
+    let ss: i32 = if s >= 0i32 && t >= 0i32 { 1i32 } else if s <= 0i32 && t <= 0i32 { -1i32 } else if s > 0i32 { 1i32 } else { -1i32 }
+    let st: i32 = if s >= 0i32 && t >= 0i32 { 1i32 } else if s <= 0i32 && t <= 0i32 { -1i32 } else if t > 0i32 { 1i32 } else { -1i32 }
+    let cs = (ss * o.center).to_u32()
+    let ct = (st * o.center).to_u32()
+    let us = s.to_u32() + s.to_u32() - cs
+    let ut = t.to_u32() + t.to_u32() - ct
+    if ss * st >= 0i32 {
+        let tmp = us
+        us = (0i32 - ut.to_i32()).to_u32()
+        ut = (0i32 - tmp.to_i32()).to_u32()
+    } else {
+        let tmp = us; us = ut; ut = tmp
+    }
+    let ns = (us + cs).to_i32() / 2i32
+    let nt = (ut + ct).to_i32() / 2i32
+    (ns, nt)
+}
+
+@overflow(wrap)
+priv fn DracoOctBox.mod_max(o: DracoOctBox, x: i32) -> i32 {
+    if x > o.center { x - o.max_q } else if x < 0i32 - o.center { x + o.max_q } else { x }
+}
+
+@overflow(wrap)
+priv fn DracoOctBox.canonicalize_oct(o: DracoOctBox, s_in: i32, t_in: i32) -> (i32, i32) {
+    let s = s_in; let t = t_in
+    if (s == 0i32 && (t == 0i32 || t == o.max_val)) || (s == o.max_val && t == 0i32) {
+        return (o.max_val, o.max_val)
+    }
+    if s == 0i32 && t > o.center { t = o.center - (t - o.center) }
+    else if s == o.max_val && t < o.center { t = o.center + (o.center - t) }
+    else if t == o.max_val && s < o.center { s = o.center + (o.center - s) }
+    else if t == 0i32 && s > o.center { s = o.center - (s - o.center) }
+    (s, t)
+}
+
+@overflow(wrap)
+fn DracoOctBox.canonicalize_vec(o: DracoOctBox, v: [i32; 3]) -> [i32; 3] {
+    let a0 = (if v[0u64] < 0i32 { 0i32 - v[0u64] } else { v[0u64] }).to_i64()
+    let a1 = (if v[1u64] < 0i32 { 0i32 - v[1u64] } else { v[1u64] }).to_i64()
+    let a2 = (if v[2u64] < 0i32 { 0i32 - v[2u64] } else { v[2u64] }).to_i64()
+    let abs_sum = a0 + a1 + a2
+    if abs_sum == 0i64 { return [o.center, 0i32, 0i32] }
+    let x = ((v[0u64].to_i64() * o.center.to_i64()) / abs_sum).to_i32()
+    let y = ((v[1u64].to_i64() * o.center.to_i64()) / abs_sum).to_i32()
+    let ax = if x < 0i32 { 0i32 - x } else { x }
+    let ay = if y < 0i32 { 0i32 - y } else { y }
+    let rem = o.center - ax - ay
+    let z = if v[2u64] >= 0i32 { rem } else { 0i32 - rem }
+    [x, y, z]
+}
+
+@overflow(wrap)
+fn DracoOctBox.vec_to_oct(o: DracoOctBox, v: [i32; 3]) -> (i32, i32) {
+    let s: i32 = 0i32
+    let t: i32 = 0i32
+    if v[0u64] >= 0i32 {
+        s = v[1u64] + o.center
+        t = v[2u64] + o.center
+    } else {
+        let az = if v[2u64] < 0i32 { 0i32 - v[2u64] } else { v[2u64] }
+        let ay = if v[1u64] < 0i32 { 0i32 - v[1u64] } else { v[1u64] }
+        s = if v[1u64] < 0i32 { az } else { o.max_val - az }
+        t = if v[2u64] < 0i32 { ay } else { o.max_val - ay }
+    }
+    o.canonicalize_oct(s, t)
+}
+
+fn DracoOctBox.oct_to_unit_vec(o: DracoOctBox, s: i32, t: i32) -> [f32; 3] {
+    let y = s.to_f32() * o.dequant_scale - 1.0f32
+    let z = t.to_f32() * o.dequant_scale - 1.0f32
+    let x = 1.0f32 - std.f32.abs(y) - std.f32.abs(z)
+    if x < 0.0f32 {
+        let xo = 0.0f32 - x
+        y += if y < 0.0f32 { xo } else { 0.0f32 - xo }
+        z += if z < 0.0f32 { xo } else { 0.0f32 - xo }
+    }
+    let n2 = x * x + y * y + z * z
+    if n2 < 1.0e-6f32 { return [0.0f32, 0.0f32, 0.0f32] }
+    let inv = 1.0f32 / std.f32.sqrt(n2)
+    [x * inv, y * inv, z * inv]
+}
+
+@derive(Copy, Eq, Show)
+priv struct DracoPredTransform {
+    kind: i8 // -1=None, 0=Delta, 1=Wrap, 2=Oct, 3=OctCanon
+    wrap_min: i32
+    wrap_max: i32
+    wrap_dif: i32
+    oct: DracoOctBox
+}
+
+fn DracoPredTransform.decode(kind: i8, mut b: DracoBuf) -> DracoPredTransform fails { ImportError } {
+    let dummy_oct = DracoOctBox { qbits: 0i32, max_q: 0i32, max_val: 0i32, center: 0i32, dequant_scale: 0.0f32 }
+    if kind == 1i8 {
+        let mn = b.i32()?
+        let mx = b.i32()?
+        let dif = mx.to_i64() - mn.to_i64()
+        if dif < 0i64 || dif >= 2147483647i64 {
+            fail .InvalidData { reason: "Draco stream rejected: invalid wrap transform bounds" }
+        }
+        return DracoPredTransform { kind, wrap_min: mn, wrap_max: mx, wrap_dif: (1i64 + dif).to_i32(), oct: dummy_oct }
+    }
+    if kind == 2i8 || kind == 3i8 {
+        let max_q = b.i32()?
+        if kind == 3i8 { let _center = b.i32()? }
+        let oct = DracoOctBox.from_max_q(max_q)?
+        return DracoPredTransform { kind, wrap_min: 0i32, wrap_max: 0i32, wrap_dif: 0i32, oct }
+    }
+    DracoPredTransform { kind, wrap_min: 0i32, wrap_max: 0i32, wrap_dif: 0i32, oct: dummy_oct }
+}
+
+priv fn oct_rot_count(p0: i32, p1: i32) -> i32 {
+    if p0 == 0i32 {
+        if p1 == 0i32 { 0i32 } else if p1 > 0i32 { 3i32 } else { 1i32 }
+    } else if p0 > 0i32 {
+        if p1 >= 0i32 { 2i32 } else { 1i32 }
+    } else if p1 <= 0i32 {
+        0i32
+    } else {
+        3i32
+    }
+}
+
+@overflow(wrap)
+priv fn oct_rot_pt(p0: i32, p1: i32, rc: i32) -> (i32, i32) {
+    if rc == 1i32 { (p1, 0i32 - p0) }
+    else if rc == 2i32 { (0i32 - p0, 0i32 - p1) }
+    else if rc == 3i32 { (0i32 - p1, p0) }
+    else { (p0, p1) }
+}
+
+@overflow(wrap)
+fn DracoPredTransform.apply(
+    tr: DracoPredTransform,
+    pred: [i32],
+    mut data: Vec<i32>,
+    off: u64,
+    ncomp: u64,
+) {
+    if tr.kind == 1i8 {
+        for c in 0u64..ncomp {
+            let p = pred[c]
+            if p < tr.wrap_min { p = tr.wrap_min } else if p > tr.wrap_max { p = tr.wrap_max }
+            let sum = p.to_i64() + data[off + c].to_i64()
+            let v: i64 = if sum < tr.wrap_min.to_i64() { sum + tr.wrap_dif.to_i64() }
+                else if sum > tr.wrap_max.to_i64() { sum - tr.wrap_dif.to_i64() }
+                else { sum }
+            data[off + c] = v.to_i32()
+        }
+        return
+    }
+    if tr.kind == 2i8 || tr.kind == 3i8 {
+        let o = tr.oct
+        let p0 = pred[0u64] - o.center
+        let p1 = pred[1u64] - o.center
+        let c0 = data[off]
+        let c1 = data[off + 1u64]
+        let in_d = o.is_in_diamond(p0, p1)
+        if !in_d {
+            let (ns, nt) = o.invert_diamond(p0, p1)
+            p0 = ns; p1 = nt
+        }
+        let in_bl = false
+        let rc: i32 = 0i32
+        if tr.kind == 3i8 {
+            in_bl = (p0 == 0i32 && p1 == 0i32) || (p0 < 0i32 && p1 <= 0i32)
+            rc = oct_rot_count(p0, p1)
+            if !in_bl {
+                let (rs, rt) = oct_rot_pt(p0, p1, rc)
+                p0 = rs; p1 = rt
+            }
+        }
+        let o0 = o.mod_max(p0 + c0)
+        let o1 = o.mod_max(p1 + c1)
+        if tr.kind == 3i8 && !in_bl {
+            let (rs, rt) = oct_rot_pt(o0, o1, (4i32 - rc) % 4i32)
+            o0 = rs; o1 = rt
+        }
+        if !in_d {
+            let (ns, nt) = o.invert_diamond(o0, o1)
+            o0 = ns; o1 = nt
+        }
+        data[off] = o0 + o.center
+        data[off + 1u64] = o1 + o.center
+        return
+    }
+    // Delta / None
+    for c in 0u64..ncomp {
+        data[off + c] = pred[c] + data[off + c]
+    }
+}

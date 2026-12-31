@@ -1,0 +1,192 @@
+/// The server for requests as lines of JSON.
+namespace pe_network
+
+// ============================================================================
+// 4. Real OS `JsonLinesServer` (`tcp.rs`)
+// ============================================================================
+
+priv struct JsonLinesShared {
+    pub stop: bool
+    pub next_id: u64
+    pub incoming: Vec<(u64, HostRequest)>
+    pub replies: Vec<(u64, Option<HostReply>)>
+}
+
+pub linear struct JsonLinesServer {
+    pub listener: std.os.Fd
+    pub shared: std.sync.Shared<std.sync.Mutex<JsonLinesShared>>
+}
+
+pub linear struct JsonLinesHandle {
+    pub addr: str
+    pub port: u16
+    pub shared: std.sync.Shared<std.sync.Mutex<JsonLinesShared>>
+}
+
+pub fn JsonLinesServer.bind() -> (JsonLinesServer, JsonLinesHandle) needs { std.sys.Net } fails { NetworkError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32i32, v6_only: .None }) catch {
+        _ => fail net_err("cannot bind tcp-json listener")
+    }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        fail net_err("set_nonblocking failed")
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => { std.sys.Net.close_quiet(move listener); fail net_err("local_port failed") }
+    }
+    let sh = std.sync.Shared.new_mutex<JsonLinesShared>(JsonLinesShared {
+        stop: false, next_id: 1u64,
+        incoming: Vec.new<(u64, HostRequest)>(),
+        replies: Vec.new<(u64, Option<HostReply>)>(),
+    })
+    let sh2 = std.sync.Shared.share<std.sync.Mutex<JsonLinesShared>>(sh)
+    (
+        JsonLinesServer { listener: move listener, shared: move sh },
+        JsonLinesHandle { addr: "tcp://127.0.0.1:${port}", port, shared: move sh2 },
+    )
+}
+
+priv fn serve_json_line_conn(
+    move fd: std.os.Fd,
+    move shared: std.sync.Shared<std.sync.Mutex<JsonLinesShared>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    defer std.sync.Shared.release_mutex<JsonLinesShared>(move shared)
+
+    let raw = Vec.with_capacity<u8>(256u64)
+    let deadline = std.sys.Clock.now() + 4_000_000_000u64
+    let done_line: bool = false
+    while !done_line && std.sys.Clock.now() < deadline && raw.len() <= JSON_LINE_MAX_BYTES {
+        let r = try net_try_recv(fd, 4096u64)
+        match r {
+            .Ok(.Some(chunk)) => {
+                push_bytes(mut raw, chunk.view_of())
+                for i in 0u64..raw.len() {
+                    if raw[i] == 10u8 { done_line = true; break }
+                }
+            }
+            .Ok(.None) => std.sys.Clock.sleep(std.time.millis(1i64))
+            .Err(_) => break
+        }
+    }
+    let req = parse_json_line_request(raw.view_of())
+    let ticket_id = std.sync.Shared.with_mutex(shared, |mut st| {
+        let id = st.next_id
+        st.next_id += 1u64
+        st.replies.push((id, .None))
+        st.incoming.push((id, move req))
+        id
+    })
+    let reply_opt: Option<HostReply> = .None
+    while std.sys.Clock.now() < deadline {
+        let (got, stopped) = std.sync.Shared.with_mutex(shared, |mut st| {
+            let f: Option<HostReply> = .None
+            for i in 0u64..st.replies.len() {
+                if st.replies[i].0 == ticket_id && st.replies[i].1 is .Some(_) {
+                    f = st.replies[i].1.take()
+                    let last = st.replies.len() - 1u64
+                    if i != last { st.replies.swap(i, last) }
+                    st.replies.truncate(last)
+                    break
+                }
+            }
+            (move f, st.stop)
+        })
+        if got is .Some(rep) { reply_opt = .Some(move rep); break }
+        if stopped { break }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    let out = match reply_opt {
+        .Some(rep) => "{\"status\":${rep.status},\"body\":${std.text.from_utf8_lossy(rep.body.view_of())}}\n"
+        .None => "{\"status\":503,\"body\":{\"message\":\"The game host is busy.\"}}\n"
+    }
+    let ob: [u8] = out
+    let _ = try net_write_all(fd, ob, 4000u64)
+}
+
+priv linear struct JsonLineJob {
+    pub fd: std.os.Fd
+    pub shared: std.sync.Shared<std.sync.Mutex<JsonLinesShared>>
+}
+
+priv fn JsonLineJob.drop_unused(move j: JsonLineJob) needs { std.sys.Net } {
+    let JsonLineJob { fd, shared } = move j
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex<JsonLinesShared>(move shared)
+}
+
+pub fn JsonLinesServer.serve(move srv: JsonLinesServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let JsonLinesServer { listener, shared } = move srv
+    let jobs = std.sync.Channel.new<JsonLineJob>(64u64)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            if std.sync.Shared.with_mutex(shared, |mut st| { st.stop }) { break }
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(cfd) => {
+                    let s2 = std.sync.Shared.share<std.sync.Mutex<JsonLinesShared>>(shared)
+                    match jobs.try_send(JsonLineJob { fd: move cfd, shared: move s2 }) {
+                        .Ok(_) => {
+                            let t = fork {
+                                match jobs.try_recv() {
+                                    .Ok(job) => {
+                                        let JsonLineJob { fd: jfd, shared: jsh } = move job
+                                        serve_json_line_conn(move jfd, move jsh)
+                                    }
+                                    .Err(_) => {}
+                                }
+                            }
+                            tasks.push_linear(move t)
+                        }
+                        .Err(back) => match move back {
+                            .Full { item } => JsonLineJob.drop_unused(move item)
+                            .Closed { item } => JsonLineJob.drop_unused(move item)
+                        }
+                    }
+                }
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
+        for t in move tasks { t.join_ok() }
+    }
+    for rem in move std.sync.Channel.into_vec(move jobs) { JsonLineJob.drop_unused(move rem) }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex<JsonLinesShared>(move shared)
+}
+
+pub fn JsonLinesHandle.receive(h: JsonLinesHandle, timeout_ms: u64) -> Option<(u64, HostRequest)> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let got = std.sync.Shared.with_mutex(h.shared, |mut st| {
+            if st.incoming.is_empty() { return Option<(u64, HostRequest)>.None }
+            let i: u64 = 0u64
+            while i + 1u64 < st.incoming.len() { st.incoming.swap(i, i + 1u64); i += 1u64 }
+            match try st.incoming.pop() { .Ok(v) => .Some(move v), .Err(_) => .None }
+        })
+        if got is .Some(item) { return .Some(move item) }
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+pub fn JsonLinesHandle.respond(h: JsonLinesHandle, ticket_id: u64, move reply: HostReply) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| {
+        for i in 0u64..st.replies.len() {
+            if st.replies[i].0 == ticket_id {
+                st.replies[i].1 = .Some(move reply)
+                break
+            }
+        }
+    })
+}
+
+pub fn JsonLinesHandle.stop(h: JsonLinesHandle) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| { st.stop = true })
+}
+
+pub fn JsonLinesHandle.release(move h: JsonLinesHandle) {
+    let JsonLinesHandle { addr: _, port: _, shared } = move h
+    std.sync.Shared.with_mutex(shared, |mut st| { st.stop = true })
+    std.sync.Shared.release_mutex<JsonLinesShared>(move shared)
+}

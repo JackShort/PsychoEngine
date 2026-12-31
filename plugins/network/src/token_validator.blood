@@ -1,0 +1,515 @@
+/// Verifies session tokens, and refreshes them at a limited rate.
+namespace pe_network
+
+/// Strictly validates an untrusted HS256 JWT:
+/// 1. Bounds-checks raw token and segment lengths BEFORE decoding/allocating.
+/// 2. Enforces `alg == "HS256"` (rejecting `alg: "none"` or unknown algorithms).
+/// 3. Constant-time verifies HMAC-SHA256 signature BEFORE trusting payload claims.
+/// 4. Enforces `iss`, `aud`, `exp`, `nbf`, `iat`, subject revocation, and `jti` replay guard.
+@deterministic
+pub fn TokenValidator.verify_jwt(
+    mut v: TokenValidator,
+    token: str,
+    now_ms: u64,
+    consume_nonce: bool,
+) -> SessionClaims fails { NetworkError } {
+    let raw: [u8] = token
+    if raw.is_empty() || raw.len() > ONLINE_MAX_JWT_BYTES {
+        fail net_fault("invalid_jwt", "JWT exceeds maximum byte length or is empty")
+    }
+    // Locate exact 2 '.' separators without allocating.
+    let dot1: Option<u64> = .None
+    let dot2: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw[i] == 46u8 { // '.'
+            if dot1 is .None { dot1 = .Some(i) }
+            else if dot2 is .None { dot2 = .Some(i) }
+            else { fail net_fault("invalid_jwt", "JWT must contain exactly 3 dot-separated segments") }
+        }
+    }
+    let (.Some(d1), .Some(d2)) = (dot1, dot2) else {
+        fail net_fault("invalid_jwt", "JWT must contain 3 dot-separated segments")
+    }
+    let h_len = d1
+    let p_len = d2 - d1 - 1u64
+    let s_len = raw.len() - d2 - 1u64
+    if h_len == 0u64 || p_len == 0u64 || s_len == 0u64
+        || h_len > ONLINE_MAX_JWT_HDR_SEG_BYTES
+        || p_len > ONLINE_MAX_JWT_SEG_BYTES
+        || s_len > 128u64
+    {
+        fail net_fault("invalid_jwt", "JWT segment length out of strict bounds")
+    }
+
+    let h_b64 = str_slice_range(token, 0u64, d1)
+    let p_b64 = str_slice_range(token, d1 + 1u64, d2)
+    let s_b64 = str_slice_range(token, d2 + 1u64, raw.len())
+
+    // Decode header & enforce HS256, no duplicate keys, and no RFC 7515 `crit` before HMAC/payload.
+    let hdr_bytes = pe_codec.base64_url_decode(h_b64) catch {
+        _ => fail net_fault("invalid_jwt", "invalid Base64URL in JWT header")
+    }
+    let hdr_text = std.text.from_utf8(hdr_bytes) catch {
+        _ => fail net_fault("invalid_jwt", "JWT header is not valid UTF-8")
+    }
+    let hdr_json = std.json.Value.parse(hdr_text) catch {
+        _ => fail net_fault("invalid_jwt", "malformed JWT header JSON")
+    }
+    jwt_reject_duplicate_json_keys(hdr_text)?
+    jwt_check_parsed_obj_no_dups(hdr_json)?
+    jwt_obj_reject_key(hdr_json, "crit")?
+    let alg = jwt_obj_req_str(hdr_json, "alg", 16u64)?
+    if alg != "HS256" {
+        fail net_fault("unsupported_alg", "JWT alg must be HS256 (got '${alg}')")
+    }
+    if jwt_obj_opt_str(hdr_json, "typ", 16u64)? is .Some(typ) {
+        if typ != "JWT" {
+            fail net_fault("invalid_jwt", "JWT typ must be 'JWT'")
+        }
+    }
+    let key_id = match jwt_obj_opt_str(hdr_json, "kid", 64u64)? {
+        .Some(k) => move k
+        .None => "default"
+    }
+    let .Some(secret_v) = v.keys.get_view(key_id) else {
+        fail net_fault("unknown_kid", "signing key '${key_id}' not found")
+    }
+
+    // Constant-time HMAC-SHA256 verification BEFORE parsing payload.
+    let sig_bytes = pe_codec.base64_url_decode(s_b64) catch {
+        _ => fail net_fault("invalid_signature", "invalid Base64URL in JWT signature")
+    }
+    if sig_bytes.len() != 32u64 {
+        fail net_fault("invalid_signature", "HS256 signature must be exactly 32 bytes")
+    }
+    let signing_slice = raw[0u64..d2]
+    let secret_str = secret_v.to_owned()
+    let secret_bytes: [u8] = secret_str
+    let expected_mac = hmac_sha256_raw(secret_bytes, signing_slice)
+    if !ct_eq(sig_bytes.view_of(), expected_mac) {
+        fail net_fault("invalid_signature", "JWT HMAC-SHA256 signature mismatch")
+    }
+
+    // Decode & strictly validate payload claims (rejecting duplicate keys per RFC 7519 §4).
+    let pay_bytes = pe_codec.base64_url_decode(p_b64) catch {
+        _ => fail net_fault("invalid_jwt", "invalid Base64URL in JWT payload")
+    }
+    let pay_text = std.text.from_utf8(pay_bytes) catch {
+        _ => fail net_fault("invalid_jwt", "JWT payload is not valid UTF-8")
+    }
+    let pay_json = std.json.Value.parse(pay_text) catch {
+        _ => fail net_fault("invalid_jwt", "malformed JWT payload JSON")
+    }
+    jwt_reject_duplicate_json_keys(pay_text)?
+    jwt_check_parsed_obj_no_dups(pay_json)?
+
+    let sub = jwt_obj_req_str(pay_json, "sub", ONLINE_MAX_PUID_BYTES)?
+    let plat_s = jwt_obj_req_str(pay_json, "platform", 32u64)?
+    let platform = PlatformKind.parse(plat_s)?
+    let external_id = jwt_obj_req_str(pay_json, "ext_id", ONLINE_MAX_EXT_ID_BYTES)?
+    let acc_chk = AccountId { platform, external_id: external_id.clone() }
+    acc_chk.validate()?
+    let iss = jwt_obj_req_str(pay_json, "iss", ONLINE_MAX_CLAIM_STR_BYTES)?
+    let aud = jwt_obj_req_str(pay_json, "aud", ONLINE_MAX_CLAIM_STR_BYTES)?
+    let jti = jwt_obj_req_str(pay_json, "jti", ONLINE_MAX_NONCE_BYTES)?
+    let iat_ms = jwt_obj_req_u64(pay_json, "iat")?
+    let nbf_ms = jwt_obj_req_u64(pay_json, "nbf")?
+    let exp_ms = jwt_obj_req_u64(pay_json, "exp")?
+    let scope_s = match jwt_obj_opt_scope_str(pay_json, "scope", ONLINE_MAX_CLAIM_STR_BYTES)? {
+        .Some(sc) => move sc
+        .None => ""
+    }
+    let scopes = parse_scopes(scope_s)?
+    let gen64 = jwt_obj_req_u64(pay_json, "gen")?
+    if gen64 > 0xFFFF_FFFFu64 {
+        fail net_fault("invalid_jwt", "JWT gen exceeds u32 range")
+    }
+
+    // Issuer & audience enforcement
+    if iss != v.expected_issuer {
+        fail net_fault("invalid_issuer", "JWT issuer mismatch")
+    }
+    if aud != v.expected_audience {
+        fail net_fault("invalid_audience", "JWT audience mismatch")
+    }
+    // Temporal validity enforcement (overflow-safe)
+    if exp_ms <= iat_ms || nbf_ms > exp_ms {
+        fail net_fault("invalid_jwt", "inconsistent JWT iat/nbf/exp timestamps")
+    }
+    let exp_limit = if exp_ms > 18446744073709551615u64 - v.clock_skew_ms {
+        18446744073709551615u64
+    } else {
+        exp_ms + v.clock_skew_ms
+    }
+    if now_ms > exp_limit {
+        fail net_fault("token_expired", "JWT has expired")
+    }
+    let now_plus_skew = if now_ms > 18446744073709551615u64 - v.clock_skew_ms {
+        18446744073709551615u64
+    } else {
+        now_ms + v.clock_skew_ms
+    }
+    if now_plus_skew < nbf_ms {
+        fail net_fault("token_not_yet_valid", "JWT nbf is in the future")
+    }
+    if iat_ms > now_plus_skew {
+        fail net_fault("invalid_iat", "JWT iat is in the future beyond clock skew")
+    }
+
+    // Subject revocation enforcement
+    if v.revoked_before_ms.get_view(sub) is .Some(cutoff) {
+        if iat_ms <= cutoff {
+            fail net_fault("token_revoked", "session token was revoked for subject")
+        }
+    }
+
+    // Nonce (`jti`) replay guard
+    if v.seen_nonces.contains(jti) {
+        fail net_fault("token_replay", "JWT nonce (jti) has already been used")
+    }
+    if consume_nonce {
+        if v.seen_nonces.len() >= v.max_nonce_cache {
+            let _ = v.prune_expired_nonces(now_ms)
+            if v.seen_nonces.len() >= v.max_nonce_cache {
+                fail net_fault("nonce_cache_full", "replay guard cache full; failing closed")
+            }
+        }
+        let _ = v.seen_nonces.insert(jti.clone(), exp_ms)
+    }
+
+    SessionClaims {
+        sub: move sub
+        platform
+        external_id: move external_id
+        iss: move iss
+        aud: move aud
+        iat_ms
+        nbf_ms
+        exp_ms
+        jti: move jti
+        scopes
+        session_gen: gen64.to_u32()
+    }
+}
+
+// ============================================================================
+// 6. Rate-Limited Token Refresh State Machine (`TokenRefreshMachine`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum RefreshState {
+    Active
+    CoolingDown
+    Revoked
+}
+
+/// Rate-limiting and token-lifetime policy for `TokenRefreshMachine` (48 B, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct RefreshConfig {
+    pub window_ms: u64
+    pub max_refreshes_per_window: u32
+    pub _pad0: u32
+    pub min_interval_ms: u64
+    pub cooldown_ms: u64
+    pub access_ttl_ms: u64
+}
+
+@deterministic
+pub fn RefreshConfig.default() -> RefreshConfig {
+    RefreshConfig {
+        window_ms: 60_000u64
+        max_refreshes_per_window: 5u32
+        _pad0: 0u32
+        min_interval_ms: 2_000u64
+        cooldown_ms: 30_000u64
+        access_ttl_ms: 900_000u64
+    }
+}
+
+/// Bounded rotated refresh credential record for authenticated stolen-token reuse detection.
+@derive(Eq, Show)
+pub struct PriorRefreshSecret {
+    pub generation: u32
+    pub secret_sha256: str
+}
+
+@derive(Eq, Show)
+pub struct RefreshSession {
+    pub puid: str
+    pub platform: PlatformKind
+    pub external_id: str
+    pub scopes: u32
+    pub state: RefreshState
+    pub generation: u32
+    pub refresh_secret_sha256: str
+    pub prior_secrets: Vec<PriorRefreshSecret>
+    pub window_start_ms: u64
+    pub attempts_in_window: u32
+    pub last_refresh_ms: u64
+    pub cooldown_until_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct RefreshGrant {
+    pub jwt: str
+    pub generation: u32
+    pub expires_at_ms: u64
+}
+
+/// Deterministic rate-limited refresh token rotation state machine with
+/// stolen-token reuse detection (stale generation triggers immediate revocation).
+@derive(Eq)
+pub struct TokenRefreshMachine {
+    pub config: RefreshConfig
+    pub issuer: str
+    pub audience: str
+    pub sessions: pe_codec.SortedMap<RefreshSession>
+}
+
+@deterministic
+pub fn TokenRefreshMachine.new(issuer: str, audience: str, config: RefreshConfig) -> TokenRefreshMachine fails { NetworkError } {
+    validate_claim_str(issuer, ONLINE_MAX_CLAIM_STR_BYTES, "iss")?
+    validate_claim_str(audience, ONLINE_MAX_CLAIM_STR_BYTES, "aud")?
+    if config.window_ms == 0u64 || config.max_refreshes_per_window == 0u32 || config.access_ttl_ms == 0u64 {
+        fail net_fault("invalid_config", "RefreshConfig window_ms, max_refreshes_per_window, and access_ttl_ms must be > 0")
+    }
+    TokenRefreshMachine {
+        config
+        issuer: issuer.clone()
+        audience: audience.clone()
+        sessions: pe_codec.SortedMap.new<RefreshSession>()
+    }
+}
+
+/// Issues generation 1 access JWT + binds hashed initial refresh secret for `puid`.
+@deterministic
+pub fn TokenRefreshMachine.issue_initial(
+    mut m: TokenRefreshMachine,
+    puid: str,
+    account: AccountId,
+    scopes: u32,
+    initial_refresh_secret: str,
+    signing_secret: str,
+    kid: Option<str>,
+    now_ms: u64,
+) -> RefreshGrant fails { NetworkError } {
+    validate_claim_str(puid, ONLINE_MAX_PUID_BYTES, "sub")?
+    account.validate()?
+    validate_hmac_secret(initial_refresh_secret)?
+    validate_hmac_secret(signing_secret)?
+    if now_ms > 18446744073709551615u64 - m.config.access_ttl_ms {
+        fail net_fault("timestamp_overflow", "access token expiry timestamp overflow")
+    }
+    let gen: u32 = 1u32
+    let exp_ms = now_ms + m.config.access_ttl_ms
+    let jti = "rf_${puid}_g${gen}_${now_ms}"
+    let claims = SessionClaims {
+        sub: puid.clone()
+        platform: account.platform
+        external_id: account.external_id.clone()
+        iss: m.issuer.clone()
+        aud: m.audience.clone()
+        iat_ms: now_ms
+        nbf_ms: now_ms
+        exp_ms
+        jti: move jti
+        scopes
+        session_gen: gen
+    }
+    let jwt = mint_session_jwt(claims, signing_secret, kid)?
+    let sess = RefreshSession {
+        puid: puid.clone()
+        platform: account.platform
+        external_id: account.external_id.clone()
+        scopes
+        state: .Active
+        generation: gen
+        refresh_secret_sha256: pe_codec.sha256_str(initial_refresh_secret)
+        prior_secrets: Vec.new<PriorRefreshSecret>()
+        window_start_ms: now_ms
+        attempts_in_window: 0u32
+        last_refresh_ms: now_ms
+        cooldown_until_ms: 0u64
+    }
+    let _ = m.sessions.insert(puid.clone(), move sess)
+    RefreshGrant { jwt: move jwt, generation: gen, expires_at_ms: exp_ms }
+}
+
+/// Rotates a refresh token into the next generation under strict rate limits and
+/// authenticated stolen-token reuse detection.
+@deterministic
+pub fn TokenRefreshMachine.refresh(
+    mut m: TokenRefreshMachine,
+    puid: str,
+    presented_refresh_secret: str,
+    presented_generation: u32,
+    next_refresh_secret: str,
+    signing_secret: str,
+    kid: Option<str>,
+    now_ms: u64,
+) -> RefreshGrant fails { NetworkError } {
+    let .Some(idx) = m.sessions.index_of(puid) else {
+        fail net_fault("unknown_session", "no active refresh session for subject")
+    }
+    let .Some(sv) = m.sessions.val_at_view(idx) else {
+        fail net_fault("unknown_session", "refresh session missing")
+    }
+    if sv.state == .Revoked {
+        fail net_fault("session_revoked", "refresh session has been revoked")
+    }
+
+    // 1. Authenticate `presented_refresh_secret` FIRST!
+    // Check bounded history of previously valid rotated `(generation, secret_sha256)` pairs.
+    // Genuine replay of a previously rotated credential immediately revokes the session family
+    // EVEN while `.CoolingDown` — unauthenticated garbage credentials NEVER revoke the victim!
+    let presented_hash = pe_codec.sha256_str(presented_refresh_secret)
+    let pb: [u8] = presented_hash
+    let matched_prior = false
+    for i in 0u64..sv.prior_secrets.len() {
+        let p_gen = sv.prior_secrets[i].generation
+        let h_str = sv.prior_secrets[i].secret_sha256.clone()
+        let hb: [u8] = h_str
+        if ct_eq(pb, hb) && p_gen == presented_generation {
+            matched_prior = true
+        }
+    }
+    if matched_prior {
+        m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+            s.state = .Revoked
+        })
+        fail net_fault("refresh_reuse_detected", "previously rotated refresh credential replayed; session family revoked")
+    }
+
+    // 2. Enforce active cooldown window (blocks brute-force while still catching prior replay above).
+    if sv.state == .CoolingDown && now_ms < sv.cooldown_until_ms {
+        fail net_fault("rate_limited", "refresh session is in cooldown")
+    }
+
+    // 3. Verify current active `(generation, secret_sha256)` in constant time.
+    let eb_str = sv.refresh_secret_sha256.clone()
+    let eb: [u8] = eb_str
+    let matches_current = ct_eq(pb, eb) && presented_generation == sv.generation
+
+    let reset_window = (now_ms >= sv.window_start_ms) && (now_ms - sv.window_start_ms >= m.config.window_ms)
+    let next_attempts = if reset_window { 1u32 } else { std.u32.saturating_add(sv.attempts_in_window, 1u32) }
+    let next_win_start = if reset_window { now_ms } else { sv.window_start_ms }
+
+    if !matches_current {
+        // Unauthenticated wrong secret or bogus generation: DO NOT revoke victim!
+        // Increment rate-limit attempt counter and enter cooldown cleanly on threshold breach
+        // (anchoring cooldown to max(now_ms, last_refresh_ms) so regressed timestamps cannot bypass it).
+        if next_attempts > m.config.max_refreshes_per_window {
+            let cool_base = u64_max(now_ms, sv.last_refresh_ms)
+            let cool_until = std.u64.saturating_add(cool_base, m.config.cooldown_ms)
+            m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+                s.state = .CoolingDown
+                s.window_start_ms = next_win_start
+                s.attempts_in_window = next_attempts
+                s.cooldown_until_ms = cool_until
+            })
+            fail net_fault("rate_limited", "too many invalid refresh attempts; entering cooldown")
+        }
+        m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+            s.state = .Active
+            s.window_start_ms = next_win_start
+            s.attempts_in_window = next_attempts
+            s.cooldown_until_ms = 0u64
+        })
+        fail net_fault("invalid_refresh_secret", "refresh token secret or generation mismatch")
+    }
+
+    validate_hmac_secret(next_refresh_secret)?
+    validate_hmac_secret(signing_secret)?
+
+    // 4. Enforce monotonic clock and minimum refresh interval for authenticated refresh.
+    if now_ms < sv.last_refresh_ms {
+        fail net_fault("clock_regression", "refresh timestamp regressed")
+    }
+    if now_ms - sv.last_refresh_ms < m.config.min_interval_ms {
+        let cool_until = std.u64.saturating_add(now_ms, m.config.cooldown_ms)
+        m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+            s.state = .CoolingDown
+            s.cooldown_until_ms = cool_until
+        })
+        fail net_fault("rate_limited", "refresh attempted faster than min_interval_ms; entering cooldown")
+    }
+    // 5. Sliding window budget check
+    if next_attempts > m.config.max_refreshes_per_window {
+        let cool_until = std.u64.saturating_add(now_ms, m.config.cooldown_ms)
+        m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+            s.state = .CoolingDown
+            s.cooldown_until_ms = cool_until
+        })
+        fail net_fault("rate_limited", "exceeded max_refreshes_per_window; entering cooldown")
+    }
+
+    if sv.generation == 0xFFFF_FFFFu32 {
+        fail net_fault("generation_exhausted", "refresh session generation limit reached")
+    }
+    if now_ms > 18446744073709551615u64 - m.config.access_ttl_ms {
+        fail net_fault("timestamp_overflow", "access token expiry timestamp overflow")
+    }
+    let next_gen = sv.generation + 1u32
+    let exp_ms = now_ms + m.config.access_ttl_ms
+    let jti = "rf_${puid}_g${next_gen}_${now_ms}"
+    let claims = SessionClaims {
+        sub: puid.clone()
+        platform: sv.platform
+        external_id: sv.external_id.clone()
+        iss: m.issuer.clone()
+        aud: m.audience.clone()
+        iat_ms: now_ms
+        nbf_ms: now_ms
+        exp_ms
+        jti: move jti
+        scopes: sv.scopes
+        session_gen: next_gen
+    }
+    let jwt = mint_session_jwt(claims, signing_secret, kid)?
+    let next_hash = pe_codec.sha256_str(next_refresh_secret)
+    m.sessions.with_val_mut_arg(idx, move next_hash, |mut s: RefreshSession, move h: str| {
+        let retired = PriorRefreshSecret {
+            generation: s.generation
+            secret_sha256: s.refresh_secret_sha256.clone()
+        }
+        if s.prior_secrets.len() >= ONLINE_MAX_REFRESH_HISTORY {
+            let trimmed = Vec.with_capacity<PriorRefreshSecret>(ONLINE_MAX_REFRESH_HISTORY)
+            let start = s.prior_secrets.len() + 1u64 - ONLINE_MAX_REFRESH_HISTORY
+            for i in start..s.prior_secrets.len() {
+                trimmed.push(PriorRefreshSecret {
+                    generation: s.prior_secrets[i].generation
+                    secret_sha256: s.prior_secrets[i].secret_sha256.clone()
+                })
+            }
+            trimmed.push(move retired)
+            s.prior_secrets = move trimmed
+        } else {
+            s.prior_secrets.push(move retired)
+        }
+        s.state = .Active
+        s.generation = next_gen
+        s.refresh_secret_sha256 = move h
+        s.window_start_ms = next_win_start
+        s.attempts_in_window = next_attempts
+        s.last_refresh_ms = now_ms
+        s.cooldown_until_ms = 0u64
+    })
+    RefreshGrant { jwt: move jwt, generation: next_gen, expires_at_ms: exp_ms }
+}
+
+@deterministic
+pub fn TokenRefreshMachine.revoke(mut m: TokenRefreshMachine, puid: str) -> bool {
+    let .Some(idx) = m.sessions.index_of(puid) else { return false }
+    m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+        s.state = .Revoked
+    })
+    true
+}
+
+@deterministic
+pub fn TokenRefreshMachine.state_of(m: TokenRefreshMachine, puid: str) -> Option<RefreshState> {
+    match m.sessions.get_view(puid) {
+        .Some(s) => .Some(s.state)
+        .None => .None
+    }
+}

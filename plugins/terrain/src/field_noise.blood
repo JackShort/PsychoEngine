@@ -1,0 +1,460 @@
+/// Region masks, noise, and the heights of each landform.
+namespace pe_terrain
+
+// ---------------------------------------------------------------------------
+// Semantic Region Masks & Exact 2D Signed Distance
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn region_mask(r: SemanticRegion, x: f32, z: f32) -> f32 {
+    let sd = region_signed_distance(r.shape, x, z)
+    if sd <= 0.0f32 { return 1.0f32 }
+    if r.falloff <= 1.0e-6f32 || sd >= r.falloff { return 0.0f32 }
+    let t = pe_math.f32_clamp(sd / r.falloff, 0.0f32, 1.0f32)
+    1.0f32 - t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@deterministic
+pub fn region_signed_distance(shape: RegionShape, x: f32, z: f32) -> f32 {
+    match shape {
+        .Circle { center, radius } => {
+            let dx = x - center[0u64]
+            let dz = z - center[1u64]
+            std.f32.sqrt(dx * dx + dz * dz) - radius
+        }
+        .Rect { min, max } => {
+            let cx = 0.5f32 * (min[0u64] + max[0u64])
+            let cz = 0.5f32 * (min[1u64] + max[1u64])
+            let hx = 0.5f32 * (max[0u64] - min[0u64])
+            let hz = 0.5f32 * (max[1u64] - min[1u64])
+            let qx = std.f32.abs(x - cx) - hx
+            let qz = std.f32.abs(z - cz) - hz
+            let ox = pe_math.f32_max(qx, 0.0f32)
+            let oz = pe_math.f32_max(qz, 0.0f32)
+            std.f32.sqrt(ox * ox + oz * oz) + pe_math.f32_min(pe_math.f32_max(qx, qz), 0.0f32)
+        }
+        .Polygon { points } => {
+            let n = points.len()
+            if n < 3u64 { return std.f32.INFINITY }
+            let min_dist_sq: f32 = std.f32.INFINITY
+            let inside: bool = false
+            for i in 0u64..n {
+                let a = points[i]
+                let b = points[(i + 1u64) % n]
+                let d_sq = point_segment_dist_sq([x, z], a, b)
+                if d_sq < min_dist_sq { min_dist_sq = d_sq }
+                if (a[1u64] > z) != (b[1u64] > z) {
+                    let x_int = a[0u64] + (z - a[1u64]) * (b[0u64] - a[0u64]) / (b[1u64] - a[1u64])
+                    if x < x_int { inside = !inside }
+                }
+            }
+            let dist = std.f32.sqrt(min_dist_sq)
+            if inside { -dist } else { dist }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Portable Deterministic Scalar Noise Primitives (Bit-Exact with Rust)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+@inline
+pub fn i32_to_u32_bits(v: i32) -> u32 {
+    if v >= 0i32 { v.to_u32() } else { 0u32 - (-(v.to_i64())).to_u32() }
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+pub fn mix32(h_in: u32) -> u32 {
+    let h: u32 = h_in ^ (h_in >> 16u32)
+    h = h * 0x7feb_352du32
+    h = h ^ (h >> 15u32)
+    h = h * 0x846c_a68bu32
+    h ^ (h >> 16u32)
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+pub fn hash2_u32(ix: i32, iz: i32, seed: u32) -> u32 {
+    let h: u32 = seed * 0x9e37_79b9u32
+    h = h ^ (i32_to_u32_bits(ix) * 0x85eb_ca6bu32)
+    h = mix32(h)
+    h = h ^ (i32_to_u32_bits(iz) * 0xc2b2_ae35u32)
+    mix32(h)
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+pub fn hash3_u32(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
+    let h: u32 = seed * 0x9e37_79b9u32
+    h = h ^ (i32_to_u32_bits(ix) * 0x85eb_ca6bu32)
+    h = mix32(h)
+    h = h ^ (i32_to_u32_bits(iy) * 0xc2b2_ae35u32)
+    h = mix32(h)
+    h = h ^ (i32_to_u32_bits(iz) * 0x27d4_eb2fu32)
+    mix32(h)
+}
+
+@deterministic @inline priv fn u32_to_unit_f32(h: u32) -> f32 {
+    (h >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+}
+
+@deterministic @inline priv fn u32_to_signed_f32(h: u32) -> f32 {
+    u32_to_unit_f32(h) * 2.0f32 - 1.0f32
+}
+
+@deterministic @inline priv fn quintic(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+@deterministic @inline pub fn bilerp_f32(v00: f32, v10: f32, v01: f32, v11: f32, tx: f32, tz: f32) -> f32 {
+    let a = v00 + (v10 - v00) * tx
+    let b = v01 + (v11 - v01) * tx
+    a + (b - a) * tz
+}
+
+@overflow(wrap)
+@deterministic
+pub fn value_noise_2d(x: f32, z: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iz = fz.to_i32()
+    let ux = quintic(x - fx)
+    let uz = quintic(z - fz)
+    let v00 = u32_to_signed_f32(hash2_u32(ix, iz, seed))
+    let v10 = u32_to_signed_f32(hash2_u32(ix + 1i32, iz, seed))
+    let v01 = u32_to_signed_f32(hash2_u32(ix, iz + 1i32, seed))
+    let v11 = u32_to_signed_f32(hash2_u32(ix + 1i32, iz + 1i32, seed))
+    bilerp_f32(v00, v10, v01, v11, ux, uz)
+}
+
+@overflow(wrap)
+@deterministic
+pub fn value_noise_3d(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let iz = fz.to_i32()
+    let ux = quintic(x - fx)
+    let uy = quintic(y - fy)
+    let uz = quintic(z - fz)
+    let v000 = u32_to_signed_f32(hash3_u32(ix, iy, iz, seed))
+    let v100 = u32_to_signed_f32(hash3_u32(ix + 1i32, iy, iz, seed))
+    let v010 = u32_to_signed_f32(hash3_u32(ix, iy + 1i32, iz, seed))
+    let v110 = u32_to_signed_f32(hash3_u32(ix + 1i32, iy + 1i32, iz, seed))
+    let v001 = u32_to_signed_f32(hash3_u32(ix, iy, iz + 1i32, seed))
+    let v101 = u32_to_signed_f32(hash3_u32(ix + 1i32, iy, iz + 1i32, seed))
+    let v011 = u32_to_signed_f32(hash3_u32(ix, iy + 1i32, iz + 1i32, seed))
+    let v111 = u32_to_signed_f32(hash3_u32(ix + 1i32, iy + 1i32, iz + 1i32, seed))
+    let c0 = bilerp_f32(v000, v100, v010, v110, ux, uy)
+    let c1 = bilerp_f32(v001, v101, v011, v111, ux, uy)
+    c0 + (c1 - c0) * uz
+}
+
+@overflow(wrap)
+@deterministic
+pub fn fbm_2d(x: f32, z: f32, wavelength: f32, octaves: u8, lacunarity: f32, gain: f32, seed: u32) -> f32 {
+    if octaves == 0u8 { return 0.0f32 }
+    let freq: f32 = 1.0f32 / pe_math.f32_max(wavelength, 1.0e-4f32)
+    let amp: f32 = 1.0f32
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    for oct in 0u8..octaves {
+        let oct_seed = seed + oct.to_u32() * 1013u32
+        sum += amp * value_noise_2d(x * freq, z * freq, oct_seed)
+        norm += amp
+        freq *= lacunarity
+        amp *= gain
+    }
+    if norm > 1.0e-6f32 { sum / norm } else { 0.0f32 }
+}
+
+@overflow(wrap)
+@deterministic
+pub fn fbm_3d(x: f32, y: f32, z: f32, wavelength: f32, octaves: u8, lacunarity: f32, gain: f32, seed: u32) -> f32 {
+    if octaves == 0u8 { return 0.0f32 }
+    let freq: f32 = 1.0f32 / pe_math.f32_max(wavelength, 1.0e-4f32)
+    let amp: f32 = 1.0f32
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    for oct in 0u8..octaves {
+        let oct_seed = seed + oct.to_u32() * 1619u32
+        sum += amp * value_noise_3d(x * freq, y * freq, z * freq, oct_seed)
+        norm += amp
+        freq *= lacunarity
+        amp *= gain
+    }
+    if norm > 1.0e-6f32 { sum / norm } else { 0.0f32 }
+}
+
+@overflow(wrap)
+@deterministic
+pub fn ridged_2d(x: f32, z: f32, wavelength: f32, octaves: u8, lacunarity: f32, gain: f32, seed: u32) -> f32 {
+    if octaves == 0u8 { return 0.0f32 }
+    let freq: f32 = 1.0f32 / pe_math.f32_max(wavelength, 1.0e-4f32)
+    let amp: f32 = 1.0f32
+    let weight: f32 = 1.0f32
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    for oct in 0u8..octaves {
+        let oct_seed = seed + oct.to_u32() * 2027u32
+        let n = 1.0f32 - std.f32.abs(value_noise_2d(x * freq, z * freq, oct_seed))
+        let signal = (n * n) * weight
+        weight = pe_math.f32_clamp(signal * 1.6f32, 0.15f32, 1.0f32)
+        sum += signal * amp
+        norm += amp
+        freq *= lacunarity
+        amp *= gain
+    }
+    if norm > 1.0e-6f32 { pe_math.f32_clamp(sum / norm, 0.0f32, 1.0f32) } else { 0.0f32 }
+}
+
+@overflow(wrap)
+@deterministic
+priv fn voronoi_cell_2d(x: f32, z: f32, seed: u32) -> f32 {
+    let cx = std.f32.floor(x).to_i32()
+    let cz = std.f32.floor(z).to_i32()
+    let f1: f32 = std.f32.INFINITY
+    let f2: f32 = std.f32.INFINITY
+    for dz_u in 0u32..3u32 {
+        let dz = dz_u.to_i32() - 1i32
+        for dx_u in 0u32..3u32 {
+            let dx = dx_u.to_i32() - 1i32
+            let nx = cx + dx
+            let nz = cz + dz
+            let h1 = hash2_u32(nx, nz, seed)
+            let h2 = hash2_u32(nx, nz, seed + 0x51f1_5e7du32)
+            let px = nx.to_f32() + 0.1f32 + 0.8f32 * u32_to_unit_f32(h1)
+            let pz = nz.to_f32() + 0.1f32 + 0.8f32 * u32_to_unit_f32(h2)
+            let d = std.f32.sqrt((px - x) * (px - x) + (pz - z) * (pz - z))
+            if d < f1 {
+                f2 = f1
+                f1 = d
+            } else if d < f2 {
+                f2 = d
+            }
+        }
+    }
+    let peak = std.f32.pow(1.0f32 - pe_math.f32_clamp(f1, 0.0f32, 1.0f32), 1.4f32)
+    let edge = pe_math.f32_clamp(f2 - f1, 0.0f32, 1.0f32)
+    pe_math.f32_clamp(0.65f32 * peak + 0.35f32 * edge, 0.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+@deterministic
+pub fn voronoi_crags_2d(x: f32, z: f32, wavelength: f32, octaves: u8, lacunarity: f32, gain: f32, seed: u32) -> f32 {
+    let octs: u8 = if octaves < 1u8 { 1u8 } else if octaves > 4u8 { 4u8 } else { octaves }
+    let freq: f32 = 1.0f32 / pe_math.f32_max(wavelength, 1.0e-4f32)
+    let amp: f32 = 1.0f32
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    for oct in 0u8..octs {
+        let oct_seed = seed + oct.to_u32() * 3079u32
+        sum += amp * voronoi_cell_2d(x * freq, z * freq, oct_seed)
+        norm += amp
+        freq *= lacunarity
+        amp *= gain
+    }
+    if norm > 1.0e-6f32 { pe_math.f32_clamp(sum / norm, 0.0f32, 1.0f32) } else { 0.0f32 }
+}
+
+@deterministic
+priv fn apply_terrace(unit_val: f32, steps: u8, tread_start: f32, tread_end: f32) -> f32 {
+    let s = steps.to_f32()
+    let scaled = unit_val * s
+    let k = std.f32.floor(scaled)
+    let frac = scaled - k
+    (k + smoothstep_f32(tread_start, tread_end, frac)) / s
+}
+
+@deterministic
+priv fn sample_inline_heightmap(hm: InlineHeightmap, bounds: TerrainBounds, x: f32, z: f32) -> f32 {
+    let cols = hm.columns.to_u64()
+    let rows = hm.rows.to_u64()
+    if cols < 2u64 || rows < 2u64 || hm.values.len() < cols * rows { return hm.low }
+    let u = pe_math.f32_clamp((x - bounds.min[0u64]) / pe_math.f32_max(bounds.width(), 1.0e-6f32), 0.0f32, 1.0f32)
+    let v = pe_math.f32_clamp((z - bounds.min[1u64]) / pe_math.f32_max(bounds.depth(), 1.0e-6f32), 0.0f32, 1.0f32)
+    let fx = u * (cols - 1u64).to_f32()
+    let fz = v * (rows - 1u64).to_f32()
+    let x0 = min_u64(std.f32.floor(fx).to_u64(), cols - 1u64)
+    let z0 = min_u64(std.f32.floor(fz).to_u64(), rows - 1u64)
+    let x1 = min_u64(x0 + 1u64, cols - 1u64)
+    let z1 = min_u64(z0 + 1u64, rows - 1u64)
+    let tx = pe_math.f32_clamp(fx - x0.to_f32(), 0.0f32, 1.0f32)
+    let tz = pe_math.f32_clamp(fz - z0.to_f32(), 0.0f32, 1.0f32)
+    let norm_h = bilerp_f32(
+        hm.values[z0 * cols + x0], hm.values[z0 * cols + x1],
+        hm.values[z1 * cols + x0], hm.values[z1 * cols + x1],
+        tx, tz,
+    )
+    hm.low + norm_h * (hm.high - hm.low)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn eval_landform_scalar(
+    primitive: LandformPrimitive,
+    amplitude: f32,
+    wavelength: f32,
+    octaves_in: u8,
+    lacunarity: f32,
+    gain: f32,
+    offset_y: f32,
+    terrace_steps: u8,
+    wx: f32,
+    wz: f32,
+    seed: u32,
+    frame_center: [f32; 2],
+    frame_half: [f32; 2],
+) -> f32 {
+    let octs: u8 = if octaves_in < 1u8 { 1u8 } else { octaves_in }
+    match primitive {
+        .Flat | .Heightmap => offset_y
+        .Fbm => {
+            let n = fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            if terrace_steps > 0u8 {
+                let u = apply_terrace(0.5f32 + 0.5f32 * n, terrace_steps, 0.65f32, 0.92f32)
+                n = u * 2.0f32 - 1.0f32
+            }
+            n * amplitude + offset_y
+        }
+        .Ridged => {
+            let n = ridged_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            if terrace_steps > 0u8 { n = apply_terrace(n, terrace_steps, 0.65f32, 0.92f32) }
+            n * amplitude + offset_y
+        }
+        .VoronoiCrags => {
+            let n = voronoi_crags_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            if terrace_steps > 0u8 { n = apply_terrace(n, terrace_steps, 0.65f32, 0.92f32) }
+            n * amplitude + offset_y
+        }
+        .Mesa => {
+            let base = 0.5f32 + 0.5f32 * fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            let steps: u8 = if terrace_steps < 3u8 { 3u8 } else { terrace_steps }
+            let plateau = apply_terrace(base, steps, 0.38f32, 0.62f32)
+            let micro = 0.035f32 * value_noise_2d(
+                wx / pe_math.f32_max(wavelength * 0.25f32, 1.0f32),
+                wz / pe_math.f32_max(wavelength * 0.25f32, 1.0f32),
+                seed + 409u32,
+            )
+            (plateau + micro) * amplitude + offset_y
+        }
+        .Island => {
+            let nx = (wx - frame_center[0u64]) / frame_half[0u64]
+            let nz = (wz - frame_center[1u64]) / frame_half[1u64]
+            let r = std.f32.sqrt(nx * nx + nz * nz)
+            let o4: u8 = if octs < 4u8 { octs } else { 4u8 }
+            let o5: u8 = if octs < 5u8 { octs } else { 5u8 }
+            let coast_warp = 0.14f32 * fbm_2d(wx, wz, wavelength * 1.25f32, o4, lacunarity, gain, seed + 701u32)
+            let env = 1.0f32 - smoothstep_f32(0.22f32, 0.96f32, r + coast_warp)
+            let fbm = 0.5f32 + 0.5f32 * fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            let ridge = ridged_2d(wx, wz, wavelength * 0.75f32, o5, lacunarity, gain, seed + 919u32)
+            let relief = 0.35f32 + 0.45f32 * fbm + 0.20f32 * ridge
+            if terrace_steps > 0u8 { relief = apply_terrace(relief, terrace_steps, 0.65f32, 0.92f32) }
+            let shaped = env * relief - (1.0f32 - env) * 0.12f32
+            shaped * amplitude + offset_y
+        }
+        .Valley => {
+            let span_x = 2.0f32 * frame_half[0u64]
+            let wl = pe_math.f32_max(wavelength, 1.0f32)
+            let meander = std.f32.sin((wz - frame_center[1u64]) / wl * pe_math.PI_F32) * 0.14f32 * span_x
+                + 0.08f32 * span_x * value_noise_2d(0.0f32, wz / wl, seed + 313u32)
+            let dist = pe_math.f32_clamp(std.f32.abs(wx - (frame_center[0u64] + meander)) / (0.85f32 * frame_half[0u64]), 0.0f32, 1.0f32)
+            let wall = std.f32.pow(smoothstep_f32(0.08f32, 0.95f32, dist), 1.35f32)
+            let detail = 0.5f32 + 0.5f32 * fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            let shaped = wall * (0.55f32 + 0.45f32 * detail) + (1.0f32 - wall) * 0.08f32 * detail
+            if terrace_steps > 0u8 { shaped = apply_terrace(shaped, terrace_steps, 0.65f32, 0.92f32) }
+            shaped * amplitude + offset_y
+        }
+        .Dune => {
+            let angle = u32_to_unit_f32(mix32(seed + 557u32)) * pe_math.TAU_F32
+            let (sin_a, cos_a) = std.f32.sin_cos(angle)
+            let wl = pe_math.f32_max(wavelength, 1.0f32)
+            let u = (wx * cos_a + wz * sin_a) / wl
+            let v = (-wx * sin_a + wz * cos_a) / (wl * 2.5f32)
+            let o4: u8 = if octs < 4u8 { octs } else { 4u8 }
+            let warp = 0.42f32 * fbm_2d(wx, wz, wl * 2.0f32, o4, lacunarity, gain, seed + 617u32)
+            let phase = std.f32.rem_euclid(u + warp, 1.0f32)
+            let skew: f32 = 0.65f32
+            let wave = if phase < skew {
+                smoothstep_f32(0.0f32, skew, phase)
+            } else {
+                1.0f32 - smoothstep_f32(skew, 1.0f32, phase)
+            }
+            let barchan = 0.72f32 + 0.28f32 * (0.5f32 + 0.5f32 * value_noise_2d(u * 0.4f32, v, seed + 733u32))
+            let shaped = wave * barchan
+            if terrace_steps > 0u8 { shaped = apply_terrace(shaped, terrace_steps, 0.65f32, 0.92f32) }
+            shaped * amplitude + offset_y
+        }
+        .Terrace => {
+            let base = 0.5f32 + 0.5f32 * fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            let steps: u8 = if terrace_steps < 5u8 { 5u8 } else { terrace_steps }
+            let terraced = apply_terrace(base, steps, 0.70f32, 0.95f32)
+            terraced * amplitude + offset_y
+        }
+    }
+}
+
+@deterministic
+priv fn eval_landform_sample(
+    lf: LandformModifier,
+    wx: f32,
+    wz: f32,
+    seed: u32,
+    bounds: TerrainBounds,
+    frame_center: [f32; 2],
+    frame_half: [f32; 2],
+) -> f32 {
+    if lf.primitive == .Heightmap {
+        let base = match lf.heightmap {
+            .Some(hm) => sample_inline_heightmap(hm, bounds, wx, wz)
+            .None => 0.0f32
+        }
+        return base + lf.offset_y
+    }
+    eval_landform_scalar(
+        lf.primitive, lf.amplitude, lf.wavelength, lf.octaves, lf.lacunarity,
+        lf.gain, lf.offset_y, lf.terrace_steps, wx, wz, seed, frame_center, frame_half,
+    )
+}
+
+@deterministic
+@inline
+pub fn point_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let ex = b[0u64] - a[0u64]
+    let ez = b[1u64] - a[1u64]
+    let wx = p[0u64] - a[0u64]
+    let wz = p[1u64] - a[1u64]
+    let len_sq = ex * ex + ez * ez
+    let t = if len_sq > 1.0e-12f32 {
+        pe_math.f32_clamp((wx * ex + wz * ez) / len_sq, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let dx = wx - ex * t
+    let dz = wz - ez * t
+    dx * dx + dz * dz
+}
+
+@deterministic
+pub fn distance_to_polyline_2d(p: [f32; 2], points: [[f32; 2]]) -> f32 {
+    if points.is_empty() { return std.f32.INFINITY }
+    if points.len() == 1u64 {
+        let dx = p[0u64] - points[0u64][0u64]
+        let dz = p[1u64] - points[0u64][1u64]
+        return std.f32.sqrt(dx * dx + dz * dz)
+    }
+    let min_sq: f32 = std.f32.INFINITY
+    for i in 0u64..(points.len() - 1u64) {
+        let d_sq = point_segment_dist_sq(p, points[i], points[i + 1u64])
+        if d_sq < min_sq { min_sq = d_sq }
+    }
+    std.f32.sqrt(min_sq)
+}

@@ -1,0 +1,671 @@
+/// Reads number arrays and links of an HDF5 file, and the response set that it holds.
+namespace pe_audio
+
+/// Decodes a single numeric scalar from raw HDF5 bytes according to `H5Datatype`.
+@deterministic
+priv fn h5_decode_scalar_f64(data: [u8], pos: u64, dt: H5Datatype, dataset: str) -> f64 fails { SofaError } {
+    if dt.class_id == 1u8 {
+        if dt.size == 4u32 {
+            let bits = if dt.big_endian { h5_u32_be(data, pos)? } else { h5_u32_le(data, pos)? }
+            let v = std.f32.from_bits(bits).to_f64()
+            if !std.f64.is_finite(v) { fail sofa_ds_err(.InvalidValues, dataset, "non-finite f32 in HDF5 dataset '${dataset}'") }
+            return v
+        }
+        if dt.size == 8u32 {
+            let bits = if dt.big_endian { h5_u64_be(data, pos)? } else { h5_u64_le(data, pos)? }
+            let v = std.f64.from_bits(bits)
+            if !std.f64.is_finite(v) { fail sofa_ds_err(.InvalidValues, dataset, "non-finite f64 in HDF5 dataset '${dataset}'") }
+            return v
+        }
+    } else if dt.class_id == 0u8 {
+        if dt.size == 4u32 {
+            let raw = if dt.big_endian { h5_u32_be(data, pos)? } else { h5_u32_le(data, pos)? }
+            return if dt.signed_int { raw.to_i32().to_f64() } else { raw.to_f64() }
+        }
+        if dt.size == 8u32 {
+            let raw = if dt.big_endian { h5_u64_be(data, pos)? } else { h5_u64_le(data, pos)? }
+            return if dt.signed_int { raw.to_i64().to_f64() } else { raw.to_f64() }
+        }
+    }
+    fail sofa_ds_err(.UnsupportedDatatype, dataset, "unsupported HDF5 datatype class=${dt.class_id} size=${dt.size} on '${dataset}'")
+}
+
+/// Copies a decoded raw chunk sub-cube at `chunk_offsets` into flat row-major `dest`.
+@deterministic
+priv fn h5_copy_chunk_into(
+    data: [u8],
+    chunk_pos: u64,
+    dt: H5Datatype,
+    dataset: str,
+    ds_dims: [u64],
+    chunk_dims: [u64],
+    chunk_offsets: [u64],
+    mut dest: [f64],
+) fails { SofaError } {
+    let rank = ds_dims.len()
+    let esz = dt.size.to_u64()
+    if rank == 1u64 {
+        let d0 = ds_dims[0u64]
+        let c0 = chunk_dims[0u64]
+        let o0 = chunk_offsets[0u64]
+        for i0 in 0u64..c0 {
+            let g0 = o0 + i0
+            if g0 < d0 {
+                dest[g0] = h5_decode_scalar_f64(data, chunk_pos + i0 * esz, dt, dataset)?
+            }
+        }
+    } else if rank == 2u64 {
+        let d0 = ds_dims[0u64]; let d1 = ds_dims[1u64]
+        let c0 = chunk_dims[0u64]; let c1 = chunk_dims[1u64]
+        let o0 = chunk_offsets[0u64]; let o1 = chunk_offsets[1u64]
+        for i0 in 0u64..c0 {
+            let g0 = o0 + i0
+            if g0 >= d0 { continue }
+            for i1 in 0u64..c1 {
+                let g1 = o1 + i1
+                if g1 < d1 {
+                    let src_idx = (i0 * c1 + i1) * esz
+                    dest[g0 * d1 + g1] = h5_decode_scalar_f64(data, chunk_pos + src_idx, dt, dataset)?
+                }
+            }
+        }
+    } else if rank == 3u64 {
+        let d0 = ds_dims[0u64]; let d1 = ds_dims[1u64]; let d2 = ds_dims[2u64]
+        let c0 = chunk_dims[0u64]; let c1 = chunk_dims[1u64]; let c2 = chunk_dims[2u64]
+        let o0 = chunk_offsets[0u64]; let o1 = chunk_offsets[1u64]; let o2 = chunk_offsets[2u64]
+        for i0 in 0u64..c0 {
+            let g0 = o0 + i0
+            if g0 >= d0 { continue }
+            for i1 in 0u64..c1 {
+                let g1 = o1 + i1
+                if g1 >= d1 { continue }
+                for i2 in 0u64..c2 {
+                    let g2 = o2 + i2
+                    if g2 < d2 {
+                        let src_idx = ((i0 * c1 + i1) * c2 + i2) * esz
+                        dest[(g0 * d1 + g1) * d2 + g2] = h5_decode_scalar_f64(data, chunk_pos + src_idx, dt, dataset)?
+                    }
+                }
+            }
+        }
+    } else {
+        fail sofa_ds_err(.InvalidShape, dataset, "HDF5 chunked dataset '${dataset}' rank ${rank} not supported (expected 1..=3)")
+    }
+}
+
+/// Reads an entire numeric dataset (Compact, Contiguous, Chunked v3 B-Tree, or Chunked v4
+/// Single/Implicit/Fixed-Array) into a flat `Vec<f64>`. Rejects compressed filter pipelines
+/// with structured `SofaErrorKind.UnsupportedFilterPipeline`.
+@deterministic
+priv fn h5_read_numeric_dataset(
+    data: [u8],
+    sb: H5Superblock,
+    hdr: H5ObjHeader,
+    dataset: str,
+) -> Vec<f64> fails { SofaError } {
+    // 1. Validate filter pipeline first so compressed datasets produce exact structured error!
+    for fi in 0u64..hdr.filters.len() {
+        let flt = hdr.filters[fi]
+        if flt.id != 3u16 {
+            fail sofa_filter_err(dataset, flt.id, flt.name)
+        }
+    }
+    let .Some(dt) = hdr.datatype else {
+        fail sofa_ds_err(.MissingDataset, dataset, "HDF5 dataset '${dataset}' missing datatype message")
+    }
+    let .Some(lay) = hdr.layout else {
+        fail sofa_ds_err(.MissingDataset, dataset, "HDF5 dataset '${dataset}' missing data layout message")
+    }
+    let total_elems: u64 = 1u64
+    for d in 0u64..hdr.dims.len() {
+        total_elems = sat_mul_u64(total_elems, hdr.dims[d])
+    }
+    if total_elems == 0u64 || total_elems > 64_000_000u64 {
+        fail sofa_ds_err(.InvalidShape, dataset, "HDF5 dataset '${dataset}' element count ${total_elems} out of bounds")
+    }
+    let esz = dt.size.to_u64()
+    if esz != 4u64 && esz != 8u64 {
+        fail sofa_ds_err(.UnsupportedDatatype, dataset, "HDF5 dataset '${dataset}' element byte width ${esz} unsupported")
+    }
+
+    // Compact layout (class 0)
+    if lay.layout_class == 0u8 {
+        if lay.data_size < total_elems * esz {
+            fail sofa_ds_err(.TruncatedData, dataset, "HDF5 compact dataset '${dataset}' truncated")
+        }
+        let out = Vec.with_capacity<f64>(total_elems)
+        for i in 0u64..total_elems {
+            out.push(h5_decode_scalar_f64(data, lay.compact_offset + i * esz, dt, dataset)?)
+        }
+        return out
+    }
+
+    // Contiguous layout (class 1)
+    if lay.layout_class == 1u8 {
+        if h5_is_undef(lay.data_addr, sb.off_sz) {
+            return Vec.filled<f64>(total_elems, 0.0)
+        }
+        let base = sb.base_addr + lay.data_addr
+        let need = total_elems * esz
+        if base + need > data.len() {
+            fail sofa_ds_err(.TruncatedData, dataset, "HDF5 contiguous dataset '${dataset}' exceeds file bounds")
+        }
+        let out = Vec.with_capacity<f64>(total_elems)
+        for i in 0u64..total_elems {
+            out.push(h5_decode_scalar_f64(data, base + i * esz, dt, dataset)?)
+        }
+        return out
+    }
+
+    // Chunked layout (class 2)
+    let rank = hdr.dims.len()
+    if rank == 0u64 || rank > 3u64 {
+        fail sofa_ds_err(.InvalidShape, dataset, "HDF5 chunked dataset '${dataset}' rank ${rank} unsupported")
+    }
+    let cdims = Vec.with_capacity<u64>(rank)
+    let chunk_elems: u64 = 1u64
+    for d in 0u64..rank {
+        let cd = if d < lay.chunk_dims.len() { lay.chunk_dims[d] } else { 0u64 }
+        if cd == 0u64 { fail sofa_ds_err(.InvalidShape, dataset, "zero chunk dimension on '${dataset}'") }
+        cdims.push(cd)
+        chunk_elems = sat_mul_u64(chunk_elems, cd)
+    }
+    let out = Vec.filled<f64>(total_elems, 0.0)
+
+    if lay.version == 3u8 {
+        if h5_is_undef(lay.data_addr, sb.off_sz) { return out }
+        // Traverse v1 Chunk B-Tree ("TREE", node_type == 1)
+        let stack = Vec.new<u64>()
+        stack.push(lay.data_addr)
+        let ndims_key = rank + 1u64 // chunk keys store rank + 1 u64 coordinates
+        let visited: u64 = 0u64
+        while !stack.is_empty() && visited < 16384u64 {
+            let b_addr = stack.pop() catch { std.NotFound => break }
+            visited += 1u64
+            let bp = sb.base_addr + b_addr
+            if bp + 8u64 + 2u64 * sb.off_sz > data.len() {
+                fail sofa_ds_err(.TruncatedData, dataset, "truncated HDF5 chunk B-Tree node on '${dataset}'")
+            }
+            if !(data[bp] == 0x54u8 && data[bp + 1u64] == 0x52u8 && data[bp + 2u64] == 0x45u8 && data[bp + 3u64] == 0x45u8) {
+                fail sofa_ds_err(.InvalidFormat, dataset, "invalid HDF5 chunk B-Tree signature on '${dataset}'")
+            }
+            let ntype = data[bp + 4u64]
+            let nlevel = data[bp + 5u64]
+            if ntype != 1u8 { fail sofa_ds_err(.InvalidFormat, dataset, "expected HDF5 raw-chunk B-Tree type 1") }
+            let entries = h5_u16_le(data, bp + 6u64)?.to_u64()
+            let cur = bp + 8u64 + 2u64 * sb.off_sz
+            for _ in 0u64..entries {
+                let c_bytes = h5_u32_le(data, cur)?.to_u64(); cur += 4u64
+                let _fmask = h5_u32_le(data, cur)?; cur += 4u64
+                let offs = Vec.with_capacity<u64>(rank)
+                for di in 0u64..ndims_key {
+                    let o = h5_u64_le(data, cur)?; cur += 8u64
+                    if di < rank { offs.push(o) }
+                }
+                let child = h5_read_uint(data, cur, sb.off_sz)?; cur += sb.off_sz
+                if h5_is_undef(child, sb.off_sz) { continue }
+                if nlevel > 0u8 {
+                    stack.push(child)
+                } else {
+                    let cpos = sb.base_addr + child
+                    let need_c = chunk_elems * esz
+                    if c_bytes < need_c || cpos + need_c > data.len() {
+                        fail sofa_ds_err(.TruncatedData, dataset, "HDF5 chunk on '${dataset}' smaller than uncompressed chunk size (missing filter message?)")
+                    }
+                    h5_copy_chunk_into(
+                        data, cpos, dt, dataset, hdr.dims.view_of(), cdims.view_of(), offs.view_of(),
+                        mut out.items.slice_mut(0u64, total_elems),
+                    )?
+                }
+            }
+        }
+        return out
+    }
+
+    // Version 4 chunked storage
+    if lay.chunk_index_type == 1u8 {
+        // Single Chunk
+        if !h5_is_undef(lay.data_addr, sb.off_sz) {
+            let cpos = sb.base_addr + lay.data_addr
+            let need_c = chunk_elems * esz
+            if cpos + need_c > data.len() { fail sofa_ds_err(.TruncatedData, dataset, "HDF5 v4 single chunk exceeds file bounds") }
+            let zeros = Vec.filled<u64>(rank, 0u64)
+            h5_copy_chunk_into(
+                data, cpos, dt, dataset, hdr.dims.view_of(), cdims.view_of(), zeros.view_of(),
+                mut out.items.slice_mut(0u64, total_elems),
+            )?
+        }
+        return out
+    }
+    if lay.chunk_index_type == 2u8 {
+        // Implicit Chunking: consecutive chunks in row-major chunk-grid order
+        if !h5_is_undef(lay.data_addr, sb.off_sz) {
+            let cgrid = Vec.with_capacity<u64>(rank)
+            let total_chunks: u64 = 1u64
+            for d in 0u64..rank {
+                let nc = (hdr.dims[d] + cdims[d] - 1u64) / cdims[d]
+                cgrid.push(nc)
+                total_chunks = sat_mul_u64(total_chunks, nc)
+            }
+            let chunk_stride = chunk_elems * esz
+            let base = sb.base_addr + lay.data_addr
+            for ci in 0u64..total_chunks {
+                let cpos = base + ci * chunk_stride
+                if cpos + chunk_stride > data.len() { fail sofa_ds_err(.TruncatedData, dataset, "HDF5 v4 implicit chunk out of bounds") }
+                let offs = Vec.filled<u64>(rank, 0u64)
+                let rem = ci
+                let d_rev = rank
+                while d_rev > 0u64 {
+                    d_rev -= 1u64
+                    let coord = rem % cgrid[d_rev]
+                    rem = rem / cgrid[d_rev]
+                    offs[d_rev] = coord * cdims[d_rev]
+                }
+                h5_copy_chunk_into(
+                    data, cpos, dt, dataset, hdr.dims.view_of(), cdims.view_of(), offs.view_of(),
+                    mut out.items.slice_mut(0u64, total_elems),
+                )?
+            }
+        }
+        return out
+    }
+    if lay.chunk_index_type == 3u8 {
+        // Fixed Array Chunking (`FAHD` header + unpaged or paged `FADB` data block, HDF5 Spec IV.A.2.h)
+        if h5_is_undef(lay.data_addr, sb.off_sz) { return out }
+        let fp = sb.base_addr + lay.data_addr
+        if fp + 8u64 + sb.len_sz + sb.off_sz > data.len() {
+            fail sofa_ds_err(.TruncatedData, dataset, "truncated HDF5 Fixed Array header (FAHD) on '${dataset}'")
+        }
+        if !(data[fp] == 0x46u8 && data[fp + 1u64] == 0x41u8 && data[fp + 2u64] == 0x48u8 && data[fp + 3u64] == 0x44u8) {
+            fail sofa_ds_err(.InvalidFormat, dataset, "invalid HDF5 Fixed Array header signature on '${dataset}'")
+        }
+        let client_id = data[fp + 5u64]
+        let entry_sz = data[fp + 6u64].to_u64()
+        let page_bits = data[fp + 7u64].to_u64()
+        let max_nelmts = h5_read_uint(data, fp + 8u64, sb.len_sz)?
+        let dblk_addr = h5_read_uint(data, fp + 8u64 + sb.len_sz, sb.off_sz)?
+        if (client_id != 0u8 && client_id != 1u8) || entry_sz < sb.off_sz {
+            fail sofa_ds_err(.UnsupportedLayout, dataset, "unsupported HDF5 Fixed Array client=${client_id} entry_sz=${entry_sz} on '${dataset}'")
+        }
+        if h5_is_undef(dblk_addr, sb.off_sz) { return out }
+
+        let dbp = sb.base_addr + dblk_addr
+        let db_hdr_end = dbp + 6u64 + sb.off_sz
+        if db_hdr_end > data.len() {
+            fail sofa_ds_err(.TruncatedData, dataset, "truncated HDF5 Fixed Array data block (FADB) on '${dataset}'")
+        }
+        if !(data[dbp] == 0x46u8 && data[dbp + 1u64] == 0x41u8 && data[dbp + 2u64] == 0x44u8 && data[dbp + 3u64] == 0x42u8) {
+            fail sofa_ds_err(.InvalidFormat, dataset, "invalid HDF5 Fixed Array data block signature on '${dataset}'")
+        }
+
+        let cgrid = Vec.with_capacity<u64>(rank)
+        let total_chunks: u64 = 1u64
+        for d in 0u64..rank {
+            let nc = (hdr.dims[d] + cdims[d] - 1u64) / cdims[d]
+            cgrid.push(nc)
+            total_chunks = sat_mul_u64(total_chunks, nc)
+        }
+        let n_entries = if max_nelmts < total_chunks { max_nelmts } else { total_chunks }
+        let page_nelmts: u64 = if page_bits > 0u64 && page_bits < 30u64 { 1u64 << page_bits } else { 0u64 }
+        let is_paged = page_nelmts > 0u64 && max_nelmts > page_nelmts
+        let bitmap_pos = db_hdr_end
+        let pages_start = if is_paged {
+            let npages = (max_nelmts + page_nelmts - 1u64) / page_nelmts
+            let bitmap_bytes = (npages + 7u64) / 8u64
+            if bitmap_pos + bitmap_bytes + 4u64 > data.len() {
+                fail sofa_ds_err(.TruncatedData, dataset, "truncated HDF5 paged FADB bitmap on '${dataset}'")
+            }
+            bitmap_pos + bitmap_bytes + 4u64
+        } else {
+            db_hdr_end
+        }
+        let page_stride = if is_paged { page_nelmts * entry_sz + 4u64 } else { 0u64 }
+        let chunk_stride = chunk_elems * esz
+
+        for ci in 0u64..n_entries {
+            let epos: u64 = if is_paged {
+                let p = ci / page_nelmts
+                let in_page = ci % page_nelmts
+                let bbyte = data[bitmap_pos + (p >> 3u64)]
+                if ((bbyte >> (p & 7u64).to_u8()) & 1u8) == 0u8 { continue }
+                pages_start + p * page_stride + in_page * entry_sz
+            } else {
+                pages_start + ci * entry_sz
+            }
+            if epos + entry_sz > data.len() {
+                fail sofa_ds_err(.TruncatedData, dataset, "truncated HDF5 Fixed Array entry ${ci} on '${dataset}'")
+            }
+            let c_addr = h5_read_uint(data, epos, sb.off_sz)?
+            if h5_is_undef(c_addr, sb.off_sz) { continue }
+            let cpos = sb.base_addr + c_addr
+            if cpos + chunk_stride > data.len() {
+                fail sofa_ds_err(.TruncatedData, dataset, "HDF5 v4 Fixed Array chunk ${ci} out of bounds on '${dataset}'")
+            }
+            let offs = Vec.filled<u64>(rank, 0u64)
+            let rem = ci
+            let d_rev = rank
+            while d_rev > 0u64 {
+                d_rev -= 1u64
+                let coord = rem % cgrid[d_rev]
+                rem = rem / cgrid[d_rev]
+                offs[d_rev] = coord * cdims[d_rev]
+            }
+            h5_copy_chunk_into(
+                data, cpos, dt, dataset, hdr.dims.view_of(), cdims.view_of(), offs.view_of(),
+                mut out.items.slice_mut(0u64, total_elems),
+            )?
+        }
+        return out
+    }
+    fail sofa_ds_err(.UnsupportedLayout, dataset, "HDF5 v4 chunk indexing type ${lay.chunk_index_type} on '${dataset}' is unsupported")
+}
+
+@deterministic
+priv fn h5_find_attr(attrs: [H5Attr], name: str) -> Option<str> {
+    for i in 0u64..attrs.len() {
+        if attrs[i].name == name { return .Some(attrs[i].str_val.clone()) }
+    }
+    .None
+}
+
+@deterministic
+priv fn h5_find_link(links: [H5Link], name: str) -> Option<u64> {
+    for i in 0u64..links.len() {
+        if links[i].name == name { return .Some(links[i].obj_addr) }
+    }
+    .None
+}
+
+/// Scans a Fractal Heap Direct Block (`"FHDB"`) for packed v1 Link Messages (NetCDF-4 dense groups).
+@deterministic
+priv fn h5_scan_fhdb_links(
+    data: [u8],
+    sb: H5Superblock,
+    db_addr: u64,
+    block_size: u64,
+    block_off_width: u64,
+    has_checksum: bool,
+    mut out_links: Vec<H5Link>,
+) fails { SofaError } {
+    if h5_is_undef(db_addr, sb.off_sz) || block_size < 16u64 { return }
+    let pos = sb.base_addr + db_addr
+    let end = pos + block_size
+    if end > data.len() { return }
+    if !(data[pos] == 0x46u8 && data[pos + 1u64] == 0x48u8 && data[pos + 2u64] == 0x44u8 && data[pos + 3u64] == 0x42u8) {
+        return
+    }
+    let cur = pos + 5u64 + sb.off_sz + block_off_width + (if has_checksum { 4u64 } else { 0u64 })
+    // Scan sequentially packed Link Messages inside direct block (NetCDF-4 stores compact Link Messages verbatim)
+    let scanned: u64 = 0u64
+    while cur + 4u64 < end && scanned < 4096u64 {
+        scanned += 1u64
+        if data[cur] == 1u8 {
+            let flags = data[cur + 1u64]
+            let link_type_present = (flags & 0x08u8) != 0u8
+            let valid_flags = (flags & 0xe0u8) == 0u8
+            if valid_flags {
+                let p = cur + 2u64
+                let ltype: u8 = 0u8
+                if link_type_present && p < end { ltype = data[p]; p += 1u64 }
+                if (flags & 0x04u8) != 0u8 { p += 8u64 }
+                if (flags & 0x10u8) != 0u8 { p += 1u64 }
+                let nw = 1u64 << (flags & 0x03u8).to_u64()
+                if p + nw <= end {
+                    let nlen = h5_read_uint(data, p, nw)?
+                    p += nw
+                    if ltype == 0u8 && nlen > 0u64 && nlen <= 256u64 && p + nlen + sb.off_sz <= end {
+                        let obj_addr = h5_read_uint(data, p + nlen, sb.off_sz)?
+                        if !h5_is_undef(obj_addr, sb.off_sz) && sb.base_addr + obj_addr + 8u64 <= data.len() {
+                            let nm = h5_bytes_to_str_trim(data[p..(p + nlen)])
+                            if !nm.is_empty() {
+                                out_links.push(H5Link { name: move nm, obj_addr })
+                                cur = p + nlen + sb.off_sz
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur += 1u64
+    }
+}
+
+/// Extracts links from an HDF5 Fractal Heap (`"FRHP"`) used by NetCDF-4 dense groups.
+@deterministic
+priv fn h5_collect_fractal_heap_links(
+    data: [u8],
+    sb: H5Superblock,
+    frhp_addr: u64,
+    mut out_links: Vec<H5Link>,
+) fails { SofaError } {
+    let pos = sb.base_addr + frhp_addr
+    let min_hdr = 14u64 + 12u64 * sb.len_sz + 3u64 * sb.off_sz + 8u64
+    if pos + min_hdr > data.len() { return }
+    if !(data[pos] == 0x46u8 && data[pos + 1u64] == 0x52u8 && data[pos + 2u64] == 0x48u8 && data[pos + 3u64] == 0x50u8) {
+        return
+    }
+    let flags = data[pos + 9u64]
+    let has_csum = (flags & 0x02u8) != 0u8
+    let cur = pos + 14u64
+    cur += sb.len_sz // next huge id
+    cur += sb.off_sz // v2 btree huge
+    cur += sb.len_sz // free space managed
+    cur += sb.off_sz // free space mgr addr
+    cur += 8u64 * sb.len_sz // 8 managed/huge/tiny counters
+    let table_width = h5_u16_le(data, cur)?.to_u64(); cur += 2u64
+    let start_blk_sz = h5_read_uint(data, cur, sb.len_sz)?; cur += sb.len_sz
+    let max_direct_sz = h5_read_uint(data, cur, sb.len_sz)?; cur += sb.len_sz
+    let max_heap_bits = h5_u16_le(data, cur)?.to_u64(); cur += 2u64
+    cur += 2u64 // starting rows in root indirect block
+    let root_blk_addr = h5_read_uint(data, cur, sb.off_sz)?; cur += sb.off_sz
+    let cur_root_rows = h5_u16_le(data, cur)?.to_u64()
+    if h5_is_undef(root_blk_addr, sb.off_sz) { return }
+    let off_width = (max_heap_bits + 7u64) / 8u64
+    if off_width == 0u64 || off_width > 8u64 { return }
+
+    if cur_root_rows == 0u64 {
+        h5_scan_fhdb_links(data, sb, root_blk_addr, start_blk_sz, off_width, has_csum, mut out_links)?
+        return
+    }
+    // Root is an Indirect Block ("FHIB"): scan its direct-block rows
+    let ip = sb.base_addr + root_blk_addr
+    if ip + 5u64 + sb.off_sz + off_width > data.len() { return }
+    if !(data[ip] == 0x46u8 && data[ip + 1u64] == 0x48u8 && data[ip + 2u64] == 0x49u8 && data[ip + 3u64] == 0x42u8) {
+        return
+    }
+    let icur = ip + 5u64 + sb.off_sz + off_width
+    let row_blk_sz = start_blk_sz
+    for row in 0u64..cur_root_rows {
+        if row >= 2u64 { row_blk_sz = row_blk_sz << 1u64 }
+        if row_blk_sz > max_direct_sz { break }
+        for _ in 0u64..table_width {
+            if icur + sb.off_sz > data.len() { return }
+            let daddr = h5_read_uint(data, icur, sb.off_sz)?
+            icur += sb.off_sz
+            if !h5_is_undef(daddr, sb.off_sz) {
+                h5_scan_fhdb_links(data, sb, daddr, row_blk_sz, off_width, has_csum, mut out_links)?
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn h5_collect_root_links(data: [u8], sb: H5Superblock, root_hdr: H5ObjHeader) -> Vec<H5Link> fails { SofaError } {
+    let links = Vec.with_capacity<H5Link>(root_hdr.links.len() + 8u64)
+    for i in 0u64..root_hdr.links.len() {
+        links.push(H5Link { name: root_hdr.links[i].name.clone(), obj_addr: root_hdr.links[i].obj_addr })
+    }
+    if root_hdr.fractal_heap is .Some(fh_addr) {
+        h5_collect_fractal_heap_links(data, sb, fh_addr, mut links)?
+    }
+    if root_hdr.symtab_btree is .Some(bt) && root_hdr.symtab_heap is .Some(hp) {
+        h5_collect_symtab_links(data, sb, bt, hp, mut links)?
+    } else if sb.has_root_symtab {
+        h5_collect_symtab_links(data, sb, sb.root_btree_addr, sb.root_heap_addr, mut links)?
+    }
+    links
+}
+
+/// Inspects an HDF5 / NetCDF-4 `.sofa` binary file without decoding full IR arrays.
+@deterministic
+pub fn inspect_sofa_hdf5(bytes: [u8]) -> SofaHdf5Info fails { SofaError } {
+    let sb = h5_parse_superblock(bytes)?
+    let root = h5_parse_object_header(bytes, sb, sb.root_obj_addr)?
+    let links = h5_collect_root_links(bytes, sb, root)?
+
+    let conv = match h5_find_attr(root.attrs.view_of(), "SOFAConventions") { .Some(s) => s, .None => "" }
+    let ver = match h5_find_attr(root.attrs.view_of(), "SOFAConventionsVersion") { .Some(s) => s, .None => "" }
+    let title = match h5_find_attr(root.attrs.view_of(), "Title") { .Some(s) => s, .None => "" }
+
+    let ds_infos = Vec.with_capacity<SofaHdf5DatasetInfo>(links.len())
+    for i in 0u64..links.len() {
+        let lk = links[i]
+        let oh_res = try h5_parse_object_header(bytes, sb, lk.obj_addr)
+        if oh_res is .Ok(oh) && oh.has_dataspace {
+            let dt_cls = match oh.datatype { .Some(d) => d.class_id, .None => 255u8 }
+            let eb = match oh.datatype { .Some(d) => d.size, .None => 0u32 }
+            let lname = match oh.layout {
+                .Some(l) => if l.layout_class == 0u8 { "compact" } else if l.layout_class == 1u8 { "contiguous" } else { "chunked" }
+                .None => "none"
+            }
+            let fids = Vec.with_capacity<u16>(oh.filters.len())
+            for fi in 0u64..oh.filters.len() { fids.push(oh.filters[fi].id) }
+            let dcopy = Vec.with_capacity<u64>(oh.dims.len())
+            for di in 0u64..oh.dims.len() { dcopy.push(oh.dims[di]) }
+            ds_infos.push(SofaHdf5DatasetInfo {
+                name: lk.name.clone(), dims: move dcopy, datatype_class: dt_cls,
+                elem_bytes: eb, layout_name: lname, filter_ids: move fids,
+            })
+        }
+    }
+    SofaHdf5Info {
+        superblock_version: sb.version,
+        size_of_offsets: sb.off_sz.to_u8(),
+        size_of_lengths: sb.len_sz.to_u8(),
+        convention: move conv,
+        sofa_version: move ver,
+        title: move title,
+        datasets: move ds_infos,
+    }
+}
+
+/// Parses a real HDF5 / NetCDF-4 `.sofa` binary buffer (`SimpleFreeFieldHRIR`) supporting
+/// compact, contiguous, and chunked uncompressed layouts for `Data.IR`, `SourcePosition`,
+/// `Data.SamplingRate`, `ListenerPosition`, `ListenerView`, and `ListenerUp`.
+@deterministic
+pub fn SofaHrtfDataset.parse_sofa_hdf5(bytes: [u8]) -> SofaHrtfDataset fails { SofaError } {
+    let sb = h5_parse_superblock(bytes)?
+    let root = h5_parse_object_header(bytes, sb, sb.root_obj_addr)?
+    let links = h5_collect_root_links(bytes, sb, root)?
+
+    let conv = match h5_find_attr(root.attrs.view_of(), "SOFAConventions") {
+        .Some(s) => s
+        .None => "SimpleFreeFieldHRIR"
+    }
+    if conv != "SimpleFreeFieldHRIR" {
+        fail sofa_err(.UnsupportedConvention, "HDF5 SOFA convention '${conv}' is unsupported (expected 'SimpleFreeFieldHRIR')")
+    }
+    let ver = match h5_find_attr(root.attrs.view_of(), "SOFAConventionsVersion") { .Some(s) => s, .None => "1.0" }
+    let title = match h5_find_attr(root.attrs.view_of(), "Title") { .Some(s) => s, .None => "" }
+
+    // 1. Data.SamplingRate
+    let .Some(sr_addr) = h5_find_link(links.view_of(), "Data.SamplingRate") else {
+        fail sofa_ds_err(.MissingDataset, "Data.SamplingRate", "HDF5 SOFA missing required dataset 'Data.SamplingRate'")
+    }
+    let sr_hdr = h5_parse_object_header(bytes, sb, sr_addr)?
+    let sr_vals = h5_read_numeric_dataset(bytes, sb, sr_hdr, "Data.SamplingRate")?
+    if sr_vals.is_empty() { fail sofa_ds_err(.InvalidShape, "Data.SamplingRate", "empty Data.SamplingRate") }
+    let sample_rate = sr_vals[0u64]
+
+    // 2. SourcePosition [M, 3]
+    let .Some(sp_addr) = h5_find_link(links.view_of(), "SourcePosition") else {
+        fail sofa_ds_err(.MissingDataset, "SourcePosition", "HDF5 SOFA missing required dataset 'SourcePosition'")
+    }
+    let sp_hdr = h5_parse_object_header(bytes, sb, sp_addr)?
+    if sp_hdr.dims.len() != 2u64 || sp_hdr.dims[1u64] != 3u64 {
+        fail sofa_ds_err(.InvalidShape, "SourcePosition", "HDF5 SourcePosition must have shape [M, 3]")
+    }
+    let m = sp_hdr.dims[0u64]
+    let sp_vals = h5_read_numeric_dataset(bytes, sb, sp_hdr, "SourcePosition")?
+    let sp_is_cart = match h5_find_attr(sp_hdr.attrs.view_of(), "Type") {
+        .Some(t) => t == "cartesian"
+        .None => false
+    }
+    let positions = Vec.with_capacity<SofaSourcePos>(m)
+    for mi in 0u64..m {
+        let b = mi * 3u64
+        let p3: [f32; 3] = [sp_vals[b].to_f32(), sp_vals[b + 1u64].to_f32(), sp_vals[b + 2u64].to_f32()]
+        if sp_is_cart {
+            positions.push(SofaSourcePos.from_cartesian(p3))
+        } else {
+            positions.push(SofaSourcePos.from_spherical(p3[0u64], p3[1u64], p3[2u64]))
+        }
+    }
+
+    // 3. Data.IR [M, R=2, N]
+    let .Some(ir_addr) = h5_find_link(links.view_of(), "Data.IR") else {
+        fail sofa_ds_err(.MissingDataset, "Data.IR", "HDF5 SOFA missing required dataset 'Data.IR'")
+    }
+    let ir_hdr = h5_parse_object_header(bytes, sb, ir_addr)?
+    if ir_hdr.dims.len() != 3u64 || ir_hdr.dims[0u64] != m || ir_hdr.dims[1u64] != 2u64 {
+        fail sofa_ds_err(.InvalidShape, "Data.IR", "HDF5 Data.IR must have shape [M=${m}, 2, N]")
+    }
+    let n = ir_hdr.dims[2u64]
+    let ir_vals = h5_read_numeric_dataset(bytes, sb, ir_hdr, "Data.IR")?
+    let raw_l = Vec.with_capacity<f32>(m * n)
+    let raw_r = Vec.with_capacity<f32>(m * n)
+    for mi in 0u64..m {
+        let l_base = mi * 2u64 * n
+        let r_base = l_base + n
+        for k in 0u64..n { raw_l.push(ir_vals[l_base + k].to_f32()) }
+        for k in 0u64..n { raw_r.push(ir_vals[r_base + k].to_f32()) }
+    }
+
+    // 4. Optional ListenerPosition, ListenerView, ListenerUp
+    let read_vec3_opt = |ds_name: str, def: [f32; 3]| -> Result<[f32; 3], SofaError> {
+        let .Some(addr) = h5_find_link(links.view_of(), ds_name) else { return .Ok(def) }
+        let hdr = try h5_parse_object_header(bytes, sb, addr)
+        let .Ok(oh) = hdr else { return .Err(sofa_ds_err(.InvalidFormat, ds_name, "corrupt header for ${ds_name}")) }
+        let vals_r = try h5_read_numeric_dataset(bytes, sb, oh, ds_name)
+        match vals_r {
+            .Err(e) => .Err(e)
+            .Ok(vs) => {
+                if vs.len() < 3u64 { return .Ok(def) }
+                let v: [f32; 3] = [vs[0u64].to_f32(), vs[1u64].to_f32(), vs[2u64].to_f32()]
+                let is_sph = match h5_find_attr(oh.attrs.view_of(), "Type") { .Some(t) => t == "spherical", .None => false }
+                if is_sph { .Ok(sofa_spherical_to_unit(v[0u64], v[1u64])) } else { .Ok(v) }
+            }
+        }
+    }
+    let l_pos = match read_vec3_opt("ListenerPosition", [0.0f32, 0.0f32, 0.0f32]) { .Ok(v) => v, .Err(e) => fail e }
+    let l_view = match read_vec3_opt("ListenerView", [1.0f32, 0.0f32, 0.0f32]) { .Ok(v) => v, .Err(e) => fail e }
+    let l_up = match read_vec3_opt("ListenerUp", [0.0f32, 0.0f32, 1.0f32]) { .Ok(v) => v, .Err(e) => fail e }
+
+    SofaHrtfDataset.from_raw(
+        conv, ver, title, sample_rate, l_pos, l_view, l_up,
+        move positions, n, move raw_l, move raw_r,
+    )?
+}
+
+/// Auto-detects binary format (`HDF5 .sofa`, compact `SOF1`, or UTF-8 `SOFA-JSON`) and parses.
+pub fn SofaHrtfDataset.from_bytes(bytes: [u8]) -> SofaHrtfDataset fails { SofaError } {
+    if bytes.len() >= 8u64 && h5_find_superblock(bytes) is .Some(_) {
+        return SofaHrtfDataset.parse_sofa_hdf5(bytes)?
+    }
+    if bytes.len() >= 4u64 && bytes[0u64] == 83u8 && bytes[1u64] == 79u8 && bytes[2u64] == 70u8 && bytes[3u64] == 49u8 {
+        return SofaHrtfDataset.decode_sof1(bytes)?
+    }
+    // Check UTF-8 JSON starting with '{' after optional whitespace
+    let i: u64 = 0u64
+    while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+        i += 1u64
+    }
+    if i < bytes.len() && bytes[i] == 123u8 {
+        let copy = Vec.with_capacity<u8>(bytes.len())
+        for k in 0u64..bytes.len() { copy.push(bytes[k]) }
+        let txt = std.text.from_utf8(copy) catch { _ => fail sofa_err(.InvalidFormat, "invalid UTF-8 in SOFA-JSON") }
+        return SofaHrtfDataset.parse_sofa_json(txt)?
+    }
+    fail sofa_err(.InvalidFormat, "unrecognized SOFA buffer (expected HDF5 .sofa, SOF1 binary, or SOFA-JSON)")
+}

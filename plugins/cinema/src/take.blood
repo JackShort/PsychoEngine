@@ -1,0 +1,567 @@
+/// The recorded take: its rows, events and lenses, built from a scene or a recording.
+namespace pe_cinema
+
+// ============================================================================
+// Take & Recorded Simulation Timeline (`clock.rs`)
+// ============================================================================
+
+@derive(Eq)
+pub struct GameLens {
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub fov: f32
+    pub roll: f32
+    pub grade: Option<Grade>
+    pub optics: Option<Optics>
+    pub up: Option<[f32; 3]>
+}
+
+@deterministic
+pub fn GameLens.clone_lens(g: GameLens) -> GameLens {
+    GameLens {
+        eye: g.eye, target: g.target, fov: g.fov, roll: g.roll,
+        grade: match g.grade { .Some(gr) => .Some(gr.clone_grade()), .None => .None }
+        optics: g.optics, up: g.up
+    }
+}
+
+@deterministic
+pub fn GameLens.across(now: GameLens, old: GameLens, alpha: f32, cut: bool) -> GameLens {
+    if cut || alpha >= 1.0f32 { return now.clone_lens() }
+    if alpha <= 0.0f32 { return old.clone_lens() }
+    let e = pe_math.Vec3.from_array(old.eye).lerp(pe_math.Vec3.from_array(now.eye), alpha)
+    let t = pe_math.Vec3.from_array(old.target).lerp(pe_math.Vec3.from_array(now.target), alpha)
+    let fov = old.fov + (now.fov - old.fov) * alpha
+    let roll = old.roll + (now.roll - old.roll) * alpha
+    let grade: Option<Grade> = match (old.grade, now.grade) {
+        (.Some(a), .Some(b)) => .Some(Grade.blend(a, b, alpha))
+        _ => match now.grade { .Some(g) => .Some(g.clone_grade()), .None => .None }
+    }
+    GameLens {
+        eye: e.to_array()
+        target: t.to_array()
+        fov, roll, grade,
+        optics: match (old.optics, now.optics) {
+            (.Some(a), .Some(b)) => .Some(Optics {
+                focus_meters: a.focus_meters + (b.focus_meters - a.focus_meters) * alpha
+                aperture: a.aperture + (b.aperture - a.aperture) * alpha
+                sensor_height_mm: a.sensor_height_mm + (b.sensor_height_mm - a.sensor_height_mm) * alpha
+                max_radius_px: a.max_radius_px + (b.max_radius_px - a.max_radius_px) * alpha
+                blades: if alpha < 0.5f32 { a.blades } else { b.blades }
+                shutter_angle: a.shutter_angle + (b.shutter_angle - a.shutter_angle) * alpha
+            })
+            _ => now.optics
+        }
+        up: now.up
+    }
+}
+
+pub struct RigBindingTarget {
+    pub entity: str
+    pub asset_id: str
+    pub part: str
+    pub node_index: u64
+    pub node_name: str
+    pub socket_name: Option<str>
+    pub offset: [f32; 3]
+}
+
+/// How an actor was shown at a tick, and what the clock of its clip said
+pub struct ActorMoment {
+    pub pose: world.ActorPose
+    pub seconds: f32
+}
+
+pub struct TakeRow {
+    pub lens: Option<GameLens>
+    pub weather: Option<CinemaWeather>
+    pub tension: f64
+    pub poses: pe_codec.SortedMap<Pose>
+    pub actor_poses: pe_codec.SortedMap<ActorMoment>
+}
+
+pub fn TakeRow.empty() -> TakeRow {
+    TakeRow {
+        lens: .None, weather: .None, tension: 0.0,
+        poses: pe_codec.SortedMap.new<Pose>(),
+        actor_poses: pe_codec.SortedMap.new<ActorMoment>(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct TakeLevelChange {
+    pub level: str
+    pub tick: u32
+}
+
+@derive(Eq, Show)
+pub struct TakeEvent {
+    pub tick: u32
+    pub id: str
+    pub data_json: str
+}
+
+/// Recorded run identity & integrity descriptor (`8eb3f03ad`, `plugins/cinema/src/clock.rs`).
+@derive(Eq, Show)
+pub struct RecordingIdentity {
+    pub version: u32
+    pub simulation: str
+    pub digest: str
+    pub seen: str
+    pub integrity: str
+    pub epochs: Vec<str>
+}
+
+pub fn RecordingIdentity.clone_id(r: RecordingIdentity) -> RecordingIdentity {
+    let ep = Vec.with_capacity<str>(r.epochs.len())
+    for i in 0u64..r.epochs.len() { ep.push(r.epochs[i].clone()) }
+    RecordingIdentity {
+        version: r.version
+        simulation: r.simulation.clone()
+        digest: r.digest.clone()
+        seen: r.seen.clone()
+        integrity: r.integrity.clone()
+        epochs: move ep
+    }
+}
+
+/// Validates a pinned recording before replaying (`8eb3f03ad`, `clock.rs::Take::record`).
+/// Allows differing `simulation` IDs across engine versions; defers state-equivalence check to end.
+pub fn verify_pinned_recording_start(pinned: RecordingIdentity, engine_api: u32) fails { CinemaError } {
+    if pinned.version != engine_api || !pinned.epochs.is_empty() {
+        fail cin_err("incompatible take and build")
+    }
+}
+
+/// Validates a pinned recording after replaying (`8eb3f03ad`, `clock.rs::Take::record`).
+/// - Cross-version (`pinned.simulation != actual.simulation`): accepts if `digest` matches or
+///   non-empty `seen` matches; otherwise explains why and asks the author to re-record.
+/// - Same-version (`pinned.simulation == actual.simulation`): requires exact equality across all fields.
+pub fn verify_pinned_recording_end(pinned: RecordingIdentity, actual: RecordingIdentity) fails { CinemaError } {
+    if pinned.simulation != actual.simulation {
+        let same_end = pinned.digest == actual.digest || (!pinned.seen.is_empty() && pinned.seen == actual.seen)
+        if !same_end {
+            fail cin_err("incompatible take and build: the recording was made with other scripts, another world or another version of the engine, and its inputs do not lead to the same state here. Record it again on the build that you film")
+        }
+    } else {
+        if pinned != actual {
+            fail cin_err("recording integrity or state mismatch")
+        }
+    }
+}
+
+pub struct Take {
+    pub integrity: str
+    pub ticks: u32
+    pub hashes: Vec<str>
+    pub event_hash: str
+    pub rows: Vec<TakeRow>
+    pub frames: Vec<[f32; 3]>
+    pub jumps: Vec<u32>
+    pub level_entered: Vec<u32>
+    pub level_changes: Vec<TakeLevelChange>
+    pub shapes: pe_codec.SortedMap<SubjectShape>
+    pub events: Vec<TakeEvent>
+    pub catalog: world.AnimatedCatalog
+    pub rig_targets: pe_codec.SortedMap<RigBindingTarget>
+    pub seconds_per_frame: f64
+    /// True when `rows[1..]` share the identical static poses stored in `rows[0]`.
+    pub static_only_poses: bool = false
+}
+
+@deterministic
+pub fn Take.row_pose(t: Take, tick_idx: u64, id: str) -> Option<Pose> {
+    if tick_idx >= t.rows.len() { return .None }
+    let r = t.rows[tick_idx]
+    if r.poses.get_view(id) is .Some(pv) {
+        return .Some(Pose { at: pv.at, q: pv.q, scale: pv.scale })
+    }
+    if t.static_only_poses && r.poses.is_empty() && !t.rows.is_empty() {
+        if t.rows[0u64].poses.get_view(id) is .Some(pv0) {
+            return .Some(Pose { at: pv0.at, q: pv0.q, scale: pv0.scale })
+        }
+    }
+    .None
+}
+
+/// Build a deterministic static/scripted `Take` covering `0..=ticks` from a `CinemaScene` & `Sequence`.
+pub fn Take.from_scene(scene: CinemaScene, seq: Sequence, ticks_in: u32, seed: u32) -> Take fails { CinemaError } {
+    let ticks = if ticks_in > seq.take_end() { ticks_in } else { seq.take_end() }
+    let n = ticks.to_u64() + 1u64
+    let hashes = Vec.with_capacity<str>(n)
+    let rows = Vec.with_capacity<TakeRow>(n)
+    let frames = Vec.with_capacity<[f32; 3]>(n)
+    let jumps = Vec.with_capacity<u32>(n)
+    let level_entered = Vec.with_capacity<u32>(n)
+    // Resolve all scene entities + all referenced bindings from sequence (so ReviewConfig.subjects can inspect any entity!)
+    let shapes = pe_codec.SortedMap.new<SubjectShape>()
+    let needed = pe_codec.SortedMap.new<u8>()
+    for ei in 0u64..scene.entities.len() {
+        let _ = needed.insert(scene.entities[ei].id.clone(), 1u8)
+    }
+    for i in 0u64..seq.bindings.len() {
+        if seq.bindings.key_at(i) is .Some(bk) { let _ = needed.insert(bk.to_owned(), 1u8) }
+    }
+    for si in 0u64..seq.shots.len() {
+        let bs = seq.shots[si].binds()
+        for bi in 0u64..bs.len() { let _ = needed.insert(bs[bi].clone(), 1u8) }
+    }
+    let static_poses = pe_codec.SortedMap.new<Pose>()
+    for i in 0u64..needed.len() {
+        if needed.key_at(i) is .Some(id) {
+            let b = match seq.bindings.get_view(id) {
+                .Some(bv) => bv.clone_binding()
+                .None => Binding.for_entity(id.to_owned())
+            }
+            if scene.find_entity_index(b.entity) is .Some(eidx) {
+                let sh = scene.resolve_shape(b)?
+                let _ = shapes.insert(id.to_owned(), move sh)
+                let mat = scene.entity_world_matrix(eidx)
+                let _ = static_poses.insert(id.to_owned(), Pose.from_dmat4(mat))
+            }
+        }
+    }
+    let default_lens: Option<GameLens> = if scene.has_play {
+        if scene.find_entity_index("camera") is .Some(cidx) {
+            let cent = scene.entities[cidx]
+            match cent.camera {
+                .Some(cc) => {
+                    let eye_w = scene.entity_world_matrix(cidx).w_axis.truncate().as_vec3().to_array()
+                    .Some(GameLens {
+                        eye: eye_w, target: cc.target, fov: cc.fov, roll: 0.0f32,
+                        grade: match cc.grade { .Some(g) => .Some(g.clone_grade()), .None => .None }
+                        optics: cc.optics, up: .None
+                    })
+                }
+                .None => .Some(GameLens {
+                    eye: [0.0f32, 2.0f32, 6.0f32], target: [0.0f32, 1.0f32, 0.0f32],
+                    fov: 55.0f32, roll: 0.0f32, grade: .None, optics: .None, up: .None
+                })
+            }
+        } else {
+            .Some(GameLens {
+                eye: [0.0f32, 2.0f32, 6.0f32], target: [0.0f32, 1.0f32, 0.0f32],
+                fov: 55.0f32, roll: 0.0f32, grade: .None, optics: .None, up: .None
+            })
+        }
+    } else {
+        .None
+    }
+    for t in 0u32..=ticks {
+        let th = pe_codec.Blake3Hasher.new()
+        th.update_str(scene.name)
+        th.update_u32_le(seed)
+        th.update_u32_le(t)
+        hashes.push(th.finish_hex())
+        let rposes = if t == 0u32 {
+            let m = pe_codec.SortedMap.with_capacity<Pose>(static_poses.len())
+            for pi in 0u64..static_poses.len() {
+                if static_poses.key_at(pi) is .Some(pk) && static_poses.val_at_view(pi) is .Some(pv) {
+                    let cp = Pose { at: pv.at, q: pv.q, scale: pv.scale }
+                    let _ = m.insert(pk.to_owned(), cp)
+                }
+            }
+            move m
+        } else {
+            pe_codec.SortedMap.new<Pose>()
+        }
+        let row_lens: Option<GameLens> = match default_lens { .Some(gl) => .Some(gl.clone_lens()), .None => .None }
+        rows.push(TakeRow {
+            lens: move row_lens, weather: .None, tension: 0.0,
+            poses: move rposes,
+            actor_poses: pe_codec.SortedMap.new<ActorMoment>(),
+        })
+        frames.push([0.0f32, 0.0f32, 0.0f32])
+        jumps.push(0u32)
+        level_entered.push(0u32)
+    }
+    let ih = pe_codec.Blake3Hasher.new()
+    ih.update_str("take.v1:")
+    ih.update_str(scene.name)
+    ih.update_u32_le(seed)
+    ih.update_u32_le(ticks)
+    if !hashes.is_empty() { ih.update_str(hashes[hashes.len() - 1u64]) }
+    let spf = if seq.fps[0u64] > 0u32 { seq.fps[1u64].to_f64() / seq.fps[0u64].to_f64() } else { 1.0 / 60.0 }
+    Take {
+        integrity: ih.finish_hex()
+        ticks
+        hashes: move hashes
+        event_hash: pe_codec.digest_str("[]")
+        rows: move rows
+        frames: move frames
+        jumps: move jumps
+        level_entered: move level_entered
+        level_changes: Vec.new<TakeLevelChange>()
+        shapes: move shapes
+        events: Vec.new<TakeEvent>()
+        catalog: world.AnimatedCatalog.empty()
+        rig_targets: pe_codec.SortedMap.new<RigBindingTarget>()
+        seconds_per_frame: spf
+        static_only_poses: true
+    }
+}
+
+priv fn parse_game_lens_json(cv: std.json.Value, fallback: Option<GameLens>) -> Option<GameLens> fails { CinemaError } {
+    if !cv.is_object() { return .None }
+    let base_eye: [f32; 3] = match fallback { .Some(fl) => fl.eye, .None => [0.0f32, 2.0f32, 6.0f32] }
+    let base_tgt: [f32; 3] = match fallback { .Some(fl) => fl.target, .None => [0.0f32, 1.0f32, 0.0f32] }
+    let base_fov: f32 = match fallback { .Some(fl) => fl.fov, .None => 55.0f32 }
+    let base_roll: f32 = match fallback { .Some(fl) => fl.roll, .None => 0.0f32 }
+    let eye = jread_vec3_f32(cv, "eye", base_eye, "recording.camera")?
+    let target = jread_vec3_f32(cv, "target", base_tgt, "recording.camera")?
+    let fov = jread_f32(cv, "fov", base_fov, "recording.camera")?
+    let roll = jread_f32(cv, "roll", base_roll, "recording.camera")?
+    let up: Option<[f32; 3]> = if jhas(cv, "up") && !(jget(cv, "up") is .Some(.Null)) {
+        .Some(jread_vec3_f32(cv, "up", [0.0f32, 1.0f32, 0.0f32], "recording.camera")?)
+    } else {
+        if jhas(cv, "up") { .None } else { match fallback { .Some(fl) => fl.up, .None => .None } }
+    }
+    let grade: Option<Grade> = match jget(cv, "grade") {
+        .Some(.Null) => .None
+        .Some(gv) => if gv.is_object() { .Some(Grade.from_json(gv)?) } else { match fallback { .Some(fl) => match fl.grade { .Some(g) => .Some(g.clone_grade()), .None => .None }, .None => .None } }
+        .None => match fallback { .Some(fl) => match fl.grade { .Some(g) => .Some(g.clone_grade()), .None => .None }, .None => .None }
+    }
+    let optics: Option<Optics> = match jget(cv, "optics") {
+        .Some(o) if o.is_object() => {
+            let d = Optics.default()
+            .Some(Optics {
+                focus_meters: jread_f32(o, "focusMeters", d.focus_meters, "recording.camera.optics")?
+                aperture: jread_f32(o, "aperture", d.aperture, "recording.camera.optics")?
+                sensor_height_mm: jread_f32(o, "sensorHeightMm", d.sensor_height_mm, "recording.camera.optics")?
+                max_radius_px: jread_f32(o, "maxRadiusPx", d.max_radius_px, "recording.camera.optics")?
+                blades: jread_u32(o, "blades", d.blades, "recording.camera.optics")?
+                shutter_angle: jread_f32(o, "shutterAngle", d.shutter_angle, "recording.camera.optics")?
+            })
+        }
+        .Some(.Null) => .None
+        _ => match fallback { .Some(fl) => fl.optics, .None => .None }
+    }
+    .Some(GameLens { eye, target, fov, roll, grade: move grade, optics, up })
+}
+
+/// Build a deterministic `Take` from a parsed recording JSON document (`clock.rs::Take::record`).
+pub fn Take.from_recording(scene: CinemaScene, seq: Sequence, rec: std.json.Value, default_seed: u32) -> Take fails { CinemaError } {
+    if jhas(rec, "version") && !(jget(rec, "version") is .Some(.Null)) {
+        let ver = jread_u32(rec, "version", 1u32, "recording")?
+        if ver != 1u32 { fail cin_err("incompatible take and build") }
+    }
+    if jget(rec, "epochs") is .Some(.List { items: eps }) {
+        if eps.len() > 0u64 { fail cin_err("incompatible take and build") }
+    }
+    let seed = jread_u32(rec, "seed", default_seed, "recording")?
+    let rec_ticks = jread_u32(rec, "ticks", seq.take_end(), "recording")?
+    let take = Take.from_scene(scene, seq, rec_ticks, seed)?
+
+    let has_explicit_events = false
+    if jget(rec, "events") is .Some(.List { items }) {
+        has_explicit_events = true
+        let evs = Vec.with_capacity<TakeEvent>(items.len())
+        for i in 0u64..items.len() {
+            let ev = items[i]
+            let tick = jread_u32(ev, "tick", 0u32, "recording.events")?
+            let eid = jread_str(ev, "id", "ev-${i}", "recording.events")?
+            let data = match jget(ev, "data") {
+                .Some(dv) => move dv
+                .None => jclone(ev)
+            }
+            evs.push(TakeEvent { tick, id: eid, data_json: jencode_canonical(data) })
+        }
+        take.event_hash = jfingerprint(jget(rec, "events").unwrap_or_else(|| jlist(Vec.new<std.json.Value>())))
+        take.events = move evs
+    }
+
+    // Apply per-tick replayed rows (camera lens, tension, actor poses, frame shifts, cuts, level switches, sounds)
+    if jget(rec, "rows") is .Some(.List { items: row_items }) {
+        if row_items.len() > 0u64 {
+            // Index row entries by tick (supports both sparse change lists and dense 0..=ticks arrays)
+            let by_tick = pe_codec.SortedMap.new<std.json.Value>()
+            for ri in 0u64..row_items.len() {
+                let rv = row_items[ri]
+                if !rv.is_object() { continue }
+                let t = if jhas(rv, "tick") { jread_u32(rv, "tick", ri.to_u32(), "recording.rows")? } else { ri.to_u32() }
+                let _ = by_tick.insert("${t}", jclone(rv))
+            }
+            let cur_lens: Option<GameLens> = if !take.rows.is_empty() {
+                match take.rows[0u64].lens { .Some(gl) => .Some(gl.clone_lens()), .None => .None }
+            } else { .None }
+            let cur_tension: f64 = 0.0
+            let cur_frame: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let cur_jumps: u32 = 0u32
+            let cur_level: str = ""
+            let cur_level_entered: u32 = 0u32
+            let cur_poses = pe_codec.SortedMap.new<Pose>()
+            let any_actor_rows = for ri in 0u64..row_items.len() {
+                if row_items[ri].is_object() && jget(row_items[ri], "actors") is .Some(.Object { .. }) {
+                    break true
+                }
+            } else { false }
+            if any_actor_rows && !take.rows.is_empty() {
+                take.static_only_poses = false
+                for pi in 0u64..take.rows[0u64].poses.len() {
+                    if take.rows[0u64].poses.key_at(pi) is .Some(pk) && take.rows[0u64].poses.val_at_view(pi) is .Some(pv) {
+                        let _ = cur_poses.insert(pk.to_owned(), Pose { at: pv.at, q: pv.q, scale: pv.scale })
+                    }
+                }
+            }
+            let row_events = Vec.new<TakeEvent>()
+            let row_level_changes = Vec.new<TakeLevelChange>()
+            for t in 0u32..=take.ticks {
+                let ti = t.to_u64()
+                if by_tick.get_view("${t}") is .Some(rv) {
+                    if jget(rv, "camera") is .Some(cv) {
+                        if cv.is_object() {
+                            if jread_bool(cv, "cut", false, "recording.rows.camera")? {
+                                cur_jumps += 1u32
+                            }
+                            if parse_game_lens_json(cv, match cur_lens { .Some(gl) => .Some(gl.clone_lens()), .None => .None })? is .Some(nl) {
+                                cur_lens = .Some(move nl)
+                            }
+                        }
+                    }
+                    if jread_bool(rv, "cut", false, "recording.rows")? {
+                        cur_jumps += 1u32
+                    }
+                    if jhas(rv, "tension") && !(jget(rv, "tension") is .Some(.Null)) {
+                        cur_tension = pe_math.f64_clamp(jread_f64(rv, "tension", cur_tension, "recording.rows")?, 0.0, 1.0)
+                    } else if jget(rv, "ui") is .Some(uiv) {
+                        if uiv.is_object() && jhas(uiv, "tension") && !(jget(uiv, "tension") is .Some(.Null)) {
+                            cur_tension = pe_math.f64_clamp(jread_f64(uiv, "tension", cur_tension, "recording.rows.ui")?, 0.0, 1.0)
+                        }
+                    }
+                    if jhas(rv, "frame") && !(jget(rv, "frame") is .Some(.Null)) {
+                        cur_frame = jread_vec3_f32(rv, "frame", cur_frame, "recording.rows")?
+                    }
+                    if jget(rv, "level") is .Some(lv) {
+                        let next_lvl: Option<str> = match lv {
+                            .Str { value } => if !value.is_empty() { .Some(value.clone()) } else { .None }
+                            .Object { .. } => jread_opt_str(lv, "to", "recording.rows.level")?
+                            _ => .None
+                        }
+                        if next_lvl is .Some(nl) {
+                            if !cur_level.is_empty() && nl != cur_level {
+                                cur_level_entered = t
+                                row_level_changes.push(TakeLevelChange { level: nl.clone(), tick: t })
+                            }
+                            cur_level = move nl
+                        }
+                    }
+                    if jget(rv, "actors") is .Some(.Object { keys: akeys, values: avals }) {
+                        let an = if akeys.len() < avals.len() { akeys.len() } else { avals.len() }
+                        for ai in 0u64..an {
+                            let aid = akeys[ai]
+                            let av = avals[ai]
+                            if !av.is_object() { continue }
+                            let base_p = match cur_poses.get_view(aid) {
+                                .Some(ep) => Pose { at: ep.at, q: ep.q, scale: ep.scale }
+                                .None => Pose.identity()
+                            }
+                            if jhas(av, "translation") && !(jget(av, "translation") is .Some(.Null)) {
+                                let tr = jread_vec3_f64(av, "translation", base_p.at.to_array(), "recording.rows.actors")?
+                                base_p.at = pe_math.DVec3.from_array(tr)
+                            }
+                            if jhas(av, "rotation") && !(jget(av, "rotation") is .Some(.Null)) {
+                                let rq = jread_vec4_f64(av, "rotation", base_p.q.to_array(), "recording.rows.actors")?
+                                base_p.q = pe_math.DQuat.from_array(rq).normalize()
+                            }
+                            if jhas(av, "scale") && !(jget(av, "scale") is .Some(.Null)) {
+                                let sc = jread_vec3_f64(av, "scale", base_p.scale.to_array(), "recording.rows.actors")?
+                                base_p.scale = pe_math.DVec3.from_array(sc)
+                            }
+                            let _ = cur_poses.insert(aid.clone(), base_p.clone_pose())
+                            // Also propagate to any sequence bindings targeting this entity
+                            for bi in 0u64..seq.bindings.len() {
+                                if seq.bindings.key_at(bi) is .Some(bk) && seq.bindings.val_at_view(bi) is .Some(bv) {
+                                    if bv.entity == aid {
+                                        let _ = cur_poses.insert(bk.to_owned(), base_p.clone_pose())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !has_explicit_events {
+                        if jget(rv, "sounds") is .Some(.List { items: snds }) {
+                            for si in 0u64..snds.len() {
+                                let sv = snds[si]
+                                if !sv.is_object() { continue }
+                                let sid = jread_str(sv, "id", "snd-${t}-${si}", "recording.rows.sounds")?
+                                row_events.push(TakeEvent { tick: t, id: sid, data_json: jencode_canonical(sv) })
+                            }
+                        }
+                    }
+                }
+                if ti < take.rows.len() {
+                    take.rows[ti].lens = match cur_lens { .Some(gl) => .Some(gl.clone_lens()), .None => .None }
+                    take.rows[ti].tension = cur_tension
+                    if any_actor_rows {
+                        let rposes = pe_codec.SortedMap.with_capacity<Pose>(cur_poses.len())
+                        for pi in 0u64..cur_poses.len() {
+                            if cur_poses.key_at(pi) is .Some(pk) && cur_poses.val_at_view(pi) is .Some(pv) {
+                                let _ = rposes.insert(pk.to_owned(), Pose { at: pv.at, q: pv.q, scale: pv.scale })
+                            }
+                        }
+                        take.rows[ti].poses = move rposes
+                    }
+                    take.frames[ti] = cur_frame
+                    take.jumps[ti] = cur_jumps
+                    take.level_entered[ti] = cur_level_entered
+                }
+            }
+            if !has_explicit_events && !row_events.is_empty() {
+                let ev_vals = Vec.with_capacity<std.json.Value>(row_events.len())
+                for ei in 0u64..row_events.len() {
+                    let eo = JObj.new()
+                    eo.put("tick", ju32(row_events[ei].tick))
+                    eo.put("id", jstr(row_events[ei].id))
+                    eo.put("data", parse_json_str(row_events[ei].data_json) catch { _ => jnull() })
+                    ev_vals.push(eo.build())
+                }
+                take.event_hash = jfingerprint(jlist(move ev_vals))
+                take.events = move row_events
+            }
+            if !row_level_changes.is_empty() {
+                take.level_changes = move row_level_changes
+            }
+        }
+    }
+
+    if jget(rec, "levelChanges") is .Some(.List { items }) {
+        if items.len() > 0u64 {
+            let lcs = Vec.with_capacity<TakeLevelChange>(items.len())
+            for i in 0u64..items.len() {
+                let lc = items[i]
+                let lvl = jread_str(lc, "level", "main", "recording.levelChanges")?
+                let lt = jread_u32(lc, "tick", 0u32, "recording.levelChanges")?
+                lcs.push(TakeLevelChange { level: lvl, tick: lt })
+                for t in lt..=take.ticks {
+                    let ti = t.to_u64()
+                    if ti < take.level_entered.len() {
+                        take.level_entered[ti] = lt
+                    }
+                }
+            }
+            take.level_changes = move lcs
+        }
+    }
+    if jget(rec, "hashes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if i < take.hashes.len() {
+                if items[i] is .Str { value } {
+                    take.hashes[i] = value.clone()
+                }
+            }
+        }
+    }
+    if jget(rec, "integrity") is .Some(.Str { value }) {
+        if !value.is_empty() { take.integrity = value.clone() }
+    } else if jget(rec, "digest") is .Some(.Str { value }) {
+        if !value.is_empty() { take.integrity = value.clone() }
+    } else {
+        let ih = pe_codec.Blake3Hasher.new()
+        ih.update_str("take.rec.v1:")
+        ih.update_str(take.integrity)
+        ih.update_str(take.event_hash)
+        ih.update_str(jencode_canonical(rec))
+        take.integrity = ih.finish_hex()
+    }
+    take
+}

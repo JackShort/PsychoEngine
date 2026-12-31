@@ -1,0 +1,694 @@
+/// Script queries and commands of facial rigs and deformers, and their snapshot trailer.
+namespace pe_animation
+
+// ============================================================================
+// Script Method Handlers for `RigLogic` & `MlDeformer` (5 Live Methods)
+// ============================================================================
+
+priv fn ue6_query_facial_state(s: AnimationState, args: std.json.Value) -> str fails { AnimError } {
+    let .Some(av) = json_get_some(args, "actor") else { fail anim_err("facialState requires actor") }
+    let actor = json_parse_str(av, "facialState.actor")?
+    let include_all = match json_get_some(args, "includeAllMorphs") {
+        .Some(v) => json_parse_bool(v, "facialState.includeAllMorphs")?
+        .None => false
+    }
+    let .Some(uc) = s.ue6 else {
+        return "{\"found\":false,\"enabled\":false,\"lod\":0,\"headJoint\":0,\"syncFromFacs\":false,\"applyToBones\":false,\"lastTick\":0,\"wrinkleMaterialId\":\"\",\"wrinkleWeights\":[0,0,0,0],\"morphWeights\":[],\"activeMorphs\":{},\"guiControls\":{}}"
+    }
+    let rt: view Ue6CharacterRuntime = uc.view()
+    let .Some(st) = rt.rig_logic.get_view(actor) else {
+        return "{\"found\":false,\"enabled\":false,\"lod\":0,\"headJoint\":0,\"syncFromFacs\":false,\"applyToBones\":false,\"lastTick\":0,\"wrinkleMaterialId\":\"\",\"wrinkleWeights\":[0,0,0,0],\"morphWeights\":[],\"activeMorphs\":{},\"guiControls\":{}}"
+    }
+    let asset: view RigLogicAsset = st.asset.view()
+    let wrinkle_mat: str = match s.ue6_meta {
+        .Some(mc) => match mc.view().wrinkle_materials.get_view(actor) {
+            .Some(mid) => mid.to_owned()
+            .None => ""
+        }
+        .None => ""
+    }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"found\":true,\"enabled\":")
+    b.push_str(if st.enabled { "true" } else { "false" })
+    b.push_str(",\"lod\":")
+    b.push_u64(st.lod.to_u64())
+    b.push_str(",\"headJoint\":")
+    b.push_u64(st.head_joint_index.to_u64())
+    b.push_str(",\"syncFromFacs\":")
+    b.push_str(if st.sync_from_facs { "true" } else { "false" })
+    b.push_str(",\"applyToBones\":")
+    b.push_str(if st.apply_to_bones { "true" } else { "false" })
+    b.push_str(",\"lastTick\":")
+    b.push_u64(st.last_tick.to_u64())
+    b.push_str(",\"wrinkleMaterialId\":")
+    b.push_str(json_esc(wrinkle_mat))
+    b.push_str(",\"wrinkleWeights\":")
+    b.push_str(json_fmt_v4(st.evaluator.wrinkle_weights))
+    b.push_str(",\"morphWeights\":")
+    b.push_str(json_fmt_f32_slice(st.evaluator.morph_weights.view_of()))
+    b.push_str(",\"activeMorphs\":{")
+    let nm = if st.evaluator.morph_weights.len() < asset.morph_names.len() {
+        st.evaluator.morph_weights.len()
+    } else {
+        asset.morph_names.len()
+    }
+    let first_m = true
+    for mi in 0u64..nm {
+        let mw = st.evaluator.morph_weights[mi]
+        if include_all || std.f32.abs(mw) > 1.0e-5f32 {
+            if !first_m { b.push_byte(44u8) }
+            first_m = false
+            b.push_str(json_esc(asset.morph_names[mi]))
+            b.push_byte(58u8)
+            b.push_str(json_fmt_f32(mw))
+        }
+    }
+    b.push_str("},\"guiControls\":{")
+    let ng = if st.evaluator.gui_controls.len() < asset.gui_controls.len() {
+        st.evaluator.gui_controls.len()
+    } else {
+        asset.gui_controls.len()
+    }
+    let first_g = true
+    for gi in 0u64..ng {
+        let gv = st.evaluator.gui_controls[gi]
+        if include_all || std.f32.abs(gv - asset.gui_controls[gi].default_val) > 1.0e-5f32 {
+            if !first_g { b.push_byte(44u8) }
+            first_g = false
+            b.push_str(json_esc(asset.gui_controls[gi].name))
+            b.push_byte(58u8)
+            b.push_str(json_fmt_f32(gv))
+        }
+    }
+    b.push_str("}}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ue6_query_ml_deformer_state(s: AnimationState, args: std.json.Value) -> str fails { AnimError } {
+    let .Some(av) = json_get_some(args, "actor") else { fail anim_err("mlDeformerState requires actor") }
+    let actor = json_parse_str(av, "mlDeformerState.actor")?
+    let max_deltas: u64 = match json_get_some(args, "maxDeltas") {
+        .Some(v) => json_parse_u32(v, "mlDeformerState.maxDeltas")?.to_u64()
+        .None => 64u64
+    }
+    let sample_v: Option<u64> = match json_get_some(args, "sampleVertex") {
+        .Some(v) => .Some(json_parse_u32(v, "mlDeformerState.sampleVertex")?.to_u64())
+        .None => .None
+    }
+    let .Some(uc) = s.ue6 else {
+        return "{\"found\":false,\"enabled\":false,\"vertexCount\":0,\"pcaDim\":0,\"boneCount\":0,\"piece\":0,\"strength\":0,\"evaluateCpuDeltas\":false,\"lastTick\":0,\"maxDeltaLen\":0,\"pcaCoeffs\":[],\"deltas\":[]}"
+    }
+    let rt: view Ue6CharacterRuntime = uc.view()
+    let .Some(st) = rt.ml_deformers.get_view(actor) else {
+        return "{\"found\":false,\"enabled\":false,\"vertexCount\":0,\"pcaDim\":0,\"boneCount\":0,\"piece\":0,\"strength\":0,\"evaluateCpuDeltas\":false,\"lastTick\":0,\"maxDeltaLen\":0,\"pcaCoeffs\":[],\"deltas\":[]}"
+    }
+    let asset: view MlDeformerAsset = st.asset.view()
+    let piece: u32 = match s.ue6_meta {
+        .Some(mc) => match mc.view().ml_pieces.get_view(actor) {
+            .Some(p) => p
+            .None => 0u32
+        }
+        .None => 0u32
+    }
+    let max_len = 0.0f32
+    for vi in 0u64..st.runtime.vertex_deltas.len() {
+        let d = st.runtime.vertex_deltas[vi]
+        let l = std.f32.sqrt(d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64])
+        if l > max_len { max_len = l }
+    }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"found\":true,\"enabled\":")
+    b.push_str(if st.enabled { "true" } else { "false" })
+    b.push_str(",\"vertexCount\":")
+    b.push_u64(asset.vertex_count.to_u64())
+    b.push_str(",\"pcaDim\":")
+    b.push_u64(asset.pca_dim.to_u64())
+    b.push_str(",\"boneCount\":")
+    b.push_u64(asset.active_bones.len())
+    b.push_str(",\"piece\":")
+    b.push_u64(piece.to_u64())
+    b.push_str(",\"strength\":")
+    b.push_str(json_fmt_f32(st.runtime.strength))
+    b.push_str(",\"evaluateCpuDeltas\":")
+    b.push_str(if st.evaluate_cpu_deltas { "true" } else { "false" })
+    b.push_str(",\"lastTick\":")
+    b.push_u64(st.last_tick.to_u64())
+    b.push_str(",\"maxDeltaLen\":")
+    b.push_str(json_fmt_f32(max_len))
+    b.push_str(",\"pcaCoeffs\":")
+    b.push_str(json_fmt_f32_slice(st.runtime.pca_coeffs.view_of()))
+    let nd = if st.runtime.vertex_deltas.len() < max_deltas { st.runtime.vertex_deltas.len() } else { max_deltas }
+    b.push_str(",\"deltas\":[")
+    for vi in 0u64..nd {
+        if vi > 0u64 { b.push_byte(44u8) }
+        b.push_str(json_fmt_v3(st.runtime.vertex_deltas[vi]))
+    }
+    b.push_byte(93u8)
+    if sample_v is .Some(sv) {
+        let sd = if sv < st.runtime.vertex_deltas.len() { st.runtime.vertex_deltas[sv] } else { ZERO_V3 }
+        b.push_str(",\"sampleDelta\":")
+        b.push_str(json_fmt_v3(sd))
+    }
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn AnimationState.ue6_cmd_attach_rig_logic(mut s: AnimationState, args: std.json.Value) -> str fails { AnimError } {
+    let .Some(av) = json_get_some(args, "actor") else { fail anim_err("attachRigLogic requires actor") }
+    let actor = json_parse_str(av, "attachRigLogic.actor")?
+    if !pe_plugin.valid_id(actor) { fail anim_err("attachRigLogic: invalid actor ID '${actor}'") }
+    let detach = match json_get_some(args, "detach") {
+        .Some(v) => json_parse_bool(v, "attachRigLogic.detach")?
+        .None => false
+    }
+    if detach {
+        let removed = false
+        if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+            let uc = move uc_in
+            let own = uc.edit()
+            removed = own[0u64].detach_rig_logic(actor)
+            s.ue6 = .Some(move uc)
+        }
+        if std.mem.replace(mut s.ue6_meta, Option<std.Cow<Ue6CharMeta>>.None) is .Some(mc_in) {
+            let mc = move mc_in
+            let own = mc.edit()
+            let _ = own[0u64].wrinkle_materials.remove(actor)
+            s.ue6_meta = .Some(move mc)
+        }
+        s.prune_empty_ue6()
+        return "{\"accepted\":true,\"actor\":${json_esc(actor)},\"detached\":${if removed { "true" } else { "false" }}}"
+    }
+
+    let comp = RigLogicComponent.default()
+    comp.lod = s.config.rig_logic.lod
+    comp.sync_from_facs = s.config.rig_logic.sync_from_facs
+    comp.apply_to_bones = s.config.rig_logic.apply_to_bones
+    if json_get_some(args, "preset") is .Some(v) { comp.preset = json_parse_str(v, "attachRigLogic.preset")? }
+    if json_get(args, "rlg1Base64") is .Some(v) { comp.rlg1_base64 = json_parse_opt_str(v, "attachRigLogic.rlg1Base64")? }
+    if json_get_some(args, "headJoint") is .Some(v) { comp.head_joint = json_parse_u32(v, "attachRigLogic.headJoint")? }
+    if json_get_some(args, "lod") is .Some(v) {
+        let l = json_parse_u32(v, "attachRigLogic.lod")?
+        if l > 7u32 { fail anim_err("attachRigLogic.lod must be within [0, 7]") }
+        comp.lod = l.to_u8()
+    }
+    if json_get_some(args, "enabled") is .Some(v) { comp.enabled = json_parse_bool(v, "attachRigLogic.enabled")? }
+    if json_get_some(args, "syncFromFacs") is .Some(v) { comp.sync_from_facs = json_parse_bool(v, "attachRigLogic.syncFromFacs")? }
+    if json_get_some(args, "applyToBones") is .Some(v) { comp.apply_to_bones = json_parse_bool(v, "attachRigLogic.applyToBones")? }
+    if json_get_some(args, "wrinkleMaterialId") is .Some(v) { comp.wrinkle_material_id = json_parse_str(v, "attachRigLogic.wrinkleMaterialId")? }
+    if json_get_some(args, "controls") is .Some(cv_obj) {
+        let .Object { keys: ck, values: cv } = cv_obj else {
+            fail anim_err("attachRigLogic.controls must be an object of controlName -> number")
+        }
+        for j in 0u64..ck.len() {
+            let w = json_parse_f32(cv[j], "attachRigLogic.controls.${ck[j]}")?
+            let _ = comp.controls.insert(ck[j].clone(), w)
+        }
+    }
+    let asset = comp.build_asset()?
+    let n_gui = asset.gui_controls.len()
+    let n_joints = asset.joint_names.len()
+    let n_morphs = asset.morph_names.len()
+    s.attach_rig_logic(
+        actor,
+        move asset,
+        RigLogicAttachOptions {
+            head_joint_index: comp.head_joint
+            lod: comp.lod
+            sync_from_facs: comp.sync_from_facs
+            apply_to_bones: comp.apply_to_bones
+        },
+        comp.wrinkle_material_id,
+    )?
+    if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+        let uc = move uc_in
+        let own = uc.edit()
+        if own[0u64].rig_logic.index_of(actor) is .Some(idx) {
+            own[0u64].rig_logic.with_val_mut(idx, |mut st: ActorRigLogicState| {
+                st.enabled = comp.enabled
+                let av = st.asset.view()
+                for ci in 0u64..comp.controls.len() {
+                    if comp.controls.key_at(ci) is .Some(ck) && comp.controls.val_at_view(ci) is .Some(cv) {
+                        let _ = st.evaluator.set_control_by_name(av, ck, cv)
+                    }
+                }
+                if st.enabled {
+                    st.evaluator.evaluate(av, st.lod)
+                }
+            })
+        }
+        s.ue6 = .Some(move uc)
+    }
+    "{\"accepted\":true,\"actor\":${json_esc(actor)},\"guiControls\":${n_gui},\"joints\":${n_joints},\"morphs\":${n_morphs},\"lod\":${comp.lod},\"syncFromFacs\":${if comp.sync_from_facs { "true" } else { "false" }},\"applyToBones\":${if comp.apply_to_bones { "true" } else { "false" }}}"
+}
+
+fn AnimationState.ue6_cmd_set_facial_controls(mut s: AnimationState, args: std.json.Value) -> str fails { AnimError } {
+    let .Some(av) = json_get_some(args, "actor") else { fail anim_err("setFacialControls requires actor") }
+    let actor = json_parse_str(av, "setFacialControls.actor")?
+    let reset = match json_get_some(args, "reset") {
+        .Some(v) => json_parse_bool(v, "setFacialControls.reset")?
+        .None => false
+    }
+    let do_eval = match json_get_some(args, "evaluate") {
+        .Some(v) => json_parse_bool(v, "setFacialControls.evaluate")?
+        .None => true
+    }
+    let lod_opt: Option<u8> = match json_get_some(args, "lod") {
+        .Some(v) => {
+            let l = json_parse_u32(v, "setFacialControls.lod")?
+            if l > 7u32 { fail anim_err("setFacialControls.lod must be within [0, 7]") }
+            .Some(l.to_u8())
+        }
+        .None => .None
+    }
+    let enabled_opt: Option<bool> = match json_get_some(args, "enabled") {
+        .Some(v) => .Some(json_parse_bool(v, "setFacialControls.enabled")?)
+        .None => .None
+    }
+    let sync_opt: Option<bool> = match json_get_some(args, "syncFromFacs") {
+        .Some(v) => .Some(json_parse_bool(v, "setFacialControls.syncFromFacs")?)
+        .None => .None
+    }
+    let bones_opt: Option<bool> = match json_get_some(args, "applyToBones") {
+        .Some(v) => .Some(json_parse_bool(v, "setFacialControls.applyToBones")?)
+        .None => .None
+    }
+    let wrinkle_mat_opt: Option<str> = match json_get(args, "wrinkleMaterialId") {
+        .Some(.Null) => .Some("")
+        .Some(v) => .Some(json_parse_str(v, "setFacialControls.wrinkleMaterialId")?)
+        .None => .None
+    }
+    let named_controls = Vec.new<(str, f32)>()
+    if json_get_some(args, "controls") is .Some(cv_obj) {
+        let .Object { keys: ck, values: cv } = cv_obj else {
+            fail anim_err("setFacialControls.controls must be an object")
+        }
+        for j in 0u64..ck.len() {
+            let w = json_parse_f32(cv[j], "setFacialControls.controls.${ck[j]}")?
+            check_f32_range(w, -1.0f32, 1.0f32, "setFacialControls.controls.${ck[j]}")?
+            named_controls.push((ck[j].clone(), w))
+        }
+    }
+    let idx_controls = Vec.new<(u64, f32)>()
+    if json_get_some(args, "indices") is .Some(iv) {
+        let .List { items } = iv else { fail anim_err("setFacialControls.indices must be an array") }
+        for j in 0u64..items.len() {
+            let item = items[j]
+            if item is .List { items: pair } {
+                if pair.len() != 2u64 { fail anim_err("setFacialControls.indices entry must be [index, value]") }
+                let ci = json_parse_u32(pair[0u64], "setFacialControls.indices.index")?.to_u64()
+                let cw = json_parse_f32(pair[1u64], "setFacialControls.indices.value")?
+                check_f32_range(cw, -1.0f32, 1.0f32, "setFacialControls.indices.value")?
+                idx_controls.push((ci, cw))
+            } else {
+                let .Some(i_v) = json_get_some(item, "index") else { fail anim_err("setFacialControls.indices entry requires index") }
+                let .Some(w_v) = json_get_some(item, "value") else { fail anim_err("setFacialControls.indices entry requires value") }
+                let ci = json_parse_u32(i_v, "setFacialControls.indices.index")?.to_u64()
+                let cw = json_parse_f32(w_v, "setFacialControls.indices.value")?
+                check_f32_range(cw, -1.0f32, 1.0f32, "setFacialControls.indices.value")?
+                idx_controls.push((ci, cw))
+            }
+        }
+    }
+
+    if s.ue6 is .None {
+        return "{\"accepted\":false,\"found\":false,\"applied\":0,\"wrinkleWeights\":[0,0,0,0]}"
+    }
+    let found = false
+    let applied = 0u64
+    let wrinkles: [f32; 4] = [0.0f32; 4]
+    if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+        let uc = move uc_in
+        let own = uc.edit()
+        if own[0u64].rig_logic.index_of(actor) is .Some(ridx) {
+            found = true
+            own[0u64].rig_logic.with_val_mut(ridx, |mut st: ActorRigLogicState| {
+                let asset = st.asset.view()
+                if reset { st.evaluator.reset_controls(asset) }
+                if lod_opt is .Some(l) { st.lod = l }
+                if enabled_opt is .Some(en) { st.enabled = en }
+                if sync_opt is .Some(sy) { st.sync_from_facs = sy }
+                if bones_opt is .Some(bn) { st.apply_to_bones = bn }
+                for ci in 0u64..named_controls.len() {
+                    if st.evaluator.set_control_by_name(asset, named_controls[ci].0, named_controls[ci].1) {
+                        applied += 1u64
+                    }
+                }
+                for ci in 0u64..idx_controls.len() {
+                    let idx = idx_controls[ci].0
+                    if idx < st.evaluator.gui_controls.len() {
+                        st.evaluator.set_control(asset, idx, idx_controls[ci].1)
+                        applied += 1u64
+                    }
+                }
+                if do_eval && st.enabled {
+                    st.evaluator.evaluate(asset, st.lod)
+                }
+                wrinkles = st.evaluator.wrinkle_weights
+            })
+        }
+        s.ue6 = .Some(move uc)
+    }
+    if found {
+        if wrinkle_mat_opt is .Some(mid) {
+            if !mid.is_empty() {
+                s.ensure_ue6_meta()
+                if std.mem.replace(mut s.ue6_meta, Option<std.Cow<Ue6CharMeta>>.None) is .Some(mc_in) {
+                    let mc = move mc_in
+                    let own = mc.edit()
+                    let _ = own[0u64].wrinkle_materials.insert(actor.clone(), move mid)
+                    s.ue6_meta = .Some(move mc)
+                }
+            } else if s.ue6_meta is .Some(_) {
+                if std.mem.replace(mut s.ue6_meta, Option<std.Cow<Ue6CharMeta>>.None) is .Some(mc_in) {
+                    let mc = move mc_in
+                    let own = mc.edit()
+                    let _ = own[0u64].wrinkle_materials.remove(actor)
+                    s.ue6_meta = .Some(move mc)
+                }
+                s.prune_empty_ue6()
+            }
+        }
+    }
+    "{\"accepted\":${if found { "true" } else { "false" }},\"found\":${if found { "true" } else { "false" }},\"applied\":${applied},\"wrinkleWeights\":${json_fmt_v4(wrinkles)}}"
+}
+
+fn AnimationState.ue6_cmd_attach_ml_deformer(mut s: AnimationState, args: std.json.Value) -> str fails { AnimError } {
+    let .Some(av) = json_get_some(args, "actor") else { fail anim_err("attachMlDeformer requires actor") }
+    let actor = json_parse_str(av, "attachMlDeformer.actor")?
+    if !pe_plugin.valid_id(actor) { fail anim_err("attachMlDeformer: invalid actor ID '${actor}'") }
+    let detach = match json_get_some(args, "detach") {
+        .Some(v) => json_parse_bool(v, "attachMlDeformer.detach")?
+        .None => false
+    }
+    if detach {
+        let removed = false
+        if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+            let uc = move uc_in
+            let own = uc.edit()
+            removed = own[0u64].detach_ml_deformer(actor)
+            s.ue6 = .Some(move uc)
+        }
+        if std.mem.replace(mut s.ue6_meta, Option<std.Cow<Ue6CharMeta>>.None) is .Some(mc_in) {
+            let mc = move mc_in
+            let own = mc.edit()
+            let _ = own[0u64].ml_pieces.remove(actor)
+            let _ = own[0u64].ml_local_rots.remove(actor)
+            s.ue6_meta = .Some(move mc)
+        }
+        s.prune_empty_ue6()
+        return "{\"accepted\":true,\"actor\":${json_esc(actor)},\"detached\":${if removed { "true" } else { "false" }}}"
+    }
+
+    let has_asset_spec = json_get_some(args, "preset").is_some()
+        || json_get_some(args, "mld1Base64").is_some()
+        || json_get_some(args, "vertexCount").is_some()
+        || json_get_some(args, "quantizeInt8").is_some()
+    let already_attached = match s.ue6 {
+        .Some(uc) => uc.view().ml_deformers.index_of(actor).is_some()
+        .None => false
+    }
+
+    // In-place update path when actor already has an ML deformer and caller only updates runtime parameters/rotations
+    if already_attached && !has_asset_spec {
+        let str_opt: Option<f32> = match json_get_some(args, "strength") {
+            .Some(v) => {
+                let st_v = json_parse_f32(v, "attachMlDeformer.strength")?
+                check_f32_range(st_v, 0.0f32, 2.0f32, "attachMlDeformer.strength")?
+                .Some(st_v)
+            }
+            .None => .None
+        }
+        let en_opt: Option<bool> = match json_get_some(args, "enabled") {
+            .Some(v) => .Some(json_parse_bool(v, "attachMlDeformer.enabled")?)
+            .None => .None
+        }
+        let cpu_opt: Option<bool> = match json_get_some(args, "evaluateCpuDeltas") {
+            .Some(v) => .Some(json_parse_bool(v, "attachMlDeformer.evaluateCpuDeltas")?)
+            .None => .None
+        }
+        let piece_opt: Option<u32> = match json_get_some(args, "piece") {
+            .Some(v) => .Some(json_parse_u32(v, "attachMlDeformer.piece")?)
+            .None => .None
+        }
+        let rots_opt: Option<Vec<[f32; 4]>> = match json_get_some(args, "boneRotations") {
+            .Some(v) => {
+                let rs = json_parse_vec_v4(v, "attachMlDeformer.boneRotations")?
+                for ri in 0u64..rs.len() { check_quat_val(rs[ri], "attachMlDeformer.boneRotations")? }
+                .Some(move rs)
+            }
+            .None => .None
+        }
+        let vcount = 0u32
+        let pdim = 0u32
+        let bcount = 0u64
+        let eff_str = 1.0f32
+        let eff_cpu = true
+        if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+            let uc = move uc_in
+            let own = uc.edit()
+            if own[0u64].ml_deformers.index_of(actor) is .Some(midx) {
+                own[0u64].ml_deformers.with_val_mut(midx, |mut st: ActorMlDeformerState| {
+                    if str_opt is .Some(sv) { st.runtime.strength = sv }
+                    if en_opt is .Some(ev) { st.enabled = ev }
+                    if cpu_opt is .Some(cv) { st.evaluate_cpu_deltas = cv }
+                    let a = st.asset.view()
+                    vcount = a.vertex_count
+                    pdim = a.pca_dim
+                    bcount = a.active_bones.len()
+                    eff_str = st.runtime.strength
+                    eff_cpu = st.evaluate_cpu_deltas
+                })
+            }
+            s.ue6 = .Some(move uc)
+        }
+        if piece_opt is .Some(pc) {
+            if pc != 0u32 {
+                s.ensure_ue6_meta()
+                if std.mem.replace(mut s.ue6_meta, Option<std.Cow<Ue6CharMeta>>.None) is .Some(mc_in) {
+                    let mc = move mc_in
+                    let own = mc.edit()
+                    let _ = own[0u64].ml_pieces.insert(actor.clone(), pc)
+                    s.ue6_meta = .Some(move mc)
+                }
+            } else if s.ue6_meta is .Some(_) {
+                if std.mem.replace(mut s.ue6_meta, Option<std.Cow<Ue6CharMeta>>.None) is .Some(mc_in) {
+                    let mc = move mc_in
+                    let own = mc.edit()
+                    let _ = own[0u64].ml_pieces.remove(actor)
+                    s.ue6_meta = .Some(move mc)
+                }
+                s.prune_empty_ue6()
+            }
+        }
+        if rots_opt is .Some(rs) {
+            s.set_ml_deformer_bone_rotations(actor, move rs)
+        }
+        let eff_piece: u32 = match s.ue6_meta {
+            .Some(mc) => match mc.view().ml_pieces.get_view(actor) { .Some(p) => p, .None => 0u32 }
+            .None => 0u32
+        }
+        return "{\"accepted\":true,\"actor\":${json_esc(actor)},\"vertexCount\":${vcount},\"pcaDim\":${pdim},\"boneCount\":${bcount},\"strength\":${json_fmt_f32(eff_str)},\"piece\":${eff_piece},\"evaluateCpuDeltas\":${if eff_cpu { "true" } else { "false" }},\"quantized\":false}"
+    }
+
+    let comp = MlDeformerComponent.default()
+    comp.strength = s.config.ml_deformer.strength
+    comp.evaluate_cpu_deltas = s.config.ml_deformer.evaluate_cpu_deltas
+    comp.quantize_int8 = s.config.ml_deformer.quantize_int8
+    if json_get_some(args, "preset") is .Some(v) { comp.preset = json_parse_str(v, "attachMlDeformer.preset")? }
+    if json_get(args, "mld1Base64") is .Some(v) { comp.mld1_base64 = json_parse_opt_str(v, "attachMlDeformer.mld1Base64")? }
+    if json_get_some(args, "vertexCount") is .Some(v) { comp.vertex_count = json_parse_u32(v, "attachMlDeformer.vertexCount")? }
+    if json_get_some(args, "piece") is .Some(v) { comp.piece = json_parse_u32(v, "attachMlDeformer.piece")? }
+    if json_get_some(args, "strength") is .Some(v) { comp.strength = json_parse_f32(v, "attachMlDeformer.strength")? }
+    if json_get_some(args, "enabled") is .Some(v) { comp.enabled = json_parse_bool(v, "attachMlDeformer.enabled")? }
+    if json_get_some(args, "evaluateCpuDeltas") is .Some(v) { comp.evaluate_cpu_deltas = json_parse_bool(v, "attachMlDeformer.evaluateCpuDeltas")? }
+    if json_get_some(args, "quantizeInt8") is .Some(v) { comp.quantize_int8 = json_parse_bool(v, "attachMlDeformer.quantizeInt8")? }
+    if json_get_some(args, "boneRotations") is .Some(v) { comp.bone_rotations = json_parse_vec_v4(v, "attachMlDeformer.boneRotations")? }
+
+    let asset = comp.build_asset()?
+    let vcount = asset.vertex_count
+    let pdim = asset.pca_dim
+    let bcount = asset.active_bones.len()
+    s.attach_ml_deformer(actor, move asset, comp.strength, comp.evaluate_cpu_deltas, comp.piece)?
+    if !comp.enabled {
+        if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+            let uc = move uc_in
+            let own = uc.edit()
+            if own[0u64].ml_deformers.index_of(actor) is .Some(midx) {
+                own[0u64].ml_deformers.with_val_mut(midx, |mut st: ActorMlDeformerState| {
+                    st.enabled = false
+                })
+            }
+            s.ue6 = .Some(move uc)
+        }
+    }
+    if !comp.bone_rotations.is_empty() {
+        s.set_ml_deformer_bone_rotations(actor, move comp.bone_rotations)
+    }
+    "{\"accepted\":true,\"actor\":${json_esc(actor)},\"vertexCount\":${vcount},\"pcaDim\":${pdim},\"boneCount\":${bcount},\"strength\":${json_fmt_f32(comp.strength)},\"piece\":${comp.piece},\"evaluateCpuDeltas\":${if comp.evaluate_cpu_deltas { "true" } else { "false" }},\"quantized\":${if comp.quantize_int8 { "true" } else { "false" }}}"
+}
+
+// ============================================================================
+// Canonical Binary `UE6C` + `UE6F` Footer Trailer for Rollback-Exact Snapshots
+// Appended ONLY when `ue6` / `ue6_meta` is non-empty -> 0 extra bytes when dormant!
+// ============================================================================
+
+priv fn has_ue6_char_runtime(s: AnimationState) -> bool {
+    if s.ue6 is .Some(uc) {
+        let rt: view Ue6CharacterRuntime = uc.view()
+        if !rt.rig_logic.is_empty() || !rt.ml_deformers.is_empty() { return true }
+    }
+    if s.ue6_meta is .Some(mc) {
+        if !mc.view().is_empty() { return true }
+    }
+    false
+}
+
+priv fn encode_ue6_char_trailer(s: AnimationState, mut w: BinWriter) {
+    let pw = BinWriter.new()
+    pw.u32(UE6_CHAR_RUNTIME_MAGIC)
+    pw.u32(UE6_CHAR_META_VERSION)
+    match s.ue6 {
+        .Some(uc) => {
+            let rt: view Ue6CharacterRuntime = uc.view()
+            if !rt.rig_logic.is_empty() || !rt.ml_deformers.is_empty() {
+                pw.bool(true)
+                let rtb = rt.encode_snapshot()
+                pw.u32(rtb.len().to_u32())
+                pw.bytes(rtb.view_of())
+            } else {
+                pw.bool(false)
+            }
+        }
+        .None => pw.bool(false)
+    }
+    match s.ue6_meta {
+        .Some(mc) => {
+            let mv: view Ue6CharMeta = mc.view()
+            if !mv.is_empty() {
+                pw.bool(true)
+                pw.u32(mv.wrinkle_materials.len().to_u32())
+                for i in 0u64..mv.wrinkle_materials.len() {
+                    if mv.wrinkle_materials.key_at(i) is .Some(k) && mv.wrinkle_materials.val_at_view(i) is .Some(v) {
+                        pw.str(k); pw.str(v)
+                    }
+                }
+                pw.u32(mv.ml_pieces.len().to_u32())
+                for i in 0u64..mv.ml_pieces.len() {
+                    if mv.ml_pieces.key_at(i) is .Some(k) && mv.ml_pieces.val_at_view(i) is .Some(v) {
+                        pw.str(k); pw.u32(v)
+                    }
+                }
+                pw.u32(mv.ml_local_rots.len().to_u32())
+                for i in 0u64..mv.ml_local_rots.len() {
+                    if mv.ml_local_rots.key_at(i) is .Some(k) && mv.ml_local_rots.val_at_view(i) is .Some(v) {
+                        pw.str(k); pw.vec_v4(v.view_of())
+                    }
+                }
+            } else {
+                pw.bool(false)
+            }
+        }
+        .None => pw.bool(false)
+    }
+    let payload = pw.into_vec()
+    w.bytes(payload.view_of())
+    w.u32(payload.len().to_u32())
+    w.u32(UE6_CHAR_FOOTER_MAGIC)
+}
+
+priv fn peek_u32_le(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn decode_ue6_char_trailer(payload: [u8]) -> (Option<std.Cow<Ue6CharacterRuntime>>, Option<std.Cow<Ue6CharMeta>>) fails { AnimError } {
+    let r = BinReader.new()
+    if r.u32(payload)? != UE6_CHAR_RUNTIME_MAGIC { fail anim_err("invalid UE6C trailer magic") }
+    if r.u32(payload)? != UE6_CHAR_META_VERSION { fail anim_err("unsupported UE6C trailer version") }
+    let ue6_out: Option<std.Cow<Ue6CharacterRuntime>> = .None
+    if r.bool(payload)? {
+        let rt_len = r.u32(payload)?.to_u64()
+        r.check_take(payload, rt_len)?
+        let rt = Ue6CharacterRuntime.decode_snapshot(payload[r.pos..(r.pos + rt_len)])?
+        r.pos += rt_len
+        ue6_out = .Some(std.Cow.new(move rt))
+    }
+    let meta_out: Option<std.Cow<Ue6CharMeta>> = .None
+    if r.bool(payload)? {
+        let meta = Ue6CharMeta.new()
+        let nw = r.seq_len(payload, 8u64)?
+        for _ in 0u64..nw {
+            let k = r.string(payload, MAX_STRING_LEN)?
+            let v = r.string(payload, MAX_STRING_LEN)?
+            let _ = meta.wrinkle_materials.insert(move k, move v)
+        }
+        let np = r.seq_len(payload, 8u64)?
+        for _ in 0u64..np {
+            let k = r.string(payload, MAX_STRING_LEN)?
+            let v = r.u32(payload)?
+            let _ = meta.ml_pieces.insert(move k, v)
+        }
+        let nr = r.seq_len(payload, 8u64)?
+        for _ in 0u64..nr {
+            let k = r.string(payload, MAX_STRING_LEN)?
+            let v = r.vec_v4(payload)?
+            let _ = meta.ml_local_rots.insert(move k, move v)
+        }
+        if !meta.is_empty() {
+            meta_out = .Some(std.Cow.new(move meta))
+        }
+    }
+    if r.remaining(payload) != 0u64 { fail anim_err("trailing bytes in UE6C trailer") }
+    (move ue6_out, move meta_out)
+}
+
+/// Deterministically reconstructs ML Deformer `pca_coeffs` & `vertex_deltas` immediately on snapshot
+/// restore for any enabled actor whose `last_tick > 0`, preserving `rt.tick` and each `st.last_tick`.
+@deterministic
+fn AnimationState.refresh_restored_ml_deformers(mut s: AnimationState) {
+    if s.ue6 is .None { return }
+    if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+        let uc = move uc_in
+        let need_eval = false
+        let nm = uc.view().ml_deformers.len()
+        for i in 0u64..nm {
+            if uc.view().ml_deformers.val_at_view(i) is .Some(st) {
+                if st.enabled && st.last_tick > 0u32 {
+                    need_eval = true
+                    break
+                }
+            }
+        }
+        if need_eval {
+            let saved_tick = uc.view().tick
+            let saved_ticks = Vec.with_capacity<u32>(nm)
+            for i in 0u64..nm {
+                let lt = match uc.view().ml_deformers.val_at_view(i) { .Some(st) => st.last_tick, .None => 0u32 }
+                saved_ticks.push(lt)
+            }
+            let taken_meta = std.mem.replace(mut s.ue6_meta, Option<std.Cow<Ue6CharMeta>>.None)
+            let rots = ue6_char_build_fallback_rots(
+                uc.view(),
+                taken_meta,
+                s.retarget_outputs,
+                s.postures,
+                s.pose_cache,
+            )
+            let own = uc.edit()
+            own[0u64].tick_ml_deformers(saved_tick, rots, s.retarget_outputs, s.postures)
+            own[0u64].tick = saved_tick
+            for i in 0u64..saved_ticks.len() {
+                if i < own[0u64].ml_deformers.len() {
+                    let lt = saved_ticks[i]
+                    own[0u64].ml_deformers.with_val_mut(i, |mut st: ActorMlDeformerState| {
+                        st.last_tick = lt
+                    })
+                }
+            }
+            s.ue6_meta = move taken_meta
+        }
+        s.ue6 = .Some(move uc)
+    }
+}

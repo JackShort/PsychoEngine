@@ -1,0 +1,396 @@
+/// Reads the cameras, lights, nodes, skins and animations of a glTF document.
+namespace pe_importers
+
+/// Reads the cameras.
+priv fn gltf_read_cameras(doc: std.json.Value, mut scene: ImportedScene) {
+    if doc.get_view("cameras") is .Some(cv) {
+        if cv is .List { items } {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let cname = json_str(it, "name", "camera-${i}")
+                let ctype = json_str(it, "type", "perspective")
+                if ctype == "orthographic" {
+                    let ortho = it.get_view("orthographic")
+                    let xmag = match ortho { .Some(o) => json_f32(o, "xmag", 1.0f32), .None => 1.0f32 }
+                    let ymag = match ortho { .Some(o) => json_f32(o, "ymag", 1.0f32), .None => 1.0f32 }
+                    let znear = match ortho { .Some(o) => json_f32(o, "znear", 0.01f32), .None => 0.01f32 }
+                    let zfar = match ortho { .Some(o) => json_f32(o, "zfar", 1000.0f32), .None => 1000.0f32 }
+                    scene.cameras.push(CameraData {
+                        name: cname, kind: .Orthographic, yfov_rad: 0.0f32, aspect: 1.0f32, xmag, ymag, znear, zfar,
+                    })
+                } else {
+                    let persp = it.get_view("perspective")
+                    let yfov = match persp { .Some(p) => json_f32(p, "yfov", 0.785398f32), .None => 0.785398f32 }
+                    let aspect = match persp { .Some(p) => json_f32(p, "aspectRatio", 1.777778f32), .None => 1.777778f32 }
+                    let znear = match persp { .Some(p) => json_f32(p, "znear", 0.01f32), .None => 0.01f32 }
+                    let zfar = match persp { .Some(p) => json_f32(p, "zfar", 1000.0f32), .None => 1000.0f32 }
+                    scene.cameras.push(CameraData {
+                        name: cname, kind: .Perspective, yfov_rad: yfov, aspect, xmag: 0.0f32, ymag: 0.0f32, znear, zfar,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Reads the lights of `KHR_lights_punctual`.
+priv fn gltf_read_lights(doc: std.json.Value, mut scene: ImportedScene) {
+    if doc.get_view("extensions") is .Some(ext) {
+        if ext.get_view("KHR_lights_punctual") is .Some(lp) {
+            if lp.get_view("lights") is .Some(lv) {
+                if lv is .List { items } {
+                    for i in 0u64..items.len() {
+                        let it = items[i]
+                        let lname = json_str(it, "name", "light-${i}")
+                        let ltype = json_str(it, "type", "point")
+                        let kind = if ltype == "directional" { LightKind.Directional }
+                            else if ltype == "spot" { LightKind.Spot }
+                            else { LightKind.Point }
+                        let color = json_vec3(it, "color", [1.0f32, 1.0f32, 1.0f32])
+                        let intensity = json_f32(it, "intensity", 1.0f32)
+                        let range = json_f32(it, "range", 0.0f32)
+                        let inner_c: f32 = 0.0f32
+                        let outer_c: f32 = pe_math.FRAC_PI_4_F32
+                        if it.get_view("spot") is .Some(sp) {
+                            inner_c = json_f32(sp, "innerConeAngle", 0.0f32)
+                            outer_c = json_f32(sp, "outerConeAngle", pe_math.FRAC_PI_4_F32)
+                        }
+                        scene.lights.push(LightData {
+                            name: lname, kind, color, intensity, range, inner_cone_rad: inner_c, outer_cone_rad: outer_c,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reads the nodes of the active scene in depth-first order. Returns the scene node of each glTF node, or -1.
+priv fn gltf_read_nodes(
+    doc: std.json.Value,
+    limits: ImportLimits,
+    raw_node_count: u64,
+    mut scene: ImportedScene,
+) -> Vec<i64> fails { ImportError } {
+    if raw_node_count > limits.max_nodes {
+        fail .LimitExceeded { reason: "glTF node count exceeds limit" }
+    }
+    // Map original glTF node index -> scene.nodes index
+    let node_map = Vec.filled<i64>(raw_node_count, -1i64)
+    let roots = Vec.new<u64>()
+    let active_scene_idx = json_u64_opt(doc, "scene") ?? 0u64
+    if doc.get_view("scenes") is .Some(sv) {
+        if sv is .List { items } {
+            if active_scene_idx < items.len() {
+                if items[active_scene_idx].get_view("nodes") is .Some(rns) {
+                    if rns is .List { items: ritems } {
+                        for ri in 0u64..ritems.len() {
+                            if ritems[ri].as_u64() is .Some(idx) {
+                                roots.push(idx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if roots.is_empty() && raw_node_count > 0u64 {
+        // Fallback when no `scenes` array is specified: pick nodes that are not children of any other node
+        let is_child = Vec.filled<bool>(raw_node_count, false)
+        if doc.get_view("nodes") is .Some(nv) {
+            if nv is .List { items } {
+                for ni in 0u64..items.len() {
+                    if items[ni].get_view("children") is .Some(chv) {
+                        if chv is .List { items: citems } {
+                            for ci in 0u64..citems.len() {
+                                if citems[ci].as_u64() is .Some(cidx) {
+                                    if cidx < raw_node_count { is_child[cidx] = true }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ni in 0u64..raw_node_count {
+            if !is_child[ni] { roots.push(ni) }
+        }
+    }
+
+    // Iterative DFS with depth & duplicate/cycle check
+    if doc.get_view("nodes") is .Some(nv) {
+        if nv is .List { items: raw_nodes } {
+            let stack_node = Vec.new<u64>()
+            let stack_parent = Vec.new<i64>()
+            let stack_depth = Vec.new<u64>()
+            let ri = roots.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                stack_node.push(roots[ri])
+                stack_parent.push(-1i64)
+                stack_depth.push(0u64)
+            }
+            while !stack_node.is_empty() {
+                std.fuel.charge(1u64)
+                let .Ok(gn) = try stack_node.pop() else { break }
+                let .Ok(par) = try stack_parent.pop() else { break }
+                let .Ok(dep) = try stack_depth.pop() else { break }
+                if gn >= raw_node_count {
+                    fail .ValidationFailed { reason: "glTF node index ${gn} out of bounds" }
+                }
+                if dep > limits.max_depth || node_map[gn] >= 0i64 {
+                    fail .ValidationFailed { reason: "cycle, repeated, or overly deep glTF node ${gn}" }
+                }
+                let out_idx = scene.nodes.len()
+                node_map[gn] = out_idx.to_i64()
+                let rn = raw_nodes[gn]
+                let sn = SceneNode.new(json_str(rn, "name", ""), if par >= 0i64 { .Some(par.to_u32()) } else { .None })
+                if rn.get_view("matrix") is .Some(mv) {
+                    if mv is .List { items: mi } {
+                        if mi.len() != 16u64 { fail .InvalidFormat { reason: "node matrix must have 16 elements" } }
+                        let arr: [f32; 16] = [0.0f32; 16]
+                        for k in 0u64..16u64 {
+                            let fv = (mi[k].as_f64() ?? 0.0).to_f32()
+                            if !std.f32.is_finite(fv) { fail .ValidationFailed { reason: "non-finite node matrix" } }
+                            arr[k] = fv
+                        }
+                        sn.matrix = .Some(arr)
+                    }
+                } else {
+                    let tr = json_vec3(rn, "translation", [0.0f32, 0.0f32, 0.0f32])
+                    let rot_raw = json_vec4(rn, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+                    let q = pe_math.Quat.from_array(rot_raw)
+                    if !std.f32.is_finite(q.x) || !std.f32.is_finite(q.y) || !std.f32.is_finite(q.z) || !std.f32.is_finite(q.w)
+                        || q.length() <= 0.0001f32
+                    {
+                        fail .ValidationFailed { reason: "invalid node quaternion on node ${gn}" }
+                    }
+                    let sc = json_vec3(rn, "scale", [1.0f32, 1.0f32, 1.0f32])
+                    sn.local = LocalTransform { translation: tr, rotation: q.normalize().to_array(), scale: sc }
+                }
+                if json_u64_opt(rn, "mesh") is .Some(mi) { sn.mesh = .Some(mi.to_u32()) }
+                if json_u64_opt(rn, "skin") is .Some(si) { sn.skin = .Some(si.to_u32()) }
+                if json_u64_opt(rn, "camera") is .Some(ci) { sn.camera = .Some(ci.to_u32()) }
+                if rn.get_view("extensions") is .Some(ext) {
+                    if ext.get_view("KHR_lights_punctual") is .Some(lp) {
+                        if json_u64_opt(lp, "light") is .Some(li) { sn.light = .Some(li.to_u32()) }
+                    }
+                }
+                if rn.get_view("weights") is .Some(wv) {
+                    if wv is .List { items: wi } {
+                        for k in 0u64..wi.len() {
+                            sn.morph_weights.push((wi[k].as_f64() ?? 0.0).to_f32())
+                        }
+                    }
+                }
+                scene.nodes.push(move sn)
+
+                if rn.get_view("children") is .Some(chv) {
+                    if chv is .List { items: citems } {
+                        let ci = citems.len()
+                        while ci > 0u64 {
+                            ci -= 1u64
+                            if citems[ci].as_u64() is .Some(cidx) {
+                                stack_node.push(cidx)
+                                stack_parent.push(out_idx.to_i64())
+                                stack_depth.push(dep + 1u64)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    node_map
+}
+
+/// Reads the skins with their joints and inverse bind matrices.
+priv fn gltf_read_skins(
+    doc: std.json.Value,
+    raw_node_count: u64,
+    node_map: [i64],
+    accessors: [GltfAccessor],
+    views: [GltfBufferView],
+    glb_buf_idx: i64,
+    glb_bin_slice: [u8],
+    buffers: [Vec<u8>],
+    mut scene: ImportedScene,
+) fails { ImportError } {
+    if doc.get_view("skins") is .Some(skv) {
+        if skv is .List { items } {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let sname = json_str(it, "name", "skin-${i}")
+                let joints = Vec.new<u32>()
+                if it.get_view("joints") is .Some(jv) {
+                    if jv is .List { items: jitems } {
+                        for ji in 0u64..jitems.len() {
+                            let gj = jitems[ji].as_u64() ?? raw_node_count
+                            if gj >= raw_node_count || node_map[gj] < 0i64 {
+                                fail .ValidationFailed { reason: "skin ${i} joint ${gj} outside selected scene" }
+                            }
+                            joints.push(node_map[gj].to_u32())
+                        }
+                    }
+                }
+                if joints.is_empty() { fail .ValidationFailed { reason: "skin ${i} has no joints" } }
+                let ibms = Vec.with_capacity<[f32; 16]>(joints.len())
+                match json_u64_opt(it, "inverseBindMatrices") {
+                    .Some(ai) => {
+                        if ai >= accessors.len() { fail .ValidationFailed { reason: "missing inverseBindMatrices accessor" } }
+                        let acc = accessors[ai]
+                        if acc.num_components != 16u64 || acc.count != joints.len() {
+                            fail .ValidationFailed { reason: "invalid inverseBindMatrices layout" }
+                        }
+                        let raw = read_accessor_f32_s(acc, views, glb_buf_idx, glb_bin_slice, buffers)?
+                        for ji in 0u64..joints.len() {
+                            let m: [f32; 16] = [0.0f32; 16]
+                            for k in 0u64..16u64 { m[k] = raw[ji * 16u64 + k] }
+                            ibms.push(m)
+                        }
+                    }
+                    .None => {
+                        let id_m = pe_math.Mat4.identity().to_cols_array()
+                        for _ in 0u64..joints.len() { ibms.push(id_m) }
+                    }
+                }
+                scene.skins.push(SkinData { name: sname, joints: move joints, inverse_bind_matrices: move ibms })
+            }
+        }
+    }
+}
+
+/// Reads the animations of nodes and morph weights.
+priv fn gltf_read_animations(
+    doc: std.json.Value,
+    limits: ImportLimits,
+    raw_node_count: u64,
+    node_map: [i64],
+    accessors: [GltfAccessor],
+    views: [GltfBufferView],
+    glb_buf_idx: i64,
+    glb_bin_slice: [u8],
+    buffers: [Vec<u8>],
+    mut scene: ImportedScene,
+) fails { ImportError } {
+    if doc.get_view("animations") is .Some(anv) {
+        if anv is .List { items: anims } {
+            if anims.len() > limits.max_clips { fail .LimitExceeded { reason: "too many animation clips" } }
+            for ai in 0u64..anims.len() {
+                let anim = anims[ai]
+                let cname = json_str(anim, "name", "clip-${ai}")
+                let clip = AnimationClip {
+                    name: cname
+                    duration: 0.0f32
+                    channels: Vec.new<AnimChannel>()
+                    keys: Vec.new<AnimKey>()
+                }
+                let .Some(samps_val) = anim.get_view("samplers") else { continue }
+                let .List { items: samplers } = samps_val else { continue }
+                let .Some(chans_val) = anim.get_view("channels") else { continue }
+                let .List { items: channels } = chans_val else { continue }
+
+                for ci in 0u64..channels.len() {
+                    let ch = channels[ci]
+                    let .Some(target) = ch.get_view("target") else { continue }
+                    let .Some(gn) = json_u64_opt(target, "node") else { continue }
+                    if gn >= raw_node_count || node_map[gn] < 0i64 { continue }
+                    let node_out = node_map[gn].to_u32()
+                    let prop = json_str(target, "path", "")
+                    let .Some(si) = json_u64_opt(ch, "sampler") else { continue }
+                    if si >= samplers.len() { fail .ValidationFailed { reason: "animation sampler index out of range" } }
+                    let samp = samplers[si]
+                    let .Some(in_ai) = json_u64_opt(samp, "input") else { fail .ValidationFailed { reason: "sampler missing input" } }
+                    let .Some(out_ai) = json_u64_opt(samp, "output") else { fail .ValidationFailed { reason: "sampler missing output" } }
+                    if in_ai >= accessors.len() || out_ai >= accessors.len() {
+                        fail .ValidationFailed { reason: "sampler accessor index out of bounds" }
+                    }
+                    let interp = json_str(samp, "interpolation", "LINEAR")
+                    let curve = if interp == "STEP" { AnimCurve.Step }
+                        else if interp == "CUBICSPLINE" { AnimCurve.CubicSpline }
+                        else { AnimCurve.Linear }
+                    let stride: u64 = if curve == .CubicSpline { 3u64 } else { 1u64 }
+
+                    let in_acc = accessors[in_ai]
+                    let out_acc = accessors[out_ai]
+                    let times = read_accessor_f32_s(in_acc, views, glb_buf_idx, glb_bin_slice, buffers)?
+                    let vals = read_accessor_f32_s(out_acc, views, glb_buf_idx, glb_bin_slice, buffers)?
+
+                    if prop == "weights" {
+                        let expected_base = in_acc.count * stride
+                        if expected_base == 0u64 || out_acc.count % expected_base != 0u64 {
+                            fail .ValidationFailed { reason: "invalid morph weight sampler output count" }
+                        }
+                        let width = out_acc.count / expected_base
+                        let first_t: u64 = 0u64
+                        while first_t < width {
+                            let lanes = if width - first_t < 4u64 { width - first_t } else { 4u64 }
+                            let first_key = clip.keys.len().to_u32()
+                            clip.channels.push(AnimChannel {
+                                node: node_out
+                                path: .Weights { first_target: first_t.to_u16() }
+                                curve
+                                first_key
+                                key_count: in_acc.count.to_u32()
+                            })
+                            for row_i in 0u64..expected_base {
+                                let t = times[row_i / stride]
+                                let v4: [f32; 4] = [0.0f32; 4]
+                                for lane in 0u64..lanes {
+                                    v4[lane] = vals[row_i * width + first_t + lane]
+                                }
+                                clip.keys.push(AnimKey { time: t, value: v4 })
+                                if t > clip.duration { clip.duration = t }
+                            }
+                            first_t += 4u64
+                        }
+                    } else {
+                        let path = if prop == "translation" { AnimPath.Translation }
+                            else if prop == "rotation" { AnimPath.Rotation }
+                            else if prop == "scale" { AnimPath.Scale }
+                            else { continue }
+                        let expected_ncomp: u64 = if path == .Rotation { 4u64 } else { 3u64 }
+                        if out_acc.num_components != expected_ncomp || out_acc.count != in_acc.count * stride {
+                            fail .ValidationFailed { reason: "animation sampler output mismatch for ${prop}" }
+                        }
+                        let first_key = clip.keys.len().to_u32()
+                        clip.channels.push(AnimChannel {
+                            node: node_out
+                            path
+                            curve
+                            first_key
+                            key_count: in_acc.count.to_u32()
+                        })
+                        for row_i in 0u64..(in_acc.count * stride) {
+                            let t = times[row_i / stride]
+                            let v4: [f32; 4] = if path == .Rotation {
+                                let raw_q = [
+                                    vals[row_i * 4u64],
+                                    vals[row_i * 4u64 + 1u64],
+                                    vals[row_i * 4u64 + 2u64],
+                                    vals[row_i * 4u64 + 3u64],
+                                ]
+                                if row_i % stride == stride / 2u64 {
+                                    let q = pe_math.Quat.from_array(raw_q)
+                                    if q.length_squared() <= 1.0e-12f32 || !std.f32.is_finite(q.x) {
+                                        fail .ValidationFailed { reason: "invalid rotation key in clip ${clip.name}" }
+                                    }
+                                    q.normalize().to_array()
+                                } else {
+                                    raw_q
+                                }
+                            } else {
+                                [vals[row_i * 3u64], vals[row_i * 3u64 + 1u64], vals[row_i * 3u64 + 2u64], 0.0f32]
+                            }
+                            clip.keys.push(AnimKey { time: t, value: v4 })
+                            if t > clip.duration { clip.duration = t }
+                        }
+                    }
+                }
+                if !clip.channels.is_empty() {
+                    scene.animations.push(move clip)
+                }
+            }
+        }
+    }
+}

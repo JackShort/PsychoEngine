@@ -1,0 +1,519 @@
+/// Reads the metrics of a film out of its frame receipts.
+namespace pe_cinema
+
+// ============================================================================
+// Full Frame-Receipt Metrics Reader (`plugins/cinema/src/metrics.rs`)
+// ============================================================================
+
+priv fn is_default_metric(name: str) -> bool {
+    name == "luminance" || name == "lightChangeStops" || name == "exposure" || name == "exposureChangeStops"
+        || name == "linearPeak" || name == "clippedFraction" || name == "indirect" || name == "initialIndirect"
+        || name == "samples" || name == "imageBytes" || name == "gpuBytes" || name == "wasmBytes"
+}
+
+priv fn is_tracking_metric(name: str) -> bool {
+    name == "visibleFraction" || name == "visiblePixels" || name == "isolatedPixels" || name == "depthMeters"
+        || name == "anchorX" || name == "anchorY" || name == "anchorDistancePx" || name == "motionPxPerSecond"
+        || name == "headroom" || name == "minimumSafeMargin" || name == "occupiedFraction"
+        || name == "focusErrorMeters" || name == "absoluteFocusErrorMeters"
+        || name == "defocusPx" || name == "boundsDefocusPx" || name == "minimumFNumber"
+}
+
+priv fn metric_receipt_pointer(field: str) -> Option<str> {
+    if field == "linearPeak" { return .Some("/reports/beauty/linear/peak") }
+    if field == "clippedFraction" { return .Some("/reports/beauty/clippedFraction") }
+    if field == "indirect" { return .Some("/reports/beauty/irradiance/resolved/mean") }
+    if field == "initialIndirect" { return .Some("/reports/beauty/irradiance/initial/mean") }
+    if field == "samples" { return .Some("/reports/beauty/samples") }
+    if field == "gpuBytes" { return .Some("/reports/beauty/gpuBytes") }
+    if field == "wasmBytes" { return .Some("/reports/beauty/wasmBytes") }
+    if field.starts_with("/") { return .Some(field.clone()) }
+    .None
+}
+
+/// Exact port of `plugins/cinema/src/metrics.rs::Tracked`.
+pub struct TrackedSubject {
+    pub camera: std.json.Value
+    pub subject: Option<std.json.Value>
+}
+
+pub fn TrackedSubject.find(views: [std.json.Value], subject_id: str, view_shot: Option<str>) -> Option<TrackedSubject> {
+    let found_idx: i64 = -1i64
+    let best_w: f64 = f64_neg_inf()
+    for i in 0u64..views.len() {
+        let v = views[i]
+        if view_shot is .Some(vs) {
+            let s = match jget(v, "shot") { .Some(.Str { value }) => value.clone(), _ => "" }
+            if s != vs { continue }
+        }
+        let w = match jget(v, "weight") { .Some(wv) => wv.as_f64().unwrap_or(0.0), .None => 0.0 }
+        // Rust max_by returns the later element on equal comparison!
+        if found_idx < 0i64 || !(f64_total_cmp(w, best_w) is .Less) {
+            found_idx = i.to_i64()
+            best_w = w
+        }
+    }
+    if found_idx < 0i64 { return .None }
+    let cam = jclone(views[found_idx.to_u64()])
+    let sub: Option<std.json.Value> = .None
+    if jget(cam, "subjects") is .Some(.List { items }) {
+        for si in 0u64..items.len() {
+            let sid = match jget(items[si], "id") { .Some(.Str { value }) => value.clone(), _ => "" }
+            if sid == subject_id {
+                sub = .Some(jclone(items[si]))
+                break
+            }
+        }
+    }
+    .Some(TrackedSubject { camera: move cam, subject: move sub })
+}
+
+pub fn TrackedSubject.value(ts: TrackedSubject, field: str) -> Option<f64> {
+    let .Some(s) = ts.subject else { return .None }
+    if field == "anchorX" {
+        if jget(s, "anchor") is .Some(.List { items }) {
+            if items.len() > 0u64 { return items[0u64].as_f64() }
+        }
+        return .None
+    }
+    if field == "anchorY" {
+        if jget(s, "anchor") is .Some(.List { items }) {
+            if items.len() >= 2u64 { return items[1u64].as_f64() }
+        }
+        return .None
+    }
+    if field == "motionPxPerSecond" {
+        if jget(s, "motionPxPerSecond") is .Some(.List { items }) {
+            if items.len() >= 2u64 {
+                if items[0u64].as_f64() is .Some(x) && items[1u64].as_f64() is .Some(y) {
+                    return .Some(f64_hypot(x, y))
+                }
+            }
+        }
+        return .None
+    }
+    if field == "defocusPx" {
+        if jget(s, "depthOfField") is .Some(d) {
+            if jget(d, "diameterPx") is .Some(v) { return v.as_f64() }
+        }
+        return .None
+    }
+    if field == "boundsDefocusPx" {
+        if jget(s, "depthOfField") is .Some(d) {
+            if jget(d, "bounds") is .Some(b) {
+                if jget(b, "diameterPx") is .Some(v) { return v.as_f64() }
+            }
+        }
+        return .None
+    }
+    if field == "minimumFNumber" {
+        if jget(s, "depthOfField") is .Some(d) {
+            if jget(d, "minimumFNumber") is .Some(v) { return v.as_f64() }
+        }
+        return .None
+    }
+    if field == "absoluteFocusErrorMeters" {
+        if jget(s, "focusErrorMeters") is .Some(v) {
+            if v.as_f64() is .Some(x) { return .Some(std.f64.abs(x)) }
+        }
+        return .None
+    }
+    if field == "anchorDistancePx" || field == "headroom" || field == "minimumSafeMargin" || field == "occupiedFraction" {
+        if jget(s, "composition") is .Some(c) {
+            if jget(c, field) is .Some(v) { return v.as_f64() }
+        }
+        return .None
+    }
+    if field == "visibleFraction" || field == "visiblePixels" || field == "isolatedPixels" {
+        if jget(s, "visibility") is .Some(vis) {
+            if jget(vis, field) is .Some(v) { return v.as_f64() }
+        }
+        return .None
+    }
+    match jget(s, field) { .Some(v) => v.as_f64(), .None => .None }
+}
+
+pub fn TrackedSubject.info(ts: TrackedSubject) -> std.json.Value {
+    let s = match ts.subject { .Some(v) => jclone(v), .None => jnull() }
+    let st = match jget(s, "status") { .Some(.Str { value }) => value.clone(), _ => "notSampled" }
+    let vis_st = match jget(s, "visibility") {
+        .Some(v) => match jget(v, "status") { .Some(vs) => move vs, .None => jnull() }
+        .None => jnull()
+    }
+    let o = JObj.new()
+    o.put("shot", match jget(ts.camera, "shot") { .Some(v) => move v, .None => jnull() })
+    o.put("weight", match jget(ts.camera, "weight") { .Some(v) => move v, .None => jnull() })
+    o.put("entity", match jget(s, "entity") { .Some(v) => move v, .None => jnull() })
+    o.put("socket", match jget(s, "socket") { .Some(v) => move v, .None => jnull() })
+    o.put("status", jstr(st))
+    o.put("visibility", move vis_st)
+    o.build()
+}
+
+priv struct MetricSpan {
+    count: u32
+    total: u64
+    ranges: Vec<[u32; 2]>
+}
+
+fn MetricSpan.new() -> MetricSpan {
+    MetricSpan { count: 0u32, total: 0u64, ranges: Vec.new<[u32; 2]>() }
+}
+
+fn MetricSpan.add(mut sp: MetricSpan, frame: u32) {
+    sp.count += 1u32
+    if sp.total == sp.ranges.len() && !sp.ranges.is_empty() && sp.ranges[sp.ranges.len() - 1u64][1u64] == frame {
+        sp.ranges[sp.ranges.len() - 1u64][1u64] += 1u32
+    } else {
+        sp.total += 1u64
+        if sp.ranges.len() < 128u64 { sp.ranges.push([frame, frame + 1u32]) }
+    }
+}
+
+fn MetricSpan.summary(sp: MetricSpan) -> std.json.Value {
+    let rs = Vec.with_capacity<std.json.Value>(sp.ranges.len())
+    for i in 0u64..sp.ranges.len() { rs.push(ju32_pair(sp.ranges[i][0u64], sp.ranges[i][1u64])) }
+    let o = JObj.new()
+    o.put("count", ju32(sp.count))
+    o.put("ranges", jlist(move rs))
+    o.put("more", jbool(sp.total > sp.ranges.len()))
+    o.build()
+}
+
+priv fn metric_point_json(p: Option<MetricPoint>) -> std.json.Value {
+    match p {
+        .Some(pt) => {
+            let o = JObj.new()
+            o.put("frame", ju32(pt.frame))
+            o.put("value", jf64(pt.value))
+            o.build()
+        }
+        .None => jnull()
+    }
+}
+
+priv fn metric_stat_summary(s: MetricStat, committed: u32) -> std.json.Value {
+    let o = JObj.new()
+    o.put("samples", ju32(s.samples))
+    o.put("missing", ju32(if committed >= s.samples { committed - s.samples } else { 0u32 }))
+    o.put("first", metric_point_json(s.first))
+    o.put("last", metric_point_json(s.last))
+    o.put("min", metric_point_json(s.low))
+    o.put("max", metric_point_json(s.high))
+    o.put("mean", if s.samples > 0u32 { jf64(s.mean) } else { jnull() })
+    o.build()
+}
+
+priv fn eval_metric_test(op: str, val: f64, rhs: f64) -> bool fails { CinemaError } {
+    if op == "lt" { return val < rhs }
+    if op == "le" { return val <= rhs }
+    if op == "gt" { return val > rhs }
+    if op == "ge" { return val >= rhs }
+    if op == "eq" { return val == rhs }
+    if op == "ne" { return val != rhs }
+    fail cin_err("use lt, le, gt, ge, eq or ne for the metric test")
+}
+
+priv fn metric_light_at(row: std.json.Value, frame: u32) -> Option<(u32, f64, f64)> {
+    let views = match jget(row, "sample") {
+        .Some(smp) => match jget(smp, "views") { .Some(.List { items }) => move items, _ => return .None }
+        .None => return .None
+    }
+    let exp: f64 = 0.0
+    for i in 0u64..views.len() {
+        let w: Option<f64> = match jget(views[i], "weight") { .Some(v) => v.as_f64(), .None => .None }
+        let e: Option<f64> = match jget(views[i], "camera") {
+            .Some(c) => match jget(c, "exposure") { .Some(v) => v.as_f64(), .None => .None }
+            .None => .None
+        }
+        match (w, e) {
+            (.Some(wv), .Some(ev)) => exp = exp + wv * ev
+            _ => return .None
+        }
+    }
+    let mean_l: Option<f64> = match jpointer_get(row, "/reports/beauty/linear/mean") {
+        .Some(v) => v.as_f64()
+        .None => .None
+    }
+    match mean_l {
+        .Some(m) => .Some((frame, exp, m * exp))
+        .None => .None
+    }
+}
+
+priv fn metric_sample_field(
+    row: std.json.Value,
+    field: str,
+    light: Option<(u32, f64, f64)>,
+    prev: Option<(u32, f64, f64)>,
+) -> Option<f64> {
+    if field == "luminance" {
+        return match light { .Some((_, _, l)) => .Some(l), .None => .None }
+    }
+    if field == "exposure" {
+        return match light { .Some((_, e, _)) => .Some(e), .None => .None }
+    }
+    if field == "lightChangeStops" {
+        return match (light, prev) {
+            (.Some((_, _, a)), .Some((_, _, b))) => if a > 0.0 && b > 0.0 { .Some(std.f64.abs(std.f64.log2(a) - std.f64.log2(b))) } else { .None }
+            _ => .None
+        }
+    }
+    if field == "exposureChangeStops" {
+        return match (light, prev) {
+            (.Some((_, a, _)), .Some((_, b, _))) => if a > 0.0 && b > 0.0 { .Some(std.f64.abs(std.f64.log2(a) - std.f64.log2(b))) } else { .None }
+            _ => .None
+        }
+    }
+    if field == "imageBytes" {
+        if jget(row, "files") is .Some(.Object { values, .. }) {
+            let sum: f64 = 0.0
+            for i in 0u64..values.len() {
+                if jget(values[i], "bytes") is .Some(bv) {
+                    if bv.as_f64() is .Some(n) { sum = sum + n } else { return .None }
+                } else { return .None }
+            }
+            return .Some(sum)
+        }
+        return .None
+    }
+    let .Some(ptr) = metric_receipt_pointer(field) else { return .None }
+    let .Some(val) = jpointer_get(row, ptr) else { return .None }
+    if val.as_f64() is .Some(x) { return .Some(x) }
+    match val { .Bool { value } => .Some(if value { 1.0 } else { 0.0 }), _ => .None }
+}
+
+/// Exact port of `plugins/cinema/src/metrics.rs::read`.
+pub fn read_film_metrics(
+    plan: PlanRecord,
+    frame_receipts: pe_codec.SortedMap<std.json.Value>,
+    a: std.json.Value,
+) -> std.json.Value fails { CinemaError } {
+    let selected = requested_frames_for_plan(plan.sequence, plan.settings, a)?
+    let unique = Vec.with_capacity<u32>(selected.len())
+    for i in 0u64..selected.len() { unique.push(selected[i]) }
+    sort_and_dedup_u32(mut unique)
+
+    let subject: Option<str> = match jread_opt_str(a, "subject", "film.metrics")? {
+        .Some(sid) => {
+            if !pe_plugin.valid_id(sid) { fail cin_err("invalid subject ${sid}") }
+            .Some(sid)
+        }
+        .None => .None
+    }
+    let view_shot: Option<str> = match jread_opt_str(a, "viewShot", "film.metrics")? {
+        .Some(vs) => {
+            let has_shot = for i in 0u64..plan.sequence.shots.len() {
+                if plan.sequence.shots[i].id == vs { break true }
+            } else { false }
+            if subject is .None || !has_shot {
+                fail cin_err("viewShot needs a subject and a shot in the plan")
+            }
+            .Some(vs)
+        }
+        .None => jread_opt_str(a, "shot", "film.metrics")?
+    }
+    let fields: Vec<str> = match jread_str_vec(a, "fields", "film.metrics")? {
+        .Some(fs) => move fs
+        .None => {
+            let d = Vec.new<str>()
+            if subject is .Some(_) {
+                let ts: [str; 13] = [
+                    "visibleFraction", "visiblePixels", "isolatedPixels", "depthMeters",
+                    "anchorX", "anchorY", "anchorDistancePx", "motionPxPerSecond",
+                    "headroom", "minimumSafeMargin", "occupiedFraction",
+                    "focusErrorMeters", "absoluteFocusErrorMeters",
+                ]
+                for i in 0u64..13u64 { d.push(ts[i].clone()) }
+            } else {
+                let ds: [str; 12] = [
+                    "luminance", "lightChangeStops", "exposure", "exposureChangeStops",
+                    "linearPeak", "clippedFraction", "indirect", "initialIndirect",
+                    "samples", "imageBytes", "gpuBytes", "wasmBytes",
+                ]
+                for i in 0u64..12u64 { d.push(ds[i].clone()) }
+            }
+            d
+        }
+    }
+    if fields.is_empty() || fields.len() > 24u64 {
+        fail cin_err("choose 1–24 distinct metrics or numeric receipt pointers")
+    }
+    let seen_f = pe_codec.SortedMap.new<u8>()
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let fbs: [u8] = f
+        if fbs.len() > 160u64 || seen_f.contains(f) {
+            fail cin_err("choose 1–24 distinct metrics or numeric receipt pointers")
+        }
+        let ok_f = is_default_metric(f) || (metric_receipt_pointer(f) is .Some(_)) || ((subject is .Some(_)) && is_tracking_metric(f))
+        if !ok_f {
+            fail cin_err("unknown metric ${f}")
+        }
+        let _ = seen_f.insert(f.clone(), 1u8)
+    }
+
+    let has_test = false
+    let test_field: str = ""
+    let test_op: str = ""
+    let test_val: f64 = 0.0
+    if jget(a, "test") is .Some(tv) {
+        if !tv.is_null() {
+            check_unknown_fields(tv, ["field", "op", "value"], "film.metrics.test")?
+            test_field = jread_str(tv, "field", "", "film.metrics.test")?
+            test_op = jread_str(tv, "op", "", "film.metrics.test")?
+            test_val = jread_f64(tv, "value", 0.0, "film.metrics.test")?
+            if !seen_f.contains(test_field) || !std.f64.is_finite(test_val) {
+                fail cin_err("choose a selected numeric field for the test")
+            }
+            let _ = eval_metric_test(test_op, 0.0, test_val)?
+            has_test = true
+        }
+    }
+
+    let offset = jread_u64(a, "offset", 0u64, "film.metrics")?
+    let limit = jread_u64(a, "limit", 16u64, "film.metrics")?
+    if offset > selected.len() || limit > 64u64 {
+        fail cin_err("offset outside selection or page size above 64")
+    }
+    let end = if offset + limit < selected.len() { offset + limit } else { selected.len() }
+
+    let committed: u32 = 0u32
+    let missing = MetricSpan.new()
+    let invalid = MetricSpan.new()
+    let matches = MetricSpan.new()
+    let prev_light: Option<(u32, f64, f64)> = .None
+    let stats = Vec.with_capacity<MetricStat>(fields.len())
+    for _ in 0u64..fields.len() { stats.push(MetricStat.new()) }
+    let row_map = pe_codec.SortedMap.new<std.json.Value>()
+
+    for ui in 0u64..unique.len() {
+        let frame = unique[ui]
+        let tc = timecode(frame, plan.sequence.fps)
+        let fk = "${frame}"
+        let rec_opt = frame_receipts.get_view(fk)
+        let valid_row = false
+        let row = jnull()
+        if rec_opt is .Some(rv) {
+            row = jclone(rv)
+            let sf: Option<u64> = match jget(row, "sample") {
+                .Some(s) => match jget(s, "frame") { .Some(fv) => fv.as_u64(), .None => .None }
+                .None => .None
+            }
+            let rtc = jread_str(row, "timecode", "", "receipt") catch { _ => "" }
+            if sf == .Some(frame.to_u64()) && rtc == tc { valid_row = true }
+            else { invalid.add(frame) }
+        } else {
+            missing.add(frame)
+        }
+        if !valid_row {
+            let ro = JObj.new()
+            ro.put("frame", ju32(frame))
+            ro.put("timecode", jstr(tc))
+            ro.put("status", jstr(if rec_opt is .Some(_) { "invalid" } else { "uncommitted" }))
+            let _ = row_map.insert(fk, ro.build())
+            prev_light = .None
+            continue
+        }
+        committed += 1u32
+        let views = match jget(row, "sample") {
+            .Some(s) => match jget(s, "views") { .Some(.List { items }) => move items, _ => Vec.new<std.json.Value>().items }
+            .None => Vec.new<std.json.Value>().items
+        }
+        let is_cut = false
+        let shots_arr = Vec.with_capacity<std.json.Value>(views.len())
+        for vi in 0u64..views.len() {
+            if jget(views[vi], "cut") is .Some(.Bool { value: true }) { is_cut = true }
+            shots_arr.push(match jget(views[vi], "shot") { .Some(sv) => move sv, .None => jnull() })
+        }
+        let light = metric_light_at(row, frame)
+        let prior: Option<(u32, f64, f64)> = match prev_light {
+            .Some((pf, pe, pl)) => if pf + 1u32 == frame && !is_cut { .Some((pf, pe, pl)) } else { .None }
+            .None => .None
+        }
+        let tracked: Option<TrackedSubject> = match subject {
+            .Some(sid) => {
+                let vvec = Vec.with_capacity<std.json.Value>(views.len())
+                for vi in 0u64..views.len() { vvec.push(jclone(views[vi])) }
+                TrackedSubject.find(vvec.view_of(), sid, view_shot)
+            }
+            .None => .None
+        }
+        let vals_o = JObj.new()
+        let pass_opt: Option<bool> = .None
+        for fi in 0u64..fields.len() {
+            let f = fields[fi]
+            let raw_v: Option<f64> = if is_tracking_metric(f) {
+                match tracked { .Some(ts) => ts.value(f), .None => .None }
+            } else {
+                metric_sample_field(row, f, light, prior)
+            }
+            let fin_v: Option<f64> = match raw_v {
+                .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None }
+                .None => .None
+            }
+            if fin_v is .Some(val) {
+                stats[fi].observe(MetricPoint { frame, value: val })
+                if has_test && test_field == f {
+                    let p = eval_metric_test(test_op, val, test_val)?
+                    pass_opt = .Some(p)
+                    if p { matches.add(frame) }
+                }
+            }
+            vals_o.put(f.clone(), match fin_v { .Some(v) => jf64(v), .None => jnull() })
+        }
+        let ro = JObj.new()
+        ro.put("frame", ju32(frame))
+        ro.put("timecode", jstr(tc))
+        ro.put("status", jstr("committed"))
+        ro.put("cut", jbool(is_cut))
+        ro.put("shots", jlist(move shots_arr))
+        ro.put("values", vals_o.build())
+        ro.put("passes", match pass_opt { .Some(b) => jbool(b), .None => jnull() })
+        if subject is .Some(_) {
+            let tr_info = match tracked {
+                .Some(ts) => ts.info()
+                .None => {
+                    let to = JObj.new()
+                    to.put("status", jstr("inactiveShot"))
+                    to.build()
+                }
+            }
+            ro.put("tracking", move tr_info)
+        }
+        let _ = row_map.insert(fk, ro.build())
+        prev_light = light
+    }
+
+    let summary_o = JObj.new()
+    for fi in 0u64..fields.len() {
+        summary_o.put(fields[fi].clone(), metric_stat_summary(stats[fi], committed))
+    }
+    let page_rows = Vec.with_capacity<std.json.Value>(end - offset)
+    for i in offset..end {
+        if row_map.get_view("${selected[i]}") is .Some(rv) {
+            page_rows.push(jclone(rv))
+        }
+    }
+    let out = JObj.new()
+    out.put("plan", jstr(plan.id))
+    out.put("build", jstr(plan.build))
+    out.put("take", jstr(plan.take_integrity))
+    out.put("fps", ju32_pair(plan.sequence.fps[0u64], plan.sequence.fps[1u64]))
+    out.put("source", jstr("frameReceipts"))
+    out.put("mediaChecked", jbool(false))
+    out.put("selected", ju64(selected.len()))
+    out.put("unique", ju64(unique.len()))
+    out.put("committed", ju32(committed))
+    out.put("uncommitted", missing.summary())
+    out.put("invalid", invalid.summary())
+    out.put("summary", summary_o.build())
+    out.put("subject", match subject { .Some(s) => jstr(s), .None => jnull() })
+    out.put("viewShot", match subject { .Some(_) => match view_shot { .Some(v) => jstr(v), .None => jnull() }, .None => jnull() })
+    out.put("test", match jget(a, "test") { .Some(t) => move t, .None => jnull() })
+    out.put("matches", if has_test { matches.summary() } else { jnull() })
+    out.put("rows", jlist(move page_rows))
+    out.put("offset", ju64(offset))
+    out.put("next", if limit > 0u64 && end < selected.len() { ju64(end) } else { jnull() })
+    out.build()
+}

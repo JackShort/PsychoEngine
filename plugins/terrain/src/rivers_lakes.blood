@@ -1,0 +1,485 @@
+/// Carves rivers that only run downhill, and lakes.
+namespace pe_terrain
+
+// ---------------------------------------------------------------------------
+// 3. River Modifier (Spline & AutoFlow + Monotonic Downhill Carving)
+// ---------------------------------------------------------------------------
+
+pub fn apply_river(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    river: RiverModifier,
+    mut state: ConstraintState,
+) -> RiverReport fails { TerrainError } {
+    if field.is_empty() || field.cols < 2u64 || field.rows < 2u64 {
+        fail terrain_err("river \"${river.id}\": terrain field is empty")
+    }
+    state.ensure_mask_len(field.len())
+
+    let bed_mat = resolve_optional_material(river.bed_material, spec, "river \"${river.id}\" bedMaterial")?
+    let bank_mat = resolve_optional_material(river.bank_material, spec, "river \"${river.id}\" bankMaterial")?
+    let step = pe_math.f32_max(pe_math.f32_min(field.step_x, field.step_z), 0.5f32)
+    let max_step = pe_math.f32_max(field.step_x, field.step_z)
+
+    let raw_channels: Vec<Vec<[f32; 2]>> = match river.source {
+        .Spline { points } => {
+            if points.len() < 2u64 { fail terrain_err("river \"${river.id}\": spline requires at least 2 points") }
+            let out = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+            out.push(resample_polyline_2d(points.view_of(), step))
+            move out
+        }
+        .AutoFlow { min_accumulation, count } => extract_autoflow_channels(field, min_accumulation, count.to_u64(), river.width, step)
+    }
+
+    if raw_channels.is_empty() {
+        let rep = RiverReport {
+            id: river.id.clone(), channel_count: 0u64, total_length_m: 0.0f32,
+            min_bed_y: 0.0f32, max_bed_y: 0.0f32, cut_volume_m3: 0.0f32,
+            monotonic_verified: true, water_surface: Vec.new<[f32; 3]>(), channels: Vec.new<Vec<[f32; 3]>>(),
+        }
+        state.report.rivers.push(rep.clone_rep())
+        return move rep
+    }
+
+    let half_w = river.width * 0.5f32
+    let flat_bed = pe_math.f32_min(pe_math.f32_max(half_w * 0.35f32, 0.55f32 * max_step), half_w * 0.85f32)
+    let tan_bank = std.f32.tan(to_radians_f32(pe_math.f32_clamp(river.bank_slope_deg, 5.0f32, 85.0f32)))
+    let riparian_reach = pe_math.f32_max(1.5f32 * river.width, half_w + max_step)
+    let bounds = field.bounds
+
+    let prep_pts = Vec.with_capacity<Vec<[f32; 2]>>(raw_channels.len())
+    let prep_beds = Vec.with_capacity<Vec<f32>>(raw_channels.len())
+    let all_water_surfaces = Vec.with_capacity<Vec<[f32; 3]>>(raw_channels.len())
+    let total_length_m: f32 = 0.0f32
+    let min_bed_y: f32 = std.f32.INFINITY
+    let max_bed_y: f32 = std.f32.NEG_INFINITY
+    let monotonic_verified: bool = true
+
+    for ci in 0u64..raw_channels.len() {
+        let src_pts = raw_channels[ci]
+        if src_pts.len() < 2u64 { continue }
+        let pts = Vec.with_capacity<[f32; 2]>(src_pts.len())
+        let need_rev = if river.monotonic {
+            let hs = field.sample_height(src_pts[0u64][0u64], src_pts[0u64][1u64])
+            let he = field.sample_height(src_pts[src_pts.len() - 1u64][0u64], src_pts[src_pts.len() - 1u64][1u64])
+            hs < he
+        } else { false }
+        if need_rev {
+            let k = src_pts.len()
+            while k > 0u64 {
+                k -= 1u64
+                pts.push(src_pts[k])
+            }
+        } else {
+            for k in 0u64..src_pts.len() { pts.push(src_pts[k]) }
+        }
+
+        let bed_y = Vec.with_capacity<f32>(pts.len())
+        for i in 0u64..pts.len() {
+            bed_y.push(pe_math.f32_clamp(field.sample_height(pts[i][0u64], pts[i][1u64]) - river.depth, bounds.min_y, bounds.max_y))
+        }
+        if river.monotonic {
+            for i in 1u64..bed_y.len() {
+                bed_y[i] = pe_math.f32_clamp(pe_math.f32_min(bed_y[i], bed_y[i - 1u64] - RIVER_MONOTONIC_STEP_DROP), bounds.min_y, bounds.max_y)
+            }
+        }
+
+        let water_surf = Vec.with_capacity<[f32; 3]>(pts.len())
+        for i in 0u64..pts.len() {
+            let by = bed_y[i]
+            min_bed_y = pe_math.f32_min(min_bed_y, by)
+            max_bed_y = pe_math.f32_max(max_bed_y, by)
+            let wy = pe_math.f32_clamp(by + river.depth * 0.65f32, bounds.min_y, bounds.max_y)
+            water_surf.push([pts[i][0u64], wy, pts[i][1u64]])
+            if i > 0u64 && by >= bed_y[i - 1u64] { monotonic_verified = false }
+        }
+        total_length_m += polyline_length_2d(pts.view_of())
+        all_water_surfaces.push(move water_surf)
+        prep_pts.push(move pts)
+        prep_beds.push(move bed_y)
+    }
+
+    if prep_pts.is_empty() {
+        let rep = RiverReport {
+            id: river.id.clone(), channel_count: 0u64, total_length_m: 0.0f32,
+            min_bed_y: 0.0f32, max_bed_y: 0.0f32, cut_volume_m3: 0.0f32,
+            monotonic_verified: true, water_surface: Vec.new<[f32; 3]>(), channels: Vec.new<Vec<[f32; 3]>>(),
+        }
+        state.report.rivers.push(rep.clone_rep())
+        return move rep
+    }
+
+    let bank_reach = pe_math.f32_clamp((river.depth * 2.5f32) / pe_math.f32_max(tan_bank, 0.1f32), 3.0f32, 32.0f32)
+    let total_reach = pe_math.f32_max(half_w + bank_reach, riparian_reach)
+    let len = field.len()
+    let min_dist_sq = Vec.filled<f32>(len, std.f32.INFINITY)
+    let nearest_bed_y = Vec.filled<f32>(len, 0.0f32)
+
+    for ci in 0u64..prep_pts.len() {
+        let pts = prep_pts[ci]
+        let beds = prep_beds[ci]
+        for i in 0u64..(pts.len() - 1u64) {
+            let a = pts[i]
+            let b = pts[i + 1u64]
+            let ya = beds[i]
+            let yb = beds[i + 1u64]
+            let lo = [pe_math.f32_min(a[0u64], b[0u64]), pe_math.f32_min(a[1u64], b[1u64])]
+            let hi = [pe_math.f32_max(a[0u64], b[0u64]), pe_math.f32_max(a[1u64], b[1u64])]
+            let (ix0, ix1, iz0, iz1) = aabb_to_grid_range(field, lo, hi, total_reach + max_step)
+            for iz in iz0..(iz1 + 1u64) {
+                for ix in ix0..(ix1 + 1u64) {
+                    let p = field.cell_world_xz(ix, iz)
+                    let (d_sq, t) = point_segment_dist_sq_and_t(p, a, b)
+                    let idx = field.index(ix, iz)
+                    if d_sq < min_dist_sq[idx] {
+                        min_dist_sq[idx] = d_sq
+                        nearest_bed_y[idx] = ya + (yb - ya) * t
+                    }
+                }
+            }
+        }
+    }
+
+    let cell_area = field.step_x * field.step_z
+    let cut_volume_m3: f64 = 0.0
+    for idx in 0u64..len {
+        let d_sq = min_dist_sq[idx]
+        if !std.f32.is_finite(d_sq) { continue }
+        let dist = std.f32.sqrt(d_sq)
+        if dist > total_reach { continue }
+        let by = nearest_bed_y[idx]
+        let rim_y = by + river.depth
+        let old_h = field.heights[idx]
+        let new_h_raw = if dist <= half_w {
+            let u = if dist <= flat_bed { 0.0f32 } else {
+                pe_math.f32_clamp((dist - flat_bed) / pe_math.f32_max(half_w - flat_bed, 1.0e-4f32), 0.0f32, 1.0f32)
+            }
+            pe_math.f32_min(old_h, by + river.depth * (u * u))
+        } else if dist < half_w + bank_reach {
+            let s = dist - half_w
+            let carved = pe_math.f32_min(old_h, rim_y + s * tan_bank)
+            let release = smoothstep_f32(bank_reach * 0.75f32, bank_reach, s)
+            carved + (old_h - carved) * release
+        } else { old_h }
+        let new_h = pe_math.f32_clamp(new_h_raw, bounds.min_y, bounds.max_y)
+        field.heights[idx] = new_h
+        if old_h > new_h { cut_volume_m3 += (old_h - new_h).to_f64() * cell_area.to_f64() }
+
+        if dist <= half_w {
+            let u = pe_math.f32_clamp(dist / pe_math.f32_max(half_w, 1.0e-4f32), 0.0f32, 1.0f32)
+            field.flow[idx] = pe_math.f32_max(field.flow[idx], 1.0f32 - 0.35f32 * u * u)
+            field.wetness[idx] = 1.0f32
+        } else {
+            if dist < river.width {
+                let flow_edge = (1.0f32 - smoothstep_f32(half_w, river.width, dist)) * 0.65f32
+                field.flow[idx] = pe_math.f32_max(field.flow[idx], flow_edge)
+            }
+            if dist < riparian_reach {
+                let wet = 1.0f32 - smoothstep_f32(half_w, riparian_reach, dist)
+                field.wetness[idx] = pe_math.f32_max(field.wetness[idx], wet)
+            }
+        }
+
+        if bed_mat is .Some(m_idx) && dist <= half_w {
+            let u = pe_math.f32_clamp(dist / pe_math.f32_max(half_w, 1.0e-4f32), 0.0f32, 1.0f32)
+            stamp_material(mut field, mut state, idx, m_idx, pe_math.f32_clamp(1.0f32 - 0.35f32 * u * u, 0.0f32, 1.0f32))
+        }
+        if bank_mat is .Some(m_idx) {
+            let bank_inner = half_w * 0.7f32
+            let bank_outer = pe_math.f32_max(half_w * 1.6f32, half_w + max_step)
+            if dist > bank_inner && dist < bank_outer {
+                let rise = smoothstep_f32(bank_inner, half_w, dist)
+                let fall = 1.0f32 - smoothstep_f32(half_w, bank_outer, dist)
+                let alpha = pe_math.f32_clamp(rise * fall * 0.9f32, 0.0f32, 1.0f32)
+                if alpha > 1.0e-3f32 { stamp_material(mut field, mut state, idx, m_idx, alpha) }
+            }
+        }
+    }
+
+    field.recompute_derivatives()
+
+    let best_ci: u64 = 0u64
+    for ci in 1u64..all_water_surfaces.len() {
+        if all_water_surfaces[ci].len() >= all_water_surfaces[best_ci].len() { best_ci = ci }
+    }
+    let primary = Vec.with_capacity<[f32; 3]>(all_water_surfaces[best_ci].len())
+    for k in 0u64..all_water_surfaces[best_ci].len() { primary.push(all_water_surfaces[best_ci][k]) }
+
+    let report = RiverReport {
+        id: river.id.clone()
+        channel_count: all_water_surfaces.len()
+        total_length_m
+        min_bed_y: if std.f32.is_finite(min_bed_y) { min_bed_y } else { 0.0f32 }
+        max_bed_y: if std.f32.is_finite(max_bed_y) { max_bed_y } else { 0.0f32 }
+        cut_volume_m3: cut_volume_m3.to_f32()
+        monotonic_verified
+        water_surface: move primary
+        channels: move all_water_surfaces
+    }
+    state.report.rivers.push(report.clone_rep())
+    move report
+}
+
+@deterministic
+priv fn extract_autoflow_channels(
+    field: TerrainField,
+    min_accumulation: f32,
+    count: u64,
+    river_width: f32,
+    resample_step: f32,
+) -> Vec<Vec<[f32; 2]>> {
+    if count == 0u64 || field.cols < 3u64 || field.rows < 3u64 { return Vec.new<Vec<[f32; 2]>>() }
+    let cols = field.cols
+    let rows = field.rows
+    let len = field.len()
+
+    let headwaters = Vec.new<u64>()
+    let all_candidates = Vec.new<u64>()
+    for iz in 1u64..(rows - 1u64) {
+        for ix in 1u64..(cols - 1u64) {
+            let idx = field.index(ix, iz)
+            if field.flow[idx] < min_accumulation { continue }
+            all_candidates.push(idx)
+            let h = field.heights[idx]
+            let has_up = for k in 0u64..8u64 {
+                let nx = (ix.to_i64() + COMPASS_8_DX[k]).to_u64()
+                let nz = (iz.to_i64() + COMPASS_8_DZ[k]).to_u64()
+                let n_idx = field.index(nx, nz)
+                if field.flow[n_idx] >= min_accumulation && field.heights[n_idx] > h {
+                    break true
+                }
+            } else { false }
+            if !has_up { headwaters.push(idx) }
+        }
+    }
+    let seeds = if !headwaters.is_empty() { move headwaters } else { move all_candidates }
+    if seeds.is_empty() { return Vec.new<Vec<[f32; 2]>>() }
+
+    // Sort descending by (height, flow), tie-break ascending by cell index.
+    sort_autoflow_seeds(mut seeds, field.heights.view_of(), field.flow.view_of())
+
+    let min_sep = pe_math.f32_max(
+        pe_math.f32_max(river_width * 4.0f32, pe_math.f32_min(field.bounds.width(), field.bounds.depth()) * 0.15f32),
+        pe_math.f32_max(field.step_x, field.step_z) * 4.0f32,
+    )
+    let min_sep_sq = min_sep * min_sep
+    let chosen_starts = Vec.new<[f32; 2]>()
+    let existing = Vec.filled<bool>(len, false)
+    let channels = Vec.new<Vec<[f32; 2]>>()
+    let max_trace_steps = (cols + rows) * 2u64
+
+    for si in 0u64..seeds.len() {
+        if channels.len() >= count { break }
+        let seed_idx = seeds[si]
+        if existing[seed_idx] { continue }
+        let start_xz = field.cell_world_xz(seed_idx % cols, seed_idx / cols)
+        let too_close: bool = for ci in 0u64..chosen_starts.len() {
+            let dx = chosen_starts[ci][0u64] - start_xz[0u64]
+            let dz = chosen_starts[ci][1u64] - start_xz[1u64]
+            if dx * dx + dz * dz < min_sep_sq { break true }
+        } else { false }
+        if too_close { continue }
+
+        let trace_cells = Vec.new<u64>()
+        let cur = seed_idx
+        trace_cells.push(cur)
+        for _step in 0u64..max_trace_steps {
+            let cx = cur % cols
+            let cz = cur / cols
+            if cx == 0u64 || cx + 1u64 >= cols || cz == 0u64 || cz + 1u64 >= rows { break }
+            let cur_h = field.heights[cur]
+            let best_next: Option<u64> = .None
+            let best_h = cur_h
+            let best_flow: f32 = std.f32.NEG_INFINITY
+            for k in 0u64..8u64 {
+                let nx = (cx.to_i64() + COMPASS_8_DX[k]).to_u64()
+                let nz = (cz.to_i64() + COMPASS_8_DZ[k]).to_u64()
+                let n_idx = field.index(nx, nz)
+                let nh = field.heights[n_idx]
+                if nh < cur_h {
+                    let nf = field.flow[n_idx]
+                    let better = match best_next {
+                        .None => true
+                        .Some(prev) => nh < best_h || (nh == best_h && (nf > best_flow || (nf == best_flow && n_idx < prev)))
+                    }
+                    if better {
+                        best_next = .Some(n_idx)
+                        best_h = nh
+                        best_flow = nf
+                    }
+                }
+            }
+            let .Some(next) = best_next else { break }
+            trace_cells.push(next)
+            if existing[next] { break }
+            cur = next
+        }
+        if trace_cells.len() < 3u64 { continue }
+        for k in 0u64..trace_cells.len() { existing[trace_cells[k]] = true }
+        chosen_starts.push(start_xz)
+
+        let raw_pts = Vec.with_capacity<[f32; 2]>(trace_cells.len())
+        for k in 0u64..trace_cells.len() {
+            let c = trace_cells[k]
+            raw_pts.push(field.cell_world_xz(c % cols, c / cols))
+        }
+        let sm = chaikin_smooth_2d(raw_pts.view_of(), 1u64)
+        channels.push(resample_polyline_2d(sm.view_of(), resample_step))
+    }
+    channels
+}
+
+priv fn seed_comes_after(a: u64, b: u64, heights: [f32], flow: [f32]) -> bool {
+    let ha = f32_total_key(heights[a])
+    let hb = f32_total_key(heights[b])
+    if ha != hb { return ha < hb }
+    let fa = f32_total_key(flow[a])
+    let fb = f32_total_key(flow[b])
+    if fa != fb { return fa < fb }
+    a > b
+}
+
+priv fn sort_autoflow_seeds(mut xs: Vec<u64>, heights: [f32], flow: [f32]) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_seed(mut xs, heights, flow, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = xs[0u64]
+        xs[0u64] = xs[end]
+        xs[end] = tmp
+        sift_down_seed(mut xs, heights, flow, 0u64, end)
+    }
+}
+
+priv fn sift_down_seed(mut xs: Vec<u64>, heights: [f32], flow: [f32], start: u64, end: u64) {
+    let root = start
+    while true {
+        let child = root * 2u64 + 1u64
+        if child >= end { break }
+        let swap = root
+        if seed_comes_after(xs[child], xs[swap], heights, flow) { swap = child }
+        if child + 1u64 < end && seed_comes_after(xs[child + 1u64], xs[swap], heights, flow) { swap = child + 1u64 }
+        if swap == root { break }
+        let tmp = xs[root]
+        xs[root] = xs[swap]
+        xs[swap] = tmp
+        root = swap
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Lake Modifier
+// ---------------------------------------------------------------------------
+
+pub fn apply_lake(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    lake: LakeModifier,
+    mut state: ConstraintState,
+) -> LakeReport fails { TerrainError } {
+    if field.is_empty() || field.cols < 2u64 || field.rows < 2u64 {
+        fail terrain_err("lake \"${lake.id}\": terrain field is empty")
+    }
+    state.ensure_mask_len(field.len())
+
+    let shape = resolve_shape_cloned(lake.shape, lake.region_id, spec, "lake \"${lake.id}\"")?
+    let bed_mat = resolve_optional_material(lake.bed_material, spec, "lake \"${lake.id}\" bedMaterial")?
+    let center = shape.center_xz()
+    let (lo, hi) = shape.aabb_xz()
+
+    let bounds = field.bounds
+    let max_step = pe_math.f32_max(field.step_x, field.step_z)
+    let cell_area = field.step_x * field.step_z
+    let tan_shore = std.f32.tan(to_radians_f32(pe_math.f32_clamp(lake.shore_slope_deg, 5.0f32, 85.0f32)))
+    let bed_floor_y = pe_math.f32_clamp(lake.water_y - lake.depth, bounds.min_y, bounds.max_y)
+
+    let (in_ix0, in_ix1, in_iz0, in_iz1) = aabb_to_grid_range(field, lo, hi, max_step)
+    let interior_cells: u64 = 0u64
+    let max_inward: f32 = 0.0f32
+    let max_rim_above: f32 = 0.0f32
+
+    for iz in in_iz0..(in_iz1 + 1u64) {
+        for ix in in_ix0..(in_ix1 + 1u64) {
+            let p = field.cell_world_xz(ix, iz)
+            let sd = region_signed_distance(shape, p[0u64], p[1u64])
+            if sd <= 0.0f32 {
+                interior_cells += 1u64
+                max_inward = pe_math.f32_max(max_inward, -sd)
+            }
+            let h = field.heights[field.index(ix, iz)]
+            if h > lake.water_y { max_rim_above = pe_math.f32_max(max_rim_above, h - lake.water_y) }
+        }
+    }
+
+    let nominal_shelf = pe_math.f32_max(1.5f32 * lake.depth / pe_math.f32_max(tan_shore, 0.05f32), 0.5f32)
+    let shelf_width = if max_inward > 1.0e-3f32 {
+        pe_math.f32_min(nominal_shelf, pe_math.f32_max(max_inward * 0.75f32, max_step * 0.5f32))
+    } else { nominal_shelf }
+
+    let wet_reach = pe_math.f32_max(pe_math.f32_clamp(lake.depth / pe_math.f32_max(tan_shore, 0.1f32), 3.0f32, 16.0f32), 2.0f32 * max_step)
+    let shore_reach = pe_math.f32_clamp(max_rim_above / pe_math.f32_max(tan_shore, 0.1f32), wet_reach, 48.0f32)
+    let outer_reach = pe_math.f32_max(shore_reach, wet_reach)
+
+    let (ix0, ix1, iz0, iz1) = aabb_to_grid_range(field, lo, hi, outer_reach + 2.0f32 * max_step)
+    let mat_feather = pe_math.f32_max(wet_reach * 0.4f32, max_step)
+
+    for iz in iz0..(iz1 + 1u64) {
+        for ix in ix0..(ix1 + 1u64) {
+            let p = field.cell_world_xz(ix, iz)
+            let sd = region_signed_distance(shape, p[0u64], p[1u64])
+            if sd > outer_reach { continue }
+            let idx = field.index(ix, iz)
+            let old_h = field.heights[idx]
+            let new_h_raw = if sd <= 0.0f32 {
+                let t = smoothstep_f32(0.0f32, shelf_width, -sd)
+                let target_basin = pe_math.f32_max(lake.water_y - lake.depth * t, bed_floor_y)
+                pe_math.f32_min(old_h, target_basin)
+            } else {
+                let carved = pe_math.f32_min(old_h, lake.water_y + sd * tan_shore)
+                let release = smoothstep_f32(outer_reach * 0.8f32, outer_reach, sd)
+                carved + (old_h - carved) * release
+            }
+            field.heights[idx] = pe_math.f32_clamp(new_h_raw, bounds.min_y, bounds.max_y)
+            if sd <= 0.0f32 {
+                field.wetness[idx] = 1.0f32
+            } else if sd < wet_reach {
+                let wet = 1.0f32 - smoothstep_f32(0.0f32, wet_reach, sd)
+                field.wetness[idx] = pe_math.f32_max(field.wetness[idx], wet)
+            }
+            if bed_mat is .Some(m_idx) {
+                let alpha = if sd <= 0.0f32 { 1.0f32 } else if sd < mat_feather { 1.0f32 - smoothstep_f32(0.0f32, mat_feather, sd) } else { 0.0f32 }
+                if alpha > 1.0e-4f32 { stamp_material(mut field, mut state, idx, m_idx, alpha) }
+            }
+        }
+    }
+
+    field.recompute_derivatives()
+    let report = LakeReport {
+        id: lake.id.clone(), water_y: lake.water_y, depth: lake.depth,
+        area_m2: interior_cells.to_f32() * cell_area, center,
+    }
+    state.report.lakes.push(report.clone_rep())
+    move report
+}
+
+/// Dispatch `Pad`, `Road`, `River`, and `Lake` modifiers against `field`.
+pub fn apply_constraint_modifier(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    modifier: TerrainModifier,
+    mut state: ConstraintState,
+) -> bool fails { TerrainError } {
+    match modifier {
+        .Pad { m } => { let _ = apply_pad(mut field, spec, m, mut state)?; true }
+        .Road { m } => { let _ = apply_road(mut field, spec, m, mut state)?; true }
+        .River { m } => { let _ = apply_river(mut field, spec, m, mut state)?; true }
+        .Lake { m } => { let _ = apply_lake(mut field, spec, m, mut state)?; true }
+        _ => false
+    }
+}

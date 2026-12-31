@@ -1,0 +1,407 @@
+/// The snapshot of the cinema state, and its simulation plugin.
+namespace pe_cinema
+
+// ============================================================================
+// Canonical Binary `PECN` v1 `PluginState` Snapshot / Restore / Digest
+// ============================================================================
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+    out.push(((v >> 32u64) & 0xffu64).to_u8())
+    out.push(((v >> 40u64) & 0xffu64).to_u8())
+    out.push(((v >> 48u64) & 0xffu64).to_u8())
+    out.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+priv fn push_f64_le(mut out: Vec<u8>, v: f64) {
+    push_u64_le(mut out, std.f64.to_bits(v))
+}
+
+priv fn push_str_bin(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    push_u32_le(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv fn take_u8(bs: [u8], mut off: u64) -> u8 fails { pe_plugin.PluginError } {
+    if off >= bs.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECN u8" } }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+priv fn take_u32(bs: [u8], mut off: u64) -> u32 fails { pe_plugin.PluginError } {
+    if off + 4u64 > bs.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECN u32" } }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn take_u64(bs: [u8], mut off: u64) -> u64 fails { pe_plugin.PluginError } {
+    let lo = take_u32(bs, mut off)?.to_u64()
+    let hi = take_u32(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn take_f64(bs: [u8], mut off: u64) -> f64 fails { pe_plugin.PluginError } {
+    std.f64.from_bits(take_u64(bs, mut off)?)
+}
+
+priv fn take_str_bin(bs: [u8], mut off: u64) -> str fails { pe_plugin.PluginError } {
+    let len = take_u32(bs, mut off)?.to_u64()
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    if len > 16_777_216u64 || len > rem { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECN str" } }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+priv fn match_w15c_magic(bytes: [u8], off: u64) -> bool {
+    bytes.len() >= off + 4u64
+        && bytes[off] == W15C_TRAILER_MAGIC[0u64]
+        && bytes[off + 1u64] == W15C_TRAILER_MAGIC[1u64]
+        && bytes[off + 2u64] == W15C_TRAILER_MAGIC[2u64]
+        && bytes[off + 3u64] == W15C_TRAILER_MAGIC[3u64]
+}
+
+priv fn push_w15_trailer(
+    mut out: Vec<u8>,
+    cameras: Option<std.Cow<GameplayCameraStack>>,
+    mixer: Option<std.Cow<AnimMixerEvaluator>>,
+    recorder: Option<std.Cow<TakeRecorder>>,
+    vp: Option<std.Cow<VirtualProductionSession>>,
+) {
+    let flags: u8 = 0u8
+    if cameras is .Some(_) { flags = flags | W15C_FLAG_CAMERAS }
+    if mixer is .Some(_) { flags = flags | W15C_FLAG_ANIM_MIXER }
+    if recorder is .Some(_) { flags = flags | W15C_FLAG_TAKE_RECORDER }
+    if vp is .Some(_) { flags = flags | W15C_FLAG_VP }
+    if flags == 0u8 { return }
+    for i in 0u64..4u64 { out.push(W15C_TRAILER_MAGIC[i]) }
+    push_u32_le(mut out, W15C_TRAILER_VERSION)
+    out.push(flags)
+    if cameras is .Some(gc) {
+        gc.view().encode_snapshot(mut out)
+    }
+    if mixer is .Some(am) {
+        am.view().encode_snapshot(mut out)
+    }
+    if recorder is .Some(tr) {
+        tr.view().encode_snapshot(mut out)
+    }
+    if vp is .Some(vp_c) {
+        vp_c.view().encode_snapshot(mut out)
+    }
+}
+
+priv fn take_w15_trailer(
+    bytes: [u8],
+    mut off: u64,
+) -> (
+    Option<std.Cow<GameplayCameraStack>>,
+    Option<std.Cow<AnimMixerEvaluator>>,
+    Option<std.Cow<TakeRecorder>>,
+    Option<std.Cow<VirtualProductionSession>>,
+) fails { pe_plugin.PluginError } {
+    let ver = take_u32(bytes, mut off)?
+    if ver != W15C_TRAILER_VERSION {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported W15C trailer version" }
+    }
+    let flags = take_u8(bytes, mut off)?
+    if flags == 0u8 || (flags & 0xF0u8) != 0u8 {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "invalid W15C trailer flags" }
+    }
+    let cam_opt: Option<std.Cow<GameplayCameraStack>> = if (flags & W15C_FLAG_CAMERAS) != 0u8 {
+        let cam = GameplayCameraStack.decode_snapshot(bytes, mut off) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        .Some(std.Cow.new(move cam))
+    } else {
+        .None
+    }
+    let mix_opt: Option<std.Cow<AnimMixerEvaluator>> = if (flags & W15C_FLAG_ANIM_MIXER) != 0u8 {
+        let mix = AnimMixerEvaluator.decode_snapshot(bytes, mut off) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        .Some(std.Cow.new(move mix))
+    } else {
+        .None
+    }
+    let rec_opt: Option<std.Cow<TakeRecorder>> = if (flags & W15C_FLAG_TAKE_RECORDER) != 0u8 {
+        let rec = TakeRecorder.decode_snapshot(bytes, mut off) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        .Some(std.Cow.new(move rec))
+    } else {
+        .None
+    }
+    let vp_opt: Option<std.Cow<VirtualProductionSession>> = if (flags & W15C_FLAG_VP) != 0u8 {
+        let vp_s = VirtualProductionSession.decode_snapshot(bytes, mut off) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        .Some(std.Cow.new(move vp_s))
+    } else {
+        .None
+    }
+    (move cam_opt, move mix_opt, move rec_opt, move vp_opt)
+}
+
+impl pe_plugin.PluginState for CinemaSimState {
+    fn snapshot(s: CinemaSimState) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(256u64)
+        for i in 0u64..4u64 { out.push(PECN_MAGIC[i]) }
+        push_u32_le(mut out, PECN_VERSION)
+        out.push(if s.active { 1u8 } else { 0u8 })
+        out.push(if s.config.enabled { 1u8 } else { 0u8 })
+        out.push(if s.config.looping { 1u8 } else { 0u8 })
+        out.push(if s.playing { 1u8 } else { 0u8 })
+        push_u32_le(mut out, s.config.width)
+        push_u32_le(mut out, s.config.height)
+        push_u32_le(mut out, s.seed)
+        push_u32_le(mut out, s.tick)
+        push_f64_le(mut out, s.playhead_frame)
+        push_u64_le(mut out, s.last_fired_frame.to_u64())
+        for i in 0u64..3u64 { push_f64_le(mut out, s.frame_origin[i]) }
+        // Last evaluated camera pose
+        out.push(if s.last_pose.ok { 1u8 } else { 0u8 })
+        push_u32_le(mut out, s.last_pose.frame)
+        push_u32_le(mut out, s.last_pose.tick)
+        push_f64_le(mut out, s.last_pose.eye.x)
+        push_f64_le(mut out, s.last_pose.eye.y)
+        push_f64_le(mut out, s.last_pose.eye.z)
+        push_f64_le(mut out, s.last_pose.target.x)
+        push_f64_le(mut out, s.last_pose.target.y)
+        push_f64_le(mut out, s.last_pose.target.z)
+        push_f64_le(mut out, s.last_pose.fov)
+        push_f64_le(mut out, s.last_pose.focal)
+        push_f64_le(mut out, s.last_pose.focus)
+        push_f64_le(mut out, s.last_pose.aperture)
+        push_f64_le(mut out, s.last_pose.shutter)
+        push_f64_le(mut out, s.last_pose.roll)
+        push_f64_le(mut out, s.last_pose.exposure)
+        // Compiler-derived `@state` anchor 32-byte BLAKE3 hash
+        let anchor_hash = std.State.state_hash(s.anchor)
+        for i in 0u64..32u64 { out.push(anchor_hash[i]) }
+        // Sequence JSON (canonical)
+        if s.sequence is .Some(seq) {
+            out.push(1u8)
+            push_str_bin(mut out, jencode_canonical(seq.to_json()))
+        } else {
+            out.push(0u8)
+        }
+        // Fired events
+        push_u32_le(mut out, s.fired_events.len().to_u32())
+        for i in 0u64..s.fired_events.len() {
+            push_str_bin(mut out, s.fired_events[i].kind)
+            push_u32_le(mut out, s.fired_events[i].frame)
+            push_str_bin(mut out, s.fired_events[i].label)
+        }
+        // Opt-in W15C trailer omitted completely when all independent CoWs are `.None`
+        // so baseline `PECN` v1 snapshots remain 100% byte-identical!
+        if s.has_w15_runtime() || s.has_vp() {
+            push_w15_trailer(mut out, s.gameplay_cameras, s.anim_mixer, s.take_recorder, s.vp)
+        }
+        out
+    }
+
+    fn restore(mut s: CinemaSimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let off: u64 = 0u64
+        if bytes.len() < 12u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "PECN buffer too short" }
+        }
+        for i in 0u64..4u64 {
+            if bytes[i] != PECN_MAGIC[i] {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "invalid PECN magic" }
+            }
+        }
+        off = 4u64
+        let ver = take_u32(bytes, mut off)?
+        if ver != PECN_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported PECN version" }
+        }
+        let active = take_u8(bytes, mut off)? != 0u8
+        let enabled = take_u8(bytes, mut off)? != 0u8
+        let looping = take_u8(bytes, mut off)? != 0u8
+        let playing = take_u8(bytes, mut off)? != 0u8
+        let width = take_u32(bytes, mut off)?
+        let height = take_u32(bytes, mut off)?
+        let seed = take_u32(bytes, mut off)?
+        let tick = take_u32(bytes, mut off)?
+        let playhead = take_f64(bytes, mut off)?
+        let last_fired = take_u64(bytes, mut off)?.to_i64()
+        let fo0 = take_f64(bytes, mut off)?
+        let fo1 = take_f64(bytes, mut off)?
+        let fo2 = take_f64(bytes, mut off)?
+        let pose_ok = take_u8(bytes, mut off)? != 0u8
+        let pose_frame = take_u32(bytes, mut off)?
+        let pose_tick = take_u32(bytes, mut off)?
+        let ex = take_f64(bytes, mut off)?; let ey = take_f64(bytes, mut off)?; let ez = take_f64(bytes, mut off)?
+        let tx = take_f64(bytes, mut off)?; let ty = take_f64(bytes, mut off)?; let tz = take_f64(bytes, mut off)?
+        let fov = take_f64(bytes, mut off)?
+        let focal = take_f64(bytes, mut off)?
+        let focus = take_f64(bytes, mut off)?
+        let aperture = take_f64(bytes, mut off)?
+        let shutter = take_f64(bytes, mut off)?
+        let roll = take_f64(bytes, mut off)?
+        let exposure = take_f64(bytes, mut off)?
+        for _ in 0u64..32u64 { let _ = take_u8(bytes, mut off)? }
+        let has_seq = take_u8(bytes, mut off)? != 0u8
+        let seq_opt: Option<Sequence> = if has_seq {
+            let seq_text = take_str_bin(bytes, mut off)?
+            let parsed = parse_json_str(seq_text) catch {
+                CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+            }
+            let seq = Sequence.from_json(parsed) catch {
+                CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+            }
+            .Some(move seq)
+        } else { .None }
+        let ev_count = take_u32(bytes, mut off)?.to_u64()
+        let ev_rem = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+        if ev_count > 1_000_000u64 || ev_count > ev_rem / 12u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "PECN fired_events count exceeds remaining bytes" }
+        }
+        let events = Vec.with_capacity<FiredCueEvent>(ev_count)
+        for _ in 0u64..ev_count {
+            let k = take_str_bin(bytes, mut off)?
+            let fr = take_u32(bytes, mut off)?
+            let lb = take_str_bin(bytes, mut off)?
+            events.push(FiredCueEvent { kind: k, frame: fr, label: lb })
+        }
+        let cam_opt: Option<std.Cow<GameplayCameraStack>> = .None
+        let mix_opt: Option<std.Cow<AnimMixerEvaluator>> = .None
+        let rec_opt: Option<std.Cow<TakeRecorder>> = .None
+        let vp_opt: Option<std.Cow<VirtualProductionSession>> = .None
+        if off < bytes.len() && match_w15c_magic(bytes, off) {
+            off += 4u64
+            let (c_dec, m_dec, r_dec, vp_dec) = take_w15_trailer(bytes, mut off)?
+            cam_opt = move c_dec
+            mix_opt = move m_dec
+            rec_opt = move r_dec
+            vp_opt = move vp_dec
+        }
+        if off != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PECN snapshot" }
+        }
+        s.active = active
+        s.config = CinemaConfig { enabled, looping, width, height }
+        s.seed = seed
+        s.tick = tick
+        s.playing = playing
+        s.playhead_frame = playhead
+        s.last_fired_frame = last_fired
+        s.frame_origin = [fo0, fo1, fo2]
+        s.last_pose = FramePoseSummary {
+            frame: pose_frame, tick: pose_tick, ok: pose_ok,
+            eye: pe_math.DVec3 { x: ex, y: ey, z: ez }
+            target: pe_math.DVec3 { x: tx, y: ty, z: tz }
+            fov, focal, focus, aperture, shutter, roll, exposure
+        }
+        s.sequence = move seq_opt
+        s.fired_events = move events
+        s.gameplay_cameras = move cam_opt
+        s.anim_mixer = move mix_opt
+        s.take_recorder = move rec_opt
+        s.vp = move vp_opt
+        s.live_camera_input = .None
+        s.camera_follow_entity = .None
+        s.last_anim_pose = .None
+        s.anim_mixer_actor_id = .None
+        s.sync_anchor()
+    }
+}
+
+/// Zero-sized `pe_plugin.SimPlugin` descriptor for deterministic live cinema sequencing.
+@derive(Copy, Eq, Show)
+pub struct CinemaSimPlugin {}
+
+impl pe_plugin.SimPlugin<CinemaSimState> for CinemaSimPlugin {
+    fn id(_p: CinemaSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("cinema")
+    }
+
+    fn init(_p: CinemaSimPlugin, seed: u32, config_json: str) -> CinemaSimState fails { pe_plugin.PluginError } {
+        let state = CinemaSimState.dormant(seed)
+        let trimmed = config_json.trim()
+        if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
+            return state
+        }
+        let val = parse_json_str(trimmed) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let enabled = jread_bool(val, "enabled", false, "cinema.config") catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let looping = jread_bool(val, "looping", false, "cinema.config") catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let width = jread_u32(val, "width", 1280u32, "cinema.config") catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let height = jread_u32(val, "height", 720u32, "cinema.config") catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        state.config = CinemaConfig { enabled, looping, width, height }
+        if jget(val, "sequence") is .Some(sv) {
+            if !sv.is_null() {
+                let seq = Sequence.from_json(sv) catch {
+                    CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                state.load_sequence(move seq, enabled) catch {
+                    CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+            }
+        }
+        state
+    }
+
+    fn post_physics(_p: CinemaSimPlugin, mut state: CinemaSimState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if !state.active && !state.has_w15_runtime() && !state.has_vp() { return }
+        if state.active {
+            state.step(ctx.tick, ctx.dt) catch {
+                CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        if state.has_w15_live_work() || state.has_vp_live_work() {
+            state.step_w15_tick(ctx.tick, ctx.dt)
+        }
+    }
+
+    fn carry(_p: CinemaSimPlugin, prev: CinemaSimState, mut next: CinemaSimState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        next.config = prev.config
+        next.active = prev.active
+        next.playing = prev.playing
+        next.playhead_frame = prev.playhead_frame
+        next.last_fired_frame = prev.last_fired_frame
+        if prev.sequence is .Some(seq) {
+            next.sequence = .Some(seq.clone_seq())
+        }
+        next.gameplay_cameras = match prev.gameplay_cameras {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+        next.anim_mixer = match prev.anim_mixer {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+        next.take_recorder = match prev.take_recorder {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+        next.vp = match prev.vp {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+        next.sync_anchor()
+    }
+
+    fn shift_frame(_p: CinemaSimPlugin, mut state: CinemaSimState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift_origin(delta)
+    }
+}

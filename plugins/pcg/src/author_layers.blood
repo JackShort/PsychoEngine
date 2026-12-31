@@ -1,0 +1,355 @@
+/// Edits the layer stack of a terrain and rebuilds what lies on it.
+namespace pe_pcg
+
+// ============================================================================
+// Incremental Terrain Layer Stack Authoring (`layers.rs`)
+// ============================================================================
+
+pub fn layers_stack(p: PcgProject) -> TerrainStack fails { PcgError } {
+    if p.recipes.get_view(TERRAIN_LAYER_KEY) is .Some(src) {
+        if jget_str(src, "kind") != .Some("terrainStack") || jget_u64(src, "version") != .Some(1u64) {
+            fail pcg_err("Terrain recipe key is already in use")
+        }
+        let .Some(sv) = jget(src, "stack") else { return TerrainStack.default() }
+        return TerrainStack.from_json(sv)?
+    }
+    TerrainStack.default()
+}
+
+priv fn layers_save(mut p: PcgProject, stack: TerrainStack) {
+    if stack.layers.is_empty() && stack.orphans.is_empty() {
+        let _ = p.recipes.remove(TERRAIN_LAYER_KEY)
+    } else {
+        let o = JObj.new()
+        o.put("kind", jstr("terrainStack"))
+        o.put("version", ju64(1u64))
+        o.put("stack", stack.to_json())
+        let _ = p.recipes.insert(TERRAIN_LAYER_KEY.clone(), o.build())
+    }
+}
+
+priv struct OrderedOutput {
+    pub stage: u32
+    pub id: str
+    pub bounds: [f32; 4]
+}
+
+priv fn layers_outputs(p: PcgProject) -> Vec<OrderedOutput> {
+    let owners_stage = pe_codec.SortedMap.new<u32>()
+    let owners_bounds = pe_codec.SortedMap.new<[f32; 4]>()
+    let ordered = Vec.new<OrderedOutput>()
+    let rkeys = p.recipes.keys_cloned()
+    for i in 0u64..rkeys.len() {
+        let k = rkeys[i]
+        let .Some(name) = strip_recipe_prefix(k) else { continue }
+        let .Some(src) = p.recipes.get_view(k) else { continue }
+        let kind = jget_str(src, "kind") ?? ""
+        if kind == "geometry" {
+            let b = j_as_vec4_f32(jget(src, "bounds") ?? jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32])) ?? [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let _ = owners_stage.insert(name.clone(), 0u32)
+            let _ = owners_bounds.insert(name.clone(), b)
+            ordered.push(OrderedOutput { stage: 0u32, id: name.clone(), bounds: b })
+        } else if kind == "instances" {
+            let b = j_as_vec4_f32(jget(src, "bounds") ?? jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32])) ?? [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let origs = originals_map(src)
+            let ok = origs.keys_cloned()
+            for j in 0u64..ok.len() {
+                let _ = owners_stage.insert(ok[j].clone(), 2u32)
+                let _ = owners_bounds.insert(ok[j].clone(), b)
+            }
+            ordered.push(OrderedOutput { stage: 2u32, id: name.clone(), bounds: b })
+        }
+    }
+    for i in 0u64..rkeys.len() {
+        let k = rkeys[i]
+        let .Some(name) = strip_recipe_prefix(k) else { continue }
+        let .Some(src) = p.recipes.get_view(k) else { continue }
+        if jget_str(src, "kind") != .Some("collision") { continue }
+        let b = j_as_vec4_f32(jget(src, "bounds") ?? jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32])) ?? [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let stage = 1u32
+        if jget(src, "spec") is .Some(sp) && jget_str(sp, "entity") is .Some(eid) {
+            if owners_stage.get_cloned(eid) is .Some(rank) && owners_bounds.get_cloned(eid) is .Some(pb) {
+                stage = rank + 1u32
+                b = [
+                    pe_math.f32_min(b[0u64], pb[0u64]), pe_math.f32_min(b[1u64], pb[1u64]),
+                    pe_math.f32_max(b[2u64], pb[2u64]), pe_math.f32_max(b[3u64], pb[3u64]),
+                ]
+            }
+        }
+        ordered.push(OrderedOutput { stage, id: name.clone(), bounds: b })
+    }
+    // Stable sort by stage
+    let n = ordered.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && ordered[j - 1u64].stage > ordered[j].stage {
+            ordered.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    ordered
+}
+
+pub fn layers_inspect(p: PcgProject, revision: str, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let stack = layers_stack(p)?
+    let outs = layers_outputs(p)
+    let filter_id = jget_str(args, "id")
+    let show_src = jget_flag(args, "source")
+    let rows = Vec.new<std.json.Value>()
+    let missing = Vec.new<std.json.Value>()
+
+    for index in 0u64..stack.layers.len() {
+        let l = stack.layers[index]
+        let s = l.spec
+        if filter_id is .Some(fid) && fid != s.id { continue }
+        let affected = Changes.default()
+        affected.add(l.bounds)
+        let binds = Vec.new<str>()
+        for oi in 0u64..outs.len() {
+            if affected.affects(outs[oi].bounds) { binds.push(outs[oi].id.clone()) }
+        }
+        let prior = Vec.new<str>()
+        for pi in 0u64..index {
+            if stack.layers[pi].active && affected.affects(stack.layers[pi].bounds) {
+                prior.push(stack.layers[pi].spec.id.clone())
+            }
+        }
+        let deps = Vec.new<str>()
+        for di in (index + 1u64)..stack.layers.len() {
+            let dl = stack.layers[di]
+            for k in 0u64..dl.spec.depends_on.len() {
+                if dl.spec.depends_on[k] == s.id { deps.push(dl.spec.id.clone()); break }
+            }
+        }
+        for bi in 0u64..l.blocked_by.len() {
+            let d = l.blocked_by[bi]
+            let exists = false
+            for k in 0u64..stack.layers.len() { if stack.layers[k].spec.id == d { exists = true; break } }
+            if !exists {
+                let mo = JObj.new()
+                mo.put("layer", jstr(s.id))
+                mo.put("dependency", jstr(d))
+                missing.push(mo.build())
+            }
+        }
+        let ro = JObj.new()
+        ro.put("id", jstr(s.id))
+        ro.put("index", ju64(index))
+        ro.put("enabled", jbool(s.enabled))
+        ro.put("active", jbool(l.active))
+        ro.put("blockedBy", jstr_list(l.blocked_by.view_of()))
+        ro.put("bounds", jvec4(l.bounds))
+        ro.put("cost", l.cost.to_json())
+        ro.put("overridden", jbool(s.manual is .Some(_)))
+        ro.put("dependsOn", jstr_list(s.depends_on.view_of()))
+        ro.put("overlappingInputs", jstr_list(prior.view_of()))
+        ro.put("dependents", jstr_list(deps.view_of()))
+        ro.put("outputs", jstr_list(binds.view_of()))
+        ro.put("inputDigest", jstr(jfingerprint(s.effective_clone().to_json())))
+        if show_src {
+            ro.put("input", s.input.to_json())
+            if s.manual is .Some(mv) { ro.put("manual", mv.to_json()) }
+        }
+        rows.push(ro.build())
+    }
+    let total = rows.len()
+    let orphs = stack.orphans.keys_cloned()
+    let o = JObj.new()
+    o.put("revision", jstr(revision))
+    o.put("rows", jlist(move rows))
+    o.put("total", ju64(total))
+    o.put("truncated", jbool(false))
+    o.put("orphans", jstr_list(orphs.view_of()))
+    o.put("missingDependencies", jlist(move missing))
+    o.build()
+}
+
+priv fn layers_rebuild(mut p: PcgProject, changes: Changes) -> std.json.Value fails { PcgError } {
+    let rebuilt = Vec.new<std.json.Value>()
+    let retained: u64 = 0u64
+    let outs = layers_outputs(p)
+    for i in 0u64..outs.len() {
+        let out_item = outs[i]
+        if !changes.affects(out_item.bounds) {
+            retained += 1u64
+            continue
+        }
+        let kind = match p.recipes.get_view(recipe_key(out_item.id)) {
+            .Some(rv) => jget_str(rv, "kind") ?? "geometry"
+            .None => "geometry"
+        }
+        let req = JObj.new()
+        req.put("id", jstr(out_item.id))
+        let req_v = req.build()
+        let data = if kind == "instances" {
+            instances_generate(mut p, req_v)?
+        } else if kind == "collision" {
+            collision_refresh(mut p, out_item.id)?
+        } else {
+            recipes_generate(mut p, req_v)?
+        }
+        let ro = JObj.new()
+        ro.put("id", jstr(out_item.id))
+        ro.put("changed", jget(data, "changed") ?? jbool(false))
+        ro.put("overrides", jget(data, "overrides") ?? jlist(Vec.new<std.json.Value>()))
+        ro.put("suppressed", jget(data, "suppressed") ?? jbool(false))
+        ro.put("bounds", jget(data, "bounds") ?? jvec4(out_item.bounds))
+        rebuilt.push(ro.build())
+    }
+    let n = rebuilt.len()
+    let trunc = n > 4096u64
+    if trunc { rebuilt.truncate(4096u64) }
+    let o = JObj.new()
+    o.put("outputs", jlist(move rebuilt))
+    o.put("affectedOutputs", ju64(n))
+    o.put("retainedOutputs", ju64(retained))
+    o.put("truncated", jbool(trunc))
+    o.put("changes", changes.to_json())
+    o.build()
+}
+
+pub fn layers_edit(mut p: PcgProject, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let in_o = JObj.new()
+    let keys: [str; 6] = ["id", "action", "input", "enabled", "index", "dependsOn"]
+    for i in 0u64..6u64 {
+        if jget(args, keys[i]) is .Some(v) { in_o.put(keys[i], move v) }
+    }
+    let edit = LayerEdit.from_json(in_o.build())?
+    let stack = layers_stack(p)?
+    let (next, t, changes) = stack.apply(p.terrain, move edit)?
+    p.terrain = move t
+    layers_save(mut p, next)
+    let rep = layers_rebuild(mut p, changes)?
+    let blocked = Vec.new<std.json.Value>()
+    for i in 0u64..next.layers.len() {
+        let l = next.layers[i]
+        if !l.blocked_by.is_empty() {
+            let bo = JObj.new()
+            bo.put("id", jstr(l.spec.id))
+            bo.put("blockedBy", jstr_list(l.blocked_by.view_of()))
+            blocked.push(bo.build())
+        }
+    }
+    let orphs = next.orphans.keys_cloned()
+    let o = JObj.new()
+    match rep {
+        .Object { keys: rk, values: rv } => {
+            let m = min_u64(rk.len(), rv.len())
+            for i in 0u64..m { o.put(rk[i], jclone(rv[i])) }
+        }
+        _ => {}
+    }
+    o.put("id", jget(args, "id") ?? jnull())
+    o.put("orphans", jstr_list(orphs.view_of()))
+    o.put("blocked", jlist(move blocked))
+    o.build()
+}
+
+pub fn str_starts_with(s: str, prefix: str) -> bool {
+    s.len() >= prefix.len() && s[0u64..prefix.len()] == prefix
+}
+
+pub fn terrain_before(p: PcgProject, op: str, args: std.json.Value) -> Option<std.json.Value> {
+    let field = jget_str(args, "field") ?? ""
+    let affects = str_starts_with(op, "terrain.")
+        || ((str_starts_with(op, "water.") || str_starts_with(op, "ocean.")) && jget_str(args, "level") is .None)
+        || (op == "game.set"
+            && (field == "terrain" || str_starts_with(field, "terrain.")
+                || field == "environment.waterY" || field == "environment"
+                || field == "pluginConfigs" || str_starts_with(field, "pluginConfigs.ocean")))
+    if !affects { return .None }
+    let has_dep = false
+    let rkeys = p.recipes.keys_cloned()
+    for i in 0u64..rkeys.len() {
+        if rkeys[i] == TERRAIN_LAYER_KEY || str_starts_with(rkeys[i], RECIPE_PREFIX) {
+            has_dep = true; break
+        }
+    }
+    if has_dep { .Some(p.terrain.to_json()) } else { .None }
+}
+
+pub fn terrain_after(mut p: PcgProject, op: str, args: std.json.Value, old_val: std.json.Value) -> std.json.Value fails { PcgError } {
+    let old = Terrain.from_json(old_val)?
+    p.terrain.validate()?
+    let stack = layers_stack(p)?
+    let field = jget_str(args, "field") ?? ""
+    let changes = Changes.between(old, p.terrain)
+    if field == "environment" || field == "environment.waterY" || field == "pluginConfigs"
+        || str_starts_with(field, "pluginConfigs.ocean")
+        || str_starts_with(op, "water.") || str_starts_with(op, "ocean.")
+    {
+        changes.all = true
+    }
+    if !stack.layers.is_empty() && (op == "terrain.configure" || op == "game.set" || str_starts_with(op, "water.") || str_starts_with(op, "ocean.")) {
+        if op == "terrain.configure" || field == "terrain" {
+            let (next, terrain, computed) = stack.rebase(p.terrain)?
+            changes = Changes.between(old, terrain)
+            changes.recomputed = move computed.recomputed
+            p.terrain = move terrain
+            layers_save(mut p, next)
+        } else if str_starts_with(field, "terrain.brushes") || str_starts_with(field, "terrain.paths") {
+            let work = old.clone_terrain()
+            let updated = stack.clone_stack()
+            let bi: u64 = 0u64
+            let pi: u64 = 0u64
+            for li in 0u64..stack.layers.len() {
+                let layer = stack.layers[li]
+                if !layer.active { continue }
+                let altered: Option<LayerInput> = match layer.spec.effective_clone() {
+                    .Brush { .. } => {
+                        let idx = bi; bi += 1u64
+                        if idx >= p.terrain.brushes.len() { fail pcg_err("Remove a named brush through geometry.layer") }
+                        let b = p.terrain.brushes[idx]
+                        let diff = idx >= work.brushes.len() || !(work.brushes[idx] == b)
+                        if str_starts_with(field, "terrain.brushes") && diff { .Some(.Brush { value: b }) } else { .None }
+                    }
+                    _ => {
+                        let idx = pi; pi += 1u64
+                        if idx >= p.terrain.paths.len() { fail pcg_err("Remove a named path through geometry.layer") }
+                        let pt = p.terrain.paths[idx]
+                        let diff = idx >= work.paths.len() || !(work.paths[idx] == pt)
+                        if str_starts_with(field, "terrain.paths") && diff { .Some(.Path { value: pt.clone_trail() }) } else { .None }
+                    }
+                }
+                if altered is .Some(val) {
+                    let act = LayerEdit {
+                        id: layer.spec.id.clone(), action: .Override, input: .Some(move val),
+                        enabled: .None, index: .None, depends_on: .None,
+                    }
+                    let (next, staged, res) = updated.apply(work, move act)?
+                    updated = move next
+                    work = move staged
+                    for ri in 0u64..res.recomputed.len() { changes.recomputed.push(res.recomputed[ri].clone()) }
+                    for ri in 0u64..res.regions.len() { changes.add(res.regions[ri]) }
+                }
+            }
+            if !changes.recomputed.is_empty() {
+                work.brushes.truncate(bi)
+                work.paths.truncate(pi)
+                for i in bi..p.terrain.brushes.len() { work.brushes.push(p.terrain.brushes[i]) }
+                for i in pi..p.terrain.paths.len() { work.paths.push(p.terrain.paths[i].clone_trail()) }
+                work.validate()?
+                p.terrain = move work
+                layers_save(mut p, updated)
+            }
+        } else if changes.all {
+            let (next, terrain, computed) = stack.rebase(p.terrain)?
+            changes.recomputed = move computed.recomputed
+            p.terrain = move terrain
+            layers_save(mut p, next)
+        }
+    }
+    let rep = layers_rebuild(mut p, changes)?
+    let o = JObj.new()
+    match rep {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n { o.put(keys[i], jclone(values[i])) }
+        }
+        _ => {}
+    }
+    o.put("op", jstr(op))
+    o.build()
+}

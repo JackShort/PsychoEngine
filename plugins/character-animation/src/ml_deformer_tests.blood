@@ -1,0 +1,118 @@
+/// Tests of the learned deformer.
+namespace pe_animation
+
+// ============================================================================
+// Verification Tests (`W13-8` Neural ML Deformer)
+// ============================================================================
+
+test "W13-8: Neural ML Deformer MLP -> PCA delta reconstruction, Int8 quantization, GPU payload, MLD1 & 1T==4T" {
+    // 1. Verify GPU @pod struct layouts strictly < 64 B
+    assert std.GpuLayout.gpu_size<MlDeformerGpuHeader>() == 48u64
+    assert std.GpuLayout.gpu_size<MlDeformerCoeffVec4Gpu>() == 16u64
+    assert std.GpuLayout.gpu_size<MlDeformerBasisDeltaGpu>() == 16u64
+    assert WGSL_ML_DEFORMER_RECONSTRUCT.contains("fn ml_deformer_reconstruct")
+
+    // 2. Build 1,024-vertex muscle+shoulder+cloth neural deformer
+    let asset = MlDeformerAsset.demo_muscle_cloth(1024u32)
+    assert (try asset.validate()).is_ok()
+
+    let rt = MlDeformerRuntime.new_for_asset(asset)
+
+    // Rest pose -> exact zero corrective deltas!
+    let rest_pose: [[f32; 4]; 2] = [IDENTITY, IDENTITY]
+    rt.evaluate_cpu(asset, rest_pose)
+    for k in 0u64..rt.pca_coeffs.len() { assert std.f32.abs(rt.pca_coeffs[k]) < 1.0e-6f32 }
+    for v in 0u64..rt.vertex_deltas.len() {
+        assert rt.vertex_deltas[v] == ZERO_V3
+    }
+
+    // Flex elbow 90 deg + elevate shoulder 45 deg -> strong nonlinear bicep bulge & shoulder volume lift!
+    let q_shoulder = axis_angle_quat([0.0f32, 0.0f32, 1.0f32], 0.785398f32)
+    let q_elbow = axis_angle_quat([1.0f32, 0.0f32, 0.0f32], 1.570796f32)
+    let flexed_pose: [[f32; 4]; 2] = [q_shoulder, q_elbow]
+    // Also test antipodal sign invariance (-q represents exact same rotation!)
+    let flexed_neg: [[f32; 4]; 2] = [[-q_shoulder[0u64], -q_shoulder[1u64], -q_shoulder[2u64], -q_shoulder[3u64]], q_elbow]
+
+    // Verify 0 heap allocs during `infer_pca_coeffs`
+    let alloc_b = std.perf.heap_allocs()
+    rt.infer_pca_coeffs(asset, flexed_pose)
+    let alloc_a = std.perf.heap_allocs()
+    assert alloc_a == alloc_b
+
+    rt.reconstruct_deltas_cpu(asset)
+    assert rt.pca_coeffs[0u64] > 0.5f32 // Bicep mode strongly activated
+    assert rt.pca_coeffs[1u64] > 0.3f32 // Shoulder mode strongly activated
+    // Mid-arm vertex 512 shows clear outward +Y bicep bulge!
+    let mid_delta = rt.vertex_deltas[512u64]
+    assert mid_delta[1u64] > 0.015f32 && mid_delta[1u64] <= asset.max_delta_m
+    assert std.f32.is_finite(mid_delta[0u64]) && std.f32.is_finite(mid_delta[1u64]) && std.f32.is_finite(mid_delta[2u64])
+
+    // Antipodal hemisphere sign invariance: -q produces BIT-EXACT identical PCA coeffs & deltas!
+    let rt_neg = MlDeformerRuntime.new_for_asset(asset)
+    rt_neg.evaluate_cpu(asset, flexed_neg)
+    assert rt.pca_coeffs == rt_neg.pca_coeffs
+    assert rt.vertex_deltas == rt_neg.vertex_deltas
+
+    // 3. Bit-exact `1T == 4T` SimPool parallel CPU reconstruction
+    let rt_1t = MlDeformerRuntime.new_for_asset(asset)
+    let rt_4t = MlDeformerRuntime.new_for_asset(asset)
+    let _ = std.sync.SimPool.with_threads<u32>(1u64, || -> u32 {
+        rt_1t.evaluate_cpu(asset, flexed_pose)
+        1u32
+    })
+    let _ = std.sync.SimPool.with_threads<u32>(4u64, || -> u32 {
+        rt_4t.evaluate_cpu(asset, flexed_pose)
+        4u32
+    })
+    assert rt_1t.pca_coeffs == rt_4t.pca_coeffs
+    assert rt_1t.vertex_deltas == rt_4t.vertex_deltas
+
+    // 4. Compact Int8 quantized MLP round-trip + accuracy check vs FP32!
+    let q_asset = asset.quantize_int8()
+    assert q_asset.is_quantized()
+    assert (try q_asset.validate()).is_ok()
+    let rt_q = MlDeformerRuntime.new_for_asset(q_asset)
+    rt_q.evaluate_cpu(q_asset, flexed_pose)
+    assert std.f32.abs(rt_q.vertex_deltas[512u64][1u64] - mid_delta[1u64]) < 0.002f32
+
+    // 5. GPU compute payload check (compact weights, aligned PCA basis, tiny per-frame coeffs upload!)
+    let gpu_fp32 = rt.build_gpu_payload(asset)
+    let gpu_i8 = rt_q.build_gpu_payload(q_asset)
+    assert gpu_i8.packed_weights.len() < gpu_fp32.packed_weights.len() // Int8 weights are compact!
+    assert gpu_fp32.packed_pca_basis.len() == (1024u64 * (1u64 + 4u64)) * 16u64
+    assert gpu_fp32.frame_pca_coeffs.len() == 16u64 // 4 PCA coeffs = single vec4f = 16 bytes/frame!
+
+    // 6. MLD1 binary serialization round-trip (both FP32 and Int8 quantized!)
+    let mld_bytes = asset.encode_mld1()
+    assert mld_bytes[0u64] == 77u8 && mld_bytes[1u64] == 76u8 && mld_bytes[2u64] == 68u8 && mld_bytes[3u64] == 49u8 // "MLD1"
+    let decoded = MlDeformerAsset.decode_mld1(mld_bytes.view_of()) catch { AnimError { .. } => { assert false; return } }
+    let rt_dec = MlDeformerRuntime.new_for_asset(decoded)
+    rt_dec.evaluate_cpu(decoded, flexed_pose)
+    assert rt_dec.pca_coeffs == rt.pca_coeffs
+    assert rt_dec.vertex_deltas == rt.vertex_deltas
+
+    let q_bytes = q_asset.encode_mld1()
+    assert q_bytes.len() < mld_bytes.len()
+    let q_dec = MlDeformerAsset.decode_mld1(q_bytes.view_of()) catch { AnimError { .. } => { assert false; return } }
+    let rt_qdec = MlDeformerRuntime.new_for_asset(q_dec)
+    rt_qdec.evaluate_cpu(q_dec, flexed_pose)
+    assert rt_qdec.vertex_deltas == rt_q.vertex_deltas
+
+    // 7. Apply ML Deformer deltas on top of Dual-Quaternion skinned vertices + test Quat4D feature mode
+    let skinned = Vec.filled<SkinVertexOut>(1024u64, SkinVertexOut { pos: [0.0f32, 1.0f32, 0.0f32], normal: UP })
+    let sk_sl = skinned.items.slice_mut(0u64, 1024u64)
+    rt.apply_to_skinned_vertices(mut sk_sl)
+    assert skinned[512u64].pos[1u64] > 1.015f32
+
+    // Verify Quat4D feature mode + ReLU/ELU/Tanh activations all execute deterministically with zero NaNs
+    let acts: [MlActivation; 3] = [.Relu, .Elu, .Tanh]
+    for ai in 0u64..3u64 {
+        let a_alt = MlDeformerAsset.demo_muscle_cloth(16u32)
+        a_alt.activation = acts[ai]
+        let rt_alt = MlDeformerRuntime.new_for_asset(a_alt)
+        rt_alt.evaluate_cpu(a_alt, flexed_pose)
+        assert std.f32.is_finite(rt_alt.vertex_deltas[8u64][1u64])
+    }
+    let bad_magic: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    assert (try MlDeformerAsset.decode_mld1(bad_magic)).is_err()
+}

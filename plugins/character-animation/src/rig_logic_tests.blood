@@ -1,0 +1,118 @@
+/// Tests of the facial rig.
+namespace pe_animation
+
+// ============================================================================
+// Verification Tests (`W13-8` RigLogic Facial Solver)
+// ============================================================================
+
+test "W13-8: RigLogic ARKit-52+ controls, PSD anti-intersection correctives, 9-DOF joints, morphs & wrinkles" {
+    let asset = RigLogicAsset.default_metahuman_arkit52()
+    assert (try asset.validate()).is_ok()
+    assert asset.gui_controls.len() == 56u64 // 52 ARKit + 4 bipolar/aux MetaHuman controls
+    assert asset.raw_names.len() == 53u64
+    assert asset.psd_rows.len() == 12u64
+    assert asset.joint_names.len() == 24u64
+    assert asset.morph_names.len() == 64u64
+
+    // Compact Copy struct size checks (< 104 B ratchet)
+    assert std.mem.size_of<RigLogicGuiToRawRule>() <= 32u64
+    assert std.mem.size_of<RigLogicPsdRow>() <= 32u64
+    assert std.mem.size_of<RigLogicJointDelta>() <= 16u64
+    assert std.mem.size_of<RigLogicMorphLink>() <= 16u64
+    assert std.mem.size_of<RigLogicWrinkleLink>() <= 16u64
+
+    let ev = RigLogicEvaluator.new_for_asset(asset)
+
+    // 1. Neutral pose yields zero morphs, zero wrinkles, and exact rest facial bones
+    ev.evaluate(asset, 0u8)
+    for m in 0u64..ev.morph_weights.len() { assert ev.morph_weights[m] == 0.0f32 }
+    for r in 0u64..4u64 { assert ev.wrinkle_weights[r] == 0.0f32 }
+    assert ev.joint_local_pos[1u64] == asset.joint_rest_pos[1u64]
+
+    // 2. Drive simultaneous jawOpen + mouthSmileLeft + cheekSquintLeft + browInnerUp + mouthPucker
+    assert ev.set_control_by_name(asset, "jawOpen", 0.8f32)
+    assert ev.set_control_by_name(asset, "mouthSmileLeft", 1.0f32)
+    assert ev.set_control_by_name(asset, "cheekSquintLeft", 0.75f32)
+    assert ev.set_control_by_name(asset, "browInnerUp", 0.9f32)
+    assert ev.set_control_by_name(asset, "mouthPucker", 0.6f32)
+    assert ev.set_control_by_name(asset, "eyeSquintLeft", 0.8f32)
+    // Bipolar control: jawSlideLR = -0.5 drives jawLeft = 0.5 without touching jawRight
+    assert ev.set_control_by_name(asset, "jawSlideLR", -0.5f32)
+
+    // Prove strictly ZERO heap allocations during steady-state `RigLogicEvaluator.evaluate`!
+    let alloc_before = std.perf.heap_allocs()
+    ev.evaluate(asset, 0u8)
+    let alloc_after = std.perf.heap_allocs()
+    assert alloc_after == alloc_before
+
+    // Check PSD 2-way jawOpen * mouthSmileLeft = 0.8 * 1.0 = 0.8 & anti-intersection raw smile suppression!
+    let psd0_expr = asset.raw_names.len() + 0u64
+    assert std.f32.abs(ev.expr_values[psd0_expr] - 0.8f32) < 1.0e-5f32
+    // Suppressed mouthSmileLeft = 1.0 - 0.8 * 0.35 = 0.72!
+    assert std.f32.abs(ev.expr_values[FACS_MOUTH_SMILE_LEFT] - 0.72f32) < 1.0e-5f32
+    // Check 3-way PSD laugh corrective: 0.8 * 1.0 * 0.75 = 0.60!
+    let psd4_expr = asset.raw_names.len() + 4u64
+    assert std.f32.abs(ev.expr_values[psd4_expr] - 0.60f32) < 1.0e-5f32
+    // Check bipolar jawSlideLR = -0.5 -> jawLeft = 0.5, jawRight = 0.0
+    assert std.f32.abs(ev.expr_values[FACS_JAW_LEFT] - 0.5f32) < 1.0e-5f32
+    assert ev.expr_values[FACS_JAW_RIGHT] == 0.0f32
+
+    // Check 9-DOF facial joint output on Jaw (joint 1): X rotation + Y drop + X slide!
+    let jaw_rx = ev.joint_deltas_9dof[1u64 * 9u64 + RIG_DOF_RX.to_u64()]
+    assert std.f32.abs(jaw_rx - 0.8f32 * 0.44f32) < 1.0e-5f32
+    assert ev.joint_local_pos[1u64][0u64] > asset.joint_rest_pos[1u64][0u64] + 0.004f32
+    assert ev.joint_local_pos[1u64][1u64] < asset.joint_rest_pos[1u64][1u64] - 0.005f32
+    // Unit quaternion output on Jaw
+    let qlen = sqrt_f32(len_sq4(ev.joint_local_rot[1u64]))
+    assert std.f32.abs(qlen - 1.0f32) < 1.0e-5f32
+
+    // Check morph weights: ARKit + PSD corrective morphs populated!
+    let .Some(m_corr_smile) = asset.find_morph("corr_jawOpen_mouthSmileLeft") else { assert false; return }
+    let .Some(m_corr_laugh) = asset.find_morph("corr_laughWrinkleLeft") else { assert false; return }
+    assert std.f32.abs(ev.morph_weights[m_corr_smile] - 0.8f32) < 1.0e-5f32
+    assert std.f32.abs(ev.morph_weights[m_corr_laugh] - 0.6f32) < 1.0e-5f32
+
+    // Check all 4 animated wrinkle-map region weights are strongly active & clamped in [0, 1]
+    for reg in 0u64..4u64 {
+        assert ev.wrinkle_weights[reg] > 0.25f32 && ev.wrinkle_weights[reg] <= 1.0f32
+    }
+
+    // 3. Apply directly to LBS skeleton Mat4s AND DualQuat skinning palette
+    let head_world = pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, 1.65f32, 0.0f32))
+    let skel_mats = Vec.filled<pe_math.Mat4>(24u64, pe_math.Mat4.identity())
+    ev.apply_to_skeleton_matrices(asset, head_world, mut skel_mats.items.slice_mut(0u64, 24u64))
+    let head_dq = DualQuat.from_rot_trans(IDENTITY, [0.0f32, 1.65f32, 0.0f32])
+    let dq_pal = Vec.filled<DualQuat>(24u64, DualQuat.identity())
+    ev.apply_to_dual_quats(asset, head_dq, mut dq_pal.items.slice_mut(0u64, 24u64))
+
+    let jaw_m_t = [skel_mats[1u64].w_axis.x, skel_mats[1u64].w_axis.y, skel_mats[1u64].w_axis.z]
+    let jaw_dq_t = dq_pal[1u64].translation()
+    assert std.f32.abs(jaw_m_t[0u64] - jaw_dq_t[0u64]) < 1.0e-5f32
+    assert std.f32.abs(jaw_m_t[1u64] - jaw_dq_t[1u64]) < 1.0e-5f32
+    assert std.f32.abs(jaw_m_t[2u64] - jaw_dq_t[2u64]) < 1.0e-5f32
+
+    // 4. RLG1 binary round-trip yields bit-exact identical evaluation!
+    let encoded = asset.encode_rlg1()
+    let decoded = RigLogicAsset.decode_rlg1(encoded.view_of()) catch { AnimError { .. } => { assert false; return } }
+    let ev2 = RigLogicEvaluator.new_for_asset(decoded)
+    for i in 0u64..ev.gui_controls.len() { ev2.gui_controls[i] = ev.gui_controls[i] }
+    ev2.evaluate(decoded, 0u8)
+    assert ev.morph_weights == ev2.morph_weights
+    assert ev.wrinkle_weights == ev2.wrinkle_weights
+    assert ev.joint_local_pos == ev2.joint_local_pos
+    assert ev.joint_local_rot == ev2.joint_local_rot
+
+    // 5. Bipolar eyeLookH/eyeLookV + LOD culling (LOD 3 culls fine LOD-1/2 PSD laugh correctives while keeping jaw/smile!)
+    ev2.reset_controls(decoded)
+    assert ev2.set_control_by_name(decoded, "eyeLookH", 0.8f32)
+    assert ev2.set_control_by_name(decoded, "eyeLookV", -0.6f32)
+    assert ev2.set_control_by_name(decoded, "jawOpen", 0.8f32)
+    assert ev2.set_control_by_name(decoded, "mouthSmileLeft", 1.0f32)
+    assert ev2.set_control_by_name(decoded, "cheekSquintLeft", 0.75f32)
+    ev2.evaluate(decoded, 3u8)
+    assert std.f32.abs(ev2.expr_values[FACS_EYE_LOOK_IN_LEFT] - 0.8f32) < 1.0e-5f32
+    assert std.f32.abs(ev2.expr_values[FACS_EYE_LOOK_OUT_RIGHT] - 0.8f32) < 1.0e-5f32
+    assert std.f32.abs(ev2.expr_values[FACS_EYE_LOOK_DOWN_LEFT] - 0.6f32) < 1.0e-5f32
+    assert ev2.morph_weights[m_corr_smile] > 0.75f32  // LOD 3 keeps primary jaw+smile corrective
+    assert ev2.morph_weights[m_corr_laugh] == 0.0f32  // LOD 3 culls fine LOD-2 3-way laugh corrective
+}

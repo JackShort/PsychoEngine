@@ -1,0 +1,475 @@
+/// Saves in the cloud, the resolution of their conflicts and their binary bundle.
+namespace pe_network
+
+// ============================================================================
+// 3. Cloud Saves with 3-Way Conflict Resolution & Hardened `CLSV` Binary Codec
+// ============================================================================
+
+pub const CLSV_MAGIC: [u8; 4]            = [67u8, 76u8, 83u8, 86u8] // "CLSV"
+pub const CLSV_VERSION: u8               = 1u8
+pub const CLSV_MAX_SLOTS: u64            = 1024u64
+pub const CLSV_MAX_ID_BYTES: u64         = 128u64
+pub const CLSV_MAX_PAYLOAD_BYTES: u64    = 4u64 * 1024u64 * 1024u64
+/// Minimum wire bytes for a single valid `CLSV` slot entry:
+/// 1 (slot_name varint) + 1 (min char) + 8 (rev) + 8 (base_rev) + 8 (ts) + 8 (progress)
+/// + 1 (device varint) + 1 (min char) + 1 (base_sha varint, 0 when root)
+/// + 1 (content_sha varint) + 64 (sha hex) + 1 (payload varint) = 103 B.
+pub const CLSV_MIN_SLOT_WIRE_BYTES: u64  = 103u64
+
+@deterministic
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConflictKind {
+    Clean
+    FastForward
+    Conflict
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConflictPolicy {
+    KeepLocal
+    KeepRemote
+    KeepNewest
+    KeepHigherProgress
+    CustomMerge
+}
+
+@derive(Eq)
+pub struct CloudSaveSlot {
+    pub slot_name: str
+    pub revision: u64
+    pub base_revision: u64
+    pub base_content_sha256: Option<str>
+    pub content_sha256: str
+    pub device_id: str
+    pub timestamp_ms: u64
+    pub progress_score: u64
+    pub payload: Vec<u8>
+}
+
+@deterministic
+pub fn CloudSaveSlot.new(
+    slot_name: str,
+    revision: u64,
+    base_revision: u64,
+    base_content_sha256: Option<str>,
+    device_id: str,
+    timestamp_ms: u64,
+    progress_score: u64,
+    move payload: Vec<u8>,
+) -> CloudSaveSlot fails { NetworkError } {
+    if slot_name.is_empty() || slot_name.len() > CLSV_MAX_ID_BYTES {
+        fail net_fault("invalid_slot", "slot_name must be 1..128 bytes")
+    }
+    if device_id.is_empty() || device_id.len() > CLSV_MAX_ID_BYTES {
+        fail net_fault("invalid_slot", "device_id must be 1..128 bytes")
+    }
+    if payload.len() > CLSV_MAX_PAYLOAD_BYTES {
+        fail net_fault("payload_too_large", "cloud save payload exceeds 4 MiB limit")
+    }
+    if base_revision > revision {
+        fail net_fault("invalid_revision", "base_revision cannot exceed revision")
+    }
+    let clean_base_sha: Option<str> = match base_content_sha256 {
+        .Some(bsha) => {
+            if !is_valid_sha256_hex(bsha) {
+                fail net_fault("invalid_slot", "base_content_sha256 must be 64 lowercase hex characters")
+            }
+            .Some(bsha.clone())
+        }
+        .None => .None
+    }
+    let sha = pe_codec.sha256(payload.view_of())
+    CloudSaveSlot {
+        slot_name: slot_name.clone()
+        revision
+        base_revision
+        base_content_sha256: move clean_base_sha
+        content_sha256: move sha
+        device_id: device_id.clone()
+        timestamp_ms
+        progress_score
+        payload: move payload
+    }
+}
+
+@deterministic
+pub fn CloudSaveSlot.duplicate(s: CloudSaveSlot) -> CloudSaveSlot {
+    let p = Vec.with_capacity<u8>(s.payload.len())
+    push_bytes(mut p, s.payload.view_of())
+    CloudSaveSlot {
+        slot_name: s.slot_name.clone()
+        revision: s.revision
+        base_revision: s.base_revision
+        base_content_sha256: match s.base_content_sha256 {
+            .Some(bsha) => .Some(bsha.clone())
+            .None => .None
+        }
+        content_sha256: s.content_sha256.clone()
+        device_id: s.device_id.clone()
+        timestamp_ms: s.timestamp_ms
+        progress_score: s.progress_score
+        payload: move p
+    }
+}
+
+@derive(Eq)
+pub struct CloudSyncOutcome {
+    pub kind: ConflictKind
+    pub resolved: CloudSaveSlot
+    pub policy_applied: Option<ConflictPolicy>
+}
+
+/// Deterministic 3-way conflict classifier comparing a local save slot and a remote save slot.
+/// Classifies `.FastForward` ONLY when content ancestry is cryptographically verified via
+/// `base_content_sha256 == other.content_sha256`; divergent offline forks ALWAYS classify `.Conflict`.
+@deterministic
+pub fn detect_cloud_conflict(local: view CloudSaveSlot, remote: view CloudSaveSlot) -> ConflictKind {
+    if local.content_sha256 == remote.content_sha256 {
+        return .Clean
+    }
+    if remote.base_revision >= local.revision && remote.revision > local.revision {
+        if remote.base_content_sha256 is .Some(r_base) {
+            if r_base == local.content_sha256 {
+                return .FastForward
+            }
+        }
+    }
+    if local.base_revision >= remote.revision && local.revision > remote.revision {
+        if local.base_content_sha256 is .Some(l_base) {
+            if l_base == remote.content_sha256 {
+                return .FastForward
+            }
+        }
+    }
+    .Conflict
+}
+
+/// Resolves a cloud save sync between `local` and `remote` using `policy` (and optional `custom_merge`
+/// closure for `.CustomMerge`). Returns the canonical resolved slot with updated revision & SHA-256.
+@deterministic
+pub fn resolve_cloud_sync(
+    local: view CloudSaveSlot,
+    remote: view CloudSaveSlot,
+    policy: ConflictPolicy,
+    merged_device_id: str,
+    now_ms: u64,
+    custom_merge: |view CloudSaveSlot, view CloudSaveSlot| -> Vec<u8> from {},
+) -> CloudSyncOutcome fails { NetworkError } {
+    if local.slot_name != remote.slot_name {
+        fail net_fault("slot_mismatch", "cannot sync cloud save slots with different names")
+    }
+    let kind = detect_cloud_conflict(local, remote)
+    match kind {
+        .Clean => {
+            // Identical content: adopt the higher revision metadata deterministically.
+            let win = if remote.revision > local.revision { remote } else { local }
+            return CloudSyncOutcome {
+                kind: .Clean
+                resolved: win.duplicate()
+                policy_applied: .None
+            }
+        }
+        .FastForward => {
+            let win = if remote.revision > local.revision { remote } else { local }
+            return CloudSyncOutcome {
+                kind: .FastForward
+                resolved: win.duplicate()
+                policy_applied: .None
+            }
+        }
+        .Conflict => {}
+    }
+
+    let next_base = u64_max(local.revision, remote.revision)
+    if next_base == 18446744073709551615u64 {
+        fail net_fault("revision_overflow", "cloud save revision overflow")
+    }
+    let next_rev = next_base + 1u64
+    let chosen_payload = Vec.new<u8>()
+    let chosen_progress: u64 = u64_max(local.progress_score, remote.progress_score)
+    let chosen_device = merged_device_id.clone()
+    let chosen_ts = u64_max(now_ms, u64_max(local.timestamp_ms, remote.timestamp_ms))
+
+    match policy {
+        .KeepLocal => {
+            push_bytes(mut chosen_payload, local.payload.view_of())
+            chosen_progress = local.progress_score
+            chosen_device = local.device_id.clone()
+        }
+        .KeepRemote => {
+            push_bytes(mut chosen_payload, remote.payload.view_of())
+            chosen_progress = remote.progress_score
+            chosen_device = remote.device_id.clone()
+        }
+        .KeepNewest => {
+            let pick_remote = if remote.timestamp_ms != local.timestamp_ms {
+                remote.timestamp_ms > local.timestamp_ms
+            } else if remote.revision != local.revision {
+                remote.revision > local.revision
+            } else {
+                pe_codec.cmp_str_bytes(remote.content_sha256, local.content_sha256) is .Greater
+            }
+            if pick_remote {
+                push_bytes(mut chosen_payload, remote.payload.view_of())
+                chosen_progress = remote.progress_score
+                chosen_device = remote.device_id.clone()
+            } else {
+                push_bytes(mut chosen_payload, local.payload.view_of())
+                chosen_progress = local.progress_score
+                chosen_device = local.device_id.clone()
+            }
+        }
+        .KeepHigherProgress => {
+            let pick_remote = if remote.progress_score != local.progress_score {
+                remote.progress_score > local.progress_score
+            } else if remote.timestamp_ms != local.timestamp_ms {
+                remote.timestamp_ms > local.timestamp_ms
+            } else {
+                pe_codec.cmp_str_bytes(remote.content_sha256, local.content_sha256) is .Greater
+            }
+            if pick_remote {
+                push_bytes(mut chosen_payload, remote.payload.view_of())
+                chosen_progress = remote.progress_score
+                chosen_device = remote.device_id.clone()
+            } else {
+                push_bytes(mut chosen_payload, local.payload.view_of())
+                chosen_progress = local.progress_score
+                chosen_device = local.device_id.clone()
+            }
+        }
+        .CustomMerge => {
+            chosen_payload = custom_merge(local, remote)
+        }
+    }
+
+    let next_base_sha: Option<str> = if remote.revision >= local.revision {
+        .Some(remote.content_sha256.clone())
+    } else {
+        .Some(local.content_sha256.clone())
+    }
+    let resolved = CloudSaveSlot.new(
+        local.slot_name, next_rev, next_base, next_base_sha, chosen_device,
+        chosen_ts, chosen_progress, move chosen_payload,
+    )?
+    CloudSyncOutcome {
+        kind: .Conflict
+        resolved: move resolved
+        policy_applied: .Some(policy)
+    }
+}
+
+/// Encodes a slice of `CloudSaveSlot`s into the canonical `CLSV` v1 binary container.
+@deterministic
+pub fn encode_clsv_bundle(slots: [CloudSaveSlot]) -> Vec<u8> fails { NetworkError } {
+    if slots.len() > CLSV_MAX_SLOTS {
+        fail net_fault("slot_limit", "CLSV bundle exceeds maximum slot count")
+    }
+    let out = Vec.with_capacity<u8>(16u64 + slots.len() * 192u64)
+    push_bytes(mut out, CLSV_MAGIC)
+    out.push(CLSV_VERSION)
+    push_u32_le(mut out, slots.len().to_u32())
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        if s.slot_name.is_empty() || s.slot_name.len() > CLSV_MAX_ID_BYTES
+            || s.device_id.is_empty() || s.device_id.len() > CLSV_MAX_ID_BYTES
+            || !is_valid_sha256_hex(s.content_sha256)
+            || s.payload.len() > CLSV_MAX_PAYLOAD_BYTES
+        {
+            fail net_fault("invalid_slot", "CLSV slot fails encode invariants")
+        }
+        if s.base_content_sha256 is .Some(bsha) {
+            if !is_valid_sha256_hex(bsha) {
+                fail net_fault("invalid_slot", "CLSV base_content_sha256 fails encode invariants")
+            }
+        }
+        let sn: [u8] = s.slot_name
+        write_len_bytes(mut out, sn)
+        push_u64_le(mut out, s.revision)
+        push_u64_le(mut out, s.base_revision)
+        push_u64_le(mut out, s.timestamp_ms)
+        push_u64_le(mut out, s.progress_score)
+        let dev: [u8] = s.device_id
+        write_len_bytes(mut out, dev)
+        match s.base_content_sha256 {
+            .Some(bsha) => {
+                let bb: [u8] = bsha
+                write_len_bytes(mut out, bb)
+            }
+            .None => {
+                write_len_bytes(mut out, b"")
+            }
+        }
+        let sha: [u8] = s.content_sha256
+        write_len_bytes(mut out, sha)
+        write_len_bytes(mut out, s.payload.view_of())
+    }
+    out
+}
+
+/// Strictly bounds-checked `CLSV` v1 binary decoder:
+/// Validates EVERY count and length against remaining bytes BEFORE `Vec.with_capacity`,
+/// verifies every slot's SHA-256 content digest, and rejects trailing bytes.
+@deterministic
+pub fn decode_clsv_bundle(raw: [u8]) -> Vec<CloudSaveSlot> fails { NetworkError } {
+    if raw.len() < 9u64
+        || raw[0u64] != CLSV_MAGIC[0u64]
+        || raw[1u64] != CLSV_MAGIC[1u64]
+        || raw[2u64] != CLSV_MAGIC[2u64]
+        || raw[3u64] != CLSV_MAGIC[3u64]
+    {
+        fail net_fault("invalid_clsv", "invalid CLSV magic header or truncated stream")
+    }
+    if raw[4u64] != CLSV_VERSION {
+        fail net_fault("unsupported_clsv", "unsupported CLSV binary version")
+    }
+    let pos: u64 = 5u64
+    let slot_count = read_u32_le(raw, mut pos)?.to_u64()
+    let remaining = raw.len() - pos
+    // CRITICAL OOM GUARD: validate count against BOTH hard cap AND minimum encoded bytes per slot
+    // BEFORE calling `Vec.with_capacity`!
+    if slot_count > CLSV_MAX_SLOTS || slot_count > remaining / CLSV_MIN_SLOT_WIRE_BYTES {
+        fail net_fault("invalid_clsv_count", "CLSV slot count exceeds remaining payload bounds")
+    }
+    let out = Vec.with_capacity<CloudSaveSlot>(slot_count)
+    for _ in 0u64..slot_count {
+        let slot_name = read_len_str(raw, mut pos, CLSV_MAX_ID_BYTES)?
+        if slot_name.is_empty() {
+            fail net_fault("invalid_clsv", "empty slot_name in CLSV stream")
+        }
+        let revision = read_u64_le(raw, mut pos)?
+        let base_revision = read_u64_le(raw, mut pos)?
+        if base_revision > revision {
+            fail net_fault("invalid_clsv", "CLSV base_revision exceeds revision")
+        }
+        let timestamp_ms = read_u64_le(raw, mut pos)?
+        let progress_score = read_u64_le(raw, mut pos)?
+        let device_id = read_len_str(raw, mut pos, CLSV_MAX_ID_BYTES)?
+        if device_id.is_empty() {
+            fail net_fault("invalid_clsv", "empty device_id in CLSV stream")
+        }
+        let base_sha_raw = read_len_str(raw, mut pos, 64u64)?
+        let base_content_sha256: Option<str> = if base_sha_raw.is_empty() {
+            .None
+        } else {
+            if !is_valid_sha256_hex(base_sha_raw) {
+                fail net_fault("invalid_clsv", "CLSV base_content_sha256 must be empty or 64 lowercase hex characters")
+            }
+            .Some(move base_sha_raw)
+        }
+        let claimed_sha = read_len_str(raw, mut pos, 64u64)?
+        if !is_valid_sha256_hex(claimed_sha) {
+            fail net_fault("invalid_clsv", "CLSV content_sha256 must be 64 lowercase hex characters")
+        }
+        let payload = read_len_bytes(raw, mut pos, CLSV_MAX_PAYLOAD_BYTES)?
+        let actual_sha = pe_codec.sha256(payload.view_of())
+        if actual_sha != claimed_sha {
+            fail net_fault("clsv_checksum_mismatch", "CLSV payload SHA-256 checksum mismatch")
+        }
+        out.push(CloudSaveSlot {
+            slot_name: move slot_name
+            revision
+            base_revision
+            base_content_sha256: move base_content_sha256
+            content_sha256: move claimed_sha
+            device_id: move device_id
+            timestamp_ms
+            progress_score
+            payload: move payload
+        })
+    }
+    if pos != raw.len() {
+        fail net_fault("invalid_clsv", "trailing garbage bytes in CLSV stream")
+    }
+    out
+}
+
+/// Per-player cloud save store supporting 3-way conflict detection & `CLSV` serialization.
+@derive(Eq)
+pub struct CloudSaveService {
+    pub player_slots: pe_codec.SortedMap<pe_codec.SortedMap<CloudSaveSlot>>
+}
+
+@deterministic
+pub fn CloudSaveService.new() -> CloudSaveService {
+    CloudSaveService { player_slots: pe_codec.SortedMap.new<pe_codec.SortedMap<CloudSaveSlot>>() }
+}
+
+@deterministic
+pub fn CloudSaveService.get_slot(s: CloudSaveService, puid: str, slot_name: str) -> Option<CloudSaveSlot> {
+    let .Some(slots) = s.player_slots.get_view(puid) else { return .None }
+    let .Some(slot) = slots.get_view(slot_name) else { return .None }
+    .Some(slot.duplicate())
+}
+
+@deterministic
+pub fn CloudSaveService.put_slot(mut s: CloudSaveService, puid: str, move slot: CloudSaveSlot) fails { NetworkError } {
+    if puid.is_empty() || puid.len() > ONLINE_MAX_PUID_BYTES {
+        fail net_fault("invalid_puid", "puid invalid")
+    }
+    if !s.player_slots.contains(puid) {
+        let _ = s.player_slots.insert(puid.clone(), pe_codec.SortedMap.new<CloudSaveSlot>())
+    }
+    let .Some(idx) = s.player_slots.index_of(puid) else {
+        fail net_fault("internal_error", "player cloud save map missing")
+    }
+    if s.player_slots.val_at_view(idx) is .Some(sv) {
+        if sv.len() >= CLSV_MAX_SLOTS && !sv.contains(slot.slot_name) {
+            fail net_fault("slot_limit", "player reached maximum cloud save slots")
+        }
+    }
+    s.player_slots.with_val_mut_arg(idx, move slot, |mut m: pe_codec.SortedMap<CloudSaveSlot>, move sl: CloudSaveSlot| {
+        let k = sl.slot_name.clone()
+        let _ = m.insert(move k, move sl)
+    })
+}
+
+/// Syncs `local_slot` against the cloud slot stored for `(puid, local_slot.slot_name)` using `policy`.
+@deterministic
+pub fn CloudSaveService.sync_slot(
+    mut s: CloudSaveService,
+    puid: str,
+    local_slot: CloudSaveSlot,
+    policy: ConflictPolicy,
+    now_ms: u64,
+    custom_merge: |view CloudSaveSlot, view CloudSaveSlot| -> Vec<u8> from {},
+) -> CloudSyncOutcome fails { NetworkError } {
+    let existing_opt = s.get_slot(puid, local_slot.slot_name)
+    let .Some(remote_slot) = move existing_opt else {
+        let stored = local_slot.duplicate()
+        s.put_slot(puid, local_slot.duplicate())?
+        return CloudSyncOutcome {
+            kind: .FastForward
+            resolved: move stored
+            policy_applied: .None
+        }
+    }
+    let outcome = resolve_cloud_sync(local_slot, remote_slot, policy, local_slot.device_id, now_ms, custom_merge)?
+    s.put_slot(puid, outcome.resolved.duplicate())?
+    outcome
+}
+
+@deterministic
+pub fn CloudSaveService.export_player_clsv(s: CloudSaveService, puid: str) -> Vec<u8> fails { NetworkError } {
+    let .Some(m) = s.player_slots.get_view(puid) else {
+        let empty = Vec.new<CloudSaveSlot>()
+        return encode_clsv_bundle(empty.view_of())?
+    }
+    let slots = Vec.with_capacity<CloudSaveSlot>(m.len())
+    for i in 0u64..m.len() {
+        if m.val_at_view(i) is .Some(sl) {
+            slots.push(sl.duplicate())
+        }
+    }
+    encode_clsv_bundle(slots.view_of())?
+}

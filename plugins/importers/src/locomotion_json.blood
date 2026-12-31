@@ -1,0 +1,701 @@
+/// Checks motion, gait and request values, and reads and writes them as JSON.
+namespace pe_importers
+
+// ============================================================================
+// 4. Validation Helpers (`animation.rs` & `locomotion.rs`)
+// ============================================================================
+
+priv fn loco_valid_name(s: str) -> bool {
+    let tr = s.trim()
+    !tr.is_empty() && s.len() <= world.VISUAL_MAX_CLIP_NAME
+}
+
+priv fn loco_valid_point(p: [f32; 3]) -> bool {
+    for c in 0u64..3u64 {
+        if !std.f32.is_finite(p[c]) || std.f32.abs(p[c]) > 100_000.0f32 { return false }
+    }
+    true
+}
+
+priv fn loco_unit(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0f32 && v <= 1.0f32
+}
+
+pub fn LocoRequest.validate(q: LocoRequest) fails { pe_plugin.PluginError } {
+    let bad = false
+    if q.velocity is .Some(v) && !loco_valid_point(v) { bad = true }
+    if q.facing is .Some(v) {
+        if !std.f32.is_finite(v[0u64]) || !std.f32.is_finite(v[1u64])
+            || std.f32.abs(v[0u64]) > 1.0e5f32 || std.f32.abs(v[1u64]) > 1.0e5f32
+            || (v[0u64] * v[0u64] + v[1u64] * v[1u64]) < 1.0e-12f32
+        {
+            bad = true
+        }
+    }
+    if q.path is .Some(p) {
+        for h in 0u64..3u64 {
+            for c in 0u64..2u64 {
+                let x = p[h][c]
+                if !std.f32.is_finite(x) || std.f32.abs(x) > 1.0e5f32 { bad = true }
+            }
+        }
+    }
+    if q.action is .Some(name) && !loco_valid_name(name) { bad = true }
+    if q.normal is .Some(n) && (!loco_valid_point(n) || !(n[1u64] > 0.001f32)) { bad = true }
+    if !loco_unit(q.plant) || !loco_unit(q.toe_plant) { bad = true }
+    if q.interval < 1u32 || q.interval > 60u32 { bad = true }
+    if !std.f32.is_finite(q.fade) || q.fade < 0.0f32 || q.fade > 2.0f32 { bad = true }
+    if !std.f32.is_finite(q.min_rate) || q.min_rate < 0.05f32 || q.min_rate > 5.0f32 { bad = true }
+    if !std.f32.is_finite(q.max_rate) || q.max_rate < q.min_rate || q.max_rate > 5.0f32 { bad = true }
+    if !std.f32.is_finite(q.step_height) || q.step_height < 0.01f32 || q.step_height > 4.0f32 { bad = true }
+    if !std.f32.is_finite(q.max_pin) || q.max_pin < 0.01f32 || q.max_pin > 4.0f32 { bad = true }
+    if q.max_slide is .Some(v) && (!std.f32.is_finite(v) || v < 0.01f32 || v > 4.0f32) { bad = true }
+    if !std.f32.is_finite(q.max_drop) || q.max_drop < 0.0f32 || q.max_drop > 2.0f32 { bad = true }
+    if !std.f32.is_finite(q.slope_limit) || q.slope_limit < 0.0f32 || q.slope_limit > 1.55f32 { bad = true }
+    if bad {
+        fail pe_plugin.refused(
+            "invalid_request",
+            "invalid locomotion request, trajectory, stride limits, fade or foot constraints",
+            "{}",
+        )
+    }
+}
+
+pub fn validate_gait_tracks(tracks: pe_codec.SortedMap<MotionClip>) fails { pe_plugin.PluginError } {
+    let common_rig: Option<GaitRig> = .None
+    let total: u64 = 0u64
+    let keys = tracks.keys_view()
+    for ci in 0u64..keys.len() {
+        let name = keys[ci]
+        let c = tracks.val(ci)
+        let .Some(track) = c.locomotion else { continue }
+        let r = track.rig
+        let n = track.samples.len()
+        let points = 1u64 + r.feet.len() + r.features.len()
+        total += n
+        let names = std.Set.new<str>()
+        let _ = names.insert(r.pelvis.clone())
+        let bad = total > LOCO_MAX_MOTION_SAMPLES
+            || n < 2u64
+            || !std.f32.is_finite(c.seconds) || c.seconds < 0.01f32 || c.seconds > 1800.0f32
+            || (track.looping && (track.kind == .Start || track.kind == .Stop || track.kind == .Turn))
+            || (n - 1u64).to_f32() > c.seconds * 60.0f32 + 1.01f32
+            || (r.feet.len() < 1u64 || r.feet.len() > 16u64)
+            || points > 64u64
+            || !(track.follow_joint.len() == 0u64 || track.follow_joint.len() == r.feet.len())
+            || !loco_valid_name(r.pelvis)
+        if !bad {
+            if common_rig is .Some(old) && old != r { bad = true }
+        }
+        if !bad {
+            for fi in 0u64..track.follow_joint.len() {
+                if !loco_unit(track.follow_joint[fi]) { bad = true; break }
+            }
+        }
+        if !bad {
+            for fi in 0u64..r.features.len() {
+                if !loco_valid_name(r.features[fi]) || !names.insert(r.features[fi].clone()) {
+                    bad = true; break
+                }
+            }
+        }
+        if !bad {
+            for fi in 0u64..r.feet.len() {
+                let f = r.feet[fi]
+                let toe_bad = match f.toe {
+                    .Some(ts) => !loco_valid_name(ts) || ts == f.node
+                    .None => false
+                }
+                let up_v = pe_math.Vec3.from_array(f.up)
+                let fw_v = pe_math.Vec3.from_array(f.forward)
+                if !names.insert(f.node.clone())
+                    || !loco_valid_name(f.root) || !loco_valid_name(f.joint) || !loco_valid_name(f.node)
+                    || toe_bad
+                    || f.root == f.joint || f.joint == f.node || f.root == f.node
+                    || !loco_valid_point(f.sole) || !loco_valid_point(f.up) || !loco_valid_point(f.forward)
+                    || up_v.length_squared() < 1.0e-15f32
+                    || fw_v.length_squared() < 1.0e-12f32
+                    || !std.f32.is_finite(f.height) || f.height < 0.0f32 || f.height > 4.0f32
+                {
+                    bad = true; break
+                }
+            }
+        }
+        if !bad {
+            let fcnt = r.feet.len().to_u32()
+            for si in 0u64..n {
+                let s = track.samples[si]
+                if s.pose.len() != points || (s.contacts.to_u32() >> fcnt) != 0u32 {
+                    bad = true; break
+                }
+                for c_idx in 0u64..3u64 {
+                    let pv = s.path[c_idx].to_i64()
+                    let apv = if pv < 0i64 { -pv } else { pv }
+                    if apv > 100_000_000i64 { bad = true; break }
+                }
+                if bad { break }
+            }
+        }
+        if !bad && track.samples[0u64].path != [0i32; 3] { bad = true }
+        if bad {
+            fail pe_plugin.refused(
+                "invalid_request",
+                "invalid locomotion samples, common rig or budget for ${name}",
+                "{}",
+            )
+        }
+        if common_rig is .None {
+            common_rig = .Some(r.clone_rig())
+        }
+    }
+}
+
+pub fn validate_motion_map(tracks: pe_codec.SortedMap<MotionClip>) fails { pe_plugin.PluginError } {
+    if tracks.len() > LOCO_MAX_MOTION_CLIPS {
+        fail pe_plugin.refused("invalid_request", "at most ${LOCO_MAX_MOTION_CLIPS} motion clips", "{}")
+    }
+    validate_gait_tracks(tracks)?
+    let total_root: u64 = 0u64
+    let keys = tracks.keys_view()
+    for ci in 0u64..keys.len() {
+        let key = keys[ci]
+        let track = tracks.val(ci)
+        let n = track.root.len()
+        total_root += n
+        let bad = !loco_valid_name(key)
+            || !std.f32.is_finite(track.seconds) || track.seconds < 0.0f32 || track.seconds > 86_400.0f32
+            || track.markers.len() > LOCO_MAX_CLIP_MARKERS
+            || n == 1u64
+            || n > LOCO_MAX_ROOT_PER_CLIP
+            || total_root > LOCO_MAX_ROOT_TOTAL
+            || (n > 0u64 && (!(track.seconds > 0.0f32) || track.root[0u64] != [0.0f32; 3]))
+        if !bad {
+            for mi in 0u64..track.markers.len() {
+                let mk = track.markers[mi]
+                if !world.valid_id(mk.name) || !std.f32.is_finite(mk.time) || mk.time < 0.0f32 || mk.time > track.seconds {
+                    bad = true; break
+                }
+            }
+        }
+        if !bad {
+            for ri in 0u64..n {
+                if !loco_valid_point(track.root[ri]) { bad = true; break }
+            }
+        }
+        if bad {
+            fail pe_plugin.refused("invalid_request", "invalid motion metadata or sample budget for ${key}", "{}")
+        }
+    }
+}
+
+// ============================================================================
+// 5. JSON Parsing & Serialization for Motion, Gait & Request Types
+// ============================================================================
+
+priv fn loco_req_f32(v: std.json.Value, what: str) -> f32 fails { pe_plugin.PluginError } {
+    if v.as_f64() is .Some(f) {
+        let f32v = f.to_f32()
+        if std.f32.is_finite(f32v) { return f32v }
+    }
+    if v.as_i64() is .Some(i) { return i.to_f32() }
+    fail pe_plugin.refused("invalid_request", "invalid locomotion ${what}: expected finite number", "{}")
+}
+
+priv fn loco_req_u64(v: std.json.Value, what: str) -> u64 fails { pe_plugin.PluginError } {
+    if v.as_u64() is .Some(u) { return u }
+    if v.as_i64() is .Some(i) && i >= 0i64 { return i.to_u64() }
+    if v.as_f64() is .Some(f) && std.f64.is_finite(f) && f >= 0.0 && std.f64.trunc(f) == f {
+        return f.to_u64()
+    }
+    fail pe_plugin.refused("invalid_request", "invalid locomotion ${what}: expected integer", "{}")
+}
+
+priv fn loco_req_i64(v: std.json.Value, what: str) -> i64 fails { pe_plugin.PluginError } {
+    if v.as_i64() is .Some(i) { return i }
+    if v.as_u64() is .Some(u) { return u.to_i64() }
+    if v.as_f64() is .Some(f) && std.f64.is_finite(f) && std.f64.trunc(f) == f {
+        return f.to_i64()
+    }
+    fail pe_plugin.refused("invalid_request", "invalid locomotion ${what}: expected integer", "{}")
+}
+
+priv fn loco_req_f32_2(v: std.json.Value, what: str) -> [f32; 2] fails { pe_plugin.PluginError } {
+    let .List { items } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion ${what}: expected [x,z]", "{}")
+    }
+    if items.len() != 2u64 {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion ${what}: expected 2 numbers", "{}")
+    }
+    [loco_req_f32(items[0u64], what)?, loco_req_f32(items[1u64], what)?]
+}
+
+priv fn loco_req_f32_3(v: std.json.Value, what: str) -> [f32; 3] fails { pe_plugin.PluginError } {
+    let .List { items } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion ${what}: expected [x,y,z]", "{}")
+    }
+    if items.len() != 3u64 {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion ${what}: expected 3 numbers", "{}")
+    }
+    [loco_req_f32(items[0u64], what)?, loco_req_f32(items[1u64], what)?, loco_req_f32(items[2u64], what)?]
+}
+
+priv fn loco_req_f32_4(v: std.json.Value, what: str) -> [f32; 4] fails { pe_plugin.PluginError } {
+    let .List { items } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion ${what}: expected 4 numbers", "{}")
+    }
+    if items.len() != 4u64 {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion ${what}: expected 4 numbers", "{}")
+    }
+    [
+        loco_req_f32(items[0u64], what)?,
+        loco_req_f32(items[1u64], what)?,
+        loco_req_f32(items[2u64], what)?,
+        loco_req_f32(items[3u64], what)?,
+    ]
+}
+
+pub fn LocoRequest.parse_json(v: std.json.Value) -> LocoRequest fails { pe_plugin.PluginError } {
+    let q = LocoRequest.default()
+    if v is .Null { return q }
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion request: expected object", "{}")
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "enabled" {
+            let .Some(b) = val.as_bool() else { fail pe_plugin.refused("invalid_request", "invalid locomotion enabled", "{}") }
+            q.enabled = b
+        } else if k == "mode" {
+            let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "invalid locomotion mode", "{}") }
+            let .Some(m) = LocoSearchMode.from_str(s) else { fail pe_plugin.refused("invalid_request", "invalid locomotion mode ${s}", "{}") }
+            q.mode = m
+        } else if k == "velocity" {
+            if val is .Null { q.velocity = .None } else { q.velocity = .Some(loco_req_f32_3(val, "velocity")?) }
+        } else if k == "facing" {
+            if val is .Null { q.facing = .None } else { q.facing = .Some(loco_req_f32_2(val, "facing")?) }
+        } else if k == "path" {
+            if val is .Null { q.path = .None } else {
+                let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid locomotion path", "{}") }
+                if items.len() != 3u64 { fail pe_plugin.refused("invalid_request", "invalid locomotion path: expected 3 horizons", "{}") }
+                q.path = .Some([
+                    loco_req_f32_2(items[0u64], "path[0]")?,
+                    loco_req_f32_2(items[1u64], "path[1]")?,
+                    loco_req_f32_2(items[2u64], "path[2]")?,
+                ])
+            }
+        } else if k == "action" {
+            if val is .Null { q.action = .None } else {
+                let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "invalid locomotion action", "{}") }
+                q.action = .Some("${s}")
+            }
+        } else if k == "normal" {
+            if val is .Null { q.normal = .None } else { q.normal = .Some(loco_req_f32_3(val, "normal")?) }
+        } else if k == "grounded" {
+            let .Some(b) = val.as_bool() else { fail pe_plugin.refused("invalid_request", "invalid locomotion grounded", "{}") }
+            q.grounded = b
+        } else if k == "plant" {
+            q.plant = loco_req_f32(val, "plant")?
+        } else if k == "toePlant" {
+            q.toe_plant = loco_req_f32(val, "toePlant")?
+        } else if k == "interval" {
+            let u = loco_req_u64(val, "interval")?
+            if u > 0xffff_ffffu64 { fail pe_plugin.refused("invalid_request", "invalid locomotion interval", "{}") }
+            q.interval = u.to_u32()
+        } else if k == "fade" {
+            q.fade = loco_req_f32(val, "fade")?
+        } else if k == "transitionMode" {
+            let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "invalid locomotion transitionMode", "{}") }
+            let .Some(tm) = LocoTransitionMode.from_str(s) else { fail pe_plugin.refused("invalid_request", "invalid locomotion transitionMode ${s}", "{}") }
+            q.transition_mode = tm
+        } else if k == "minRate" {
+            q.min_rate = loco_req_f32(val, "minRate")?
+        } else if k == "maxRate" {
+            q.max_rate = loco_req_f32(val, "maxRate")?
+        } else if k == "stepHeight" {
+            q.step_height = loco_req_f32(val, "stepHeight")?
+        } else if k == "maxPin" {
+            q.max_pin = loco_req_f32(val, "maxPin")?
+        } else if k == "maxSlide" {
+            if val is .Null { q.max_slide = .None } else { q.max_slide = .Some(loco_req_f32(val, "maxSlide")?) }
+        } else if k == "maxDrop" {
+            q.max_drop = loco_req_f32(val, "maxDrop")?
+        } else if k == "slopeLimit" {
+            q.slope_limit = loco_req_f32(val, "slopeLimit")?
+        } else {
+            fail pe_plugin.refused("invalid_request", "invalid locomotion field '${k}'", "{}")
+        }
+    }
+    q
+}
+
+priv fn loco_write_foot_json(mut j: MoJson, f: GaitFoot) {
+    j.raw("{\"root\":"); j.str_val(f.root)
+    j.raw(",\"joint\":"); j.str_val(f.joint)
+    j.raw(",\"node\":"); j.str_val(f.node)
+    if f.toe is .Some(t) { j.raw(",\"toe\":"); j.str_val(t) }
+    j.raw(",\"sole\":"); j.f32_slice(f.sole)
+    j.raw(",\"up\":"); j.f32_slice(f.up)
+    j.raw(",\"forward\":"); j.f32_slice(f.forward)
+    j.raw(",\"height\":"); j.f32_val(f.height)
+    j.byte(125u8)
+}
+
+pub fn loco_write_rig_json(mut j: MoJson, r: GaitRig) {
+    j.raw("{\"pelvis\":"); j.str_val(r.pelvis)
+    j.raw(",\"feet\":[")
+    for i in 0u64..r.feet.len() {
+        if i > 0u64 { j.byte(44u8) }
+        loco_write_foot_json(mut j, r.feet[i])
+    }
+    j.raw("],\"features\":[")
+    for i in 0u64..r.features.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.str_val(r.features[i])
+    }
+    j.raw("]}")
+}
+
+pub fn loco_gait_track_to_json_str(t: GaitTrack) -> str {
+    let j = MoJson.with_capacity(512u64 + t.samples.len() * 64u64)
+    j.raw("{\"kind\":"); j.str_val(t.kind.to_str())
+    j.raw(",\"looping\":"); j.bool_val(t.looping)
+    j.raw(",\"rig\":"); loco_write_rig_json(mut j, t.rig)
+    if !t.follow_joint.is_empty() {
+        j.raw(",\"followJoint\":"); j.f32_slice(t.follow_joint.view_of())
+    }
+    j.raw(",\"samples\":[")
+    for si in 0u64..t.samples.len() {
+        if si > 0u64 { j.byte(44u8) }
+        let s = t.samples[si]
+        j.raw("{\"path\":[")
+        j.i64_val(s.path[0u64].to_i64()); j.byte(44u8)
+        j.i64_val(s.path[1u64].to_i64()); j.byte(44u8)
+        j.i64_val(s.path[2u64].to_i64())
+        j.raw("],\"pose\":[")
+        for pi in 0u64..s.pose.len() {
+            if pi > 0u64 { j.byte(44u8) }
+            j.byte(91u8)
+            j.i64_val(s.pose[pi][0u64].to_i64()); j.byte(44u8)
+            j.i64_val(s.pose[pi][1u64].to_i64()); j.byte(44u8)
+            j.i64_val(s.pose[pi][2u64].to_i64())
+            j.byte(93u8)
+        }
+        j.raw("],\"contacts\":"); j.u64_val(s.contacts.to_u64())
+        j.byte(125u8)
+    }
+    j.raw("]}")
+    j.into_str()
+}
+
+pub fn loco_motion_clip_to_json_str(c: MotionClip) -> str {
+    let j = MoJson.with_capacity(128u64)
+    j.raw("{\"seconds\":"); j.f32_val(c.seconds)
+    if !c.markers.is_empty() {
+        j.raw(",\"markers\":[")
+        for i in 0u64..c.markers.len() {
+            if i > 0u64 { j.byte(44u8) }
+            j.raw("{\"name\":"); j.str_val(c.markers[i].name)
+            j.raw(",\"time\":"); j.f32_val(c.markers[i].time)
+            j.byte(125u8)
+        }
+        j.byte(93u8)
+    }
+    if !c.root.is_empty() {
+        j.raw(",\"root\":[")
+        for i in 0u64..c.root.len() {
+            if i > 0u64 { j.byte(44u8) }
+            j.f32_slice(c.root[i])
+        }
+        j.byte(93u8)
+    }
+    if c.locomotion is .Some(t) {
+        j.raw(",\"locomotion\":"); j.raw(loco_gait_track_to_json_str(t))
+    }
+    j.byte(125u8)
+    j.into_str()
+}
+
+pub fn loco_motion_map_to_json_val(m: pe_codec.SortedMap<MotionClip>) -> std.json.Value {
+    let j = MoJson.with_capacity(256u64)
+    j.byte(123u8) // '{'
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.str_val(keys[i])
+        j.byte(58u8)
+        j.raw(loco_motion_clip_to_json_str(m.val(i)))
+    }
+    j.byte(125u8)
+    let raw = j.into_str()
+    std.json.Value.parse(raw) catch { _ => std.json.object().finish() }
+}
+
+pub fn loco_write_selection_json(mut j: MoJson, s: LocoSelection, micros_opt: Option<f64>) {
+    j.raw("{\"mode\":"); j.str_val(s.mode.to_str())
+    if s.transition_mode != .Blend {
+        j.raw(",\"transitionMode\":"); j.str_val(s.transition_mode.to_str())
+    }
+    j.raw(",\"clip\":"); j.str_val(s.clip)
+    j.raw(",\"kind\":"); j.str_val(s.kind.to_str())
+    j.raw(",\"frame\":"); j.u64_val(s.frame)
+    j.raw(",\"seconds\":"); j.f32_val(s.seconds)
+    j.raw(",\"rate\":"); j.f32_val(s.rate)
+    j.raw(",\"nominalSpeed\":"); j.f32_val(s.nominal_speed)
+    j.raw(",\"reason\":"); j.str_val(s.reason)
+    j.raw(",\"candidates\":"); j.u64_val(s.candidates)
+    j.raw(",\"contacts\":"); j.u64_val(s.contacts.to_u64())
+    j.raw(",\"jump\":"); j.bool_val(s.jump)
+    j.raw(",\"cost\":{\"pose\":"); j.f32_val(s.cost.pose)
+    j.raw(",\"speed\":"); j.f32_val(s.cost.speed)
+    j.raw(",\"contact\":"); j.f32_val(s.cost.contact)
+    j.raw(",\"trajectory\":"); j.f32_val(s.cost.trajectory)
+    j.raw(",\"facing\":"); j.f32_val(s.cost.facing)
+    j.raw(",\"transition\":"); j.f32_val(s.cost.transition)
+    j.raw(",\"total\":"); j.f32_val(s.cost.total)
+    j.raw("},\"positionRms\":"); j.f32_val(s.position_rms)
+    j.raw(",\"velocityRms\":"); j.f32_val(s.velocity_rms)
+    j.raw(",\"changedContacts\":"); j.u64_val(s.changed_contacts.to_u64())
+    if micros_opt is .Some(us) {
+        j.raw(",\"micros\":"); j.f32_val(us.to_f32())
+    }
+    j.byte(125u8)
+}
+
+priv fn loco_parse_gait_foot(v: std.json.Value) -> GaitFoot fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion foot", "{}")
+    }
+    let root = ""; let joint = ""; let node = ""
+    let toe: Option<str> = .None
+    let sole = [0.0f32; 3]; let up = [0.0f32; 3]; let forward = [0.0f32; 3]
+    let height: f32 = 0.0f32
+    let has_root = false; let has_joint = false; let has_node = false
+    let has_sole = false; let has_up = false; let has_forward = false; let has_height = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "root" { root = "${val.as_str() ?? ""}"; has_root = true }
+        else if k == "joint" { joint = "${val.as_str() ?? ""}"; has_joint = true }
+        else if k == "node" { node = "${val.as_str() ?? ""}"; has_node = true }
+        else if k == "toe" {
+            if !(val is .Null) {
+                let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "invalid foot toe", "{}") }
+                toe = .Some("${s}")
+            }
+        } else if k == "sole" { sole = loco_req_f32_3(val, "foot.sole")?; has_sole = true }
+        else if k == "up" { up = loco_req_f32_3(val, "foot.up")?; has_up = true }
+        else if k == "forward" { forward = loco_req_f32_3(val, "foot.forward")?; has_forward = true }
+        else if k == "height" { height = loco_req_f32(val, "foot.height")?; has_height = true }
+        else { fail pe_plugin.refused("invalid_request", "unknown foot field '${k}'", "{}") }
+    }
+    if !(has_root && has_joint && has_node && has_sole && has_up && has_forward && has_height) {
+        fail pe_plugin.refused("invalid_request", "incomplete locomotion foot definition", "{}")
+    }
+    GaitFoot { root, joint, node, toe, sole, up, forward, height }
+}
+
+priv fn loco_parse_gait_rig(v: std.json.Value) -> GaitRig fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion rig", "{}")
+    }
+    let pelvis = ""
+    let has_pelvis = false
+    let feet = Vec.new<GaitFoot>()
+    let features = Vec.new<str>()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "pelvis" {
+            let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "invalid rig pelvis", "{}") }
+            pelvis = "${s}"; has_pelvis = true
+        } else if k == "feet" {
+            let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid rig feet", "{}") }
+            for fi in 0u64..items.len() { feet.push(loco_parse_gait_foot(items[fi])?) }
+        } else if k == "features" {
+            let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid rig features", "{}") }
+            for fi in 0u64..items.len() {
+                let .Some(s) = items[fi].as_str() else { fail pe_plugin.refused("invalid_request", "invalid rig feature", "{}") }
+                features.push("${s}")
+            }
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown rig field '${k}'", "{}")
+        }
+    }
+    if !has_pelvis { fail pe_plugin.refused("invalid_request", "missing locomotion rig pelvis", "{}") }
+    GaitRig { pelvis, feet: move feet, features: move features }
+}
+
+priv fn loco_parse_gait_sample(v: std.json.Value) -> GaitSample fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid gait sample", "{}")
+    }
+    let path = [0i32; 3]
+    let pose = Vec.new<[i16; 3]>()
+    let contacts: u8 = 0u8
+    let has_path = false; let has_pose = false; let has_contacts = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "path" {
+            let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid sample path", "{}") }
+            if items.len() != 3u64 { fail pe_plugin.refused("invalid_request", "invalid sample path", "{}") }
+            for c in 0u64..3u64 {
+                let n = loco_req_i64(items[c], "sample.path")?
+                path[c] = n.to_i32()
+            }
+            has_path = true
+        } else if k == "pose" {
+            let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid sample pose", "{}") }
+            for pi in 0u64..items.len() {
+                let .List { items: pt } = items[pi] else { fail pe_plugin.refused("invalid_request", "invalid sample pose point", "{}") }
+                if pt.len() != 3u64 { fail pe_plugin.refused("invalid_request", "invalid sample pose point", "{}") }
+                let p3 = [
+                    loco_req_i64(pt[0u64], "pose.x")?.to_i16(),
+                    loco_req_i64(pt[1u64], "pose.y")?.to_i16(),
+                    loco_req_i64(pt[2u64], "pose.z")?.to_i16(),
+                ]
+                pose.push(p3)
+            }
+            has_pose = true
+        } else if k == "contacts" {
+            let c = loco_req_u64(val, "sample.contacts")?
+            if c > 255u64 { fail pe_plugin.refused("invalid_request", "invalid sample contacts", "{}") }
+            contacts = c.to_u8()
+            has_contacts = true
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown sample field '${k}'", "{}")
+        }
+    }
+    if !(has_path && has_pose && has_contacts) {
+        fail pe_plugin.refused("invalid_request", "incomplete gait sample", "{}")
+    }
+    GaitSample { path, pose: move pose, contacts }
+}
+
+priv fn loco_parse_gait_track(v: std.json.Value) -> GaitTrack fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid locomotion track", "{}")
+    }
+    let kind: Option<LocoGait> = .None
+    let looping: Option<bool> = .None
+    let rig: Option<GaitRig> = .None
+    let follow_joint = Vec.new<f32>()
+    let samples = Vec.new<GaitSample>()
+    let has_samples = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "kind" {
+            let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "invalid track kind", "{}") }
+            kind = LocoGait.from_str(s)
+        } else if k == "looping" {
+            looping = val.as_bool()
+        } else if k == "rig" {
+            rig = .Some(loco_parse_gait_rig(val)?)
+        } else if k == "followJoint" {
+            let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid track followJoint", "{}") }
+            for fi in 0u64..items.len() { follow_joint.push(loco_req_f32(items[fi], "followJoint")?) }
+        } else if k == "samples" {
+            let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid track samples", "{}") }
+            for si in 0u64..items.len() { samples.push(loco_parse_gait_sample(items[si])?) }
+            has_samples = true
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown gait track field '${k}'", "{}")
+        }
+    }
+    let .Some(k_v) = kind else { fail pe_plugin.refused("invalid_request", "missing track kind", "{}") }
+    let .Some(l_v) = looping else { fail pe_plugin.refused("invalid_request", "missing track looping", "{}") }
+    let .Some(r_v) = rig else { fail pe_plugin.refused("invalid_request", "missing track rig", "{}") }
+    if !has_samples { fail pe_plugin.refused("invalid_request", "missing track samples", "{}") }
+    GaitTrack { kind: k_v, looping: l_v, rig: move r_v, follow_joint: move follow_joint, samples: move samples }
+}
+
+pub fn loco_parse_marker(v: std.json.Value) -> ClipMarker fails { pe_plugin.PluginError } {
+    let .Object { keys: mk, values: mv } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid marker object", "{}")
+    }
+    let mname = ""; let mtime: f32 = 0.0f32
+    let hn = false; let ht = false
+    for j in 0u64..mk.len() {
+        if mk[j] == "name" {
+            let .Some(s) = mv[j].as_str() else { fail pe_plugin.refused("invalid_request", "invalid marker name", "{}") }
+            mname = "${s}"; hn = true
+        } else if mk[j] == "time" {
+            mtime = loco_req_f32(mv[j], "marker.time")?; ht = true
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown marker field '${mk[j]}'", "{}")
+        }
+    }
+    if !(hn && ht) { fail pe_plugin.refused("invalid_request", "marker needs name and time", "{}") }
+    ClipMarker { name: mname, time: mtime }
+}
+
+pub fn loco_parse_motion_clip(v: std.json.Value) -> MotionClip fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid motion clip entry", "{}")
+    }
+    let seconds: f32 = 0.0f32
+    let has_seconds = false
+    let markers = Vec.new<ClipMarker>()
+    let root = Vec.new<[f32; 3]>()
+    let locomotion: Option<GaitTrack> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "seconds" {
+            seconds = loco_req_f32(val, "clip.seconds")?
+            has_seconds = true
+        } else if k == "markers" {
+            let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid clip markers", "{}") }
+            for mi in 0u64..items.len() {
+                let .Object { keys: mk, values: mv } = items[mi] else {
+                    fail pe_plugin.refused("invalid_request", "invalid marker object", "{}")
+                }
+                let mname = ""; let mtime: f32 = 0.0f32
+                let hn = false; let ht = false
+                for j in 0u64..mk.len() {
+                    if mk[j] == "name" {
+                        let .Some(s) = mv[j].as_str() else { fail pe_plugin.refused("invalid_request", "invalid marker name", "{}") }
+                        mname = "${s}"; hn = true
+                    } else if mk[j] == "time" {
+                        mtime = loco_req_f32(mv[j], "marker.time")?; ht = true
+                    } else {
+                        fail pe_plugin.refused("invalid_request", "unknown marker field '${mk[j]}'", "{}")
+                    }
+                }
+                if !(hn && ht) { fail pe_plugin.refused("invalid_request", "marker needs name and time", "{}") }
+                markers.push(ClipMarker { name: mname, time: mtime })
+            }
+        } else if k == "root" {
+            let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid clip root", "{}") }
+            for ri in 0u64..items.len() { root.push(loco_req_f32_3(items[ri], "root")?) }
+        } else if k == "locomotion" {
+            if !(val is .Null) {
+                locomotion = .Some(loco_parse_gait_track(val)?)
+            }
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown motion clip field '${k}'", "{}")
+        }
+    }
+    if !has_seconds { fail pe_plugin.refused("invalid_request", "missing clip seconds", "{}") }
+    MotionClip { seconds, markers: move markers, root: move root, locomotion: move locomotion }
+}
+
+pub fn loco_parse_motion_map(v: std.json.Value) -> pe_codec.SortedMap<MotionClip> fails { pe_plugin.PluginError } {
+    let out = pe_codec.SortedMap.new<MotionClip>()
+    if v is .Null { return out }
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "motion metadata must be an object", "{}")
+    }
+    for i in 0u64..keys.len() {
+        let clip = loco_parse_motion_clip(values[i])?
+        let _ = out.insert(keys[i].clone(), move clip)
+    }
+    out
+}
+
+pub fn loco_tracks_from_settings(settings: std.json.Value) -> pe_codec.SortedMap<MotionClip> fails { pe_plugin.PluginError } {
+    let .Some(mv) = settings.get_view("motion") else {
+        fail pe_plugin.refused("invalid_request", "model needs prepared motion tracks", "{}")
+    }
+    if !mv.is_object() {
+        fail pe_plugin.refused("invalid_request", "model needs prepared motion tracks", "{}")
+    }
+    loco_parse_motion_map(mv.to_owned())?
+}

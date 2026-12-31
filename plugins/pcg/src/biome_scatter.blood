@@ -1,0 +1,704 @@
+/// Scatters the species of a tile independent of tile order, and reads and writes biomes as JSON.
+namespace pe_pcg
+
+// ============================================================================
+// Tile-Order-Invariant Blue-Noise / Poisson-Disc Multi-Species Scatter
+// ============================================================================
+
+priv struct SpeciesTask {
+    biome_index: u64
+    rule_index: u64
+    priority: i32
+    species_id: str
+    biome_id: str
+    salt: u64
+}
+
+priv struct ExclusionStamp {
+    x: f32
+    z: f32
+    radius_sq: f32
+    tags: Vec<str>
+}
+
+@derive(Copy)
+priv struct MisGridCell {
+    gx: i32
+    gz: i32
+    x: f32
+    z: f32
+    rank: u64
+    biome_weight: f32
+    elevation_m: f32
+    slope_deg: f32
+    normal: [f32; 3]
+    state: u8 // 0 = empty/rejected, 1 = active candidate, 2 = accepted
+}
+
+@deterministic
+priv fn biome_tile_digest(instances: [BiomeInstance]) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe_pcg.biome_core.v1")
+    h.update_u64_le(instances.len())
+    for i in 0u64..instances.len() {
+        let inst = instances[i]
+        h.update_u32_le(inst.tile_x.to_u32())
+        h.update_u32_le(inst.tile_z.to_u32())
+        h.update_u32_le(inst.grid_x.to_u32())
+        h.update_u32_le(inst.grid_z.to_u32())
+        h.update_str(inst.biome_id)
+        h.update_str(inst.species_id)
+        h.update_u32_le(std.f32.to_bits(canonical_f32(inst.biome_weight)))
+        for k in 0u64..3u64 { h.update_u32_le(std.f32.to_bits(canonical_f32(inst.transform.translation[k]))) }
+        for k in 0u64..4u64 { h.update_u32_le(std.f32.to_bits(canonical_f32(inst.transform.rotation[k]))) }
+        for k in 0u64..3u64 { h.update_u32_le(std.f32.to_bits(canonical_f32(inst.transform.scale[k]))) }
+    }
+    h.finish_hex()
+}
+
+@deterministic
+priv fn instance_less_than(a: BiomeInstance, b: BiomeInstance) -> bool {
+    if a.tile_x != b.tile_x { return a.tile_x < b.tile_x }
+    if a.tile_z != b.tile_z { return a.tile_z < b.tile_z }
+    if a.biome_id != b.biome_id { return a.biome_id < b.biome_id }
+    if a.species_id != b.species_id { return a.species_id < b.species_id }
+    if a.grid_x != b.grid_x { return a.grid_x < b.grid_x }
+    a.grid_z < b.grid_z
+}
+
+@deterministic
+priv fn sort_biome_instances(mut items: Vec<BiomeInstance>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && instance_less_than(items[j], items[j - 1u64]) {
+            items.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Evaluate a single world tile `(cell_x, cell_z)` deterministically.
+///
+/// Uses a bounded-depth parallel Maximal Independent Set (MIS) Poisson-disc solver over a
+/// global jittered blue-noise lattice with exact finite dependency-cone halo padding.
+/// Guarantees:
+/// - **Exact tile-order invariance**: `evaluate_tile(A)` depends solely on `(config, A)`.
+/// - **Global Poisson min-spacing**: `dist(p, q) >= min_spacing_m` both within and across tile seams.
+/// - **Zero spawns inside `Subtract` corridors** (roads/rivers) and outside biome elevation/slope bands.
+/// - **Inter-species exclusion**: higher-priority species claim `exclusion_radius_m` before lower-priority species.
+@deterministic
+pub fn BiomeEvaluator.evaluate_tile(e: BiomeEvaluator, cell_x: i32, cell_z: i32) -> BiomeTileResult fails { PcgError } {
+    let cfg: view BiomeWorldConfig = e.config.view()
+    if !cfg.enabled || cfg.biomes.is_empty() {
+        let empty = Vec.new<BiomeInstance>()
+        let dig = biome_tile_digest(empty.view_of())
+        return BiomeTileResult {
+            cell_x
+            cell_z
+            tile_size_m: cfg.tile_size_m
+            instances: move empty
+            digest_hex: move dig
+        }
+    }
+
+    let tile_x0 = cell_x.to_f32() * cfg.tile_size_m
+    let tile_z0 = cell_z.to_f32() * cfg.tile_size_m
+    let tile_x1 = tile_x0 + cfg.tile_size_m
+    let tile_z1 = tile_z0 + cfg.tile_size_m
+
+    // Collect and canonically order all (biome, species) scatter tasks by (priority desc, biome_id, species_id)
+    let tasks = Vec.new<SpeciesTask>()
+    for bi in 0u64..cfg.biomes.len() {
+        let b = cfg.biomes[bi]
+        for ri in 0u64..b.species.len() {
+            let r = b.species[ri]
+            if r.density <= 0.0f32 { continue }
+            let salt = biome_mix_salt(biome_hash_str(b.id), biome_hash_str(r.species_id))
+            tasks.push(SpeciesTask {
+                biome_index: bi
+                rule_index: ri
+                priority: r.priority
+                species_id: r.species_id.clone()
+                biome_id: b.id.clone()
+                salt
+            })
+        }
+    }
+    let nt = tasks.len()
+    let ti: u64 = 1u64
+    while ti < nt {
+        let j = ti
+        while j > 0u64 {
+            let prev = tasks[j - 1u64]
+            let curr = tasks[j]
+            let better = curr.priority > prev.priority
+                || (curr.priority == prev.priority && (curr.biome_id < prev.biome_id
+                    || (curr.biome_id == prev.biome_id && curr.species_id < prev.species_id)))
+            if !better { break }
+            tasks.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        ti += 1u64
+    }
+
+    // Precompute exact backward dependency-cone halo required by lower-priority species
+    // so inter-species exclusions across tile boundaries remain 100% tile-order invariant
+    // even when an intermediate species has `exclusion_radius_m == 0`.
+    let rounds = cfg.mis_rounds
+    let out_halos = Vec.filled<f32>(nt, 0.0f32)
+    if nt > 1u64 {
+        let downstream_cone: f32 = 0.0f32
+        let k = nt - 1u64
+        while k > 0u64 {
+            let low_task = tasks[k]
+            let low_rule = cfg.biomes[low_task.biome_index].species[low_task.rule_index]
+            let low_mis = 2.0f32 * rounds.to_f32() * low_rule.min_spacing_m
+            let low_eval = low_mis + out_halos[k]
+            downstream_cone = pe_math.f32_max(downstream_cone, low_eval)
+            let hi_task = tasks[k - 1u64]
+            let hi_rule = cfg.biomes[hi_task.biome_index].species[hi_task.rule_index]
+            out_halos[k - 1u64] = if hi_rule.exclusion_radius_m > 0.0f32 {
+                downstream_cone + hi_rule.exclusion_radius_m
+            } else {
+                0.0f32
+            }
+            k -= 1u64
+        }
+    }
+
+    let instances = Vec.new<BiomeInstance>()
+    let exclusions = Vec.new<ExclusionStamp>()
+    let inv_sqrt2 = 0.7071067811865475f32
+
+    for idx in 0u64..nt {
+        let task = tasks[idx]
+        let biome = cfg.biomes[task.biome_index]
+        let rule = biome.species[task.rule_index]
+
+        let r_min = rule.min_spacing_m
+        let r_min_sq = r_min * r_min
+        let cell_step = r_min * inv_sqrt2
+        let inv_step = 1.0f32 / cell_step
+
+        // Exact finite cone for this species: own MIS cone + downstream exclusion halo
+        let mis_halo = 2.0f32 * rounds.to_f32() * r_min
+        let out_halo = out_halos[idx]
+        let eval_halo = mis_halo + out_halo
+
+        let gx_min = std.f32.floor((tile_x0 - eval_halo) * inv_step).to_i32()
+        let gx_max = std.f32.floor((tile_x1 + eval_halo) * inv_step).to_i32()
+        let gz_min = std.f32.floor((tile_z0 - eval_halo) * inv_step).to_i32()
+        let gz_max = std.f32.floor((tile_z1 + eval_halo) * inv_step).to_i32()
+
+        let nx = (gx_max - gx_min + 1i32).to_u64()
+        let nz = (gz_max - gz_min + 1i32).to_u64()
+        if nx * nz > 131_072u64 {
+            fail pcg_err("Biome scatter grid exceeds 131072 candidate cells for tile ($cell_x, $cell_z); increase min_spacing_m or reduce tile_size_m")
+        }
+
+        let grid = Vec.with_capacity<MisGridCell>(nx * nz)
+        for iz in 0u64..nz {
+            let gz = gz_min + iz.to_i32()
+            for ix in 0u64..nx {
+                let gx = gx_min + ix.to_i32()
+                let jx = biome_hash_unit_f32(biome_cell_hash(cfg.world_seed, task.salt, gx, gz, 1u64))
+                let jz = biome_hash_unit_f32(biome_cell_hash(cfg.world_seed, task.salt, gx, gz, 2u64))
+                let wx = (gx.to_f32() + jx) * cell_step
+                let wz = (gz.to_f32() + jz) * cell_step
+
+                let sample = sample_biome_from_cfg(cfg, wx, wz)
+                let bw = sample.weight_of(biome.id)
+                let valid = bw >= rule.min_biome_weight && sample.exclusion_strength < 0.999f32
+                if valid && (!rule.exclude_tags.is_empty() || !biome.exclude_tags.is_empty()) {
+                    if biome_tags_overlap(rule.exclude_tags.view_of(), sample.active_exclude_tags.view_of())
+                        || biome_tags_overlap(biome.exclude_tags.view_of(), sample.active_exclude_tags.view_of())
+                    {
+                        valid = false
+                    }
+                }
+                if valid {
+                    let density_roll = biome_hash_unit_f32(biome_cell_hash(cfg.world_seed, task.salt, gx, gz, 3u64))
+                    let eff_density = pe_math.f32_clamp(rule.density * bw, 0.0f32, 1.0f32)
+                    if density_roll > eff_density { valid = false }
+                }
+                if valid {
+                    // Check inter-species exclusion discs stamped by higher-priority species
+                    for ei in 0u64..exclusions.len() {
+                        let ex = exclusions[ei]
+                        let dx = wx - ex.x
+                        let dz = wz - ex.z
+                        if dx * dx + dz * dz < ex.radius_sq {
+                            if ex.tags.is_empty() || rule.exclude_tags.is_empty() || biome_tags_overlap(rule.exclude_tags.view_of(), ex.tags.view_of()) {
+                                valid = false
+                                break
+                            }
+                        }
+                    }
+                }
+                let rank = biome_cell_hash(cfg.world_seed, task.salt, gx, gz, 4u64)
+                grid.push(MisGridCell {
+                    gx
+                    gz
+                    x: wx
+                    z: wz
+                    rank
+                    biome_weight: bw
+                    elevation_m: sample.elevation_m
+                    slope_deg: sample.slope_deg
+                    normal: sample.normal
+                    state: if valid { 1u8 } else { 0u8 }
+                })
+            }
+        }
+
+        // Bounded-depth deterministic Maximal Independent Set over 5x5 grid stencil
+        // (cell_step = r_min / sqrt(2) guarantees any point within r_min lies in |dx|<=2, |dz|<=2)
+        let winners = Vec.filled<bool>(nx * nz, false)
+        for _ in 0u32..rounds {
+            for ci in 0u64..(nx * nz) { winners[ci] = false }
+            for iz in 0u64..nz {
+                for ix in 0u64..nx {
+                    let ci = iz * nx + ix
+                    if grid[ci].state != 1u8 { continue }
+                    let px = grid[ci].x
+                    let pz = grid[ci].z
+                    let pr = grid[ci].rank
+                    let p_gx = grid[ci].gx
+                    let p_gz = grid[ci].gz
+                    let is_local_max = true
+                    let dz_lo = if iz >= 2u64 { iz - 2u64 } else { 0u64 }
+                    let dz_hi = if iz + 2u64 < nz { iz + 2u64 } else { nz - 1u64 }
+                    let dx_lo = if ix >= 2u64 { ix - 2u64 } else { 0u64 }
+                    let dx_hi = if ix + 2u64 < nx { ix + 2u64 } else { nx - 1u64 }
+                    for nz_i in dz_lo..(dz_hi + 1u64) {
+                        for nx_i in dx_lo..(dx_hi + 1u64) {
+                            let ni = nz_i * nx + nx_i
+                            if ni == ci || grid[ni].state != 1u8 { continue }
+                            let ddx = px - grid[ni].x
+                            let ddz = pz - grid[ni].z
+                            if ddx * ddx + ddz * ddz < r_min_sq {
+                                let nr = grid[ni].rank
+                                let loses = nr > pr
+                                    || (nr == pr && (grid[ni].gx > p_gx || (grid[ni].gx == p_gx && grid[ni].gz > p_gz)))
+                                if loses {
+                                    is_local_max = false
+                                    break
+                                }
+                            }
+                        }
+                        if !is_local_max { break }
+                    }
+                    if is_local_max { winners[ci] = true }
+                }
+            }
+            // Mark winners accepted & suppress all conflicting active neighbors
+            for iz in 0u64..nz {
+                for ix in 0u64..nx {
+                    let ci = iz * nx + ix
+                    if !winners[ci] { continue }
+                    grid[ci].state = 2u8
+                    let px = grid[ci].x
+                    let pz = grid[ci].z
+                    let dz_lo = if iz >= 2u64 { iz - 2u64 } else { 0u64 }
+                    let dz_hi = if iz + 2u64 < nz { iz + 2u64 } else { nz - 1u64 }
+                    let dx_lo = if ix >= 2u64 { ix - 2u64 } else { 0u64 }
+                    let dx_hi = if ix + 2u64 < nx { ix + 2u64 } else { nx - 1u64 }
+                    for nz_i in dz_lo..(dz_hi + 1u64) {
+                        for nx_i in dx_lo..(dx_hi + 1u64) {
+                            let ni = nz_i * nx + nx_i
+                            if ni == ci || grid[ni].state != 1u8 { continue }
+                            let ddx = px - grid[ni].x
+                            let ddz = pz - grid[ni].z
+                            if ddx * ddx + ddz * ddz < r_min_sq {
+                                grid[ni].state = 0u8
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Emit accepted instances strictly owned by [tile_x0, tile_x1) x [tile_z0, tile_z1)
+        // and stamp exclusions strictly from points inside `tile ± out_halo` (the exact MIS
+        // interior, never reaching into the unpadded `mis_halo` border).
+        let excl_x0 = tile_x0 - out_halo
+        let excl_x1 = tile_x1 + out_halo
+        let excl_z0 = tile_z0 - out_halo
+        let excl_z1 = tile_z1 + out_halo
+        let excl_r_sq = rule.exclusion_radius_m * rule.exclusion_radius_m
+
+        for ci in 0u64..(nx * nz) {
+            if grid[ci].state != 2u8 { continue }
+            let wx = grid[ci].x
+            let wz = grid[ci].z
+            if rule.exclusion_radius_m > 0.0f32 && out_halo > 0.0f32
+                && wx >= excl_x0 && wx <= excl_x1 && wz >= excl_z0 && wz <= excl_z1
+            {
+                exclusions.push(ExclusionStamp {
+                    x: wx
+                    z: wz
+                    radius_sq: excl_r_sq
+                    tags: biome_str_vec_clone(rule.tags.view_of())
+                })
+            }
+            if wx >= tile_x0 && wx < tile_x1 && wz >= tile_z0 && wz < tile_z1 {
+                let u_scale = biome_hash_unit_f32(biome_cell_hash(cfg.world_seed, task.salt, grid[ci].gx, grid[ci].gz, 5u64))
+                let u_yaw = biome_hash_unit_f32(biome_cell_hash(cfg.world_seed, task.salt, grid[ci].gx, grid[ci].gz, 6u64))
+                let u_tilt_x = biome_hash_unit_f32(biome_cell_hash(cfg.world_seed, task.salt, grid[ci].gx, grid[ci].gz, 7u64))
+                let u_tilt_z = biome_hash_unit_f32(biome_cell_hash(cfg.world_seed, task.salt, grid[ci].gx, grid[ci].gz, 8u64))
+
+                let sc = rule.scale_range[0u64] + (rule.scale_range[1u64] - rule.scale_range[0u64]) * u_scale
+                let yaw_deg = rule.yaw_jitter_deg[0u64] + (rule.yaw_jitter_deg[1u64] - rule.yaw_jitter_deg[0u64]) * u_yaw
+                let yaw_rad = yaw_deg.to_f64() * (pe_math.PI_F64 / 180.0)
+                let tilt_x = ((u_tilt_x * 2.0f32 - 1.0f32) * rule.max_tilt_deg).to_f64() * (pe_math.PI_F64 / 180.0)
+                let tilt_z = ((u_tilt_z * 2.0f32 - 1.0f32) * rule.max_tilt_deg).to_f64() * (pe_math.PI_F64 / 180.0)
+
+                let q_yaw = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_y(), yaw_rad)
+                let q_tx = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_x(), tilt_x)
+                let q_tz = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_z(), tilt_z)
+                let q_local = q_yaw.mul_quat(q_tx).mul_quat(q_tz).normalize()
+                let q_final = if rule.align_normal {
+                    let n_vec = normalized_surface_normal(grid[ci].normal)
+                    dquat_from_rotation_arc(pe_math.DVec3.unit_y(), n_vec).mul_quat(q_local).normalize()
+                } else {
+                    q_local
+                }
+
+                let tr = Transform {
+                    translation: [canonical_f32(wx), canonical_f32(grid[ci].elevation_m), canonical_f32(wz)]
+                    rotation: dquat_to_f32_array(q_final)
+                    scale: [canonical_f32(sc), canonical_f32(sc), canonical_f32(sc)]
+                }
+                instances.push(BiomeInstance {
+                    tile_x: cell_x
+                    tile_z: cell_z
+                    grid_x: grid[ci].gx
+                    grid_z: grid[ci].gz
+                    biome_id: biome.id.clone()
+                    species_id: rule.species_id.clone()
+                    prefab: rule.prefab.clone()
+                    biome_weight: grid[ci].biome_weight
+                    transform: tr
+                    slope_deg: grid[ci].slope_deg
+                    elevation_m: grid[ci].elevation_m
+                    exclusion_radius_m: rule.exclusion_radius_m
+                    tags: biome_str_vec_clone(rule.tags.view_of())
+                })
+            }
+        }
+    }
+
+    sort_biome_instances(mut instances)
+    let digest_hex = biome_tile_digest(instances.view_of())
+    BiomeTileResult {
+        cell_x
+        cell_z
+        tile_size_m: cfg.tile_size_m
+        instances: move instances
+        digest_hex: move digest_hex
+    }
+}
+
+/// Evaluate an arbitrary list of tiles in ANY order, returning canonically ordered tiles,
+/// merged instances, and a bit-exact BLAKE3 digest (`[A, B] == [B, A]`).
+@deterministic
+pub fn BiomeEvaluator.evaluate_tiles(e: BiomeEvaluator, cells: [[i32; 2]]) -> BiomeBatchResult fails { PcgError } {
+    let tiles = Vec.with_capacity<BiomeTileResult>(cells.len())
+    for i in 0u64..cells.len() {
+        tiles.push(e.evaluate_tile(cells[i][0u64], cells[i][1u64])?)
+    }
+    // Sort tile results canonically by (cell_x, cell_z)
+    let nt = tiles.len()
+    let i: u64 = 1u64
+    while i < nt {
+        let j = i
+        while j > 0u64 {
+            let a = tiles[j - 1u64]
+            let b = tiles[j]
+            if b.cell_x < a.cell_x || (b.cell_x == a.cell_x && b.cell_z < a.cell_z) {
+                tiles.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+    let all_instances = Vec.new<BiomeInstance>()
+    for ti in 0u64..tiles.len() {
+        for ii in 0u64..tiles[ti].instances.len() {
+            all_instances.push(tiles[ti].instances[ii].clone_instance())
+        }
+    }
+    sort_biome_instances(mut all_instances)
+    let digest_hex = biome_tile_digest(all_instances.view_of())
+    BiomeBatchResult {
+        tiles: move tiles
+        instances: move all_instances
+        digest_hex: move digest_hex
+    }
+}
+
+// ============================================================================
+// Declarative Authoring JSON Bridge (`geometry.scatter` & `geometry.pcg`)
+// ============================================================================
+
+priv fn biome_parse_pair_f32(v: std.json.Value, key: str, fallback: [f32; 2]) -> [f32; 2] fails { PcgError } {
+    let .Some(fv) = jget(v, key) else { return fallback }
+    if fv is .Null { return fallback }
+    let .List { items } = fv else { fail pcg_err("biomeConfig.${key} must be a [min, max] array") }
+    if items.len() != 2u64 { fail pcg_err("biomeConfig.${key} must have 2 elements") }
+    let .Some(a) = j_as_f32(items[0u64]) else { fail pcg_err("biomeConfig.${key}[0] must be a number") }
+    let .Some(b) = j_as_f32(items[1u64]) else { fail pcg_err("biomeConfig.${key}[1] must be a number") }
+    [a, b]
+}
+
+priv fn biome_parse_str_list(v: std.json.Value, key: str) -> Vec<str> fails { PcgError } {
+    let out = Vec.new<str>()
+    let .Some(fv) = jget(v, key) else { return out }
+    if fv is .Null { return out }
+    let .List { items } = fv else { fail pcg_err("biomeConfig.${key} must be an array of strings") }
+    for i in 0u64..items.len() {
+        let .Some(s) = j_as_str(items[i]) else { fail pcg_err("biomeConfig.${key}[${i}] must be a string") }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn biome_parse_override_mode(raw: str) -> BiomeOverrideMode fails { PcgError } {
+    if raw == "subtract" || raw == "Subtract" { return .Subtract }
+    if raw == "force" || raw == "Force" { return .Force }
+    if raw == "blendBoost" || raw == "BlendBoost" { return .BlendBoost }
+    fail pcg_err("unknown biome override mode `${raw}` (expected subtract, force, or blendBoost)")
+}
+
+priv fn biome_parse_species_rule(v: std.json.Value) -> BiomeSpeciesRule fails { PcgError } {
+    if !v.is_object() { fail pcg_err("biome species rule must be an object") }
+    let sid = jget_str(v, "speciesId") ?? (jget_str(v, "id") ?? "")
+    if sid.is_empty() { fail pcg_err("biome species rule requires speciesId") }
+    let min_spacing = jget_f32(v, "minSpacing") ?? (jget_f32(v, "spacing") ?? 4.0f32)
+    let r = BiomeSpeciesRule.default(sid, min_spacing)
+    if jget_str(v, "prefab") is .Some(pf) && !pf.is_empty() { r.prefab = move pf }
+    if jget_f32(v, "density") is .Some(d) { r.density = d }
+    r.scale_range = biome_parse_pair_f32(v, "scaleRange", r.scale_range)?
+    r.yaw_jitter_deg = biome_parse_pair_f32(v, "yawJitterDeg", r.yaw_jitter_deg)?
+    if jget_f32(v, "maxTiltDeg") is .Some(t) { r.max_tilt_deg = t }
+    if jget_bool(v, "alignNormal") is .Some(an) { r.align_normal = an }
+    if jget_i64(v, "priority") is .Some(p) { r.priority = p.to_i32() }
+    if jget_f32(v, "exclusionRadius") is .Some(er) { r.exclusion_radius_m = er }
+    if jget_f32(v, "minBiomeWeight") is .Some(mw) { r.min_biome_weight = mw }
+    r.tags = biome_parse_str_list(v, "tags")?
+    r.exclude_tags = biome_parse_str_list(v, "excludeTags")?
+    r.validate()?
+    r
+}
+
+priv fn biome_parse_definition(v: std.json.Value) -> BiomeDefinition fails { PcgError } {
+    if !v.is_object() { fail pcg_err("biome definition must be an object") }
+    let id = jget_str(v, "id") ?? ""
+    if id.is_empty() { fail pcg_err("biome definition requires id") }
+    let prio = match jget_i64(v, "priority") { .Some(p) => p.to_i32(), .None => 0i32 }
+    let b = BiomeDefinition.default(id, prio)
+    b.elevation_band = biome_parse_pair_f32(v, "elevationBand", b.elevation_band)?
+    b.slope_band = biome_parse_pair_f32(v, "slopeBand", b.slope_band)?
+    b.moisture_range = biome_parse_pair_f32(v, "moistureRange", b.moisture_range)?
+    b.temperature_range = biome_parse_pair_f32(v, "temperatureRange", b.temperature_range)?
+    if jget_f32(v, "blendRadius") is .Some(br) { b.blend_radius = br }
+    b.exclude_tags = biome_parse_str_list(v, "excludeTags")?
+    if jget(v, "species") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            b.species.push(biome_parse_species_rule(items[i])?)
+        }
+    }
+    b.validate()?
+    b
+}
+
+priv fn biome_parse_spline_volume(v: std.json.Value) -> BiomeSplineVolume fails { PcgError } {
+    if !v.is_object() { fail pcg_err("biome splineVolume must be an object") }
+    let id = jget_str(v, "id") ?? "volume"
+    let target_biome_id = jget_str(v, "targetBiomeId") ?? ""
+    let mode_s = jget_str(v, "mode") ?? "subtract"
+    let mode = biome_parse_override_mode(mode_s)?
+    let prio = match jget_i64(v, "priority") { .Some(p) => p.to_i32(), .None => 1000i32 }
+    let closed = jget_bool(v, "closed") ?? false
+    let half_w = jget_f32(v, "halfWidth") ?? 0.0f32
+    let falloff = jget_f32(v, "falloff") ?? 0.0f32
+    let subs = match jget_u64(v, "subdivisions") { .Some(u) => u.to_u32(), .None => 1u32 }
+    let strength = jget_f32(v, "strength") ?? 1.0f32
+
+    let pts = Vec.new<[f32; 2]>()
+    let .Some(.List { items: pt_items }) = jget(v, "points") else {
+        fail pcg_err("biome splineVolume `${id}` requires points array [[x, z], ...]")
+    }
+    for i in 0u64..pt_items.len() {
+        let .Some(pt) = j_as_vec2_f32(pt_items[i]) else {
+            fail pcg_err("biome splineVolume `${id}`.points[${i}] must be [x, z]")
+        }
+        pts.push(pt)
+    }
+    if pts.len() < 2u64 {
+        fail pcg_err("biome splineVolume `${id}` requires at least 2 points")
+    }
+
+    let vol = if subs > 1u32 {
+        BiomeSplineVolume.from_catmull_rom(
+            id, target_biome_id, mode, prio, pts.view_of(), closed, subs, half_w, falloff,
+        )
+    } else if closed {
+        BiomeSplineVolume.polygon(id, target_biome_id, mode, prio, move pts, falloff)
+    } else {
+        let r = BiomeSplineVolume.road(id, move pts, half_w, falloff)
+        r.target_biome_id = move target_biome_id
+        r.mode = mode
+        r.priority = prio
+        move r
+    }
+    vol.strength = pe_math.f32_clamp(strength, 0.0f32, 1.0f32)
+    vol.exclude_tags = biome_parse_str_list(v, "excludeTags")?
+    vol
+}
+
+/// Parses a declarative JSON `biomeConfig` object into `(BiomeWorldConfig, requested_tiles)`.
+pub fn BiomeWorldConfig.from_json(
+    v: std.json.Value,
+    default_terrain: Terrain,
+) -> (BiomeWorldConfig, Vec<[i32; 2]>) fails { PcgError } {
+    if !v.is_object() { fail pcg_err("biomeConfig must be a JSON object") }
+    let seed = match jget_u64(v, "seed") { .Some(u) => u.to_u32(), .None => 1u32 }
+    let tile_size = jget_f32(v, "tileSize") ?? 32.0f32
+    let terrain = if jget(v, "terrain") is .Some(tv) && tv.is_object() {
+        Terrain.from_json(tv)?
+    } else {
+        default_terrain.clone_terrain()
+    }
+    let cfg = BiomeWorldConfig.default(seed, tile_size, move terrain)
+    if jget_bool(v, "enabled") is .Some(en) { cfg.enabled = en }
+    if jget_u64(v, "misRounds") is .Some(mr) { cfg.mis_rounds = mr.to_u32() }
+
+    if jget(v, "climate") is .Some(cv) && cv.is_object() {
+        if jget_f32(cv, "baseTemperature") is .Some(x) { cfg.climate.base_temperature = x }
+        if jget_f32(cv, "elevationLapsePer100m") is .Some(x) { cfg.climate.elevation_lapse_per_100m = x }
+        if jget_f32(cv, "temperatureNoiseWavelength") is .Some(x) { cfg.climate.temperature_noise_wavelength_m = x }
+        if jget_f32(cv, "temperatureNoiseAmplitude") is .Some(x) { cfg.climate.temperature_noise_amplitude = x }
+        if jget_f32(cv, "baseMoisture") is .Some(x) { cfg.climate.base_moisture = x }
+        if jget_f32(cv, "moistureNoiseWavelength") is .Some(x) { cfg.climate.moisture_noise_wavelength_m = x }
+        if jget_f32(cv, "moistureNoiseAmplitude") is .Some(x) { cfg.climate.moisture_noise_amplitude = x }
+    }
+
+    if jget(v, "biomes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            cfg.biomes.push(biome_parse_definition(items[i])?)
+        }
+    }
+    if jget(v, "splineVolumes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            cfg.spline_volumes.push(biome_parse_spline_volume(items[i])?)
+        }
+    }
+
+    let cells = Vec.new<[i32; 2]>()
+    if jget(v, "tiles") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let .List { items: pair } = items[i] else { fail pcg_err("biomeConfig.tiles[${i}] must be [cx, cz]") }
+            if pair.len() != 2u64 { fail pcg_err("biomeConfig.tiles[${i}] must be [cx, cz]") }
+            let .Some(cx) = j_as_i64(pair[0u64]) else { fail pcg_err("biomeConfig.tiles[${i}][0] must be integer") }
+            let .Some(cz) = j_as_i64(pair[1u64]) else { fail pcg_err("biomeConfig.tiles[${i}][1] must be integer") }
+            cells.push([cx.to_i32(), cz.to_i32()])
+        }
+    } else if jget(v, "bounds") is .Some(.List { items: b_items }) && b_items.len() == 4u64 {
+        let x0 = j_as_f32(b_items[0u64]) ?? 0.0f32
+        let z0 = j_as_f32(b_items[1u64]) ?? 0.0f32
+        let x1 = j_as_f32(b_items[2u64]) ?? tile_size
+        let z1 = j_as_f32(b_items[3u64]) ?? tile_size
+        let inv = 1.0f32 / pe_math.f32_max(cfg.tile_size_m, 2.0f32)
+        let cx0 = std.f32.floor(pe_math.f32_min(x0, x1) * inv).to_i32()
+        let cz0 = std.f32.floor(pe_math.f32_min(z0, z1) * inv).to_i32()
+        let cx1 = std.f32.floor((pe_math.f32_max(x0, x1) - 1.0e-4f32) * inv).to_i32()
+        let cz1 = std.f32.floor((pe_math.f32_max(z0, z1) - 1.0e-4f32) * inv).to_i32()
+        let max_tiles: u64 = 64u64
+        for cz in cz0..(cz1 + 1i32) {
+            for cx in cx0..(cx1 + 1i32) {
+                if cells.len() >= max_tiles { break }
+                cells.push([cx, cz])
+            }
+            if cells.len() >= max_tiles { break }
+        }
+    }
+    if cells.is_empty() {
+        cells.push([0i32, 0i32])
+    }
+    cfg.validate()?
+    (move cfg, move cells)
+}
+
+/// Serializes a `BiomeBatchResult` into canonical authoring JSON with optional paging slice.
+pub fn BiomeBatchResult.to_json(res: BiomeBatchResult, offset: u64, limit: u64) -> std.json.Value {
+    let tile_rows = Vec.with_capacity<std.json.Value>(res.tiles.len())
+    for i in 0u64..res.tiles.len() {
+        let t = res.tiles[i]
+        let to = JObj.new()
+        to.put("cell", jlist([ji32(t.cell_x), ji32(t.cell_z)]))
+        to.put("tileSize", jf32(t.tile_size_m))
+        to.put("count", ju64(t.instances.len()))
+        to.put("digest", jstr(t.digest_hex))
+        tile_rows.push(to.build())
+    }
+    let total = res.instances.len()
+    let start = if offset < total { offset } else { total }
+    let end = min_u64(total, start + limit)
+    let placements = Vec.with_capacity<std.json.Value>(end - start)
+    for i in start..end {
+        let inst = res.instances[i]
+        let tr = JObj.new()
+        tr.put("translation", jvec3(inst.transform.translation))
+        tr.put("rotation", jvec4(inst.transform.rotation))
+        tr.put("scale", jvec3(inst.transform.scale))
+        let io = JObj.new()
+        io.put("tile", jlist([ji32(inst.tile_x), ji32(inst.tile_z)]))
+        io.put("grid", jlist([ji32(inst.grid_x), ji32(inst.grid_z)]))
+        io.put("biomeId", jstr(inst.biome_id))
+        io.put("speciesId", jstr(inst.species_id))
+        io.put("prefab", jstr(inst.prefab))
+        io.put("biomeWeight", jf32(inst.biome_weight))
+        io.put("elevation", jf32(inst.elevation_m))
+        io.put("slopeDegrees", jf32(inst.slope_deg))
+        io.put("exclusionRadius", jf32(inst.exclusion_radius_m))
+        io.put("transform", tr.build())
+        io.put("tags", jstr_list(inst.tags.view_of()))
+        placements.push(io.build())
+    }
+    let o = JObj.new()
+    o.put("mode", jstr("biomeCore"))
+    o.put("biomeDigest", jstr(res.digest_hex))
+    o.put("tileCount", ju64(res.tiles.len()))
+    o.put("totalInstances", ju64(total))
+    o.put("offset", ju64(start))
+    o.put("truncated", jbool(end < total))
+    o.put("tiles", jlist(move tile_rows))
+    o.put("placements", jlist(move placements))
+    o.build()
+}
+
+/// Evaluates a JSON `biomeConfig` scatter request deterministically for `geometry.scatter`.
+pub fn evaluate_biome_scatter_json(
+    v: std.json.Value,
+    default_terrain: Terrain,
+    slice_opt: Option<std.json.Value>,
+) -> std.json.Value fails { PcgError } {
+    let (cfg, cells) = BiomeWorldConfig.from_json(v, default_terrain)?
+    let eval = BiomeEvaluator.new(move cfg)?
+    let batch = eval.evaluate_tiles(cells.view_of())?
+    let offset = match slice_opt {
+        .Some(sv) => jget_u64(sv, "offset") ?? 0u64
+        .None => 0u64
+    }
+    let limit = match slice_opt {
+        .Some(sv) => jget_u64(sv, "limit") ?? 4096u64
+        .None => 4096u64
+    }
+    batch.to_json(offset, limit)
+}

@@ -1,0 +1,519 @@
+/// Shapes, forces and the first state of a particle.
+namespace pe_vfx
+
+// ============================================================================
+// Stage Masks & Shape / Velocity Sampling (`spawn.rs`, `update.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Stages {
+    pub birth: u32
+    pub motion: u32
+    pub contacts: u32
+    pub appearance: u32
+}
+
+@deterministic
+pub fn Stages.new(e: PlanEmitter) -> Stages {
+    let birth: u32 = 0u32
+    let motion: u32 = 0u32
+    let contacts: u32 = 0u32
+    let appearance: u32 = 0u32
+    for i in 0u64..e.module_count.to_u64() {
+        let op = e.modules[i].op
+        let bit = 1u32 << i.to_u32()
+        if op == OP_BIRTH || op == OP_RESPONSE { birth = birth | bit }
+        else if op == OP_COLLIDE { contacts = contacts | bit }
+        else if op == OP_OPACITY || op == OP_SIZE || op == OP_COLOR || op == OP_STRETCH || op == OP_ROTATION || op == OP_TEMPERATURE {
+            appearance = appearance | bit
+        } else {
+            motion = motion | bit
+        }
+    }
+    Stages { birth, motion, contacts, appearance }
+}
+
+@deterministic
+pub fn spline_path(points: [[f32; 4]], distance: f32) -> [f32; 3] {
+    let n = points.len()
+    for i in 0u64..(n - 1u64) {
+        let a = points[i]
+        let b = points[i + 1u64]
+        if distance <= b[3u64] {
+            let len = b[3u64] - a[3u64]
+            let t = if len <= 0.0f32 { 0.0f32 } else { pe_math.f32_clamp((distance - a[3u64]) / len, 0.0f32, 1.0f32) }
+            return v3_mix(v3_xyz(a), v3_xyz(b), t)
+        }
+    }
+    v3_xyz(points[n - 1u64])
+}
+
+@deterministic
+@inline
+pub fn spawn_velocity(e: PlanEmitter, seed: u32) -> [f32; 3] {
+    [
+        e.velocity[0u64] + (2.0f32 * vfx_random(seed, 8u32) - 1.0f32) * e.spread[0u64],
+        e.velocity[1u64] + (2.0f32 * vfx_random(seed, 9u32) - 1.0f32) * e.spread[1u64],
+        e.velocity[2u64] + (2.0f32 * vfx_random(seed, 10u32) - 1.0f32) * e.spread[2u64],
+    ]
+}
+
+@deterministic
+@inline
+pub fn emitter_salt(plan: Plan, ei: u64, seed: u32) -> u32 {
+    vfx_hash(seed ^ (if plan.members[ei] == 0u32 { plan.emitters[ei].key } else { plan.emitter_salts[ei] }))
+}
+
+@deterministic
+@inline
+pub fn shape_scale(e: PlanEmitter, inst: Instance) -> f32 {
+    let base = if e.shape_scale == 0.0f32 && e.shape_scale_param == 0u32 { 1.0f32 } else { e.shape_scale }
+    pe_math.f32_max(base * inst.factor(e.shape_scale_param), 0.0f32)
+}
+
+@deterministic
+pub fn sample_shape(plan: Plan, ei: u64, e: PlanEmitter, seed: u32, inst: Instance) -> [f32; 3] {
+    if e.shape == 0u32 { return e.a }
+    if e.shape == 1u32 {
+        let p = v3_mix(e.a, e.b, vfx_random(seed, 0u32))
+        let s = shape_scale(e, inst)
+        if s == 1.0f32 { return p }
+        let center = v3_scale(v3_add(e.a, e.b), 0.5f32)
+        return v3_add(center, v3_scale(v3_sub(p, center), s))
+    }
+    if e.shape == 2u32 {
+        let p: [f32; 3] = [
+            e.a[0u64] + (e.b[0u64] - e.a[0u64]) * vfx_random(seed, 0u32),
+            e.a[1u64] + (e.b[1u64] - e.a[1u64]) * vfx_random(seed, 1u32),
+            e.a[2u64] + (e.b[2u64] - e.a[2u64]) * vfx_random(seed, 2u32),
+        ]
+        let s = shape_scale(e, inst)
+        if s == 1.0f32 { return p }
+        let center = v3_scale(v3_add(e.a, e.b), 0.5f32)
+        return v3_add(center, v3_scale(v3_sub(p, center), s))
+    }
+    let u = vfx_random(seed, 0u32)
+    let v = vfx_random(seed, 1u32)
+    let w = vfx_random(seed, 2u32)
+    let sv = shape_scale(e, inst)
+    if e.shape == 3u32 {
+        let y = u * 2.0f32 - 1.0f32
+        let r = vfx_root(1.0f32 - y * y)
+        let (sn, cs) = vfx_sincos(VFX_TAU * v)
+        return v3_add(e.a, v3_scale([cs * r, y, sn * r], vfx_cube_root(w) * e.radius * sv))
+    }
+    if e.shape == 4u32 {
+        let (sn, cs) = vfx_sincos(VFX_TAU * v)
+        return v3_add(e.a, v3_scale([cs, 0.0f32, sn], e.radius * sv * vfx_root(u)))
+    }
+    if e.shape == 5u32 {
+        let (sn, cs) = vfx_sincos(VFX_TAU * v)
+        let axis = v3_unit(v3_sub(e.b, e.a))
+        let basis = if std.f32.abs(axis[1u64]) < 0.9f32 { [0.0f32, 1.0f32, 0.0f32] } else { [1.0f32, 0.0f32, 0.0f32] }
+        let x = v3_unit(v3_cross(axis, basis))
+        let y = v3_cross(axis, x)
+        let t = vfx_cube_root(w)
+        return v3_add(v3_mix(e.a, e.b, t), v3_scale(v3_add(v3_scale(x, cs), v3_scale(y, sn)), e.radius * sv * t * vfx_root(u)))
+    }
+    let pts = inst.shape_points_slice(plan, ei, e)
+    let last = pts.len() - 1u64
+    let p: [f32; 3] = if e.shape == 6u32 {
+        spline_path(pts, u * pts[last][3u64])
+    } else if e.shape == 7u32 {
+        let picked = pts[last]
+        for k in 0u64..pts.len() {
+            if u < pts[k][3u64] { picked = pts[k]; break }
+        }
+        v3_xyz(picked)
+    } else {
+        let base: u64 = last - 2u64
+        let k: u64 = 0u64
+        while k + 3u64 <= pts.len() {
+            if u < pts[k][3u64] { base = k; break }
+            k += 3u64
+        }
+        v3_mix(v3_xyz(pts[base]), v3_mix(v3_xyz(pts[base + 1u64]), v3_xyz(pts[base + 2u64]), w), vfx_root(v))
+    }
+    if sv == 1.0f32 { p } else { v3_scale(p, sv) }
+}
+
+@deterministic
+priv fn birth_sample(plan: Plan, ei: u64, v: Instance, seed: u32, event: Option<Pending>, t: f32, teleport: bool) -> ([f32; 3], [f32; 3]) {
+    let e = plan.emitters[ei]
+    let local = sample_shape(plan, ei, e, seed, v)
+    let vel = spawn_velocity(e, seed)
+    match event {
+        .Some(parent) => {
+            vel = v3_add(vel, v3_scale(parent.velocity, parent.inherit))
+            (v3_add(parent.point, local), vel)
+        }
+        .None => {
+            let old = v.previous.point(local)
+            let now = v.current.point(local)
+            let delta = v3_sub(now, old)
+            vel = v.current.vector(vel)
+            if !teleport && e.inherit != 0.0f32 {
+                vel = v3_add(vel, v3_scale(delta, 60.0f32 * e.inherit))
+            }
+            let pos = if teleport { now } else { v3_mix(old, now, t) }
+            (pos, vel)
+        }
+    }
+}
+
+@deterministic
+priv fn inherited_attrs(plan: Plan, attrs_in: [f32; 4], parent: Option<Pending>) -> [f32; 4] {
+    let attrs = attrs_in
+    if parent is .Some(row) {
+        if row.event >= MODULE_EVENT {
+            let sig = plan.signals[row.parent_emitter.to_u64() * 8u64 + (row.event - MODULE_EVENT).to_u64()]
+            for k in 0u64..4u64 {
+                if sig.copy[k] != 0u32 { attrs[k] = row.attrs[sig.copy[k].to_u64() - 1u64] }
+            }
+        }
+    }
+    attrs
+}
+
+// ============================================================================
+// Appearance, Vector Field, Curl Noise, Orbit, Instance Forces (`output.rs`, `update.rs`)
+// ============================================================================
+
+@deterministic
+pub fn eval_appearance(plan: Plan, e: PlanEmitter, v: Instance, mut p: Particle, stages: Stages) -> bool {
+    let b = p.body
+    let tint = b.tint
+    let width = b.size * v.factor(e.width_param)
+    let stretch = e.stretch
+    let rotation = b.rotation
+    if e.tint_param != 0u32 {
+        tint = v4_product(tint, v.params[e.tint_param.to_u64() - 1u64])
+    }
+    let t = pe_math.f32_clamp(b.age / b.life, 0.0f32, 1.0f32)
+    let mask = stages.appearance
+    while mask != 0u32 {
+        let idx = ctz_u32(mask).to_u64()
+        mask = mask & (mask - 1u32)
+        let m = e.modules[idx]
+        let x = if m.curve > 0u32 { sample_curve(plan.curves[v.curve_index(plan, m.curve)], t) } else { m.a }
+        let factor = v.factor(m.param)
+        if m.op == OP_OPACITY { tint[3u64] = tint[3u64] * x[0u64] * factor }
+        else if m.op == OP_SIZE { width = width * x[0u64] * factor }
+        else if m.op == OP_COLOR {
+            tint = v4_product(tint, [x[0u64] * factor, x[1u64] * factor, x[2u64] * factor, x[3u64] * factor])
+        } else if m.op == OP_ROTATION { rotation = x[0u64] * factor }
+        else if m.op == OP_TEMPERATURE {
+            let white = temperature_rgb(x[0u64] * factor)
+            for k in 0u64..3u64 { tint[k] = tint[k] * white[k] }
+        } else {
+            stretch = stretch * x[0u64] * factor
+        }
+    }
+    if !finite4(tint) || !std.f32.is_finite(width) || !std.f32.is_finite(rotation)
+        || !std.f32.is_finite(stretch) || !finite3(b.position) || !finite3(b.velocity)
+        || b.life <= 0.0f32 || !std.f32.is_finite(b.life)
+    {
+        return false
+    }
+    tint[3u64] = pe_math.f32_clamp(tint[3u64] * v.fade(), 0.0f32, 1.0f32)
+    p.tint = tint
+    p.width = pe_math.f32_max(width, 0.0f32)
+    p.stretch = pe_math.f32_max(stretch, 0.0f32)
+    p.body.rotation = rotation
+    true
+}
+
+@deterministic
+pub fn projected_endpoints(inst: Instance, a: Particle, tick: u32, factor: f32) -> ([f32; 3], [f32; 3]) {
+    let pos = a.body.position
+    let prev = a.body.previous
+    if factor != 1.0f32 {
+        let s_pos = v3_add(inst.current.position, v3_scale(v3_sub(pos, inst.current.position), factor))
+        if finite3(s_pos) { pos = s_pos }
+        if a.born == tick {
+            prev = pos
+        } else {
+            let s_prev = v3_add(inst.previous.position, v3_scale(v3_sub(prev, inst.previous.position), factor))
+            if finite3(s_prev) { prev = s_prev }
+        }
+    }
+    (pos, prev)
+}
+
+@deterministic
+priv fn sample_vector_field(v: [f32; 3], points: [[f32; 4]], m: PlanModule) -> [f32; 3] {
+    let d0 = m.b[0u64].to_u64()
+    let d1 = m.b[1u64].to_u64()
+    let d2 = m.b[2u64].to_u64()
+    let dims = [d0, d1, d2]
+    let a = [0u64; 3]
+    let b = [0u64; 3]
+    let f = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let q = pe_math.f32_clamp((v[i] - m.a[i]) / m.a[3u64], 0.0f32, (dims[i] - 1u64).to_f32())
+        a[i] = q.to_u64()
+        b[i] = if a[i] + 1u64 < dims[i] - 1u64 { a[i] + 1u64 } else { dims[i] - 1u64 }
+        f[i] = q - a[i].to_f32()
+    }
+    let v000 = v3_xyz(points[(a[2u64] * d1 + a[1u64]) * d0 + a[0u64]])
+    let v100 = v3_xyz(points[(a[2u64] * d1 + a[1u64]) * d0 + b[0u64]])
+    let v010 = v3_xyz(points[(a[2u64] * d1 + b[1u64]) * d0 + a[0u64]])
+    let v110 = v3_xyz(points[(a[2u64] * d1 + b[1u64]) * d0 + b[0u64]])
+    let v001 = v3_xyz(points[(b[2u64] * d1 + a[1u64]) * d0 + a[0u64]])
+    let v101 = v3_xyz(points[(b[2u64] * d1 + a[1u64]) * d0 + b[0u64]])
+    let v011 = v3_xyz(points[(b[2u64] * d1 + b[1u64]) * d0 + a[0u64]])
+    let v111 = v3_xyz(points[(b[2u64] * d1 + b[1u64]) * d0 + b[0u64]])
+    let r00 = v3_mix(v000, v100, f[0u64])
+    let r10 = v3_mix(v010, v110, f[0u64])
+    let r01 = v3_mix(v001, v101, f[0u64])
+    let r11 = v3_mix(v011, v111, f[0u64])
+    let l0 = v3_mix(r00, r10, f[1u64])
+    let l1 = v3_mix(r01, r11, f[1u64])
+    v3_mix(l0, l1, f[2u64])
+}
+
+@deterministic
+priv fn curl_noise(pos: [f32; 3], t: f32, freq: f32) -> [f32; 3] {
+    let (xs, xc) = vfx_sincos(pos[0u64] * freq + t)
+    let (ys, yc) = vfx_sincos(pos[1u64] * freq - t)
+    let (zs, zc) = vfx_sincos(pos[2u64] * freq + t * 0.73f32)
+    [ys - zc, zs - xc, xs - yc]
+}
+
+@deterministic
+priv fn rotate_vir_particle(mut b: VirParticle, center: [f32; 3], axis: [f32; 3], angle: f32) {
+    let (sn, cs) = vfx_sincos(angle)
+    b.position = v3_add(center, v3_rotate(v3_sub(b.position, center), axis, sn, cs))
+    b.velocity = v3_rotate(b.velocity, axis, sn, cs)
+}
+
+@deterministic
+priv fn eval_instance_force(v: Instance, m: PlanModule, mut b: VirParticle, dt: f32) {
+    if v.attachment_status != 0u32 { return }
+    let frame = v.current
+    let vec = v3_xyz(m.a)
+    if m.op == OP_INSTANCE_GRAVITY {
+        b.velocity = v3_add(b.velocity, v3_scale(frame.acceleration(vec), dt))
+        return
+    }
+    let center = frame.point(vec)
+    let amount = dt * m.a[3u64]
+    if m.op == OP_INSTANCE_ATTRACT {
+        b.velocity = v3_add(b.velocity, v3_scale(v3_unit(v3_sub(center, b.position)), amount))
+        return
+    }
+    let axis = frame.vector(v3_xyz(m.b))
+    if v3_dot(axis, axis) <= 1.0e-16f32 { return }
+    if m.op == OP_INSTANCE_ORBIT {
+        rotate_vir_particle(mut b, center, v3_unit(axis), amount)
+    } else {
+        let dir = v3_unit(v3_cross(axis, v3_sub(b.position, center)))
+        b.velocity = v3_add(b.velocity, v3_scale(dir, amount))
+    }
+}
+
+@deterministic
+priv fn eval_vir_at_opening(
+    frame: [f32; 3],
+    program: VirProgram,
+    mut b: VirParticle,
+    dt: f32,
+    ordinal: u32,
+    params: [[f32; 4]],
+    birth_random: [f32; 4],
+    ev: Option<VirEventInputs>,
+) -> bool {
+    if frame[0u64] == 0.0f32 && frame[1u64] == 0.0f32 && frame[2u64] == 0.0f32 {
+        return vir_evaluate_input(program, mut b, dt, ordinal, params, birth_random, ev)
+    }
+    let position = b.position
+    let previous = b.previous
+    b.position = v3_sub(position, frame)
+    b.previous = v3_sub(previous, frame)
+    let given = b.position
+    let done = vir_evaluate_input(program, mut b, dt, ordinal, params, birth_random, ev)
+    if b.position[0u64] == given[0u64] && b.position[1u64] == given[1u64] && b.position[2u64] == given[2u64] {
+        b.position = position
+    } else {
+        b.position = v3_add(b.position, frame)
+    }
+    b.previous = previous
+    done
+}
+
+// ============================================================================
+// Birth Initialization, Preview Birth & Analytic Closed-Form Sample
+// ============================================================================
+
+pub struct BirthTraceStep {
+    pub stream: u32
+    pub birth_random: [f32; 4]
+    pub before: VirParticle
+    pub after: VirParticle
+}
+
+priv fn initialize_birth(
+    plan: Plan,
+    e: PlanEmitter,
+    v: Instance,
+    mut particle: Particle,
+    stages: Stages,
+    seed: u32,
+    delivery: Option<(Pending, u32)>,
+    frame: [f32; 3],
+    record_trace: bool,
+    mut trace_out: Vec<BirthTraceStep>,
+) -> bool {
+    let params_view = v.params[0u64..plan.param_count.to_u64()]
+    let mask = stages.birth
+    while mask != 0u32 {
+        let idx = ctz_u32(mask).to_u64()
+        mask = mask & (mask - 1u32)
+        let step = e.modules[idx]
+        let s_hash = vfx_hash(seed ^ step.param)
+        let values: [f32; 4] = [
+            vfx_random(s_hash, 32u32),
+            vfx_random(s_hash, 33u32),
+            vfx_random(s_hash, 34u32),
+            vfx_random(s_hash, 35u32),
+        ]
+        let prior = particle.body
+        let inputs: Option<VirEventInputs> = if step.op == OP_RESPONSE {
+            let .Some((parent, sib_idx)) = delivery else { return false }
+            let shifted = parent
+            shifted.point = v3_sub(parent.point, frame)
+            .Some(shifted.inputs(sib_idx))
+        } else { .None }
+        if !eval_vir_at_opening(frame, plan.programs[step.mode.to_u64()], mut particle.body, VFX_DT, particle.ordinal, params_view, values, inputs) {
+            return false
+        }
+        if record_trace {
+            trace_out.push(BirthTraceStep { stream: step.param, birth_random: values, before: prior, after: particle.body })
+        }
+    }
+    particle.body.previous = particle.body.position
+    particle.origin = particle.body.position
+    true
+}
+
+pub fn preview_birth(
+    plan: Plan,
+    ei: u64,
+    seed: u32,
+    ordinal: u32,
+    position: [f32; 3],
+    params: [[f32; 4]; 16],
+    delivery: Option<Delivery>,
+    mut trace_out: Vec<BirthTraceStep>,
+) -> Option<Particle> {
+    if ei >= plan.emitter_count.to_u64() { return .None }
+    let e = plan.emitters[ei]
+    let anchor = Anchor.world()
+    anchor.position = position
+    let inst = Instance.default()
+    inst.seed = instance_seed(plan, ei, seed)
+    inst.params = params
+    inst.current = anchor
+    inst.previous = anchor
+    let bseed = vfx_hash(emitter_salt(plan, ei, inst.seed) ^ ordinal)
+    let parent_opt: Option<Pending> = match delivery {
+        .Some(d) => {
+            if d.parent.target.to_u64() != ei { return .None }
+            .Some(d.parent)
+        }
+        .None => .None
+    }
+    let (pos, vel) = birth_sample(plan, ei, inst, bseed, parent_opt, 1.0f32, false)
+    let tint = match parent_opt {
+        .Some(row) => if (row.flags & 1u32) != 0u32 { v4_product(e.tint, row.tint) } else { e.tint }
+        .None => e.tint
+    }
+    let row = Particle.default()
+    row.body = VirParticle {
+        position: pos, previous: pos, velocity: vel, age: 0.0f32, life: e.life,
+        size: e.width, rotation: 0.0f32, tint, attrs: inherited_attrs(plan, e.attributes, parent_opt),
+    }
+    row.ordinal = ordinal
+    row.origin = pos
+    let stages = Stages.new(e)
+    let del_pair: Option<(Pending, u32)> = match delivery {
+        .Some(d) => .Some((d.parent, d.index))
+        .None => .None
+    }
+    if !initialize_birth(plan, e, inst, mut row, stages, bseed, del_pair, [0.0f32; 3], true, mut trace_out) {
+        return .None
+    }
+    if !eval_appearance(plan, e, inst, mut row, stages) { return .None }
+    .Some(row)
+}
+
+/// Closed-form analytic motion evaluation (`engine/analytic.rs::sample_motion`).
+@deterministic
+pub fn sample_motion(
+    p: Plan,
+    ei: u64,
+    seed: u32,
+    ordinal: u32,
+    anchor: [f32; 3],
+    ticks: u32,
+) -> Result<Particle, SampleError> {
+    let ec = p.emitter_count.to_u64()
+    if ei >= ec { return .Err(.Emitter) }
+    let e = p.emitters[ei]
+    if (e.flags & EFLAG_LOCAL) != 0u32 { return .Err(.Space) }
+    if e.inherit != 0.0f32 || e.width_param != 0u32 || e.tint_param != 0u32
+        || e.shape_scale_param != 0u32 || (e.flags & 0xff00u32) != 0u32
+        || (p.magic == PLAN_CHOICE_MAGIC && p.choices.shapes[ei] != 0u32)
+    {
+        return .Err(.Dynamic)
+    }
+    let dv = [0.0f32; 3]
+    for i in 0u64..e.module_count.to_u64() {
+        let m = e.modules[i]
+        if m.param != 0u32 || (p.magic == PLAN_CHOICE_MAGIC && m.curve != 0u32 && p.choices.curves[m.curve.to_u64() - 1u64] != 0u32) {
+            return .Err(.Module { index: i })
+        }
+        if m.op == OP_GRAVITY {
+            dv = v3_add(dv, v3_scale(v3_xyz(m.a), VFX_DT))
+        } else if m.op == OP_STRETCH || m.op == OP_OPACITY || m.op == OP_SIZE || m.op == OP_ROTATION || m.op == OP_COLOR || m.op == OP_TEMPERATURE {
+            // supported
+        } else {
+            return .Err(.Module { index: i })
+        }
+    }
+    if e.event_count != 0u32 { return .Err(.Event) }
+    for si in 0u64..ec {
+        let src = p.emitters[si]
+        for j in 0u64..src.event_count.to_u64() {
+            if src.events[j].target.to_u64() == ei { return .Err(.Event) }
+        }
+    }
+    let n = ticks.to_f32()
+    if n * VFX_DT >= e.life { return .Err(.Expired) }
+    let first: i64 = -1i64
+    for i in 0u64..ec {
+        if p.members[i] == p.members[ei] { first = i.to_i64(); break }
+    }
+    if first < 0i64 { return .Err(.Emitter) }
+    let salt = emitter_salt(p, ei, instance_seed(p, first.to_u64(), seed))
+    let birth = vfx_hash(salt ^ ordinal)
+    let inst = Instance.default()
+    let origin = v3_add(anchor, sample_shape(p, ei, e, birth, inst))
+    let vel = spawn_velocity(e, birth)
+    let pos_n = v3_add(origin, v3_scale(v3_add(vel, v3_scale(dv, 0.5f32 * (n + 1.0f32))), n * VFX_DT))
+    let nm1 = pe_math.f32_max(n - 1.0f32, 0.0f32)
+    let prev_n = v3_add(origin, v3_scale(v3_add(vel, v3_scale(dv, 0.5f32 * (nm1 + 1.0f32))), nm1 * VFX_DT))
+    let a = Particle.default()
+    a.body = VirParticle {
+        position: pos_n, previous: prev_n, velocity: v3_add(vel, v3_scale(dv, n)),
+        age: n * VFX_DT, life: e.life, size: e.width, rotation: 0.0f32,
+        tint: e.tint, attrs: e.attributes,
+    }
+    a.ordinal = ordinal
+    a.origin = origin
+    a.ticks = ticks
+    if !finite3(a.body.previous) || !eval_appearance(p, e, inst, mut a, Stages.new(e)) {
+        return .Err(.Nonfinite)
+    }
+    .Ok(a)
+}

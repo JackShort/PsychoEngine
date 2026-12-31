@@ -1,0 +1,250 @@
+/// The render passes of a frame and the camera plane of each.
+namespace pe_cinema
+
+// ============================================================================
+// Pass Registry (`clock.rs::pass`, `traced`, `light`)
+// ============================================================================
+
+/// Returns `(debug_code, integrated)` for a film channel name.
+pub fn pass_info(name: str) -> (u32, bool) fails { CinemaError } {
+    if name == "beauty" { return (0u32, true) }
+    if name == "direct" { return (1u32, true) }
+    if name == "indirect" { return (2u32, true) }
+    if name == "specular" { return (3u32, true) }
+    if name == "emission" { return (10u32, true) }
+    if name == "atmosphere" { return (13u32, true) }
+    if name == "albedo" { return (7u32, false) }
+    if name == "normal" { return (14u32, false) }
+    if name == "depth" { return (11u32, false) }
+    if name == "motion" { return (0u32, false) }
+    if name == "objectId" { return (4u32, false) }
+    if name == "materialId" { return (12u32, false) }
+    if name == "geomNormals" || name == "tangents" || name == "bitangents" || name == "tangentSign"
+        || name == "uv" || name == "backfaces" || name == "position" || name == "roughness"
+        || name == "metallic" || name == "ao" || name == "matcap" {
+        return (0u32, false)
+    }
+    fail cin_err("unknown film channel ${name}")
+}
+
+pub fn traced_buffer(name: str) -> Option<str> {
+    if name == "objectId" || name == "materialId" || name == "depth" { return .Some("sight") }
+    if name == "normal" { return .Some("normals") }
+    if name == "roughness" || name == "metallic" || name == "ao" { return .Some("material") }
+    if name == "motion" || name == "beauty" || name == "interface" || name == "specular" || name == "atmosphere" {
+        return .None
+    }
+    .Some(name.clone())
+}
+
+pub fn is_light_pass(name: str) -> bool {
+    name == "direct" || name == "indirect" || name == "emission"
+}
+
+/// Exact port of `plugins/cinema/src/clock.rs::Director::plane`.
+/// Produces the canonical per-frame, per-pass render sample schedule (Halton subpixel shift,
+/// aperture pupil disk, shutter phases, motion previous-frame pair, pathTrace, display grades, interface).
+pub fn Director.plane(mut d: Director, frame: u32, name: str, settings: PlanSettings) -> std.json.Value fails { CinemaError } {
+    let views = d.seq.views(frame)
+    if views.is_empty() { fail cin_err("uncovered frame") }
+    let dom_idx: u64 = 0u64
+    for i in 1u64..views.len() {
+        if views[i].weight > views[dom_idx].weight { dom_idx = i }
+    }
+    if name == "interface" {
+        let s = d.seq.shots[views[dom_idx].shot_index]
+        let cam = d.camera(s, frame.to_f64())?
+        let io = JObj.new()
+        io.put("op", jstr("interface"))
+        io.put("sample", cam.central_json())
+        let opts = match settings.interface_json {
+            .Some(js) => parse_json_str(js) catch { _ => jnull() }
+            .None => jnull()
+        }
+        io.put("options", move opts)
+        return io.build()
+    }
+    let (debug_in, integrate) = pass_info(name)?
+    let has_pt = settings.path_trace_json is .Some(_)
+    let debug = if has_pt && (traced_buffer(name) is .Some(_)) { 0u32 } else { debug_in }
+    let samples = Vec.new<std.json.Value>()
+    let previous = jnull()
+    let mrg_sched_digest: Option<str> = .None
+    if !integrate {
+        let s = d.seq.shots[views[dom_idx].shot_index]
+        let camera = d.camera(s, frame.to_f64())?
+        let central = camera.central_json()
+        if name == "motion" && frame > s.range[0u64] && !d.level_cut(s, camera.tick, frame) {
+            if settings.motion_pairs is .Some(1u8) {
+                let last_views = d.seq.views(frame - 1u32)
+                if !last_views.is_empty() {
+                    let ld: u64 = 0u64
+                    for i in 1u64..last_views.len() {
+                        if last_views[i].weight > last_views[ld].weight { ld = i }
+                    }
+                    if d.seq.shots[last_views[ld].shot_index].id == s.id {
+                        let prior = d.camera(s, (frame - 1u32).to_f64())?.central_json()
+                        if !jequal(prior, central) {
+                            previous = move prior
+                            if jget(central, "camera") is .Some(cv) {
+                                jset(mut cv, "filmPrevious", jbool(true))
+                                jset(mut central, "camera", move cv)
+                            }
+                        }
+                    }
+                }
+            } else if camera.raw > s.time(d.seq, frame.to_f64() - 0.5) {
+                previous = d.camera(s, (frame - 1u32).to_f64())?.central_json()
+            }
+        }
+        if !s.lights.is_empty() {
+            jset(mut central, "shot", jstr(s.id))
+        }
+        samples.push(move central)
+    } else if settings.render_graph_json is .Some(rgj) {
+        let mrg_v = parse_json_str(rgj)?
+        let mrg = MovieRenderGraph.from_json(mrg_v)?
+        let mrg_sched = mrg.compile_schedule()?
+        mrg_sched_digest = .Some(mrg_sched.schedule_digest.clone())
+        for vi in 0u64..views.len() {
+            let shot = d.seq.shots[views[vi].shot_index]
+            let weight = views[vi].weight
+            let spatial = if has_pt { 1u32 } else { settings.spatial }
+            let seed = sampling_frame_seed(settings.sampling_seed, d.take.integrity, shot.id, frame)?
+            let subs = mrg_generate_frame_subframes(
+                frame,
+                settings.temporal,
+                spatial,
+                mrg_sched.shutter_angle_deg,
+                mrg_sched.shutter_mode,
+                mrg_sched.shutter_profile,
+                seed,
+            )
+            let total = subs.len()
+            for n in 0u64..total {
+                let sub = subs[n]
+                let camera = d.shutter_camera(shot, frame, sub.subframe_time)?
+                let shift: [f64; 2] = if total > 1u64 && !has_pt { [sub.jitter_x, sub.jitter_y] } else { [0.0, 0.0] }
+                let lens: [f64; 2] = if total > 1u64 && !has_pt {
+                    let r = std.f64.sqrt(sub.pupil_u)
+                    let phi = pe_math.TAU_F64 * sub.pupil_v
+                    [r * std.f64.cos(phi), r * std.f64.sin(phi)]
+                } else { [0.0, 0.0] }
+                let so = JObj.new()
+                camera.stamp(mut so)
+                so.put("tick", ju32(camera.tick))
+                so.put("camera", camera.optics_json(shift, lens))
+                so.put("reset", jbool(n == 0u64))
+                so.put("weight", jf64(weight * sub.weight))
+                so.put("shot", jstr(shot.id))
+                so.put("sample", ju64(n))
+                so.put("seed", ju32(seed))
+                so.put("takeTick", jf64(camera.raw))
+                so.put("temporalIndex", ju32(sub.temporal_index))
+                so.put("spatialIndex", ju32(sub.spatial_index))
+                so.put("subframeTime", jf64(sub.subframe_time))
+                if has_pt {
+                    let (pr, _) = camera.pupil()
+                    so.put("lens", jvec2_f64([pr, camera.focus]))
+                }
+                samples.push(so.build())
+            }
+        }
+    } else {
+        for vi in 0u64..views.len() {
+            let shot = d.seq.shots[views[vi].shot_index]
+            let weight = views[vi].weight
+            let exposure = d.camera(shot, frame.to_f64())?.shutter / 360.0
+            let spatial = if has_pt { 1u32 } else { settings.spatial }
+            let total = settings.temporal * spatial
+            let seed = sampling_frame_seed(settings.sampling_seed, d.take.integrity, shot.id, frame)?
+            let phases = settings.phases(spatial)
+            for n in 0u64..phases.len() {
+                let phase = phases[n]
+                let camera = d.shutter_camera(shot, frame, frame.to_f64() + phase * exposure)?
+                let shift: [f64; 2] = [0.0, 0.0]
+                let lens: [f64; 2] = [0.0, 0.0]
+                if total > 1u32 && !has_pt {
+                    let ni = n.to_u32() + 1u32
+                    shift = [radical_inverse(ni, 2u32, seed) - 0.5, radical_inverse(ni, 3u32, seed) - 0.5]
+                    let r = std.f64.sqrt(radical_inverse(ni, 5u32, seed))
+                    let phi = pe_math.TAU_F64 * radical_inverse(ni, 7u32, seed)
+                    lens = [r * std.f64.cos(phi), r * std.f64.sin(phi)]
+                }
+                let so = JObj.new()
+                camera.stamp(mut so)
+                so.put("tick", ju32(camera.tick))
+                so.put("camera", camera.optics_json(shift, lens))
+                so.put("reset", jbool(n == 0u64))
+                so.put("weight", jf64(weight / total.to_f64()))
+                so.put("shot", jstr(shot.id))
+                so.put("sample", ju64(n))
+                so.put("seed", ju32(seed))
+                so.put("takeTick", jf64(camera.raw))
+                if has_pt {
+                    let (pr, _) = camera.pupil()
+                    so.put("lens", jvec2_f64([pr, camera.focus]))
+                }
+                samples.push(so.build())
+            }
+        }
+    }
+    let cmd = JObj.new()
+    cmd.put("op", jstr("plane"))
+    cmd.put("channel", jstr(name))
+    cmd.put("debug", ju32(debug))
+    cmd.put("samples", jlist(move samples))
+    cmd.put("previous", move previous)
+    cmd.put("warmup", ju32(if integrate { settings.warmup } else { 0u32 }))
+    cmd.put("measure", jbool(name == "beauty"))
+    if mrg_sched_digest is .Some(md) {
+        cmd.put("mrgScheduleDigest", jstr(md))
+    }
+    if settings.path_trace_json is .Some(pt_str) {
+        let kept_lit = pe_codec.SortedMap.new<u8>()
+        let kept_aux = pe_codec.SortedMap.new<u8>()
+        for pi in 0u64..settings.passes.len() {
+            let pn = settings.passes[pi]
+            if traced_buffer(pn) is .Some(tb) {
+                if is_light_pass(pn) { let _ = kept_lit.insert(tb, 1u8) }
+                else { let _ = kept_aux.insert(tb, 1u8) }
+            }
+        }
+        if name == "beauty" || is_light_pass(name) {
+            let pt_opts = parse_json_str(pt_str) catch { _ => jobj_empty() }
+            jset(mut pt_opts, "passes", jstr_list(kept_lit.keys_cloned().view_of()))
+            let pto = JObj.new()
+            pto.put("options", move pt_opts)
+            pto.put("moments", ju32(settings.temporal))
+            cmd.put("pathTrace", pto.build())
+        } else if traced_buffer(name) is .Some(_) {
+            let pto = JObj.new()
+            pto.put("views", jstr_list(kept_aux.keys_cloned().view_of()))
+            cmd.put("pathTrace", pto.build())
+        }
+    }
+    if name == "beauty" {
+        let display = Vec.with_capacity<std.json.Value>(views.len())
+        for vi in 0u64..views.len() {
+            let s = d.seq.shots[views[vi].shot_index]
+            let view_cam = d.camera(s, frame.to_f64())?
+            let d_o = JObj.new()
+            d_o.put("weight", jf64(views[vi].weight))
+            d_o.put("exposure", jf64(view_cam.exposure))
+            d_o.put("grade", view_cam.grade.to_json())
+            display.push(d_o.build())
+        }
+        cmd.put("display", jlist(move display))
+        if settings.interface_json is .Some(ij) {
+            if (try parse_json_str(ij)) is .Ok(iv) {
+                if jget(iv, "mode") is .Some(.Str { value }) {
+                    if value == "composite" || value == "both" {
+                        let iface_cmd = d.plane(frame, "interface", settings)?
+                        cmd.put("interface", jstr(jfingerprint(iface_cmd)))
+                    }
+                }
+            }
+        }
+    }
+    cmd.build()
+}

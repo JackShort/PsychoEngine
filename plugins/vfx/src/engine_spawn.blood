@@ -1,0 +1,369 @@
+/// Queues events and admits new particles by priority.
+namespace pe_vfx
+
+// ============================================================================
+// Queueing, Events, Births, Priority Admission, Update & Step
+// ============================================================================
+
+pub fn EngineState.enqueue(mut s: EngineState, ev: Pending) {
+    let ti = ev.target.to_u64()
+    if (s.side & 1u32) == 0u32 {
+        if s.pending0.len() >= ENGINE_MAX_EVENT_GROUPS {
+            s.emitters[ti].queue_dropped = sat_add_u32(s.emitters[ti].queue_dropped, ev.count)
+            return
+        }
+        s.pending0.push(ev.clone())
+        s.count = s.pending0.len().to_u32()
+    } else {
+        if s.pending1.len() >= ENGINE_MAX_EVENT_GROUPS {
+            s.emitters[ti].queue_dropped = sat_add_u32(s.emitters[ti].queue_dropped, ev.count)
+            return
+        }
+        s.pending1.push(ev.clone())
+        s.count = s.pending1.len().to_u32()
+    }
+    s.emitters[ti].queued = sat_add_u32(s.emitters[ti].queued, ev.count)
+    let hidx = handle_index(ev.handle)
+    if hidx < s.instances.len() {
+        s.instances[hidx].pending = sat_add_u32(s.instances[hidx].pending, ev.count)
+    }
+}
+
+@overflow(wrap)
+pub fn EngineState.emit_signal(mut s: EngineState, e: PlanEmitter, ei: u64, p: Particle, on: u32, normal: [f32; 3]) {
+    for i in 0u64..e.event_count.to_u64() {
+        let r = e.events[i]
+        if r.on != on { continue }
+        s.serial = s.serial + 1u32
+        s.emitters[ei].last_event_tick = s.tick
+        s.enqueue(Pending {
+            handle: p.handle, target: r.target, count: r.count, tick: s.tick,
+            parent: p.id, parent_emitter: ei.to_u32(), event: on, ordinal: s.serial,
+            point: p.body.position, normal, velocity: p.body.velocity,
+            tint: p.tint, attrs: p.body.attrs, inherit: r.inherit, flags: r.flags,
+        })
+    }
+}
+
+priv fn EngineState.thin_births(mut s: EngineState, e: PlanEmitter, ei: u64, ix: u64, n: u32, mut span0: f32, mut span1: f32) -> u32 {
+    let mult = s.instances[ix].quality.rate(e)
+    if mult == 1.0f32 || n == 0u32 { return n }
+    let credit = s.instances[ix].schedule[ei].quality_credit
+    let scaled = credit + n.to_f32() * mult
+    let scaled_u = scaled.to_u32()
+    let admit = if scaled_u < n { scaled_u } else { n }
+    s.instances[ix].schedule[ei].quality_credit = scaled - admit.to_f32()
+    let denied = n - admit
+    s.emitters[ei].requested = sat_add_u32(s.emitters[ei].requested, denied)
+    s.emitters[ei].quality_dropped = sat_add_u32(s.emitters[ei].quality_dropped, denied)
+    s.instances[ix].quality.denied = sat_add_u32(s.instances[ix].quality.denied, denied)
+    s.instances[ix].schedule[ei].ordinal = sat_wrap_add_u32(s.instances[ix].schedule[ei].ordinal, denied)
+    if admit > 0u32 {
+        span0 = span0 + ((1.0f32 - credit) / mult - 1.0f32) * span1
+        span1 = span1 / mult
+    }
+    admit
+}
+
+@deterministic @overflow(wrap) @inline
+priv fn sat_wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn EngineState.spawn_births(
+    mut s: EngineState,
+    plan: Plan,
+    ei: u64,
+    ix: u64,
+    n: u32,
+    start: f32,
+    step: f32,
+    event: Option<Pending>,
+    mut credits: u32,
+) {
+    let e = plan.emitters[ei]
+    let replace = (e.flags & EFLAG_REPLACE) != 0u32
+    let free = e.capacity - s.emitters[ei].live
+    let room = if replace { e.capacity } else { free }
+    let n_min_b = if n < s.budget { n } else { s.budget }
+    if replace && n_min_b > free {
+        let prio = s.instances[ix].quality.priority()
+        let has_higher = false
+        for i in 0u64..s.instances.len() {
+            if s.instances[i].active() && s.instances[i].quality.priority() > prio { has_higher = true; break }
+        }
+        if has_higher {
+            let cap_lim = if n_min_b < e.capacity { n_min_b } else { e.capacity }
+            for offset in free..cap_lim {
+                let p_slot = ring_slot(e, s.heads[ei], offset - free)
+                let owner_ix = handle_index(s.particles[p_slot].handle)
+                if s.instances[owner_ix].quality.priority() > prio {
+                    room = offset
+                    break
+                }
+            }
+        }
+    }
+    let first = s.instances[ix].schedule[ei].ordinal
+    s.instances[ix].schedule[ei].ordinal = first + n
+    s.emitters[ei].requested = sat_add_u32(s.emitters[ei].requested, n)
+    let eligible = if n < room { n } else { room }
+    let charge = spawn_charge(plan, e)
+    let limit = if charge == 0u32 { s.budget } else {
+        let by_cred = credits / charge
+        if s.budget < by_cred { s.budget } else { by_cred }
+    }
+    let accepted = if eligible < limit { eligible } else { limit }
+    credits = credits - accepted * charge
+    s.emitters[ei].dropped = sat_add_u32(s.emitters[ei].dropped, n - eligible)
+    s.emitters[ei].birth_limited = sat_add_u32(s.emitters[ei].birth_limited, eligible - accepted)
+    s.budget = s.budget - accepted
+    let lost = n > accepted && (e.flags & EFLAG_BRIDGE) == 0u32
+    if lost && (accepted == 0u32 || replace) {
+        s.instances[ix].schedule[ei].trail_break = 1u32
+    }
+    if accepted == 0u32 { return }
+
+    let v = s.instances[ix]
+    let salt = emitter_salt(plan, ei, v.seed)
+    let tint = match event {
+        .Some(parent) => if (parent.flags & 1u32) != 0u32 { v4_product(e.tint, parent.tint) } else { e.tint }
+        .None => e.tint
+    }
+    let teleport = e.teleport > 0.0f32 && v3_length(v.movement()) > e.teleport && (e.flags & EFLAG_BRIDGE) == 0u32
+    let template = Particle.default()
+    template.body = VirParticle {
+        position: [0.0f32; 3], previous: [0.0f32; 3], velocity: [0.0f32; 3],
+        age: 0.0f32, life: e.life, size: e.width, rotation: 0.0f32, tint,
+        attrs: inherited_attrs(plan, e.attributes, event),
+    }
+    template.handle = v.handle
+    template.born = s.tick
+    if event is .Some(ev_p) {
+        template.parent = ev_p.parent
+        template.parent_emitter = ev_p.parent_emitter
+    }
+    let stages = Stages.new(e)
+    if stages.birth == 0u32 && !eval_appearance(plan, e, v, mut template, stages) {
+        s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, accepted)
+        s.instances[ix].schedule[ei].trail_break = 1u32
+        return
+    }
+    let neg_zero_bits = std.f32.to_bits(-0.0f32)
+    let shared_point = e.shape == 0u32 && start == 1.0f32 && step == 0.0f32
+        && e.spread[0u64] == 0.0f32 && e.spread[1u64] == 0.0f32 && e.spread[2u64] == 0.0f32
+        && std.f32.to_bits(e.velocity[0u64]) != neg_zero_bits
+        && std.f32.to_bits(e.velocity[1u64]) != neg_zero_bits
+        && std.f32.to_bits(e.velocity[2u64]) != neg_zero_bits
+    let cached_sample: Option<([f32; 3], [f32; 3])> = if shared_point {
+        .Some(birth_sample(plan, ei, v, vfx_hash(salt ^ first), event, 1.0f32, teleport))
+    } else { .None }
+
+    let empty_trace = Vec.new<BirthTraceStep>()
+    for j in 0u32..accepted {
+        let k = if replace { n - accepted + j } else { j }
+        let ordinal = first + k
+        let v_cur = s.instances[ix]
+        let seed = vfx_hash(salt ^ ordinal)
+        let flags: u32 = if v_cur.schedule[ei].trail_break != 0u32 { PFLAG_BREAK } else { 0u32 }
+        if event is .Some(ev_p) && (ev_p.flags & 2u32) != 0u32 { flags = flags | PFLAG_FOLLOWING }
+        let (pos, vel) = match cached_sample {
+            .Some(pair) => pair
+            .None => {
+                let t = pe_math.f32_clamp(start + k.to_f32() * step, 0.0f32, 1.0f32)
+                birth_sample(plan, ei, v_cur, seed, event, t, teleport)
+            }
+        }
+        let particle = template.clone()
+        particle.body.position = pos
+        particle.body.previous = pos
+        particle.body.velocity = vel
+        particle.origin = pos
+        particle.flags = flags
+        particle.ordinal = ordinal
+        if !finite3(pos) || !finite3(vel) {
+            s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
+            s.instances[ix].schedule[ei].trail_break = 1u32
+            continue
+        }
+        if stages.birth != 0u32 {
+            let del_opt: Option<(Pending, u32)> = match event {
+                .Some(ep) => .Some((ep.clone(), k))
+                .None => .None
+            }
+            if !initialize_birth(plan, e, v_cur, mut particle, stages, seed, del_opt, s.frame, false, mut empty_trace) {
+                s.emitters[ei].custom_errors = sat_add_u32(s.emitters[ei].custom_errors, 1u32)
+                s.instances[ix].schedule[ei].trail_break = 1u32
+                continue
+            }
+            if !eval_appearance(plan, e, v_cur, mut particle, stages) {
+                s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
+                s.instances[ix].schedule[ei].trail_break = 1u32
+                continue
+            }
+        }
+        s.instances[ix].schedule[ei].trail_break = 0u32
+        if s.emitters[ei].live == e.capacity {
+            s.emitters[ei].recycled = sat_add_u32(s.emitters[ei].recycled, 1u32)
+            s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
+            s.heads[ei] = (s.heads[ei] + 1u32) % e.capacity
+            s.emitters[ei].live -= 1u32
+        }
+        let dst = ring_slot(e, s.heads[ei], s.emitters[ei].live)
+        let old = s.particles[dst].id
+        let cap = s.particles.len()
+        if cap <= PLAN_SLOTS {
+            particle.id = if old == 0u32 {
+                0x0080_0000u32 | ((seed & 4095u32) << 11u32) | dst.to_u32()
+            } else {
+                0x0080_0000u32 | ((old + 2048u32) & 0x007f_ffffu32)
+            }
+        } else {
+            let p2: u64 = 1u64
+            let sbits: u32 = 0u32
+            while p2 < cap && sbits < 23u32 { p2 = p2 * 2u64; sbits += 1u32 }
+            let step_id = 1u32 << sbits
+            let mask_id = step_id - 1u32
+            let raw = if old == 0u32 {
+                ((seed << sbits) & 0x3fff_ffffu32 & (mask_id ^ 0xffff_ffffu32)) | (dst.to_u32() & mask_id)
+            } else {
+                (old + step_id) & 0x3fff_ffffu32
+            }
+            particle.id = if (raw & 0x3f80_0000u32) == 0u32 { raw | 0x0080_0000u32 } else { raw }
+        }
+        let p_pos = particle.body.position
+        s.particles[dst] = move particle
+        s.emitters[ei].live += 1u32
+        s.emitters[ei].admitted = sat_add_u32(s.emitters[ei].admitted, 1u32)
+        if event is .Some(parent) {
+            s.emitters[ei].child_births = sat_add_u32(s.emitters[ei].child_births, 1u32)
+            s.emitters[ei].last_child_tick = s.tick
+            s.emitters[ei].last_child = p_pos
+            s.emitters[ei].last_parent = parent.parent
+        }
+        if e.event_count > 0u32 {
+            s.emit_signal(e, ei, s.particles[dst], 3u32, [0.0f32; 3])
+        }
+    }
+    if lost && !replace { s.instances[ix].schedule[ei].trail_break = 1u32 }
+}
+
+fn EngineState.deliver(mut s: EngineState, p: Plan, ev: Pending, mut credits: u32) {
+    let ei = ev.target.to_u64()
+    s.emitters[ei].delivered = sat_add_u32(s.emitters[ei].delivered, ev.count)
+    s.emitters[ei].last_delivery_tick = s.tick
+    s.spawn_births(p, ei, handle_index(ev.handle), ev.count, 1.0f32, 0.0f32, .Some(ev.clone()), mut credits)
+}
+
+fn EngineState.schedule_emitter(mut s: EngineState, p: Plan, ei: u64, e: PlanEmitter, ix: u64, mut credits: u32) {
+    let dist = v3_length(s.instances[ix].movement())
+    let sc = s.instances[ix].factor(e.rate_param)
+    let sched = s.instances[ix].schedule[ei]
+    let teleport = e.teleport > 0.0f32 && dist > e.teleport && (e.flags & EFLAG_BRIDGE) == 0u32
+    if teleport { sched.trail_break = 1u32; sched.distance = 0.0f32 }
+    let manual = sched.burst
+    sched.burst = 0u32
+    let burst: u32 = 0u32
+    let time_births: u32 = 0u32
+    let dist_births: u32 = 0u32
+    let span0: f32 = 1.0f32
+    let span1: f32 = 0.0f32
+    let along0: f32 = 1.0f32
+    let along1: f32 = 0.0f32
+    let v_ticks = s.instances[ix].ticks
+    if v_ticks >= e.start {
+        let j = v_ticks - e.start
+        if e.period != 0u32 { j = j % e.period }
+        if e.duration == 0u32 || j < e.duration {
+            for bi in 0u64..e.burst_count.to_u64() {
+                if e.bursts[bi][0u64] == j { burst = sat_add_u32(burst, e.bursts[bi][1u64]) }
+            }
+            let rate = pe_math.f32_clamp(e.rate * sc, 0.0f32, 60_000_000.0f32)
+            let old = sched.rate
+            let total = old + rate
+            time_births = (total / 60.0f32).to_u32()
+            sched.rate = total - time_births.to_f32() * 60.0f32
+            if time_births > 0u32 && !teleport {
+                span0 = (60.0f32 - old) / rate
+                span1 = 60.0f32 / rate
+            }
+            if e.per_metre > 0.0f32 && !teleport {
+                let d = pe_math.f32_clamp(e.per_metre * dist, 0.0f32, 1_000_000.0f32)
+                let old_d = sched.distance
+                let tot_d = old_d + d
+                dist_births = tot_d.to_u32()
+                sched.distance = tot_d - dist_births.to_f32()
+                if dist_births > 0u32 {
+                    along0 = (1.0f32 - old_d) / d
+                    along1 = 1.0f32 / d
+                }
+            }
+        }
+    }
+    s.instances[ix].schedule[ei] = sched
+    if manual > 0u32 {
+        let handle = s.instances[ix].handle
+        let before = s.emitters[ei].admitted
+        s.spawn_births(p, ei, ix, manual, 1.0f32, 0.0f32, .None, mut credits)
+        s.resolve_bursts(handle, e, manual, s.emitters[ei].admitted - before)
+    }
+    if burst > 0u32 {
+        s.spawn_births(p, ei, ix, burst, 1.0f32, 0.0f32, .None, mut credits)
+    }
+    let tb = s.thin_births(e, ei, ix, time_births, mut span0, mut span1)
+    if tb > 0u32 { s.spawn_births(p, ei, ix, tb, span0, span1, .None, mut credits) }
+    let db = s.thin_births(e, ei, ix, dist_births, mut along0, mut along1)
+    if db > 0u32 { s.spawn_births(p, ei, ix, db, along0, along1, .None, mut credits) }
+}
+
+fn EngineState.admit_by_priority(mut s: EngineState, p: Plan, old_side: u32, prior: u64, mut credits: u32) {
+    let order = Vec.with_capacity<u64>(s.instances.len())
+    for ix in 0u64..s.instances.len() {
+        let v = s.instances[ix]
+        if !v.active() || v.paused != 0u32 { continue }
+        let pos = order.len()
+        order.push(ix)
+        while pos > 0u64 && s.instances[order[pos - 1u64]].quality.priority() < v.quality.priority() {
+            order[pos] = order[pos - 1u64]
+            pos -= 1u64
+        }
+        order[pos] = ix
+    }
+    let sentinel = 0xffff_ffff_ffff_ffffu64
+    let first = [sentinel; 256]
+    let next = Vec.filled<u64>(prior, sentinel)
+    let j = prior
+    while j > 0u64 {
+        j -= 1u64
+        let ev = if old_side == 0u32 { s.pending0[j] } else { s.pending1[j] }
+        if s.inspect(ev.handle) is .Some(v) && v.paused == 0u32 {
+            let rank = v.quality.priority().to_u64()
+            next[j] = first[rank]
+            first[rank] = j
+        }
+    }
+    let start: u64 = 0u64
+    let len = order.len()
+    let ec = p.emitter_count.to_u64()
+    while start < len {
+        let rank = s.instances[order[start]].quality.priority()
+        let end = start + 1u64
+        while end < len && s.instances[order[end]].quality.priority() == rank { end += 1u64 }
+        let cur_j = first[rank.to_u64()]
+        while cur_j < prior {
+            let ev = if old_side == 0u32 { s.pending0[cur_j] } else { s.pending1[cur_j] }
+            s.deliver(p, ev, mut credits)
+            cur_j = next[cur_j]
+        }
+        for ei in 0u64..ec {
+            let e = p.emitters[ei]
+            for oi in start..end {
+                let ix = order[oi]
+                let v = s.instances[ix]
+                if v.phase == PHASE_PLAYING && v.attachment_status == 0u32 && p.members[ei] == v.effect {
+                    s.schedule_emitter(p, ei, e, ix, mut credits)
+                }
+            }
+        }
+        start = end
+    }
+}

@@ -1,0 +1,447 @@
+/// Changes the live terrain, saves and restores it, and steps it as a plugin.
+namespace pe_terrain
+
+/// Apply a runtime deformation stamp directly to `TerrainSimState.field` (lazily initializing
+/// `RuntimeTerrainDeform` on first edit), refresh `last_field_digest`, and incrementally
+/// rebuild ONLY dirty partition chunks for GPU & physics patch export.
+pub fn TerrainSimState.apply_deform_stamp(mut s: TerrainSimState, stamp: DeformStamp) -> u64 fails { TerrainError } {
+    let (stamp_lo, stamp_hi) = stamp.aabb_xz()
+    let halo_m: f32 = match s.field.view() {
+        .Some(fl) => pe_math.f32_max(fl.step_x, fl.step_z) * 2.0f32
+        .None => fail terrain_err("cannot deform dormant terrain without field")
+    }
+    let f_own = s.field.edit()
+    let taken_field = std.mem.replace(mut f_own[0u64], Option<TerrainField>.None)
+    let .Some(fl) = move taken_field else { fail terrain_err("cannot deform dormant terrain without field") }
+    let df_own = s.deform.edit()
+    let taken_def = std.mem.replace(mut df_own[0u64], Option<RuntimeTerrainDeform>.None)
+    let df = match move taken_def {
+        .Some(existing) => move existing
+        .None => RuntimeTerrainDeform.new(fl, DEFAULT_DEFORM_TILE_CELLS)
+    }
+    let res = try df.apply_stamp(mut fl, stamp)
+    let new_digest = fl.digest()
+    df_own[0u64] = .Some(move df)
+    f_own[0u64] = .Some(move fl)
+    s.last_field_digest = std.Cow.new(move new_digest)
+
+    let id = match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    if s.spec.view() is .Some(sp) {
+        let grid = PartitionGrid.from_spec(sp)
+        let dirty_parts = collect_overlapping_chunk_indices(sp, grid, s.chunks.view().view_of(), stamp_lo, stamp_hi, halo_m)
+        s.rebuild_dirty_partitions(dirty_parts.view_of())?
+    }
+    id
+}
+
+/// Undo the last `count` runtime deformation stamps on `TerrainSimState.field` and incrementally
+/// rebuild ONLY the affected partition chunks.
+pub fn TerrainSimState.undo_deform(mut s: TerrainSimState, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    let halo_m: f32 = match s.field.view() {
+        .Some(fl) => pe_math.f32_max(fl.step_x, fl.step_z) * 2.0f32
+        .None => return 0u64
+    }
+    // Capture overlapping partitions of the stamps being undone BEFORE popping the journal.
+    let dirty_parts = Vec.new<u64>()
+    if s.spec.view() is .Some(sp) && s.deform.view() is .Some(df_v) {
+        let cur_len = df_v.journal.len()
+        let will_undo = min_u64(count, cur_len)
+        if will_undo == 0u64 { return 0u64 }
+        let grid = PartitionGrid.from_spec(sp)
+        for si in (cur_len - will_undo)..cur_len {
+            let (slo, shi) = df_v.journal[si].aabb_xz()
+            let overlap = collect_overlapping_chunk_indices(sp, grid, s.chunks.view().view_of(), slo, shi, halo_m)
+            for k in 0u64..overlap.len() { push_unique_u64(mut dirty_parts, overlap[k]) }
+        }
+    }
+
+    let f_own = s.field.edit()
+    let taken_field = std.mem.replace(mut f_own[0u64], Option<TerrainField>.None)
+    let .Some(fl) = move taken_field else { return 0u64 }
+    let df_own = s.deform.edit()
+    let taken_def = std.mem.replace(mut df_own[0u64], Option<RuntimeTerrainDeform>.None)
+    let undone: u64 = match move taken_def {
+        .Some(df) => {
+            let u = df.undo(mut fl, count)
+            df_own[0u64] = .Some(move df)
+            u
+        }
+        .None => 0u64
+    }
+    let new_digest = fl.digest()
+    f_own[0u64] = .Some(move fl)
+    s.last_field_digest = std.Cow.new(move new_digest)
+    if undone > 0u64 && !dirty_parts.is_empty() {
+        let _ = try s.rebuild_dirty_partitions(dirty_parts.view_of())
+    }
+    undone
+}
+
+/// Register a named World Partition `DataLayer` on `TerrainSimState`.
+pub fn TerrainSimState.register_data_layer(mut s: TerrainSimState, move layer: DataLayer) fails { TerrainError } {
+    let init_active = layer.state == .Activated
+    let dirty_parts = Vec.new<u64>()
+    if init_active {
+        if s.spec.view() is .Some(sp) && s.field.view() is .Some(fl_v) {
+            let halo_m = pe_math.f32_max(fl_v.step_x, fl_v.step_z) * 2.0f32
+            let (llo, lhi) = data_layer_world_aabb(fl_v, layer)
+            let grid = PartitionGrid.from_spec(sp)
+            dirty_parts = collect_overlapping_chunk_indices(sp, grid, s.chunks.view().view_of(), llo, lhi, halo_m)
+        }
+    }
+    let f_own = s.field.edit()
+    let taken_field = std.mem.replace(mut f_own[0u64], Option<TerrainField>.None)
+    let .Some(fl) = move taken_field else { fail terrain_err("cannot register data layer without field") }
+    let dl_own = s.data_layers.edit()
+    let taken_dl = std.mem.replace(mut dl_own[0u64], Option<DataLayerStack>.None)
+    let dl = match move taken_dl {
+        .Some(existing) => move existing
+        .None => DataLayerStack.new(fl, DEFAULT_DEFORM_TILE_CELLS)
+    }
+    let res = try dl.register_layer(mut fl, move layer)
+    let new_digest = fl.digest()
+    dl_own[0u64] = .Some(move dl)
+    f_own[0u64] = .Some(move fl)
+    s.last_field_digest = std.Cow.new(move new_digest)
+    if res is .Err(e) { fail e }
+    if init_active && !dirty_parts.is_empty() {
+        s.rebuild_dirty_partitions(dirty_parts.view_of())?
+    }
+}
+
+/// Toggle a named World Partition `DataLayer` state (`Unloaded` / `Loaded` / `Activated`)
+/// and incrementally rebuild ONLY overlapping partition chunks when transitioning activation.
+pub fn TerrainSimState.set_data_layer_state(
+    mut s: TerrainSimState,
+    name: str,
+    new_state: DataLayerState,
+) -> u32 fails { TerrainError } {
+    let dirty_parts = Vec.new<u64>()
+    if s.spec.view() is .Some(sp) && s.field.view() is .Some(fl_v) && s.data_layers.view() is .Some(dl_v) {
+        if dl_v.layer_index(name) is .Some(li) {
+            let halo_m = pe_math.f32_max(fl_v.step_x, fl_v.step_z) * 2.0f32
+            let (llo, lhi) = data_layer_world_aabb(fl_v, dl_v.layers[li])
+            let grid = PartitionGrid.from_spec(sp)
+            dirty_parts = collect_overlapping_chunk_indices(sp, grid, s.chunks.view().view_of(), llo, lhi, halo_m)
+        }
+    }
+    let f_own = s.field.edit()
+    let taken_field = std.mem.replace(mut f_own[0u64], Option<TerrainField>.None)
+    let .Some(fl) = move taken_field else { fail terrain_err("cannot toggle data layer without field") }
+    let dl_own = s.data_layers.edit()
+    let taken_dl = std.mem.replace(mut dl_own[0u64], Option<DataLayerStack>.None)
+    let .Some(dl) = move taken_dl else {
+        f_own[0u64] = .Some(move fl)
+        fail terrain_err("no data layers registered on terrain")
+    }
+    let res = try dl.set_layer_state(mut fl, name, new_state)
+    let new_digest = fl.digest()
+    dl_own[0u64] = .Some(move dl)
+    f_own[0u64] = .Some(move fl)
+    s.last_field_digest = std.Cow.new(move new_digest)
+    let rebuilt = match res {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+    if rebuilt > 0u32 && !dirty_parts.is_empty() {
+        s.rebuild_dirty_partitions(dirty_parts.view_of())?
+    }
+    rebuilt
+}
+
+/// Shift every world-space coordinate in `TerrainSimState` by `delta` metres on
+/// floating-origin rebase, using compiler-checked `std.WorldCoord.shift_frame` on
+/// `@world_coord` `TerrainWorldAnchor` plus `TerrainSpec.shift_frame` & `TerrainField.shift_frame`.
+pub fn TerrainSimState.shift_frame(mut s: TerrainSimState, delta: pe_math.Vec3) {
+    // `std.WorldCoord.shift_frame(anchor, shift)` subtracts `shift` from `std.WorldPos`;
+    // passing `-delta` adds `+delta` matching `TerrainSpec.shift_frame` & `TerrainField.shift_frame`.
+    let neg = std.WorldPos.new((-delta.x).to_f64(), (-delta.y).to_f64(), (-delta.z).to_f64())
+    let anchor_own = s.anchor.edit()
+    std.WorldCoord.shift_frame(mut anchor_own[0u64], neg)
+
+    let d3: [f32; 3] = [delta.x, delta.y, delta.z]
+    if s.spec.view() is .Some(_) {
+        let sp_own = s.spec.edit()
+        let taken_spec = std.mem.replace(mut sp_own[0u64], Option<TerrainSpec>.None)
+        if taken_spec is .Some(sp) {
+            sp.shift_frame(d3)
+            sp_own[0u64] = .Some(move sp)
+        }
+    }
+    if s.field.view() is .Some(_) {
+        let f_own = s.field.edit()
+        let taken_field = std.mem.replace(mut f_own[0u64], Option<TerrainField>.None)
+        if taken_field is .Some(fl) {
+            fl.shift_frame(d3)
+            let new_dig = fl.digest()
+            f_own[0u64] = .Some(move fl)
+            s.last_field_digest = std.Cow.new(move new_dig)
+        }
+    }
+    if s.deform.view() is .Some(_) {
+        let df_own = s.deform.edit()
+        let taken_def = std.mem.replace(mut df_own[0u64], Option<RuntimeTerrainDeform>.None)
+        if taken_def is .Some(df) {
+            df.shift_frame(d3)
+            df_own[0u64] = .Some(move df)
+        }
+    }
+    if s.data_layers.view() is .Some(_) {
+        let dl_own = s.data_layers.edit()
+        let taken_dl = std.mem.replace(mut dl_own[0u64], Option<DataLayerStack>.None)
+        if taken_dl is .Some(dl) {
+            dl.shift_frame(d3)
+            dl_own[0u64] = .Some(move dl)
+        }
+    }
+    if !s.chunks.view().is_empty() {
+        let chunks_own = s.chunks.edit()
+        for i in 0u64..chunks_own[0u64].len() {
+            let ch_own = chunks_own[0u64][i].edit()
+            ch_own[0u64].anchor[0u64] += delta.x
+            ch_own[0u64].anchor[1u64] += delta.y
+            ch_own[0u64].anchor[2u64] += delta.z
+        }
+    }
+}
+
+impl pe_plugin.PluginState for TerrainSimState {
+    fn snapshot(s: Self) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(256u64)
+        art.push_u32_le(mut out, TERRAIN_SNAP_MAGIC)
+        art.push_u32_le(mut out, TERRAIN_SNAP_VERSION)
+        out.push(if s.active { 1u8 } else { 0u8 })
+        art.push_u32_le(mut out, s.tick)
+        art.push_u32_le(mut out, s.seed)
+        art.push_u32_le(mut out, s.gpu_erosion_dispatches)
+
+        // Anchor world coords (f64 LE x 3 + bounds_min.x/z)
+        let anchor_v: view TerrainWorldAnchor = s.anchor.view()
+        let ax_b = std.f64.to_bits(anchor_v.origin.x)
+        let ay_b = std.f64.to_bits(anchor_v.origin.y)
+        let az_b = std.f64.to_bits(anchor_v.origin.z)
+        art.push_u32_le(mut out, (ax_b & 0xffff_ffffu64).to_u32())
+        art.push_u32_le(mut out, (ax_b >> 32u64).to_u32())
+        art.push_u32_le(mut out, (ay_b & 0xffff_ffffu64).to_u32())
+        art.push_u32_le(mut out, (ay_b >> 32u64).to_u32())
+        art.push_u32_le(mut out, (az_b & 0xffff_ffffu64).to_u32())
+        art.push_u32_le(mut out, (az_b >> 32u64).to_u32())
+        art.push_u32_le(mut out, anchor_v.partition_anchors.len().to_u32())
+        art.push_u32_le(mut out, 0u32)
+
+        // Spec JSON (optional)
+        match s.spec.view() {
+            .Some(sp) => {
+                let js = sp.to_json_str()
+                let jb: [u8] = js
+                art.push_u32_le(mut out, jb.len().to_u32())
+                art.push_slice(mut out, jb)
+            }
+            .None => art.push_u32_le(mut out, 0u32)
+        }
+
+        // Field height digest + chunk count
+        let dig_s: str = s.last_field_digest.view().to_owned()
+        let db: [u8] = dig_s
+        art.push_u32_le(mut out, db.len().to_u32())
+        art.push_slice(mut out, db)
+        let chunks_v = s.chunks.view()
+        art.push_u32_le(mut out, chunks_v.len().to_u32())
+        for i in 0u64..chunks_v.len() {
+            let c: view RenderedChunkMesh = chunks_v[i].view()
+            art.push_u32_le(mut out, c.coord.x)
+            art.push_u32_le(mut out, c.coord.z)
+            art.push_f32_le(mut out, c.anchor[0u64])
+            art.push_f32_le(mut out, c.anchor[1u64])
+            art.push_f32_le(mut out, c.anchor[2u64])
+            art.push_u32_le(mut out, c.vertices.len().to_u32())
+            art.push_u32_le(mut out, c.indices.len().to_u32())
+        }
+        // Optional backward-compatible trailers for World Partition Data Layers (`PEDL`)
+        // and runtime terrain deformation journal (`PEDF`). Omitted when unused so baseline
+        // `PETR` v1 snapshots stay 100% byte-for-byte identical.
+        if s.data_layers.view() is .Some(dl) {
+            if !dl.is_empty() {
+                let pedl = dl.snapshot_pedl()
+                art.push_u32_le(mut out, PEDL_MAGIC)
+                art.push_u32_le(mut out, pedl.len().to_u32())
+                art.push_slice(mut out, pedl.view_of())
+            }
+        }
+        if s.deform.view() is .Some(df) {
+            if !df.is_empty() {
+                let pedf = df.snapshot_pedf()
+                art.push_u32_le(mut out, PEDF_MAGIC)
+                art.push_u32_le(mut out, pedf.len().to_u32())
+                art.push_slice(mut out, pedf.view_of())
+            }
+        }
+        out
+    }
+
+    fn restore(mut s: Self, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() < 57u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "terrain snapshot truncated" }
+        }
+        let magic = art.read_u32_le(bytes, 0u64)
+        let ver = art.read_u32_le(bytes, 4u64)
+        if magic != TERRAIN_SNAP_MAGIC || ver != TERRAIN_SNAP_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "terrain snapshot magic/version mismatch" }
+        }
+        let active = bytes[8u64] != 0u8
+        let tick = art.read_u32_le(bytes, 9u64)
+        let seed = art.read_u32_le(bytes, 13u64)
+        let dispatches = art.read_u32_le(bytes, 17u64)
+
+        let ax_lo = art.read_u32_le(bytes, 21u64).to_u64()
+        let ax_hi = art.read_u32_le(bytes, 25u64).to_u64()
+        let ay_lo = art.read_u32_le(bytes, 29u64).to_u64()
+        let ay_hi = art.read_u32_le(bytes, 33u64).to_u64()
+        let az_lo = art.read_u32_le(bytes, 37u64).to_u64()
+        let az_hi = art.read_u32_le(bytes, 41u64).to_u64()
+        let _part_n = art.read_u32_le(bytes, 45u64)
+        let _pad_z = art.read_u32_le(bytes, 49u64)
+        let ax = std.f64.from_bits(ax_lo | (ax_hi << 32u64))
+        let ay = std.f64.from_bits(ay_lo | (ay_hi << 32u64))
+        let az = std.f64.from_bits(az_lo | (az_hi << 32u64))
+
+        let spec_len = art.read_u32_le(bytes, 53u64).to_u64()
+        let off: u64 = 57u64
+        if off + spec_len + 4u64 > bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "terrain snapshot spec truncated" }
+        }
+        if spec_len > 0u64 {
+            let spec_str = std.text.from_utf8_lossy(bytes[off..(off + spec_len)])
+            let spec = TerrainSpec.from_json_str(spec_str) catch {
+                TerrainError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+            }
+            let rebuilt = TerrainSimState.from_spec(spec, false) catch {
+                TerrainError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+            }
+            s = move rebuilt
+        } else {
+            s = TerrainSimState.dormant()
+        }
+        s.active = active
+        s.tick = tick
+        s.seed = seed
+        s.gpu_erosion_dispatches = dispatches
+        let anchor_own = s.anchor.edit()
+        anchor_own[0u64].origin = std.WorldPos.new(ax, ay, az)
+        off += spec_len
+        let dig_len = art.read_u32_le(bytes, off).to_u64()
+        off += 4u64
+        if off + dig_len <= bytes.len() && dig_len > 0u64 {
+            s.last_field_digest = std.Cow.new(std.text.from_utf8_lossy(bytes[off..(off + dig_len)]))
+        }
+        off += dig_len
+        if off + 4u64 <= bytes.len() {
+            let n_chunks = art.read_u32_le(bytes, off).to_u64()
+            off += 4u64 + n_chunks * 28u64
+        }
+        let had_trailer = false
+        while off + 8u64 <= bytes.len() {
+            let tag = art.read_u32_le(bytes, off)
+            let blen = art.read_u32_le(bytes, off + 4u64).to_u64()
+            off += 8u64
+            if off + blen > bytes.len() {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "terrain snapshot extension truncated" }
+            }
+            if tag == PEDL_MAGIC {
+                let f_own = s.field.edit()
+                let taken_fl = std.mem.replace(mut f_own[0u64], Option<TerrainField>.None)
+                if taken_fl is .Some(fl) {
+                    let dl = DataLayerStack.new(fl, DEFAULT_DEFORM_TILE_CELLS)
+                    let r = try dl.restore_pedl(mut fl, bytes[off..(off + blen)])
+                    let dig = fl.digest()
+                    f_own[0u64] = .Some(move fl)
+                    s.last_field_digest = std.Cow.new(move dig)
+                    if r is .Err(TerrainError { message }) {
+                        fail pe_plugin.PluginError.RestoreFailed { reason: message }
+                    }
+                    s.data_layers = std.Cow.new(Option<DataLayerStack>.Some(move dl))
+                    had_trailer = true
+                }
+            } else if tag == PEDF_MAGIC {
+                let f_own = s.field.edit()
+                let taken_fl = std.mem.replace(mut f_own[0u64], Option<TerrainField>.None)
+                if taken_fl is .Some(fl) {
+                    let df = RuntimeTerrainDeform.new(fl, DEFAULT_DEFORM_TILE_CELLS)
+                    let r = try df.restore_pedf(mut fl, bytes[off..(off + blen)])
+                    let dig = fl.digest()
+                    f_own[0u64] = .Some(move fl)
+                    s.last_field_digest = std.Cow.new(move dig)
+                    if r is .Err(TerrainError { message }) {
+                        fail pe_plugin.PluginError.RestoreFailed { reason: message }
+                    }
+                    s.deform = std.Cow.new(Option<RuntimeTerrainDeform>.Some(move df))
+                    had_trailer = true
+                }
+            } else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "unknown terrain snapshot extension tag" }
+            }
+            off += blen
+        }
+        if had_trailer {
+            let all_idxs = Vec.with_capacity<u64>(s.chunks.view().len())
+            for ci in 0u64..s.chunks.view().len() { all_idxs.push(ci) }
+            let _ = try s.rebuild_dirty_partitions(all_idxs.view_of())
+        }
+    }
+}
+
+/// Tier 1 compiled simulation plugin for Partitioned 3D Mesh Terrain.
+@derive(Copy, Eq, Show)
+pub struct TerrainSimPlugin {}
+
+impl pe_plugin.SimPlugin<TerrainSimState> for TerrainSimPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: "terrain" }
+    }
+
+    fn init(_p: Self, seed: u32, config_json: str) -> TerrainSimState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        if trimmed.is_empty() || trimmed == "{}" {
+            return TerrainSimState.dormant()
+        }
+        let parsed = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON" }
+        }
+        if jget(parsed, "preset") is .Some(pv) {
+            if pv is .Str { value } {
+                let sp = terrain_preset(value) catch {
+                    TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                sp.seed = seed
+                let st = TerrainSimState.from_spec(sp, true) catch {
+                    TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                return st
+            }
+        }
+        if jget(parsed, "spec") is .Some(sv) {
+            let sp = TerrainSpec.from_json(sv) catch {
+                TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let st = TerrainSimState.from_spec(sp, true) catch {
+                TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return st
+        }
+        TerrainSimState.dormant()
+    }
+
+    fn post_physics(_p: Self, mut state: TerrainSimState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if !state.active { return }
+        state.tick = ctx.tick
+    }
+
+    fn shift_frame(_p: Self, mut state: TerrainSimState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        if !state.active { return }
+        state.shift_frame(delta)
+    }
+}

@@ -1,0 +1,328 @@
+/// Blends acoustic zones, and couples sound to the air and the water.
+namespace pe_audio
+
+// ============================================================================
+// Spatial Acoustic Zones (Equal-Power L2-Normalized Blending)
+// ============================================================================
+
+pub struct ZoneEvaluation {
+    pub active_zone: Option<str>
+    pub active_soundscape: Option<str>
+    pub peak_send: f32
+    pub lowpass_hz: Option<f32>
+    pub sends: pe_codec.SortedMap<f32>
+}
+
+pub fn ZoneEvaluation.empty() -> ZoneEvaluation {
+    ZoneEvaluation {
+        active_zone: .None, active_soundscape: .None, peak_send: 0.0f32,
+        lowpass_hz: .None, sends: pe_codec.SortedMap.new<f32>(),
+    }
+}
+
+pub fn ZoneEvaluation.clone_ev(e: ZoneEvaluation) -> ZoneEvaluation {
+    let sends = pe_codec.SortedMap.with_capacity<f32>(e.sends.len())
+    for i in 0u64..e.sends.len() {
+        if e.sends.key_at(i) is .Some(k) && e.sends.val_at_view(i) is .Some(v) { let _ = sends.insert(k.to_owned(), v) }
+    }
+    ZoneEvaluation {
+        active_zone: match e.active_zone { .Some(v) => .Some(v.clone()), .None => .None },
+        active_soundscape: match e.active_soundscape { .Some(v) => .Some(v.clone()), .None => .None },
+        peak_send: e.peak_send, lowpass_hz: e.lowpass_hz, sends: move sends,
+    }
+}
+
+pub fn ZoneEvaluation.to_json(e: ZoneEvaluation) -> std.json.Value {
+    let o = JObj.new()
+    o.put("activeZone", jopt_str(match e.active_zone { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("activeSoundscape", jopt_str(match e.active_soundscape { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("peakSend", jf32(e.peak_send))
+    o.put("lowpassHz", jopt_f32(e.lowpass_hz))
+    let ss = JObj.new()
+    for i in 0u64..e.sends.len() {
+        if e.sends.key_at(i) is .Some(k) && e.sends.val_at_view(i) is .Some(v) { ss.put(k.to_owned(), jf32(v)) }
+    }
+    o.put("sends", ss.build())
+    o.build()
+}
+
+@deterministic
+priv fn zone_amount(center: [f32; 3], half_extents: [f32; 3], fade: f32, send: f32, point: pe_math.Vec3) -> f32 {
+    let outside = point.sub(pe_math.Vec3.from_array(center)).abs().sub(pe_math.Vec3.from_array(half_extents))
+    let dist = outside.max(pe_math.Vec3.zero()).length()
+    if dist == 0.0f32 { send } else if dist >= fade { 0.0f32 } else { send * (1.0f32 - dist / fade) }
+}
+
+@deterministic
+pub fn evaluate_zones(zones: [AcousticZoneConfig], point: [f32; 3]) -> ZoneEvaluation {
+    let p = pe_math.Vec3.from_array(point)
+    let us = Vec.with_capacity<f32>(zones.len())
+    let norm_sq: f32 = 0.0f32
+    let peak_send: f32 = 0.0f32
+    let best_idx: i64 = -1i64
+    let best_u: f32 = 0.0f32
+    let lowpass: Option<f32> = .None
+
+    for i in 0u64..zones.len() {
+        let z = zones[i]
+        let raw = zone_amount(z.center, z.half_extents, z.fade, z.send, p)
+        if raw > peak_send { peak_send = raw }
+        let u: f32 = if z.send > 0.0f32 {
+            raw / z.send
+        } else {
+            let outside = p.sub(pe_math.Vec3.from_array(z.center)).abs().sub(pe_math.Vec3.from_array(z.half_extents))
+            let dist = outside.max(pe_math.Vec3.zero()).length()
+            if dist == 0.0f32 { 1.0f32 } else if dist < z.fade && z.fade > 0.0f32 { 1.0f32 - dist / z.fade } else { 0.0f32 }
+        }
+        if u > 0.0f32 {
+            norm_sq = norm_sq + u * u
+            if z.lowpass_hz is .Some(lp) {
+                let eff = 20_000.0f32 + (lp - 20_000.0f32) * u
+                lowpass = match lowpass {
+                    .Some(prev) => .Some(pe_math.f32_min(prev, eff))
+                    .None => .Some(eff)
+                }
+            }
+            let replace: bool = if best_idx < 0i64 {
+                true
+            } else {
+                let prev = zones[best_idx.to_u64()]
+                z.priority > prev.priority
+                    || (z.priority == prev.priority && (u > best_u || (u == best_u && pe_codec.cmp_str_bytes(z.id, prev.id) is .Less)))
+            }
+            if replace {
+                best_idx = i.to_i64()
+                best_u = u
+            }
+        }
+        us.push(u)
+    }
+
+    let scale: f32 = if norm_sq > 1.0f32 { 1.0f32 / std.f32.sqrt(norm_sq) } else { 1.0f32 }
+    let sends = pe_codec.SortedMap.new<f32>()
+    for i in 0u64..zones.len() {
+        let z = zones[i]
+        let u = us[i]
+        if u > 0.0f32 && z.send > 0.0f32 {
+            let _ = sends.insert(z.id.clone(), u * scale * z.send)
+        }
+    }
+    let active_zone: Option<str> = if best_idx >= 0i64 { .Some(zones[best_idx.to_u64()].id.clone()) } else { .None }
+    let active_soundscape: Option<str> = if best_idx >= 0i64 {
+        match zones[best_idx.to_u64()].soundscape { .Some(s) => .Some(s.clone()), .None => .None }
+    } else { .None }
+    ZoneEvaluation { active_zone, active_soundscape, peak_send, lowpass_hz: lowpass, sends: move sends }
+}
+
+@deterministic
+pub fn detect_room_at(rooms: pe_codec.SortedMap<RoomConfig>, zones: [AcousticZoneConfig], point: [f32; 3]) -> Option<str> {
+    let p = pe_math.Vec3.from_array(point)
+    for i in 0u64..rooms.len() {
+        if rooms.key_at(i) is .Some(id) && rooms.val_at_view(i) is .Some(r) {
+            if r.center is .Some(c) && r.half_extents is .Some(h) {
+                let outside = p.sub(pe_math.Vec3.from_array(c)).abs().sub(pe_math.Vec3.from_array(h))
+                if outside.max(pe_math.Vec3.zero()).length() == 0.0f32 {
+                    return .Some(id.to_owned())
+                }
+            }
+        }
+    }
+    evaluate_zones(zones, point).active_zone
+}
+
+// ============================================================================
+// AtmosphereField + WaterField Environmental Coupling
+// ============================================================================
+
+pub struct EnvironmentAudio {
+    pub wind_speed: f32
+    pub wind_norm: f32
+    pub rain: f32
+    pub snow: f32
+    pub wetness: f32
+    pub fog: f32
+    pub submerged: bool
+    pub submersion_depth: f32
+    pub water_proximity: f32
+    pub water_speed: f32
+    pub water_foam: f32
+    pub waterfall_proximity: f32
+    pub underwater_cutoff_hz: f32
+    pub underwater_gain: f32
+    pub soundscape_gains: pe_codec.SortedMap<f32>
+}
+
+pub fn EnvironmentAudio.default() -> EnvironmentAudio {
+    EnvironmentAudio {
+        wind_speed: 0.0f32, wind_norm: 0.0f32, rain: 0.0f32, snow: 0.0f32,
+        wetness: 0.0f32, fog: 0.0f32, submerged: false, submersion_depth: 0.0f32,
+        water_proximity: 0.0f32, water_speed: 0.0f32, water_foam: 0.0f32, waterfall_proximity: 0.0f32,
+        underwater_cutoff_hz: 20_000.0f32, underwater_gain: 1.0f32,
+        soundscape_gains: pe_codec.SortedMap.new<f32>(),
+    }
+}
+
+pub fn EnvironmentAudio.clone_env(e: EnvironmentAudio) -> EnvironmentAudio {
+    let scs = pe_codec.SortedMap.with_capacity<f32>(e.soundscape_gains.len())
+    for i in 0u64..e.soundscape_gains.len() {
+        if e.soundscape_gains.key_at(i) is .Some(k) && e.soundscape_gains.val_at_view(i) is .Some(v) {
+            let _ = scs.insert(k.to_owned(), v)
+        }
+    }
+    EnvironmentAudio {
+        wind_speed: e.wind_speed, wind_norm: e.wind_norm, rain: e.rain, snow: e.snow,
+        wetness: e.wetness, fog: e.fog, submerged: e.submerged, submersion_depth: e.submersion_depth,
+        water_proximity: e.water_proximity, water_speed: e.water_speed, water_foam: e.water_foam,
+        waterfall_proximity: e.waterfall_proximity,
+        underwater_cutoff_hz: e.underwater_cutoff_hz, underwater_gain: e.underwater_gain,
+        soundscape_gains: move scs,
+    }
+}
+
+pub fn EnvironmentAudio.to_json(e: EnvironmentAudio) -> std.json.Value {
+    let o = JObj.new()
+    o.put("windSpeed", jf32(e.wind_speed)); o.put("windNorm", jf32(e.wind_norm))
+    o.put("rain", jf32(e.rain)); o.put("snow", jf32(e.snow))
+    o.put("wetness", jf32(e.wetness)); o.put("fog", jf32(e.fog))
+    o.put("submerged", jbool(e.submerged)); o.put("submersionDepth", jf32(e.submersion_depth))
+    o.put("waterProximity", jf32(e.water_proximity)); o.put("waterSpeed", jf32(e.water_speed))
+    o.put("waterFoam", jf32(e.water_foam)); o.put("waterfallProximity", jf32(e.waterfall_proximity))
+    o.put("underwaterCutoffHz", jf32(e.underwater_cutoff_hz)); o.put("underwaterGain", jf32(e.underwater_gain))
+    let gs = JObj.new()
+    for i in 0u64..e.soundscape_gains.len() {
+        if e.soundscape_gains.key_at(i) is .Some(k) && e.soundscape_gains.val_at_view(i) is .Some(v) { gs.put(k.to_owned(), jf32(v)) }
+    }
+    o.put("soundscapeGains", gs.build())
+    o.build()
+}
+
+/// Sample environmental acoustics from optional `AtmosphereSample`, `WaterSurfaceSample`,
+/// shoreline bank distance, and waterfall sample (with `AudioStageWeather` fallback).
+@deterministic
+pub fn evaluate_environment_samples(
+    cfg: EnvironmentCouplingConfig,
+    soundscapes: [SoundscapeConfig],
+    active_zone: Option<str>,
+    listener_at: [f32; 3],
+    stage_weather: AudioStageWeather,
+    atmo_sample: Option<pe_plugin.AtmosphereSample>,
+    water_sample: Option<pe_plugin.WaterSurfaceSample>,
+    bank_dist: Option<f32>,
+    waterfall_sample: Option<pe_plugin.WaterSurfaceSample>,
+) -> EnvironmentAudio {
+    let env = EnvironmentAudio.default()
+    if !cfg.enabled { return env }
+    let p = pe_math.Vec3.from_array(listener_at)
+
+    if atmo_sample is .Some(s) {
+        env.wind_speed = s.wind.length()
+        env.rain = pe_math.f32_clamp(s.rain, 0.0f32, 1.0f32)
+        env.snow = pe_math.f32_clamp(s.snow, 0.0f32, 1.0f32)
+        env.wetness = pe_math.f32_clamp(s.wetness, 0.0f32, 1.0f32)
+        env.fog = pe_math.f32_clamp(s.fog, 0.0f32, 1.0f32)
+    } else {
+        env.wind_speed = pe_math.f32_max(stage_weather.wind * 5.0f32, 0.0f32)
+        env.rain = pe_math.f32_clamp(stage_weather.rain, 0.0f32, 1.0f32)
+        env.snow = pe_math.f32_clamp(stage_weather.snow, 0.0f32, 1.0f32)
+        env.wetness = env.rain
+        env.fog = pe_math.f32_clamp(stage_weather.fog, 0.0f32, 1.0f32)
+    }
+    env.wind_norm = pe_math.f32_clamp(env.wind_speed / pe_math.f32_max(cfg.wind_reference_mps, 1.0f32), 0.0f32, 1.0f32)
+
+    let ws_opt: Option<pe_plugin.WaterSurfaceSample> = match water_sample {
+        .Some(ws) => .Some(ws)
+        .None => if stage_weather.water_enabled {
+            let def = pe_plugin.WaterSurfaceSample.default()
+            def.height = stage_weather.water_y
+            def.kind = if stage_weather.water_is_sea { 1u8 } else { 3u8 }
+            .Some(def)
+        } else { .None }
+    }
+
+    if ws_opt is .Some(ws) {
+        let dy = ws.height - p.y
+        if dy > 0.0f32 && !ws.is_waterfall {
+            env.submerged = true
+            env.submersion_depth = dy
+            env.water_proximity = 1.0f32
+            env.underwater_cutoff_hz = cfg.underwater_cutoff_hz
+            env.underwater_gain = cfg.underwater_gain
+        } else {
+            let dist = std.f32.abs(dy)
+            env.water_proximity = pe_math.f32_clamp(1.0f32 - dist / cfg.water_search_radius, 0.0f32, 1.0f32)
+        }
+        env.water_speed = ws.velocity.length()
+        env.water_foam = pe_math.f32_clamp(ws.foam, 0.0f32, 1.0f32)
+        if ws.is_waterfall {
+            env.waterfall_proximity = pe_math.f32_clamp(1.0f32 - std.f32.abs(ws.height - p.y) / cfg.water_search_radius, 0.0f32, 1.0f32)
+        }
+    } else {
+        if bank_dist is .Some(bank) && std.f32.is_finite(bank) && bank < cfg.water_search_radius {
+            env.water_proximity = pe_math.f32_clamp(1.0f32 - pe_math.f32_max(bank, 0.0f32) / cfg.water_search_radius, 0.0f32, 1.0f32)
+        }
+        if waterfall_sample is .Some(fall) {
+            let dist = std.f32.abs(fall.height - p.y)
+            env.waterfall_proximity = pe_math.f32_clamp(1.0f32 - dist / cfg.water_search_radius, 0.0f32, 1.0f32)
+        }
+    }
+
+    for i in 0u64..soundscapes.len() {
+        let sc = soundscapes[i]
+        if sc.zone is .Some(req_zone) {
+            let matched = match active_zone { .Some(az) => az == req_zone, .None => false }
+            if !matched {
+                let _ = env.soundscape_gains.insert(sc.id.clone(), 0.0f32)
+                continue
+            }
+        }
+        let wind_t = pe_math.f32_clamp(
+            (env.wind_speed - sc.min_wind_mps) / pe_math.f32_max(sc.max_wind_mps - sc.min_wind_mps, 0.1f32),
+            0.0f32, 1.0f32,
+        )
+        let water_energy = env.water_proximity * (0.4f32 + 0.6f32 * pe_math.f32_min(env.water_foam + pe_math.f32_min(env.water_speed * 0.25f32, 1.0f32), 1.0f32))
+        let g = sc.base_gain
+            + sc.wind_gain * wind_t
+            + sc.rain_gain * env.rain
+            + sc.snow_gain * env.snow
+            + sc.water_gain * water_energy
+            + sc.waterfall_gain * env.waterfall_proximity
+            + sc.underwater_gain * (if env.submerged { 1.0f32 } else { 0.0f32 })
+        if env.submerged && sc.underwater_gain == 0.0f32 {
+            g = g * cfg.underwater_gain
+        }
+        let _ = env.soundscape_gains.insert(sc.id.clone(), pe_math.f32_clamp(g, 0.0f32, 2.0f32))
+    }
+    env
+}
+
+/// Typed `AtmosphereField` + `WaterField` wrapper calling `pe_plugin` cross-domain services.
+@deterministic
+pub fn evaluate_environment_fields<A: pe_plugin.AtmosphereField, W: pe_plugin.WaterField>(
+    cfg: EnvironmentCouplingConfig,
+    soundscapes: [SoundscapeConfig],
+    active_zone: Option<str>,
+    listener_at: [f32; 3],
+    seconds: f32,
+    stage_weather: AudioStageWeather,
+    atmo: Option<A>,
+    water: Option<W>,
+) -> EnvironmentAudio {
+    let p = pe_math.Vec3.from_array(listener_at)
+    let a_s: Option<pe_plugin.AtmosphereSample> = match atmo {
+        .Some(af) => .Some(pe_plugin.AtmosphereField.sample(af, p, seconds))
+        .None => .None
+    }
+    let w_s: Option<pe_plugin.WaterSurfaceSample> = match water {
+        .Some(wf) => pe_plugin.WaterField.sample(wf, p, seconds)
+        .None => .None
+    }
+    let bank: Option<f32> = match water {
+        .Some(wf) => .Some(pe_plugin.WaterField.bank(wf, p.x, p.z))
+        .None => .None
+    }
+    let fall: Option<pe_plugin.WaterSurfaceSample> = match water {
+        .Some(wf) => pe_plugin.WaterField.waterfall(wf, p)
+        .None => .None
+    }
+    evaluate_environment_samples(cfg, soundscapes, active_zone, listener_at, stage_weather, a_s, w_s, bank, fall)
+}

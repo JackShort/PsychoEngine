@@ -1,0 +1,583 @@
+/// The bodies and rays of the acoustic scene, and the routes that sound takes through portals.
+namespace pe_audio
+
+pub const MAX_ROUTE_HOPS: u64 = 8u64
+pub const MAX_ROUTES_PER_PAIR: u64 = 3u64
+
+// ============================================================================
+// Pure-Blood Deterministic Acoustic Raycast Scene (zero `world` dependency)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AudioColliderShape {
+    Box { half_extents: [f32; 3] }
+    Sphere { radius: f32 }
+}
+
+@derive(Eq, Show)
+pub struct AudioCollider {
+    pub id: str
+    pub center: [f32; 3]
+    pub shape: AudioColliderShape
+    pub layer: u32
+    pub mask: u32
+    pub sensor: bool
+}
+
+pub fn AudioCollider.clone_c(c: AudioCollider) -> AudioCollider {
+    AudioCollider { id: c.id.clone(), center: c.center, shape: c.shape, layer: c.layer, mask: c.mask, sensor: c.sensor }
+}
+
+@derive(Eq, Show)
+pub struct AudioRayHit {
+    pub id: str
+    pub distance: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioStageWeather {
+    pub wind: f32
+    pub rain: f32
+    pub snow: f32
+    pub fog: f32
+    pub terrain_flat: bool
+    pub terrain_elevation: f32
+    pub water_enabled: bool
+    pub water_y: f32
+    pub water_is_sea: bool
+}
+
+pub fn AudioStageWeather.dry_void() -> AudioStageWeather {
+    AudioStageWeather {
+        wind: 0.0f32, rain: 0.0f32, snow: 0.0f32, fog: 0.0f32,
+        terrain_flat: false, terrain_elevation: 0.0f32,
+        water_enabled: false, water_y: 0.0f32, water_is_sea: true,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct AudioPose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+/// Deterministic acoustic raycast scene (either backed by live `world.Physics` + `world.Terrain`
+/// for full convex/mesh/capsule/box/sphere/heightfield occlusion, or lightweight `colliders` in
+/// standalone tests).
+pub struct AudioScene {
+    pub colliders: Vec<AudioCollider>
+    pub poses: pe_codec.SortedMap<AudioPose>
+    pub weather: AudioStageWeather
+    pub world_physics: Option<world.Physics>
+    pub world_terrain: Option<world.Terrain>
+    pub world_probe_index: Option<world.QueryIndex> = .None
+}
+
+pub fn AudioScene.empty() -> AudioScene {
+    AudioScene {
+        colliders: Vec.new<AudioCollider>(),
+        poses: pe_codec.SortedMap.new<AudioPose>(),
+        weather: AudioStageWeather.dry_void(),
+        world_physics: .None,
+        world_terrain: .None,
+        world_probe_index: .None,
+    }
+}
+
+/// Builds a live `AudioScene` wired directly to `world.Terrain`, `world.Physics`, and `world.Poses`.
+pub fn AudioScene.from_world(
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+    weather: AudioStageWeather,
+) -> AudioScene {
+    let pose_map = pe_codec.SortedMap.with_capacity<AudioPose>(poses.len() + physics.entries.len())
+    for i in 0u64..poses.len() {
+        if poses.key_at(i) is .Some(id) && poses.val_at_view(i) is .Some(ap) {
+            let _ = pose_map.insert(id.to_owned(), AudioPose {
+                translation: ap.at.translation
+                rotation: ap.at.rotation
+            })
+        }
+    }
+    for i in 0u64..physics.entries.len() {
+        let e = physics.entries[i].view()
+        let _ = pose_map.insert(e.id.clone(), AudioPose {
+            translation: e.pose.translation
+            rotation: e.pose.rotation
+        })
+    }
+    let wp = physics.clone_physics()
+    let probe_idx = wp.probe_index()
+    AudioScene {
+        colliders: Vec.new<AudioCollider>(),
+        poses: move pose_map,
+        weather,
+        world_physics: .Some(move wp),
+        world_terrain: .Some(terrain.clone_terrain()),
+        world_probe_index: .Some(move probe_idx),
+    }
+}
+
+pub fn AudioScene.set_pose(mut sc: AudioScene, id: str, translation: [f32; 3], rotation: [f32; 4]) {
+    let _ = sc.poses.insert(id.clone(), AudioPose { translation, rotation })
+}
+
+pub fn AudioScene.add_box(mut sc: AudioScene, id: str, center: [f32; 3], half_extents: [f32; 3], layer: u32) {
+    sc.colliders.push(AudioCollider {
+        id: id.clone(), center, shape: AudioColliderShape.Box { half_extents },
+        layer, mask: 0xffff_ffffu32, sensor: false,
+    })
+}
+
+pub fn AudioScene.add_sphere(mut sc: AudioScene, id: str, center: [f32; 3], radius: f32, layer: u32) {
+    sc.colliders.push(AudioCollider {
+        id: id.clone(), center, shape: AudioColliderShape.Sphere { radius },
+        layer, mask: 0xffff_ffffu32, sensor: false,
+    })
+}
+
+pub fn AudioScene.shift(mut sc: AudioScene, delta: [f32; 3]) {
+    for i in 0u64..sc.colliders.len() {
+        let c = sc.colliders[i].clone_c()
+        c.center = [c.center[0u64] + delta[0u64], c.center[1u64] + delta[1u64], c.center[2u64] + delta[2u64]]
+        sc.colliders[i] = move c
+    }
+    let keys = sc.poses.keys_cloned()
+    for i in 0u64..keys.len() {
+        if sc.poses.get_view(keys[i]) is .Some(p) {
+            let t = p.translation
+            let nt: [f32; 3] = [t[0u64] + delta[0u64], t[1u64] + delta[1u64], t[2u64] + delta[2u64]]
+            let _ = sc.poses.insert(keys[i].clone(), AudioPose { translation: nt, rotation: p.rotation })
+        }
+    }
+}
+
+@deterministic
+priv fn ray_aabb_hit(origin: pe_math.Vec3, dir: pe_math.Vec3, max_d: f32, center: [f32; 3], half: [f32; 3]) -> Option<f32> {
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = max_d
+    let orig: [f32; 3] = origin.to_array()
+    let d: [f32; 3] = dir.to_array()
+    for axis in 0u64..3u64 {
+        let lo = center[axis] - half[axis]
+        let hi = center[axis] + half[axis]
+        if std.f32.abs(d[axis]) < 1.0e-8f32 {
+            if orig[axis] < lo || orig[axis] > hi { return .None }
+        } else {
+            let inv = 1.0f32 / d[axis]
+            let t1 = (lo - orig[axis]) * inv
+            let t2 = (hi - orig[axis]) * inv
+            let a = if t1 < t2 { t1 } else { t2 }
+            let b = if t1 > t2 { t1 } else { t2 }
+            if a > tmin { tmin = a }
+            if b < tmax { tmax = b }
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmin >= 0.0f32 && tmin <= max_d { .Some(tmin) } else { .None }
+}
+
+@deterministic
+priv fn ray_sphere_hit(origin: pe_math.Vec3, dir: pe_math.Vec3, max_d: f32, center: [f32; 3], radius: f32) -> Option<f32> {
+    let oc = origin.sub(pe_math.Vec3.from_array(center))
+    let b = oc.dot(dir)
+    let c = oc.dot(oc) - radius * radius
+    let disc = b * b - c
+    if disc < 0.0f32 { return .None }
+    let s = std.f32.sqrt(disc)
+    let t0 = -b - s
+    if t0 >= 0.0f32 && t0 <= max_d { return .Some(t0) }
+    let t1 = -b + s
+    if t1 >= 0.0f32 && t1 <= max_d { return .Some(t1) }
+    .None
+}
+
+/// Lightweight scalar acoustics settings extracted without cloning maps/tables.
+@derive(Copy, Eq, Show)
+pub struct AcousticsSettings {
+    pub unknown: BarrierMaterial
+    pub mask: u32
+    pub terrain: bool
+    pub speed_mps: f32
+    pub rays: u32
+    pub every_ticks: u32
+}
+
+pub fn AcousticsSettings.default() -> AcousticsSettings {
+    AcousticsSettings {
+        unknown: BarrierMaterial.default(),
+        mask: 0xffff_ffffu32,
+        terrain: true,
+        speed_mps: 343.0f32,
+        rays: 5u32,
+        every_ticks: 3u32,
+    }
+}
+
+pub fn AcousticsSettings.from_opt(ac: Option<AcousticsConfig>) -> AcousticsSettings {
+    match ac {
+        .Some(a) => AcousticsSettings {
+            unknown: a.unknown,
+            mask: a.mask,
+            terrain: a.terrain,
+            speed_mps: a.speed_mps,
+            rays: a.rays,
+            every_ticks: a.every_ticks,
+        }
+        .None => AcousticsSettings.default()
+    }
+}
+
+/// Cast a ray directly against borrowed `world.Terrain` and `world.Physics`, lazily
+/// building `physics.probe_index()` ONLY when a ray is actually cast (zero world clones).
+@deterministic
+pub fn raycast_world(
+    terrain: world.Terrain,
+    physics: world.Physics,
+    mut probe_idx: Option<world.QueryIndex>,
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    distance: f32,
+    mask: u32,
+    hit_terrain: bool,
+    ignore: Option<str>,
+    limit: u64,
+) -> Vec<AudioRayHit> {
+    if probe_idx is .None {
+        probe_idx = .Some(physics.query_index())
+    }
+    let filter = world.QueryFilter {
+        layer: 0xffff_ffffu32
+        mask
+        ignore: match ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        sensors: false
+        terrain: hit_terrain
+        limit: if limit < 1u64 { 1u64 } else { limit }
+    }
+    let q = world.PhysicsQuery.Ray {
+        origin: origin.to_array()
+        direction: dir.to_array()
+        distance
+        filter: move filter
+    }
+    let out = Vec.new<AudioRayHit>()
+    let res = match probe_idx {
+        .Some(idx) => idx.query(physics, terrain, q)
+        .None => physics.query(terrain, q)
+    }
+    if res is .Ok(whits) {
+        for i in 0u64..whits.len() {
+            out.push(AudioRayHit { id: whits[i].id.clone(), distance: whits[i].distance })
+        }
+    }
+    out
+}
+
+/// Cast a ray through `scene`, returning up to `limit` hits sorted by `(distance, id)`.
+/// When backed by live `world.Physics` + `world.Terrain`, delegates directly to `world.Physics.query`
+/// (1:1 with `origin/main:plugins/audio/src/acoustics.rs:521`).
+@deterministic
+pub fn AudioScene.raycast(
+    sc: AudioScene,
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    distance: f32,
+    mask: u32,
+    terrain: bool,
+    ignore: Option<str>,
+    limit: u64,
+) -> Vec<AudioRayHit> {
+    if sc.world_physics is .Some(wp) && sc.world_terrain is .Some(wt) {
+        let filter = world.QueryFilter {
+            layer: 0xffff_ffffu32
+            mask
+            ignore: match ignore { .Some(s) => .Some(s.clone()), .None => .None }
+            sensors: false
+            terrain
+            limit: if limit < 1u64 { 1u64 } else { limit }
+        }
+        let q = world.PhysicsQuery.Ray {
+            origin: origin.to_array()
+            direction: dir.to_array()
+            distance
+            filter: move filter
+        }
+        let out = Vec.new<AudioRayHit>()
+        let res = match sc.world_probe_index {
+            .Some(idx) => idx.query(wp, wt, q)
+            .None => wp.query(wt, q)
+        }
+        if res is .Ok(whits) {
+            for i in 0u64..whits.len() {
+                out.push(AudioRayHit { id: whits[i].id.clone(), distance: whits[i].distance })
+            }
+        }
+        return out
+    }
+    let hits = Vec.new<AudioRayHit>()
+    for i in 0u64..sc.colliders.len() {
+        let col = sc.colliders[i]
+        if col.sensor || (col.layer & mask) == 0u32 { continue }
+        if ignore is .Some(ig) && col.id == ig { continue }
+        let hit_d: Option<f32> = match col.shape {
+            .Box { half_extents } => ray_aabb_hit(origin, dir, distance, col.center, half_extents)
+            .Sphere { radius } => ray_sphere_hit(origin, dir, distance, col.center, radius)
+        }
+        if hit_d is .Some(t) {
+            hits.push(AudioRayHit { id: col.id.clone(), distance: t })
+        }
+    }
+    if terrain && sc.weather.terrain_flat && std.f32.abs(dir.y) > 1.0e-6f32 {
+        let t = (sc.weather.terrain_elevation - origin.y) / dir.y
+        if t >= 0.0f32 && t <= distance {
+            hits.push(AudioRayHit { id: "@terrain", distance: t })
+        }
+    }
+    // Sort by (distance, id)
+    let i: u64 = 1u64
+    while i < hits.len() {
+        let j = i
+        while j > 0u64 {
+            let a = hits[j - 1u64]
+            let b = hits[j]
+            let gt = a.distance > b.distance
+                || (a.distance == b.distance && pe_codec.cmp_str_bytes(a.id, b.id) is .Greater)
+            if gt { hits.swap(j - 1u64, j); j -= 1u64 } else { break }
+        }
+        i += 1u64
+    }
+    if hits.len() > limit { hits.truncate(limit) }
+    hits
+}
+
+// ============================================================================
+// Cycle-Safe Multi-Hop Portal Route Compiler (Top 3 Lowest-Attenuation Paths)
+// ============================================================================
+
+pub struct PortalEdge {
+    pub id: str
+    pub from: str
+    pub to: str
+    pub at: [f32; 3]
+    pub open: bool
+    pub loss_db: f32
+}
+
+priv struct AdjEntry {
+    portal_id: str
+    next_room: str
+    at: [f32; 3]
+    base_cost: f64
+}
+
+priv struct RouteCandidate {
+    cost_micros: u64
+    hops: u64
+    path: Vec<str>
+    room: str
+    last_at: Option<[f32; 3]>
+    visited: Vec<str>
+}
+
+@deterministic
+priv fn quantize_route_cost(cost: f64) -> u64 {
+    if !std.f64.is_finite(cost) { return 1_000_000_000_000u64 }
+    std.f64.round(pe_math.f64_clamp(cost, 0.5, 1_000_000.0) * 1_000_000.0).to_u64()
+}
+
+priv fn cmp_str_vec(a: [str], b: [str]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let o = pe_codec.cmp_str_bytes(a[i], b[i])
+        if !(o is .Equal) { return o }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn candidate_less(a: RouteCandidate, b: RouteCandidate) -> bool {
+    if a.cost_micros != b.cost_micros { return a.cost_micros < b.cost_micros }
+    if a.hops != b.hops { return a.hops < b.hops }
+    let po = cmp_str_vec(a.path.view_of(), b.path.view_of())
+    if !(po is .Equal) { return po is .Less }
+    pe_codec.cmp_str_bytes(a.room, b.room) is .Less
+}
+
+priv fn heap_push(mut heap: Vec<RouteCandidate>, move item: RouteCandidate) {
+    heap.push(move item)
+    let idx = heap.len() - 1u64
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if candidate_less(heap[idx], heap[parent]) {
+            heap.swap(idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<RouteCandidate>) -> Option<RouteCandidate> {
+    if heap.is_empty() { return .None }
+    let last = heap.len() - 1u64
+    if last > 0u64 { heap.swap(0u64, last) }
+    let top = heap.pop() catch { NotFound => return .None }
+    let n = heap.len()
+    let idx: u64 = 0u64
+    while true {
+        let l = idx * 2u64 + 1u64
+        let r = l + 1u64
+        let smallest = idx
+        if l < n && candidate_less(heap[l], heap[smallest]) { smallest = l }
+        if r < n && candidate_less(heap[r], heap[smallest]) { smallest = r }
+        if smallest != idx {
+            heap.swap(idx, smallest)
+            idx = smallest
+        } else {
+            break
+        }
+    }
+    .Some(move top)
+}
+
+pub struct Routes {
+    pub map: pe_codec.SortedMap<pe_codec.SortedMap<Vec<Vec<str>>>>
+}
+
+pub fn Routes.empty() -> Routes {
+    Routes { map: pe_codec.SortedMap.new<pe_codec.SortedMap<Vec<Vec<str>>>>() }
+}
+
+priv fn routes_pair_len(routes: Routes, src: str, dst: str) -> u64 {
+    let .Some(m) = routes.map.get_view(src) else { return 0u64 }
+    let .Some(v) = m.get_view(dst) else { return 0u64 }
+    v.len()
+}
+
+priv fn routes_push(mut routes: Routes, src: str, dst: str, move path: Vec<str>) {
+    let inner = match routes.map.remove(src) {
+        .Some(m) => move m
+        .None => pe_codec.SortedMap.new<Vec<Vec<str>>>()
+    }
+    let list = match inner.remove(dst) {
+        .Some(l) => move l
+        .None => Vec.new<Vec<str>>()
+    }
+    list.push(move path)
+    let _ = inner.insert(dst.clone(), move list)
+    let _ = routes.map.insert(src.clone(), move inner)
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+/// Rank cycle-safe candidate portal paths (up to 8 hops) by acoustic attenuation and
+/// geometric length, retaining the top 3 lowest-attenuation routes per room pair.
+@deterministic
+pub fn compile_routes_from_edges(room_ids: [str], edges: [PortalEdge]) -> Routes {
+    let adj = pe_codec.SortedMap.new<Vec<AdjEntry>>()
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        let loss: f64 = if std.f32.is_finite(e.loss_db) { pe_math.f32_max(e.loss_db, 0.0f32).to_f64() } else { 0.0 }
+        let closed_pen: f64 = if e.open { 0.0 } else { 24.0 }
+        let base_cost = loss + closed_pen + 0.5
+
+        let l_from = match adj.remove(e.from) { .Some(v) => move v, .None => Vec.new<AdjEntry>() }
+        l_from.push(AdjEntry { portal_id: e.id.clone(), next_room: e.to.clone(), at: e.at, base_cost })
+        let _ = adj.insert(e.from.clone(), move l_from)
+
+        let l_to = match adj.remove(e.to) { .Some(v) => move v, .None => Vec.new<AdjEntry>() }
+        l_to.push(AdjEntry { portal_id: e.id.clone(), next_room: e.from.clone(), at: e.at, base_cost })
+        let _ = adj.insert(e.to.clone(), move l_to)
+    }
+    // Sort adjacency lists by (portal_id, next_room)
+    let adj_keys = adj.keys_cloned()
+    for ki in 0u64..adj_keys.len() {
+        let k = adj_keys[ki]
+        if adj.remove(k) is .Some(list) {
+            let i: u64 = 1u64
+            while i < list.len() {
+                let j = i
+                while j > 0u64 {
+                    let a = list[j - 1u64]
+                    let b = list[j]
+                    let c0 = pe_codec.cmp_str_bytes(a.portal_id, b.portal_id)
+                    let gt = (c0 is .Greater) || ((c0 is .Equal) && (pe_codec.cmp_str_bytes(a.next_room, b.next_room) is .Greater))
+                    if gt { list.swap(j - 1u64, j); j -= 1u64 } else { break }
+                }
+                i += 1u64
+            }
+            let _ = adj.insert(k.clone(), move list)
+        }
+    }
+
+    let routes = Routes.empty()
+    for ri in 0u64..room_ids.len() {
+        let src = room_ids[ri]
+        let heap = Vec.new<RouteCandidate>()
+        let v0 = Vec.with_capacity<str>(1u64)
+        v0.push(src.clone())
+        heap_push(mut heap, RouteCandidate {
+            cost_micros: 0u64, hops: 0u64, path: Vec.new<str>(),
+            room: src.clone(), last_at: .None, visited: move v0,
+        })
+        while heap_pop(mut heap) is .Some(cur) {
+            if cur.room != src {
+                if routes_pair_len(routes, src, cur.room) >= MAX_ROUTES_PER_PAIR { continue }
+                routes_push(mut routes, src, cur.room, clone_str_vec(cur.path.view_of()))
+            }
+            if cur.hops >= MAX_ROUTE_HOPS { continue }
+            if adj.get_view(cur.room) is .Some(neighbors) {
+                for ni in 0u64..neighbors.len() {
+                    let nb = neighbors[ni]
+                    let already: bool = for vi in 0u64..cur.visited.len() {
+                        if cur.visited[vi] == nb.next_room { break true }
+                    } else { false }
+                    if already { continue }
+                    if nb.next_room != src && routes_pair_len(routes, src, nb.next_room) >= MAX_ROUTES_PER_PAIR {
+                        continue
+                    }
+                    let leg_dist: f64 = match cur.last_at {
+                        .Some(prev) => {
+                            let d = pe_math.Vec3.from_array(nb.at).sub(pe_math.Vec3.from_array(prev)).length()
+                            if std.f32.is_finite(d) { d.to_f64() } else { 0.0 }
+                        }
+                        .None => 0.0
+                    }
+                    let step_micros = quantize_route_cost(nb.base_cost + leg_dist)
+                    let next_path = clone_str_vec(cur.path.view_of())
+                    next_path.push(nb.portal_id.clone())
+                    let next_visited = clone_str_vec(cur.visited.view_of())
+                    next_visited.push(nb.next_room.clone())
+                    heap_push(mut heap, RouteCandidate {
+                        cost_micros: sat_add_u64(cur.cost_micros, step_micros),
+                        hops: cur.hops + 1u64,
+                        path: move next_path,
+                        room: nb.next_room.clone(),
+                        last_at: .Some(nb.at),
+                        visited: move next_visited,
+                    })
+                }
+            }
+        }
+    }
+    routes
+}
+
+@deterministic
+pub fn compile_routes(rooms: pe_codec.SortedMap<RoomConfig>, portals: pe_codec.SortedMap<PortalConfig>) -> Routes {
+    let edges = Vec.with_capacity<PortalEdge>(portals.len())
+    for i in 0u64..portals.len() {
+        if portals.key_at(i) is .Some(k) && portals.val_at_view(i) is .Some(p) {
+            edges.push(PortalEdge {
+                id: k.to_owned(), from: p.from.clone(), to: p.to.clone(),
+                at: p.at, open: p.open, loss_db: p.loss_db,
+            })
+        }
+    }
+    let rkeys = rooms.keys_cloned()
+    compile_routes_from_edges(rkeys.view_of(), edges.view_of())
+}

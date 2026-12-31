@@ -1,0 +1,417 @@
+/// Evaluates a facial rig, and encodes and decodes its asset.
+namespace pe_animation
+
+// ============================================================================
+// Zero-Allocation Steady-State `RigLogicEvaluator`
+// ============================================================================
+
+/// Pre-allocated per-actor RigLogic facial solver. Once constructed for an asset,
+/// `evaluate(...)` runs with **0 heap allocations** every deterministic simulation tick!
+pub struct RigLogicEvaluator {
+    pub gui_controls: Vec<f32>
+    pub raw_controls: Vec<f32>
+    pub expr_values: Vec<f32>        // [raw_post (R) | psd_values (P)]
+    pub joint_deltas_9dof: Vec<f32>  // flat [joint_count * 9] (tx,ty,tz,rx,ry,rz,sx,sy,sz)
+    pub joint_local_pos: Vec<[f32; 3]>
+    pub joint_local_rot: Vec<[f32; 4]>
+    pub joint_local_scale: Vec<[f32; 3]>
+    pub morph_weights: Vec<f32>
+    pub wrinkle_weights: [f32; 4]    // [Forehead, Nasolabial, Crow's-Feet, Chin]
+    pub active_lod: u8
+}
+
+pub fn RigLogicEvaluator.new_for_asset(a: view RigLogicAsset) -> RigLogicEvaluator {
+    let ng = a.gui_controls.len()
+    let nr = a.raw_names.len()
+    let ne = nr + a.psd_rows.len()
+    let nj = a.joint_names.len()
+    let nm = a.morph_names.len()
+
+    let gui = Vec.with_capacity<f32>(ng)
+    for i in 0u64..ng { gui.push(a.gui_controls[i].default_val) }
+    let lpos = Vec.with_capacity<[f32; 3]>(nj)
+    let lrot = Vec.with_capacity<[f32; 4]>(nj)
+    let lscl = Vec.with_capacity<[f32; 3]>(nj)
+    for j in 0u64..nj {
+        lpos.push(a.joint_rest_pos[j])
+        lrot.push(a.joint_rest_rot[j])
+        lscl.push(a.joint_rest_scale[j])
+    }
+
+    RigLogicEvaluator {
+        gui_controls: move gui
+        raw_controls: Vec.filled<f32>(nr, 0.0f32)
+        expr_values: Vec.filled<f32>(ne, 0.0f32)
+        joint_deltas_9dof: Vec.filled<f32>(nj * 9u64, 0.0f32)
+        joint_local_pos: move lpos
+        joint_local_rot: move lrot
+        joint_local_scale: move lscl
+        morph_weights: Vec.filled<f32>(nm, 0.0f32)
+        wrinkle_weights: [0.0f32; 4]
+        active_lod: 0u8
+    }
+}
+
+@deterministic
+pub fn RigLogicEvaluator.reset_controls(mut ev: RigLogicEvaluator, a: view RigLogicAsset) {
+    let n = if ev.gui_controls.len() < a.gui_controls.len() { ev.gui_controls.len() } else { a.gui_controls.len() }
+    for i in 0u64..n {
+        ev.gui_controls[i] = a.gui_controls[i].default_val
+    }
+}
+
+@deterministic
+pub fn RigLogicEvaluator.set_control(mut ev: RigLogicEvaluator, a: view RigLogicAsset, idx: u64, value: f32) {
+    if idx < ev.gui_controls.len() && idx < a.gui_controls.len() {
+        let c = a.gui_controls[idx]
+        let v = if std.f32.is_finite(value) { value } else { c.default_val }
+        ev.gui_controls[idx] = pe_math.f32_clamp(v, c.min_val, c.max_val)
+    }
+}
+
+@deterministic
+pub fn RigLogicEvaluator.set_control_by_name(mut ev: RigLogicEvaluator, a: view RigLogicAsset, name: str, value: f32) -> bool {
+    let .Some(idx) = a.find_gui_control(name) else { return false }
+    ev.set_control(a, idx, value)
+    true
+}
+
+/// Copies a 52-channel ARKit/FACS weight vector directly into GUI controls `0..52`.
+@deterministic
+pub fn RigLogicEvaluator.set_from_facs52(mut ev: RigLogicEvaluator, a: view RigLogicAsset, weights: [f32; 52]) {
+    let lim = if ev.gui_controls.len() < FACS_CHANNEL_COUNT { ev.gui_controls.len() } else { FACS_CHANNEL_COUNT }
+    for i in 0u64..lim {
+        ev.set_control(a, i, weights[i])
+    }
+}
+
+/// Full deterministic zero-allocation RigLogic evaluation pass:
+/// GUI -> Raw -> PSD combinators & anti-clipping suppression -> Sparse 9-DOF Joint Deltas ->
+/// Local Bone Poses + Blendshape Morph Weights + 4-Region Wrinkle-Map Weights!
+@deterministic
+pub fn RigLogicEvaluator.evaluate(mut ev: RigLogicEvaluator, a: view RigLogicAsset, lod: u8) {
+    let nr = a.raw_names.len()
+    let np = a.psd_rows.len()
+    let ne = nr + np
+    let nj = a.joint_names.len()
+    let nm = a.morph_names.len()
+    ev.active_lod = lod
+
+    // 1. Clear raw expressions and evaluate piecewise-linear GUI -> Raw curves
+    for i in 0u64..nr { ev.raw_controls[i] = 0.0f32 }
+    for ri in 0u64..a.gui_to_raw.len() {
+        let rule = a.gui_to_raw[ri]
+        let gi = rule.gui_idx.to_u64()
+        let raw_i = rule.raw_idx.to_u64()
+        if gi >= ev.gui_controls.len() || raw_i >= nr { continue }
+        let x = ev.gui_controls[gi]
+        if x >= rule.from_val && x <= rule.to_val {
+            let y = saturate(rule.slope * x + rule.cut)
+            ev.raw_controls[raw_i] = saturate(ev.raw_controls[raw_i] + y)
+        }
+    }
+
+    // Seed pre-suppression raw values into `expr_values[0..nr]`
+    for i in 0u64..nr {
+        ev.expr_values[i] = ev.raw_controls[i]
+    }
+
+    // 2. Evaluate sparse N-way PSD combinators from un-suppressed `raw_controls` (order-independent!)
+    //    and apply optional anti-intersection raw suppression onto `expr_values[0..nr]`.
+    for pi in 0u64..np {
+        let row = a.psd_rows[pi]
+        let val = if lod > row.min_lod {
+            0.0f32
+        } else {
+            let start = row.input_start.to_u64()
+            let cnt = row.input_count.to_u64()
+            let prod = 1.0f32
+            for k in 0u64..cnt {
+                let raw_i = a.psd_input_indices[start + k].to_u64()
+                let w = a.psd_input_weights[start + k]
+                let rv = if raw_i < nr { ev.raw_controls[raw_i] * w } else { 0.0f32 }
+                prod = prod * rv
+            }
+            saturate(prod * row.gain)
+        }
+        ev.expr_values[nr + pi] = val
+        if val > 0.0f32 && row.suppress_raw != RIG_LOGIC_NO_SUPPRESS {
+            let si = row.suppress_raw.to_u64()
+            if si < nr {
+                ev.expr_values[si] = saturate(ev.expr_values[si] - val * row.suppress_gain)
+            }
+        }
+    }
+
+    // 3. Sparse linear joint-delta matrix accumulation: 9-DOF offsets per facial bone
+    let total_dof = nj * 9u64
+    for d in 0u64..total_dof { ev.joint_deltas_9dof[d] = 0.0f32 }
+    for di in 0u64..a.joint_deltas.len() {
+        let jd = a.joint_deltas[di]
+        if lod > jd.max_lod { continue }
+        let ei = jd.expr_idx.to_u64()
+        let ji = jd.joint_idx.to_u64()
+        if ei >= ne || ji >= nj || jd.dof >= 9u8 { continue }
+        let w = ev.expr_values[ei]
+        if w == 0.0f32 { continue }
+        let slot = ji * 9u64 + jd.dof.to_u64()
+        ev.joint_deltas_9dof[slot] = ev.joint_deltas_9dof[slot] + w * jd.delta
+    }
+
+    // Compose facial bone rest transforms + 9-DOF deltas -> local (pos, rot, scale)
+    for j in 0u64..nj {
+        let base = j * 9u64
+        let rp = a.joint_rest_pos[j]
+        let rr = a.joint_rest_rot[j]
+        let rs = a.joint_rest_scale[j]
+        let tx = ev.joint_deltas_9dof[base + 0u64]
+        let ty = ev.joint_deltas_9dof[base + 1u64]
+        let tz = ev.joint_deltas_9dof[base + 2u64]
+        let rx = ev.joint_deltas_9dof[base + 3u64]
+        let ry = ev.joint_deltas_9dof[base + 4u64]
+        let rz = ev.joint_deltas_9dof[base + 5u64]
+        let sx = ev.joint_deltas_9dof[base + 6u64]
+        let sy = ev.joint_deltas_9dof[base + 7u64]
+        let sz = ev.joint_deltas_9dof[base + 8u64]
+
+        ev.joint_local_pos[j] = [canon_f32(rp[0u64] + tx), canon_f32(rp[1u64] + ty), canon_f32(rp[2u64] + tz)]
+        let dq_r = rig_euler_xyz_to_quat(rx, ry, rz)
+        let q_out = qnorm(qmul(rr, dq_r))
+        ev.joint_local_rot[j] = [canon_f32(q_out[0u64]), canon_f32(q_out[1u64]), canon_f32(q_out[2u64]), canon_f32(q_out[3u64])]
+        ev.joint_local_scale[j] = [
+            pe_math.f32_max(rs[0u64] + sx, 0.05f32),
+            pe_math.f32_max(rs[1u64] + sy, 0.05f32),
+            pe_math.f32_max(rs[2u64] + sz, 0.05f32),
+        ]
+    }
+
+    // 4. Sparse blendshape / morph-target weights
+    for m in 0u64..nm { ev.morph_weights[m] = 0.0f32 }
+    for li in 0u64..a.morph_links.len() {
+        let ml = a.morph_links[li]
+        if lod > ml.max_lod { continue }
+        let ei = ml.expr_idx.to_u64()
+        let mi = ml.morph_idx.to_u64()
+        if ei >= ne || mi >= nm { continue }
+        let w = ev.expr_values[ei]
+        if w != 0.0f32 {
+            ev.morph_weights[mi] = saturate(ev.morph_weights[mi] + w * ml.weight)
+        }
+    }
+
+    // 5. Animated dynamic wrinkle-map region weights (`[Forehead, Nasolabial, Crow's-Feet, Chin]`)
+    ev.wrinkle_weights = [0.0f32; 4]
+    for wi in 0u64..a.wrinkle_links.len() {
+        let wl = a.wrinkle_links[wi]
+        let ei = wl.expr_idx.to_u64()
+        let reg = wl.region_idx.to_u64()
+        if ei >= ne || reg >= 4u64 { continue }
+        let w = ev.expr_values[ei]
+        if w != 0.0f32 {
+            ev.wrinkle_weights[reg] = saturate(ev.wrinkle_weights[reg] + w * wl.weight)
+        }
+    }
+}
+
+/// Applies evaluated RigLogic facial bone deltas onto a skeleton's LBS `Mat4` bone transform palette.
+/// Each facial bone `j` maps to `skeleton_mats[asset.skeleton_joint_indices[j]]` via `parent_head_mat * local_facial_mat`.
+@deterministic
+pub fn RigLogicEvaluator.apply_to_skeleton_matrices(
+    ev: view RigLogicEvaluator,
+    a: view RigLogicAsset,
+    head_world: pe_math.Mat4,
+    mut skeleton_mats: [pe_math.Mat4],
+) {
+    let nj = a.skeleton_joint_indices.len()
+    for j in 0u64..nj {
+        let sk_idx = a.skeleton_joint_indices[j].to_u64()
+        if sk_idx >= skeleton_mats.len() || j >= ev.joint_local_pos.len() { continue }
+        let lp = pe_math.Vec3.from_array(ev.joint_local_pos[j])
+        let lr = pe_math.Quat.from_array(ev.joint_local_rot[j])
+        let ls = pe_math.Vec3.from_array(ev.joint_local_scale[j])
+        let local_m = pe_math.Mat4.from_scale_rotation_translation(ls, lr, lp)
+        skeleton_mats[sk_idx] = head_world.mul_mat4(local_m)
+    }
+}
+
+/// Applies evaluated RigLogic facial bone deltas directly into a Dual-Quaternion skinning palette!
+/// Computes exact rigid facial bone `DualQuat`s in `head_dq` frame (`head_world_rot/pos * local_facial_rot/pos`).
+@deterministic
+pub fn RigLogicEvaluator.apply_to_dual_quats(
+    ev: view RigLogicEvaluator,
+    a: view RigLogicAsset,
+    head_dq: DualQuat,
+    mut dq_palette: [DualQuat],
+) {
+    let head_r = head_dq.real
+    let head_t = head_dq.translation()
+    let nj = a.skeleton_joint_indices.len()
+    for j in 0u64..nj {
+        let sk_idx = a.skeleton_joint_indices[j].to_u64()
+        if sk_idx >= dq_palette.len() || j >= ev.joint_local_pos.len() { continue }
+        let world_r = qnorm(qmul(head_r, ev.joint_local_rot[j]))
+        let world_t = add3(head_t, rot3(head_r, ev.joint_local_pos[j]))
+        dq_palette[sk_idx] = DualQuat.from_rot_trans(world_r, world_t)
+    }
+}
+
+// ============================================================================
+// Canonical Binary Codec (`RLG1`) for RigLogic Assets
+// ============================================================================
+
+pub fn RigLogicAsset.encode_rlg1(a: view RigLogicAsset) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.u32(RIG_LOGIC_MAGIC)
+    w.u32(RIG_LOGIC_VERSION)
+    w.str(a.name)
+    w.u8(a.lod_count)
+
+    w.u32(a.gui_controls.len().to_u32())
+    for i in 0u64..a.gui_controls.len() {
+        let c = a.gui_controls[i]
+        w.str(c.name); w.f32(c.min_val); w.f32(c.max_val); w.f32(c.default_val)
+    }
+    w.u32(a.raw_names.len().to_u32())
+    for i in 0u64..a.raw_names.len() { w.str(a.raw_names[i]) }
+
+    w.u32(a.gui_to_raw.len().to_u32())
+    for i in 0u64..a.gui_to_raw.len() {
+        let r = a.gui_to_raw[i]
+        w.u32(r.gui_idx.to_u32()); w.u32(r.raw_idx.to_u32())
+        w.f32(r.from_val); w.f32(r.to_val); w.f32(r.slope); w.f32(r.cut)
+    }
+
+    w.u32(a.psd_rows.len().to_u32())
+    for i in 0u64..a.psd_rows.len() {
+        let p = a.psd_rows[i]
+        w.u32(p.input_start); w.u32(p.input_count.to_u32()); w.u32(p.suppress_raw.to_u32())
+        w.f32(p.gain); w.f32(p.suppress_gain); w.u8(p.min_lod)
+    }
+    w.u32(a.psd_input_indices.len().to_u32())
+    for i in 0u64..a.psd_input_indices.len() { w.u32(a.psd_input_indices[i].to_u32()) }
+    w.vec_f32(a.psd_input_weights.view_of())
+
+    w.u32(a.joint_names.len().to_u32())
+    for i in 0u64..a.joint_names.len() { w.str(a.joint_names[i]) }
+    w.vec_u32(a.skeleton_joint_indices.view_of())
+    w.vec_v3(a.joint_rest_pos.view_of())
+    w.vec_v4(a.joint_rest_rot.view_of())
+    w.vec_v3(a.joint_rest_scale.view_of())
+
+    w.u32(a.joint_deltas.len().to_u32())
+    for i in 0u64..a.joint_deltas.len() {
+        let d = a.joint_deltas[i]
+        w.u32(d.expr_idx.to_u32()); w.u32(d.joint_idx.to_u32())
+        w.u8(d.dof); w.u8(d.max_lod); w.f32(d.delta)
+    }
+
+    w.u32(a.morph_names.len().to_u32())
+    for i in 0u64..a.morph_names.len() { w.str(a.morph_names[i]) }
+    w.u32(a.morph_links.len().to_u32())
+    for i in 0u64..a.morph_links.len() {
+        let m = a.morph_links[i]
+        w.u32(m.expr_idx.to_u32()); w.u32(m.morph_idx.to_u32()); w.u8(m.max_lod); w.f32(m.weight)
+    }
+
+    w.u32(a.wrinkle_links.len().to_u32())
+    for i in 0u64..a.wrinkle_links.len() {
+        let wl = a.wrinkle_links[i]
+        w.u32(wl.expr_idx.to_u32()); w.u8(wl.region_idx); w.f32(wl.weight)
+    }
+    w.into_vec()
+}
+
+pub fn RigLogicAsset.decode_rlg1(bytes: [u8]) -> RigLogicAsset fails { AnimError } {
+    let r = BinReader.new()
+    if r.u32(bytes)? != RIG_LOGIC_MAGIC { fail anim_err("invalid RLG1 magic") }
+    if r.u32(bytes)? != RIG_LOGIC_VERSION { fail anim_err("unsupported RLG1 version") }
+    let name = r.string(bytes, MAX_STRING_LEN)?
+    let lod_count = r.u8(bytes)?
+
+    let ng = r.seq_len(bytes, 16u64)?
+    let gui_controls = Vec.with_capacity<RigLogicGuiControl>(ng)
+    for _ in 0u64..ng {
+        gui_controls.push(RigLogicGuiControl {
+            name: r.string(bytes, MAX_STRING_LEN)?,
+            min_val: r.f32(bytes)?,
+            max_val: r.f32(bytes)?,
+            default_val: r.f32(bytes)?,
+        })
+    }
+    let nr = r.seq_len(bytes, 4u64)?
+    let raw_names = Vec.with_capacity<str>(nr)
+    for _ in 0u64..nr { raw_names.push(r.string(bytes, MAX_STRING_LEN)?) }
+
+    let ngr = r.seq_len(bytes, 24u64)?
+    let gui_to_raw = Vec.with_capacity<RigLogicGuiToRawRule>(ngr)
+    for _ in 0u64..ngr {
+        gui_to_raw.push(RigLogicGuiToRawRule {
+            gui_idx: r.u32(bytes)?.to_u16(), raw_idx: r.u32(bytes)?.to_u16(),
+            from_val: r.f32(bytes)?, to_val: r.f32(bytes)?, slope: r.f32(bytes)?, cut: r.f32(bytes)?,
+        })
+    }
+
+    let npsd = r.seq_len(bytes, 21u64)?
+    let psd_rows = Vec.with_capacity<RigLogicPsdRow>(npsd)
+    for _ in 0u64..npsd {
+        psd_rows.push(RigLogicPsdRow {
+            input_start: r.u32(bytes)?, input_count: r.u32(bytes)?.to_u16(),
+            suppress_raw: r.u32(bytes)?.to_u16(), gain: r.f32(bytes)?,
+            suppress_gain: r.f32(bytes)?, min_lod: r.u8(bytes)?, pad0: 0u8, pad1: 0u16,
+        })
+    }
+    let npin = r.seq_len(bytes, 4u64)?
+    let psd_input_indices = Vec.with_capacity<u16>(npin)
+    for _ in 0u64..npin { psd_input_indices.push(r.u32(bytes)?.to_u16()) }
+    let psd_input_weights = r.vec_f32(bytes)?
+
+    let nj = r.seq_len(bytes, 4u64)?
+    let joint_names = Vec.with_capacity<str>(nj)
+    for _ in 0u64..nj { joint_names.push(r.string(bytes, MAX_STRING_LEN)?) }
+    let skeleton_joint_indices = r.vec_u32(bytes)?
+    let joint_rest_pos = r.vec_v3(bytes)?
+    let joint_rest_rot = r.vec_v4(bytes)?
+    let joint_rest_scale = r.vec_v3(bytes)?
+
+    let njd = r.seq_len(bytes, 14u64)?
+    let joint_deltas = Vec.with_capacity<RigLogicJointDelta>(njd)
+    for _ in 0u64..njd {
+        joint_deltas.push(RigLogicJointDelta {
+            expr_idx: r.u32(bytes)?.to_u16(), joint_idx: r.u32(bytes)?.to_u16(),
+            dof: r.u8(bytes)?, max_lod: r.u8(bytes)?, pad: 0u16, delta: r.f32(bytes)?,
+        })
+    }
+
+    let nm = r.seq_len(bytes, 4u64)?
+    let morph_names = Vec.with_capacity<str>(nm)
+    for _ in 0u64..nm { morph_names.push(r.string(bytes, MAX_STRING_LEN)?) }
+    let nml = r.seq_len(bytes, 13u64)?
+    let morph_links = Vec.with_capacity<RigLogicMorphLink>(nml)
+    for _ in 0u64..nml {
+        morph_links.push(RigLogicMorphLink {
+            expr_idx: r.u32(bytes)?.to_u16(), morph_idx: r.u32(bytes)?.to_u16(),
+            max_lod: r.u8(bytes)?, pad0: 0u8, pad1: 0u16, weight: r.f32(bytes)?,
+        })
+    }
+
+    let nwl = r.seq_len(bytes, 9u64)?
+    let wrinkle_links = Vec.with_capacity<RigLogicWrinkleLink>(nwl)
+    for _ in 0u64..nwl {
+        wrinkle_links.push(RigLogicWrinkleLink {
+            expr_idx: r.u32(bytes)?.to_u16(), region_idx: r.u8(bytes)?, pad: 0u8, weight: r.f32(bytes)?,
+        })
+    }
+
+    if r.remaining(bytes) != 0u64 { fail anim_err("trailing bytes in RLG1 asset") }
+    let asset = RigLogicAsset {
+        name: move name, lod_count, gui_controls: move gui_controls, raw_names: move raw_names,
+        gui_to_raw: move gui_to_raw, psd_rows: move psd_rows, psd_input_indices: move psd_input_indices,
+        psd_input_weights: move psd_input_weights, joint_names: move joint_names,
+        skeleton_joint_indices: move skeleton_joint_indices, joint_rest_pos: move joint_rest_pos,
+        joint_rest_rot: move joint_rest_rot, joint_rest_scale: move joint_rest_scale,
+        joint_deltas: move joint_deltas, morph_names: move morph_names, morph_links: move morph_links,
+        wrinkle_links: move wrinkle_links,
+    }
+    asset.validate()?
+    move asset
+}

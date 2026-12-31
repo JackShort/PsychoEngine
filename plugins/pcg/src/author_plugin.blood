@@ -1,0 +1,300 @@
+/// The author plugin of generated content: its commands and their handlers.
+namespace pe_pcg
+
+impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
+    fn id(_p: PcgAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: PCG_PLUGIN_ID }
+    }
+
+    fn register_commands(_p: PcgAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = pcg_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone(), domain: d.domain.clone(), grant: d.grant, effect: d.effect,
+                signature: d.signature.clone(), result: d.result.clone(), summary: d.summary.clone(),
+            })?
+        }
+    }
+
+    fn register_schemas(_p: PcgAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg_pcg_schema(mut reg, "pcg.Graph",
+            "Declarative deterministic PCG graph metadata (sample -> filter -> transform / merge -> spawnPrefab).",
+            std.Component.component_schema_json<PcgGraphMeta>())?
+        reg_pcg_schema(mut reg, "pcg.Scatter",
+            "Seeded terrain and 3D mesh surface scatter distribution parameters.",
+            std.Component.component_schema_json<PcgScatterMeta>())?
+        reg_pcg_schema(mut reg, "pcg.Interior",
+            "Multi-storey walkable 3D interior blueprint prefab configuration.",
+            std.Component.component_schema_json<PcgInteriorMeta>())?
+        reg_pcg_schema(mut reg, "pcg.TerrainStack",
+            "Incremental dependency-tracked terrain layer stack summary.",
+            std.Component.component_schema_json<PcgTerrainStackMeta>())?
+        reg_pcg_schema(mut reg, "pcg.CollisionFit",
+            "Collision primitive/hull/compound/mesh fitting anchor and tolerance parameters.",
+            std.Component.component_schema_json<PcgCollisionFitMeta>())?
+        reg_pcg_schema(mut reg, "pcg.Recipe",
+            "Procedural geometry recipe LOD, collision, and terrain conformance metadata.",
+            std.Component.component_schema_json<PcgRecipeMeta>())?
+    }
+
+    fn execute_command(
+        _p: PcgAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_pcg_cmd(cmd) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: PCG_PLUGIN_ID, method: cmd.clone() }
+        }
+        let editing = is_edit_cmd(cmd)
+        if editing {
+            ctx.require_grant(.Stage, cmd)?
+        } else {
+            ctx.require_grant(.Read, cmd)?
+        }
+
+        // Pure stateless geometry commands do not require project records at all.
+        let stateless_read = cmd == "geometry.random" || cmd == "geometry.convex"
+            || cmd == "geometry.compound" || cmd == "geometry.ragdoll"
+        if stateless_read {
+            let args = if args_json.trim().is_empty() {
+                jobj_empty()
+            } else {
+                parse_json_str(args_json) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+                }
+            }
+            let res = inspect_at(PcgProject.blank(), ctx.revision, cmd, args) catch {
+                PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return jencode_canonical(res)
+        }
+
+        // Terrain-only pure reads (`polygon`, `sweep`, `curve`, `mesh`) only depend on
+        // `game.json` when `level` is set OR an item enables terrain `conform: true`!
+        // When neither is used, execute completely stateless (zero `read_revision` I/O!).
+        let terrain_only_read = cmd == "geometry.polygon" || cmd == "geometry.sweep"
+            || cmd == "geometry.curve" || cmd == "geometry.mesh"
+        if terrain_only_read {
+            let args = if args_json.trim().is_empty() {
+                jobj_empty()
+            } else {
+                parse_json_str(args_json) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+                }
+            }
+            if cmd == "geometry.mesh" && args_json.contains("\"vegetation\"") {
+                let veg_opt = pcg_try_vegetation_mesh_read(ctx.revision, args) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                if veg_opt is .Some(vres) {
+                    return jencode_canonical(vres)
+                }
+            }
+            let needs_terrain = !jget_is_null(args, "level") || args_json.contains("\"conform\"")
+            if !needs_terrain {
+                let res = inspect_at(PcgProject.blank(), ctx.revision, cmd, args) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                return jencode_canonical(res)
+            }
+            let game_opt = ctx.record("game.json")?
+            let .Some(game_txt) = game_opt else {
+                let res = inspect_at(PcgProject.blank(), ctx.revision, cmd, args) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                return jencode_canonical(res)
+            }
+            let game_val = parse_json_str(game_txt) catch {
+                PcgError { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let _ = resolve_scene_name_from_game(game_val, args)?
+            let p = PcgProject.blank()
+            hydrate_game_into_project(mut p, game_val)
+            let res = inspect_at(p, ctx.revision, cmd, args) catch {
+                PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return jencode_canonical(res)
+        }
+
+        // Request `game.json` BEFORE parsing `args_json` so AuthorCtx Ask/Answer restarts do zero work!
+        let game_opt = ctx.record("game.json")?
+        let .Some(game_txt) = game_opt else {
+            if editing {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let args = if args_json.trim().is_empty() {
+                jobj_empty()
+            } else {
+                parse_json_str(args_json) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+                }
+            }
+            if cmd == "geometry.scatter" && args_json.contains("\"biomeConfig\"") {
+                let bio_opt = pcg_try_biome_scatter_read(ctx.revision, Terrain.default(), args) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                if bio_opt is .Some(bres) {
+                    return jencode_canonical(bres)
+                }
+            }
+            let res = inspect_at(PcgProject.blank(), ctx.revision, cmd, args) catch {
+                PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return jencode_canonical(res)
+        }
+
+        // Peek `level` / `scene` via Cursor to prefetch `scenes/<scene>.scene.json` BEFORE parsing `args_json`!
+        let fast_scene_name: Option<str> = if args_json.trim().is_empty() {
+            let (sname_opt, _) = cursor_peek_str_field(game_txt, "scene")
+            match sname_opt { .Some(s) => if !s.is_empty() { .Some(move s) } else { .Some("main") }, .None => .Some("main") }
+        } else {
+            let (lvl_opt, lvl_present) = cursor_peek_str_field(args_json, "level")
+            if !lvl_present && lvl_opt is .None {
+                let (sname_opt, _) = cursor_peek_str_field(game_txt, "scene")
+                match sname_opt { .Some(s) => if !s.is_empty() { .Some(move s) } else { .Some("main") }, .None => .Some("main") }
+            } else {
+                .None
+            }
+        }
+        if fast_scene_name is .Some(fsn) {
+            let _ = ctx.record("scenes/${fsn}.scene.json")?
+        }
+
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            parse_json_str(args_json) catch {
+                PcgError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+        }
+        let game_val = parse_json_str(game_txt) catch {
+            PcgError { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+        }
+        let scene_name = resolve_scene_name_from_game(game_val, args)?
+        let scene_path = "scenes/${scene_name}.scene.json"
+        let scene_opt = ctx.record(scene_path)?
+        let .Some(scene_txt) = scene_opt else {
+            fail pe_plugin.refused("missing_record", "${scene_path} not found in project", "{}")
+        }
+
+        // For `geometry.collision`, `geometry.fit`, and `geometry.pcg` with `hlod`, also fetch
+        // referenced `assets/<id>.asset.json` and stored `VMD1` model blobs via `ctx.stored`.
+        let asset_records = pe_codec.SortedMap.new<std.json.Value>()
+        let model_blobs = pe_codec.SortedMap.new<Vec<u8>>()
+        let want_pcg_assets = cmd == "geometry.pcg" && args_json.contains("\"hlod\"")
+        if cmd == "geometry.collision" || cmd == "geometry.fit" || want_pcg_assets {
+            let scene_val = parse_json_str(scene_txt) catch {
+                PcgError { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${scene_path}" }
+            }
+            let ref_assets = if want_pcg_assets {
+                collect_pcg_hlod_asset_refs(args, scene_val)
+            } else {
+                collect_collision_asset_refs(cmd, args, scene_val)
+            }
+            for ai in 0u64..ref_assets.len() {
+                let aid = ref_assets[ai]
+                if ctx.record("assets/${aid}.asset.json")? is .Some(atxt) {
+                    if (try parse_json_str(atxt)) is .Ok(av) {
+                        let fmt = jget_str(av, "format") ?? ""
+                        let dig = jget_str(av, "digest") ?? ""
+                        if (fmt == "model" || pe_plugin.model_exchange_format(fmt)) && !dig.is_empty() {
+                            if ctx.model_bytes_of(aid, av)? is .Some(blob) {
+                                let _ = model_blobs.insert(aid.clone(), move blob)
+                            }
+                        }
+                        let _ = asset_records.insert(aid.clone(), move av)
+                    }
+                }
+            }
+        }
+
+        let skip_ent_inst = cmd == "geometry.interior"
+        let only_target_recipe: Option<str> = if cmd == "geometry.interior" || cmd == "geometry.pcg" {
+            match jget_str(args, "id") {
+                .Some(raw_id) => .Some(recipe_key(raw_id))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let hydrated = hydrate_project_from_scene_text(
+            game_val, scene_name, scene_txt, asset_records, model_blobs, skip_ent_inst, only_target_recipe,
+        )?
+
+        if editing {
+            hydrated.project.fast_raw_out = true
+            let check_terrain = cmd == "geometry.layer"
+            let old_terrain: Option<std.json.Value> = if check_terrain {
+                .Some(hydrated.project.terrain.to_json())
+            } else {
+                .None
+            }
+            let w15_details: Option<std.json.Value> = if cmd == "geometry.pcg" && args_json.contains("\"biomeConfig\"") {
+                let bspec_opt: Option<std.json.Value> = match jget(args, "biomeConfig") {
+                    .Some(v) if v.is_object() => Option<std.json.Value>.Some(v)
+                    _ => match jget(jget(args, "recipe") ?? jnull(), "biomeConfig") {
+                        .Some(v) if v.is_object() => Option<std.json.Value>.Some(v)
+                        _ => Option<std.json.Value>.None
+                    }
+                }
+                match bspec_opt {
+                    .Some(bspec) => .Some(pcg_apply_biome_edit(mut hydrated.project, args, bspec) catch {
+                        PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    })
+                    .None => .None
+                }
+            } else if cmd == "geometry.generate" && args_json.contains("\"vegetation\"") {
+                let vspec_opt: Option<std.json.Value> = match jget(args, "vegetation") {
+                    .Some(v) if v.is_object() => Option<std.json.Value>.Some(v)
+                    _ => match jget(jget(args, "recipe") ?? jnull(), "vegetation") {
+                        .Some(v) if v.is_object() => Option<std.json.Value>.Some(v)
+                        _ => Option<std.json.Value>.None
+                    }
+                }
+                match vspec_opt {
+                    .Some(vspec) => .Some(pcg_apply_vegetation_generate(mut hydrated.project, args, vspec) catch {
+                        PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    })
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let details = match w15_details {
+                .Some(d) => move d
+                .None => edit_op(mut hydrated.project, cmd, args) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+            }
+            let next_scene_txt = serialize_updated_scene_str(hydrated)
+            ctx.write(scene_path, next_scene_txt)
+
+            if old_terrain is .Some(ot) {
+                let new_terrain = hydrated.project.terrain.to_json()
+                if !jeq(ot, new_terrain) {
+                    let next_game = jset(hydrated.game_val, "terrain", move new_terrain)
+                    ctx.write("game.json", jencode_canonical(next_game))
+                }
+            }
+
+            let out = jencode_canonical(details)
+            let _ = ctx.plugin_configs.insert("pcg.last_edit", out.clone())
+            return out
+        }
+
+        if cmd == "geometry.scatter" && args_json.contains("\"biomeConfig\"") {
+            let bio_opt = pcg_try_biome_scatter_read(ctx.revision, hydrated.project.terrain, args) catch {
+                PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            if bio_opt is .Some(bres) {
+                return jencode_canonical(bres)
+            }
+        }
+        let res = inspect_at(hydrated.project, ctx.revision, cmd, args) catch {
+            PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        jencode_canonical(res)
+    }
+}

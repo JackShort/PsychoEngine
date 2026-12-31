@@ -1,0 +1,379 @@
+/// Analyses one window of sound, takes in samples and serves the newest frame.
+namespace pe_audio
+
+/// Runs full FFT, Constant-Q/7-band spectrum, spectral features, and onset/beat tracker
+/// on the current ring window. Strictly **0 heap allocations**.
+@deterministic
+pub fn SynesthesiaAnalyzer.analyze_current_window(mut a: SynesthesiaAnalyzer) {
+    let n = a.config.fft_size
+    let bins = a.bin_count
+    let ring_start = a.ring_pos // oldest sample in circular ring buffer of length `n`
+
+    // 1. Time-domain RMS, Peak, and Zero-Crossing Rate over the unwindowed current frame
+    let sum_sq: f64 = 0.0
+    let peak_v: f64 = 0.0
+    let crossings: u64 = 0u64
+    let prev_pos = a.ring[ring_start & a.fft_mask] >= 0.0f32
+    for i in 0u64..n {
+        let s_f32 = a.ring[(ring_start + i) & a.fft_mask]
+        let s = s_f32.to_f64()
+        let abs_s = std.f64.abs(s)
+        if abs_s > peak_v { peak_v = abs_s }
+        sum_sq = sum_sq + s * s
+        if i > 0u64 {
+            let cur_pos = s_f32 >= 0.0f32
+            if cur_pos != prev_pos { crossings += 1u64 }
+            prev_pos = cur_pos
+        }
+    }
+    let rms = std.f64.sqrt(sum_sq / n.to_f64())
+    let zcr = crossings.to_f64() / (n - 1u64).to_f64()
+
+    // 2. Windowed Radix-2 Cooley-Tukey FFT into preallocated `a.fft_buf`
+    a.fft.forward_ring_windowed(
+        a.ring.view_of(),
+        ring_start,
+        a.fft_mask,
+        a.window.view_of(),
+        mut a.fft_buf.items.slice_mut(0u64, n),
+    )
+
+    // 3. One-sided magnitude & power spectrum + Centroid, Flux, Flatness
+    let mag_scale = 2.0 / pe_math.f64_max(a.window_coherent, 1.0)
+    let power_norm = 2.0 / pe_math.f64_max(n.to_f64() * a.window_power_sum, 1.0)
+    let mag_sum: f64 = 0.0
+    let centroid_num: f64 = 0.0
+    let flux_sum: f64 = 0.0
+    let log_pow_sum: f64 = 0.0
+    let arith_pow_sum: f64 = 0.0
+    let flat_eps: f64 = 1.0e-18
+    let pos_bins = bins - 1u64
+
+    for k in 0u64..bins {
+        let z = a.fft_buf[k]
+        let p = z[0u64] * z[0u64] + z[1u64] * z[1u64]
+        let sided_p = if k == 0u64 || k == bins - 1u64 { 0.5 * p } else { p }
+        a.power_bins[k] = sided_p
+        let mag = std.f64.sqrt(p) * (if k == 0u64 || k == bins - 1u64 { 0.5 * mag_scale } else { mag_scale })
+        let prev_m = a.magnitudes[k].to_f64()
+        a.prev_magnitudes[k] = a.magnitudes[k]
+        a.magnitudes[k] = mag.to_f32()
+
+        if k >= 1u64 {
+            let hz = k.to_f64() * a.bin_hz
+            mag_sum = mag_sum + mag
+            centroid_num = centroid_num + hz * mag
+            let diff = mag - prev_m
+            if diff > 0.0 { flux_sum = flux_sum + diff }
+            let pk = sided_p * power_norm + flat_eps
+            log_pow_sum = log_pow_sum + pe_math.libm_log(pk)
+            arith_pow_sum = arith_pow_sum + pk
+        }
+    }
+
+    let centroid_hz = if mag_sum > 1.0e-9 { centroid_num / mag_sum } else { 0.0 }
+    let flatness: f64 = if arith_pow_sum > pos_bins.to_f64() * flat_eps * 10.0 && pos_bins > 0u64 {
+        let geom = pe_math.libm_exp(log_pow_sum / pos_bins.to_f64())
+        let arith = arith_pow_sum / pos_bins.to_f64()
+        pe_math.f64_clamp(geom / arith, 0.0, 1.0)
+    } else {
+        0.0
+    }
+
+    // 4. 7-band canonical spectrum + configurable N-band Constant-Q / log spectrum
+    let pview = a.power_bins.view_of()
+    let bands = SevenBandSpectrum {
+        sub_bass: eval_band_rms(a.seven_fb, 0u64, pview, power_norm).to_f32(),
+        bass: eval_band_rms(a.seven_fb, 1u64, pview, power_norm).to_f32(),
+        low_mid: eval_band_rms(a.seven_fb, 2u64, pview, power_norm).to_f32(),
+        mid: eval_band_rms(a.seven_fb, 3u64, pview, power_norm).to_f32(),
+        upper_mid: eval_band_rms(a.seven_fb, 4u64, pview, power_norm).to_f32(),
+        presence: eval_band_rms(a.seven_fb, 5u64, pview, power_norm).to_f32(),
+        brilliance: eval_band_rms(a.seven_fb, 6u64, pview, power_norm).to_f32(),
+    }
+    let nb = a.log_fb.band_count
+    for b in 0u64..nb {
+        let e = eval_band_rms(a.log_fb, b, pview, power_norm)
+        a.log_band_energies[b] = e.to_f32()
+        a.log_band_db[b] = amp_to_dbfs(e)
+    }
+
+    // 5. Adaptive median/EMA/MAD threshold & sub-hop peak-picked onset detection
+    let (median_flux, mad_flux) = compute_flux_median_and_mad(mut a)
+    let cur_thresh = a.config.onset_sensitivity.to_f64() * (0.5 * median_flux + 0.5 * a.flux_ema)
+        + 0.45 * mad_flux + a.config.onset_floor.to_f64()
+
+    // Update circular flux history, EMA, and ODF envelope ring
+    a.flux_hist[a.flux_hist_head] = flux_sum.to_f32()
+    a.flux_hist_head = (a.flux_hist_head + 1u64) % SYNESTHESIA_FLUX_HISTORY
+    if a.flux_hist_len < SYNESTHESIA_FLUX_HISTORY { a.flux_hist_len += 1u64 }
+    a.flux_ema = if a.frames_analyzed == 0u64 { flux_sum } else { 0.94 * a.flux_ema + 0.06 * flux_sum }
+
+    let odf_val = pe_math.f64_max(flux_sum - median_flux, 0.0)
+    a.odf_ring[a.odf_head] = odf_val.to_f32()
+    a.odf_head = (a.odf_head + 1u64) % SYNESTHESIA_ODF_RING
+    if a.odf_len < SYNESTHESIA_ODF_RING { a.odf_len += 1u64 }
+
+    let frame_idx = a.frames_analyzed
+    let cur_time_s = frame_idx.to_f64() * a.hop_duration_s
+    let refractory_s = a.config.refractory_ms.to_f64() * 0.001
+    let onset_detected = false
+    let onset_strength: f64 = 0.0
+
+    // Local maximum at `prev_frame_idx` with parabolic sub-hop timing refinement
+    if frame_idx >= 1u64 && a.flux_prev > a.flux_prev2 && a.flux_prev >= flux_sum && a.flux_prev > a.thresh_prev {
+        let delta: f64 = 0.0
+        let denom = a.flux_prev2 - 2.0 * a.flux_prev + flux_sum
+        if denom < -1.0e-12 {
+            delta = pe_math.f64_clamp(0.5 * (a.flux_prev2 - flux_sum) / denom, -0.5, 0.5)
+        }
+        let peak_time_s = (a.prev_frame_idx.to_f64() + delta) * a.hop_duration_s
+        if !a.has_last_onset || (peak_time_s - a.last_onset_s) >= refractory_s {
+            onset_detected = true
+            onset_strength = a.flux_prev - a.thresh_prev
+            a.has_last_onset = true
+            a.last_onset_s = peak_time_s
+            a.onset_count += 1u64
+            a.onset_times[a.onset_head] = peak_time_s
+            a.onset_head = (a.onset_head + 1u64) % SYNESTHESIA_MAX_ONSETS
+            if a.onset_len < SYNESTHESIA_MAX_ONSETS { a.onset_len += 1u64 }
+        }
+    }
+
+    a.flux_prev2 = a.flux_prev
+    a.flux_prev = flux_sum
+    a.thresh_prev = cur_thresh
+    a.prev_frame_idx = frame_idx
+
+    // 6. Update tempo estimate on new onset (or periodically once ODF ring has >= 128 frames)
+    if onset_detected && a.onset_len >= 2u64 {
+        update_tempo_estimate(mut a)
+    } else if a.odf_len >= 128u64 && (frame_idx & 15u64) == 0u64 {
+        update_tempo_estimate(mut a)
+    }
+
+    // Decay confidence gracefully during extended silence (> 2.5 seconds since last onset)
+    if a.has_last_onset && (cur_time_s - a.last_onset_s) > 2.5 && flux_sum < a.config.onset_floor.to_f64() {
+        a.tempo_confidence = a.tempo_confidence * 0.96
+    }
+
+    // 7. Phase-Locked Beat Clock (`beat_phase` in `[0, 1)`, single-frame `beat_triggered` pulse)
+    let beat_triggered = false
+    if a.estimated_bpm >= 30.0 {
+        let period_s = 60.0 / a.estimated_bpm
+        let phase_inc = a.hop_duration_s / period_s
+        let next_phase = a.beat_phase + phase_inc
+
+        if onset_detected {
+            let err = if next_phase > 0.5 { next_phase - 1.0 } else { next_phase }
+            if !a.has_last_beat || (std.f64.abs(err) > 0.35 && (cur_time_s - a.last_beat_s) >= 0.75 * period_s) {
+                next_phase = 0.0
+                beat_triggered = true
+                a.beat_count += 1u64
+                a.last_beat_s = cur_time_s
+                a.has_last_beat = true
+            } else if std.f64.abs(err) <= 0.30 {
+                let pll_gain = if a.tempo_confidence > 0.7 { 0.35 } else { 0.55 }
+                next_phase = next_phase - pll_gain * err
+            }
+        }
+
+        if next_phase >= 1.0 {
+            next_phase = next_phase - std.f64.floor(next_phase)
+            if !beat_triggered && (!a.has_last_beat || (cur_time_s - a.last_beat_s) >= 0.55 * period_s) {
+                beat_triggered = true
+                a.beat_count += 1u64
+                a.last_beat_s = cur_time_s
+                a.has_last_beat = true
+            }
+        } else if next_phase < 0.0 {
+            next_phase = next_phase - std.f64.floor(next_phase)
+        }
+        a.beat_phase = pe_math.f64_clamp(next_phase, 0.0, 0.999999)
+    } else if onset_detected {
+        // Before tempo lock, pass strong initial onsets cleanly as beat triggers
+        beat_triggered = true
+        a.beat_phase = 0.0
+        a.beat_count += 1u64
+        a.last_beat_s = cur_time_s
+        a.has_last_beat = true
+    }
+
+    a.frames_analyzed += 1u64
+    a.latest = SynesthesiaFrame {
+        frame_index: frame_idx,
+        sample_position: a.total_samples,
+        bands,
+        features: SpectralFeatures {
+            centroid_hz: centroid_hz.to_f32(),
+            flux: flux_sum.to_f32(),
+            flatness: flatness.to_f32(),
+            rms: rms.to_f32(),
+            rms_dbfs: amp_to_dbfs(rms),
+            peak: peak_v.to_f32(),
+            peak_dbfs: amp_to_dbfs(peak_v),
+            zcr: zcr.to_f32(),
+        },
+        beat: BeatState {
+            onset_detected,
+            beat_triggered,
+            bpm: a.estimated_bpm.to_f32(),
+            confidence: a.tempo_confidence.to_f32(),
+            beat_phase: a.beat_phase.to_f32(),
+            onset_strength: onset_strength.to_f32(),
+            adaptive_threshold: cur_thresh.to_f32(),
+            beat_count: a.beat_count,
+            onset_count: a.onset_count,
+        },
+    }
+}
+
+/// Pushes one mono PCM sample into the overlap ring buffer.
+/// Returns `true` whenever a new FFT hop completed and updated `latest`. **0 heap allocations.**
+@deterministic
+pub fn SynesthesiaAnalyzer.push_sample(mut a: SynesthesiaAnalyzer, sample: f32) -> bool {
+    a.ring[a.ring_pos] = sample
+    a.ring_pos = (a.ring_pos + 1u64) & a.fft_mask
+    a.total_samples += 1u64
+    a.samples_since_hop += 1u64
+    if a.total_samples >= a.config.fft_size && a.samples_since_hop >= a.hop_size {
+        a.samples_since_hop = 0u64
+        a.analyze_current_window()
+        return true
+    }
+    false
+}
+
+/// Pushes a mono PCM sample block into the overlap ring buffer and analyzes every completed hop.
+/// Returns the number of analysis frames computed. **Strictly 0 heap allocations in steady state.**
+@deterministic
+pub fn SynesthesiaAnalyzer.push_block(mut a: SynesthesiaAnalyzer, samples: [f32]) -> u64 {
+    let analyzed: u64 = 0u64
+    for i in 0u64..samples.len() {
+        if a.push_sample(samples[i]) {
+            analyzed += 1u64
+        }
+    }
+    analyzed
+}
+
+/// Alias for `push_block` (zero heap allocations in steady state).
+@deterministic @inline
+pub fn SynesthesiaAnalyzer.push_samples(mut a: SynesthesiaAnalyzer, samples: [f32]) -> u64 {
+    a.push_block(samples)
+}
+
+/// Pushes an interleaved stereo PCM block (`(L + R) * 0.5` mono sum) with **0 heap allocations**.
+@deterministic
+pub fn SynesthesiaAnalyzer.push_stereo_block(mut a: SynesthesiaAnalyzer, frames: [[f32; 2]]) -> u64 {
+    let analyzed: u64 = 0u64
+    for i in 0u64..frames.len() {
+        let fr = frames[i]
+        if a.push_sample((fr[0u64] + fr[1u64]) * 0.5f32) {
+            analyzed += 1u64
+        }
+    }
+    analyzed
+}
+
+/// Pushes deinterleaved stereo PCM slices (`(left[i] + right[i]) * 0.5`) with **0 heap allocations**.
+@deterministic
+pub fn SynesthesiaAnalyzer.push_stereo_planes(mut a: SynesthesiaAnalyzer, left: [f32], right: [f32]) -> u64 {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let analyzed: u64 = 0u64
+    for i in 0u64..n {
+        if a.push_sample((left[i] + right[i]) * 0.5f32) {
+            analyzed += 1u64
+        }
+    }
+    analyzed
+}
+
+/// Wires `SynesthesiaAnalyzer` directly onto core `pe_plugin.AudioPcmTap` so `sound.Mixer`
+/// streams real post-master 48 kHz stereo PCM into live FFT/onset/BPM tracking with ZERO allocs!
+impl pe_plugin.AudioPcmTap for SynesthesiaAnalyzer {
+    fn is_active(_t: SynesthesiaAnalyzer) -> bool { true }
+
+    fn on_mixed_stereo(mut t: SynesthesiaAnalyzer, left: [f32], right: [f32], _sample_rate_hz: u32) {
+        let _ = t.push_stereo_planes(left, right)
+    }
+}
+
+@deterministic @inline
+pub fn SynesthesiaAnalyzer.latest_frame(a: SynesthesiaAnalyzer) -> SynesthesiaFrame {
+    a.latest.clone_frame()
+}
+
+@deterministic @inline
+pub fn SynesthesiaAnalyzer.log_band_count(a: SynesthesiaAnalyzer) -> u64 {
+    a.log_band_energies.len()
+}
+
+@deterministic @inline
+pub fn SynesthesiaAnalyzer.log_band_energy(a: SynesthesiaAnalyzer, idx: u64) -> f32 {
+    if idx < a.log_band_energies.len() { a.log_band_energies[idx] } else { 0.0f32 }
+}
+
+@deterministic @inline
+pub fn SynesthesiaAnalyzer.log_band_db(a: SynesthesiaAnalyzer, idx: u64) -> f32 {
+    if idx < a.log_band_db.len() { a.log_band_db[idx] } else { SYNESTHESIA_DB_FLOOR }
+}
+
+@deterministic @inline
+pub fn SynesthesiaAnalyzer.log_band_center_hz(a: SynesthesiaAnalyzer, idx: u64) -> f32 {
+    if idx < a.log_fb.center_hz.len() { a.log_fb.center_hz[idx] } else { 0.0f32 }
+}
+
+@deterministic @inline
+pub fn SynesthesiaAnalyzer.magnitude_bin(a: SynesthesiaAnalyzer, bin: u64) -> f32 {
+    if bin < a.magnitudes.len() { a.magnitudes[bin] } else { 0.0f32 }
+}
+
+/// JSON diagnostic summary of the current Synesthesia analyzer state.
+pub fn SynesthesiaAnalyzer.to_json(a: SynesthesiaAnalyzer) -> std.json.Value {
+    let f = a.latest
+    let bo = JObj.new()
+    bo.put("subBass", jf32(f.bands.sub_bass))
+    bo.put("bass", jf32(f.bands.bass))
+    bo.put("lowMid", jf32(f.bands.low_mid))
+    bo.put("mid", jf32(f.bands.mid))
+    bo.put("upperMid", jf32(f.bands.upper_mid))
+    bo.put("presence", jf32(f.bands.presence))
+    bo.put("brilliance", jf32(f.bands.brilliance))
+
+    let fo = JObj.new()
+    fo.put("centroidHz", jf32(f.features.centroid_hz))
+    fo.put("flux", jf32(f.features.flux))
+    fo.put("flatness", jf32(f.features.flatness))
+    fo.put("rms", jf32(f.features.rms))
+    fo.put("rmsDbfs", jf32(f.features.rms_dbfs))
+    fo.put("peak", jf32(f.features.peak))
+    fo.put("peakDbfs", jf32(f.features.peak_dbfs))
+    fo.put("zcr", jf32(f.features.zcr))
+
+    let bto = JObj.new()
+    bto.put("onsetDetected", jbool(f.beat.onset_detected))
+    bto.put("beatTriggered", jbool(f.beat.beat_triggered))
+    bto.put("bpm", jf32(f.beat.bpm))
+    bto.put("confidence", jf32(f.beat.confidence))
+    bto.put("beatPhase", jf32(f.beat.beat_phase))
+    bto.put("onsetStrength", jf32(f.beat.onset_strength))
+    bto.put("adaptiveThreshold", jf32(f.beat.adaptive_threshold))
+    bto.put("beatCount", ju64(f.beat.beat_count))
+    bto.put("onsetCount", ju64(f.beat.onset_count))
+
+    let lb = Vec.with_capacity<std.json.Value>(a.log_band_energies.len())
+    for i in 0u64..a.log_band_energies.len() { lb.push(jf32(a.log_band_energies[i])) }
+
+    let o = JObj.new()
+    o.put("fftSize", ju64(a.config.fft_size))
+    o.put("hopSize", ju64(a.hop_size))
+    o.put("sampleRate", jf64(a.config.sample_rate))
+    o.put("frameIndex", ju64(f.frame_index))
+    o.put("samplePosition", ju64(f.sample_position))
+    o.put("bands", bo.build())
+    o.put("features", fo.build())
+    o.put("beat", bto.build())
+    o.put("logBands", jlist(move lb))
+    o.build()
+}

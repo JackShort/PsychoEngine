@@ -1,0 +1,602 @@
+/// Alembic property and object headers, and the typed arrays, samples and transforms behind them.
+namespace pe_importers
+
+// ============================================================================
+// AbcCoreOgawa Property & Object Header Decoders
+// ============================================================================
+
+priv struct AbcPropHeader {
+    name: str
+    prop_type: u8
+    pod: u8
+    extent: u8
+    metadata: str
+}
+
+priv struct AbcObjHeader {
+    name: str
+    metadata: str
+}
+
+priv fn abc_parse_prop_headers(
+    bytes: [u8],
+    slice: OgawaSlice,
+    indexed_meta: [str],
+) -> Vec<AbcPropHeader> fails { ImportError } {
+    let out = Vec.new<AbcPropHeader>()
+    if slice.len == 0u64 { return out }
+    let data = bytes[slice.start..(slice.start + slice.len)]
+    let pos: u64 = 0u64
+    while pos + 4u64 <= data.len() {
+        std.fuel.charge(1u64)
+        let info = read_u32_le(data, pos)?
+        pos += 4u64
+        let prop_type = (info & 0x3u32).to_u8()
+        let size_hint = ((info >> 2u32) & 0x3u32).to_u8()
+        let pod = ((info >> 4u32) & 0xfu32).to_u8()
+        let has_ts = (info & 0x100u32) != 0u32
+        let has_flc = (info & 0x200u32) != 0u32
+        let extent = ((info >> 12u32) & 0xffu32).to_u8()
+        let meta_idx = ((info >> 20u32) & 0xffu32).to_u8()
+
+        if prop_type != ABC_PROP_COMPOUND {
+            let (_, p1) = ogawa_read_sized_u32(data, pos, size_hint)?
+            pos = p1
+            if has_flc {
+                let (_, p2) = ogawa_read_sized_u32(data, pos, size_hint)?
+                let (_, p3) = ogawa_read_sized_u32(data, p2, size_hint)?
+                pos = p3
+            }
+            if has_ts {
+                let (_, p4) = ogawa_read_sized_u32(data, pos, size_hint)?
+                pos = p4
+            }
+        }
+        let (name_len, p_after_nl) = ogawa_read_sized_u32(data, pos, size_hint)?
+        pos = p_after_nl
+        ogawa_check_range(data.len(), pos, name_len.to_u64(), "truncated Abc property name")?
+        let name = std.text.from_utf8_lossy(data[pos..(pos + name_len.to_u64())])
+        pos += name_len.to_u64()
+
+        let meta = if meta_idx == 0xffu8 {
+            let (mlen, p_after_ml) = ogawa_read_sized_u32(data, pos, size_hint)?
+            pos = p_after_ml
+            ogawa_check_range(data.len(), pos, mlen.to_u64(), "truncated Abc property inline metadata")?
+            let ms = std.text.from_utf8_lossy(data[pos..(pos + mlen.to_u64())])
+            pos += mlen.to_u64()
+            ms
+        } else if meta_idx.to_u64() < indexed_meta.len() {
+            indexed_meta[meta_idx.to_u64()].clone()
+        } else {
+            ""
+        }
+
+        out.push(AbcPropHeader { name: move name, prop_type, pod, extent, metadata: move meta })
+    }
+    out
+}
+
+priv fn abc_parse_obj_headers(
+    bytes: [u8],
+    slice: OgawaSlice,
+    indexed_meta: [str],
+    expected_count: u64,
+) -> Vec<AbcObjHeader> fails { ImportError } {
+    let out = Vec.new<AbcObjHeader>()
+    if slice.len == 0u64 || expected_count == 0u64 { return out }
+    let data = bytes[slice.start..(slice.start + slice.len)]
+    let pos: u64 = 0u64
+    while out.len() < expected_count && pos + 4u64 <= data.len() {
+        std.fuel.charge(1u64)
+        let nlen = read_u32_le(data, pos)?.to_u64()
+        pos += 4u64
+        ogawa_check_range(data.len(), pos, nlen, "truncated Abc object name")?
+        let name = std.text.from_utf8_lossy(data[pos..(pos + nlen)])
+        pos += nlen
+        if pos >= data.len() { fail .Truncated { reason: "truncated Abc object metadata tag" } }
+        let meta_idx = data[pos]
+        pos += 1u64
+        let meta = if meta_idx == 0xffu8 {
+            let mlen = read_u32_le(data, pos)?.to_u64()
+            pos += 4u64
+            ogawa_check_range(data.len(), pos, mlen, "truncated Abc object metadata")?
+            let ms = std.text.from_utf8_lossy(data[pos..(pos + mlen)])
+            pos += mlen
+            ms
+        } else if meta_idx.to_u64() < indexed_meta.len() {
+            indexed_meta[meta_idx.to_u64()].clone()
+        } else {
+            ""
+        }
+        out.push(AbcObjHeader { name: move name, metadata: move meta })
+    }
+    // Real DCC AbcCoreOgawa files append a 32-byte Murmur3 hash trailer
+    // (`propertiesHash[16] + childrenHash[16]`) after the `expected_count` child headers.
+    let rem = data.len() - pos
+    if out.len() < expected_count && rem != 32u64 {
+        fail .Truncated { reason: "truncated Abc object header table" }
+    }
+    out
+}
+
+/// Extracts the sample-0 raw typed payload slice from an AbcCoreOgawa Array or Scalar property group.
+/// Handles the standard 16-byte AbcCoreOgawa array key prefix (using child 1 `dims` when present)
+/// with checked `u64` overflow guards against remaining payload bytes.
+priv fn abc_read_sample0_payload(
+    bytes: [u8],
+    prop_group_offset: u64,
+    is_array: bool,
+    elem_bytes: u64,
+) -> (OgawaSlice, u64) fails { ImportError } {
+    if prop_group_offset == 0u64 { return (OgawaSlice { start: 0u64, len: 0u64 }, 0u64) }
+    let kids = ogawa_read_group(bytes, prop_group_offset)?
+    if kids.is_empty() || !kids[0u64].is_data || kids[0u64].offset == 0u64 {
+        return (OgawaSlice { start: 0u64, len: 0u64 }, 0u64)
+    }
+    let raw = ogawa_read_data_slice(bytes, kids[0u64].offset)?
+    if !is_array {
+        let count = if elem_bytes > 0u64 { raw.len / elem_bytes } else { raw.len }
+        return (raw, count)
+    }
+    // Check optional child 1 `dims` (array of u64_le dimensions) with checked overflow guards
+    let dims_count: Option<u64> = if kids.len() >= 2u64 && kids[1u64].is_data && kids[1u64].offset != 0u64 {
+        let ds = ogawa_read_data_slice(bytes, kids[1u64].offset)?
+        if ds.len >= 8u64 {
+            if (ds.len % 8u64) != 0u64 || ds.len > 64u64 {
+                fail .InvalidData { reason: "invalid Alembic array dims stream size" }
+            }
+            let prod = 1u64
+            let n_dims = ds.len / 8u64
+            for di in 0u64..n_dims {
+                let d = read_u64_le(bytes, ds.start + di * 8u64)?
+                prod = ogawa_checked_mul(prod, d, "Alembic array dims multiply overflow")?
+            }
+            .Some(prod)
+        } else { .None }
+    } else { .None }
+
+    match dims_count {
+        .Some(dc) => {
+            let need_bytes = if elem_bytes > 0u64 {
+                ogawa_checked_mul(dc, elem_bytes, "Alembic array payload byte size overflow")?
+            } else {
+                dc
+            }
+            if raw.len >= 16u64 {
+                let after_key = raw.len - 16u64
+                if need_bytes == after_key {
+                    return (OgawaSlice { start: raw.start + 16u64, len: after_key }, dc)
+                }
+            }
+            if need_bytes == raw.len {
+                return (raw, dc)
+            }
+            if need_bytes > raw.len {
+                fail .Truncated { reason: "Alembic array dims exceed sample payload bytes" }
+            }
+            if raw.len >= 16u64 {
+                let after_key = raw.len - 16u64
+                if need_bytes <= after_key {
+                    return (OgawaSlice { start: raw.start + 16u64, len: need_bytes }, dc)
+                }
+            }
+            return (OgawaSlice { start: raw.start, len: need_bytes }, dc)
+        }
+        .None => {
+            if raw.len >= 16u64 {
+                let after_key = raw.len - 16u64
+                // Standard AbcCoreOgawa array samples always prepend a 16-byte Murmur3 digest key
+                if elem_bytes > 0u64 && (after_key % elem_bytes) == 0u64 {
+                    return (OgawaSlice { start: raw.start + 16u64, len: after_key }, after_key / elem_bytes)
+                }
+            }
+        }
+    }
+    let count = if elem_bytes > 0u64 { raw.len / elem_bytes } else { raw.len }
+    (raw, count)
+}
+
+priv fn abc_read_vec3_array(bytes: [u8], group_off: u64, is_array: bool, pod: u8, max_elems: u64) -> Vec<[f32; 3]> fails { ImportError } {
+    let is_f64 = pod == ABC_POD_FLOAT64
+    let elem_bytes = if is_f64 { 24u64 } else { 12u64 }
+    let (sl, count) = abc_read_sample0_payload(bytes, group_off, is_array, elem_bytes)?
+    if count > max_elems { fail .LimitExceeded { reason: "Alembic vec3 array exceeds vertex limit" } }
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        if (i & 1023u64) == 0u64 { std.fuel.charge(1u64) }
+        let at = sl.start + i * elem_bytes
+        if is_f64 {
+            out.push([read_f64_le(bytes, at)?.to_f32(), read_f64_le(bytes, at + 8u64)?.to_f32(), read_f64_le(bytes, at + 16u64)?.to_f32()])
+        } else {
+            out.push([read_f32_le(bytes, at)?, read_f32_le(bytes, at + 4u64)?, read_f32_le(bytes, at + 8u64)?])
+        }
+    }
+    out
+}
+
+priv fn abc_read_vec2_array(bytes: [u8], group_off: u64, is_array: bool, pod: u8, max_elems: u64) -> Vec<[f32; 2]> fails { ImportError } {
+    let is_f64 = pod == ABC_POD_FLOAT64
+    let elem_bytes = if is_f64 { 16u64 } else { 8u64 }
+    let (sl, count) = abc_read_sample0_payload(bytes, group_off, is_array, elem_bytes)?
+    if count > max_elems { fail .LimitExceeded { reason: "Alembic vec2 array exceeds limit" } }
+    let out = Vec.with_capacity<[f32; 2]>(count)
+    for i in 0u64..count {
+        if (i & 1023u64) == 0u64 { std.fuel.charge(1u64) }
+        let at = sl.start + i * elem_bytes
+        if is_f64 {
+            out.push([read_f64_le(bytes, at)?.to_f32(), read_f64_le(bytes, at + 8u64)?.to_f32()])
+        } else {
+            out.push([read_f32_le(bytes, at)?, read_f32_le(bytes, at + 4u64)?])
+        }
+    }
+    out
+}
+
+priv fn abc_read_f32_array(bytes: [u8], group_off: u64, is_array: bool, pod: u8, max_elems: u64) -> Vec<f32> fails { ImportError } {
+    let is_f64 = pod == ABC_POD_FLOAT64
+    let elem_bytes = if is_f64 { 8u64 } else { 4u64 }
+    let (sl, count) = abc_read_sample0_payload(bytes, group_off, is_array, elem_bytes)?
+    if count > max_elems { fail .LimitExceeded { reason: "Alembic float array exceeds limit" } }
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        if (i & 1023u64) == 0u64 { std.fuel.charge(1u64) }
+        let at = sl.start + i * elem_bytes
+        out.push(if is_f64 { read_f64_le(bytes, at)?.to_f32() } else { read_f32_le(bytes, at)? })
+    }
+    out
+}
+
+priv fn abc_read_i32_array(bytes: [u8], group_off: u64, is_array: bool, max_elems: u64) -> Vec<i32> fails { ImportError } {
+    let (sl, count) = abc_read_sample0_payload(bytes, group_off, is_array, 4u64)?
+    if count > max_elems { fail .LimitExceeded { reason: "Alembic int32 array exceeds limit" } }
+    let out = Vec.with_capacity<i32>(count)
+    for i in 0u64..count {
+        if (i & 1023u64) == 0u64 { std.fuel.charge(1u64) }
+        out.push(read_i32_le(bytes, sl.start + i * 4u64)?)
+    }
+    out
+}
+
+priv fn abc_read_bounds_scalar(bytes: [u8], group_off: u64, pod: u8) -> Option<([f32; 3], [f32; 3])> fails { ImportError } {
+    if pod == ABC_POD_FLOAT32 {
+        let (sl, cnt) = abc_read_sample0_payload(bytes, group_off, false, 4u64)?
+        if cnt < 6u64 { return .None }
+        return .Some((
+            [read_f32_le(bytes, sl.start)?, read_f32_le(bytes, sl.start + 4u64)?, read_f32_le(bytes, sl.start + 8u64)?],
+            [read_f32_le(bytes, sl.start + 12u64)?, read_f32_le(bytes, sl.start + 16u64)?, read_f32_le(bytes, sl.start + 20u64)?],
+        ))
+    }
+    let (sl, cnt) = abc_read_sample0_payload(bytes, group_off, false, 8u64)?
+    if cnt < 6u64 { return .None }
+    .Some((
+        [read_f64_le(bytes, sl.start)?.to_f32(), read_f64_le(bytes, sl.start + 8u64)?.to_f32(), read_f64_le(bytes, sl.start + 16u64)?.to_f32()],
+        [read_f64_le(bytes, sl.start + 24u64)?.to_f32(), read_f64_le(bytes, sl.start + 32u64)?.to_f32(), read_f64_le(bytes, sl.start + 40u64)?.to_f32()],
+    ))
+}
+
+priv fn abc_read_u32_array(bytes: [u8], group_off: u64, is_array: bool, pod: u8, max_elems: u64) -> Vec<u32> fails { ImportError } {
+    let elem_bytes = if pod == ABC_POD_UINT16 { 2u64 } else if pod == ABC_POD_UINT64 || pod == ABC_POD_INT64 { 8u64 } else { 4u64 }
+    let (sl, count) = abc_read_sample0_payload(bytes, group_off, is_array, elem_bytes)?
+    if count > max_elems { fail .LimitExceeded { reason: "Alembic uint32 index array exceeds limit" } }
+    let out = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        if (i & 1023u64) == 0u64 { std.fuel.charge(1u64) }
+        let at = sl.start + i * elem_bytes
+        if pod == ABC_POD_UINT16 {
+            out.push(read_u16_le(bytes, at)?.to_u32())
+        } else if pod == ABC_POD_INT32 {
+            let v = read_i32_le(bytes, at)?
+            if v < 0i32 { fail .InvalidData { reason: "negative index in Alembic GeomParam .indices" } }
+            out.push(v.to_u32())
+        } else if pod == ABC_POD_UINT64 || pod == ABC_POD_INT64 {
+            let v = read_u64_le(bytes, at)?
+            if v > 0xffff_ffffu64 { fail .InvalidData { reason: "index overflow in Alembic GeomParam .indices" } }
+            out.push(v.to_u32())
+        } else {
+            out.push(read_u32_le(bytes, at)?)
+        }
+    }
+    out
+}
+
+/// Reads a compound GeomParam sub-group (like `uv`, `width`, `N`) containing `.vals` and optional
+/// `.indices` indirection (expanding `vals[indices[k]]` when indexed).
+priv fn abc_read_geom_param_f32(
+    bytes: [u8],
+    group_off: u64,
+    indexed_meta: [str],
+    max_elems: u64,
+) -> Option<Vec<f32>> fails { ImportError } {
+    let kids = ogawa_read_group(bytes, group_off)?
+    if kids.len() < 2u64 { return .None }
+    let hdr_c = kids[kids.len() - 1u64]
+    if !hdr_c.is_data || hdr_c.offset == 0u64 { return .None }
+    let hdrs = abc_parse_prop_headers(bytes, ogawa_read_data_slice(bytes, hdr_c.offset)?, indexed_meta)?
+    let n = if hdrs.len() < kids.len() - 1u64 { hdrs.len() } else { kids.len() - 1u64 }
+    let vals_opt: Option<Vec<f32>> = .None
+    let idx_opt: Option<Vec<u32>> = .None
+    for i in 0u64..n {
+        if kids[i].is_data || kids[i].offset == 0u64 { continue }
+        let h = hdrs[i]
+        if h.name == ".vals" {
+            vals_opt = .Some(abc_read_f32_array(bytes, kids[i].offset, h.prop_type == ABC_PROP_ARRAY, h.pod, max_elems)?)
+        } else if h.name == ".indices" {
+            idx_opt = .Some(abc_read_u32_array(bytes, kids[i].offset, h.prop_type == ABC_PROP_ARRAY, h.pod, max_elems)?)
+        }
+    }
+    let .Some(vals) = move vals_opt else { return .None }
+    if move idx_opt is .Some(indices) {
+        let expanded = Vec.with_capacity<f32>(indices.len())
+        for k in 0u64..indices.len() {
+            if (k & 1023u64) == 0u64 { std.fuel.charge(1u64) }
+            let idx = indices[k].to_u64()
+            if idx >= vals.len() { fail .InvalidData { reason: "Alembic GeomParam f32 .indices out of bounds" } }
+            expanded.push(vals[idx])
+        }
+        return .Some(move expanded)
+    }
+    .Some(move vals)
+}
+
+priv fn abc_read_geom_param_v2(
+    bytes: [u8],
+    group_off: u64,
+    indexed_meta: [str],
+    max_elems: u64,
+) -> Option<Vec<[f32; 2]>> fails { ImportError } {
+    let kids = ogawa_read_group(bytes, group_off)?
+    if kids.len() < 2u64 { return .None }
+    let hdr_c = kids[kids.len() - 1u64]
+    if !hdr_c.is_data || hdr_c.offset == 0u64 { return .None }
+    let hdrs = abc_parse_prop_headers(bytes, ogawa_read_data_slice(bytes, hdr_c.offset)?, indexed_meta)?
+    let n = if hdrs.len() < kids.len() - 1u64 { hdrs.len() } else { kids.len() - 1u64 }
+    let vals_opt: Option<Vec<[f32; 2]>> = .None
+    let idx_opt: Option<Vec<u32>> = .None
+    for i in 0u64..n {
+        if kids[i].is_data || kids[i].offset == 0u64 { continue }
+        let h = hdrs[i]
+        if h.name == ".vals" {
+            vals_opt = .Some(abc_read_vec2_array(bytes, kids[i].offset, h.prop_type == ABC_PROP_ARRAY, h.pod, max_elems)?)
+        } else if h.name == ".indices" {
+            idx_opt = .Some(abc_read_u32_array(bytes, kids[i].offset, h.prop_type == ABC_PROP_ARRAY, h.pod, max_elems)?)
+        }
+    }
+    let .Some(vals) = move vals_opt else { return .None }
+    if move idx_opt is .Some(indices) {
+        let expanded = Vec.with_capacity<[f32; 2]>(indices.len())
+        for k in 0u64..indices.len() {
+            if (k & 1023u64) == 0u64 { std.fuel.charge(1u64) }
+            let idx = indices[k].to_u64()
+            if idx >= vals.len() { fail .InvalidData { reason: "Alembic GeomParam vec2 .indices out of bounds" } }
+            expanded.push(vals[idx])
+        }
+        return .Some(move expanded)
+    }
+    .Some(move vals)
+}
+
+priv fn abc_read_geom_param_v3(
+    bytes: [u8],
+    group_off: u64,
+    indexed_meta: [str],
+    max_elems: u64,
+) -> Option<Vec<[f32; 3]>> fails { ImportError } {
+    let kids = ogawa_read_group(bytes, group_off)?
+    if kids.len() < 2u64 { return .None }
+    let hdr_c = kids[kids.len() - 1u64]
+    if !hdr_c.is_data || hdr_c.offset == 0u64 { return .None }
+    let hdrs = abc_parse_prop_headers(bytes, ogawa_read_data_slice(bytes, hdr_c.offset)?, indexed_meta)?
+    let n = if hdrs.len() < kids.len() - 1u64 { hdrs.len() } else { kids.len() - 1u64 }
+    let vals_opt: Option<Vec<[f32; 3]>> = .None
+    let idx_opt: Option<Vec<u32>> = .None
+    for i in 0u64..n {
+        if kids[i].is_data || kids[i].offset == 0u64 { continue }
+        let h = hdrs[i]
+        if h.name == ".vals" {
+            vals_opt = .Some(abc_read_vec3_array(bytes, kids[i].offset, h.prop_type == ABC_PROP_ARRAY, h.pod, max_elems)?)
+        } else if h.name == ".indices" {
+            idx_opt = .Some(abc_read_u32_array(bytes, kids[i].offset, h.prop_type == ABC_PROP_ARRAY, h.pod, max_elems)?)
+        }
+    }
+    let .Some(vals) = move vals_opt else { return .None }
+    if move idx_opt is .Some(indices) {
+        let expanded = Vec.with_capacity<[f32; 3]>(indices.len())
+        for k in 0u64..indices.len() {
+            if (k & 1023u64) == 0u64 { std.fuel.charge(1u64) }
+            let idx = indices[k].to_u64()
+            if idx >= vals.len() { fail .InvalidData { reason: "Alembic GeomParam vec3 .indices out of bounds" } }
+            expanded.push(vals[idx])
+        }
+        return .Some(move expanded)
+    }
+    .Some(move vals)
+}
+
+/// Parses an `AbcGeom::IXform` `.xform` compound property group (`.inherits`, `.ops`, `.vals`) into
+/// a column-vector `pe_math.Mat4` (`Imath::M44d` transpose) and `inherits` flag.
+priv fn abc_read_xform_compound(
+    bytes: [u8],
+    xform_group_off: u64,
+    indexed_meta: [str],
+) -> (pe_math.Mat4, bool) fails { ImportError } {
+    let kids = ogawa_read_group(bytes, xform_group_off)?
+    if kids.len() < 2u64 { return (pe_math.Mat4.identity(), true) }
+    let hdr_c = kids[kids.len() - 1u64]
+    if !hdr_c.is_data || hdr_c.offset == 0u64 { return (pe_math.Mat4.identity(), true) }
+    let hdrs = abc_parse_prop_headers(bytes, ogawa_read_data_slice(bytes, hdr_c.offset)?, indexed_meta)?
+    let n = if hdrs.len() < kids.len() - 1u64 { hdrs.len() } else { kids.len() - 1u64 }
+
+    let inherits = true
+    let ops = Vec.new<u8>()
+    let vals = Vec.new<f32>()
+    for i in 0u64..n {
+        if kids[i].is_data || kids[i].offset == 0u64 { continue }
+        let h = hdrs[i]
+        let is_arr = h.prop_type == ABC_PROP_ARRAY
+        if h.name == ".inherits" {
+            let (sl, cnt) = abc_read_sample0_payload(bytes, kids[i].offset, is_arr, 1u64)?
+            if cnt >= 1u64 { inherits = bytes[sl.start] != 0u8 }
+        } else if h.name == ".ops" {
+            let (sl, cnt) = abc_read_sample0_payload(bytes, kids[i].offset, is_arr, 1u64)?
+            if cnt > 256u64 { fail .LimitExceeded { reason: "Alembic IXform .ops count exceeds limit" } }
+            ops.clear()
+            for oi in 0u64..cnt { ops.push(bytes[sl.start + oi]) }
+        } else if h.name == ".vals" {
+            vals = abc_read_f32_array(bytes, kids[i].offset, is_arr, h.pod, 4096u64)?
+        }
+    }
+
+    if ops.is_empty() {
+        if vals.len() >= 16u64 {
+            let m16: [f32; 16] = [
+                vals[0u64], vals[1u64], vals[2u64], vals[3u64],
+                vals[4u64], vals[5u64], vals[6u64], vals[7u64],
+                vals[8u64], vals[9u64], vals[10u64], vals[11u64],
+                vals[12u64], vals[13u64], vals[14u64], vals[15u64],
+            ]
+            return (pe_math.Mat4.from_cols_array(m16), inherits)
+        }
+        return (pe_math.Mat4.identity(), inherits)
+    }
+
+    let deg2rad = pe_math.PI_F32 / 180.0f32
+    let local = pe_math.Mat4.identity()
+    let cursor: u64 = 0u64
+    for oi in 0u64..ops.len() {
+        let op_type = ops[oi] >> 4u8
+        let op_mat = if op_type == ABC_XFORM_SCALE {
+            if cursor + 3u64 > vals.len() { fail .Truncated { reason: "truncated Alembic IXform scale channels" } }
+            let m = pe_math.Mat4.from_scale(pe_math.Vec3.new(vals[cursor], vals[cursor + 1u64], vals[cursor + 2u64]))
+            cursor += 3u64
+            m
+        } else if op_type == ABC_XFORM_TRANSLATE {
+            if cursor + 3u64 > vals.len() { fail .Truncated { reason: "truncated Alembic IXform translate channels" } }
+            let m = pe_math.Mat4.from_translation(pe_math.Vec3.new(vals[cursor], vals[cursor + 1u64], vals[cursor + 2u64]))
+            cursor += 3u64
+            m
+        } else if op_type == ABC_XFORM_ROTATE {
+            if cursor + 4u64 > vals.len() { fail .Truncated { reason: "truncated Alembic IXform rotate channels" } }
+            let ax = pe_math.Vec3.new(vals[cursor], vals[cursor + 1u64], vals[cursor + 2u64])
+            let ang = vals[cursor + 3u64] * deg2rad
+            cursor += 4u64
+            let q = if ax.length_squared() > 1.0e-12f32 {
+                pe_math.Quat.from_axis_angle(ax.normalize(), ang)
+            } else {
+                pe_math.Quat.identity()
+            }
+            pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), q, pe_math.Vec3.zero())
+        } else if op_type == ABC_XFORM_MATRIX {
+            if cursor + 16u64 > vals.len() { fail .Truncated { reason: "truncated Alembic IXform matrix channels" } }
+            let m16: [f32; 16] = [
+                vals[cursor], vals[cursor + 1u64], vals[cursor + 2u64], vals[cursor + 3u64],
+                vals[cursor + 4u64], vals[cursor + 5u64], vals[cursor + 6u64], vals[cursor + 7u64],
+                vals[cursor + 8u64], vals[cursor + 9u64], vals[cursor + 10u64], vals[cursor + 11u64],
+                vals[cursor + 12u64], vals[cursor + 13u64], vals[cursor + 14u64], vals[cursor + 15u64],
+            ]
+            cursor += 16u64
+            pe_math.Mat4.from_cols_array(m16)
+        } else if op_type == ABC_XFORM_ROTATE_X {
+            if cursor + 1u64 > vals.len() { fail .Truncated { reason: "truncated Alembic IXform rotateX channel" } }
+            let q = pe_math.Quat.from_rotation_x(vals[cursor] * deg2rad)
+            cursor += 1u64
+            pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), q, pe_math.Vec3.zero())
+        } else if op_type == ABC_XFORM_ROTATE_Y {
+            if cursor + 1u64 > vals.len() { fail .Truncated { reason: "truncated Alembic IXform rotateY channel" } }
+            let q = pe_math.Quat.from_rotation_y(vals[cursor] * deg2rad)
+            cursor += 1u64
+            pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), q, pe_math.Vec3.zero())
+        } else if op_type == ABC_XFORM_ROTATE_Z {
+            if cursor + 1u64 > vals.len() { fail .Truncated { reason: "truncated Alembic IXform rotateZ channel" } }
+            let q = pe_math.Quat.from_rotation_z(vals[cursor] * deg2rad)
+            cursor += 1u64
+            pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), q, pe_math.Vec3.zero())
+        } else {
+            pe_math.Mat4.identity()
+        }
+        // In column-vector form (`M_col = M_Imath^T`), Imath's `m = op * m` becomes `local = local * op_mat`
+        local = local.mul_mat4(op_mat)
+    }
+    (local, inherits)
+}
+
+priv fn abc_mat4_is_identity(m: pe_math.Mat4) -> bool {
+    let a = m.to_cols_array()
+    let id: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    for i in 0u64..16u64 {
+        if std.f32.abs(a[i] - id[i]) > 1.0e-6f32 { return false }
+    }
+    true
+}
+
+priv fn abc_transform_normal(m: pe_math.Mat4, n: [f32; 3]) -> [f32; 3] {
+    let c0 = pe_math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let c1 = pe_math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let c2 = pe_math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    // Cofactor matrix columns = det * (M^-T), handles non-uniform scale & mirrored reflections cleanly.
+    let r0 = c1.cross(c2)
+    let r1 = c2.cross(c0)
+    let r2 = c0.cross(c1)
+    let det = c0.dot(r0)
+    let nv = if std.f32.abs(det) > 1.0e-12f32 {
+        let sign = if det < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        pe_math.Vec3.new(
+            (r0.x * n[0u64] + r1.x * n[1u64] + r2.x * n[2u64]) * sign,
+            (r0.y * n[0u64] + r1.y * n[1u64] + r2.y * n[2u64]) * sign,
+            (r0.z * n[0u64] + r1.z * n[1u64] + r2.z * n[2u64]) * sign,
+        )
+    } else {
+        m.transform_vector3(pe_math.Vec3.from_array(n))
+    }
+    art.vec3_normalize_or(nv, pe_math.Vec3.unit_y()).to_array()
+}
+
+priv fn abc_apply_xform_to_curves(m: pe_math.Mat4, mut c: AlembicCurves) {
+    if abc_mat4_is_identity(m) || c.points.is_empty() { return }
+    let sx = pe_math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z).length()
+    let sy = pe_math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z).length()
+    let sz = pe_math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z).length()
+    let width_scale = (sx + sy + sz) / 3.0f32
+    let p0 = m.transform_point3(pe_math.Vec3.from_array(c.points[0u64])).to_array()
+    c.points[0u64] = p0
+    let bmin = p0
+    let bmax = p0
+    for i in 1u64..c.points.len() {
+        let pt = m.transform_point3(pe_math.Vec3.from_array(c.points[i])).to_array()
+        c.points[i] = pt
+        for axis in 0u64..3u64 {
+            if pt[axis] < bmin[axis] { bmin[axis] = pt[axis] }
+            if pt[axis] > bmax[axis] { bmax[axis] = pt[axis] }
+        }
+    }
+    c.bounds_min = bmin
+    c.bounds_max = bmax
+    if width_scale > 1.0e-6f32 && std.f32.abs(width_scale - 1.0f32) > 1.0e-5f32 {
+        for i in 0u64..c.widths.len() { c.widths[i] = c.widths[i] * width_scale }
+    }
+}
+
+priv fn abc_apply_xform_to_polymesh(m: pe_math.Mat4, mut pm: AlembicPolyMesh) {
+    if abc_mat4_is_identity(m) || pm.positions.is_empty() { return }
+    let p0 = m.transform_point3(pe_math.Vec3.from_array(pm.positions[0u64])).to_array()
+    pm.positions[0u64] = p0
+    let bmin = p0
+    let bmax = p0
+    for i in 1u64..pm.positions.len() {
+        let pt = m.transform_point3(pe_math.Vec3.from_array(pm.positions[i])).to_array()
+        pm.positions[i] = pt
+        for axis in 0u64..3u64 {
+            if pt[axis] < bmin[axis] { bmin[axis] = pt[axis] }
+            if pt[axis] > bmax[axis] { bmax[axis] = pt[axis] }
+        }
+    }
+    pm.bounds_min = bmin
+    pm.bounds_max = bmax
+    for i in 0u64..pm.normals.len() {
+        pm.normals[i] = abc_transform_normal(m, pm.normals[i])
+    }
+}

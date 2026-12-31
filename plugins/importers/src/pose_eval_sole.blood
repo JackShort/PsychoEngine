@@ -1,0 +1,206 @@
+/// Measures how far a deformed shoe is from the ground, and writes the footprints as JSON.
+namespace pe_importers
+
+// ============================================================================
+// 3. Deformed Shoe Geometry Clearance (`origin/main:crates/art/src/visual/soles.rs`)
+// ============================================================================
+
+pub fn pe_piece_deformed(
+    part: art.Piece,
+    rig: world.Rig,
+    stream: art.VisualStream,
+    detail: bool,
+    vertex: u32,
+    pose: ControlledPose,
+) -> (pe_math.Vec3, pe_math.Vec3) {
+    let v = stream.vertices[vertex.to_u64()]
+    let px = v.pos[0u64]; let py = v.pos[1u64]; let pz = v.pos[2u64]
+    let nx = v.normal[0u64].to_f32() / 127.0f32
+    let ny = v.normal[1u64].to_f32() / 127.0f32
+    let nz = v.normal[2u64].to_f32() / 127.0f32
+    let mrow_opt: Option<u64> = match part.node {
+        .Some(ni) => mo_find_morph_row(rig, ni)
+        .None => .None
+    }
+    if mrow_opt is .Some(ri) && ri < pose.weights.len() {
+        let ws = pose.weights[ri].view_of()
+        let apply_span = |ms: art.MorphSpan| {
+            for ti in 0u64..ms.scales.len() {
+                let w = if ti < ws.len() { ws[ti] } else { 0.0f32 }
+                if w == 0.0f32 { continue }
+                let d = mo_span_delta(ms, stream, ti, vertex)
+                let disp = d.displacement(ms.scales[ti])
+                let dir = d.direction()
+                px += disp.x * w; py += disp.y * w; pz += disp.z * w
+                nx += dir.x * w; ny += dir.y * w; nz += dir.z * w
+            }
+        }
+        if detail && part.detail_morph is .Some(ms) {
+            apply_span(ms)
+        } else if part.morph is .Some(ms) {
+            apply_span(ms)
+        }
+    }
+    (pe_math.Vec3.new(px, py, pz), mo_vec3_normalize_or(pe_math.Vec3.new(nx, ny, nz), pe_math.Vec3.unit_y()))
+}
+
+pub fn pe_model_point(
+    xf: pe_math.Mat4,
+    part: art.Piece,
+    pose: ControlledPose,
+    v: art.ModelVertex,
+    local_p: pe_math.Vec3,
+) -> pe_math.Vec3 {
+    let point = match part.skin {
+        .Some(sk) => {
+            let sk_base = if sk < pose.starts.len() { pose.starts[sk] } else { 0u64 }
+            let ax: f32 = 0.0f32; let ay: f32 = 0.0f32; let az: f32 = 0.0f32
+            for k in 0u64..4u64 {
+                let w = v.weights[k]
+                if w == 0u8 { continue }
+                let ji = sk_base + v.joints[k].to_u64()
+                if ji < pose.joints.len() {
+                    let tp = pose.joints[ji].transform_point3(local_p)
+                    let wf = w.to_f32() / 255.0f32
+                    ax += tp.x * wf; ay += tp.y * wf; az += tp.z * wf
+                }
+            }
+            pe_math.Vec3.new(ax, ay, az)
+        }
+        .None => match part.node {
+            .Some(ni) => if ni < pose.nodes.len() { pose.nodes[ni].transform_point3(local_p) } else { local_p }
+            .None => local_p
+        }
+    }
+    xf.transform_point3(point)
+}
+
+/// Measures actual deformed shoe vertex clearance against a foot's support plane.
+pub fn measure_sole_surface(
+    mf: art.ModelFile,
+    detail: bool,
+    xf: pe_math.Mat4,
+    pose: ControlledPose,
+    fp: PoseFootprint,
+) -> Option<SoleSurfaceReport> {
+    let model = mf.model
+    let rig = model.rig
+    let .Some(node) = rig.node(fp.node) else { return .None }
+    let .Some(n) = loco_vec3_try_normalize(pe_math.Vec3.from_array(fp.normal)) else { return .None }
+    let anchor = pe_math.Vec3.from_array(fp.anchor)
+
+    let inside = Vec.filled<bool>(rig.nodes.len(), false)
+    for i in node..rig.nodes.len() {
+        inside[i] = i == node || match rig.nodes[i].parent { .Some(j) => inside[j], .None => false }
+    }
+    let high = detail && (model.detail is .Some(_))
+    let st_vlen = if high { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
+    let seen = Vec.filled<u32>(st_vlen, 0xffff_ffffu32)
+    let indices = Vec.new<(u64, u32)>()
+
+    for k in 0u64..model.pieces.len() {
+        let piece = model.pieces[k]
+        let relevant = match piece.skin {
+            .Some(si) => {
+                let any_in = false
+                let sk = rig.skins[si]
+                for ji in 0u64..sk.joints.len() { if inside[sk.joints[ji]] { any_in = true; break } }
+                any_in
+            }
+            .None => match piece.node { .Some(ni) => inside[ni], .None => false }
+        }
+        if !relevant { continue }
+        let (r_first, r_count) = mo_piece_range(model, high, k)
+        for ii in r_first..(r_first + r_count) {
+            let vid = if high { mf.detail.indices[ii] } else { mf.stream.indices[ii] }
+            let vi = vid.to_u64()
+            if seen[vi] == k.to_u32() { continue }
+            seen[vi] = k.to_u32()
+            if piece.skin is .Some(si) {
+                let sk = rig.skins[si]
+                let v = if high { mf.detail.vertices[vi] } else { mf.stream.vertices[vi] }
+                let wsum: u32 = 0u32
+                for c in 0u64..4u64 {
+                    let w = v.weights[c]
+                    if w > 0u8 && inside[sk.joints[v.joints[c].to_u64()]] {
+                        wsum += w.to_u32()
+                    }
+                }
+                if wsum < 128u32 { continue }
+            }
+            indices.push((k, vid))
+        }
+    }
+    if indices.is_empty() { return .None }
+
+    let min_h = std.f32.INFINITY
+    let below_2mm: u64 = 0u64
+    let min_pos = [0.0f32; 3]
+    let min_piece: u64 = 0u64
+    let min_vert: u32 = 0u32
+    for idx in 0u64..indices.len() {
+        let (pi, vid) = indices[idx]
+        let part = model.pieces[pi]
+        let (local_p, _) = if high {
+            pe_piece_deformed(part, rig, mf.detail, true, vid, pose)
+        } else {
+            pe_piece_deformed(part, rig, mf.stream, false, vid, pose)
+        }
+        let v = if high { mf.detail.vertices[vid.to_u64()] } else { mf.stream.vertices[vid.to_u64()] }
+        let wp = pe_model_point(xf, part, pose, v, local_p)
+        let h = wp.sub(anchor).dot(n)
+        if !std.f32.is_finite(h) { return .None }
+        if h < min_h {
+            min_h = h
+            min_pos = wp.to_array()
+            min_piece = pi
+            min_vert = vid
+        }
+        if h < -0.002f32 { below_2mm += 1u64 }
+    }
+    .Some(SoleSurfaceReport {
+        node: fp.node.clone()
+        vertices: indices.len()
+        minimum: min_h
+        below_two_mm: below_2mm
+        position: min_pos
+        piece: min_piece
+        vertex: min_vert
+    })
+}
+
+pub fn pe_write_footprint_json(mut j: MoJson, fp: PoseFootprint) {
+    j.raw("{\"node\":"); j.str_val(fp.node)
+    j.raw(",\"support\":"); j.str_val(fp.support)
+    j.raw(",\"since\":"); j.u64_val(fp.since.to_u64())
+    j.raw(",\"contact\":"); j.bool_val(fp.contact)
+    j.raw(",\"weight\":"); j.f32_val(fp.weight)
+    j.raw(",\"solved\":"); j.bool_val(fp.solved)
+    j.raw(",\"normal\":"); j.f32_slice(fp.normal)
+    j.raw(",\"anchor\":"); j.f32_slice(fp.anchor)
+    j.raw(",\"rawSole\":"); j.f32_slice(fp.raw_sole)
+    j.raw(",\"rawLocal\":"); j.f32_slice(fp.raw_local)
+    j.raw(",\"worldSole\":"); j.f32_slice(fp.world_sole)
+    j.raw(",\"local\":"); j.f32_slice(fp.local)
+    j.raw(",\"error\":"); j.f32_val(fp.error)
+    j.raw(",\"angle\":"); j.f32_val(fp.angle)
+    if fp.toe is .Some(tc) {
+        j.raw(",\"toe\":{\"node\":"); j.u64_val(tc.node)
+        j.raw(",\"weight\":"); j.f32_val(tc.weight)
+        j.raw(",\"rawAngle\":"); j.f32_val(tc.raw_angle)
+        j.raw(",\"angle\":"); j.f32_val(tc.angle)
+        j.byte(125u8)
+    }
+    j.byte(125u8)
+}
+
+pub fn pe_write_sole_surface_json(mut j: MoJson, s: SoleSurfaceReport) {
+    j.raw("{\"node\":"); j.str_val(s.node)
+    j.raw(",\"vertices\":"); j.u64_val(s.vertices)
+    j.raw(",\"minimum\":"); j.f32_val(s.minimum)
+    j.raw(",\"belowTwoMm\":"); j.u64_val(s.below_two_mm)
+    j.raw(",\"position\":"); j.f32_slice(s.position)
+    j.raw(",\"piece\":"); j.u64_val(s.piece)
+    j.raw(",\"vertex\":"); j.u64_val(s.vertex.to_u64())
+    j.byte(125u8)
+}

@@ -1,0 +1,607 @@
+/// The crane arm, the focus puller and the camera shake.
+namespace pe_cinema
+
+// ============================================================================
+// 2. Jib / Crane Arm Kinematics (`CraneRig`)
+// ============================================================================
+
+/// Mechanical limits for a telescoping cinema crane/jib boom (32 B).
+@derive(Copy, Eq, Show)
+pub struct CraneLimits {
+    pub min_pitch_rad: f64
+    pub max_pitch_rad: f64
+    pub min_arm_length_m: f64
+    pub max_arm_length_m: f64
+}
+
+@deterministic
+pub fn CraneLimits.default() -> CraneLimits {
+    CraneLimits {
+        min_pitch_rad: f64_to_radians(-55.0)
+        max_pitch_rad: f64_to_radians(75.0)
+        min_arm_length_m: 0.5
+        max_arm_length_m: 15.0
+    }
+}
+
+/// Evaluated world-space crane/jib tip and remote head pose (non-Copy).
+pub struct CranePose {
+    pub pivot_position: pe_math.DVec3
+    pub tip_position: pe_math.DVec3
+    pub forward: pe_math.DVec3
+    pub right: pe_math.DVec3
+    pub up: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+}
+
+/// Procedural Cinema Jib / Technocrane Arm (boom pitch/yaw/arm-length + remote Dutch head).
+pub struct CraneRig {
+    /// Local offset from carriage/world origin to the boom turret pivot (pedestal height).
+    pub pivot_offset: pe_math.DVec3
+    pub boom_yaw_rad: f64
+    pub boom_pitch_rad: f64
+    pub arm_length_m: f64
+    /// Remote stabilized head angles relative to boom (or world horizon when `stabilize_head`).
+    pub head_pan_rad: f64
+    pub head_tilt_rad: f64
+    pub head_roll_rad: f64
+    pub stabilize_head: bool
+    pub limits: CraneLimits
+}
+
+@deterministic
+pub fn CraneRig.new(arm_length_m: f64, pedestal_height_m: f64) -> CraneRig {
+    let lim = CraneLimits.default()
+    CraneRig {
+        pivot_offset: pe_math.DVec3 { x: 0.0, y: pedestal_height_m, z: 0.0 }
+        boom_yaw_rad: 0.0
+        boom_pitch_rad: 0.0
+        arm_length_m: pe_math.f64_clamp(arm_length_m, lim.min_arm_length_m, lim.max_arm_length_m)
+        head_pan_rad: 0.0
+        head_tilt_rad: 0.0
+        head_roll_rad: 0.0
+        stabilize_head: true
+        limits: lim
+    }
+}
+
+@deterministic
+pub fn CraneRig.set_boom(mut c: CraneRig, yaw_rad: f64, pitch_rad: f64, arm_length_m: f64) {
+    c.boom_yaw_rad = yaw_rad
+    c.boom_pitch_rad = pe_math.f64_clamp(pitch_rad, c.limits.min_pitch_rad, c.limits.max_pitch_rad)
+    c.arm_length_m = pe_math.f64_clamp(arm_length_m, c.limits.min_arm_length_m, c.limits.max_arm_length_m)
+}
+
+/// Smooth rate-limited crane slew toward target `(yaw, pitch, arm_length)` over `dt_sec`.
+@deterministic
+pub fn CraneRig.step_toward(
+    mut c: CraneRig,
+    target_yaw: f64,
+    target_pitch: f64,
+    target_len: f64,
+    dt_sec: f64,
+    max_angular_rad_s: f64,
+    max_extend_m_s: f64,
+) {
+    let dt = pe_math.f64_max(dt_sec, 0.0)
+    let max_da = pe_math.f64_max(max_angular_rad_s, 0.0) * dt
+    let max_dl = pe_math.f64_max(max_extend_m_s, 0.0) * dt
+
+    let dyaw = pe_math.f64_clamp(target_yaw - c.boom_yaw_rad, -max_da, max_da)
+    let tp = pe_math.f64_clamp(target_pitch, c.limits.min_pitch_rad, c.limits.max_pitch_rad)
+    let dpitch = pe_math.f64_clamp(tp - c.boom_pitch_rad, -max_da, max_da)
+    let tl = pe_math.f64_clamp(target_len, c.limits.min_arm_length_m, c.limits.max_arm_length_m)
+    let dlen = pe_math.f64_clamp(tl - c.arm_length_m, -max_dl, max_dl)
+
+    c.boom_yaw_rad += dyaw
+    c.boom_pitch_rad = pe_math.f64_clamp(c.boom_pitch_rad + dpitch, c.limits.min_pitch_rad, c.limits.max_pitch_rad)
+    c.arm_length_m = pe_math.f64_clamp(c.arm_length_m + dlen, c.limits.min_arm_length_m, c.limits.max_arm_length_m)
+}
+
+/// Analytical Inverse Kinematics: solves `(boom_yaw_rad, boom_pitch_rad, arm_length_m)` to
+/// place the crane tip at `desired_world_tip` from `base_pos`.
+@deterministic
+pub fn CraneRig.solve_ik_tip(mut c: CraneRig, base_pos: pe_math.DVec3, desired_world_tip: pe_math.DVec3) {
+    let pivot = base_pos.add(c.pivot_offset)
+    let rel = desired_world_tip.sub(pivot)
+    let dist = rel.length()
+    if dist <= 1e-9 { return }
+    let horiz = f64_hypot(rel.x, rel.z)
+    // Convention: yaw = 0 extends along -Z (standard right-handed camera forward).
+    let yaw = std.f64.atan2(-rel.x, -rel.z)
+    let pitch = std.f64.atan2(rel.y, horiz)
+    c.set_boom(yaw, pitch, dist)
+}
+
+/// Forward Kinematics: evaluates world tip position and stabilized remote head basis.
+@deterministic
+pub fn CraneRig.evaluate(c: CraneRig, base_pos: pe_math.DVec3, base_rot: pe_math.DQuat) -> CranePose {
+    let pivot = base_pos.add(base_rot.mul_vec3(c.pivot_offset))
+    let (sp, cp) = std.f64.sin_cos(c.boom_pitch_rad)
+    let (sy, cy) = std.f64.sin_cos(c.boom_yaw_rad)
+    // Boom direction in base frame: yaw = 0, pitch = 0 points along (0, 0, -1).
+    let local_dir = pe_math.DVec3 {
+        x: -sy * cp
+        y: sp
+        z: -cy * cp
+    }
+    let world_dir = base_rot.mul_vec3(local_dir).normalize()
+    let tip = pivot.add(world_dir.scale(c.arm_length_m))
+
+    // Remote head orientation: if stabilized, pan/tilt/roll apply relative to world horizon;
+    // otherwise head angles stack directly onto boom yaw/pitch.
+    let eff_yaw = if c.stabilize_head { c.boom_yaw_rad + c.head_pan_rad } else { c.boom_yaw_rad + c.head_pan_rad }
+    let eff_pitch = if c.stabilize_head { c.head_tilt_rad } else { c.boom_pitch_rad + c.head_tilt_rad }
+    let (stp, ctp) = std.f64.sin_cos(eff_pitch)
+    let (sty, cty) = std.f64.sin_cos(eff_yaw)
+    let head_fwd_local = pe_math.DVec3 {
+        x: -sty * ctp
+        y: stp
+        z: -cty * ctp
+    }
+    let forward = if c.stabilize_head {
+        // Apply base yaw while keeping horizon upright when stabilized.
+        let base_fwd = base_rot.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 })
+        let base_yaw = std.f64.atan2(-base_fwd.x, -base_fwd.z)
+        dquat_from_rotation_y(base_yaw).mul_vec3(head_fwd_local).normalize()
+    } else {
+        base_rot.mul_vec3(head_fwd_local).normalize()
+    }
+    let (right, up) = camera_basis(forward, c.head_roll_rad)
+    let rot = dquat_from_dmat3(pe_math.DMat3.from_cols(right, up, forward.neg())).normalize()
+    CranePose {
+        pivot_position: pivot
+        tip_position: tip
+        forward
+        right
+        up
+        rotation: rot
+    }
+}
+
+// ============================================================================
+// 3. Auto Focus-Puller: Spring-Damper Lag, Lens Breathing, CoC & Hyperfocal
+// ============================================================================
+
+/// Physical cinema prime/zoom lens descriptor (48 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct LensProfile {
+    pub focal_length_mm: f64
+    pub f_stop: f64
+    pub sensor_width_mm: f64
+    pub sensor_height_mm: f64
+    /// Acceptable Circle of Confusion diameter on sensor in mm (default ~0.029 mm for Full Frame).
+    pub coc_limit_mm: f64
+    /// Optical focus-breathing gain (`0.0` = apochromatic zero-breathing cine prime; `0.08..0.15` = vintage).
+    pub breathing_strength: f64
+}
+
+@deterministic
+pub fn LensProfile.full_frame(focal_mm: f64, f_stop: f64) -> LensProfile {
+    let sw = 36.0
+    let sh = 20.25
+    let diag = f64_hypot(sw, sh)
+    LensProfile {
+        focal_length_mm: pe_math.f64_max(focal_mm, 8.0)
+        f_stop: pe_math.f64_clamp(f_stop, 0.7, 64.0)
+        sensor_width_mm: sw
+        sensor_height_mm: sh
+        coc_limit_mm: diag / 1500.0
+        breathing_strength: 0.08
+    }
+}
+
+@deterministic
+pub fn LensProfile.super35(focal_mm: f64, f_stop: f64) -> LensProfile {
+    let sw = 24.89
+    let sh = 14.0
+    let diag = f64_hypot(sw, sh)
+    LensProfile {
+        focal_length_mm: pe_math.f64_max(focal_mm, 8.0)
+        f_stop: pe_math.f64_clamp(f_stop, 0.7, 64.0)
+        sensor_width_mm: sw
+        sensor_height_mm: sh
+        coc_limit_mm: diag / 1500.0
+        breathing_strength: 0.06
+    }
+}
+
+/// Thin-lens physical optics readout at a given focus distance (64 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct FocusOpticsResult {
+    pub focus_distance_m: f64
+    pub effective_focal_mm: f64
+    pub effective_fov_y_deg: f64
+    pub hyperfocal_m: f64
+    pub dof_near_m: f64
+    pub dof_far_m: f64
+    pub target_coc_mm: f64
+    pub far_unbounded: bool
+}
+
+/// Exact thin-lens hyperfocal distance in meters: `H = (f^2) / (N * c) + f`.
+@deterministic
+pub fn LensProfile.hyperfocal_meters(l: LensProfile) -> f64 {
+    let f_mm = pe_math.f64_max(l.focal_length_mm, 1.0)
+    let n = pe_math.f64_max(l.f_stop, 0.5)
+    let c = pe_math.f64_max(l.coc_limit_mm, 1e-5)
+    let h_mm = (f_mm * f_mm) / (n * c) + f_mm
+    h_mm * 0.001
+}
+
+/// Exact optical Circle of Confusion diameter on sensor (mm) for a point at `subject_distance_m`
+/// when lens is focused at `focus_distance_m`.
+@deterministic
+pub fn LensProfile.circle_of_confusion_mm(l: LensProfile, focus_distance_m: f64, subject_distance_m: f64) -> f64 {
+    let f_mm = pe_math.f64_max(l.focal_length_mm, 1.0)
+    let s_mm = pe_math.f64_max(focus_distance_m * 1000.0, f_mm + 1.0)
+    let d_mm = pe_math.f64_max(subject_distance_m * 1000.0, 1.0)
+    let n = pe_math.f64_max(l.f_stop, 0.5)
+    let mag_term = (f_mm * f_mm) / (n * (s_mm - f_mm))
+    std.f64.abs(d_mm - s_mm) / d_mm * mag_term
+}
+
+/// Evaluates effective focal length under focus breathing, vertical FoV, hyperfocal distance,
+/// near/far depth-of-field bounds, and Circle of Confusion at `target_distance_m`.
+@deterministic
+pub fn LensProfile.evaluate_optics(l: LensProfile, focus_distance_m: f64, target_distance_m: f64) -> FocusOpticsResult {
+    let f_mm = pe_math.f64_max(l.focal_length_mm, 1.0)
+    let f_m = f_mm * 0.001
+    let s = pe_math.f64_max(focus_distance_m, f_m + 0.05)
+
+    // Physical lens breathing: close focus extends effective focal length slightly, narrowing FoV.
+    let breath_ratio = pe_math.f64_clamp(f_m / pe_math.f64_max(s - f_m, 0.02), 0.0, 0.45)
+    let eff_focal_mm = f_mm * (1.0 + l.breathing_strength * breath_ratio)
+    let eff_fov_y = 2.0 * f64_to_degrees(std.f64.atan(l.sensor_height_mm / (2.0 * eff_focal_mm)))
+
+    // Hyperfocal and thin-lens near/far DoF limits.
+    let h_m = l.hyperfocal_meters()
+    let denom_near = h_m + (s - f_m)
+    let dof_near = if denom_near > 1e-9 { (h_m * s) / denom_near } else { f_m }
+    let denom_far = h_m - (s - f_m)
+    let far_unbounded = denom_far <= 1e-9
+    let dof_far = if far_unbounded { 1.0e9 } else { (h_m * s) / denom_far }
+    let coc = l.circle_of_confusion_mm(s, target_distance_m)
+
+    FocusOpticsResult {
+        focus_distance_m: s
+        effective_focal_mm: eff_focal_mm
+        effective_fov_y_deg: eff_fov_y
+        hyperfocal_m: h_m
+        dof_near_m: dof_near
+        dof_far_m: dof_far
+        target_coc_mm: coc
+        far_unbounded
+    }
+}
+
+/// Spring-damper Auto Focus-Puller tracking a moving target distance smoothly with cinema lag.
+pub struct FocusPuller {
+    pub lens: LensProfile
+    pub current_focus_m: f64
+    pub focus_velocity_mps: f64
+    pub target_distance_m: f64
+    /// Natural angular frequency `omega_n` (rad/s) controlling pull responsiveness.
+    pub stiffness_omega: f64
+    /// Damping ratio `zeta` (`1.0` = critically damped zero overshoot; `< 1.0` = subtle focus hunt).
+    pub damping_ratio: f64
+    /// Focus motor max slew rate (m/s, `0.0` = unlimited).
+    pub max_pull_speed_mps: f64
+    pub min_focus_m: f64
+    pub max_focus_m: f64
+}
+
+@deterministic
+pub fn FocusPuller.new(lens: LensProfile, initial_focus_m: f64) -> FocusPuller {
+    let f = pe_math.f64_clamp(initial_focus_m, 0.25, 1000.0)
+    FocusPuller {
+        lens
+        current_focus_m: f
+        focus_velocity_mps: 0.0
+        target_distance_m: f
+        stiffness_omega: 10.0
+        damping_ratio: 1.0
+        max_pull_speed_mps: 25.0
+        min_focus_m: 0.25
+        max_focus_m: 1000.0
+    }
+}
+
+/// Advances the spring-damper focus puller toward `desired_distance_m` using unconditionally
+/// stable implicit Euler sub-stepping (`dt_sub <= 1/240 s`).
+@deterministic
+pub fn FocusPuller.step(mut fp: FocusPuller, desired_distance_m: f64, dt_sec: f64) -> FocusOpticsResult {
+    let target = pe_math.f64_clamp(desired_distance_m, fp.min_focus_m, fp.max_focus_m)
+    fp.target_distance_m = target
+    let dt = pe_math.f64_max(dt_sec, 0.0)
+    if dt > 0.0 {
+        let sub_steps = std.f64.ceil(dt * 240.0).to_u32()
+        let n_sub = if sub_steps < 1u32 { 1u32 } else if sub_steps > 64u32 { 64u32 } else { sub_steps }
+        let h = dt / n_sub.to_f64()
+        let w = pe_math.f64_max(fp.stiffness_omega, 0.1)
+        let z = pe_math.f64_max(fp.damping_ratio, 0.1)
+        // Unconditionally stable exact implicit Euler spring-damper integration:
+        // v_{n+1} (1 + 2*z*w*h + w^2*h^2) = v_n - w^2*h*(x_n - target)
+        for _ in 0u32..n_sub {
+            let x = fp.current_focus_m - target
+            let denom = 1.0 + 2.0 * z * w * h + (w * w) * h * h
+            let v_next = (fp.focus_velocity_mps - (w * w) * h * x) / denom
+            let v_clamped = if fp.max_pull_speed_mps > 0.0 {
+                pe_math.f64_clamp(v_next, -fp.max_pull_speed_mps, fp.max_pull_speed_mps)
+            } else {
+                v_next
+            }
+            fp.focus_velocity_mps = v_clamped
+            fp.current_focus_m = pe_math.f64_clamp(fp.current_focus_m + v_clamped * h, fp.min_focus_m, fp.max_focus_m)
+        }
+    }
+    fp.lens.evaluate_optics(fp.current_focus_m, target)
+}
+
+// ============================================================================
+// 4. Perlin-Trauma Camera Shake (`TraumaShake`)
+// ============================================================================
+
+/// Pure deterministic C2 quintic 1D gradient Perlin noise in `[-1.0, 1.0]`.
+@deterministic
+pub fn perlin_1d(x: f64, seed: u32) -> f64 {
+    let xi = std.f64.floor(x).to_i64()
+    let xf = x - xi.to_f64()
+    // Quintic smoothstep fade: 6t^5 - 15t^4 + 10t^3.
+    let u = xf * xf * xf * (xf * (xf * 6.0 - 15.0) + 10.0)
+    let h0 = pe_math.mix((xi.to_u64() & 0xffff_ffffu64).to_u32() ^ seed)
+    let h1 = pe_math.mix(((xi + 1i64).to_u64() & 0xffff_ffffu64).to_u32() ^ seed)
+    // Gradient in [-1, 1] mapped symmetrically from 32-bit hash.
+    let g0 = ((h0.to_f64() / 4_294_967_295.0) * 2.0) - 1.0
+    let g1 = ((h1.to_f64() / 4_294_967_295.0) * 2.0) - 1.0
+    let v0 = g0 * xf
+    let v1 = g1 * (xf - 1.0)
+    pe_math.f64_clamp((v0 + (v1 - v0) * u) * 2.0, -1.0, 1.0)
+}
+
+/// Multi-octave deterministic 1D Perlin fBm in `[-1.0, 1.0]`.
+@deterministic
+pub fn fbm_perlin_1d(x: f64, seed: u32, octaves_in: u32) -> f64 {
+    let oct = if octaves_in < 1u32 { 1u32 } else if octaves_in > 6u32 { 6u32 } else { octaves_in }
+    let sum = 0.0
+    let amp = 0.5
+    let freq = 1.0
+    let norm = 0.0
+    for i in 0u32..oct {
+        sum += amp * perlin_1d(x * freq, pe_math.mix(seed ^ (i + 1u32)))
+        norm += amp
+        amp *= 0.5
+        freq *= 2.03
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+/// One layered oscillator channel inside `TraumaShake` (80 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct ShakeLayer {
+    pub frequency_hz: f64
+    pub rot_amp_pitch_rad: f64
+    pub rot_amp_yaw_rad: f64
+    pub rot_amp_roll_rad: f64
+    pub trans_amp_x_m: f64
+    pub trans_amp_y_m: f64
+    pub trans_amp_z_m: f64
+    /// Weight `[0, 1]` blending continuous baseline vs trauma^2 modulation (0 = pure trauma^2, 1 = continuous).
+    pub baseline_weight: f64
+    pub phase_offset: f64
+    pub seed_salt: u32
+    pub enabled: bool
+}
+
+/// Evaluated camera-local rotational & translational shake offset (64 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct ShakeOffset {
+    pub translation: pe_math.DVec3
+    pub pitch_rad: f64
+    pub yaw_rad: f64
+    pub roll_rad: f64
+    pub trauma: f64
+    pub intensity: f64
+}
+
+@deterministic
+pub fn ShakeOffset.zero() -> ShakeOffset {
+    ShakeOffset {
+        translation: pe_math.DVec3.zero()
+        pitch_rad: 0.0
+        yaw_rad: 0.0
+        roll_rad: 0.0
+        trauma: 0.0
+        intensity: 0.0
+    }
+}
+
+/// Multi-layer Perlin + Harmonic oscillator camera shake driven by trauma `t^2` decay.
+pub struct TraumaShake {
+    pub seed: u32
+    pub time_sec: f64
+    pub trauma: f64
+    /// Linear trauma decay per second (e.g. `1.2` drains full trauma in ~0.83 s).
+    pub decay_rate_per_sec: f64
+    /// Trauma exponent (`2.0` -> quadratic `t^2` punchy cinema feel).
+    pub trauma_power: f64
+    pub max_pitch_rad: f64
+    pub max_yaw_rad: f64
+    pub max_roll_rad: f64
+    pub max_translation_m: pe_math.DVec3
+    pub perlin_frequency_hz: f64
+    pub layers: Vec<ShakeLayer>
+}
+
+@deterministic
+pub fn TraumaShake.new(seed: u32) -> TraumaShake {
+    TraumaShake {
+        seed
+        time_sec: 0.0
+        trauma: 0.0
+        decay_rate_per_sec: 1.25
+        trauma_power: 2.0
+        max_pitch_rad: f64_to_radians(4.5)
+        max_yaw_rad: f64_to_radians(4.0)
+        max_roll_rad: f64_to_radians(6.0)
+        max_translation_m: pe_math.DVec3 { x: 0.14, y: 0.14, z: 0.08 }
+        perlin_frequency_hz: 12.0
+        layers: Vec.new<ShakeLayer>()
+    }
+}
+
+/// Preset: Explosion blast impulse (high-energy Perlin jolt + mid-frequency shockwave).
+@deterministic
+pub fn TraumaShake.preset_explosion(seed: u32) -> TraumaShake {
+    let s = TraumaShake.new(seed)
+    s.decay_rate_per_sec = 0.9
+    s.perlin_frequency_hz = 16.0
+    s.max_pitch_rad = f64_to_radians(6.5)
+    s.max_yaw_rad = f64_to_radians(5.5)
+    s.max_roll_rad = f64_to_radians(9.0)
+    s.max_translation_m = pe_math.DVec3 { x: 0.28, y: 0.30, z: 0.18 }
+    s.layers.push(ShakeLayer {
+        frequency_hz: 9.5
+        rot_amp_pitch_rad: f64_to_radians(2.4)
+        rot_amp_yaw_rad: f64_to_radians(1.6)
+        rot_amp_roll_rad: f64_to_radians(3.2)
+        trans_amp_x_m: 0.06
+        trans_amp_y_m: 0.12
+        trans_amp_z_m: 0.08
+        baseline_weight: 0.0
+        phase_offset: 0.0
+        seed_salt: 0x101u32
+        enabled: true
+    })
+    s
+}
+
+/// Preset: Rhythmic heavy footstep cadence (vertical bob + subtle lateral roll sway).
+@deterministic
+pub fn TraumaShake.preset_footsteps(seed: u32, cadence_hz: f64) -> TraumaShake {
+    let s = TraumaShake.new(seed)
+    s.decay_rate_per_sec = 2.5
+    s.perlin_frequency_hz = 5.0
+    s.max_pitch_rad = f64_to_radians(1.8)
+    s.max_yaw_rad = f64_to_radians(1.0)
+    s.max_roll_rad = f64_to_radians(2.2)
+    s.max_translation_m = pe_math.DVec3 { x: 0.04, y: 0.08, z: 0.03 }
+    s.layers.push(ShakeLayer {
+        frequency_hz: pe_math.f64_max(cadence_hz, 0.5)
+        rot_amp_pitch_rad: f64_to_radians(0.55)
+        rot_amp_yaw_rad: f64_to_radians(0.25)
+        rot_amp_roll_rad: f64_to_radians(0.75)
+        trans_amp_x_m: 0.015
+        trans_amp_y_m: 0.045
+        trans_amp_z_m: 0.008
+        baseline_weight: 1.0
+        phase_offset: 0.0
+        seed_salt: 0x202u32
+        enabled: true
+    })
+    s
+}
+
+/// Preset: Continuous high-frequency engine/cockpit rumble micro-oscillator.
+@deterministic
+pub fn TraumaShake.preset_engine_rumble(seed: u32, rpm_hz: f64) -> TraumaShake {
+    let s = TraumaShake.new(seed)
+    s.decay_rate_per_sec = 1.8
+    s.perlin_frequency_hz = 24.0
+    s.max_pitch_rad = f64_to_radians(1.5)
+    s.max_yaw_rad = f64_to_radians(1.2)
+    s.max_roll_rad = f64_to_radians(2.0)
+    s.max_translation_m = pe_math.DVec3 { x: 0.02, y: 0.025, z: 0.015 }
+    s.layers.push(ShakeLayer {
+        frequency_hz: pe_math.f64_max(rpm_hz, 4.0)
+        rot_amp_pitch_rad: f64_to_radians(0.18)
+        rot_amp_yaw_rad: f64_to_radians(0.12)
+        rot_amp_roll_rad: f64_to_radians(0.22)
+        trans_amp_x_m: 0.004
+        trans_amp_y_m: 0.006
+        trans_amp_z_m: 0.003
+        baseline_weight: 1.0
+        phase_offset: 0.37
+        seed_salt: 0x303u32
+        enabled: true
+    })
+    s
+}
+
+@deterministic
+pub fn TraumaShake.add_trauma(mut s: TraumaShake, amount: f64) {
+    if amount > 0.0 {
+        s.trauma = pe_math.f64_clamp(s.trauma + amount, 0.0, 1.0)
+    }
+}
+
+@deterministic
+pub fn TraumaShake.add_layer(mut s: TraumaShake, layer: ShakeLayer) {
+    s.layers.push(layer)
+}
+
+@deterministic
+pub fn TraumaShake.intensity(s: TraumaShake) -> f64 {
+    let t = pe_math.f64_clamp(s.trauma, 0.0, 1.0)
+    if t <= 0.0 { return 0.0 }
+    if s.trauma_power == 2.0 { return t * t }
+    if s.trauma_power == 3.0 { return t * t * t }
+    std.f64.pow(t, pe_math.f64_max(s.trauma_power, 0.25))
+}
+
+/// Evaluates current shake offset at `s.time_sec` without mutating state.
+@deterministic
+pub fn TraumaShake.sample(s: TraumaShake) -> ShakeOffset {
+    let inten = s.intensity()
+    let t = s.time_sec
+    let p_t = t * s.perlin_frequency_hz
+
+    // Base trauma^2 Perlin fBm rotational + translational shake across 6 decorrelated channels.
+    let pitch = inten * s.max_pitch_rad * fbm_perlin_1d(p_t, s.seed ^ 0x1111_1111u32, 3u32)
+    let yaw = inten * s.max_yaw_rad * fbm_perlin_1d(p_t + 17.3, s.seed ^ 0x2222_2222u32, 3u32)
+    let roll = inten * s.max_roll_rad * fbm_perlin_1d(p_t + 31.7, s.seed ^ 0x3333_3333u32, 3u32)
+    let tx = inten * s.max_translation_m.x * fbm_perlin_1d(p_t + 47.1, s.seed ^ 0x4444_4444u32, 2u32)
+    let ty = inten * s.max_translation_m.y * fbm_perlin_1d(p_t + 63.9, s.seed ^ 0x5555_5555u32, 2u32)
+    let tz = inten * s.max_translation_m.z * fbm_perlin_1d(p_t + 89.2, s.seed ^ 0x6666_6666u32, 2u32)
+
+    // Layered harmonic + Perlin-modulated oscillators (footsteps, engine rumble, shockwaves).
+    for i in 0u64..s.layers.len() {
+        let l = s.layers[i]
+        if !l.enabled { continue }
+        let gain = l.baseline_weight + (1.0 - l.baseline_weight) * inten
+        if gain <= 1e-12 { continue }
+        let phase = pe_math.TAU_F64 * l.frequency_hz * t + l.phase_offset
+        let s1 = std.f64.sin(phase)
+        let c1 = std.f64.cos(phase * 0.5)
+        let s2 = std.f64.sin(phase * 2.0 + 0.7)
+        let mod_p = 0.75 + 0.25 * perlin_1d(t * l.frequency_hz * 0.35, s.seed ^ l.seed_salt)
+        let g = gain * mod_p
+        pitch += g * l.rot_amp_pitch_rad * s1
+        yaw += g * l.rot_amp_yaw_rad * c1
+        roll += g * l.rot_amp_roll_rad * c1
+        tx += g * l.trans_amp_x_m * c1
+        ty += g * l.trans_amp_y_m * s2
+        tz += g * l.trans_amp_z_m * s1
+    }
+
+    ShakeOffset {
+        translation: pe_math.DVec3 { x: tx, y: ty, z: tz }
+        pitch_rad: pitch
+        yaw_rad: yaw
+        roll_rad: roll
+        trauma: s.trauma
+        intensity: inten
+    }
+}
+
+/// Advances shake time by `dt_sec`, decays trauma, and returns the new `ShakeOffset`.
+@deterministic
+pub fn TraumaShake.step(mut s: TraumaShake, dt_sec: f64) -> ShakeOffset {
+    let dt = pe_math.f64_max(dt_sec, 0.0)
+    s.time_sec += dt
+    let out = s.sample()
+    if s.trauma > 0.0 && dt > 0.0 {
+        s.trauma = pe_math.f64_max(0.0, s.trauma - s.decay_rate_per_sec * dt)
+    }
+    out
+}

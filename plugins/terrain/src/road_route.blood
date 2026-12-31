@@ -1,0 +1,450 @@
+/// Finds the route of a road over slopes, with bends where the ground is steep.
+namespace pe_terrain
+
+// ---------------------------------------------------------------------------
+// 2. Road Modifier (Slope-Aware Heading-Aware A* Auto-Switchbacks)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct AStarNode {
+    pub f_bits: u32
+    pub g_bits: u32
+    pub state: u64
+}
+
+@inline
+priv fn astar_better(a: AStarNode, b: AStarNode) -> bool {
+    if a.f_bits != b.f_bits { return a.f_bits < b.f_bits }
+    if a.g_bits != b.g_bits { return a.g_bits < b.g_bits }
+    a.state < b.state
+}
+
+priv struct AStarHeap {
+    pub data: Vec<AStarNode>
+}
+
+fn AStarHeap.new() -> AStarHeap { AStarHeap { data: Vec.new<AStarNode>() } }
+
+fn AStarHeap.push(mut h: AStarHeap, node: AStarNode) {
+    h.data.push(node)
+    let i = h.data.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if astar_better(h.data[i], h.data[p]) {
+            let tmp = h.data[i]
+            h.data[i] = h.data[p]
+            h.data[p] = tmp
+            i = p
+        } else { break }
+    }
+}
+
+priv fn AStarHeap.pop(mut h: AStarHeap) -> Option<AStarNode> {
+    let n = h.data.len()
+    if n == 0u64 { return .None }
+    let top = h.data[0u64]
+    let last = h.data[n - 1u64]
+    h.data.truncate(n - 1u64)
+    let m = n - 1u64
+    if m > 0u64 {
+        h.data[0u64] = last
+        let i: u64 = 0u64
+        while true {
+            let left = i * 2u64 + 1u64
+            if left >= m { break }
+            let best = i
+            if astar_better(h.data[left], h.data[best]) { best = left }
+            let right = left + 1u64
+            if right < m && astar_better(h.data[right], h.data[best]) { best = right }
+            if best == i { break }
+            let tmp = h.data[i]
+            h.data[i] = h.data[best]
+            h.data[best] = tmp
+            i = best
+        }
+    }
+    .Some(top)
+}
+
+@deterministic
+@inline
+priv fn heading_octant(dx: i32, dz: i32) -> u64 {
+    let angle = std.f32.atan2(dz.to_f32(), dx.to_f32())
+    let oct = std.f32.floor((angle + pe_math.PI_F32) / pe_math.FRAC_PI_4_F32 + 0.5f32).to_i32()
+    rem_euclid_i32(oct, 8i32).to_u64()
+}
+
+@inline
+priv fn octant_diff(a: u64, b: u64) -> u64 {
+    let d = if a >= b { a - b } else { b - a }
+    min_u64(d, 8u64 - d)
+}
+
+pub struct NavGrid {
+    pub bounds_min: [f32; 2]
+    pub bounds_max: [f32; 2]
+    pub cols: u64
+    pub rows: u64
+    pub step_x: f32
+    pub step_z: f32
+    pub heights: Vec<f32>
+}
+
+@deterministic
+pub fn NavGrid.build(field: TerrainField, road_width: f32) -> NavGrid {
+    let bounds = field.bounds
+    let min_span = pe_math.f32_min(bounds.width(), bounds.depth())
+    let min_axis_step = pe_math.f32_max(min_span / 28.0f32, 0.5f32)
+    let desired_step = pe_math.f32_max(
+        pe_math.f32_min(road_width * 0.55f32, min_axis_step),
+        pe_math.f32_max(field.step_x, field.step_z),
+    )
+    let cells_x = clamp_u64(std.f32.ceil(bounds.width() / desired_step).to_u64(), 2u64, MAX_ROAD_NAV_AXIS - 1u64)
+    let cells_z = clamp_u64(std.f32.ceil(bounds.depth() / desired_step).to_u64(), 2u64, MAX_ROAD_NAV_AXIS - 1u64)
+    let cols = cells_x + 1u64
+    let rows = cells_z + 1u64
+    let step_x = bounds.width() / cells_x.to_f32()
+    let step_z = bounds.depth() / cells_z.to_f32()
+
+    let heights = Vec.filled<f32>(cols * rows, 0.0f32)
+    for iz in 0u64..rows {
+        let wz = if iz + 1u64 >= rows { bounds.max[1u64] } else { bounds.min[1u64] + iz.to_f32() * step_z }
+        for ix in 0u64..cols {
+            let wx = if ix + 1u64 >= cols { bounds.max[0u64] } else { bounds.min[0u64] + ix.to_f32() * step_x }
+            heights[iz * cols + ix] = field.sample_height(wx, wz)
+        }
+    }
+    NavGrid { bounds_min: bounds.min, bounds_max: bounds.max, cols, rows, step_x, step_z, heights: move heights }
+}
+
+@inline priv fn NavGrid.idx(g: NavGrid, ix: u64, iz: u64) -> u64 { iz * g.cols + ix }
+
+@inline
+priv fn NavGrid.world_xz(g: NavGrid, ix: u64, iz: u64) -> [f32; 2] {
+    let wx = if ix + 1u64 >= g.cols { g.bounds_max[0u64] } else { g.bounds_min[0u64] + ix.to_f32() * g.step_x }
+    let wz = if iz + 1u64 >= g.rows { g.bounds_max[1u64] } else { g.bounds_min[1u64] + iz.to_f32() * g.step_z }
+    [wx, wz]
+}
+
+@inline
+priv fn NavGrid.world_to_cell(g: NavGrid, p: [f32; 2]) -> (u64, u64) {
+    let fx = std.f32.round((p[0u64] - g.bounds_min[0u64]) / g.step_x)
+    let fz = std.f32.round((p[1u64] - g.bounds_min[1u64]) / g.step_z)
+    let ix = clamp_i64(fx.to_i64(), 0i64, g.cols.to_i64() - 1i64).to_u64()
+    let iz = clamp_i64(fz.to_i64(), 0i64, g.rows.to_i64() - 1i64).to_u64()
+    (ix, iz)
+}
+
+@deterministic
+@inline
+priv fn nav_heuristic(
+    g: NavGrid,
+    ix: u64,
+    iz: u64,
+    goal_world: [f32; 2],
+    goal_h: f32,
+    inv_plan_grade: f32,
+) -> f32 {
+    let w = g.world_xz(ix, iz)
+    let dx = goal_world[0u64] - w[0u64]
+    let dz = goal_world[1u64] - w[1u64]
+    let euclid = std.f32.sqrt(dx * dx + dz * dz)
+    let dh = std.f32.abs(goal_h - g.heights[g.idx(ix, iz)])
+    pe_math.f32_max(euclid, dh * inv_plan_grade)
+}
+
+@deterministic
+@inline
+priv fn NavGrid.sample_grid_height(g: NavGrid, fx: f32, fz: f32) -> f32 {
+    let x0 = clamp_i64(std.f32.floor(fx).to_i64(), 0i64, g.cols.to_i64() - 1i64).to_u64()
+    let z0 = clamp_i64(std.f32.floor(fz).to_i64(), 0i64, g.rows.to_i64() - 1i64).to_u64()
+    let x1 = min_u64(x0 + 1u64, g.cols - 1u64)
+    let z1 = min_u64(z0 + 1u64, g.rows - 1u64)
+    let tx = pe_math.f32_clamp(fx - x0.to_f32(), 0.0f32, 1.0f32)
+    let tz = pe_math.f32_clamp(fz - z0.to_f32(), 0.0f32, 1.0f32)
+    bilerp_f32(
+        g.heights[g.idx(x0, z0)], g.heights[g.idx(x1, z0)],
+        g.heights[g.idx(x0, z1)], g.heights[g.idx(x1, z1)],
+        tx, tz,
+    )
+}
+
+@deterministic
+fn NavGrid.plan_leg(
+    g: NavGrid,
+    start: [f32; 2],
+    goal: [f32; 2],
+    max_grade: f32,
+    road_width: f32,
+    initial_heading: Option<u64>,
+    mut used_cells: [bool],
+) -> (Vec<[f32; 2]>, Option<u64>) {
+    let (sx, sz) = g.world_to_cell(start)
+    let (gx, gz) = g.world_to_cell(goal)
+    let start_cell = g.idx(sx, sz)
+    let goal_cell = g.idx(gx, gz)
+    if start_cell == goal_cell {
+        let out = Vec.with_capacity<[f32; 2]>(2u64)
+        out.push(start)
+        out.push(goal)
+        return (move out, initial_heading)
+    }
+
+    let headings: u64 = 8u64
+    let cells = g.cols * g.rows
+    let start_state = match initial_heading {
+        .Some(oct) => start_cell * headings + (oct % headings)
+        .None => cells * headings
+    }
+    let total_states = cells * headings + 1u64
+
+    let g_score = Vec.filled<f32>(total_states, std.f32.INFINITY)
+    let parent = Vec.filled<u32>(total_states, std.u32.MAX)
+    let closed = Vec.filled<bool>(total_states, false)
+    let cell_near_closed = Vec.filled<bool>(cells, false)
+    let open = AStarHeap.new()
+
+    let dir_octants: [u64; 120] = [0u64; 120]
+    for di in 0u64..ROAD_NAV_ACTIVE_DIRS {
+        dir_octants[di] = heading_octant(ROAD_NAV_DX[di], ROAD_NAV_DZ[di])
+    }
+
+    let plan_grade = pe_math.f32_max(max_grade * 0.68f32, 0.005f32)
+    let inv_plan_grade = 1.0f32 / plan_grade
+    let goal_world = g.world_xz(gx, gz)
+    let goal_h = g.heights[goal_cell]
+
+    let leg_dx = goal[0u64] - start[0u64]
+    let leg_dz = goal[1u64] - start[1u64]
+    let leg_len = pe_math.f32_max(std.f32.sqrt(leg_dx * leg_dx + leg_dz * leg_dz), 1.0f32)
+    let leg_ux = leg_dx / leg_len
+    let leg_uz = leg_dz / leg_len
+    let corridor_half = pe_math.f32_max(leg_len * 0.55f32, road_width * 5.0f32)
+    let bend_45_cost = road_width * 2.5f32
+    let bend_90_cost = road_width * 8.0f32
+
+    g_score[start_state] = 0.0f32
+    let h0 = nav_heuristic(g, sx, sz, goal_world, goal_h, inv_plan_grade)
+    open.push(AStarNode { f_bits: std.f32.to_bits(h0), g_bits: std.f32.to_bits(0.0f32), state: start_state })
+
+    let reached_state: Option<u64> = .None
+    let cols_i32 = g.cols.to_i32()
+    let rows_i32 = g.rows.to_i32()
+    let sx_i = sx.to_i32()
+    let sz_i = sz.to_i32()
+    let gx_i = gx.to_i32()
+    let gz_i = gz.to_i32()
+    let max_anc_hops = clamp_u64(max_u64(g.cols, g.rows) / 2u64, 96u64, 512u64)
+
+    while true {
+        let .Some(node) = open.pop() else { break }
+        let u_state = node.state
+        if closed[u_state] { continue }
+        closed[u_state] = true
+
+        let u_cell = if u_state == cells * headings { start_cell } else { u_state / headings }
+        let has_prev = u_state != cells * headings
+        let prev_oct = u_state % headings
+        let ux = (u_cell % g.cols).to_i32()
+        let uz = (u_cell / g.cols).to_i32()
+
+        for dzu in 0u32..3u32 {
+            let nz = uz + dzu.to_i32() - 1i32
+            for dxu in 0u32..3u32 {
+                let nx = ux + dxu.to_i32() - 1i32
+                if nx >= 0i32 && nz >= 0i32 && nx < cols_i32 && nz < rows_i32 {
+                    cell_near_closed[g.idx(nx.to_u64(), nz.to_u64())] = true
+                }
+            }
+        }
+
+        if u_cell == goal_cell {
+            reached_state = .Some(u_state)
+            break
+        }
+
+        let hu = g.heights[u_cell]
+        let gu = g_score[u_state]
+
+        for dir_i in 0u64..ROAD_NAV_ACTIVE_DIRS {
+            let dx = ROAD_NAV_DX[dir_i]
+            let dz = ROAD_NAV_DZ[dir_i]
+            let vx = ux + dx
+            let vz = uz + dz
+            if vx < 0i32 || vz < 0i32 || vx >= cols_i32 || vz >= rows_i32 { continue }
+            let v_cell = g.idx(vx.to_u64(), vz.to_u64())
+            let next_oct = dir_octants[dir_i]
+            let span = if abs_i32(dx) > abs_i32(dz) { abs_i32(dx) } else { abs_i32(dz) }
+
+            let turn_cost: f32 = 0.0f32
+            let skip_dir: bool = false
+            if has_prev {
+                let diff = octant_diff(prev_oct, next_oct)
+                if diff == 0u64 {
+                    turn_cost = 0.0f32
+                } else if diff == 1u64 {
+                    turn_cost = bend_45_cost
+                } else if diff == 2u64 {
+                    turn_cost = bend_90_cost
+                } else if v_cell == goal_cell && span <= 1i32 {
+                    turn_cost = bend_90_cost * 2.0f32
+                } else {
+                    skip_dir = true
+                }
+            }
+            if skip_dir { continue }
+
+            let v_state = v_cell * headings + next_oct
+            if closed[v_state] { continue }
+
+            if v_cell != goal_cell && cell_near_closed[v_cell] {
+                let anc = u_state
+                let overlaps_self: bool = false
+                let hops: u64 = 0u64
+                while anc != start_state && hops < max_anc_hops {
+                    let ac = anc / headings
+                    if hops >= 2u64 {
+                        let ax = (ac % g.cols).to_i32()
+                        let az = (ac / g.cols).to_i32()
+                        if abs_i32(ax - vx) <= 1i32 && abs_i32(az - vz) <= 1i32 {
+                            overlaps_self = true
+                            break
+                        }
+                    }
+                    let p = parent[anc]
+                    if p == std.u32.MAX { break }
+                    anc = p.to_u64()
+                    hops += 1u64
+                }
+                if overlaps_self { continue }
+            }
+
+            let wx_step = dx.to_f32() * g.step_x
+            let wz_step = dz.to_f32() * g.step_z
+            let ds = std.f32.sqrt(wx_step * wx_step + wz_step * wz_step)
+            let hv = g.heights[v_cell]
+            let grade = std.f32.abs(hv - hu) / ds
+            let crosses_used: bool = false
+            if span >= 3i32 {
+                let sub_ds = ds / 3.0f32
+                let fx1 = ux.to_f32() + dx.to_f32() * (1.0f32 / 3.0f32)
+                let fz1 = uz.to_f32() + dz.to_f32() * (1.0f32 / 3.0f32)
+                let fx2 = ux.to_f32() + dx.to_f32() * (2.0f32 / 3.0f32)
+                let fz2 = uz.to_f32() + dz.to_f32() * (2.0f32 / 3.0f32)
+                let h1 = g.sample_grid_height(fx1, fz1)
+                let h2 = g.sample_grid_height(fx2, fz2)
+                grade = pe_math.f32_max(grade, std.f32.abs(h1 - hu) / sub_ds)
+                grade = pe_math.f32_max(grade, std.f32.abs(h2 - h1) / sub_ds)
+                grade = pe_math.f32_max(grade, std.f32.abs(hv - h2) / sub_ds)
+                let c1 = g.idx(
+                    clamp_i64(std.f32.round(fx1).to_i64(), 0i64, g.cols.to_i64() - 1i64).to_u64(),
+                    clamp_i64(std.f32.round(fz1).to_i64(), 0i64, g.rows.to_i64() - 1i64).to_u64(),
+                )
+                let c2 = g.idx(
+                    clamp_i64(std.f32.round(fx2).to_i64(), 0i64, g.cols.to_i64() - 1i64).to_u64(),
+                    clamp_i64(std.f32.round(fz2).to_i64(), 0i64, g.rows.to_i64() - 1i64).to_u64(),
+                )
+                if used_cells[c1] || used_cells[c2] { crosses_used = true }
+            }
+
+            let near_ep = (abs_i32(vx - sx_i) <= 1i32 && abs_i32(vz - sz_i) <= 1i32)
+                || (abs_i32(vx - gx_i) <= 1i32 && abs_i32(vz - gz_i) <= 1i32)
+            let used_pen = if !near_ep && (used_cells[v_cell] || crosses_used) { 2500.0f32 * ds } else { 0.0f32 }
+
+            let ratio = grade * inv_plan_grade
+            let over_pen = if grade > plan_grade {
+                let excess = (grade - plan_grade) * inv_plan_grade + 1.0f32
+                25.0f32 * excess * excess
+            } else { 0.0f32 }
+
+            let vw = g.world_xz(vx.to_u64(), vz.to_u64())
+            let rel_x = vw[0u64] - start[0u64]
+            let rel_z = vw[1u64] - start[1u64]
+            let perp = std.f32.abs(rel_x * (-leg_uz) + rel_z * leg_ux)
+            let corr_ex = pe_math.f32_max((perp - corridor_half) / corridor_half, 0.0f32)
+            let corr_mult = 1.0f32 + 0.015f32 * corr_ex * corr_ex
+
+            let edge_cost = ds * (1.0f32 + 0.5f32 * ratio * ratio + over_pen) * corr_mult + turn_cost + used_pen
+            let tentative_g = gu + edge_cost
+            if tentative_g < g_score[v_state] {
+                g_score[v_state] = tentative_g
+                parent[v_state] = u_state.to_u32()
+                let f = tentative_g + nav_heuristic(g, vx.to_u64(), vz.to_u64(), goal_world, goal_h, inv_plan_grade)
+                open.push(AStarNode {
+                    f_bits: std.f32.to_bits(f)
+                    g_bits: std.f32.to_bits(tentative_g)
+                    state: v_state
+                })
+            }
+        }
+    }
+
+    let .Some(goal_state) = reached_state else {
+        let fallback = Vec.with_capacity<[f32; 2]>(2u64)
+        fallback.push(start)
+        fallback.push(goal)
+        return (move fallback, initial_heading)
+    }
+    let end_heading: Option<u64> = if goal_state < cells * headings { .Some(goal_state % headings) } else { initial_heading }
+
+    let rev_cells = Vec.new<u64>()
+    let cur = goal_state
+    let guard: u64 = 0u64
+    while cur != start_state && guard <= total_states {
+        rev_cells.push(cur / headings)
+        let p = parent[cur]
+        if p == std.u32.MAX { break }
+        cur = p.to_u64()
+        guard += 1u64
+    }
+    rev_cells.push(start_cell)
+    let path_cells = Vec.with_capacity<u64>(rev_cells.len())
+    let ri = rev_cells.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        path_cells.push(rev_cells[ri])
+    }
+
+    let halo = clamp_i64(std.f32.ceil(road_width / pe_math.f32_min(g.step_x, g.step_z)).to_i64(), 1i64, 3i64)
+    for si in 0u64..(path_cells.len() - 1u64) {
+        let c0 = path_cells[si]
+        let c1 = path_cells[si + 1u64]
+        let x0 = (c0 % g.cols).to_f32()
+        let z0 = (c0 / g.cols).to_f32()
+        let x1 = (c1 % g.cols).to_f32()
+        let z1 = (c1 / g.cols).to_f32()
+        let steps = max_u64(std.f32.ceil(pe_math.f32_max(std.f32.abs(x1 - x0), std.f32.abs(z1 - z0))).to_u64(), 1u64)
+        for k in 0u64..(steps + 1u64) {
+            let t = k.to_f32() / steps.to_f32()
+            let cx = clamp_i64(std.f32.round(x0 + (x1 - x0) * t).to_i64(), 0i64, g.cols.to_i64() - 1i64)
+            let cz = clamp_i64(std.f32.round(z0 + (z1 - z0) * t).to_i64(), 0i64, g.rows.to_i64() - 1i64)
+            let dz_h = -halo
+            while dz_h <= halo {
+                let dx_h = -halo
+                while dx_h <= halo {
+                    let nx = cx + dx_h
+                    let nz = cz + dz_h
+                    if nx >= 0i64 && nz >= 0i64 && nx < g.cols.to_i64() && nz < g.rows.to_i64() {
+                        used_cells[g.idx(nx.to_u64(), nz.to_u64())] = true
+                    }
+                    dx_h += 1i64
+                }
+                dz_h += 1i64
+            }
+        }
+    }
+
+    let pts = Vec.with_capacity<[f32; 2]>(path_cells.len())
+    for i in 0u64..path_cells.len() {
+        let c = path_cells[i]
+        pts.push(g.world_xz(c % g.cols, c / g.cols))
+    }
+    if !pts.is_empty() {
+        pts[0u64] = start
+        pts[pts.len() - 1u64] = goal
+    }
+    trim_endpoint_snap_hooks(mut pts, pe_math.f32_max(g.step_x, g.step_z))
+    remove_self_intersections_2d(mut pts)
+    let subdiv_spacing = pe_math.f32_max(pe_math.f32_max(g.step_x, g.step_z), 1.0f32)
+    (subdivide_polyline_max_step(pts.view_of(), subdiv_spacing), end_heading)
+}

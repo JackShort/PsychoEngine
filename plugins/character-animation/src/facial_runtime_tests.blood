@@ -1,0 +1,99 @@
+/// Tests of the live facial rigs and deformers.
+namespace pe_animation
+
+// ============================================================================
+// Verification Test (`W13-8` `Ue6CharacterRuntime` Live Integration & Zero-Overhead)
+// ============================================================================
+
+test "W13-8: Ue6CharacterRuntime live RigLogic + ML Deformer deterministic tick, 0-overhead dormancy & rollback" {
+    let anim = AnimationState.default()
+    let empty_rots = pe_codec.SortedMap.new<Vec<[f32; 4]>>()
+
+    // 1. Strictly ZERO overhead & ZERO heap allocations when no RigLogic / ML Deformer is attached!
+    let rt_empty = Ue6CharacterRuntime.new()
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..=10u32 {
+        rt_empty.step_with_animation_state(t, mut anim, empty_rots)
+    }
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+    assert rt_empty.tick == 10u32
+
+    // 2. Seed a live character skeleton (24 facial bones + DQ palette) in `AnimationState`
+    let mats = Vec.filled<pe_math.Mat4>(24u64, pe_math.Mat4.identity())
+    mats[0u64] = pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, 1.68f32, 0.0f32))
+    let cache = ActorJointCache.default()
+    cache.publish(0u32, move mats)
+    let _ = anim.pose_cache.insert("hero", move cache)
+    anim.set_skinning_mode("hero", .DualQuat, 1.0f32)
+
+    // 3. Attach MetaHuman RigLogic facial rig + Neural ML Deformer to "hero"
+    let rt = Ue6CharacterRuntime.new()
+    rt.attach_rig_logic("hero", RigLogicAsset.default_metahuman_arkit52(), 0u32, 0u8, false)?
+    rt.attach_ml_deformer("hero", MlDeformerAsset.demo_muscle_cloth(256u32), 1.0f32, true)?
+
+    // Drive facial controls (jawOpen + mouthSmileLeft + browInnerUp + eyeSquintLeft)
+    assert rt.set_facial_control("hero", "jawOpen", 0.75f32)
+    assert rt.set_facial_control("hero", "mouthSmileLeft", 0.90f32)
+    assert rt.set_facial_control("hero", "browInnerUp", 0.85f32)
+    assert rt.set_facial_control("hero", "eyeSquintLeft", 0.70f32)
+
+    // Drive active shoulder + elbow flexion rotations for ML Deformer
+    let rots = pe_codec.SortedMap.new<Vec<[f32; 4]>>()
+    let hero_rots: Vec<[f32; 4]> = [
+        axis_angle_quat([0.0f32, 0.0f32, 1.0f32], 0.70f32),
+        axis_angle_quat([1.0f32, 0.0f32, 0.0f32], 1.45f32),
+    ]
+    let _ = rots.insert("hero", move hero_rots)
+
+    // Deterministic tick updates facial bones (LBS & DQ), morph weights, wrinkle weights, and ML vertex deltas!
+    rt.step_with_animation_state(1u32, mut anim, rots)
+
+    // Check wrinkle weights updated
+    let .Some(wr) = rt.actor_wrinkle_weights("hero") else { assert false; return }
+    assert wr[WRINKLE_FOREHEAD] > 0.5f32
+    assert wr[WRINKLE_NASOLABIAL] > 0.3f32
+    assert wr[WRINKLE_CROWS_FEET] > 0.4f32
+
+    // Check Jaw bone (joint 1) in BOTH `anim.pose_cache` (LBS) AND `anim.dq_palettes` (DQ) moved from rest!
+    let .Some(hero_cache) = anim.pose_cache.get_view("hero") else { assert false; return }
+    let jaw_m = hero_cache.current[1u64]
+    // Jaw world Y = head_Y (1.68) + rest_jaw_Y (-0.025) + delta_jaw_Y (-0.008 * 0.75 = -0.006) = 1.649
+    assert std.f32.abs(jaw_m.w_axis.y - 1.649f32) < 1.0e-4f32
+    let .Some(jaw_dq) = anim.actor_dq_joint("hero", 1u32) else { assert false; return }
+    assert std.f32.abs(jaw_dq.translation()[1u64] - 1.649f32) < 1.0e-4f32
+
+    // Check ML Deformer CPU deltas & GPU compute payload populated!
+    let .Some(md_st) = rt.ml_deformers.get_view("hero") else { assert false; return }
+    assert md_st.runtime.pca_coeffs[0u64] > 0.4f32
+    assert md_st.runtime.vertex_deltas[128u64][1u64] > 0.01f32
+    let .Some(gpu_p) = rt.actor_ml_gpu_payload("hero") else { assert false; return }
+    assert gpu_p.frame_pca_coeffs.len() == 16u64
+    assert gpu_p.packed_pca_basis.len() == 256u64 * 5u64 * 16u64
+
+    // 4. Bit-exact determinism + snapshot/restore round-trip!
+    let snap = rt.encode_snapshot()
+    let restored = Ue6CharacterRuntime.decode_snapshot(snap.view_of()) catch { AnimError { .. } => { assert false; return } }
+    let anim2 = anim.clone()
+    rt.step_with_animation_state(2u32, mut anim, rots)
+    restored.step_with_animation_state(2u32, mut anim2, rots)
+    assert rt.actor_wrinkle_weights("hero") == restored.actor_wrinkle_weights("hero")
+    let .Some(m1) = rt.ml_deformers.get_view("hero") else { assert false; return }
+    let .Some(m2) = restored.ml_deformers.get_view("hero") else { assert false; return }
+    assert m1.runtime.pca_coeffs == m2.runtime.pca_coeffs
+    assert m1.runtime.vertex_deltas == m2.runtime.vertex_deltas
+
+    // 5. Verify live FacsRig -> Ue6CharacterRuntime `sync_from_facs` bridge!
+    let facs = FacsRig.default_metahuman()
+    facs.set_target(FACS_JAW_OPEN, 0.90f32)
+    facs.set_target(FACS_BROW_INNER_UP, 0.80f32)
+    facs.snap_to_targets()
+    let _ = anim.facs_rigs.insert("speaker", std.Cow.new(move facs))
+    let rt_sync = Ue6CharacterRuntime.new()
+    rt_sync.attach_rig_logic("speaker", RigLogicAsset.default_metahuman_arkit52(), 0u32, 0u8, true)?
+    rt_sync.step_with_animation_state(3u32, mut anim, empty_rots)
+    let .Some(sw) = rt_sync.actor_wrinkle_weights("speaker") else { assert false; return }
+    assert sw[WRINKLE_FOREHEAD] > 0.50f32
+    let .Some(m_jaw) = rt_sync.actor_morph_weight("speaker", FACS_JAW_OPEN) else { assert false; return }
+    assert std.f32.abs(m_jaw - 0.90f32) < 1.0e-4f32
+}

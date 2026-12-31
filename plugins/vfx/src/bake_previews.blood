@@ -1,0 +1,295 @@
+/// Previews of the birth, response and look of a particle.
+namespace pe_vfx
+
+// ============================================================================
+// Birth & Presentation Previews (`cook/{birth,response,presentation}.rs`)
+// ============================================================================
+
+priv fn req_u32(a: std.json.Value, k: str, lo: u32, hi: u32) -> u32 fails { VfxError } {
+    if !jhas(a, k) { fail vfx_err("missing ${k}") }
+    check_uint(a, k, 0u32, lo, hi)?
+}
+
+priv fn req_lanes3(v: std.json.Value, k: str) -> [f32; 3] fails { VfxError } {
+    let xs = check_arr(v, k, 3u64, 3u64)?
+    [
+        check_float(xs[0u64], k, -3.4e38f32, 3.4e38f32)?,
+        check_float(xs[1u64], k, -3.4e38f32, 3.4e38f32)?,
+        check_float(xs[2u64], k, -3.4e38f32, 3.4e38f32)?,
+    ]
+}
+
+priv fn req_lanes4(v: std.json.Value, k: str) -> [f32; 4] fails { VfxError } {
+    let xs = check_arr(v, k, 4u64, 4u64)?
+    [
+        check_float(xs[0u64], k, -3.4e38f32, 3.4e38f32)?,
+        check_float(xs[1u64], k, -3.4e38f32, 3.4e38f32)?,
+        check_float(xs[2u64], k, -3.4e38f32, 3.4e38f32)?,
+        check_float(xs[3u64], k, -3.4e38f32, 3.4e38f32)?,
+    ]
+}
+
+priv fn read_event_view(v: std.json.Value) -> EventView fails { VfxError } {
+    if jhas(v, "version") { let _ = check_uint(v, "version", 1u32, 1u32, 1u32)? }
+    if jhas(v, "status") { let _ = check_uint(v, "status", STATUS_ACCEPTED, STATUS_ACCEPTED, STATUS_ACCEPTED)? }
+    let raw = EventView {
+        kind: req_u32(v, "kind", 0u32, MODULE_EVENT)?
+        name: req_u32(v, "name", 0u32, 0xffff_ffffu32)?
+        emitted: req_u32(v, "emittedTick", 0u32, 0xffff_ffffu32)?
+        ordinal: req_u32(v, "ordinal", 0u32, 0xffff_ffffu32)?
+        handle: req_u32(v, "handle", 1u32, 0xffff_ffffu32)?
+        source: req_u32(v, "emitter", 1u32, 0xffff_ffffu32)?
+        target: req_u32(v, "target", 1u32, 0xffff_ffffu32)?
+        count: req_u32(v, "count", 1u32, 256u32)?
+        parent: req_u32(v, "parent", 0x0080_0000u32, 0x7f7f_ffffu32)?
+        position: req_lanes3(v, "position")?
+        normal: req_lanes3(v, "normal")?
+        velocity: req_lanes3(v, "velocity")?
+        tint: req_lanes4(v, "tint")?
+        attributes: req_lanes4(v, "attributes")?
+    }
+    if jhas(v, "tick") {
+        let tick = req_u32(v, "tick", 0u32, 0xffff_ffffu32)?
+        let diff = wrap_sub_u32(tick, raw.emitted)
+        if diff > 0x7fff_ffffu32 { fail vfx_err("emittedTick is after tick") }
+    }
+    let len2 = raw.normal[0u64] * raw.normal[0u64] + raw.normal[1u64] * raw.normal[1u64] + raw.normal[2u64] * raw.normal[2u64]
+    let bad_n = if raw.kind <= 1u32 { std.f32.abs(len2 - 1.0f32) > 0.002f32 } else { len2 != 0.0f32 }
+    if bad_n { fail vfx_err("normal: expected a unit contact normal or zero for a non-contact event") }
+    raw
+}
+
+@overflow(wrap) @inline
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+priv fn response_sample(s: CookSystem, args: std.json.Value, ei: u64) -> Option<Delivery> fails { VfxError } {
+    let child = s.plan.emitters[ei]
+    if !requires_event(child) {
+        if jhas(args, "event") || jhas(args, "eventIndex") {
+            fail vfx_err("event: requires a particleEvent stage on this emitter")
+        }
+        return .None
+    }
+    if !jhas(args, "expected") { fail vfx_err("expected: provide the source digest for event replay") }
+    if jhas(args, "position") { fail vfx_err("position: birth comes from event.position") }
+    let _ = req_u32(args, "ordinal", 0u32, 0xffff_ffffu32)?
+    let .Some(ev) = jget(args, "event") else {
+        fail vfx_err("event: supply a queuedEvent V1 snapshot or measurement.events sample")
+    }
+    let raw = read_event_view(ev) catch { VfxError { message } => fail vfx_err("event.${message}") }
+    let index = req_u32(args, "eventIndex", 0u32, raw.count - 1u32)?
+    if raw.target == child.key {
+        for src in 0u64..s.names.len() {
+            let e = s.plan.emitters[src]
+            if e.key != raw.source { continue }
+            for j in 0u64..e.event_count.to_u64() {
+                if Delivery.new(s.plan, src, j, index, raw) is .Some(d) { return .Some(d) }
+            }
+        }
+    }
+    fail vfx_err("event: no matching emitter, target, kind, name and count. Check emitters.${s.names[ei]}.spawnPrograms.routes")
+}
+
+priv fn inspect_vir_particle(p: VirParticle, slots: std.json.Value) -> std.json.Value {
+    let attrs = JObj.new()
+    if slots is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let base = jget_or_null(values[i], "slot").as_u64().unwrap_or(0u64)
+            let ty = jget_or_null(values[i], "type").as_str().unwrap_or("number")
+            let v = if ty == "number" {
+                jf32(p.attrs[base])
+            } else if ty == "boolean" {
+                jbool(p.attrs[base] != 0.0f32)
+            } else if ty == "vec2" {
+                jvec2([p.attrs[base], p.attrs[base + 1u64]])
+            } else if ty == "vec3" {
+                jvec3([p.attrs[base], p.attrs[base + 1u64], p.attrs[base + 2u64]])
+            } else {
+                jvec4(p.attrs)
+            }
+            attrs.put(keys[i], move v)
+        }
+    }
+    let o = JObj.new()
+    o.put("position", jvec3(p.position)); o.put("previous", jvec3(p.previous))
+    o.put("velocity", jvec3(p.velocity)); o.put("age", jf32(p.age)); o.put("life", jf32(p.life))
+    o.put("tint", jvec4(p.tint)); o.put("size", jf32(p.size)); o.put("rotation", jf32(p.rotation))
+    o.put("attributes", attrs.build()); o.put("lanes", jvec4(p.attrs))
+    o.build()
+}
+
+pub fn cook_birth_sample(s: CookSystem, args: std.json.Value) -> std.json.Value fails { VfxError } {
+    let label = check_string(args, "emitter")?
+    let ei = s.emitter_idx(label)?.to_u64()
+    let config = jget_or_null(s.info[ei], "spawnPrograms")
+    if config is .Null { fail vfx_err("emitters.${label}.spawn.modules: no birth program") }
+    let ordinal = check_uint(args, "ordinal", 0u32, 0u32, 0xffff_ffffu32)?
+    let seed = check_uint(args, "seed", 0u32, 0u32, 0xffff_ffffu32)?
+    let position = check_xyz(args, "position", [0.0f32; 3])?
+    let delivery = response_sample(s, args, ei)?
+    let params = [[0.0f32; 4]; 16]
+    for i in 0u64..16u64 { params[i] = s.plan.params[i].default_val }
+    let owner = s.plan.members[ei]
+    let pks = s.params.keys_cloned()
+    for i in 0u64..pks.len() {
+        let id = pks[i]
+        let slot = match s.params.get_cloned(id) { .Some(v) => v.to_u64(), .None => 0u64 }
+        if s.plan.param_members[slot] == owner && s.plan.params[slot].binding != 0u32 {
+            fail vfx_err("params.${id}: previewBirth requires manual inputs. Use report for automatically bound values")
+        }
+    }
+    if jget(args, "params") is .Some(values) {
+        check_obj(values, "params")?
+        if values is .Object { keys, values: vals } {
+            let n = if keys.len() < vals.len() { keys.len() } else { vals.len() }
+            for i in 0u64..n {
+                let id = keys[i]
+                let slot = s.lookup(id)?.to_u64() - 1u64
+                if s.plan.param_members[slot] != owner { fail vfx_err("params.${id}: belongs to another member") }
+                let (_, pv) = sheet_control(s, id, vals[i])?
+                params[slot] = pv
+            }
+        }
+    }
+    let slots = jget_or_null(config, "slots")
+    let steps_arr = jget_or_null(config, "steps")
+    let trace_steps = Vec.new<BirthTraceStep>()
+    let result = preview_birth(s.plan, ei, seed, ordinal, position, params, delivery, mut trace_steps)
+    let .Some(row) = result else {
+        fail vfx_err("emitters.${label}.spawn.modules: invalid birth at step ${trace_steps.len()} or appearance")
+    }
+    let trace = Vec.with_capacity<std.json.Value>(trace_steps.len())
+    for ti in 0u64..trace_steps.len() {
+        let ts = trace_steps[ti]
+        let step_meta = match steps_arr { .List { items } => if ti < items.len() { jclone(items[ti]) } else { jnull() }, _ => jnull() }
+        let t = JObj.new()
+        t.put("id", jget_or_null(step_meta, "id")); t.put("module", jget_or_null(step_meta, "module"))
+        t.put("stream", ju32(ts.stream)); t.put("birthRandom", jvec4(ts.birth_random))
+        t.put("before", inspect_vir_particle(ts.before, slots))
+        t.put("after", inspect_vir_particle(ts.after, slots))
+        trace.push(t.build())
+    }
+    let app = JObj.new(); app.put("size", jf32(row.width)); app.put("tint", jvec4(row.tint)); app.put("stretch", jf32(row.stretch))
+    let pslots = Vec.with_capacity<std.json.Value>(s.plan.param_count.to_u64())
+    for i in 0u64..s.plan.param_count.to_u64() { pslots.push(jvec4(params[i])) }
+    let out = JObj.new()
+    out.put("emitter", jstr(label)); out.put("seed", ju32(seed)); out.put("ordinal", ju32(ordinal))
+    out.put("position", jvec3(position)); out.put("dt", jf32(VFX_DT))
+    out.put("source", jstr("isolated fixed-tick CPU birth on a stationary anchor, without parent events, scheduling, quality or live inputs"))
+    out.put("gpuMeasured", jbool(false)); out.put("trace", jlist(move trace))
+    out.put("result", inspect_vir_particle(row.body, slots))
+    out.put("appearance", app.build()); out.put("parameterSlots", jlist(move pslots))
+    let res_val = out.build()
+    if delivery is .Some(d) {
+        jset(mut res_val, "source", jstr("isolated fixed-tick CPU birth from a supplied event snapshot, without scheduling, quality or live inputs"))
+        jset(mut res_val, "event", jget_or_null(args, "event"))
+        jset(mut res_val, "eventIndex", jget_or_null(args, "eventIndex"))
+        jset(mut res_val, "position", jget_or_null(jget_or_null(args, "event"), "position"))
+        let ei_d = d.inputs()
+        let ed = Vec.with_capacity<std.json.Value>(6u64)
+        for r in 0u64..6u64 {
+            ed.push(jvec4(ei_d.rows[r]))
+        }
+        jset(mut res_val, "eventData", jlist(move ed))
+    }
+    res_val
+}
+
+pub fn presentation_sample(s: CookSystem, args: std.json.Value) -> std.json.Value fails { VfxError } {
+    let ei = s.emitter_idx(check_string(args, "emitter")?)?.to_u64()
+    let .Some(program) = s.display[ei] else { fail vfx_err("emitter has no presentation program") }
+    let x = jget_or_null(args, "particle")
+    check_fields(x, "position previous velocity size tint rotation age life id reducedFlash")?
+    let position = check_xyz(x, "position", [0.0f32; 3])?
+    let row = VirParticle {
+        position
+        previous: check_xyz(x, "previous", position)?
+        velocity: check_xyz(x, "velocity", [0.0f32; 3])?
+        size: check_num(x, "size", 1.0f32, 0.0f32, 1.0e5f32)?
+        rotation: check_num(x, "rotation", 0.0f32, -1.0e5f32, 1.0e5f32)?
+        age: check_num(x, "age", 0.0f32, 0.0f32, 1.0e6f32)?
+        life: check_num(x, "life", 1.0f32, 0.0001f32, 1.0e6f32)?
+        tint: match jget(x, "tint") { .Some(t) => check_color(t)?, .None => [1.0f32; 4] }
+        attrs: [0.0f32; 4]
+    }
+    let id = check_uint(x, "id", 0u32, 0u32, 0xffff_ffffu32)?
+    let params = [[0.0f32; 4]; 16]
+    for i in 0u64..16u64 { params[i] = s.plan.params[i].default_val }
+    if jget(args, "params") is .Some(controls) {
+        check_obj(controls, "params")?
+        if controls is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let name = keys[i]
+                let val = values[i]
+                let k = s.lookup(name)?.to_u64() - 1u64
+                let spec = s.plan.params[k]
+                let v: [f32; 4] = if spec.kind == 2u32 && (val.as_bool() is .Some(b)) {
+                    [if b { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32, 0.0f32]
+                } else if spec.kind == 3u32 && (val.as_str() is .Some(_)) {
+                    let vals = jget_or_null(jget_or_null(s.definitions, name), "values")
+                    let idx: i64 = -1i64
+                    if vals is .List { items } {
+                        for j in 0u64..items.len() { if jequal(items[j], val) { idx = j.to_i64(); break } }
+                    }
+                    if idx < 0i64 { fail vfx_err("${name}: unknown choice") }
+                    [idx.to_f32(), 0.0f32, 0.0f32, 0.0f32]
+                } else if spec.kind <= 3u32 {
+                    [check_float(val, name, spec.min[0u64], spec.max[0u64])?, 0.0f32, 0.0f32, 0.0f32]
+                } else if spec.kind == 5u32 && (val.as_str() is .Some(_)) {
+                    check_color(val)?
+                } else if spec.kind == 4u32 || spec.kind == 5u32 {
+                    check_vec4(val, name)?
+                } else {
+                    fail vfx_err("${name}: use an evaluated numeric parameter")
+                }
+                if (spec.kind >= 1u32 && spec.kind <= 3u32) && std.f32.floor(v[0u64]) != v[0u64] {
+                    fail vfx_err("${name}: value outside declared bounds")
+                }
+                for j in 0u64..4u64 {
+                    if v[j] < spec.min[j] || v[j] > spec.max[j] {
+                        fail vfx_err("${name}: value outside declared bounds")
+                    }
+                }
+                params[k] = v
+            }
+        }
+    }
+    let reduced = check_flag(x, "reducedFlash")?
+    let grid_trace: Option<std.json.Value> = match s.grids[ei] {
+        .Some(g) => {
+            if reduced {
+                let gt = JObj.new(); gt.put("applied", jbool(false)); gt.put("reason", jstr("reducedFlash"))
+                .Some(gt.build())
+            } else {
+                if !jhas(args, "instanceTick") {
+                    fail vfx_err("instanceTick: supply the elapsed instance ticks, excluding pauses")
+                }
+                let tick = check_uint(args, "instanceTick", 0u32, 0u32, 0xffff_ffffu32)?
+                let (samp, trace) = g.sample(position, tick, params)?
+                row.attrs = samp
+                .Some(move trace)
+            }
+        }
+        .None => .None
+    }
+    let alpha = row.tint[3u64]
+    if !reduced && !vir_evaluate_bound(program, mut row, VFX_DT, id, params) {
+        fail vfx_err("non-finite display sample")
+    }
+    row.tint[3u64] = pe_math.f32_min(alpha, row.tint[3u64])
+    let previous: [f32; 3] = [
+        row.previous[0u64] + (row.position[0u64] - position[0u64]),
+        row.previous[1u64] + (row.position[1u64] - position[1u64]),
+        row.previous[2u64] + (row.position[2u64] - position[2u64]),
+    ]
+    let out = JObj.new()
+    out.put("basis", jstr("CPU interpreter on supplied row")); out.put("gpuMeasured", jbool(false))
+    out.put("applied", jbool(!reduced)); out.put("position", jvec3(row.position))
+    out.put("previous", jvec3(previous)); out.put("velocity", jvec3(row.velocity))
+    out.put("size", jf32(row.size)); out.put("tint", jvec4(row.tint))
+    out.put("rotation", jf32(row.rotation)); out.put("id", ju32(id))
+    if grid_trace is .Some(tr) { out.put("grid", move tr) }
+    out.build()
+}

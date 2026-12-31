@@ -1,0 +1,465 @@
+/// Carves a road into the ground with a limited grade.
+namespace pe_terrain
+
+pub fn apply_road(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    road: RoadModifier,
+    mut state: ConstraintState,
+) -> RoadReport fails { TerrainError } {
+    if field.is_empty() || field.cols < 2u64 || field.rows < 2u64 {
+        fail terrain_err("road \"${road.id}\": terrain field is empty")
+    }
+    state.ensure_mask_len(field.len())
+
+    let mat_idx = resolve_optional_material(road.material, spec, "road \"${road.id}\"")?
+    let from_pt = state.resolve_anchor(spec, road.from)?
+    let to_pt = state.resolve_anchor(spec, road.to)?
+
+    let anchors = Vec.with_capacity<[f32; 2]>(road.waypoints.len() + 2u64)
+    anchors.push(from_pt)
+    for i in 0u64..road.waypoints.len() {
+        let wp = road.waypoints[i]
+        if !std.f32.is_finite(wp[0u64]) || !std.f32.is_finite(wp[1u64]) {
+            fail terrain_err("road \"${road.id}\": waypoint must be finite")
+        }
+        anchors.push(wp)
+    }
+    anchors.push(to_pt)
+
+    let step = pe_math.f32_min(field.step_x, field.step_z)
+    let max_step = pe_math.f32_max(field.step_x, field.step_z)
+    let sample_spacing = pe_math.f32_max(pe_math.f32_min(step, road.width * 0.5f32), 1.0f32)
+
+    let raw_poly = Vec.new<[f32; 2]>()
+    if road.auto_switchback {
+        let nav = NavGrid.build(field, road.width)
+        let used_cells = Vec.filled<bool>(nav.cols * nav.rows, false)
+        let heading: Option<u64> = .None
+        for i in 0u64..(anchors.len() - 1u64) {
+            let (leg_pts, next_h) = nav.plan_leg(
+                anchors[i], anchors[i + 1u64], road.max_grade, road.width, heading,
+                mut used_cells.items.slice_mut(0u64, used_cells.len()),
+            )
+            heading = next_h
+            append_polyline(mut raw_poly, leg_pts.view_of())
+        }
+    } else {
+        for i in 0u64..(anchors.len() - 1u64) {
+            let pair: [[f32; 2]; 2] = [anchors[i], anchors[i + 1u64]]
+            let seg = subdivide_polyline_max_step(pair, sample_spacing)
+            append_polyline(mut raw_poly, seg.view_of())
+        }
+    }
+
+    let raw_len = polyline_length_2d(raw_poly.view_of())
+    if raw_len <= 1.0e-4f32 {
+        let y = field.sample_height(from_pt[0u64], from_pt[1u64])
+        let cl = Vec.with_capacity<[f32; 3]>(1u64)
+        cl.push([from_pt[0u64], y, from_pt[1u64]])
+        let report = RoadReport {
+            id: road.id.clone(), from: from_pt, to: to_pt, width: road.width, length_m: 0.0f32,
+            max_grade_allowed: road.max_grade, max_grade_observed: 0.0f32, mean_grade: 0.0f32,
+            compliant: true, switchback_count: 0u64, cut_volume_m3: 0.0f32, fill_volume_m3: 0.0f32,
+            centerline: move cl,
+        }
+        state.report.roads.push(report.clone_rep())
+        return move report
+    }
+
+    let smoothed = chaikin_smooth_2d(raw_poly.view_of(), 2u64)
+    let centerline_2d = resample_polyline_2d(smoothed.view_of(), sample_spacing)
+    let n_pts = centerline_2d.len()
+    let seg_ds = Vec.with_capacity<f32>(n_pts - 1u64)
+    let total_length_m: f32 = 0.0f32
+    for i in 0u64..(n_pts - 1u64) {
+        let d = dist_2d(centerline_2d[i], centerline_2d[i + 1u64])
+        seg_ds.push(d)
+        total_length_m += d
+    }
+
+    let terrain_y = Vec.with_capacity<f32>(n_pts)
+    for i in 0u64..n_pts {
+        terrain_y.push(field.sample_height(centerline_2d[i][0u64], centerline_2d[i][1u64]))
+    }
+
+    let start_rim: u64 = 0u64
+    if pt_is_in_pad(field, state, centerline_2d[0u64]) {
+        while start_rim + 1u64 < n_pts && pt_is_in_pad(field, state, centerline_2d[start_rim + 1u64]) {
+            start_rim += 1u64
+        }
+    }
+    let end_rim: u64 = if n_pts > 0u64 { n_pts - 1u64 } else { 0u64 }
+    if end_rim > start_rim && pt_is_in_pad(field, state, centerline_2d[end_rim]) {
+        while end_rim > start_rim + 1u64 && pt_is_in_pad(field, state, centerline_2d[end_rim - 1u64]) {
+            end_rim -= 1u64
+        }
+    }
+
+    let road_y = if start_rim < end_rim && (start_rim > 0u64 || end_rim + 1u64 < n_pts) {
+        let full = Vec.filled<f32>(n_pts, 0.0f32)
+        let y_start = terrain_y[0u64]
+        let y_end = terrain_y[n_pts - 1u64]
+        for i in 0u64..(start_rim + 1u64) { full[i] = y_start }
+        for i in end_rim..n_pts { full[i] = y_end }
+        let sub_n = end_rim - start_rim + 1u64
+        let sub_pts = Vec.with_capacity<[f32; 2]>(sub_n)
+        let sub_ty = Vec.with_capacity<f32>(sub_n)
+        for i in start_rim..(end_rim + 1u64) {
+            sub_pts.push(centerline_2d[i])
+            sub_ty.push(terrain_y[i])
+        }
+        sub_ty[0u64] = y_start
+        sub_ty[sub_n - 1u64] = y_end
+        let sub_ds = Vec.with_capacity<f32>(end_rim - start_rim)
+        for i in start_rim..end_rim { sub_ds.push(seg_ds[i]) }
+        let sub_y = clamp_longitudinal_profile(
+            sub_pts.view_of(), sub_ty.view_of(), sub_ds.view_of(),
+            road.max_grade, road.width, field.bounds.min_y, field.bounds.max_y,
+        )
+        for i in 0u64..sub_n { full[start_rim + i] = sub_y[i] }
+        move full
+    } else {
+        clamp_longitudinal_profile(
+            centerline_2d.view_of(), terrain_y.view_of(), seg_ds.view_of(),
+            road.max_grade, road.width, field.bounds.min_y, field.bounds.max_y,
+        )
+    }
+
+    let switchback_count = count_switchbacks(centerline_2d.view_of(), pe_math.f32_max(road.width * 1.5f32, 6.0f32))
+
+    let half_w = road.width * 0.5f32
+    let carve_half_w = pe_math.f32_max(half_w, 0.55f32 * max_step)
+    let tan_bank = std.f32.tan(to_radians_f32(pe_math.f32_clamp(road.bank_slope_deg, 5.0f32, 85.0f32)))
+    let bank_reach = pe_math.f32_clamp((road.width * 1.5f32 + road.clearance_margin) / pe_math.f32_min(tan_bank, 1.0f32), 4.0f32, 28.0f32)
+    let mask_outer = half_w + pe_math.f32_max(road.clearance_margin, 0.0f32)
+    let total_reach = pe_math.f32_max(carve_half_w + bank_reach, mask_outer)
+
+    let len = field.len()
+    let min_dist_sq = Vec.filled<f32>(len, std.f32.INFINITY)
+    let nearest_road_y = Vec.filled<f32>(len, 0.0f32)
+
+    for i in 0u64..(n_pts - 1u64) {
+        let a = centerline_2d[i]
+        let b = centerline_2d[i + 1u64]
+        let ya = road_y[i]
+        let yb = road_y[i + 1u64]
+        let lo = [pe_math.f32_min(a[0u64], b[0u64]), pe_math.f32_min(a[1u64], b[1u64])]
+        let hi = [pe_math.f32_max(a[0u64], b[0u64]), pe_math.f32_max(a[1u64], b[1u64])]
+        let (ix0, ix1, iz0, iz1) = aabb_to_grid_range(field, lo, hi, total_reach + max_step)
+        for iz in iz0..(iz1 + 1u64) {
+            for ix in ix0..(ix1 + 1u64) {
+                let p = field.cell_world_xz(ix, iz)
+                let (d_sq, t) = point_segment_dist_sq_and_t(p, a, b)
+                let idx = field.index(ix, iz)
+                if d_sq < min_dist_sq[idx] {
+                    min_dist_sq[idx] = d_sq
+                    nearest_road_y[idx] = ya + (yb - ya) * t
+                }
+            }
+        }
+    }
+
+    let cell_area = field.step_x * field.step_z
+    let bounds = field.bounds
+    let cut_volume_m3: f64 = 0.0
+    let fill_volume_m3: f64 = 0.0
+    let mat_feather = pe_math.f32_min(road.width * 0.25f32, max_step * 1.5f32)
+
+    for idx in 0u64..len {
+        let d_sq = min_dist_sq[idx]
+        if !std.f32.is_finite(d_sq) { continue }
+        let dist = std.f32.sqrt(d_sq)
+        if dist > total_reach { continue }
+
+        if dist <= half_w {
+            state.road_exclusion_mask[idx] = 1.0f32
+        } else if dist < mask_outer && road.clearance_margin > 1.0e-4f32 {
+            let m = 1.0f32 - smoothstep_f32(half_w, mask_outer, dist)
+            state.road_exclusion_mask[idx] = pe_math.f32_max(state.road_exclusion_mask[idx], m)
+        }
+
+        let target_y = nearest_road_y[idx]
+        let old_h = field.heights[idx]
+        let new_h_raw = if state.pad_interior[idx] {
+            old_h
+        } else if dist <= carve_half_w {
+            target_y
+        } else if dist < carve_half_w + bank_reach {
+            let s = dist - carve_half_w
+            let t = smoothstep_f32(0.0f32, bank_reach, s)
+            let raw_blend = target_y + (old_h - target_y) * t
+            let max_dh = s * tan_bank
+            let capped = pe_math.f32_clamp(raw_blend, target_y - max_dh, target_y + max_dh)
+            let release = smoothstep_f32(bank_reach * 0.65f32, bank_reach, s)
+            capped + (raw_blend - capped) * release
+        } else { old_h }
+
+        let new_h = pe_math.f32_clamp(new_h_raw, bounds.min_y, bounds.max_y)
+        field.heights[idx] = new_h
+        let delta = old_h - new_h
+        if delta > 0.0f32 {
+            cut_volume_m3 += delta.to_f64() * cell_area.to_f64()
+        } else if delta < 0.0f32 {
+            fill_volume_m3 += (-delta).to_f64() * cell_area.to_f64()
+        }
+
+        if mat_idx is .Some(m_idx) {
+            let alpha = if dist <= half_w {
+                1.0f32
+            } else if mat_feather > 1.0e-4f32 && dist < half_w + mat_feather {
+                1.0f32 - smoothstep_f32(half_w, half_w + mat_feather, dist)
+            } else { 0.0f32 }
+            if alpha > 1.0e-4f32 {
+                stamp_material(mut field, mut state, idx, m_idx, alpha)
+            }
+        }
+    }
+
+    field.recompute_derivatives()
+
+    let centerline = Vec.with_capacity<[f32; 3]>(n_pts)
+    for i in 0u64..n_pts {
+        let p = centerline_2d[i]
+        centerline.push([p[0u64], field.sample_height(p[0u64], p[1u64]), p[1u64]])
+    }
+
+    let max_grade_observed: f32 = 0.0f32
+    let grade_weighted_sum: f64 = 0.0
+    let grade_len_sum: f64 = 0.0
+    let measure_span = pe_math.f32_max(max_step, sample_spacing)
+    let ci: u64 = 0u64
+    while ci + 1u64 < n_pts {
+        let cj = ci + 1u64
+        let acc_ds = dist_2d([centerline[ci][0u64], centerline[ci][2u64]], [centerline[cj][0u64], centerline[cj][2u64]])
+        while cj + 1u64 < n_pts && acc_ds < measure_span {
+            acc_ds += dist_2d([centerline[cj][0u64], centerline[cj][2u64]], [centerline[cj + 1u64][0u64], centerline[cj + 1u64][2u64]])
+            cj += 1u64
+        }
+        if acc_ds > 1.0e-4f32 {
+            let dy = std.f32.abs(centerline[cj][1u64] - centerline[ci][1u64])
+            let g = dy / acc_ds
+            max_grade_observed = pe_math.f32_max(max_grade_observed, g)
+            grade_weighted_sum += g.to_f64() * acc_ds.to_f64()
+            grade_len_sum += acc_ds.to_f64()
+        }
+        ci = cj
+    }
+    for k in 0u64..seg_ds.len() {
+        if seg_ds[k] > 1.0e-4f32 {
+            let g_plan = std.f32.abs(road_y[k + 1u64] - road_y[k]) / seg_ds[k]
+            max_grade_observed = pe_math.f32_max(max_grade_observed, g_plan)
+        }
+    }
+
+    let mean_grade = if grade_len_sum > 1.0e-6 { (grade_weighted_sum / grade_len_sum).to_f32() } else { 0.0f32 }
+    let compliant = max_grade_observed <= road.max_grade + ROAD_GRADE_COMPLIANCE_EPS
+
+    let report = RoadReport {
+        id: road.id.clone(), from: from_pt, to: to_pt, width: road.width, length_m: total_length_m,
+        max_grade_allowed: road.max_grade, max_grade_observed, mean_grade, compliant, switchback_count,
+        cut_volume_m3: cut_volume_m3.to_f32(), fill_volume_m3: fill_volume_m3.to_f32(),
+        centerline: move centerline,
+    }
+    state.report.roads.push(report.clone_rep())
+    move report
+}
+
+priv fn pt_is_in_pad(field: TerrainField, state: ConstraintState, pt: [f32; 2]) -> bool {
+    let ix = clamp_i64(std.f32.round((pt[0u64] - field.bounds.min[0u64]) / field.step_x).to_i64(), 0i64, field.cols.to_i64() - 1i64).to_u64()
+    let iz = clamp_i64(std.f32.round((pt[1u64] - field.bounds.min[1u64]) / field.step_z).to_i64(), 0i64, field.rows.to_i64() - 1i64).to_u64()
+    state.pad_interior[field.index(ix, iz)]
+}
+
+@deterministic
+priv fn clamp_longitudinal_profile(
+    centerline_2d: [[f32; 2]],
+    terrain_y: [f32],
+    seg_ds: [f32],
+    max_grade: f32,
+    road_width: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Vec<f32> {
+    let n = terrain_y.len()
+    if n == 0u64 { return Vec.new<f32>() }
+    if n == 1u64 {
+        let out = Vec.with_capacity<f32>(1u64)
+        out.push(pe_math.f32_clamp(terrain_y[0u64], min_y, max_y))
+        return out
+    }
+
+    let total_len: f32 = 0.0f32
+    for i in 0u64..seg_ds.len() { total_len += seg_ds[i] }
+    let y_start = pe_math.f32_clamp(terrain_y[0u64], min_y, max_y)
+    let y_end = pe_math.f32_clamp(terrain_y[n - 1u64], min_y, max_y)
+    let required_dy = std.f32.abs(y_end - y_start)
+    let endpoints_feasible = required_dy <= total_len * max_grade + 1.0e-5f32
+
+    let target_grade = if endpoints_feasible && required_dy <= total_len * (max_grade * 0.96f32) {
+        max_grade * 0.96f32
+    } else if endpoints_feasible && required_dy <= total_len * (max_grade * 0.985f32) {
+        max_grade * 0.985f32
+    } else { max_grade }
+
+    let curve_scale = Vec.filled<f32>(seg_ds.len(), 1.0f32)
+    if n >= 4u64 && endpoints_feasible {
+        let arc = Vec.with_capacity<f32>(n)
+        arc.push(0.0f32)
+        for i in 0u64..seg_ds.len() { arc.push(arc[i] + seg_ds[i]) }
+        let win = pe_math.f32_max(road_width * 1.2f32, 4.0f32)
+        for k in 0u64..seg_ds.len() {
+            let s_mid = 0.5f32 * (arc[k] + arc[k + 1u64])
+            let b = k
+            while b > 0u64 && s_mid - arc[b] < win { b -= 1u64 }
+            let f = k + 1u64
+            while f + 1u64 < n && arc[f] - s_mid < win { f += 1u64 }
+            let p_mid = [
+                0.5f32 * (centerline_2d[k][0u64] + centerline_2d[k + 1u64][0u64]),
+                0.5f32 * (centerline_2d[k][1u64] + centerline_2d[k + 1u64][1u64]),
+            ]
+            let v1x = p_mid[0u64] - centerline_2d[b][0u64]
+            let v1z = p_mid[1u64] - centerline_2d[b][1u64]
+            let v2x = centerline_2d[f][0u64] - p_mid[0u64]
+            let v2z = centerline_2d[f][1u64] - p_mid[1u64]
+            let l1 = std.f32.sqrt(v1x * v1x + v1z * v1z)
+            let l2 = std.f32.sqrt(v2x * v2x + v2z * v2z)
+            if l1 > 1.0e-3f32 && l2 > 1.0e-3f32 {
+                let cos_a = pe_math.f32_clamp((v1x * v2x + v1z * v2z) / (l1 * l2), -1.0f32, 1.0f32)
+                let turn = pe_math.f32_clamp(1.0f32 - cos_a, 0.0f32, 1.0f32)
+                curve_scale[k] = 1.0f32 - 0.45f32 * turn
+            }
+        }
+        let reduced_budget: f32 = 0.0f32
+        for k in 0u64..seg_ds.len() { reduced_budget += seg_ds[k] * target_grade * curve_scale[k] }
+        let full_budget = total_len * target_grade
+        if reduced_budget < required_dy + 1.0e-4f32 && full_budget > reduced_budget + 1.0e-5f32 {
+            let alpha = pe_math.f32_clamp((required_dy + 1.0e-4f32 - reduced_budget) / (full_budget - reduced_budget), 0.0f32, 1.0f32)
+            for k in 0u64..curve_scale.len() { curve_scale[k] += (1.0f32 - curve_scale[k]) * alpha }
+        }
+    }
+
+    let d = Vec.with_capacity<f32>(seg_ds.len())
+    for k in 0u64..seg_ds.len() { d.push(pe_math.f32_max(seg_ds[k] * target_grade * curve_scale[k], 0.0f32)) }
+
+    if !endpoints_feasible {
+        let y = Vec.with_capacity<f32>(n)
+        for i in 0u64..n { y.push(terrain_y[i]) }
+        let req_grade = if total_len > 1.0e-4f32 { required_dy / total_len } else { max_grade }
+        let use_g = pe_math.f32_max(req_grade, max_grade)
+        let relax_d = Vec.with_capacity<f32>(seg_ds.len())
+        for k in 0u64..seg_ds.len() { relax_d.push(pe_math.f32_max(seg_ds[k] * use_g, 0.0f32)) }
+        for pass in 0u64..24u64 {
+            let pull = if pass < 16u64 { 0.12f32 } else { 0.0f32 }
+            if pull > 0.0f32 {
+                for i in 1u64..(n - 1u64) { y[i] += (terrain_y[i] - y[i]) * pull }
+            }
+            y[0u64] = y_start
+            y[n - 1u64] = y_end
+            for i in 1u64..(n - 1u64) {
+                y[i] = pe_math.f32_clamp(y[i], y[i - 1u64] - relax_d[i - 1u64], y[i - 1u64] + relax_d[i - 1u64])
+            }
+            let ri = n - 1u64
+            while ri > 1u64 {
+                ri -= 1u64
+                y[ri] = pe_math.f32_clamp(y[ri], y[ri + 1u64] - relax_d[ri], y[ri + 1u64] + relax_d[ri])
+            }
+        }
+        for i in 0u64..n { y[i] = pe_math.f32_clamp(y[i], min_y, max_y) }
+        return y
+    }
+
+    let prefix = Vec.filled<f32>(n, 0.0f32)
+    for i in 1u64..n { prefix[i] = prefix[i - 1u64] + d[i - 1u64] }
+    let total_d = prefix[n - 1u64]
+
+    let y = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { y.push(terrain_y[i]) }
+    y[0u64] = y_start
+    y[n - 1u64] = y_end
+
+    for pass in 0u64..24u64 {
+        let pull = if pass < 18u64 { 0.15f32 } else { 0.0f32 }
+        if pull > 0.0f32 {
+            for i in 1u64..(n - 1u64) { y[i] += (terrain_y[i] - y[i]) * pull }
+        }
+        for i in 1u64..(n - 1u64) {
+            y[i] = pe_math.f32_clamp(y[i], y[i - 1u64] - d[i - 1u64], y[i - 1u64] + d[i - 1u64])
+        }
+        let ri = n - 1u64
+        while ri > 1u64 {
+            ri -= 1u64
+            y[ri] = pe_math.f32_clamp(y[ri], y[ri + 1u64] - d[ri], y[ri + 1u64] + d[ri])
+        }
+        y[0u64] = y_start
+        y[n - 1u64] = y_end
+    }
+
+    for i in 0u64..n {
+        let suffix = total_d - prefix[i]
+        let lo = pe_math.f32_max(pe_math.f32_max(y_start - prefix[i], y_end - suffix), min_y)
+        let hi = pe_math.f32_min(pe_math.f32_min(y_start + prefix[i], y_end + suffix), max_y)
+        y[i] = pe_math.f32_clamp(y[i], pe_math.f32_min(lo, hi), pe_math.f32_max(lo, hi))
+    }
+
+    let upper = Vec.with_capacity<f32>(n)
+    let lower = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { upper.push(y[i]); lower.push(y[i]) }
+    for i in 1u64..n { upper[i] = pe_math.f32_min(upper[i], upper[i - 1u64] + d[i - 1u64]) }
+    let ru = n - 1u64
+    while ru > 0u64 {
+        ru -= 1u64
+        upper[ru] = pe_math.f32_min(upper[ru], upper[ru + 1u64] + d[ru])
+    }
+    for i in 1u64..n { lower[i] = pe_math.f32_max(lower[i], lower[i - 1u64] - d[i - 1u64]) }
+    let rl = n - 1u64
+    while rl > 0u64 {
+        rl -= 1u64
+        lower[rl] = pe_math.f32_max(lower[rl], lower[rl + 1u64] - d[rl])
+    }
+
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { out.push(pe_math.f32_clamp(0.5f32 * (upper[i] + lower[i]), min_y, max_y)) }
+    out
+}
+
+@deterministic
+priv fn count_switchbacks(points: [[f32; 2]], window_m: f32) -> u64 {
+    let n = points.len()
+    if n < 3u64 { return 0u64 }
+    let arc = Vec.with_capacity<f32>(n)
+    arc.push(0.0f32)
+    for i in 1u64..n { arc.push(arc[i - 1u64] + dist_2d(points[i - 1u64], points[i])) }
+    let total = arc[n - 1u64]
+    if total < 2.0f32 { return 0u64 }
+
+    let w = pe_math.f32_max(pe_math.f32_min(window_m, total * 0.25f32), 1.5f32)
+    let cos_enter = std.f32.cos(to_radians_f32(100.0f32))
+    let cos_exit = std.f32.cos(to_radians_f32(50.0f32))
+    let count: u64 = 0u64
+    let in_reversal: bool = false
+
+    for i in 1u64..(n - 1u64) {
+        let s = arc[i]
+        if s < w * 0.5f32 || total - s < w * 0.5f32 { continue }
+        let back = i
+        while back > 0u64 && s - arc[back] < w { back -= 1u64 }
+        let fwd = i
+        while fwd + 1u64 < n && arc[fwd] - s < w { fwd += 1u64 }
+        let in_x = points[i][0u64] - points[back][0u64]
+        let in_z = points[i][1u64] - points[back][1u64]
+        let out_x = points[fwd][0u64] - points[i][0u64]
+        let out_z = points[fwd][1u64] - points[i][1u64]
+        let in_len = std.f32.sqrt(in_x * in_x + in_z * in_z)
+        let out_len = std.f32.sqrt(out_x * out_x + out_z * out_z)
+        if in_len <= 1.0e-4f32 || out_len <= 1.0e-4f32 { continue }
+        let cos_angle = pe_math.f32_clamp((in_x * out_x + in_z * out_z) / (in_len * out_len), -1.0f32, 1.0f32)
+        if !in_reversal && cos_angle < cos_enter {
+            count += 1u64
+            in_reversal = true
+        } else if in_reversal && cos_angle > cos_exit {
+            in_reversal = false
+        }
+    }
+    count
+}

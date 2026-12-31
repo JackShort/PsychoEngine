@@ -1,0 +1,511 @@
+/// Blend curves, collision probes, input, pose and damping of the gameplay cameras.
+namespace pe_cinema
+
+// ============================================================================
+// 1. Core Enums, Collision Probes & Pose Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CameraModeKind {
+    ThirdPersonOrbit
+    TargetLockOn
+    AimDownSights
+    FixedRail
+    SplineFollow
+    CutsceneOverride
+}
+
+@deterministic
+pub fn CameraModeKind.name(k: CameraModeKind) -> str {
+    match k {
+        .ThirdPersonOrbit => "thirdPersonOrbit"
+        .TargetLockOn => "targetLockOn"
+        .AimDownSights => "aimDownSights"
+        .FixedRail => "fixedRail"
+        .SplineFollow => "splineFollow"
+        .CutsceneOverride => "cutsceneOverride"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraBlendCurve {
+    Linear
+    SmoothStep
+    CubicEaseInOut
+    ExpSpring
+}
+
+@deterministic
+pub fn CameraBlendCurve.eval(curve: CameraBlendCurve, u_in: f64) -> f64 {
+    let u = pe_math.f64_clamp(u_in, 0.0, 1.0)
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    match curve {
+        .Linear => u
+        .SmoothStep => u * u * (3.0 - 2.0 * u)
+        .CubicEaseInOut => {
+            if u < 0.5 {
+                4.0 * u * u * u
+            } else {
+                let f = -2.0 * u + 2.0
+                1.0 - (f * f * f) * 0.5
+            }
+        }
+        .ExpSpring => {
+            // Normalized exponential approach (k = 6.0): exact 0.0 at u=0, exact 1.0 at u=1.
+            let k = 6.0
+            let denom = 1.0 - std.f64.exp(-k)
+            pe_math.f64_clamp((1.0 - std.f64.exp(-k * u)) / denom, 0.0, 1.0)
+        }
+    }
+}
+
+/// Deterministic camera collision sphere-cast probe interface.
+/// Returns `Some(t)` with `t in [0.0, 1.0]` as the earliest hit fraction along
+/// `pivot -> desired_eye` for a sphere of `radius` metres, or `.None` if unobstructed.
+pub trait CameraCollisionProbe {
+    fn sphere_cast(p: Self, pivot: pe_math.DVec3, desired_eye: pe_math.DVec3, radius: f64) -> Option<f64>
+}
+
+/// Zero-cost unobstructed collision probe (always returns `.None`).
+@derive(Copy, Eq, Show)
+pub struct NoCollisionProbe {}
+
+impl CameraCollisionProbe for NoCollisionProbe {
+    fn sphere_cast(_p: NoCollisionProbe, _pivot: pe_math.DVec3, _desired_eye: pe_math.DVec3, _radius: f64) -> Option<f64> {
+        .None
+    }
+}
+
+/// Axis-aligned wall/box obstacle for deterministic sphere-cast collision testing (48 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct CollisionAabb {
+    pub lo: pe_math.DVec3
+    pub hi: pe_math.DVec3
+}
+
+/// Spherical obstacle for deterministic sphere-cast collision testing (32 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct CollisionSphere {
+    pub center: pe_math.DVec3
+    pub radius: f64
+}
+
+/// Deterministic obstacle collection implementing `CameraCollisionProbe` (zero allocs on query).
+pub struct ObstacleCollisionProbe {
+    pub boxes: Vec<CollisionAabb>
+    pub spheres: Vec<CollisionSphere>
+}
+
+@deterministic
+pub fn ObstacleCollisionProbe.new() -> ObstacleCollisionProbe {
+    ObstacleCollisionProbe {
+        boxes: Vec.new<CollisionAabb>()
+        spheres: Vec.new<CollisionSphere>()
+    }
+}
+
+@deterministic
+pub fn ObstacleCollisionProbe.add_box(mut p: ObstacleCollisionProbe, lo: pe_math.DVec3, hi: pe_math.DVec3) {
+    p.boxes.push(CollisionAabb { lo: lo.min(hi), hi: lo.max(hi) })
+}
+
+@deterministic
+pub fn ObstacleCollisionProbe.add_sphere(mut p: ObstacleCollisionProbe, center: pe_math.DVec3, radius: f64) {
+    p.spheres.push(CollisionSphere { center, radius: pe_math.f64_max(radius, 0.0) })
+}
+
+/// Ray vs expanded-AABB slab test returning earliest hit fraction `t in [0.0, 1.0]`.
+@deterministic
+priv fn gcam_ray_aabb_hit(
+    origin: pe_math.DVec3,
+    delta: pe_math.DVec3,
+    lo_in: pe_math.DVec3,
+    hi_in: pe_math.DVec3,
+    radius: f64,
+) -> Option<f64> {
+    let r = pe_math.f64_max(radius, 0.0)
+    let lo = pe_math.DVec3 { x: lo_in.x - r, y: lo_in.y - r, z: lo_in.z - r }
+    let hi = pe_math.DVec3 { x: hi_in.x + r, y: hi_in.y + r, z: hi_in.z + r }
+    let tmin = 0.0
+    let tmax = 1.0
+
+    let o_arr: [f64; 3] = [origin.x, origin.y, origin.z]
+    let d_arr: [f64; 3] = [delta.x, delta.y, delta.z]
+    let lo_arr: [f64; 3] = [lo.x, lo.y, lo.z]
+    let hi_arr: [f64; 3] = [hi.x, hi.y, hi.z]
+
+    for axis in 0u64..3u64 {
+        let d = d_arr[axis]
+        let o = o_arr[axis]
+        if std.f64.abs(d) < 1e-12 {
+            if o < lo_arr[axis] || o > hi_arr[axis] {
+                return .None
+            }
+        } else {
+            let inv_d = 1.0 / d
+            let t0 = (lo_arr[axis] - o) * inv_d
+            let t1 = (hi_arr[axis] - o) * inv_d
+            let a = pe_math.f64_min(t0, t1)
+            let b = pe_math.f64_max(t0, t1)
+            tmin = pe_math.f64_max(tmin, a)
+            tmax = pe_math.f64_min(tmax, b)
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmax < 0.0 || tmin > 1.0 { return .None }
+    .Some(pe_math.f64_clamp(tmin, 0.0, 1.0))
+}
+
+/// Ray vs expanded-sphere intersection returning earliest hit fraction `t in [0.0, 1.0]`.
+@deterministic
+priv fn gcam_ray_sphere_hit(
+    origin: pe_math.DVec3,
+    delta: pe_math.DVec3,
+    center: pe_math.DVec3,
+    total_radius: f64,
+) -> Option<f64> {
+    let a = delta.dot(delta)
+    if a < 1e-12 { return .None }
+    let oc = origin.sub(center)
+    let b = 2.0 * oc.dot(delta)
+    let c = oc.dot(oc) - total_radius * total_radius
+    let disc = b * b - 4.0 * a * c
+    if disc < 0.0 { return .None }
+    let sqrt_d = std.f64.sqrt(disc)
+    let t0 = (-b - sqrt_d) / (2.0 * a)
+    let t1 = (-b + sqrt_d) / (2.0 * a)
+    if t1 < 0.0 || t0 > 1.0 { return .None }
+    if t0 >= 0.0 && t0 <= 1.0 { return .Some(t0) }
+    .Some(0.0)
+}
+
+impl CameraCollisionProbe for ObstacleCollisionProbe {
+    fn sphere_cast(p: ObstacleCollisionProbe, pivot: pe_math.DVec3, desired_eye: pe_math.DVec3, radius: f64) -> Option<f64> {
+        let delta = desired_eye.sub(pivot)
+        let best: Option<f64> = .None
+        for i in 0u64..p.boxes.len() {
+            let b = p.boxes[i]
+            if gcam_ray_aabb_hit(pivot, delta, b.lo, b.hi, radius) is .Some(t) {
+                best = match best {
+                    .Some(prev) => .Some(pe_math.f64_min(prev, t))
+                    .None => .Some(t)
+                }
+            }
+        }
+        for i in 0u64..p.spheres.len() {
+            let sp = p.spheres[i]
+            if gcam_ray_sphere_hit(pivot, delta, sp.center, sp.radius + pe_math.f64_max(radius, 0.0)) is .Some(t) {
+                best = match best {
+                    .Some(prev) => .Some(pe_math.f64_min(prev, t))
+                    .None => .Some(t)
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Per-tick gameplay context fed into `GameplayCameraStack.step*` (non-Copy).
+pub struct GameplayCameraInput {
+    pub player_pos: pe_math.DVec3
+    pub player_vel: pe_math.DVec3
+    pub player_rot: pe_math.DQuat
+    pub lock_target_pos: pe_math.DVec3
+    pub has_lock_target: bool
+    /// Incremental yaw input (radians) applied this tick.
+    pub yaw_delta_rad: f64
+    /// Incremental pitch input (radians) applied this tick.
+    pub pitch_delta_rad: f64
+    /// Viewport width / height aspect ratio (default `16.0 / 9.0`).
+    pub aspect_ratio: f64
+    /// Breath stabilization factor in `[0.0, 1.0]` (`1.0` = holding breath, minimal sway).
+    pub hold_breath: f64
+}
+
+@deterministic
+pub fn GameplayCameraInput.default() -> GameplayCameraInput {
+    GameplayCameraInput {
+        player_pos: pe_math.DVec3.zero()
+        player_vel: pe_math.DVec3.zero()
+        player_rot: pe_math.DQuat.identity()
+        lock_target_pos: pe_math.DVec3 { x: 0.0, y: 1.5, z: -8.0 }
+        has_lock_target: false
+        yaw_delta_rad: 0.0
+        pitch_delta_rad: 0.0
+        aspect_ratio: 16.0 / 9.0
+        hold_breath: 0.0
+    }
+}
+
+@deterministic
+pub fn GameplayCameraInput.clone_input(inp: GameplayCameraInput) -> GameplayCameraInput {
+    GameplayCameraInput {
+        player_pos: inp.player_pos
+        player_vel: inp.player_vel
+        player_rot: inp.player_rot
+        lock_target_pos: inp.lock_target_pos
+        has_lock_target: inp.has_lock_target
+        yaw_delta_rad: inp.yaw_delta_rad
+        pitch_delta_rad: inp.pitch_delta_rad
+        aspect_ratio: inp.aspect_ratio
+        hold_breath: inp.hold_breath
+    }
+}
+
+/// Final blended camera pose evaluated by `GameplayCameraStack` (non-Copy).
+pub struct GameplayCameraPose {
+    pub active: bool
+    pub eye: pe_math.DVec3
+    pub target: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub fov_deg: f64
+    pub focus_distance_m: f64
+    pub aperture: f64
+    pub dof_blur_scale: f64
+    pub near_clip_m: f64
+    pub far_clip_m: f64
+    pub roll_rad: f64
+    pub collision_pull_in: f64
+    pub shake_intensity: f64
+    pub active_mode_count: u32
+}
+
+@deterministic
+pub fn GameplayCameraPose.dormant() -> GameplayCameraPose {
+    GameplayCameraPose {
+        active: false
+        eye: pe_math.DVec3.zero()
+        target: pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+        rotation: pe_math.DQuat.identity()
+        fov_deg: 60.0
+        focus_distance_m: 10.0
+        aperture: 4.0
+        dof_blur_scale: 0.0
+        near_clip_m: 0.1
+        far_clip_m: 1000.0
+        roll_rad: 0.0
+        collision_pull_in: 1.0
+        shake_intensity: 0.0
+        active_mode_count: 0u32
+    }
+}
+
+@deterministic
+pub fn GameplayCameraPose.clone_pose(p: GameplayCameraPose) -> GameplayCameraPose {
+    GameplayCameraPose {
+        active: p.active
+        eye: p.eye
+        target: p.target
+        rotation: p.rotation
+        fov_deg: p.fov_deg
+        focus_distance_m: p.focus_distance_m
+        aperture: p.aperture
+        dof_blur_scale: p.dof_blur_scale
+        near_clip_m: p.near_clip_m
+        far_clip_m: p.far_clip_m
+        roll_rad: p.roll_rad
+        collision_pull_in: p.collision_pull_in
+        shake_intensity: p.shake_intensity
+        active_mode_count: p.active_mode_count
+    }
+}
+
+/// Forward direction (`-Z` local) derived from camera orientation quaternion.
+@deterministic
+pub fn GameplayCameraPose.forward(p: GameplayCameraPose) -> pe_math.DVec3 {
+    p.rotation.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }).normalize()
+}
+
+/// Right direction (`+X` local) derived from camera orientation quaternion.
+@deterministic
+pub fn GameplayCameraPose.right(p: GameplayCameraPose) -> pe_math.DVec3 {
+    p.rotation.mul_vec3(pe_math.DVec3.unit_x()).normalize()
+}
+
+/// Up direction (`+Y` local) derived from camera orientation quaternion.
+@deterministic
+pub fn GameplayCameraPose.up(p: GameplayCameraPose) -> pe_math.DVec3 {
+    p.rotation.mul_vec3(pe_math.DVec3.unit_y()).normalize()
+}
+
+/// Projects a world-space point into normalized screen UV `[0, 1] x [0, 1]` using this camera pose.
+/// Returns `Some((u, v, depth))` when `depth > 0`, or `.None` if behind the camera.
+@deterministic
+pub fn GameplayCameraPose.project_world_point(p: GameplayCameraPose, world_pt: pe_math.DVec3, aspect_ratio: f64) -> Option<[f64; 3]> {
+    let rel = world_pt.sub(p.eye)
+    let r = p.right()
+    let u_ax = p.up()
+    let fwd = p.forward()
+    let z = rel.dot(fwd)
+    if z <= 1e-4 { return .None }
+    let x = rel.dot(r)
+    let y = -rel.dot(u_ax)
+    let tan_hy = std.f64.tan(f64_to_radians(pe_math.f64_clamp(p.fov_deg, 1.0, 175.0)) * 0.5)
+    let tan_hx = tan_hy * pe_math.f64_max(aspect_ratio, 0.1)
+    let su = 0.5 + (x / (z * tan_hx)) * 0.5
+    let sv = 0.5 + (y / (z * tan_hy)) * 0.5
+    .Some([su, sv, z])
+}
+
+// ============================================================================
+// 2. Deterministic Quaternion & Damping Math Helpers
+// ============================================================================
+
+@deterministic
+priv fn gcam_dquat_normalize_safe(q: pe_math.DQuat) -> pe_math.DQuat {
+    let len2 = q.dot(q)
+    if !std.f64.is_finite(len2) || len2 < 1e-24 {
+        return pe_math.DQuat.identity()
+    }
+    let inv = 1.0 / std.f64.sqrt(len2)
+    pe_math.DQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+/// Guaranteed shortest-arc normalized `DQuat` SLERP (zero 360-degree flips across hemisphere flips).
+@deterministic
+pub fn gcam_slerp_shortest(a_in: pe_math.DQuat, b_in: pe_math.DQuat, t_in: f64) -> pe_math.DQuat {
+    let t = pe_math.f64_clamp(t_in, 0.0, 1.0)
+    let a = gcam_dquat_normalize_safe(a_in)
+    let b0 = gcam_dquat_normalize_safe(b_in)
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b0 }
+    let dot_raw = a.dot(b0)
+    let b = if dot_raw < 0.0 { dquat_neg(b0) } else { b0 }
+    let dot = pe_math.f64_clamp(std.f64.abs(dot_raw), 0.0, 1.0)
+    if dot > 0.99995 {
+        return gcam_dquat_normalize_safe(pe_math.DQuat {
+            x: a.x + (b.x - a.x) * t
+            y: a.y + (b.y - a.y) * t
+            z: a.z + (b.z - a.z) * t
+            w: a.w + (b.w - a.w) * t
+        })
+    }
+    let theta = std.f64.acos(dot)
+    let sin_t = std.f64.sin(theta)
+    let w1 = std.f64.sin((1.0 - t) * theta) / sin_t
+    let w2 = std.f64.sin(t * theta) / sin_t
+    gcam_dquat_normalize_safe(pe_math.DQuat {
+        x: a.x * w1 + b.x * w2
+        y: a.y * w1 + b.y * w2
+        z: a.z * w1 + b.z * w2
+        w: a.w * w1 + b.w * w2
+    })
+}
+
+/// Angular distance (radians in `[0, pi]`) between two unit quaternions.
+@deterministic
+pub fn gcam_quat_angle_rad(a_in: pe_math.DQuat, b_in: pe_math.DQuat) -> f64 {
+    let a = gcam_dquat_normalize_safe(a_in)
+    let b = gcam_dquat_normalize_safe(b_in)
+    let dot = pe_math.f64_clamp(std.f64.abs(a.dot(b)), 0.0, 1.0)
+    2.0 * std.f64.acos(dot)
+}
+
+/// Right-handed camera quaternion from world `forward` direction and `roll_rad`.
+/// Matches `CameraView.rotation` (`DMat3.from_cols(right, up, -forward)`).
+@deterministic
+pub fn gcam_look_rotation(forward_in: pe_math.DVec3, roll_rad: f64) -> pe_math.DQuat {
+    let fwd = match dvec3_try_normalize(forward_in) {
+        .Some(f) => f
+        .None => pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    }
+    let (right, up) = camera_basis(fwd, roll_rad)
+    let m = pe_math.DMat3.from_cols(right, up, fwd.neg())
+    gcam_dquat_normalize_safe(dquat_from_dmat3(m))
+}
+
+/// Camera forward unit vector from `(yaw_rad, pitch_rad)`: `yaw=0, pitch=0` looks along `-Z`.
+@deterministic
+priv fn gcam_forward_from_yaw_pitch(yaw_rad: f64, pitch_rad: f64) -> pe_math.DVec3 {
+    let (sy, cy) = std.f64.sin_cos(yaw_rad)
+    let (sp, cp) = std.f64.sin_cos(pitch_rad)
+    pe_math.DVec3 { x: -sy * cp, y: sp, z: -cy * cp }.normalize()
+}
+
+/// Wraps angle delta into `(-pi, pi]` for shortest-path angular tracking.
+@deterministic
+priv fn gcam_wrap_angle_rad(a_in: f64) -> f64 {
+    let a = a_in
+    let tau = pe_math.TAU_F64
+    if a > pe_math.PI_F64 || a <= -pe_math.PI_F64 {
+        a = a - tau * std.f64.floor((a + pe_math.PI_F64) / tau)
+    }
+    a
+}
+
+/// Deterministic exponential smoothing factor `1 - exp(-rate * dt)`.
+@deterministic
+priv fn gcam_exp_alpha(rate: f64, dt: f64) -> f64 {
+    if dt <= 0.0 { return 0.0 }
+    if rate <= 0.0 { return 1.0 }
+    pe_math.f64_clamp(1.0 - std.f64.exp(-rate * dt), 0.0, 1.0)
+}
+
+/// Critically-damped analytic 1D spring step `(pos, vel) -> (next_pos, next_vel)`.
+@deterministic
+priv fn gcam_spring_step(x: f64, v: f64, target: f64, omega: f64, dt: f64) -> [f64; 2] {
+    if dt <= 0.0 || omega <= 0.0 { return [x, v] }
+    let w = pe_math.f64_max(omega, 0.01)
+    let d = x - target
+    let e = std.f64.exp(-w * dt)
+    let c1 = d
+    let c2 = v + w * d
+    let next_x = target + (c1 + c2 * dt) * e
+    let next_v = (c2 - w * (c1 + c2 * dt)) * e
+    [next_x, next_v]
+}
+
+/// Unconditionally stable analytic damped harmonic 1D spring step with configurable damping ratio
+/// `zeta` (under-damped, critically damped, and over-damped closed forms — never diverges for any `dt`).
+@deterministic
+priv fn gcam_damped_spring_step(x: f64, v: f64, target: f64, omega: f64, zeta: f64, dt: f64) -> [f64; 2] {
+    if !std.f64.is_finite(dt) || dt <= 0.0 || omega <= 0.0 { return [x, v] }
+    let w = pe_math.f64_max(omega, 0.01)
+    let z = pe_math.f64_max(zeta, 0.0)
+    let d = x - target
+    if std.f64.abs(z - 1.0) <= 1e-6 {
+        // Critically damped
+        let e = std.f64.exp(-w * dt)
+        let c1 = d
+        let c2 = v + w * d
+        let next_d = (c1 + c2 * dt) * e
+        let next_v = (c2 - w * (c1 + c2 * dt)) * e
+        return [target + next_d, next_v]
+    }
+    if z < 1.0 {
+        // Under-damped
+        let wd = w * std.f64.sqrt(1.0 - z * z)
+        let e = std.f64.exp(-z * w * dt)
+        let c1 = d
+        let c2 = (v + z * w * d) / wd
+        let (s, c) = std.f64.sin_cos(wd * dt)
+        let next_d = e * (c1 * c + c2 * s)
+        let next_v = e * ((-z * w * c1 + wd * c2) * c + (-z * w * c2 - wd * c1) * s)
+        return [target + next_d, next_v]
+    }
+    // Over-damped (both roots strictly negative -> bounded exponentials in (0, 1])
+    let g = w * std.f64.sqrt(z * z - 1.0)
+    let r1 = -z * w + g
+    let r2 = -z * w - g
+    let inv_2g = 0.5 / g
+    let c1 = (v - r2 * d) * inv_2g
+    let c2 = (r1 * d - v) * inv_2g
+    let e1 = std.f64.exp(r1 * dt)
+    let e2 = std.f64.exp(r2 * dt)
+    let next_d = c1 * e1 + c2 * e2
+    let next_v = c1 * r1 * e1 + c2 * r2 * e2
+    [target + next_d, next_v]
+}
+
+/// Quaternion from local pitch (X), yaw (Y), roll (Z) offsets.
+@deterministic
+priv fn gcam_local_euler_quat(pitch_rad: f64, yaw_rad: f64, roll_rad: f64) -> pe_math.DQuat {
+    let (sp, cp) = std.f64.sin_cos(pitch_rad * 0.5)
+    let (sy, cy) = std.f64.sin_cos(yaw_rad * 0.5)
+    let (sr, cr) = std.f64.sin_cos(roll_rad * 0.5)
+    let qy = pe_math.DQuat { x: 0.0, y: sy, z: 0.0, w: cy }
+    let qx = pe_math.DQuat { x: sp, y: 0.0, z: 0.0, w: cp }
+    let qz = pe_math.DQuat { x: 0.0, y: 0.0, z: sr, w: cr }
+    gcam_dquat_normalize_safe(qy.mul_quat(qx).mul_quat(qz))
+}

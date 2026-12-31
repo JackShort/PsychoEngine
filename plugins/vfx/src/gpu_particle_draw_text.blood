@@ -1,0 +1,554 @@
+/// The shaders that sort and draw the particles on the card.
+namespace pe_vfx
+
+/// Optional GPU Local + Global Bitonic Depth Sort (`WGSL_NIAGARA_SORT`).
+/// Sorts `alive_out` monotonically back-to-front (descending camera squared distance)
+/// with 512-element shared-memory local sort & merge blocks and 256-byte dynamic-offset
+/// global passes.
+pub const WGSL_NIAGARA_SORT: str = r#"struct NiagaraSimParams {
+    counts: vec4u,
+    emitter_cfg: vec4u,
+    ribbon_cfg: vec4u,
+    clock: vec4f,
+    emitter_origin: vec4f,
+    emitter_extents: vec4f,
+    init_vel_spread: vec4f,
+    gravity_drag: vec4f,
+    curl_params: vec4f,
+    vortex_pos_str: vec4f,
+    attractor_pos_str: vec4f,
+    collide_plane: vec4f,
+    color_start: vec4f,
+    color_end: vec4f,
+    size_stretch_spin: vec4f,
+    camera_eye_near: vec4f,
+}
+
+struct NiagaraSortStep {
+    params: vec4u, // (k, j, padded_n, reserved)
+}
+
+struct NiagaraParticle {
+    pos_age: vec4f,
+    vel_life: vec4f,
+    color: vec4f,
+    size_rot_flags: vec4f,
+}
+
+struct NiagaraCounters {
+    alive_count: atomic<u32>,
+    next_alive_count: atomic<u32>,
+    dead_count: atomic<u32>,
+    draw_instance_count: atomic<u32>,
+    spawn_budget: atomic<u32>,
+    total_spawned: atomic<u32>,
+    total_died: atomic<u32>,
+    collision_hits: atomic<u32>,
+    sprite_count: atomic<u32>,
+    ribbon_count: atomic<u32>,
+    mesh_count: atomic<u32>,
+    sim_input_count: atomic<u32>,
+    sort_count: atomic<u32>,
+    nan_fixes: atomic<u32>,
+    pad0: atomic<u32>,
+    pad1: atomic<u32>,
+}
+
+@group(0) @binding(0) var<uniform> u: NiagaraSimParams;
+@group(0) @binding(1) var<uniform> step_u: NiagaraSortStep;
+@group(0) @binding(2) var<storage, read> particles: array<NiagaraParticle>;
+@group(0) @binding(3) var<storage, read_write> alive_out: array<u32>;
+@group(0) @binding(4) var<storage, read_write> counters: NiagaraCounters;
+@group(0) @binding(5) var<storage, read_write> sort_keys: array<vec2u>;
+
+var<workgroup> sm: array<vec2u, 512>;
+
+fn key_greater(a: vec2u, b: vec2u) -> bool {
+    if (a.x != b.x) {
+        return a.x > b.x;
+    }
+    return a.y < b.y;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_sort_prepare(@builtin(global_invocation_id) gid3: vec3u) {
+    let gid = gid3.x;
+    let padded_n = step_u.params.z;
+    if (gid >= padded_n) {
+        return;
+    }
+    let n = min(atomicLoad(&counters.alive_count), padded_n);
+    if (gid < n) {
+        let slot = alive_out[gid];
+        let d = particles[slot].pos_age.xyz - u.camera_eye_near.xyz;
+        let dist2 = clamp(dot(d, d), 1.0e-6, 1.0e20);
+        sort_keys[gid] = vec2u(bitcast<u32>(dist2), slot);
+    } else {
+        sort_keys[gid] = vec2u(0u, 0xffffffffu);
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_bitonic_local(
+    @builtin(workgroup_id) wid3: vec3u,
+    @builtin(local_invocation_id) lid3: vec3u,
+) {
+    let base = wid3.x * 512u;
+    let lid = lid3.x;
+    let padded_n = step_u.params.z;
+
+    let g0 = base + lid;
+    let g1 = base + lid + 256u;
+    sm[lid] = select(vec2u(0u, 0xffffffffu), sort_keys[g0], g0 < padded_n);
+    sm[lid + 256u] = select(vec2u(0u, 0xffffffffu), sort_keys[g1], g1 < padded_n);
+    workgroupBarrier();
+
+    for (var k: u32 = 2u; k <= 512u; k = k << 1u) {
+        for (var j: u32 = k >> 1u; j >= 1u; j = j >> 1u) {
+            let pair_in_half = lid & (j - 1u);
+            let pair_block = lid >> countTrailingZeros(j);
+            let lo = pair_block * (j << 1u) + pair_in_half;
+            let hi = lo + j;
+            let global_lo = base + lo;
+            let want_desc = (global_lo & k) == 0u;
+            let a = sm[lo];
+            let b = sm[hi];
+            let a_gt_b = key_greater(a, b);
+            let swap = select(a_gt_b, !a_gt_b, want_desc);
+            if (swap) {
+                sm[lo] = b;
+                sm[hi] = a;
+            }
+            workgroupBarrier();
+        }
+    }
+
+    if (g0 < padded_n) { sort_keys[g0] = sm[lid]; }
+    if (g1 < padded_n) { sort_keys[g1] = sm[lid + 256u]; }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_bitonic_global(@builtin(global_invocation_id) gid3: vec3u) {
+    let gid = gid3.x;
+    let k = step_u.params.x;
+    let j = step_u.params.y;
+    let padded_n = step_u.params.z;
+
+    let pair_in_half = gid & (j - 1u);
+    let pair_block = gid / j;
+    let lo = pair_block * (j << 1u) + pair_in_half;
+    let hi = lo + j;
+    if (hi >= padded_n) {
+        return;
+    }
+    let want_desc = (lo & k) == 0u;
+    let a = sort_keys[lo];
+    let b = sort_keys[hi];
+    let a_gt_b = key_greater(a, b);
+    let swap = select(a_gt_b, !a_gt_b, want_desc);
+    if (swap) {
+        sort_keys[lo] = b;
+        sort_keys[hi] = a;
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_bitonic_local_merge(
+    @builtin(workgroup_id) wid3: vec3u,
+    @builtin(local_invocation_id) lid3: vec3u,
+) {
+    let base = wid3.x * 512u;
+    let lid = lid3.x;
+    let k = step_u.params.x;
+    let padded_n = step_u.params.z;
+    let want_desc = (base & k) == 0u;
+
+    let g0 = base + lid;
+    let g1 = base + lid + 256u;
+    sm[lid] = select(vec2u(0u, 0xffffffffu), sort_keys[g0], g0 < padded_n);
+    sm[lid + 256u] = select(vec2u(0u, 0xffffffffu), sort_keys[g1], g1 < padded_n);
+    workgroupBarrier();
+
+    for (var j: u32 = 256u; j >= 1u; j = j >> 1u) {
+        let pair_in_half = lid & (j - 1u);
+        let pair_block = lid >> countTrailingZeros(j);
+        let lo = pair_block * (j << 1u) + pair_in_half;
+        let hi = lo + j;
+        let a = sm[lo];
+        let b = sm[hi];
+        let a_gt_b = key_greater(a, b);
+        let swap = select(a_gt_b, !a_gt_b, want_desc);
+        if (swap) {
+            sm[lo] = b;
+            sm[hi] = a;
+        }
+        workgroupBarrier();
+    }
+
+    if (g0 < padded_n) { sort_keys[g0] = sm[lid]; }
+    if (g1 < padded_n) { sort_keys[g1] = sm[lid + 256u]; }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_sort_writeback(@builtin(global_invocation_id) gid3: vec3u) {
+    let gid = gid3.x;
+    let n = min(atomicLoad(&counters.alive_count), u.counts.x);
+    if (gid < n) {
+        let slot = sort_keys[gid].y;
+        if (slot < u.counts.x) {
+            alive_out[gid] = slot;
+        }
+    }
+}
+"#
+
+/// Three Real Indirect Render Modes targeting `FMT_RGBA16FLOAT` + Reverse-Z `FMT_DEPTH32FLOAT`:
+///   1. Camera-facing Sprites (`vs_niagara_sprite` / `fs_niagara_sprite`, velocity stretch)
+///   2. Connected GPU Ribbons / Trails (`vs_niagara_ribbon` / `fs_niagara_ribbon`, UV + taper)
+///   3. Instanced 3D Mesh Particles (`vs_niagara_mesh` / `fs_niagara_mesh`, PBR sun + rim lit)
+pub const WGSL_NIAGARA_RENDER: str = r#"struct NiagaraFrameUniform {
+    clip: mat4x4<f32>,
+    previous: mat4x4<f32>,
+    inv_clip: mat4x4<f32>,
+    sun_near: mat4x4<f32>,
+    sun_far: mat4x4<f32>,
+    eye: vec4f,
+    view_dir: vec4f,
+    sun: vec4f,
+}
+
+struct NiagaraSimParams {
+    counts: vec4u,
+    emitter_cfg: vec4u,
+    ribbon_cfg: vec4u,
+    clock: vec4f,
+    emitter_origin: vec4f,
+    emitter_extents: vec4f,
+    init_vel_spread: vec4f,
+    gravity_drag: vec4f,
+    curl_params: vec4f,
+    vortex_pos_str: vec4f,
+    attractor_pos_str: vec4f,
+    collide_plane: vec4f,
+    color_start: vec4f,
+    color_end: vec4f,
+    size_stretch_spin: vec4f,
+    camera_eye_near: vec4f,
+}
+
+struct NiagaraParticle {
+    pos_age: vec4f,
+    vel_life: vec4f,
+    color: vec4f,
+    size_rot_flags: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> cam_u: NiagaraFrameUniform;
+@group(1) @binding(0) var<uniform> u: NiagaraSimParams;
+@group(1) @binding(1) var<storage, read> particles: array<NiagaraParticle>;
+@group(1) @binding(2) var<storage, read> alive_list: array<u32>;
+@group(1) @binding(3) var<storage, read> ribbon_ring: array<u32>;
+
+const FLAG_VELOCITY_STRETCH: u32 = 32u;
+const MODE_SPRITE: u32           = 0u;
+const MODE_RIBBON: u32           = 1u;
+const MODE_MESH: u32             = 2u;
+
+fn cam_basis() -> mat2x3<f32> {
+    let raw_r = vec3f(cam_u.clip[0][0], cam_u.clip[1][0], cam_u.clip[2][0]);
+    let raw_u = vec3f(cam_u.clip[0][1], cam_u.clip[1][1], cam_u.clip[2][1]);
+    let r_l2 = dot(raw_r, raw_r);
+    let u_l2 = dot(raw_u, raw_u);
+    let r = select(vec3f(1.0, 0.0, 0.0), raw_r * inverseSqrt(r_l2), r_l2 > 1.0e-8);
+    let up = select(vec3f(0.0, 1.0, 0.0), raw_u * inverseSqrt(u_l2), u_l2 > 1.0e-8);
+    return mat2x3<f32>(r, up);
+}
+
+fn quat_mul(a: vec4f, b: vec4f) -> vec4f {
+    return vec4f(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    );
+}
+
+fn quat_rot(q: vec4f, v: vec3f) -> vec3f {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn quat_align_y(dir_in: vec3f) -> vec4f {
+    let l2 = dot(dir_in, dir_in);
+    if (l2 <= 1.0e-6) {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    let d = dir_in * inverseSqrt(l2);
+    let c = clamp(d.y, -1.0, 1.0);
+    if (c > 0.9999) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    if (c < -0.9999) { return vec4f(1.0, 0.0, 0.0, 0.0); }
+    let q = vec4f(d.z, 0.0, -d.x, 1.0 + c);
+    return q * inverseSqrt(max(dot(q, q), 1.0e-8));
+}
+
+fn quat_axis_angle(axis: vec3f, angle: f32) -> vec4f {
+    let h = angle * 0.5;
+    return vec4f(axis * sin(h), cos(h));
+}
+
+// ----------------------------------------------------------------------------
+// Mode 0: Camera-Facing Sprites (soft radial + emissive glow + velocity stretch)
+// ----------------------------------------------------------------------------
+
+struct SpriteOut {
+    @builtin(position) clip_pos: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+}
+
+@vertex
+fn vs_niagara_sprite(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> SpriteOut {
+    var out: SpriteOut;
+    out.clip_pos = vec4f(2.0, 2.0, 2.0, 1.0);
+    out.uv = vec2f(0.0, 0.0);
+    out.color = vec4f(0.0, 0.0, 0.0, 0.0);
+
+    let cap = u.counts.x;
+    if (iid >= cap) { return out; }
+    let slot = alive_list[iid];
+    if (slot >= cap) { return out; }
+    let p = particles[slot];
+    let bits = bitcast<u32>(p.size_rot_flags.w);
+    if ((bits & 3u) != MODE_SPRITE || (bits & 8u) == 0u || p.color.w <= 0.001) {
+        return out;
+    }
+
+    var corners = array<vec2f, 6>(
+        vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
+        vec2f(-1.0, -1.0), vec2f(1.0,  1.0), vec2f(-1.0, 1.0),
+    );
+    let c = corners[vid % 6u];
+    let basis = cam_basis();
+    let cam_r = basis[0];
+    let cam_u_v = basis[1];
+    let radius = max(p.size_rot_flags.x, 0.002);
+
+    var ax_x = cam_r;
+    var ax_y = cam_u_v;
+    var sx = radius;
+    var sy = radius;
+
+    let vel = p.vel_life.xyz;
+    let speed = length(vel);
+    if ((u.counts.w & FLAG_VELOCITY_STRETCH) != 0u && u.size_stretch_spin.z > 0.001 && speed > 0.15) {
+        let vx = dot(vel, cam_r);
+        let vy = dot(vel, cam_u_v);
+        let v2_len = sqrt(vx * vx + vy * vy);
+        if (v2_len > 0.05) {
+            let dir_x = vx / v2_len;
+            let dir_y = vy / v2_len;
+            ax_y = cam_r * dir_x + cam_u_v * dir_y;
+            ax_x = cam_r * dir_y - cam_u_v * dir_x;
+            sy = radius * clamp(1.0 + speed * u.size_stretch_spin.z, 1.0, 6.0);
+        }
+    } else {
+        let ang = p.size_rot_flags.y;
+        let ca = cos(ang);
+        let sa = sin(ang);
+        ax_x = cam_r * ca + cam_u_v * sa;
+        ax_y = -cam_r * sa + cam_u_v * ca;
+    }
+
+    let world_pos = p.pos_age.xyz + ax_x * (c.x * sx) + ax_y * (c.y * sy);
+    out.clip_pos = cam_u.clip * vec4f(world_pos, 1.0);
+    out.uv = c;
+    out.color = p.color;
+    return out;
+}
+
+@fragment
+fn fs_niagara_sprite(in: SpriteOut) -> @location(0) vec4f {
+    let r2 = dot(in.uv, in.uv);
+    if (r2 > 1.0) {
+        discard;
+    }
+    let soft = (1.0 - r2) * (1.0 - r2);
+    let core = exp(-r2 * 4.5);
+    let alpha = clamp(in.color.w * (soft * 0.85 + core * 0.35), 0.0, 1.0);
+    let rgb = in.color.rgb * (0.75 + core * 0.85);
+    return vec4f(rgb, alpha);
+}
+
+// ----------------------------------------------------------------------------
+// Mode 1: Connected GPU Ribbons / Trails (camera-aligned quads + UV + taper)
+// ----------------------------------------------------------------------------
+
+struct RibbonOut {
+    @builtin(position) clip_pos: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+}
+
+@vertex
+fn vs_niagara_ribbon(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> RibbonOut {
+    var out: RibbonOut;
+    out.clip_pos = vec4f(2.0, 2.0, 2.0, 1.0);
+    out.uv = vec2f(0.0, 0.0);
+    out.color = vec4f(0.0, 0.0, 0.0, 0.0);
+
+    let cap = u.counts.x;
+    if (iid >= cap) { return out; }
+    let slot_a = alive_list[iid];
+    if (slot_a >= cap) { return out; }
+    let pa = particles[slot_a];
+    let bits_a = bitcast<u32>(pa.size_rot_flags.w);
+    if ((bits_a & 3u) != MODE_RIBBON || (bits_a & 8u) == 0u) { return out; }
+
+    let group_a = (bits_a >> 4u) & 1023u;
+    let seq_a = (bits_a >> 14u) & 1023u;
+    if (seq_a == 0u) { return out; }
+
+    let prev_ring = (group_a & 255u) * 256u + ((seq_a - 1u) & 255u);
+    let slot_b = ribbon_ring[prev_ring];
+    if (slot_b >= cap || slot_b == slot_a) { return out; }
+    let pb = particles[slot_b];
+    let bits_b = bitcast<u32>(pb.size_rot_flags.w);
+    if ((bits_b & 3u) != MODE_RIBBON || (bits_b & 8u) == 0u) { return out; }
+    let group_b = (bits_b >> 4u) & 1023u;
+    let seq_b = (bits_b >> 14u) & 1023u;
+    if (group_b != group_a || seq_b + 1u != seq_a) { return out; }
+
+    let pos_a = pa.pos_age.xyz;
+    let pos_b = pb.pos_age.xyz;
+    let seg = pos_a - pos_b;
+    let seg_l2 = dot(seg, seg);
+    if (seg_l2 <= 1.0e-7 || seg_l2 > 64.0) { return out; }
+
+    let tang = seg * inverseSqrt(seg_l2);
+    let mid = (pos_a + pos_b) * 0.5;
+    let to_eye = cam_u.eye.xyz - mid;
+    let eye_l2 = dot(to_eye, to_eye);
+    let view_v = select(vec3f(0.0, 0.0, 1.0), to_eye * inverseSqrt(eye_l2), eye_l2 > 1.0e-6);
+    let raw_side = cross(tang, view_v);
+    let side_l2 = dot(raw_side, raw_side);
+    let side = select(vec3f(1.0, 0.0, 0.0), raw_side * inverseSqrt(side_l2), side_l2 > 1.0e-6);
+
+    let t_a = clamp(pa.pos_age.w / max(pa.vel_life.w, 1.0e-4), 0.0, 1.0);
+    let t_b = clamp(pb.pos_age.w / max(pb.vel_life.w, 1.0e-4), 0.0, 1.0);
+    let w_a = max(pa.size_rot_flags.x * (1.0 - 0.72 * t_a), 0.004);
+    let w_b = max(pb.size_rot_flags.x * (1.0 - 0.72 * t_b), 0.004);
+
+    // 6-vertex quad connecting B (end=0) to A (end=1)
+    var end_sel = array<f32, 6>(0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
+    var side_sel = array<f32, 6>(-1.0, 1.0, 1.0, -1.0, 1.0, -1.0);
+    let idx = vid % 6u;
+    let is_a = end_sel[idx] > 0.5;
+    let s_sgn = side_sel[idx];
+
+    let base_pos = select(pos_b, pos_a, is_a);
+    let half_w = select(w_b, w_a, is_a);
+    let world_pos = base_pos + side * (s_sgn * half_w);
+
+    let u_coord = select(f32(seq_b), f32(seq_a), is_a) * 0.125;
+    let v_coord = s_sgn * 0.5 + 0.5;
+    out.clip_pos = cam_u.clip * vec4f(world_pos, 1.0);
+    out.uv = vec2f(u_coord, v_coord);
+    out.color = select(pb.color, pa.color, is_a);
+    return out;
+}
+
+@fragment
+fn fs_niagara_ribbon(in: RibbonOut) -> @location(0) vec4f {
+    let across = sin(clamp(in.uv.y, 0.0, 1.0) * 3.14159265);
+    let core = pow(across, 2.2);
+    let pulse = 0.85 + 0.25 * sin(in.uv.x * 6.2831853 - u.clock.x * 6.0);
+    let alpha = clamp(in.color.w * pow(across, 0.8), 0.0, 1.0);
+    let rgb = in.color.rgb * (0.65 + core * 0.85) * pulse;
+    return vec4f(rgb, alpha);
+}
+
+// ----------------------------------------------------------------------------
+// Mode 2: Instanced 3D Mesh Particles (lit velocity+spin oriented 3D shards)
+// ----------------------------------------------------------------------------
+
+struct MeshVertIn {
+    @location(0) pos: vec3f,
+    @location(1) norm: vec3f,
+}
+
+struct MeshOut {
+    @builtin(position) clip_pos: vec4f,
+    @location(0) world_pos: vec3f,
+    @location(1) world_norm: vec3f,
+    @location(2) color: vec4f,
+}
+
+@vertex
+fn vs_niagara_mesh(
+    v: MeshVertIn,
+    @builtin(instance_index) iid: u32,
+) -> MeshOut {
+    var out: MeshOut;
+    out.clip_pos = vec4f(2.0, 2.0, 2.0, 1.0);
+    out.world_pos = vec3f(0.0, 0.0, 0.0);
+    out.world_norm = vec3f(0.0, 1.0, 0.0);
+    out.color = vec4f(0.0, 0.0, 0.0, 0.0);
+
+    let cap = u.counts.x;
+    if (iid >= cap) { return out; }
+    let slot = alive_list[iid];
+    if (slot >= cap) { return out; }
+    let p = particles[slot];
+    let bits = bitcast<u32>(p.size_rot_flags.w);
+    if ((bits & 3u) != MODE_MESH || (bits & 8u) == 0u) { return out; }
+
+    let q_vel = quat_align_y(p.vel_life.xyz);
+    let ax_seed = f32((slot * 2654435761u) & 1023u) * (6.2831853 / 1024.0);
+    let spin_axis = normalize(vec3f(cos(ax_seed), 0.7, sin(ax_seed)));
+    let q_spin = quat_axis_angle(spin_axis, p.size_rot_flags.y);
+    let q = quat_mul(q_vel, q_spin);
+
+    let scale = max(p.size_rot_flags.x, 0.01);
+    let world_pos = p.pos_age.xyz + quat_rot(q, v.pos * scale);
+    let rn = quat_rot(q, v.norm);
+    let rn_l2 = dot(rn, rn);
+    let world_norm = select(vec3f(0.0, 1.0, 0.0), rn * inverseSqrt(rn_l2), rn_l2 > 1.0e-8);
+
+    out.clip_pos = cam_u.clip * vec4f(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_norm = world_norm;
+    out.color = p.color;
+    return out;
+}
+
+@fragment
+fn fs_niagara_mesh(in: MeshOut) -> @location(0) vec4f {
+    let n_l2 = dot(in.world_norm, in.world_norm);
+    let n = select(vec3f(0.0, 1.0, 0.0), in.world_norm * inverseSqrt(n_l2), n_l2 > 1.0e-8);
+    let sun_raw = cam_u.sun.xyz;
+    let sun_l2 = dot(sun_raw, sun_raw);
+    let sun_dir = select(vec3f(0.38, 0.82, 0.43), sun_raw * inverseSqrt(sun_l2), sun_l2 > 1.0e-5);
+    let sun_str = select(2.4, clamp(cam_u.sun.w, 0.6, 8.0), cam_u.sun.w > 0.05);
+
+    let ndotl = max(dot(n, sun_dir), 0.0);
+    let to_eye = cam_u.eye.xyz - in.world_pos;
+    let eye_l2 = dot(to_eye, to_eye);
+    let view_v = select(vec3f(0.0, 0.0, 1.0), to_eye * inverseSqrt(eye_l2), eye_l2 > 1.0e-6);
+    let half_raw = sun_dir + view_v;
+    let h_l2 = dot(half_raw, half_raw);
+    let half_v = select(n, half_raw * inverseSqrt(h_l2), h_l2 > 1.0e-6);
+    let spec = pow(max(dot(n, half_v), 0.0), 32.0) * 0.45 * ndotl * sun_str;
+    let fresnel = pow(1.0 - max(dot(n, view_v), 0.0), 3.0) * 0.35;
+
+    let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    let amb = mix(vec3f(0.16, 0.14, 0.13), vec3f(0.36, 0.42, 0.52), hemi);
+    let lit = in.color.rgb * (amb + vec3f(ndotl * sun_str * 0.9 + fresnel)) + vec3f(spec);
+    return vec4f(lit, 1.0);
+}
+"#

@@ -1,0 +1,248 @@
+/// The animation stacks of an FBX document, and its change of axes and unit.
+namespace pe_importers
+
+/// Turns a point of the file into right-handed Y-up metres.
+priv fn fbx_convert_point(x: f64, y: f64, z: f64, scale_m: f64, up_axis: i64, up_sign: i64) -> [f32; 3] {
+    let sx = x * scale_m; let sy = y * scale_m; let sz = z * scale_m
+    if up_axis == 2i64 {
+        // Z-up -> Y-up
+        let s = if up_sign < 0i64 { -1.0f64 } else { 1.0f64 }
+        [sx.to_f32(), (sz * s).to_f32(), (-sy * s).to_f32()]
+    } else if up_axis == 0i64 {
+        // X-up -> Y-up
+        let s = if up_sign < 0i64 { -1.0f64 } else { 1.0f64 }
+        [(-sy * s).to_f32(), (sx * s).to_f32(), sz.to_f32()]
+    } else {
+        let s = if up_sign < 0i64 { -1.0f64 } else { 1.0f64 }
+        [sx.to_f32(), (sy * s).to_f32(), sz.to_f32()]
+    }
+}
+
+/// Turns each animation stack into a clip with node tracks and morph weight tracks.
+priv fn fbx_read_animations(
+    models: [FbxModelRec],
+    model_to_node: [u32],
+    node_morph_chans: [Vec<u64>],
+    bchans: [FbxBlendChannelRec],
+    stacks: [FbxAnimStackRec],
+    layers: [i64],
+    cnodes: [FbxCurveNodeRec],
+    curves: [FbxCurveRec],
+    conns: [FbxConn],
+    scale_m: f64,
+    up_axis: i64,
+    up_sign: i64,
+    mut scene: ImportedScene,
+) {
+    let convert_pt = |x: f64, y: f64, z: f64| -> [f32; 3] { fbx_convert_point(x, y, z, scale_m, up_axis, up_sign) }
+    let find_model_idx = |id: i64| -> Option<u64> {
+        for i in 0u64..models.len() { if models[i].id == id { return .Some(i) } }
+        .None
+    }
+    let find_curve_idx = |id: i64| -> Option<u64> {
+        for i in 0u64..curves.len() { if curves[i].id == id { return .Some(i) } }
+        .None
+    }
+    let find_cnode_idx = |id: i64| -> Option<u64> {
+        for i in 0u64..cnodes.len() { if cnodes[i].id == id { return .Some(i) } }
+        .None
+    }
+
+    for sti in 0u64..stacks.len() {
+        let st = stacks[sti]
+        // Collect AnimationLayers belonging to this stack
+        let st_layers = Vec.new<i64>()
+        for ci in 0u64..conns.len() {
+            if conns[ci].kind == "OO" && conns[ci].parent == st.id {
+                for li in 0u64..layers.len() {
+                    if layers[li] == conns[ci].child { st_layers.push(layers[li]); break }
+                }
+            }
+        }
+        // Collect CurveNodes belonging to these layers
+        let st_cnodes = Vec.new<u64>()
+        for ci in 0u64..conns.len() {
+            if conns[ci].kind == "OO" {
+                let in_layer = false
+                for li in 0u64..st_layers.len() { if st_layers[li] == conns[ci].parent { in_layer = true; break } }
+                if in_layer {
+                    if find_cnode_idx(conns[ci].child) is .Some(cni) { st_cnodes.push(cni) }
+                }
+            }
+        }
+        let dur = st.stop_t - st.start_t
+        if dur < 0.0f64 { dur = 0.0f64 }
+        let clip = AnimationClip {
+            name: if st.name.is_empty() { "clip_${sti}" } else { "${st.name}" }
+            duration: dur.to_f32()
+            channels: Vec.new<AnimChannel>()
+            keys: Vec.new<AnimKey>()
+        }
+
+        // 5a. TRS tracks per CurveNode connected via OP to a Model
+        for ci in 0u64..st_cnodes.len() {
+            let cn = cnodes[st_cnodes[ci]]
+            for cj in 0u64..conns.len() {
+                if conns[cj].kind == "OP" && conns[cj].child == cn.id {
+                    let target_prop = conns[cj].prop
+                    if find_model_idx(conns[cj].parent) is .Some(mi) {
+                        let node_i = model_to_node[mi]
+                        let is_t = target_prop == "Lcl Translation"
+                        let is_r = target_prop == "Lcl Rotation"
+                        let is_s = target_prop == "Lcl Scaling"
+                        if !is_t && !is_r && !is_s { continue }
+                        let cx: Option<u64> = .None; let cy: Option<u64> = .None; let cz: Option<u64> = .None
+                        for ck in 0u64..conns.len() {
+                            if conns[ck].kind == "OP" && conns[ck].parent == cn.id {
+                                if find_curve_idx(conns[ck].child) is .Some(cvi) {
+                                    if conns[ck].prop == "d|X" { cx = .Some(cvi) }
+                                    else if conns[ck].prop == "d|Y" { cy = .Some(cvi) }
+                                    else if conns[ck].prop == "d|Z" { cz = .Some(cvi) }
+                                }
+                            }
+                        }
+                        // Gather union of key times (plus start/stop)
+                        let ts = Vec.new<f64>()
+                        if cx is .Some(i) { for k in 0u64..curves[i].times.len() { ts.push(curves[i].times[k]) } }
+                        if cy is .Some(i) { for k in 0u64..curves[i].times.len() { ts.push(curves[i].times[k]) } }
+                        if cz is .Some(i) { for k in 0u64..curves[i].times.len() { ts.push(curves[i].times[k]) } }
+                        if ts.is_empty() { continue }
+                        // Sort & deduplicate times
+                        for a in 0u64..ts.len() {
+                            for b in (a + 1u64)..ts.len() {
+                                if ts[b] < ts[a] { let tmp = ts[a]; ts[a] = ts[b]; ts[b] = tmp }
+                            }
+                        }
+                        let uniq = Vec.new<f64>()
+                        for k in 0u64..ts.len() {
+                            if uniq.is_empty() || std.f64.abs(ts[k] - uniq[uniq.len() - 1u64]) > 1.0e-6f64 {
+                                uniq.push(ts[k])
+                            }
+                        }
+                        let m = models[mi]
+                        let first_key = clip.keys.len().to_u32()
+                        for k in 0u64..uniq.len() {
+                            let t_abs = uniq[k]
+                            let t_rel = t_abs - st.start_t
+                            if t_rel < 0.0f64 { t_rel = 0.0f64 }
+                            if t_rel.to_f32() > clip.duration { clip.duration = t_rel.to_f32() }
+                            let vx = match cx { .Some(i) => fbx_eval_curve(curves[i], t_abs), .None => if is_t { m.lcl_t[0u64] } else if is_r { m.lcl_r[0u64] } else { m.lcl_s[0u64] } }
+                            let vy = match cy { .Some(i) => fbx_eval_curve(curves[i], t_abs), .None => if is_t { m.lcl_t[1u64] } else if is_r { m.lcl_r[1u64] } else { m.lcl_s[1u64] } }
+                            let vz = match cz { .Some(i) => fbx_eval_curve(curves[i], t_abs), .None => if is_t { m.lcl_t[2u64] } else if is_r { m.lcl_r[2u64] } else { m.lcl_s[2u64] } }
+                            if is_t {
+                                let p = convert_pt(vx, vy, vz)
+                                clip.keys.push(AnimKey { time: t_rel.to_f32(), value: [p[0u64], p[1u64], p[2u64], 0.0f32] })
+                            } else if is_r {
+                                let q_pre = fbx_euler_xyz_deg_to_quat(m.pre_r[0u64], m.pre_r[1u64], m.pre_r[2u64])
+                                let q_lcl = fbx_euler_xyz_deg_to_quat(vx, vy, vz)
+                                let q = q_pre.mul_quat(q_lcl).normalize_or_identity().to_array()
+                                clip.keys.push(AnimKey { time: t_rel.to_f32(), value: q })
+                            } else {
+                                clip.keys.push(AnimKey { time: t_rel.to_f32(), value: [vx.to_f32(), vy.to_f32(), vz.to_f32(), 0.0f32] })
+                            }
+                        }
+                        let path: AnimPath = if is_t { .Translation } else if is_r { .Rotation } else { .Scale }
+                        clip.channels.push(AnimChannel {
+                            node: node_i, path, curve: .Linear,
+                            first_key, key_count: uniq.len().to_u32(),
+                        })
+                    }
+                }
+            }
+        }
+
+        // 5b. Morph weight tracks (`DeformPercent` -> `.Weights`) per node
+        for ni in 0u64..node_morph_chans.len() {
+            let chans = node_morph_chans[ni].view_of()
+            if chans.is_empty() { continue }
+            let n_targets = scene.nodes[ni].morph_weights.len()
+            if n_targets == 0u64 { continue }
+            // Map each BlendShapeChannel to its DeformPercent AnimationCurve (if animated in this stack)
+            let ch_curves = Vec.filled<Option<u64>>(chans.len(), .None)
+            let any_anim = false
+            let ts = Vec.new<f64>()
+            for ci in 0u64..chans.len() {
+                let bc_id = bchans[chans[ci]].id
+                for cni_i in 0u64..st_cnodes.len() {
+                    let cn = cnodes[st_cnodes[cni_i]]
+                    let linked = false
+                    for cj in 0u64..conns.len() {
+                        if conns[cj].kind == "OP" && conns[cj].child == cn.id && conns[cj].parent == bc_id && conns[cj].prop == "DeformPercent" {
+                            linked = true; break
+                        }
+                    }
+                    if linked {
+                        for ck in 0u64..conns.len() {
+                            if conns[ck].kind == "OP" && conns[ck].parent == cn.id {
+                                if find_curve_idx(conns[ck].child) is .Some(cvi) {
+                                    ch_curves[ci] = .Some(cvi)
+                                    any_anim = true
+                                    for k in 0u64..curves[cvi].times.len() { ts.push(curves[cvi].times[k]) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !any_anim || ts.is_empty() { continue }
+            for a in 0u64..ts.len() {
+                for b in (a + 1u64)..ts.len() {
+                    if ts[b] < ts[a] { let tmp = ts[a]; ts[a] = ts[b]; ts[b] = tmp }
+                }
+            }
+            let uniq = Vec.new<f64>()
+            for k in 0u64..ts.len() {
+                if uniq.is_empty() || std.f64.abs(ts[k] - uniq[uniq.len() - 1u64]) > 1.0e-6f64 {
+                    uniq.push(ts[k])
+                }
+            }
+            // Emit packed 4-wide `.Weights { first_target }` channels matching `gltf.blood` & `world.Rig`
+            let groups = (n_targets + 3u64) / 4u64
+            for g_i in 0u64..groups {
+                let base_t = g_i * 4u64
+                let first_key = clip.keys.len().to_u32()
+                for ki in 0u64..uniq.len() {
+                    let t_abs = uniq[ki]
+                    let t_rel = t_abs - st.start_t
+                    if t_rel < 0.0f64 { t_rel = 0.0f64 }
+                    if t_rel.to_f32() > clip.duration { clip.duration = t_rel.to_f32() }
+                    let row = Vec.filled<f32>(n_targets, 0.0f32)
+                    let off: u64 = 0u64
+                    for ci in 0u64..chans.len() {
+                        let bc = bchans[chans[ci]]
+                        let w_pct = match ch_curves[ci] {
+                            .Some(cvi) => fbx_eval_curve(curves[cvi], t_abs)
+                            .None => bc.deform_percent
+                        }
+                        let n_sh = if bc.full_weights.is_empty() { 1u64 } else { bc.full_weights.len() }
+                        let keys = Vec.with_capacity<f64>(n_sh)
+                        for s_i in 0u64..n_sh {
+                            let fw = if s_i < bc.full_weights.len() { bc.full_weights[s_i] / 100.0f64 } else { 1.0f64 }
+                            keys.push(fw)
+                        }
+                        if off + n_sh <= n_targets {
+                            fbx_morph_effective(keys.view_of(), w_pct / 100.0f64, mut row.items.slice_mut(off, off + n_sh))
+                        }
+                        off += n_sh
+                    }
+                    let v4: [f32; 4] = [0.0f32; 4]
+                    for lane in 0u64..4u64 {
+                        if base_t + lane < n_targets { v4[lane] = row[base_t + lane] }
+                    }
+                    clip.keys.push(AnimKey { time: t_rel.to_f32(), value: v4 })
+                }
+                clip.channels.push(AnimChannel {
+                    node: ni.to_u32()
+                    path: .Weights { first_target: base_t.to_u16() }
+                    curve: .Linear
+                    first_key
+                    key_count: uniq.len().to_u32()
+                })
+            }
+        }
+
+        if !clip.channels.is_empty() {
+            scene.animations.push(move clip)
+        }
+    }
+}

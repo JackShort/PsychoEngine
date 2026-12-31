@@ -1,0 +1,635 @@
+/// Collision shapes and the mass of convex and compound bodies.
+namespace pe_pcg
+
+// ============================================================================
+// Physics Shapes, Convex & Compound Solid Properties
+// ============================================================================
+
+@derive(Eq)
+pub enum Shape {
+    Box { half_extents: [f32; 3] }
+    Sphere { radius: f32 }
+    Capsule { radius: f32, half_height: f32 }
+    Cylinder { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    Cone { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    Convex { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+    Compound { parts: Vec<Shape> }
+    Mesh { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+}
+
+pub fn clone_vec3_list(xs: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+pub fn clone_tri16_list(xs: [[u16; 3]]) -> Vec<[u16; 3]> {
+    let out = Vec.with_capacity<[u16; 3]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+pub fn Shape.clone_shape(s: Shape) -> Shape {
+    match s {
+        .Box { half_extents } => .Box { half_extents }
+        .Sphere { radius } => .Sphere { radius }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder { radius, half_height, center, axis }
+        .Cone { radius, half_height, center, axis } => .Cone { radius, half_height, center, axis }
+        .Convex { vertices, triangles } => .Convex {
+            vertices: clone_vec3_list(vertices.view_of())
+            triangles: clone_tri16_list(triangles.view_of())
+        }
+        .Compound { parts } => {
+            let out = Vec.with_capacity<Shape>(parts.len())
+            for i in 0u64..parts.len() { out.push(parts[i].clone_shape()) }
+            .Compound { parts: move out }
+        }
+        .Mesh { vertices, triangles } => .Mesh {
+            vertices: clone_vec3_list(vertices.view_of())
+            triangles: clone_tri16_list(triangles.view_of())
+        }
+    }
+}
+
+pub struct IndexedPart {
+    pub vertices: Vec<[f32; 3]>
+    pub triangles: Vec<[u16; 3]>
+}
+
+pub fn Shape.indexed_parts(s: Shape) -> Vec<IndexedPart> {
+    let out = Vec.new<IndexedPart>()
+    match s {
+        .Convex { vertices, triangles } | .Mesh { vertices, triangles } => {
+            out.push(IndexedPart {
+                vertices: clone_vec3_list(vertices.view_of())
+                triangles: clone_tri16_list(triangles.view_of())
+            })
+        }
+        .Compound { parts } => {
+            for i in 0u64..parts.len() {
+                let sub = parts[i].indexed_parts()
+                for j in 0u64..sub.len() {
+                    out.push(IndexedPart {
+                        vertices: clone_vec3_list(sub[j].vertices.view_of())
+                        triangles: clone_tri16_list(sub[j].triangles.view_of())
+                    })
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn Shape.indexed_counts(s: Shape) -> (u64, u64) {
+    let parts = s.indexed_parts()
+    let nv: u64 = 0u64
+    let nt: u64 = 0u64
+    for i in 0u64..parts.len() {
+        nv += parts[i].vertices.len()
+        nt += parts[i].triangles.len()
+    }
+    (nv, nt)
+}
+
+@deterministic
+pub fn Shape.revolved_distance(s: Shape, p: [f64; 3]) -> Option<f64> {
+    match s {
+        .Cylinder { radius, half_height, center, axis } => {
+            let ax = dvec3_try_normalize(vector(axis)) ?? pe_math.DVec3.unit_y()
+            let rel = pe_math.DVec3.from_array(p).sub(vector(center))
+            let h = rel.dot(ax)
+            let rho = rel.sub(ax.scale(h)).length()
+            let dx = rho - radius.to_f64()
+            let dy = std.f64.abs(h) - half_height.to_f64()
+            let out_d = f64_hypot(pe_math.f64_max(dx, 0.0), pe_math.f64_max(dy, 0.0))
+            let in_d = pe_math.f64_min(pe_math.f64_max(dx, dy), 0.0)
+            .Some(out_d + in_d)
+        }
+        .Cone { radius, half_height, center, axis } => {
+            let ax = dvec3_try_normalize(vector(axis)) ?? pe_math.DVec3.unit_y()
+            let rel = pe_math.DVec3.from_array(p).sub(vector(center))
+            let h = rel.dot(ax)
+            let rho = rel.sub(ax.scale(h)).length()
+            let hh = half_height.to_f64()
+            let r = radius.to_f64()
+            let frac = (hh - h) / (2.0 * hh)
+            let slant_r = r * pe_math.f64_clamp(frac, 0.0, 1.0)
+            let dy = std.f64.abs(h) - hh
+            let dx = rho - slant_r
+            if dy <= 0.0 && dx <= 0.0 {
+                .Some(pe_math.f64_max(dy, dx * (2.0 * hh / f64_hypot(2.0 * hh, r))))
+            } else {
+                .Some(f64_hypot(pe_math.f64_max(dx, 0.0), pe_math.f64_max(dy, 0.0)))
+            }
+        }
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MassFrame {
+    pub pivot: [f64; 3]
+    pub inertia_diag: [f64; 3]
+    pub inertia_off: [f64; 3]
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConvexProperties {
+    pub volume: f64
+    pub mass: f64
+    pub centroid: [f64; 3]
+    pub at_pivot: MassFrame
+    pub at_centroid: MassFrame
+}
+
+@derive(Copy, Eq, Show)
+pub struct PartProperties {
+    pub index: u64
+    pub volume: f64
+    pub mass_share: f64
+    pub centroid: [f64; 3]
+}
+
+@derive(Eq)
+pub struct CompoundProperties {
+    pub aggregate: ConvexProperties
+    pub parts: Vec<PartProperties>
+    pub vertices: u64
+    pub triangles: u64
+}
+
+/// Computes exact closed polyhedral volume, centroid, and inertia tensor via exact
+/// tetrahedral canonical integrals (matching `crates/world/src/physics/convex/inertia.rs`).
+@deterministic
+priv fn convex_tet_integrals(
+    vertices: [[f32; 3]],
+    triangles: [[u16; 3]],
+    mass: f64,
+    pivot: [f64; 3],
+) -> ConvexProperties fails { PcgError } {
+    let nv = vertices.len()
+    if nv < 4u64 || nv > 256u64 || triangles.len() < 4u64 || triangles.len() > 508u64 {
+        fail pcg_err("Convex requires 4–256 finite local vertices (±10000 m) and 4–508 triangles")
+    }
+    let pts = Vec.with_capacity<pe_math.DVec3>(nv)
+    let mean = pe_math.DVec3.zero()
+    for i in 0u64..nv {
+        let p = vertices[i]
+        if !std.f32.is_finite(p[0u64]) || std.f32.abs(p[0u64]) > 10_000.0f32
+            || !std.f32.is_finite(p[1u64]) || std.f32.abs(p[1u64]) > 10_000.0f32
+            || !std.f32.is_finite(p[2u64]) || std.f32.abs(p[2u64]) > 10_000.0f32
+        {
+            fail pcg_err("Convex vertex out of bounds")
+        }
+        let v = vector([canonical_f32(p[0u64]), canonical_f32(p[1u64]), canonical_f32(p[2u64])])
+        for j in 0u64..pts.len() {
+            if dvec3_dist_sq(pts[j], v) <= 1.0e-18 {
+                fail pcg_err("Convex vertex $i is duplicated")
+            }
+        }
+        mean = mean.add(v)
+        pts.push(v)
+    }
+    mean = mean.scale(1.0 / nv.to_f64())
+    let radius = 0.0
+    for i in 0u64..nv {
+        let d = dvec3_dist(pts[i], mean)
+        if d > radius { radius = d }
+    }
+    let tol = pe_math.f64_max(radius * 7.0e-7, 1.0e-10)
+    if triangles.len() != 2u64 * nv - 4u64 {
+        fail pcg_err("Convex must be a closed triangulated surface with two faces per edge")
+    }
+
+    // Verify outward winding, convexity, and accumulate exact volume / first / second moments
+    let vol6 = 0.0
+    let c_sum = pe_math.DVec3.zero()
+    let xx = 0.0; let yy = 0.0; let zz = 0.0
+    let xy = 0.0; let xz = 0.0; let yz = 0.0
+
+    for fi in 0u64..triangles.len() {
+        let tri = triangles[fi]
+        let i0 = tri[0u64].to_u64()
+        let i1 = tri[1u64].to_u64()
+        let i2 = tri[2u64].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { fail pcg_err("Convex triangle index outside vertices") }
+        let a = pts[i0]; let b = pts[i1]; let c = pts[i2]
+        let area = b.sub(a).cross(c.sub(a))
+        if area.length_squared() < 1.0e-24 { fail pcg_err("Convex triangle $fi is degenerate") }
+        let n = area.normalize()
+        if a.sub(mean).dot(n) <= tol * 0.05 {
+            fail pcg_err("Convex triangle $fi must wind outward around a solid interior")
+        }
+        for vi in 0u64..nv {
+            if pts[vi].sub(a).dot(n) > tol {
+                fail pcg_err("Convex triangle $fi has vertices outside its supporting plane")
+            }
+        }
+        let ra = a.sub(mean); let rb = b.sub(mean); let rc = c.sub(mean)
+        let det = ra.dot(rb.cross(rc))
+        vol6 += det
+        c_sum = c_sum.add(ra.add(rb).add(rc).scale(det * 0.25))
+        xx += det * (ra.x * ra.x + rb.x * rb.x + rc.x * rc.x + ra.x * rb.x + ra.x * rc.x + rb.x * rc.x) / 60.0
+        yy += det * (ra.y * ra.y + rb.y * rb.y + rc.y * rc.y + ra.y * rb.y + ra.y * rc.y + rb.y * rc.y) / 60.0
+        zz += det * (ra.z * ra.z + rb.z * rb.z + rc.z * rc.z + ra.z * rb.z + ra.z * rc.z + rb.z * rc.z) / 60.0
+        xy += det * (2.0 * (ra.x * ra.y + rb.x * rb.y + rc.x * rc.y) + ra.x * rb.y + rb.x * ra.y + ra.x * rc.y + rc.x * ra.y + rb.x * rc.y + rc.x * rb.y) / 120.0
+        xz += det * (2.0 * (ra.x * ra.z + rb.x * rb.z + rc.x * rc.z) + ra.x * rb.z + rb.x * ra.z + ra.x * rc.z + rc.x * ra.z + rb.x * rc.z + rc.x * rb.z) / 120.0
+        yz += det * (2.0 * (ra.y * ra.z + rb.y * rb.z + rc.y * rc.z) + ra.y * rb.z + rb.y * ra.z + ra.y * rc.z + rc.y * ra.z + rb.y * rc.z + rc.y * rb.z) / 120.0
+    }
+    let volume = vol6 / 6.0
+    if volume <= 0.0 || !std.f64.is_finite(volume) {
+        fail pcg_err("Convex volume must be strictly positive")
+    }
+    let rel_c = c_sum.scale(1.0 / vol6)
+    let centroid = mean.add(rel_c)
+    let rho = mass / volume
+    // Second moments around centroid via parallel axis shift from `mean`
+    let cxx = rho * (xx - volume * rel_c.x * rel_c.x)
+    let cyy = rho * (yy - volume * rel_c.y * rel_c.y)
+    let czz = rho * (zz - volume * rel_c.z * rel_c.z)
+    let cxy = rho * (xy - volume * rel_c.x * rel_c.y)
+    let cxz = rho * (xz - volume * rel_c.x * rel_c.z)
+    let cyz = rho * (yz - volume * rel_c.y * rel_c.z)
+    let ic = MassFrame {
+        pivot: centroid.to_array()
+        inertia_diag: [cyy + czz, cxx + czz, cxx + cyy]
+        inertia_off: [-cxy, -cxz, -cyz]
+    }
+    let dp = centroid.sub(pe_math.DVec3.from_array(pivot))
+    let dp2 = dp.dot(dp)
+    let ip = MassFrame {
+        pivot
+        inertia_diag: [
+            ic.inertia_diag[0u64] + mass * (dp2 - dp.x * dp.x),
+            ic.inertia_diag[1u64] + mass * (dp2 - dp.y * dp.y),
+            ic.inertia_diag[2u64] + mass * (dp2 - dp.z * dp.z),
+        ]
+        inertia_off: [
+            ic.inertia_off[0u64] - mass * dp.x * dp.y,
+            ic.inertia_off[1u64] - mass * dp.x * dp.z,
+            ic.inertia_off[2u64] - mass * dp.y * dp.z,
+        ]
+    }
+    ConvexProperties { volume, mass, centroid: centroid.to_array(), at_pivot: ip, at_centroid: ic }
+}
+
+@deterministic
+pub fn Shape.convex_properties(s: Shape, mass: f32, pivot: [f32; 3]) -> ConvexProperties fails { PcgError } {
+    let m = mass.to_f64()
+    if !std.f64.is_finite(m) || m <= 0.0 || m > 1.0e9 { fail pcg_err("Expected finite positive mass") }
+    let piv = [pivot[0u64].to_f64(), pivot[1u64].to_f64(), pivot[2u64].to_f64()]
+    match s {
+        .Convex { vertices, triangles } => convex_tet_integrals(vertices.view_of(), triangles.view_of(), m, piv)?
+        .Cylinder { radius, half_height, center, .. } => {
+            let r = radius.to_f64(); let h = 2.0 * half_height.to_f64()
+            if r <= 0.0 || h <= 0.0 { fail pcg_err("Invalid cylinder dimensions") }
+            let volume = pe_math.PI_F64 * r * r * h
+            let i_ax = 0.5 * m * r * r
+            let i_tr = m * (3.0 * r * r + h * h) / 12.0
+            let c = vector(center)
+            let ic = MassFrame { pivot: c.to_array(), inertia_diag: [i_tr, i_ax, i_tr], inertia_off: [0.0, 0.0, 0.0] }
+            let dp = c.sub(pe_math.DVec3.from_array(piv))
+            let dp2 = dp.dot(dp)
+            let ip = MassFrame {
+                pivot: piv
+                inertia_diag: [i_tr + m * (dp2 - dp.x * dp.x), i_ax + m * (dp2 - dp.y * dp.y), i_tr + m * (dp2 - dp.z * dp.z)]
+                inertia_off: [-m * dp.x * dp.y, -m * dp.x * dp.z, -m * dp.y * dp.z]
+            }
+            ConvexProperties { volume, mass: m, centroid: c.to_array(), at_pivot: ip, at_centroid: ic }
+        }
+        .Cone { radius, half_height, center, .. } => {
+            let r = radius.to_f64(); let h = 2.0 * half_height.to_f64()
+            if r <= 0.0 || h <= 0.0 { fail pcg_err("Invalid cone dimensions") }
+            let volume = pe_math.PI_F64 * r * r * h / 3.0
+            let i_ax = 0.3 * m * r * r
+            let i_tr = m * (0.15 * r * r + 0.0375 * h * h)
+            let c = vector(center)
+            let ic = MassFrame { pivot: c.to_array(), inertia_diag: [i_tr, i_ax, i_tr], inertia_off: [0.0, 0.0, 0.0] }
+            let dp = c.sub(pe_math.DVec3.from_array(piv))
+            let dp2 = dp.dot(dp)
+            let ip = MassFrame {
+                pivot: piv
+                inertia_diag: [i_tr + m * (dp2 - dp.x * dp.x), i_ax + m * (dp2 - dp.y * dp.y), i_tr + m * (dp2 - dp.z * dp.z)]
+                inertia_off: [-m * dp.x * dp.y, -m * dp.x * dp.z, -m * dp.y * dp.z]
+            }
+            ConvexProperties { volume, mass: m, centroid: c.to_array(), at_pivot: ip, at_centroid: ic }
+        }
+        _ => fail pcg_err("Expected convex, cylinder, or cone shape")
+    }
+}
+
+@deterministic
+pub fn Shape.compound_properties(s: Shape, mass: f32, pivot: [f32; 3]) -> CompoundProperties fails { PcgError } {
+    let m = mass.to_f64()
+    if !std.f64.is_finite(m) || m <= 0.0 || m > 1.0e9 { fail pcg_err("Expected finite positive mass") }
+    let piv = [pivot[0u64].to_f64(), pivot[1u64].to_f64(), pivot[2u64].to_f64()]
+    match s {
+        .Compound { parts } => {
+            if parts.is_empty() || parts.len() > 256u64 {
+                fail pcg_err("Compound requires 1–256 convex, cylinder or cone parts")
+            }
+            let props = Vec.with_capacity<ConvexProperties>(parts.len())
+            let total_vol = 0.0
+            let nv: u64 = 0u64
+            let nt: u64 = 0u64
+            for i in 0u64..parts.len() {
+                let p = parts[i].convex_properties(1.0f32, [0.0f32, 0.0f32, 0.0f32])?
+                total_vol += p.volume
+                let (cv, ct) = parts[i].indexed_counts()
+                nv += cv
+                nt += ct
+                props.push(p)
+            }
+            let agg_c = pe_math.DVec3.zero()
+            let part_rows = Vec.with_capacity<PartProperties>(parts.len())
+            for i in 0u64..parts.len() {
+                let share = props[i].volume / total_vol
+                let c = pe_math.DVec3.from_array(props[i].centroid)
+                agg_c = agg_c.add(c.scale(share))
+                part_rows.push(PartProperties { index: i, volume: props[i].volume, mass_share: share, centroid: props[i].centroid })
+            }
+            // Combine inertia tensors via parallel-axis theorem at `agg_c` and `pivot`
+            let id_c: [f64; 3] = [0.0; 3]
+            let io_c: [f64; 3] = [0.0; 3]
+            for i in 0u64..parts.len() {
+                let pm = m * (props[i].volume / total_vol)
+                let pp = parts[i].convex_properties(pm.to_f32(), xyz(agg_c))?
+                for k in 0u64..3u64 {
+                    id_c[k] += pp.at_pivot.inertia_diag[k]
+                    io_c[k] += pp.at_pivot.inertia_off[k]
+                }
+            }
+            let dp = agg_c.sub(pe_math.DVec3.from_array(piv))
+            let dp2 = dp.dot(dp)
+            let ic = MassFrame { pivot: agg_c.to_array(), inertia_diag: id_c, inertia_off: io_c }
+            let ip = MassFrame {
+                pivot: piv
+                inertia_diag: [
+                    id_c[0u64] + m * (dp2 - dp.x * dp.x),
+                    id_c[1u64] + m * (dp2 - dp.y * dp.y),
+                    id_c[2u64] + m * (dp2 - dp.z * dp.z),
+                ]
+                inertia_off: [
+                    io_c[0u64] - m * dp.x * dp.y,
+                    io_c[1u64] - m * dp.x * dp.z,
+                    io_c[2u64] - m * dp.y * dp.z,
+                ]
+            }
+            CompoundProperties {
+                aggregate: ConvexProperties { volume: total_vol, mass: m, centroid: agg_c.to_array(), at_pivot: ip, at_centroid: ic }
+                parts: move part_rows
+                vertices: nv
+                triangles: nt
+            }
+        }
+        _ => fail pcg_err("Expected compound shape")
+    }
+}
+
+pub fn Shape.validate(s: Shape) fails { PcgError } {
+    match s {
+        .Box { half_extents } => {
+            for k in 0u64..3u64 {
+                if !std.f32.is_finite(half_extents[k]) || half_extents[k] < 0.001f32 || half_extents[k] > 10_000.0f32 {
+                    fail pcg_err("Box halfExtents must be in [0.001, 10000] m")
+                }
+            }
+        }
+        .Sphere { radius } => {
+            if !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 10_000.0f32 {
+                fail pcg_err("Sphere radius must be in [0.001, 10000] m")
+            }
+        }
+        .Capsule { radius, half_height } => {
+            if !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 10_000.0f32
+                || !std.f32.is_finite(half_height) || half_height < 0.0f32 || half_height > 10_000.0f32
+            {
+                fail pcg_err("Invalid capsule dimensions")
+            }
+        }
+        .Cylinder { radius, half_height, .. } | .Cone { radius, half_height, .. } => {
+            if !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 10_000.0f32
+                || !std.f32.is_finite(half_height) || half_height < 0.001f32 || half_height > 10_000.0f32
+            {
+                fail pcg_err("Invalid cylinder/cone dimensions")
+            }
+        }
+        .Convex { .. } => {
+            let _ = s.convex_properties(1.0f32, [0.0f32, 0.0f32, 0.0f32])?
+        }
+        .Compound { .. } => {
+            let _ = s.compound_properties(1.0f32, [0.0f32, 0.0f32, 0.0f32])?
+        }
+        .Mesh { vertices, triangles } => {
+            if vertices.len() < 3u64 || vertices.len() > MAX_MESH_VERTICES
+                || triangles.is_empty() || triangles.len() > MAX_MESH_TRIANGLES
+            {
+                fail pcg_err("Mesh collider exceeds vertex/triangle limits")
+            }
+            for i in 0u64..triangles.len() {
+                let tri = triangles[i]
+                if tri[0u64].to_u64() >= vertices.len()
+                    || tri[1u64].to_u64() >= vertices.len()
+                    || tri[2u64].to_u64() >= vertices.len()
+                {
+                    fail pcg_err("Mesh collider triangle index out of bounds")
+                }
+            }
+        }
+    }
+}
+
+pub fn Shape.to_json(s: Shape) -> std.json.Value {
+    let o = JObj.new()
+    match s {
+        .Box { half_extents } => {
+            o.put("type", jstr("box"))
+            o.put("halfExtents", jvec3(half_extents))
+        }
+        .Sphere { radius } => {
+            o.put("type", jstr("sphere"))
+            o.put("radius", jf32(radius))
+        }
+        .Capsule { radius, half_height } => {
+            o.put("type", jstr("capsule"))
+            o.put("radius", jf32(radius))
+            o.put("halfHeight", jf32(half_height))
+        }
+        .Cylinder { radius, half_height, center, axis } => {
+            o.put("type", jstr("cylinder"))
+            o.put("radius", jf32(radius))
+            o.put("halfHeight", jf32(half_height))
+            o.put("center", jvec3(center))
+            o.put("axis", jvec3(axis))
+        }
+        .Cone { radius, half_height, center, axis } => {
+            o.put("type", jstr("cone"))
+            o.put("radius", jf32(radius))
+            o.put("halfHeight", jf32(half_height))
+            o.put("center", jvec3(center))
+            o.put("axis", jvec3(axis))
+        }
+        .Convex { vertices, triangles } => {
+            o.put("type", jstr("convex"))
+            let vs = Vec.with_capacity<std.json.Value>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(jvec3(vertices[i])) }
+            let ts = Vec.with_capacity<std.json.Value>(triangles.len())
+            for i in 0u64..triangles.len() {
+                let t = Vec.with_capacity<std.json.Value>(3u64)
+                t.push(ju32(triangles[i][0u64].to_u32()))
+                t.push(ju32(triangles[i][1u64].to_u32()))
+                t.push(ju32(triangles[i][2u64].to_u32()))
+                ts.push(jlist(move t))
+            }
+            o.put("vertices", jlist(move vs))
+            o.put("triangles", jlist(move ts))
+        }
+        .Compound { parts } => {
+            o.put("type", jstr("compound"))
+            let ps = Vec.with_capacity<std.json.Value>(parts.len())
+            for i in 0u64..parts.len() { ps.push(parts[i].to_json()) }
+            o.put("parts", jlist(move ps))
+        }
+        .Mesh { vertices, triangles } => {
+            o.put("type", jstr("mesh"))
+            let vs = Vec.with_capacity<std.json.Value>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(jvec3(vertices[i])) }
+            let ts = Vec.with_capacity<std.json.Value>(triangles.len())
+            for i in 0u64..triangles.len() {
+                let t = Vec.with_capacity<std.json.Value>(3u64)
+                t.push(ju32(triangles[i][0u64].to_u32()))
+                t.push(ju32(triangles[i][1u64].to_u32()))
+                t.push(ju32(triangles[i][2u64].to_u32()))
+                ts.push(jlist(move t))
+            }
+            o.put("vertices", jlist(move vs))
+            o.put("triangles", jlist(move ts))
+        }
+    }
+    o.build()
+}
+
+priv fn parse_indexed_verts_tris(v: std.json.Value) -> (Vec<[f32; 3]>, Vec<[u16; 3]>) fails { PcgError } {
+    let .Some(vv) = jget(v, "vertices") else { fail pcg_err("Expected vertices array") }
+    let .Some(tv) = jget(v, "triangles") else { fail pcg_err("Expected triangles array") }
+    let verts = Vec.new<[f32; 3]>()
+    match vv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(p) = j_as_vec3_f32(items[i]) else { fail pcg_err("Invalid vertex") }
+                verts.push(p)
+            }
+        }
+        _ => fail pcg_err("vertices must be array")
+    }
+    let tris = Vec.new<[u16; 3]>()
+    match tv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: ti } => {
+                        if ti.len() != 3u64 { fail pcg_err("Triangle must have 3 indices") }
+                        let .Some(a) = j_as_u64(ti[0u64]) else { fail pcg_err("Invalid triangle index") }
+                        let .Some(b) = j_as_u64(ti[1u64]) else { fail pcg_err("Invalid triangle index") }
+                        let .Some(c) = j_as_u64(ti[2u64]) else { fail pcg_err("Invalid triangle index") }
+                        tris.push([a.to_u16(), b.to_u16(), c.to_u16()])
+                    }
+                    _ => fail pcg_err("Triangle must be [i, j, k]")
+                }
+            }
+        }
+        _ => fail pcg_err("triangles must be array")
+    }
+    (move verts, move tris)
+}
+
+pub fn Shape.from_json(v: std.json.Value) -> Shape fails { PcgError } {
+    let .Some(ty) = jget_str(v, "type") else { fail pcg_err("Shape requires type") }
+    if ty == "box" {
+        let .Some(hv) = jget(v, "halfExtents") else { fail pcg_err("Box requires halfExtents") }
+        let .Some(h) = j_as_vec3_f32(hv) else { fail pcg_err("Invalid halfExtents") }
+        return .Box { half_extents: h }
+    }
+    if ty == "sphere" {
+        let .Some(r) = jget_f32(v, "radius") else { fail pcg_err("Sphere requires radius") }
+        return .Sphere { radius: r }
+    }
+    if ty == "capsule" {
+        let .Some(r) = jget_f32(v, "radius") else { fail pcg_err("Capsule requires radius") }
+        let hh = jget_f32(v, "halfHeight") ?? 0.5f32
+        return .Capsule { radius: r, half_height: hh }
+    }
+    if ty == "cylinder" || ty == "cone" {
+        let .Some(r) = jget_f32(v, "radius") else { fail pcg_err("$ty requires radius") }
+        let .Some(hh) = jget_f32(v, "halfHeight") else { fail pcg_err("$ty requires halfHeight") }
+        let center = match jget(v, "center") { .Some(cv) => j_as_vec3_f32(cv) ?? [0.0f32, 0.0f32, 0.0f32], .None => [0.0f32, 0.0f32, 0.0f32] }
+        let axis = match jget(v, "axis") { .Some(av) => j_as_vec3_f32(av) ?? Y_UP_F32, .None => Y_UP_F32 }
+        if ty == "cylinder" { return .Cylinder { radius: r, half_height: hh, center, axis } }
+        return .Cone { radius: r, half_height: hh, center, axis }
+    }
+    if ty == "convex" {
+        let (verts, tris) = parse_indexed_verts_tris(v)?
+        return .Convex { vertices: move verts, triangles: move tris }
+    }
+    if ty == "mesh" {
+        let (verts, tris) = parse_indexed_verts_tris(v)?
+        return .Mesh { vertices: move verts, triangles: move tris }
+    }
+    if ty == "compound" {
+        let .Some(pv) = jget(v, "parts") else { fail pcg_err("Compound requires parts") }
+        let parts = Vec.new<Shape>()
+        match pv {
+            .List { items } => {
+                for i in 0u64..items.len() { parts.push(Shape.from_json(items[i])?) }
+            }
+            _ => fail pcg_err("Compound.parts must be an array")
+        }
+        return .Compound { parts: move parts }
+    }
+    fail pcg_err("Unknown shape type $ty")
+}
+
+pub fn ConvexProperties.to_json(cp: ConvexProperties) -> std.json.Value {
+    let o = JObj.new()
+    o.put("volume", jf64(cp.volume))
+    o.put("mass", jf64(cp.mass))
+    let c = Vec.with_capacity<std.json.Value>(3u64)
+    for k in 0u64..3u64 { c.push(jf64(cp.centroid[k])) }
+    o.put("centroid", jlist(move c))
+    let ap = JObj.new()
+    let ad = Vec.with_capacity<std.json.Value>(3u64)
+    let ao = Vec.with_capacity<std.json.Value>(3u64)
+    for k in 0u64..3u64 { ad.push(jf64(cp.at_pivot.inertia_diag[k])); ao.push(jf64(cp.at_pivot.inertia_off[k])) }
+    ap.put("diagonal", jlist(move ad)); ap.put("offDiagonal", jlist(move ao))
+    o.put("atPivot", ap.build())
+    let ac = JObj.new()
+    let cd = Vec.with_capacity<std.json.Value>(3u64)
+    let co = Vec.with_capacity<std.json.Value>(3u64)
+    for k in 0u64..3u64 { cd.push(jf64(cp.at_centroid.inertia_diag[k])); co.push(jf64(cp.at_centroid.inertia_off[k])) }
+    ac.put("diagonal", jlist(move cd)); ac.put("offDiagonal", jlist(move co))
+    o.put("atCentroid", ac.build())
+    o.build()
+}
+
+pub fn CompoundProperties.to_json(cp: CompoundProperties) -> std.json.Value {
+    let o = JObj.new()
+    o.put("aggregate", cp.aggregate.to_json())
+    let ps = Vec.with_capacity<std.json.Value>(cp.parts.len())
+    for i in 0u64..cp.parts.len() {
+        let p = cp.parts[i]
+        let po = JObj.new()
+        po.put("index", ju64(p.index))
+        po.put("volume", jf64(p.volume))
+        po.put("massShare", jf64(p.mass_share))
+        let pc = Vec.with_capacity<std.json.Value>(3u64)
+        for k in 0u64..3u64 { pc.push(jf64(p.centroid[k])) }
+        po.put("centroid", jlist(move pc))
+        ps.push(po.build())
+    }
+    o.put("parts", jlist(move ps))
+    o.put("vertices", ju64(cp.vertices))
+    o.put("triangles", ju64(cp.triangles))
+    o.build()
+}

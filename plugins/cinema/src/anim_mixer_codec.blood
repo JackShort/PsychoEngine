@@ -1,0 +1,289 @@
+/// Writes and reads the snapshot of the animation mixer.
+namespace pe_cinema
+
+// ============================================================================
+// 5. Complete Lossless Binary Snapshot / Restore Codec (PECN / W15C Rollback)
+// ============================================================================
+
+priv fn amix_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn amix_put_raw_f64(mut out: Vec<u8>, v: f64) {
+    amix_push_u64_le(mut out, std.f64.to_bits(v))
+}
+
+priv fn amix_put_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    amix_put_u32(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv fn amix_put_bone(mut out: Vec<u8>, b: AnimBoneTransform) {
+    amix_put_raw_f64(mut out, b.translation.x)
+    amix_put_raw_f64(mut out, b.translation.y)
+    amix_put_raw_f64(mut out, b.translation.z)
+    amix_put_raw_f64(mut out, b.rotation.x)
+    amix_put_raw_f64(mut out, b.rotation.y)
+    amix_put_raw_f64(mut out, b.rotation.z)
+    amix_put_raw_f64(mut out, b.rotation.w)
+    amix_put_raw_f64(mut out, b.scale.x)
+    amix_put_raw_f64(mut out, b.scale.y)
+    amix_put_raw_f64(mut out, b.scale.z)
+}
+
+priv fn amix_get_u8(bs: [u8], mut off: u64) -> u8 fails { CinemaError } {
+    if off >= bs.len() { fail cin_err("W15C anim mixer truncated u8") }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+priv fn amix_get_u32(bs: [u8], mut off: u64) -> u32 fails { CinemaError } {
+    if off + 4u64 > bs.len() { fail cin_err("W15C anim mixer truncated u32") }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn amix_get_u64(bs: [u8], mut off: u64) -> u64 fails { CinemaError } {
+    let lo = amix_get_u32(bs, mut off)?.to_u64()
+    let hi = amix_get_u32(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn amix_get_f64(bs: [u8], mut off: u64) -> f64 fails { CinemaError } {
+    std.f64.from_bits(amix_get_u64(bs, mut off)?)
+}
+
+priv fn amix_get_str(bs: [u8], mut off: u64) -> str fails { CinemaError } {
+    let len = amix_get_u32(bs, mut off)?.to_u64()
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    if len > 1_048_576u64 || len > rem { fail cin_err("W15C anim mixer truncated str") }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+priv fn amix_checked_count(bs: [u8], mut off: u64, min_item_bytes: u64, max_count: u64, label: str) -> u64 fails { CinemaError } {
+    let count = amix_get_u32(bs, mut off)?.to_u64()
+    if count > max_count {
+        fail cin_err("W15C anim mixer count exceeds cap: ${label}")
+    }
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    let min_b = if min_item_bytes > 0u64 { min_item_bytes } else { 1u64 }
+    if count > rem / min_b {
+        fail cin_err("W15C anim mixer count exceeds remaining bytes: ${label}")
+    }
+    count
+}
+
+priv fn amix_get_bone(bs: [u8], mut off: u64) -> AnimBoneTransform fails { CinemaError } {
+    let tx = amix_get_f64(bs, mut off)?; let ty = amix_get_f64(bs, mut off)?; let tz = amix_get_f64(bs, mut off)?
+    let rx = amix_get_f64(bs, mut off)?; let ry = amix_get_f64(bs, mut off)?; let rz = amix_get_f64(bs, mut off)?; let rw = amix_get_f64(bs, mut off)?
+    let sx = amix_get_f64(bs, mut off)?; let sy = amix_get_f64(bs, mut off)?; let sz = amix_get_f64(bs, mut off)?
+    AnimBoneTransform {
+        translation: pe_math.DVec3 { x: tx, y: ty, z: tz }
+        rotation: pe_math.DQuat { x: rx, y: ry, z: rz, w: rw }
+        scale: pe_math.DVec3 { x: sx, y: sy, z: sz }
+    }
+}
+
+priv fn amix_ease_tag(c: AnimEaseCurve) -> u8 {
+    match c {
+        .Linear => 0u8
+        .SmoothStep => 1u8
+        .CubicInOut => 2u8
+        .Sinusoidal => 3u8
+    }
+}
+
+priv fn amix_ease_from_tag(t: u8) -> AnimEaseCurve fails { CinemaError } {
+    match t {
+        0u8 => .Linear
+        1u8 => .SmoothStep
+        2u8 => .CubicInOut
+        3u8 => .Sinusoidal
+        _ => fail cin_err("W15C invalid AnimEaseCurve tag")
+    }
+}
+
+/// Serializes the full `AnimMixerEvaluator` losslessly (`bind_pose`, `clips`, `tracks`).
+@deterministic
+pub fn AnimMixerEvaluator.encode_snapshot(e: AnimMixerEvaluator, mut out: Vec<u8>) {
+    amix_push_u64_le(mut out, e.bone_count)
+    amix_push_u64_le(mut out, e.root_bone_index)
+    out.push(if e.zero_extracted_root_in_pose { 1u8 } else { 0u8 })
+    // `bind_pose`
+    amix_put_u32(mut out, e.bind_pose.len().to_u32())
+    for i in 0u64..e.bind_pose.len() { amix_put_bone(mut out, e.bind_pose[i]) }
+    // `clips`
+    let cn = e.clips.len()
+    amix_put_u32(mut out, cn.to_u32())
+    for ci in 0u64..cn {
+        if e.clips.key_at(ci) is .Some(k) && e.clips.val_at_view(ci) is .Some(clip) {
+            amix_put_str(mut out, k)
+            amix_put_str(mut out, clip.id)
+            amix_push_u64_le(mut out, clip.bone_count)
+            amix_put_raw_f64(mut out, clip.duration_ticks)
+            amix_push_u64_le(mut out, clip.root_bone_index)
+            amix_put_u32(mut out, clip.reference_pose.len().to_u32())
+            for ri in 0u64..clip.reference_pose.len() { amix_put_bone(mut out, clip.reference_pose[ri]) }
+            amix_put_u32(mut out, clip.keyframes.len().to_u32())
+            for ki in 0u64..clip.keyframes.len() {
+                let kf = clip.keyframes[ki]
+                amix_put_raw_f64(mut out, kf.tick)
+                amix_put_u32(mut out, kf.bones.len().to_u32())
+                for bi in 0u64..kf.bones.len() { amix_put_bone(mut out, kf.bones[bi]) }
+            }
+        }
+    }
+    // `tracks`
+    amix_put_u32(mut out, e.tracks.len().to_u32())
+    for ti in 0u64..e.tracks.len() {
+        let tr = e.tracks[ti]
+        amix_put_str(mut out, tr.track_id)
+        amix_put_str(mut out, tr.clip_id)
+        amix_put_raw_f64(mut out, tr.start_tick)
+        amix_put_raw_f64(mut out, tr.end_tick)
+        amix_put_raw_f64(mut out, tr.clip_offset_ticks)
+        amix_put_raw_f64(mut out, tr.playback_rate)
+        out.push(match tr.loop_mode {
+            .Once => 0u8
+            .Loop => 1u8
+            .PingPong => 2u8
+            .HoldLast => 3u8
+        })
+        amix_put_raw_f64(mut out, tr.ease_in_ticks)
+        amix_put_raw_f64(mut out, tr.ease_out_ticks)
+        out.push(amix_ease_tag(tr.ease_in_curve))
+        out.push(amix_ease_tag(tr.ease_out_curve))
+        amix_put_raw_f64(mut out, tr.weight)
+        out.push(match tr.blend_mode { .Override => 0u8, .Additive => 1u8 })
+        match tr.bone_mask {
+            .Some(m) => {
+                out.push(1u8)
+                amix_put_str(mut out, m.name)
+                amix_put_raw_f64(mut out, m.default_weight)
+                amix_put_u32(mut out, m.weights.len().to_u32())
+                for wi in 0u64..m.weights.len() { amix_put_raw_f64(mut out, m.weights[wi]) }
+            }
+            .None => { out.push(0u8) }
+        }
+        amix_put_u32(mut out, tr.priority.to_u32())
+        out.push(if tr.muted { 1u8 } else { 0u8 })
+        out.push(if tr.extract_root_motion { 1u8 } else { 0u8 })
+    }
+}
+
+/// Restores a complete `AnimMixerEvaluator` losslessly, validating all counts before allocating.
+@deterministic
+pub fn AnimMixerEvaluator.decode_snapshot(bs: [u8], mut off: u64) -> AnimMixerEvaluator fails { CinemaError } {
+    let bone_count = amix_get_u64(bs, mut off)?
+    if bone_count > 65_536u64 {
+        fail cin_err("W15C anim mixer bone_count exceeds cap")
+    }
+    let root_bone_index = amix_get_u64(bs, mut off)?
+    let zero_extracted_root_in_pose = amix_get_u8(bs, mut off)? != 0u8
+    let bp_n = amix_checked_count(bs, mut off, 80u64, 65_536u64, "anim_mixer.bind_pose")?
+    let bind_pose = Vec.with_capacity<AnimBoneTransform>(bp_n)
+    for _ in 0u64..bp_n { bind_pose.push(amix_get_bone(bs, mut off)?) }
+
+    // Min clip bytes: key(>=4) + id(>=4) + bone_count(8) + dur(8) + root(8) + ref_n(4) + kf_n(4) = 40 B
+    let clip_n = amix_checked_count(bs, mut off, 40u64, 1_000_000u64, "anim_mixer.clips")?
+    let clips = pe_codec.SortedMap.with_capacity<AnimClip>(clip_n)
+    for _ in 0u64..clip_n {
+        let map_key = amix_get_str(bs, mut off)?
+        let id = amix_get_str(bs, mut off)?
+        let c_bones = amix_get_u64(bs, mut off)?
+        if c_bones > 65_536u64 { fail cin_err("W15C anim clip bone_count exceeds cap") }
+        let duration_ticks = amix_get_f64(bs, mut off)?
+        let c_root = amix_get_u64(bs, mut off)?
+        let rp_n = amix_checked_count(bs, mut off, 80u64, 65_536u64, "anim_clip.reference_pose")?
+        let reference_pose = Vec.with_capacity<AnimBoneTransform>(rp_n)
+        for _ in 0u64..rp_n { reference_pose.push(amix_get_bone(bs, mut off)?) }
+        let kf_n = amix_checked_count(bs, mut off, 12u64, 1_000_000u64, "anim_clip.keyframes")?
+        let keyframes = Vec.with_capacity<AnimClipFrame>(kf_n)
+        for _ in 0u64..kf_n {
+            let tick = amix_get_f64(bs, mut off)?
+            let b_n = amix_checked_count(bs, mut off, 80u64, 65_536u64, "anim_clip_frame.bones")?
+            let bones = Vec.with_capacity<AnimBoneTransform>(b_n)
+            for _ in 0u64..b_n { bones.push(amix_get_bone(bs, mut off)?) }
+            keyframes.push(AnimClipFrame { tick, bones: move bones })
+        }
+        let _ = clips.insert(move map_key, AnimClip {
+            id: move id
+            bone_count: c_bones
+            duration_ticks
+            root_bone_index: c_root
+            reference_pose: move reference_pose
+            keyframes: move keyframes
+        })
+    }
+
+    // Min track bytes: 2 strs(>=8) + 7 f64(56) + 5 tags/bools(5) + prio(4) + 2 bools(2) = 75 B
+    let tr_n = amix_checked_count(bs, mut off, 75u64, 65_536u64, "anim_mixer.tracks")?
+    let tracks = Vec.with_capacity<AnimMixerTrack>(tr_n)
+    for _ in 0u64..tr_n {
+        let track_id = amix_get_str(bs, mut off)?
+        let clip_id = amix_get_str(bs, mut off)?
+        let start_tick = amix_get_f64(bs, mut off)?
+        let end_tick = amix_get_f64(bs, mut off)?
+        let clip_offset_ticks = amix_get_f64(bs, mut off)?
+        let playback_rate = amix_get_f64(bs, mut off)?
+        let lm_tag = amix_get_u8(bs, mut off)?
+        let loop_mode = match lm_tag {
+            0u8 => AnimLoopMode.Once
+            1u8 => AnimLoopMode.Loop
+            2u8 => AnimLoopMode.PingPong
+            3u8 => AnimLoopMode.HoldLast
+            _ => fail cin_err("W15C invalid AnimLoopMode tag")
+        }
+        let ease_in_ticks = amix_get_f64(bs, mut off)?
+        let ease_out_ticks = amix_get_f64(bs, mut off)?
+        let ease_in_curve = amix_ease_from_tag(amix_get_u8(bs, mut off)?)?
+        let ease_out_curve = amix_ease_from_tag(amix_get_u8(bs, mut off)?)?
+        let weight = amix_get_f64(bs, mut off)?
+        let bm_tag = amix_get_u8(bs, mut off)?
+        let blend_mode = match bm_tag {
+            0u8 => AnimBlendMode.Override
+            1u8 => AnimBlendMode.Additive
+            _ => fail cin_err("W15C invalid AnimBlendMode tag")
+        }
+        let has_mask = amix_get_u8(bs, mut off)? != 0u8
+        let bone_mask: Option<BoneMask> = if has_mask {
+            let m_name = amix_get_str(bs, mut off)?
+            let default_weight = amix_get_f64(bs, mut off)?
+            let wn = amix_checked_count(bs, mut off, 8u64, 65_536u64, "bone_mask.weights")?
+            let ws = Vec.with_capacity<f64>(wn)
+            for _ in 0u64..wn { ws.push(amix_get_f64(bs, mut off)?) }
+            .Some(BoneMask { name: move m_name, weights: move ws, default_weight })
+        } else {
+            .None
+        }
+        let priority = amix_get_u32(bs, mut off)?.to_i32()
+        let muted = amix_get_u8(bs, mut off)? != 0u8
+        let extract_root_motion = amix_get_u8(bs, mut off)? != 0u8
+        tracks.push(AnimMixerTrack {
+            track_id: move track_id, clip_id: move clip_id, start_tick, end_tick,
+            clip_offset_ticks, playback_rate, loop_mode, ease_in_ticks, ease_out_ticks,
+            ease_in_curve, ease_out_curve, weight, blend_mode, bone_mask: move bone_mask,
+            priority, muted, extract_root_motion,
+        })
+    }
+
+    AnimMixerEvaluator {
+        bone_count
+        root_bone_index
+        zero_extracted_root_in_pose
+        bind_pose: move bind_pose
+        clips: move clips
+        tracks: move tracks
+    }
+}

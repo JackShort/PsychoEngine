@@ -1,0 +1,149 @@
+/// Generates, inspects and removes interiors with several storeys.
+namespace pe_pcg
+
+// ============================================================================
+// Multi-Storey Interior Authoring (`interior.rs`)
+// ============================================================================
+
+pub fn interior_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.interior requires id") }
+    let name = check_pcg_id(raw_id)?
+    if name.len() > 64u64 { fail pcg_err("Interior recipe IDs may use 64 characters") }
+    let k = recipe_key(name)
+    let old_val: std.json.Value = match p.recipes.get_view(k) { .Some(v) => jclone(v), .None => jnull() }
+    if !(old_val is .Null) {
+        if jget_str(old_val, "kind") != .Some("interior") || jget_u64(old_val, "version") != .Some(1u64) {
+            fail pcg_err("Geometry ID already used by a different recipe")
+        }
+    }
+    let spec: std.json.Value = match jget(args, "blueprint") {
+        .Some(bv) => if bv is .Null { jget(args, "recipe") ?? (jget(old_val, "spec") ?? jnull()) } else { move bv }
+        .None => match jget(args, "recipe") {
+            .Some(rv) => if rv is .Null { jget(old_val, "spec") ?? jnull() } else { move rv }
+            .None => jget(old_val, "spec") ?? jnull()
+        }
+    }
+    if spec is .Null { fail pcg_err("Provide an interior floorplan blueprint") }
+    let bp = InteriorBlueprint.from_json(spec)?
+    let old_prefab: Option<str> = match jget(old_val, "info") { .Some(iv) => jget_str(iv, "prefab"), .None => .None }
+    let raw_prefab = jget_str(args, "prefab") ?? (old_prefab ?? name.clone())
+    let prefab_name = check_pcg_id(raw_prefab)?
+
+    let built = bp.build(prefab_name)?
+    let refresh_rep = p.define_prefab_tree(prefab_name, move built.tree)?
+
+    let inst_out: Option<std.json.Value> = .None
+    if jget(args, "instantiate") is .Some(iv) && !(iv is .Null) {
+        if !(iv is .Object { .. }) { fail pcg_err("instantiate must be an object with at least id") }
+        let .Some(raw_inst) = jget_str(iv, "id") else { fail pcg_err("instantiate requires id") }
+        let inst_id = check_pcg_id(raw_inst)?
+        let at = match jget(iv, "at") { .Some(av) => j_as_vec3_f32(av) ?? [0.0f32, 0.0f32, 0.0f32], .None => [0.0f32, 0.0f32, 0.0f32] }
+        let rot = match jget(iv, "rotation") { .Some(rv) => j_as_vec4_f32(rv) ?? [0.0f32, 0.0f32, 0.0f32, 1.0f32], .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+        let scl = match jget(iv, "scale") { .Some(sv) => j_as_vec3_f32(sv) ?? [1.0f32, 1.0f32, 1.0f32], .None => [1.0f32, 1.0f32, 1.0f32] }
+        let overrides_opt = jget(iv, "overrides")
+        let expanded = p.expand_prefab(prefab_name)?
+        let node_ids = pe_codec.SortedMap.new<str>()
+        for ni in 0u64..expanded.len() {
+            let n = expanded[ni]
+            let eid = if n.path.is_empty() { inst_id.clone() } else { "$inst_id--${n.path.replace("/", "--")}" }
+            let par: Option<str> = match n.parent {
+                .Some(pp) => node_ids.get_cloned(pp)
+                .None => .None
+            }
+            let c = n.components.clone_components()
+            if n.path.is_empty() {
+                c.transform.translation = [at[0u64], at[1u64], at[2u64]]
+                c.transform.rotation = rot
+                c.transform.scale = scl
+            }
+            let tcopy = Vec.with_capacity<str>(n.tags.len())
+            for ti in 0u64..n.tags.len() { tcopy.push(n.tags[ti].clone()) }
+            let ent = Entity { id: eid.clone(), name: n.name.clone(), parent: move par, tags: move tcopy, components: move c }
+            if overrides_opt is .Some(ov_map) && ov_map.is_object() {
+                if jget(ov_map, n.path) is .Some(ov_patch) && !(ov_patch is .Null) {
+                    apply_pcg_override(mut ent, ov_patch)?
+                }
+            }
+            p.entities.push(move ent)
+            let _ = node_ids.insert(n.path.clone(), move eid)
+        }
+        let _ = p.instances.insert(inst_id.clone(), InstanceRecord { prefab: prefab_name.clone(), node_ids: move node_ids })
+        let io = JObj.new()
+        io.put("id", jstr(inst_id))
+        io.put("prefab", jstr(prefab_name))
+        io.put("entities", ju64(expanded.len()))
+        inst_out = .Some(io.build())
+    }
+
+    let b = built.stats.bounds
+    let footprint: [f32; 4] = [b[0u64], b[2u64], b[3u64], b[5u64]]
+    let stats_j = built.stats.to_json()
+    let info_o = JObj.new()
+    info_o.put("prefab", jstr(prefab_name))
+    info_o.put("stats", jclone(stats_j))
+    info_o.put("refresh", jclone(refresh_rep))
+    let info = info_o.build()
+
+    let rec = JObj.new()
+    rec.put("kind", jstr("interior"))
+    rec.put("version", ju64(1u64))
+    rec.put("spec", move spec)
+    rec.put("info", move info)
+    rec.put("bounds", jvec4(footprint))
+    let _ = p.recipes.insert(move k, rec.build())
+
+    let out = JObj.new()
+    out.put("id", jstr(name))
+    out.put("prefab", jstr(prefab_name))
+    out.put("stats", move stats_j)
+    out.put("bounds", jbounds6(b))
+    out.put("refresh", move refresh_rep)
+    if inst_out is .Some(io) { out.put("instantiated", move io) }
+    out.build()
+}
+
+pub fn interior_inspect(p: PcgProject, revision: str, name: str, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(source) = p.recipes.get_view(recipe_key(name)) else { fail pcg_err("Missing interior recipe") }
+    let info = jget(source, "info") ?? jobj_empty()
+    let prefab_name = jget_str(info, "prefab") ?? name.clone()
+    let insts = Vec.new<str>()
+    let ik = p.instances.keys_cloned()
+    for i in 0u64..ik.len() {
+        if p.instances.get_view(ik[i]) is .Some(ir) && ir.prefab == prefab_name { insts.push(ik[i].clone()) }
+    }
+    let o = JObj.new()
+    o.put("id", jstr(name))
+    o.put("revision", jstr(revision))
+    o.put("kind", jstr("interior"))
+    o.put("version", ju64(1u64))
+    o.put("prefab", jstr(prefab_name))
+    o.put("prefabExists", jbool(p.prefab_trees.contains(prefab_name)))
+    o.put("instances", jstr_list(insts.view_of()))
+    o.put("bounds", jget(source, "bounds") ?? jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    o.put("info", move info)
+    if jget_flag(args, "source") { o.put("blueprint", jget(source, "spec") ?? jnull()) }
+    o.build()
+}
+
+pub fn interior_remove(mut p: PcgProject, name: str) -> std.json.Value fails { PcgError } {
+    let k = recipe_key(name)
+    let .Some(source) = p.recipes.remove(k) else { fail pcg_err("Unknown interior recipe") }
+    let info = jget(source, "info") ?? jobj_empty()
+    let prefab_name = jget_str(info, "prefab") ?? name.clone()
+    let has_inst = false
+    let ik = p.instances.keys_cloned()
+    for i in 0u64..ik.len() {
+        if p.instances.get_view(ik[i]) is .Some(ir) && ir.prefab == prefab_name { has_inst = true; break }
+    }
+    let removed_prefab = false
+    if !has_inst {
+        let _ = p.prefab_trees.remove(prefab_name)
+        removed_prefab = p.prefabs.remove(prefab_name) is .Some(_)
+    }
+    let o = JObj.new()
+    o.put("id", jstr(name))
+    o.put("prefab", jstr(prefab_name))
+    o.put("removedPrefab", jbool(removed_prefab))
+    o.put("retainedForInstances", jbool(has_inst))
+    o.build()
+}

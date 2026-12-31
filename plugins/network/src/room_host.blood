@@ -1,0 +1,304 @@
+/// The host of one live room: its invitations, seats and roster.
+namespace pe_network
+
+// ============================================================================
+// 5. Live Room Host Protocol Processor (`host.rs` + `standby.rs`)
+// ============================================================================
+
+/// Entropy belongs to the live listener. Never derive access credentials
+/// from the public room identity, engine seed, tick or project version.
+pub fn listener_random() -> str needs { std.sys.Random } fails { NetworkError } {
+    let bytes = std.sys.Random.bytes(32u64) catch {
+        std.os.Errno { .. } => fail net_err("the system cannot create a listener secret")
+    }
+    if bytes.len() != 32u64 { fail net_err("incomplete listener secret") }
+    pe_codec.hex_encode(bytes.view_of())
+}
+
+/// A unique purpose and sequence for each grant, under a fresh key which
+/// the native host supplies privately and never journals with the game.
+fn listener_token(seed: str, kind: str, counter: u64) -> str {
+    let material = "${kind}-${counter}"
+    // The browser invitation protocol fixes this field to 16 bytes of hex.
+    let full = hmac_sha256_hex(seed, material)
+    "${kind}_${full[0u64..32u64]}"
+}
+
+pub fn new_listener_code(seed: str) -> str fails { NetworkError } {
+    let alphabet: [u8] = CODE_ALPHABET
+    let bytes = pe_codec.hex_decode(hmac_sha256_hex(seed, "join-code")) catch {
+        _ => fail net_err("could not encode lobby code")
+    }
+    let out = Vec.with_capacity<u8>(9u64)
+    for i in 0u64..8u64 {
+        if i == 4u64 { out.push(45u8) }
+        out.push(alphabet[(bytes[i] & 31u8).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub struct PeerInvitation {
+    pub client: str
+    pub seat: u32
+    pub generation: u32
+    pub key: str
+    /// SHA-256 digest of the previous host's invitation when promoted from standby.
+    pub adopted_digest: Option<str>
+    pub binary_delta: bool
+    pub synced_tick: u32
+    /// A reply can be lost while the transport rotates its authorization.
+    /// Keep only a digest of the previous key and the matching transition.
+    previous_digest: str = ""
+    return_attempt: str = ""
+    return_ack: u32 = 0u32
+}
+
+pub struct StandbyInfo {
+    pub token: str
+    pub successor_url: Option<str>
+    pub successor_ws_url: Option<str>
+    pub successor_datagram_json: Option<str>
+}
+
+/// Live room host runtime connecting an authoritative `Room` + `Lobby` + `PacerClock`
+/// + `PeerInvitation`s + optional `StandbyInfo` to any real `WsHostHandle` (or relay).
+pub struct RoomHostRuntime {
+    pub network_id: str
+    pub game_module: bool = false
+    pub room: Room
+    pub lobby: Lobby
+    pub clock: PacerClock
+    pub invitations: Vec<PeerInvitation>
+    listener_key: str
+    issued: u64
+    pub standby: Option<StandbyInfo>
+    pub static_files: pe_codec.SortedMap<str>
+    pub journal_ops: Vec<str>
+}
+
+pub fn RoomHostRuntime.new(
+    network_id: str,
+    move room: Room,
+    move lobby: Lobby,
+    standby_token: Option<str>,
+    listener_key: str,
+) -> RoomHostRuntime {
+    let invs = Vec.new<PeerInvitation>()
+    for i in 0u64..room.peers.len() {
+        let p = room.peers[i]
+        let key = listener_token(listener_key, "peer", i)
+        invs.push(PeerInvitation {
+            client: p.id.clone()
+            seat: p.seat
+            generation: p.generation
+            key: move key
+            adopted_digest: .None
+            binary_delta: false
+            synced_tick: 0u32
+        })
+    }
+    let sb: Option<StandbyInfo> = match standby_token {
+        .Some(tok) => .Some(StandbyInfo { token: tok.clone(), successor_url: .None, successor_ws_url: .None, successor_datagram_json: .None })
+        .None => .None
+    }
+    RoomHostRuntime {
+        network_id: network_id.clone()
+        room: move room
+        lobby: move lobby
+        clock: PacerClock.idle()
+        listener_key: listener_key.clone()
+        issued: invs.len()
+        invitations: move invs
+        standby: move sb
+        static_files: pe_codec.SortedMap.new<str>()
+        journal_ops: Vec.new<str>()
+    }
+}
+
+pub fn RoomHostRuntime.invitation_of(rt: RoomHostRuntime, client: str) -> Option<str> {
+    for i in 0u64..rt.invitations.len() {
+        if rt.invitations[i].client == client && rt.invitations[i].adopted_digest is .None {
+            return .Some(rt.invitations[i].key.clone())
+        }
+    }
+    .None
+}
+
+pub fn RoomHostRuntime.find_invitation(mut rt: RoomHostRuntime, key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
+    let offered: [u8] = key
+    for i in 0u64..rt.invitations.len() {
+        if rt.invitations[i].adopted_digest is .Some(dig) {
+            let fingerprint = pe_codec.sha256_str(key)
+            if ct_eq(fingerprint, dig) {
+                // Returning player bound an adopted standby seat with their original invitation!
+                rt.invitations[i].key = key.clone()
+                rt.invitations[i].adopted_digest = .None
+                return .Some(i)
+            }
+        } else if ct_eq(offered, rt.invitations[i].key) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn PeerInvitation.active(inv: PeerInvitation, room: Room) -> bool {
+    if inv.adopted_digest is .Some(_) { return false }
+    let .Some(pi) = room.find_peer(inv.client) else { return false }
+    let peer = room.peers[pi]
+    peer.generation == inv.generation && peer.seat == inv.seat && peer.disconnected_until is .None
+}
+
+priv fn PeerInvitation.return_receipt(inv: PeerInvitation) -> HostReply {
+    HostReply.json(200u16, "{\"client\":${json_str_lit(inv.client)},\"seat\":${inv.seat},\"generation\":${inv.generation},\"ack\":${inv.return_ack},\"invitation\":${json_str_lit(inv.key)}}")
+}
+
+/// Reconnect only the reserved seat. On a lost reply, the old key can recover
+/// that one receipt, never sync, issue commands or start another generation.
+fn RoomHostRuntime.rejoin(mut rt: RoomHostRuntime, key: str, val: std.json.Value) -> HostReply {
+    let attempt = json_str_field(val, "attempt").unwrap_or("")
+    if !valid_id(attempt) || key.is_empty() { return HostReply.invalid() }
+    let expected = std.json.Value.parse(rt.room.config.handshake_json()) catch { _ => return HostReply.invalid() }
+    if json_raw_field(val, "handshake") != .Some(canonical_json_value(expected)) {
+        return HostReply.json(400u16, "{\"message\":\"incompatible build handshake\"}")
+    }
+    let digest = pe_codec.sha256_str(key)
+    let .Some(idx) = rt.find_invitation(key) else {
+        for i in 0u64..rt.invitations.len() {
+            let inv = rt.invitations[i]
+            if inv.return_attempt == attempt && ct_eq(inv.previous_digest, digest) && inv.active(rt.room) {
+                return inv.return_receipt()
+            }
+        }
+        return HostReply.invalid()
+    }
+    let client = rt.invitations[idx].client.clone()
+    let .Some(pi) = rt.room.find_peer(client) else { return HostReply.invalid() }
+    if rt.room.peers[pi].generation != rt.invitations[idx].generation
+        || rt.room.peers[pi].seat != rt.invitations[idx].seat { return HostReply.invalid() }
+    let link = rt.room.config.link
+    let generation = rt.room.reconnect(client, link) catch { e =>
+        return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
+    }
+    rt.invitations[idx].previous_digest = digest
+    rt.invitations[idx].return_attempt = attempt
+    rt.invitations[idx].return_ack = rt.room.peers[pi].ack
+    rt.invitations[idx].generation = generation
+    rt.invitations[idx].synced_tick = 0u32
+    rt.invitations[idx].binary_delta = false
+    rt.invitations[idx].key = listener_token(rt.listener_key, "peer", rt.issued)
+    rt.issued += 1u64
+    rt.lobby.revision += 1u64
+    rt.invitations[idx].return_receipt()
+}
+
+priv fn append_json_fields(base_obj: str, extra_fields: str) -> str {
+    let t = base_obj.trim()
+    let b: [u8] = t
+    if b.len() < 2u64 || b[0u64] != 123u8 || b[b.len() - 1u64] != 125u8 || extra_fields.is_empty() {
+        return base_obj.clone()
+    }
+    let prefix = std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)])
+    let sep = if b.len() > 2u64 { "," } else { "" }
+    "${prefix}${sep}${extra_fields}}"
+}
+
+pub fn RoomHostRuntime.roster_json(rt: RoomHostRuntime) -> str {
+    let cur_tick = rt.room.tick()
+    let seat_count = rt.room.config.seats.len()
+    // Build O(peers) seat -> active/reserved peer index table to avoid O(seats * peers) scans!
+    let seat_peer = Vec.filled<Option<u64>>(seat_count, .None)
+    for pi in 0u64..rt.room.peers.len() {
+        let p = rt.room.peers[pi]
+        if p.seat.to_u64() >= seat_count || seat_peer[p.seat.to_u64()] is .Some(_) { continue }
+        let alive = match p.disconnected_until { .None => true, .Some(u) => u > cur_tick }
+        if alive { seat_peer[p.seat.to_u64()] = .Some(pi) }
+    }
+    let seat_rows = Vec.new<u8>()
+    seat_rows.push(91u8)
+    let claimed_count: u64 = 0u64
+    let ready_count: u64 = 0u64
+    for i in 0u64..seat_count {
+        if i > 0u64 { seat_rows.push(44u8) }
+        let s = rt.room.config.seats[i]
+        let status_s: str = "open"
+        let cli_j: str = "null"
+        let name_j: str = "null"
+        let res_j: str = "null"
+        let is_online: bool = false
+        let is_ready: bool = false
+        if seat_peer[i] is .Some(pi) {
+            let p = rt.room.peers[pi]
+            match p.disconnected_until {
+                .None => {
+                    status_s = "claimed"
+                    cli_j = json_str_lit(p.id)
+                    let dn = match rt.lobby.names.get_view(p.id) { .Some(n) => n.to_owned(), .None => p.id.clone() }
+                    name_j = json_str_lit(dn)
+                    is_online = true
+                    is_ready = rt.lobby.ready.get_view(p.id) == .Some(true)
+                    claimed_count += 1u64
+                    if is_ready { ready_count += 1u64 }
+                }
+                .Some(until) => {
+                    status_s = "reserved"
+                    cli_j = json_str_lit(p.id)
+                    let dn = match rt.lobby.names.get_view(p.id) { .Some(n) => n.to_owned(), .None => p.id.clone() }
+                    name_j = json_str_lit(dn)
+                    res_j = "${until}"
+                }
+            }
+        }
+        let head = "{\"seat\":${i},\"label\":\"Seat ${i + 1u64}\",\"axes\":["
+        let hb: [u8] = head; push_bytes(mut seat_rows, hb)
+        for ai in 0u64..s.axes.len() { if ai > 0u64 { seat_rows.push(44u8) }; append_json_escaped_str(mut seat_rows, s.axes[ai]) }
+        push_bytes(mut seat_rows, b"],\"entities\":[")
+        let em: u64 = 0u64
+        for ei in 0u64..s.entities.len() {
+            let eid = s.entities[ei]
+            // In projected mode, public roster MUST only list Visibility.All entities (no redaction leak!)
+            let pub_ok = if rt.room.config.mode == .Projected {
+                rt.room.rules.effective_entity_visibility(eid) == .All
+            } else {
+                true
+            }
+            if pub_ok {
+                if em > 0u64 { seat_rows.push(44u8) }
+                append_json_escaped_str(mut seat_rows, eid)
+                em += 1u64
+            }
+        }
+        let tail = "],\"ui\":${s.ui},\"status\":${json_str_lit(status_s)},\"client\":${cli_j},\"name\":${name_j},\"online\":${is_online},\"ready\":${is_ready},\"reservedUntil\":${res_j}}"
+        let tb: [u8] = tail; push_bytes(mut seat_rows, tb)
+    }
+    seat_rows.push(93u8)
+
+    let specs = Vec.new<u8>()
+    specs.push(91u8)
+    for si in 0u64..rt.lobby.spectators.len() {
+        if si > 0u64 { specs.push(44u8) }
+        let sp = rt.lobby.spectators[si]
+        let row = "{\"id\":${json_str_lit(sp.id)},\"name\":${json_str_lit(sp.name)},\"online\":true}"
+        let rb: [u8] = row; push_bytes(mut specs, rb)
+    }
+    specs.push(93u8)
+
+    let total_seats = rt.room.config.seats.len()
+    let open_count = if total_seats >= claimed_count { total_seats - claimed_count } else { 0u64 }
+    let min_ready = u64_max(u64_min(rt.lobby.min_ready, total_seats), 1u64)
+    let all_ready = claimed_count >= min_ready && ready_count == claimed_count
+    let succ_val: str = match rt.standby {
+        .Some(sb) => {
+            if sb.successor_ws_url is .Some(ws) {
+                let u = match sb.successor_url { .Some(s) => s.clone(), .None => "" }
+                match sb.successor_datagram_json {
+                    .Some(dg) => "{\"url\":${json_str_lit(u)},\"wsUrl\":${json_str_lit(ws)},\"datagram\":${dg}}"
+                    .None => "{\"url\":${json_str_lit(u)},\"wsUrl\":${json_str_lit(ws)}}"
+                }
+            } else { "null" }
+        }
+        .None => "null"
+    }
+    "{\"network\":${json_str_lit(rt.network_id)},\"tick\":${cur_tick},\"revision\":${rt.lobby.revision},\"seats\":${std.text.from_utf8_lossy(seat_rows.view_of())},\"spectators\":${std.text.from_utf8_lossy(specs.view_of())},\"maxSpectators\":${rt.lobby.max_spectators},\"claimedCount\":${claimed_count},\"openCount\":${open_count},\"readyCount\":${ready_count},\"minReady\":${min_ready},\"allReady\":${all_ready},\"autoStarted\":${rt.lobby.auto_started},\"peers\":${rt.room.peers.len()},\"successor\":${succ_val}}"
+}

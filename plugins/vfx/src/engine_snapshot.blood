@@ -1,0 +1,315 @@
+/// Writes and reads the snapshot of the effect engine.
+namespace pe_vfx
+
+// ============================================================================
+// Canonical Binary Snapshot / Restore (`engine/snapshot.rs` — Byte-for-Byte!)
+// ============================================================================
+
+priv fn push_f32_3(mut out: Vec<u8>, a: [f32; 3]) {
+    push_f32_le(mut out, a[0u64]); push_f32_le(mut out, a[1u64]); push_f32_le(mut out, a[2u64])
+}
+priv fn push_f32_4(mut out: Vec<u8>, a: [f32; 4]) {
+    push_f32_le(mut out, a[0u64]); push_f32_le(mut out, a[1u64]); push_f32_le(mut out, a[2u64]); push_f32_le(mut out, a[3u64])
+}
+priv fn read_f32_3(bytes: [u8], mut off: u64) -> [f32; 3] fails { VfxError } {
+    [read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?]
+}
+priv fn read_f32_4(bytes: [u8], mut off: u64) -> [f32; 4] fails { VfxError } {
+    [read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?]
+}
+
+priv fn push_anchor(mut out: Vec<u8>, a: Anchor) {
+    push_f32_3(mut out, a.position)
+    push_f32_3(mut out, a.axes[0u64]); push_f32_3(mut out, a.axes[1u64]); push_f32_3(mut out, a.axes[2u64])
+}
+priv fn read_anchor(bytes: [u8], mut off: u64) -> Anchor fails { VfxError } {
+    Anchor {
+        position: read_f32_3(bytes, mut off)?,
+        axes: [read_f32_3(bytes, mut off)?, read_f32_3(bytes, mut off)?, read_f32_3(bytes, mut off)?],
+    }
+}
+
+priv fn push_instance(mut out: Vec<u8>, i: Instance) {
+    push_u32_le(mut out, i.handle); push_u32_le(mut out, i.effect); push_u32_le(mut out, i.request)
+    push_u32_le(mut out, i.seed); push_u32_le(mut out, i.owner); push_u32_le(mut out, i.phase)
+    push_u32_le(mut out, i.paused); push_u32_le(mut out, i.ticks); push_u32_le(mut out, i.live); push_u32_le(mut out, i.pending)
+    push_anchor(mut out, i.previous); push_anchor(mut out, i.current)
+    push_f32_3(mut out, i.offset); push_f32_le(mut out, i.speed); push_f32_le(mut out, i.distance)
+    push_u32_le(mut out, i.attachment_status)
+    push_u32_le(mut out, i.socket.part); push_u32_le(mut out, i.socket.asset); push_u32_le(mut out, i.socket.node)
+    for k in 0u64..8u64 { push_u32_le(mut out, i.socket.mesh_id[k]) }
+    push_u32_le(mut out, i.surface.tick); push_u32_le(mut out, i.surface.wet)
+    push_f32_3(mut out, i.surface.point); push_f32_3(mut out, i.surface.normal); push_f32_3(mut out, i.surface.velocity)
+    push_u32_le(mut out, i.attachment_tick)
+    for k in 0u64..4u64 { push_u32_le(mut out, i.skin.nodes[k]) }
+    push_f32_4(mut out, i.skin.weights)
+    for m in 0u64..4u64 { for k in 0u64..16u64 { push_f32_le(mut out, i.skin.inverse_bind[m][k]) } }
+    push_u32_le(mut out, i.quality.configured); push_u32_le(mut out, i.quality.tier)
+    push_f32_le(mut out, i.quality.multiplier); push_f32_le(mut out, i.quality.score)
+    push_u32_le(mut out, i.quality.denied); push_u32_le(mut out, i.quality.changes)
+    for k in 0u64..16u64 { push_f32_4(mut out, i.params[k]) }
+    for k in 0u64..16u64 { push_f32_4(mut out, i.targets[k]) }
+    push_u32_le(mut out, i.fade_total); push_u32_le(mut out, i.fade_left)
+    push_u32_le(mut out, i.reset); push_u32_le(mut out, i.has_surface)
+    for k in 0u64..PLAN_EMITTERS {
+        let sc = i.schedule[k]
+        push_f32_le(mut out, sc.rate); push_f32_le(mut out, sc.distance)
+        push_u32_le(mut out, sc.ordinal); push_u32_le(mut out, sc.burst)
+        push_u32_le(mut out, sc.trail_break); push_f32_le(mut out, sc.quality_credit)
+    }
+}
+
+priv fn read_instance(bytes: [u8], mut off: u64) -> Instance fails { VfxError } {
+    let i = Instance.default()
+    i.handle = read_u32_le(bytes, mut off)?; i.effect = read_u32_le(bytes, mut off)?
+    i.request = read_u32_le(bytes, mut off)?; i.seed = read_u32_le(bytes, mut off)?
+    i.owner = read_u32_le(bytes, mut off)?; i.phase = read_u32_le(bytes, mut off)?
+    i.paused = read_u32_le(bytes, mut off)?; i.ticks = read_u32_le(bytes, mut off)?
+    i.live = read_u32_le(bytes, mut off)?; i.pending = read_u32_le(bytes, mut off)?
+    i.previous = read_anchor(bytes, mut off)?; i.current = read_anchor(bytes, mut off)?
+    i.offset = read_f32_3(bytes, mut off)?; i.speed = read_f32_le(bytes, mut off)?
+    i.distance = read_f32_le(bytes, mut off)?; i.attachment_status = read_u32_le(bytes, mut off)?
+    i.socket.part = read_u32_le(bytes, mut off)?; i.socket.asset = read_u32_le(bytes, mut off)?
+    i.socket.node = read_u32_le(bytes, mut off)?
+    for k in 0u64..8u64 { i.socket.mesh_id[k] = read_u32_le(bytes, mut off)? }
+    i.surface.tick = read_u32_le(bytes, mut off)?; i.surface.wet = read_u32_le(bytes, mut off)?
+    i.surface.point = read_f32_3(bytes, mut off)?; i.surface.normal = read_f32_3(bytes, mut off)?
+    i.surface.velocity = read_f32_3(bytes, mut off)?; i.attachment_tick = read_u32_le(bytes, mut off)?
+    for k in 0u64..4u64 { i.skin.nodes[k] = read_u32_le(bytes, mut off)? }
+    i.skin.weights = read_f32_4(bytes, mut off)?
+    for m in 0u64..4u64 { for k in 0u64..16u64 { i.skin.inverse_bind[m][k] = read_f32_le(bytes, mut off)? } }
+    i.quality.configured = read_u32_le(bytes, mut off)?; i.quality.tier = read_u32_le(bytes, mut off)?
+    i.quality.multiplier = read_f32_le(bytes, mut off)?; i.quality.score = read_f32_le(bytes, mut off)?
+    i.quality.denied = read_u32_le(bytes, mut off)?; i.quality.changes = read_u32_le(bytes, mut off)?
+    for k in 0u64..16u64 { i.params[k] = read_f32_4(bytes, mut off)? }
+    for k in 0u64..16u64 { i.targets[k] = read_f32_4(bytes, mut off)? }
+    i.fade_total = read_u32_le(bytes, mut off)?; i.fade_left = read_u32_le(bytes, mut off)?
+    i.reset = read_u32_le(bytes, mut off)?; i.has_surface = read_u32_le(bytes, mut off)?
+    for k in 0u64..PLAN_EMITTERS {
+        i.schedule[k] = Schedule {
+            rate: read_f32_le(bytes, mut off)?, distance: read_f32_le(bytes, mut off)?,
+            ordinal: read_u32_le(bytes, mut off)?, burst: read_u32_le(bytes, mut off)?,
+            trail_break: read_u32_le(bytes, mut off)?, quality_credit: read_f32_le(bytes, mut off)?,
+        }
+    }
+    i
+}
+
+priv fn push_stats(mut out: Vec<u8>, st: EmitterStats) {
+    push_u32_le(mut out, st.requested); push_u32_le(mut out, st.admitted); push_u32_le(mut out, st.dropped)
+    push_u32_le(mut out, st.queue_dropped); push_u32_le(mut out, st.deaths); push_u32_le(mut out, st.contacts)
+    push_u32_le(mut out, st.first_contacts); push_u32_le(mut out, st.child_births); push_u32_le(mut out, st.live)
+    push_u32_le(mut out, st.peak); push_f32_3(mut out, st.bounds_min); push_f32_3(mut out, st.bounds_max)
+    push_f32_le(mut out, st.min_life); push_f32_le(mut out, st.max_life); push_f32_le(mut out, st.opacity)
+    push_f32_le(mut out, st.rise); push_f32_le(mut out, st.spread); push_f32_le(mut out, st.min_width)
+    push_f32_le(mut out, st.max_width); push_u32_le(mut out, st.recycled); push_u32_le(mut out, st.queued)
+    push_u32_le(mut out, st.delivered); push_u32_le(mut out, st.birth_limited); push_u32_le(mut out, st.quality_dropped)
+    push_u32_le(mut out, st.missing_attachments); push_u32_le(mut out, st.surface_misses); push_u32_le(mut out, st.field_misses)
+    push_u32_le(mut out, st.custom_errors); push_u32_le(mut out, st.invalid_particles); push_u32_le(mut out, st.zero_opacity)
+    push_u32_le(mut out, st.last_event_tick); push_u32_le(mut out, st.last_delivery_tick); push_u32_le(mut out, st.last_parent)
+    push_f32_3(mut out, st.last_contact); push_f32_3(mut out, st.last_normal); push_f32_3(mut out, st.last_child)
+    push_u32_le(mut out, st.last_contact_tick); push_u32_le(mut out, st.last_child_tick)
+}
+
+priv fn read_stats(bytes: [u8], mut off: u64) -> EmitterStats fails { VfxError } {
+    EmitterStats {
+        requested: read_u32_le(bytes, mut off)?, admitted: read_u32_le(bytes, mut off)?,
+        dropped: read_u32_le(bytes, mut off)?, queue_dropped: read_u32_le(bytes, mut off)?,
+        deaths: read_u32_le(bytes, mut off)?, contacts: read_u32_le(bytes, mut off)?,
+        first_contacts: read_u32_le(bytes, mut off)?, child_births: read_u32_le(bytes, mut off)?,
+        live: read_u32_le(bytes, mut off)?, peak: read_u32_le(bytes, mut off)?,
+        bounds_min: read_f32_3(bytes, mut off)?, bounds_max: read_f32_3(bytes, mut off)?,
+        min_life: read_f32_le(bytes, mut off)?, max_life: read_f32_le(bytes, mut off)?,
+        opacity: read_f32_le(bytes, mut off)?, rise: read_f32_le(bytes, mut off)?,
+        spread: read_f32_le(bytes, mut off)?, min_width: read_f32_le(bytes, mut off)?,
+        max_width: read_f32_le(bytes, mut off)?, recycled: read_u32_le(bytes, mut off)?,
+        queued: read_u32_le(bytes, mut off)?, delivered: read_u32_le(bytes, mut off)?,
+        birth_limited: read_u32_le(bytes, mut off)?, quality_dropped: read_u32_le(bytes, mut off)?,
+        missing_attachments: read_u32_le(bytes, mut off)?, surface_misses: read_u32_le(bytes, mut off)?,
+        field_misses: read_u32_le(bytes, mut off)?, custom_errors: read_u32_le(bytes, mut off)?,
+        invalid_particles: read_u32_le(bytes, mut off)?, zero_opacity: read_u32_le(bytes, mut off)?,
+        last_event_tick: read_u32_le(bytes, mut off)?, last_delivery_tick: read_u32_le(bytes, mut off)?,
+        last_parent: read_u32_le(bytes, mut off)?, last_contact: read_f32_3(bytes, mut off)?,
+        last_normal: read_f32_3(bytes, mut off)?, last_child: read_f32_3(bytes, mut off)?,
+        last_contact_tick: read_u32_le(bytes, mut off)?, last_child_tick: read_u32_le(bytes, mut off)?,
+    }
+}
+
+priv fn push_particle(mut out: Vec<u8>, p: Particle) {
+    push_f32_3(mut out, p.body.position); push_f32_3(mut out, p.body.previous); push_f32_3(mut out, p.body.velocity)
+    push_f32_le(mut out, p.body.age); push_f32_le(mut out, p.body.life); push_f32_le(mut out, p.body.size)
+    push_f32_le(mut out, p.body.rotation); push_f32_4(mut out, p.body.tint); push_f32_4(mut out, p.body.attrs)
+    push_f32_3(mut out, p.origin); push_f32_4(mut out, p.tint)
+    push_f32_le(mut out, p.width); push_f32_le(mut out, p.stretch)
+    push_u32_le(mut out, p.handle); push_u32_le(mut out, p.flags); push_u32_le(mut out, p.light_status)
+    push_u32_le(mut out, p.ticks); push_u32_le(mut out, p.born); push_u32_le(mut out, p.ordinal)
+    push_u32_le(mut out, p.id); push_u32_le(mut out, p.parent); push_u32_le(mut out, p.parent_emitter)
+}
+
+priv fn read_particle(bytes: [u8], mut off: u64) -> Particle fails { VfxError } {
+    Particle {
+        body: VirParticle {
+            position: read_f32_3(bytes, mut off)?, previous: read_f32_3(bytes, mut off)?,
+            velocity: read_f32_3(bytes, mut off)?, age: read_f32_le(bytes, mut off)?,
+            life: read_f32_le(bytes, mut off)?, size: read_f32_le(bytes, mut off)?,
+            rotation: read_f32_le(bytes, mut off)?, tint: read_f32_4(bytes, mut off)?,
+            attrs: read_f32_4(bytes, mut off)?,
+        },
+        origin: read_f32_3(bytes, mut off)?, tint: read_f32_4(bytes, mut off)?,
+        width: read_f32_le(bytes, mut off)?, stretch: read_f32_le(bytes, mut off)?,
+        handle: read_u32_le(bytes, mut off)?, flags: read_u32_le(bytes, mut off)?,
+        light_status: read_u32_le(bytes, mut off)?, ticks: read_u32_le(bytes, mut off)?,
+        born: read_u32_le(bytes, mut off)?, ordinal: read_u32_le(bytes, mut off)?,
+        id: read_u32_le(bytes, mut off)?, parent: read_u32_le(bytes, mut off)?,
+        parent_emitter: read_u32_le(bytes, mut off)?,
+    }
+}
+
+pub fn EngineState.encode_canonical(s: EngineState, plan: Plan, mut out: Vec<u8>) {
+    push_u32_le(mut out, s.tick); push_u32_le(mut out, s.fault); push_u32_le(mut out, s.started)
+    push_u32_le(mut out, s.generation); push_u32_le(mut out, s.serial)
+    push_u32_le(mut out, s.budget); push_u32_le(mut out, s.lookup_budget); push_u32_le(mut out, s.next_receipt)
+
+    push_u32_le(mut out, s.receipts.len().to_u32())
+    let rcnt: u32 = 0u32
+    for i in 0u64..s.receipts.len() {
+        if s.receipts[i].status != 0u32 || s.receipts[i].id != 0u32 { rcnt += 1u32 }
+    }
+    push_u32_le(mut out, rcnt)
+    for i in 0u64..s.receipts.len() {
+        let r = s.receipts[i]
+        if r.status != 0u32 || r.id != 0u32 {
+            push_u32_le(mut out, i.to_u32())
+            push_u32_le(mut out, r.id); push_u32_le(mut out, r.handle); push_u32_le(mut out, r.kind)
+            push_u32_le(mut out, r.status); push_u32_le(mut out, r.emitter); push_u32_le(mut out, r.requested)
+            push_u32_le(mut out, r.admitted); push_u32_le(mut out, r.dropped)
+            push_u32_le(mut out, r.applied_tick); push_u32_le(mut out, r.offset)
+        }
+    }
+
+    let icnt: u32 = 0u32
+    for i in 0u64..s.instances.len() { if s.instances[i].active() { icnt += 1u32 } }
+    push_u32_le(mut out, icnt)
+    for i in 0u64..s.instances.len() {
+        if s.instances[i].active() {
+            push_u32_le(mut out, i.to_u32())
+            push_instance(mut out, s.instances[i])
+        }
+    }
+
+    let ec = if plan.emitter_count.to_u64() < PLAN_EMITTERS { plan.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    push_u32_le(mut out, ec.to_u32())
+    for ei in 0u64..ec {
+        push_stats(mut out, s.emitters[ei])
+        push_u32_le(mut out, s.heads[ei])
+        push_u32_le(mut out, s.scene_casts[ei][0u64])
+        push_u32_le(mut out, s.scene_casts[ei][1u64])
+    }
+
+    let side = s.side & 1u32
+    let q_slice = if side == 0u32 { s.pending0.view_of() } else { s.pending1.view_of() }
+    push_u32_le(mut out, side)
+    push_u32_le(mut out, q_slice.len().to_u32())
+    for i in 0u64..q_slice.len() {
+        let ev = q_slice[i]
+        push_u32_le(mut out, ev.handle); push_u32_le(mut out, ev.target); push_u32_le(mut out, ev.count)
+        push_u32_le(mut out, ev.tick); push_u32_le(mut out, ev.parent); push_u32_le(mut out, ev.parent_emitter)
+        push_u32_le(mut out, ev.event); push_u32_le(mut out, ev.ordinal)
+        push_f32_3(mut out, ev.point); push_f32_3(mut out, ev.normal); push_f32_3(mut out, ev.velocity)
+        push_f32_4(mut out, ev.tint); push_f32_4(mut out, ev.attrs)
+        push_f32_le(mut out, ev.inherit); push_u32_le(mut out, ev.flags)
+    }
+
+    for ei in 0u64..ec {
+        let e = plan.emitters[ei]
+        let live = if s.emitters[ei].live < e.capacity { s.emitters[ei].live } else { e.capacity }
+        push_u32_le(mut out, live)
+        for j in 0u32..live {
+            push_particle(mut out, s.particles[ring_slot(e, s.heads[ei], j)])
+        }
+    }
+    if s.frame[0u64] != 0.0f32 || s.frame[1u64] != 0.0f32 || s.frame[2u64] != 0.0f32 {
+        push_f32_3(mut out, s.frame)
+    }
+}
+
+pub fn EngineState.decode_canonical(plan: Plan, bytes: [u8], mut off: u64) -> EngineState fails { VfxError } {
+    let s = EngineState.empty()
+    s.ensure_slots(plan.total_slots().to_u64())
+    s.tick = read_u32_le(bytes, mut off)?; s.fault = read_u32_le(bytes, mut off)?
+    s.started = read_u32_le(bytes, mut off)?; s.generation = read_u32_le(bytes, mut off)?
+    s.serial = read_u32_le(bytes, mut off)?; s.budget = read_u32_le(bytes, mut off)?
+    s.lookup_budget = read_u32_le(bytes, mut off)?; s.next_receipt = read_u32_le(bytes, mut off)?
+
+    let rlen = read_u32_le(bytes, mut off)?.to_u64()
+    if rlen > ENGINE_MAX_REQUESTS { fail vfx_err("VFX snapshot receipt_len exceeds MAX_REQUESTS") }
+    let rmax = if rlen > ENGINE_REQUESTS { rlen } else { ENGINE_REQUESTS }
+    if s.next_receipt.to_u64() > rmax { fail vfx_err("VFX snapshot next_receipt out of range") }
+    for _ in 0u64..rlen { s.receipts.push(Receipt.default()) }
+    let rcnt = read_u32_le(bytes, mut off)?.to_u64()
+    if rcnt > rlen { fail vfx_err("VFX snapshot receipt_count exceeds receipt_len") }
+    for _ in 0u64..rcnt {
+        let idx = read_u32_le(bytes, mut off)?.to_u64()
+        if idx >= rlen { fail vfx_err("VFX snapshot receipt index out of range") }
+        s.receipts[idx] = Receipt {
+            id: read_u32_le(bytes, mut off)?, handle: read_u32_le(bytes, mut off)?,
+            kind: read_u32_le(bytes, mut off)?, status: read_u32_le(bytes, mut off)?,
+            emitter: read_u32_le(bytes, mut off)?, requested: read_u32_le(bytes, mut off)?,
+            admitted: read_u32_le(bytes, mut off)?, dropped: read_u32_le(bytes, mut off)?,
+            applied_tick: read_u32_le(bytes, mut off)?, offset: read_u32_le(bytes, mut off)?,
+        }
+    }
+
+    let icnt = read_u32_le(bytes, mut off)?.to_u64()
+    if icnt > ENGINE_INSTANCES { fail vfx_err("VFX snapshot instance count exceeds INSTANCES") }
+    for _ in 0u64..icnt {
+        let idx = read_u32_le(bytes, mut off)?.to_u64()
+        if idx >= ENGINE_INSTANCES { fail vfx_err("VFX snapshot instance index out of range") }
+        while s.instances.len() <= idx { s.instances.push(Instance.default()) }
+        s.instances[idx] = read_instance(bytes, mut off)?
+    }
+
+    let ec = read_u32_le(bytes, mut off)?.to_u64()
+    let expected_ec = if plan.emitter_count.to_u64() < PLAN_EMITTERS { plan.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    if ec != expected_ec { fail vfx_err("VFX snapshot emitter count mismatch with active plan") }
+    for ei in 0u64..ec {
+        s.emitters[ei] = read_stats(bytes, mut off)?
+        s.heads[ei] = read_u32_le(bytes, mut off)?
+        s.scene_casts[ei] = [read_u32_le(bytes, mut off)?, read_u32_le(bytes, mut off)?]
+    }
+
+    let side = read_u32_le(bytes, mut off)?
+    let qcount = read_u32_le(bytes, mut off)?.to_u64()
+    if side > 1u32 || qcount > ENGINE_MAX_EVENT_GROUPS { fail vfx_err("VFX snapshot event queue header out of range") }
+    s.side = side
+    s.count = qcount.to_u32()
+    for _ in 0u64..qcount {
+        let ev = Pending {
+            handle: read_u32_le(bytes, mut off)?, target: read_u32_le(bytes, mut off)?,
+            count: read_u32_le(bytes, mut off)?, tick: read_u32_le(bytes, mut off)?,
+            parent: read_u32_le(bytes, mut off)?, parent_emitter: read_u32_le(bytes, mut off)?,
+            event: read_u32_le(bytes, mut off)?, ordinal: read_u32_le(bytes, mut off)?,
+            point: read_f32_3(bytes, mut off)?, normal: read_f32_3(bytes, mut off)?,
+            velocity: read_f32_3(bytes, mut off)?, tint: read_f32_4(bytes, mut off)?,
+            attrs: read_f32_4(bytes, mut off)?, inherit: read_f32_le(bytes, mut off)?,
+            flags: read_u32_le(bytes, mut off)?,
+        }
+        if side == 0u32 { s.pending0.push(ev) } else { s.pending1.push(ev) }
+    }
+
+    for ei in 0u64..ec {
+        let e = plan.emitters[ei]
+        let live = read_u32_le(bytes, mut off)?
+        if live > e.capacity || live != s.emitters[ei].live {
+            fail vfx_err("VFX snapshot particle live count mismatch")
+        }
+        if e.capacity > 0u32 && s.heads[ei] >= e.capacity {
+            fail vfx_err("VFX snapshot emitter ring head out of range")
+        }
+        for j in 0u32..live {
+            s.particles[ring_slot(e, s.heads[ei], j)] = read_particle(bytes, mut off)?
+        }
+    }
+    if off < bytes.len() { s.frame = read_f32_3(bytes, mut off)? }
+    s
+}

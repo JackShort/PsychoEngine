@@ -1,0 +1,662 @@
+/// The nodes, options and results of a content graph, read from JSON.
+namespace pe_pcg
+
+pub const MAX_PCG_NODES: u64 = 4096u64
+pub const MAX_PCG_POINTS: u64 = 1_048_576u64
+pub const MAX_PCG_SPAWNS: u64 = 262_144u64
+
+@derive(Eq)
+pub struct PcgPoint {
+    pub slot: u32
+    pub variation: u32
+    pub transform: Transform
+    pub tags: Vec<str>
+    pub surface: Option<TerrainSurfaceSample>
+    pub surface_mode: SurfaceMode
+}
+
+pub fn PcgPoint.clone_point(p: PcgPoint) -> PcgPoint {
+    let tags = Vec.with_capacity<str>(p.tags.len())
+    for i in 0u64..p.tags.len() { tags.push(p.tags[i].clone()) }
+    let surf: Option<TerrainSurfaceSample> = match p.surface {
+        .Some(s) => .Some(s.clone_sample())
+        .None => .None
+    }
+    PcgPoint { slot: p.slot, variation: p.variation, transform: p.transform, tags: move tags, surface: move surf, surface_mode: p.surface_mode }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SampleMode {
+    Random
+    Grid
+    Terrain
+    Spline
+}
+
+pub fn SampleMode.from_str(s: str) -> SampleMode fails { PcgError } {
+    if s == "random" { return .Random }
+    if s == "grid" { return .Grid }
+    if s == "terrain" { return .Terrain }
+    if s == "spline" { return .Spline }
+    fail pcg_err("Unknown SampleMode $s")
+}
+
+pub enum PcgNode {
+    Sample {
+        id: str
+        mode: SampleMode
+        bounds: Option<[f32; 4]>
+        regions: Vec<Region>
+        spline: Option<Curve>
+        count: Option<u64>
+        spacing: Option<f32>
+        attempts: u16
+        conform_terrain: bool
+        align_normal: bool
+        seed_offset: u32
+        tags: Vec<str>
+        surface_mode: SurfaceMode
+    }
+    Filter {
+        id: str
+        input: Option<str>
+        inputs: Vec<str>
+        max_slope_degrees: Option<f32>
+        min_slope_degrees: Option<f32>
+        height_range: Option<[f32; 2]>
+        max_water_depth: Option<f32>
+        clear_paths: bool
+        include_regions: Vec<Region>
+        exclude_regions: Vec<Region>
+        exclude_tags: Vec<str>
+        exclude_radius: f32
+        require_tags: Vec<str>
+        clearance: Option<f32>
+        filter: QueryFilter
+        density: Option<f32>
+        spacing: Option<f32>
+        surface_mode: Option<SurfaceMode>
+        min_flow: Option<f32>
+        max_flow: Option<f32>
+        min_wear: Option<f32>
+        max_wear: Option<f32>
+        min_sediment: Option<f32>
+        min_talus: Option<f32>
+        min_wetness: Option<f32>
+        max_wetness: Option<f32>
+        cave_interior: Option<bool>
+        overhang: Option<bool>
+        terrain_material: Option<str>
+        terrain_region: Option<str>
+        avoid_roads: Option<bool>
+    }
+    Transform {
+        id: str
+        input: str
+        offset: [f32; 3]
+        jitter_translation: [f32; 3]
+        yaw_degrees: Option<[f32; 2]>
+        pitch_degrees: Option<[f32; 2]>
+        roll_degrees: Option<[f32; 2]>
+        scale: Option<[f32; 2]>
+        align_normal: bool
+        snap_terrain: bool
+        add_tags: Vec<str>
+        surface_mode: Option<SurfaceMode>
+    }
+    Merge {
+        id: str
+        inputs: Vec<str>
+    }
+    SpawnPrefab {
+        id: str
+        input: str
+        prefab: str
+        overrides: pe_codec.SortedMap<std.json.Value>
+        tags: Vec<str>
+        max_instances: Option<u64>
+    }
+}
+
+pub fn PcgNode.id(n: PcgNode) -> str {
+    match n {
+        .Sample { id, .. } => id.clone()
+        .Filter { id, .. } => id.clone()
+        .Transform { id, .. } => id.clone()
+        .Merge { id, .. } => id.clone()
+        .SpawnPrefab { id, .. } => id.clone()
+    }
+}
+
+pub fn PcgNode.from_json(v: std.json.Value) -> PcgNode fails { PcgError } {
+    let .Some(ty) = jget_str(v, "type") else { fail pcg_err("PcgNode requires type") }
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("PcgNode requires id") }
+    if ty == "sample" {
+        jcheck_fields(v, [
+            "type", "id", "mode", "bounds", "regions", "spline", "count", "spacing",
+            "attempts", "conformTerrain", "alignNormal", "seedOffset", "tags", "surfaceMode",
+        ], "PcgNode.sample")?
+        let mode: SampleMode = match jget_str(v, "mode") { .Some(s) => SampleMode.from_str(s)?, .None => .Random }
+        let bounds: Option<[f32; 4]> = match jget(v, "bounds") { .Some(bv) => if bv is .Null { .None } else { j_as_vec4_f32(bv) }, .None => .None }
+        let regions = match jget(v, "regions") { .Some(rv) => regions_from_json(rv)?, .None => Vec.new<Region>() }
+        let spline: Option<Curve> = match jget(v, "spline") { .Some(sv) => if sv is .Null { .None } else { .Some(Curve.from_json(sv)?) }, .None => .None }
+        let tags = match jget(v, "tags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let surface_mode: SurfaceMode = match jget_str(v, "surfaceMode") { .Some(s) => SurfaceMode.from_str(s)?, .None => .Top }
+        return .Sample {
+            id, mode, bounds, regions: move regions, spline: move spline,
+            count: jget_u64(v, "count"), spacing: jget_f32(v, "spacing"),
+            attempts: (jget_u64(v, "attempts") ?? 8u64).to_u16(),
+            conform_terrain: jget_bool(v, "conformTerrain") ?? true,
+            align_normal: jget_flag(v, "alignNormal"),
+            seed_offset: (jget_u64(v, "seedOffset") ?? 0u64).to_u32(),
+            tags: move tags, surface_mode,
+        }
+    }
+    if ty == "filter" {
+        jcheck_fields(v, [
+            "type", "id", "input", "inputs", "maxSlopeDegrees", "minSlopeDegrees", "heightRange",
+            "maxWaterDepth", "clearPaths", "includeRegions", "excludeRegions", "excludeTags",
+            "excludeRadius", "requireTags", "clearance", "filter", "density", "spacing",
+            "surfaceMode", "minFlow", "maxFlow", "minWear", "maxWear", "minSediment", "minTalus",
+            "minWetness", "maxWetness", "caveInterior", "overhang", "terrainMaterial",
+            "terrainRegion", "avoidRoads",
+        ], "PcgNode.filter")?
+        let inputs = match jget(v, "inputs") { .Some(iv) => j_as_str_vec(iv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let height_range: Option<[f32; 2]> = match jget(v, "heightRange") { .Some(hv) => if hv is .Null { .None } else { j_as_vec2_f32(hv) }, .None => .None }
+        let inc = match jget(v, "includeRegions") { .Some(rv) => regions_from_json(rv)?, .None => Vec.new<Region>() }
+        let exc = match jget(v, "excludeRegions") { .Some(rv) => regions_from_json(rv)?, .None => Vec.new<Region>() }
+        let exc_tags = match jget(v, "excludeTags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let req_tags = match jget(v, "requireTags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let filter = match jget(v, "filter") { .Some(fv) => QueryFilter.from_json(fv)?, .None => QueryFilter.default() }
+        let surface_mode: Option<SurfaceMode> = match jget_str(v, "surfaceMode") { .Some(s) => .Some(SurfaceMode.from_str(s)?), .None => .None }
+        return .Filter {
+            id, input: jget_str(v, "input"), inputs: move inputs,
+            max_slope_degrees: jget_f32(v, "maxSlopeDegrees"),
+            min_slope_degrees: jget_f32(v, "minSlopeDegrees"),
+            height_range, max_water_depth: jget_f32(v, "maxWaterDepth"),
+            clear_paths: jget_flag(v, "clearPaths"),
+            include_regions: move inc, exclude_regions: move exc,
+            exclude_tags: move exc_tags, exclude_radius: jget_f32(v, "excludeRadius") ?? 2.0f32,
+            require_tags: move req_tags, clearance: jget_f32(v, "clearance"),
+            filter: move filter, density: jget_f32(v, "density"), spacing: jget_f32(v, "spacing"),
+            surface_mode, min_flow: jget_f32(v, "minFlow"), max_flow: jget_f32(v, "maxFlow"),
+            min_wear: jget_f32(v, "minWear"), max_wear: jget_f32(v, "maxWear"),
+            min_sediment: jget_f32(v, "minSediment"), min_talus: jget_f32(v, "minTalus"),
+            min_wetness: jget_f32(v, "minWetness"), max_wetness: jget_f32(v, "maxWetness"),
+            cave_interior: jget_bool(v, "caveInterior"), overhang: jget_bool(v, "overhang"),
+            terrain_material: jget_str(v, "terrainMaterial"), terrain_region: jget_str(v, "terrainRegion"),
+            avoid_roads: jget_bool(v, "avoidRoads"),
+        }
+    }
+    if ty == "transform" {
+        jcheck_fields(v, [
+            "type", "id", "input", "offset", "jitterTranslation", "yawDegrees", "pitchDegrees",
+            "rollDegrees", "scale", "alignNormal", "snapTerrain", "addTags", "surfaceMode",
+        ], "PcgNode.transform")?
+        let .Some(input) = jget_str(v, "input") else { fail pcg_err("PcgNode.transform requires input") }
+        let offset = match jget(v, "offset") { .Some(ov) => j_as_vec3_f32(ov) ?? [0.0f32; 3], .None => [0.0f32; 3] }
+        let jitter = match jget(v, "jitterTranslation") { .Some(jv) => j_as_vec3_f32(jv) ?? [0.0f32; 3], .None => [0.0f32; 3] }
+        let yaw: Option<[f32; 2]> = match jget(v, "yawDegrees") { .Some(yv) => if yv is .Null { .None } else { j_as_vec2_f32(yv) }, .None => .None }
+        let pitch: Option<[f32; 2]> = match jget(v, "pitchDegrees") { .Some(pv) => if pv is .Null { .None } else { j_as_vec2_f32(pv) }, .None => .None }
+        let roll: Option<[f32; 2]> = match jget(v, "rollDegrees") { .Some(rv) => if rv is .Null { .None } else { j_as_vec2_f32(rv) }, .None => .None }
+        let scale: Option<[f32; 2]> = match jget(v, "scale") { .Some(sv) => if sv is .Null { .None } else { j_as_vec2_f32(sv) }, .None => .None }
+        let add_tags = match jget(v, "addTags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let surface_mode: Option<SurfaceMode> = match jget_str(v, "surfaceMode") { .Some(s) => .Some(SurfaceMode.from_str(s)?), .None => .None }
+        return .Transform {
+            id, input, offset, jitter_translation: jitter, yaw_degrees: yaw, pitch_degrees: pitch,
+            roll_degrees: roll, scale, align_normal: jget_flag(v, "alignNormal"),
+            snap_terrain: jget_flag(v, "snapTerrain"), add_tags: move add_tags, surface_mode,
+        }
+    }
+    if ty == "merge" {
+        jcheck_fields(v, ["type", "id", "inputs"], "PcgNode.merge")?
+        let .Some(iv) = jget(v, "inputs") else { fail pcg_err("PcgNode.merge requires inputs") }
+        let .Some(inputs) = j_as_str_vec(iv) else { fail pcg_err("Invalid merge inputs") }
+        return .Merge { id, inputs: move inputs }
+    }
+    if ty == "spawnPrefab" {
+        jcheck_fields(v, ["type", "id", "input", "prefab", "overrides", "tags", "maxInstances"], "PcgNode.spawnPrefab")?
+        let .Some(input) = jget_str(v, "input") else { fail pcg_err("PcgNode.spawnPrefab requires input") }
+        let .Some(prefab) = jget_str(v, "prefab") else { fail pcg_err("PcgNode.spawnPrefab requires prefab") }
+        let ovs = pe_codec.SortedMap.new<std.json.Value>()
+        if jget(v, "overrides") is .Some(ov) {
+            match ov {
+                .Object { keys, values } => {
+                    let n = min_u64(keys.len(), values.len())
+                    for i in 0u64..n { let _ = ovs.insert(keys[i].clone(), jclone(values[i])) }
+                }
+                _ => {}
+            }
+        }
+        let tags = match jget(v, "tags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        return .SpawnPrefab { id, input, prefab, overrides: move ovs, tags: move tags, max_instances: jget_u64(v, "maxInstances") }
+    }
+    fail pcg_err("Unknown PCG node type $ty")
+}
+
+pub struct PcgHiGenOptions {
+    pub enabled: bool
+    pub focus: Option<[f32; 2]>
+    pub cell_size: Option<f32>
+    pub load_radius: Option<i32>
+    pub evict_radius: Option<i32>
+    pub grid_dim: Option<u32>
+    pub density: Option<f32>
+    pub max_slope_degrees: Option<f32>
+    pub max_water_depth: Option<f32>
+    pub align_normal: Option<bool>
+    pub exclusion_radius: Option<f32>
+    pub tiers: Vec<HiGenTierSpec>
+}
+
+pub fn PcgHiGenOptions.from_json(v: std.json.Value) -> PcgHiGenOptions fails { PcgError } {
+    if v is .Null {
+        return PcgHiGenOptions {
+            enabled: false, focus: .None, cell_size: .None, load_radius: .None,
+            evict_radius: .None, grid_dim: .None, density: .None, max_slope_degrees: .None,
+            max_water_depth: .None, align_normal: .None, exclusion_radius: .None,
+            tiers: Vec.new<HiGenTierSpec>(),
+        }
+    }
+    if v is .Bool { value } {
+        return PcgHiGenOptions {
+            enabled: value, focus: .None, cell_size: .None, load_radius: .None,
+            evict_radius: .None, grid_dim: .None, density: .None, max_slope_degrees: .None,
+            max_water_depth: .None, align_normal: .None, exclusion_radius: .None,
+            tiers: Vec.new<HiGenTierSpec>(),
+        }
+    }
+    if !v.is_object() { fail pcg_err("higen option must be a boolean or object") }
+    jcheck_fields(v, [
+        "enabled", "focus", "cellSize", "loadRadius", "evictRadius", "gridDim",
+        "density", "maxSlopeDegrees", "maxWaterDepth", "alignNormal", "exclusionRadius", "tiers",
+    ], "PcgHiGenOptions")?
+    let enabled = jget_bool(v, "enabled") ?? true
+    let focus: Option<[f32; 2]> = match jget(v, "focus") {
+        .Some(fv) => if fv is .Null { .None } else { j_as_vec2_f32(fv) }
+        .None => .None
+    }
+    let cell_size = jget_f32(v, "cellSize")
+    let load_radius: Option<i32> = match jget_i64(v, "loadRadius") { .Some(n) => .Some(n.to_i32()), .None => .None }
+    let evict_radius: Option<i32> = match jget_i64(v, "evictRadius") { .Some(n) => .Some(n.to_i32()), .None => .None }
+    let grid_dim: Option<u32> = match jget_u64(v, "gridDim") { .Some(n) => .Some(n.to_u32()), .None => .None }
+    let tiers = Vec.new<HiGenTierSpec>()
+    if jget(v, "tiers") is .Some(.List { items }) {
+        let base_cfg = HiGenConfig.default_open_world(1u32)
+        for i in 0u64..items.len() {
+            let tv = items[i]
+            if !tv.is_object() { fail pcg_err("higen.tiers[$i] must be an object") }
+            let tmpl_i = min_u64(i, base_cfg.tiers.len() - 1u64)
+            let sp = base_cfg.tiers[tmpl_i].clone_spec()
+            if jget_str(tv, "name") is .Some(nm) { sp.name = move nm }
+            if jget_f32(tv, "cellSize") is .Some(cs) { sp.cell_size_m = cs }
+            if jget_i64(tv, "loadRadius") is .Some(lr) { sp.load_radius_cells = lr.to_i32() }
+            if jget_i64(tv, "evictRadius") is .Some(er) { sp.evict_radius_cells = er.to_i32() }
+            if jget_u64(tv, "cacheCapacity") is .Some(cc) { sp.cache_capacity = cc.to_u32() }
+            if jget_u64(tv, "gridDim") is .Some(gd) { sp.grid_dim = gd.to_u32() }
+            if jget_f32(tv, "density") is .Some(dn) { sp.density = dn }
+            if jget_f32(tv, "maxSlopeDegrees") is .Some(ms) { sp.max_slope_degrees = .Some(ms) }
+            if jget_f32(tv, "maxWaterDepth") is .Some(mw) { sp.max_water_depth = .Some(mw) }
+            if jget_bool(tv, "alignNormal") is .Some(an) { sp.align_normal = an }
+            if jget_f32(tv, "exclusionRadius") is .Some(exr) { sp.exclusion_radius_m = exr }
+            if jget_u64(tv, "meshId") is .Some(mid) { sp.mesh_id = mid.to_u32() }
+            if jget_u64(tv, "materialId") is .Some(mtid) { sp.material_id = mtid.to_u32() }
+            if sp.evict_radius_cells < sp.load_radius_cells { sp.evict_radius_cells = sp.load_radius_cells + 1i32 }
+            let side = (sp.load_radius_cells * 2i32 + 1i32).to_u32()
+            let need = side * side
+            if sp.cache_capacity < need { sp.cache_capacity = need * 2u32 }
+            tiers.push(move sp)
+        }
+    }
+    PcgHiGenOptions {
+        enabled, focus, cell_size, load_radius, evict_radius, grid_dim,
+        density: jget_f32(v, "density"),
+        max_slope_degrees: jget_f32(v, "maxSlopeDegrees"),
+        max_water_depth: jget_f32(v, "maxWaterDepth"),
+        align_normal: jget_bool(v, "alignNormal"),
+        exclusion_radius: jget_f32(v, "exclusionRadius"),
+        tiers: move tiers,
+    }
+}
+
+pub struct PcgHlodOptions {
+    pub enabled: bool
+    pub cell_size: f32
+    pub tiers: Vec<u32>
+    pub config: HlodBakeConfig
+    pub include_buffers: bool
+}
+
+pub fn PcgHlodOptions.from_json(v: std.json.Value) -> PcgHlodOptions fails { PcgError } {
+    let all_tiers = Vec.with_capacity<u32>(3u64)
+    all_tiers.push(0u32); all_tiers.push(1u32); all_tiers.push(2u32)
+    if v is .Null {
+        return PcgHlodOptions {
+            enabled: false, cell_size: 64.0f32, tiers: move all_tiers,
+            config: HlodBakeConfig.default(), include_buffers: false,
+        }
+    }
+    if v is .Bool { value } {
+        return PcgHlodOptions {
+            enabled: value, cell_size: 64.0f32, tiers: move all_tiers,
+            config: HlodBakeConfig.default(), include_buffers: false,
+        }
+    }
+    if !v.is_object() { fail pcg_err("hlod option must be a boolean or object") }
+    jcheck_fields(v, [
+        "enabled", "cellSize", "tiers", "targetRatio", "minTriangles", "maxTriangles",
+        "weldEpsilon", "boundaryWeight", "maxQemError", "hlod0Distance", "hlod1Distance",
+        "octaGrid", "includeBuffers", "instances",
+    ], "PcgHlodOptions")?
+    let enabled = jget_bool(v, "enabled") ?? true
+    let cell_size = jget_f32(v, "cellSize") ?? 64.0f32
+    if !std.f32.is_finite(cell_size) || cell_size < 4.0f32 || cell_size > 2048.0f32 {
+        fail pcg_err("hlod.cellSize must be 4–2048 m")
+    }
+    let cfg = HlodBakeConfig.default()
+    if jget_f32(v, "targetRatio") is .Some(tr) {
+        if !std.f32.is_finite(tr) || tr < 0.02f32 || tr > 1.0f32 {
+            fail pcg_err("hlod.targetRatio must be in [0.02, 1.0]")
+        }
+        cfg.hlod1_target_ratio = tr
+    }
+    if jget_u64(v, "minTriangles") is .Some(mn) { cfg.hlod1_min_triangles = max_u64(mn, 4u64).to_u32() }
+    if jget_u64(v, "maxTriangles") is .Some(mx) { cfg.hlod1_max_triangles = max_u64(mx, 4u64).to_u32() }
+    if jget_f32(v, "weldEpsilon") is .Some(we) { cfg.weld_epsilon = pe_math.f32_max(we, 1.0e-5f32) }
+    if jget_f64(v, "boundaryWeight") is .Some(bw) { cfg.boundary_weight = pe_math.f64_max(bw, 0.0) }
+    if jget_f64(v, "maxQemError") is .Some(me) { cfg.max_qem_error = pe_math.f64_max(me, 0.0) }
+    if jget_f32(v, "hlod0Distance") is .Some(d0) { cfg.hlod0_distance_m = pe_math.f32_max(d0, 1.0f32) }
+    if jget_f32(v, "hlod1Distance") is .Some(d1) { cfg.hlod1_distance_m = pe_math.f32_max(d1, cfg.hlod0_distance_m) }
+    if jget_u64(v, "octaGrid") is .Some(og) { cfg.hlod2_octa_grid = max_u64(og, 2u64).to_u32() }
+
+    let tiers = Vec.new<u32>()
+    match jget(v, "tiers") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                if j_as_u64(items[i]) is .Some(t) && t <= 2u64 {
+                    let dup = for k in 0u64..tiers.len() { if tiers[k] == t.to_u32() { break true } } else { false }
+                    if !dup { tiers.push(t.to_u32()) }
+                } else {
+                    fail pcg_err("hlod.tiers entries must be integers in 0..=2")
+                }
+            }
+            if tiers.is_empty() { tiers.push(0u32); tiers.push(1u32); tiers.push(2u32) }
+        }
+        .Some(tv) => {
+            if tv is .Null {
+                tiers.push(0u32); tiers.push(1u32); tiers.push(2u32)
+            } else if j_as_u64(tv) is .Some(cnt) && cnt >= 1u64 && cnt <= 3u64 {
+                for t in 0u64..cnt { tiers.push(t.to_u32()) }
+            } else {
+                fail pcg_err("hlod.tiers must be 1..=3 or an array of tier indices [0,1,2]")
+            }
+        }
+        .None => { tiers.push(0u32); tiers.push(1u32); tiers.push(2u32) }
+    }
+    PcgHlodOptions {
+        enabled, cell_size, tiers: move tiers, config: cfg,
+        include_buffers: jget_flag(v, "includeBuffers"),
+    }
+}
+
+pub struct PcgGpuPlanOptions {
+    pub enabled: bool
+    pub grid_nx: Option<u32>
+    pub grid_nz: Option<u32>
+    pub bounds: Option<[f32; 4]>
+    pub heightfield_res: u32
+    pub jitter: Option<f32>
+    pub align_normal: Option<bool>
+    pub density: Option<f32>
+    pub max_slope_degrees: Option<f32>
+    pub min_slope_degrees: Option<f32>
+    pub max_water_depth: Option<f32>
+    pub height_range: Option<[f32; 2]>
+    pub yaw_degrees: Option<[f32; 2]>
+    pub max_tilt_degrees: Option<f32>
+    pub scale_range: Option<[f32; 2]>
+    pub y_offset: Option<f32>
+    pub max_instances: Option<u32>
+    pub mesh_id: u32
+    pub material_id: u32
+    pub mesh_index_count: u32
+    pub first_index: u32
+    pub evaluate_cpu: bool
+    pub include_instances: bool
+}
+
+pub fn PcgGpuPlanOptions.from_json(v: std.json.Value) -> PcgGpuPlanOptions fails { PcgError } {
+    let base = PcgGpuPlanOptions {
+        enabled: false, grid_nx: .None, grid_nz: .None, bounds: .None,
+        heightfield_res: 33u32, jitter: .None, align_normal: .None, density: .None,
+        max_slope_degrees: .None, min_slope_degrees: .None, max_water_depth: .None,
+        height_range: .None, yaw_degrees: .None, max_tilt_degrees: .None,
+        scale_range: .None, y_offset: .None, max_instances: .None,
+        mesh_id: 0u32, material_id: 0u32, mesh_index_count: 36u32, first_index: 0u32,
+        evaluate_cpu: true, include_instances: false,
+    }
+    if v is .Null { return base }
+    if v is .Bool { value } { base.enabled = value; return base }
+    if !v.is_object() { fail pcg_err("gpuPlan option must be a boolean or object") }
+    jcheck_fields(v, [
+        "enabled", "gridNx", "gridNz", "bounds", "heightfieldResolution", "jitter",
+        "alignNormal", "density", "maxSlopeDegrees", "minSlopeDegrees", "maxWaterDepth",
+        "heightRange", "yawDegrees", "maxTiltDegrees", "scaleRange", "yOffset",
+        "maxInstances", "meshId", "materialId", "meshIndexCount", "firstIndex",
+        "evaluateCpu", "includeInstances",
+    ], "PcgGpuPlanOptions")?
+    base.enabled = jget_bool(v, "enabled") ?? true
+    if jget_u64(v, "gridNx") is .Some(n) { base.grid_nx = .Some(n.to_u32()) }
+    if jget_u64(v, "gridNz") is .Some(n) { base.grid_nz = .Some(n.to_u32()) }
+    if jget(v, "bounds") is .Some(bv) && !(bv is .Null) { base.bounds = j_as_vec4_f32(bv) }
+    if jget_u64(v, "heightfieldResolution") is .Some(hr) { base.heightfield_res = max_u64(min_u64(hr, 257u64), 2u64).to_u32() }
+    base.jitter = jget_f32(v, "jitter")
+    base.align_normal = jget_bool(v, "alignNormal")
+    base.density = jget_f32(v, "density")
+    base.max_slope_degrees = jget_f32(v, "maxSlopeDegrees")
+    base.min_slope_degrees = jget_f32(v, "minSlopeDegrees")
+    base.max_water_depth = jget_f32(v, "maxWaterDepth")
+    if jget(v, "heightRange") is .Some(hr) && !(hr is .Null) { base.height_range = j_as_vec2_f32(hr) }
+    if jget(v, "yawDegrees") is .Some(yr) && !(yr is .Null) { base.yaw_degrees = j_as_vec2_f32(yr) }
+    base.max_tilt_degrees = jget_f32(v, "maxTiltDegrees")
+    if jget(v, "scaleRange") is .Some(sr) && !(sr is .Null) { base.scale_range = j_as_vec2_f32(sr) }
+    base.y_offset = jget_f32(v, "yOffset")
+    if jget_u64(v, "maxInstances") is .Some(mi) { base.max_instances = .Some(mi.to_u32()) }
+    if jget_u64(v, "meshId") is .Some(mid) { base.mesh_id = mid.to_u32() }
+    if jget_u64(v, "materialId") is .Some(mtid) { base.material_id = mtid.to_u32() }
+    if jget_u64(v, "meshIndexCount") is .Some(ic) { base.mesh_index_count = ic.to_u32() }
+    if jget_u64(v, "firstIndex") is .Some(fi) { base.first_index = fi.to_u32() }
+    base.evaluate_cpu = jget_bool(v, "evaluateCpu") ?? true
+    base.include_instances = jget_flag(v, "includeInstances")
+    base
+}
+
+pub struct PcgGraph {
+    pub seed: u32
+    pub nodes: Vec<PcgNode>
+    pub higen: Option<PcgHiGenOptions> = .None
+    pub hlod: Option<PcgHlodOptions> = .None
+    pub gpu_plan: Option<PcgGpuPlanOptions> = .None
+}
+
+pub fn PcgGraph.from_json(v: std.json.Value) -> PcgGraph fails { PcgError } {
+    jcheck_fields(v, ["seed", "nodes", "higen", "hlod", "gpuPlan"], "PcgGraph")?
+    let seed = (jget_u64(v, "seed") ?? 42u64).to_u32()
+    let higen_opt: Option<PcgHiGenOptions> = match jget(v, "higen") {
+        .Some(hv) => {
+            let ho = PcgHiGenOptions.from_json(hv)?
+            if ho.enabled { .Some(move ho) } else { .None }
+        }
+        .None => .None
+    }
+    let hlod_opt: Option<PcgHlodOptions> = match jget(v, "hlod") {
+        .Some(hv) => {
+            let ho = PcgHlodOptions.from_json(hv)?
+            if ho.enabled { .Some(move ho) } else { .None }
+        }
+        .None => .None
+    }
+    let gpu_opt: Option<PcgGpuPlanOptions> = match jget(v, "gpuPlan") {
+        .Some(gv) => {
+            let go = PcgGpuPlanOptions.from_json(gv)?
+            if go.enabled { .Some(move go) } else { .None }
+        }
+        .None => .None
+    }
+    let nodes = Vec.new<PcgNode>()
+    match jget(v, "nodes") {
+        .Some(.List { items }) => { for i in 0u64..items.len() { nodes.push(PcgNode.from_json(items[i])?) } }
+        .Some(.Null) | .None => {
+            if higen_opt is .None && gpu_opt is .None {
+                fail pcg_err("PcgGraph requires nodes")
+            }
+        }
+        _ => fail pcg_err("PcgGraph.nodes must be an array")
+    }
+    PcgGraph { seed, nodes: move nodes, higen: move higen_opt, hlod: move hlod_opt, gpu_plan: move gpu_opt }
+}
+
+pub struct PcgSpawn {
+    pub node_id: str
+    pub slot: u32
+    pub variation: u32
+    pub prefab: str
+    pub transform: Transform
+    pub overrides: pe_codec.SortedMap<std.json.Value>
+    pub tags: Vec<str>
+}
+
+pub struct PcgNodeStats {
+    pub input: u64
+    pub output: u64
+    pub rejected: pe_codec.SortedMap<u64>
+}
+
+pub fn PcgNodeStats.to_json(s: PcgNodeStats) -> std.json.Value {
+    let o = JObj.new()
+    o.put("input", ju64(s.input))
+    o.put("output", ju64(s.output))
+    if !s.rejected.is_empty() {
+        let ro = JObj.new()
+        let ks = s.rejected.keys_cloned()
+        for i in 0u64..ks.len() {
+            if s.rejected.get_cloned(ks[i]) is .Some(cnt) { ro.put(ks[i], ju64(cnt)) }
+        }
+        o.put("rejected", ro.build())
+    }
+    o.build()
+}
+
+pub struct PcgResult {
+    pub spawns: Vec<PcgSpawn>
+    pub stats: pe_codec.SortedMap<PcgNodeStats>
+    pub bounds: [f32; 4]
+    pub sink_count: u64
+}
+
+@deterministic
+pub fn pcg_node_seed(graph_seed: u32, node_id: str, extra: u32) -> u32 {
+    let hash = pe_codec.digest_str(node_id)
+    let h = parse_hex8_u32(hash)
+    pe_math.mix(graph_seed ^ h ^ pe_math.mix(extra))
+}
+
+@deterministic
+priv fn bounds_of_regions(regions: [Region]) -> [f32; 4] fails { PcgError } {
+    let min_x = 1.0e38f32; let min_z = 1.0e38f32; let max_x = -1.0e38f32; let max_z = -1.0e38f32
+    for i in 0u64..regions.len() {
+        let poly = regions[i].normalized()?
+        for k in 0u64..poly.outer.pts.len() {
+            let p = poly.outer.pts[k]
+            min_x = pe_math.f32_min(min_x, p[0u64].to_f32())
+            min_z = pe_math.f32_min(min_z, p[1u64].to_f32())
+            max_x = pe_math.f32_max(max_x, p[0u64].to_f32())
+            max_z = pe_math.f32_max(max_z, p[1u64].to_f32())
+        }
+    }
+    if !(std.f32.is_finite(min_x) && std.f32.is_finite(min_z) && max_x > min_x && max_z > min_z) {
+        fail pcg_err("PCG regions must enclose positive area")
+    }
+    [min_x, min_z, max_x, max_z]
+}
+
+priv fn check_ordered_range_f32(r: [f32; 2], lo: f32, hi: f32, label: str) fails { PcgError } {
+    if !ordered_f32_pair(r, lo, hi) {
+        fail pcg_err("$label must be an ordered finite range in [$lo, $hi]")
+    }
+}
+
+@deterministic
+priv fn nearest_hit_idx(column: [TerrainSurfaceSample], allowed: [u64], target_y: f32) -> Option<u64> {
+    if allowed.is_empty() { return .None }
+    let best = allowed[0u64]
+    let best_d = std.f32.abs(column[best].point[1u64] - target_y)
+    for i in 1u64..allowed.len() {
+        let idx = allowed[i]
+        let d = std.f32.abs(column[idx].point[1u64] - target_y)
+        if d < best_d { best_d = d; best = idx }
+    }
+    .Some(best)
+}
+
+@deterministic
+priv fn nearest_col_idx(column: [TerrainSurfaceSample], target_y: f32) -> Option<u64> {
+    if column.is_empty() { return .None }
+    let best: u64 = 0u64
+    let best_d = std.f32.abs(column[0u64].point[1u64] - target_y)
+    for i in 1u64..column.len() {
+        let d = std.f32.abs(column[i].point[1u64] - target_y)
+        if d < best_d { best_d = d; best = i }
+    }
+    .Some(best)
+}
+
+priv fn bump_rej(mut map: pe_codec.SortedMap<u64>, key: str) {
+    let cur = map.get_cloned(key) ?? 0u64
+    let _ = map.insert(key.clone(), cur + 1u64)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn grid_variation(seed: u32, slot: u32) -> u32 {
+    pe_math.mix(seed ^ (slot * 73856093u32))
+}
+
+@deterministic
+pub fn PcgGraph.needs_space(g: PcgGraph) -> bool {
+    for ni in 0u64..g.nodes.len() {
+        match g.nodes[ni] {
+            .Filter { clearance, .. } => {
+                if clearance is .Some(_) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn bump_use(mut map: pe_codec.SortedMap<u64>, key: str) {
+    let cur = map.get_cloned(key) ?? 0u64
+    let _ = map.insert(key.clone(), cur + 1u64)
+}
+
+priv fn take_or_clone_stream(
+    mut streams: pe_codec.SortedMap<Vec<PcgPoint>>,
+    mut rem_uses: pe_codec.SortedMap<u64>,
+    name: str,
+) -> Option<Vec<PcgPoint>> {
+    let rem = rem_uses.get_cloned(name) ?? 0u64
+    if rem <= 1u64 {
+        let _ = rem_uses.insert(name.clone(), 0u64)
+        return streams.remove(name)
+    }
+    let _ = rem_uses.insert(name.clone(), rem - 1u64)
+    match streams.get_view(name) {
+        .Some(list) => {
+            let out = Vec.with_capacity<PcgPoint>(list.len())
+            for i in 0u64..list.len() { out.push(list[i].clone_point()) }
+            .Some(move out)
+        }
+        .None => .None
+    }
+}

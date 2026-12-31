@@ -1,0 +1,770 @@
+/// Writes and reads the snapshot of the online services.
+namespace pe_network
+
+/// Losslessly encodes the complete `OnlineSubsystemState` (all 9 EOS-equivalent domains)
+/// into canonical little-endian binary bytes for rollback-safe `PENT`+`W16O` persistence.
+@deterministic
+pub fn OnlineSubsystemState.encode_snapshot(st: OnlineSubsystemState, mut out: Vec<u8>) {
+    // 1. IdentityGraph
+    push_u32_le(mut out, st.identity.seed)
+    push_u64_le(mut out, st.identity.next_seq)
+    push_u32_le(mut out, st.identity.profiles.len().to_u32())
+    for i in 0u64..st.identity.profiles.len() {
+        if st.identity.profiles.val_at_view(i) is .Some(p) {
+            w16o_push_str(mut out, p.puid)
+            w16o_push_str(mut out, p.display_name)
+            push_u32_le(mut out, p.linked.len().to_u32())
+            for j in 0u64..p.linked.len() {
+                out.push(p.linked[j].platform.to_u8())
+                w16o_push_str(mut out, p.linked[j].external_id)
+            }
+            push_u32_le(mut out, p.scopes)
+            push_u64_le(mut out, p.created_at_ms)
+            push_u64_le(mut out, p.updated_at_ms)
+            out.push(if p.disabled { 1u8 } else { 0u8 })
+        }
+    }
+    w16o_push_str_map(mut out, st.identity.account_to_puid)
+    w16o_push_str_map(mut out, st.identity.merged_aliases)
+
+    // 2. TokenValidator
+    w16o_push_str(mut out, st.tokens.expected_issuer)
+    w16o_push_str(mut out, st.tokens.expected_audience)
+    push_u64_le(mut out, st.tokens.clock_skew_ms)
+    push_u64_le(mut out, st.tokens.max_nonce_cache)
+    w16o_push_str_map(mut out, st.tokens.keys)
+    w16o_push_u64_map(mut out, st.tokens.revoked_before_ms)
+    w16o_push_u64_map(mut out, st.tokens.seen_nonces)
+
+    // 3. TokenRefreshMachine
+    push_u64_le(mut out, st.refresh.config.window_ms)
+    push_u32_le(mut out, st.refresh.config.max_refreshes_per_window)
+    push_u64_le(mut out, st.refresh.config.min_interval_ms)
+    push_u64_le(mut out, st.refresh.config.cooldown_ms)
+    push_u64_le(mut out, st.refresh.config.access_ttl_ms)
+    w16o_push_str(mut out, st.refresh.issuer)
+    w16o_push_str(mut out, st.refresh.audience)
+    push_u32_le(mut out, st.refresh.sessions.len().to_u32())
+    for i in 0u64..st.refresh.sessions.len() {
+        if st.refresh.sessions.val_at_view(i) is .Some(sess) {
+            w16o_push_str(mut out, sess.puid)
+            out.push(sess.platform.to_u8())
+            w16o_push_str(mut out, sess.external_id)
+            push_u32_le(mut out, sess.scopes)
+            out.push(refresh_state_u32(sess.state).to_u8())
+            push_u32_le(mut out, sess.generation)
+            w16o_push_str(mut out, sess.refresh_secret_sha256)
+            push_u32_le(mut out, sess.prior_secrets.len().to_u32())
+            for j in 0u64..sess.prior_secrets.len() {
+                push_u32_le(mut out, sess.prior_secrets[j].generation)
+                w16o_push_str(mut out, sess.prior_secrets[j].secret_sha256)
+            }
+            push_u64_le(mut out, sess.window_start_ms)
+            push_u32_le(mut out, sess.attempts_in_window)
+            push_u64_le(mut out, sess.last_refresh_ms)
+            push_u64_le(mut out, sess.cooldown_until_ms)
+        }
+    }
+
+    // 4. MatchmakingQueue
+    push_u32_le(mut out, st.matchmaking.config.team_count)
+    push_u32_le(mut out, st.matchmaking.config.team_size)
+    push_f64_le(mut out, st.matchmaking.config.base_skill_window)
+    push_f64_le(mut out, st.matchmaking.config.skill_expand_per_sec)
+    push_f64_le(mut out, st.matchmaking.config.max_skill_window)
+    push_u32_le(mut out, st.matchmaking.config.base_max_ping_ms)
+    push_u32_le(mut out, st.matchmaking.config.ping_expand_per_sec_ms)
+    push_u32_le(mut out, st.matchmaking.config.max_ping_ms)
+    push_f64_le(mut out, st.matchmaking.config.party_skill_bonus)
+    push_u32_le(mut out, st.matchmaking.region_matrix.regions.len().to_u32())
+    for i in 0u64..st.matchmaking.region_matrix.regions.len() {
+        w16o_push_str(mut out, st.matchmaking.region_matrix.regions[i])
+    }
+    w16o_push_u32_map(mut out, st.matchmaking.region_matrix.inter_region_ms)
+    push_u64_le(mut out, st.matchmaking.next_match_seq)
+    push_u32_le(mut out, st.matchmaking.tickets.len().to_u32())
+    for i in 0u64..st.matchmaking.tickets.len() {
+        let tk = st.matchmaking.tickets[i]
+        w16o_push_str(mut out, tk.ticket_id)
+        w16o_push_opt_str(mut out, tk.party_id)
+        push_u64_le(mut out, tk.enqueued_ms)
+        push_f64_le(mut out, tk.effective_rating)
+        push_f64_le(mut out, tk.effective_rd)
+        w16o_push_u32_map(mut out, tk.effective_region_pings)
+        out.push(if tk.allow_backfill { 1u8 } else { 0u8 })
+        push_u32_le(mut out, tk.members.len().to_u32())
+        for m in 0u64..tk.members.len() {
+            let mem = tk.members[m]
+            w16o_push_str(mut out, mem.puid)
+            push_f64_le(mut out, mem.rating.rating)
+            push_f64_le(mut out, mem.rating.rd)
+            push_f64_le(mut out, mem.rating.volatility)
+            push_u32_le(mut out, mem.rating.matches_played)
+            w16o_push_u32_map(mut out, mem.region_pings)
+            push_u32_le(mut out, mem.blocked_puids.len().to_u32())
+            for bi in 0u64..mem.blocked_puids.len() {
+                w16o_push_str(mut out, mem.blocked_puids[bi])
+            }
+        }
+    }
+    w16o_push_str_map(mut out, st.matchmaking.queued_puids)
+    w16o_push_str_vec_map(mut out, st.matchmaking.blocked_by)
+
+    // 5. SocialService
+    w16o_push_str_vec_map(mut out, st.social.friends)
+    push_u32_le(mut out, st.social.pending_invites.len().to_u32())
+    for i in 0u64..st.social.pending_invites.len() {
+        let inv = st.social.pending_invites[i]
+        w16o_push_str(mut out, inv.from_puid)
+        w16o_push_str(mut out, inv.to_puid)
+        push_u64_le(mut out, inv.sent_at_ms)
+    }
+    w16o_push_str_vec_map(mut out, st.social.blocks)
+    push_u32_le(mut out, st.social.presences.len().to_u32())
+    for i in 0u64..st.social.presences.len() {
+        if st.social.presences.val_at_view(i) is .Some(pr) {
+            w16o_push_str(mut out, pr.puid)
+            out.push(presence_status_to_u8(pr.status))
+            w16o_push_str(mut out, pr.activity)
+            w16o_push_opt_str(mut out, pr.lobby_id)
+            out.push(if pr.joinable { 1u8 } else { 0u8 })
+            out.push(if pr.friends_only { 1u8 } else { 0u8 })
+            push_u32_le(mut out, pr.party_size)
+            push_u32_le(mut out, pr.party_max)
+            push_u64_le(mut out, pr.updated_at_ms)
+            w16o_push_str_map(mut out, pr.metadata)
+        }
+    }
+
+    // 6. StatsAchievementService
+    push_u32_le(mut out, st.stats.stat_defs.len().to_u32())
+    for i in 0u64..st.stats.stat_defs.len() {
+        if st.stats.stat_defs.val_at_view(i) is .Some(sd) {
+            w16o_push_str(mut out, sd.stat_id)
+            out.push(stat_agg_to_u8(sd.aggregation))
+            push_u64_le(mut out, sd.default_value.to_u64())
+            push_u64_le(mut out, sd.min_bound.to_u64())
+            push_u64_le(mut out, sd.max_bound.to_u64())
+        }
+    }
+    push_u32_le(mut out, st.stats.achievement_defs.len().to_u32())
+    for i in 0u64..st.stats.achievement_defs.len() {
+        if st.stats.achievement_defs.val_at_view(i) is .Some(ad) {
+            w16o_push_str(mut out, ad.achievement_id)
+            w16o_push_str(mut out, ad.title)
+            out.push(if ad.hidden { 1u8 } else { 0u8 })
+            push_u32_le(mut out, ad.conditions.len().to_u32())
+            for ci in 0u64..ad.conditions.len() {
+                w16o_push_str(mut out, ad.conditions[ci].stat_id)
+                out.push(cmp_op_to_u8(ad.conditions[ci].op))
+                push_u64_le(mut out, ad.conditions[ci].threshold.to_u64())
+            }
+        }
+    }
+    push_u32_le(mut out, st.stats.players.len().to_u32())
+    for i in 0u64..st.stats.players.len() {
+        if st.stats.players.key_at(i) is .Some(pk) && st.stats.players.val_at_view(i) is .Some(rec) {
+            w16o_push_str(mut out, pk.to_owned())
+            push_u32_le(mut out, rec.values.len().to_u32())
+            for j in 0u64..rec.values.len() {
+                if rec.values.key_at(j) is .Some(sk) && rec.values.val_at_view(j) is .Some(sv) {
+                    w16o_push_str(mut out, sk.to_owned())
+                    push_u64_le(mut out, sv.to_u64())
+                }
+            }
+            push_u32_le(mut out, rec.achievements.len().to_u32())
+            for j in 0u64..rec.achievements.len() {
+                if rec.achievements.val_at_view(j) is .Some(ap) {
+                    w16o_push_str(mut out, ap.achievement_id)
+                    out.push(if ap.unlocked { 1u8 } else { 0u8 })
+                    match ap.unlocked_at_ms {
+                        .Some(ts) => { out.push(1u8); push_u64_le(mut out, ts) }
+                        .None => { out.push(0u8) }
+                    }
+                    push_f32_le(mut out, ap.progress_pct)
+                }
+            }
+        }
+    }
+
+    // 7. CloudSaveService (per-player verified CLSV bundles)
+    push_u32_le(mut out, st.cloud_saves.player_slots.len().to_u32())
+    for i in 0u64..st.cloud_saves.player_slots.len() {
+        if st.cloud_saves.player_slots.key_at(i) is .Some(pk) {
+            let puid = pk.to_owned()
+            w16o_push_str(mut out, puid)
+            let clsv = st.cloud_saves.export_player_clsv(puid) catch { _ => Vec.new<u8>() }
+            write_len_bytes(mut out, clsv.view_of())
+        }
+    }
+
+    // 8. AntiCheatValidator
+    push_f64_le(mut out, st.anti_cheat.config.max_speed_mps)
+    push_f64_le(mut out, st.anti_cheat.config.max_vertical_speed_mps)
+    push_f64_le(mut out, st.anti_cheat.config.teleport_threshold_m)
+    push_f64_le(mut out, st.anti_cheat.config.speed_slack_ratio)
+    push_u64_le(mut out, st.anti_cheat.config.lag_comp_tolerance_ms)
+    push_u64_le(mut out, st.anti_cheat.config.min_fire_interval_ms)
+    push_u64_le(mut out, st.anti_cheat.config.fire_jitter_grace_ms)
+    push_u64_le(mut out, st.anti_cheat.config.max_resource_gain_per_event.to_u64())
+    push_f32_le(mut out, st.anti_cheat.config.kick_trust_threshold)
+    push_f32_le(mut out, st.anti_cheat.config.trust_recovery_per_sec)
+    push_u32_le(mut out, st.anti_cheat.players.len().to_u32())
+    for i in 0u64..st.anti_cheat.players.len() {
+        if st.anti_cheat.players.key_at(i) is .Some(pk) && st.anti_cheat.players.val_at_view(i) is .Some(ps) {
+            w16o_push_str(mut out, pk.to_owned())
+            out.push(if ps.has_pos { 1u8 } else { 0u8 })
+            push_f64_le(mut out, ps.last_pos[0u64])
+            push_f64_le(mut out, ps.last_pos[1u64])
+            push_f64_le(mut out, ps.last_pos[2u64])
+            push_u64_le(mut out, ps.last_move_ms)
+            push_f64_le(mut out, ps.horiz_slack_used_m)
+            push_f64_le(mut out, ps.vert_slack_used_m)
+            match ps.authorized_teleport_pos {
+                .Some(tp) => {
+                    out.push(1u8)
+                    push_f64_le(mut out, tp[0u64])
+                    push_f64_le(mut out, tp[1u64])
+                    push_f64_le(mut out, tp[2u64])
+                }
+                .None => { out.push(0u8) }
+            }
+            w16o_push_u64_map(mut out, ps.last_action_ms)
+            w16o_push_u64_map(mut out, ps.action_window_start_ms)
+            w16o_push_u32_map(mut out, ps.action_window_count)
+            w16o_push_u64_map(mut out, ps.cooldown_ready_ms)
+            push_f32_le(mut out, ps.trust_score)
+            push_u32_le(mut out, ps.flag_count)
+        }
+    }
+    push_u32_le(mut out, st.anti_cheat.events.len().to_u32())
+    for i in 0u64..st.anti_cheat.events.len() {
+        let ev = st.anti_cheat.events[i]
+        w16o_push_str(mut out, ev.puid)
+        out.push(ac_flag_kind_u32(ev.kind).to_u8())
+        out.push(ac_severity_u32(ev.severity).to_u8())
+        push_f32_le(mut out, ev.weight)
+        push_u64_le(mut out, ev.timestamp_ms)
+        push_f64_le(mut out, ev.measured)
+        push_f64_le(mut out, ev.limit)
+        w16o_push_str(mut out, ev.detail)
+    }
+
+    // 9. EntitlementLedger
+    push_u32_le(mut out, st.entitlements.entries.len().to_u32())
+    for i in 0u64..st.entitlements.entries.len() {
+        let e = st.entitlements.entries[i]
+        push_u64_le(mut out, e.seq)
+        w16o_push_str(mut out, e.tx_id)
+        w16o_push_str(mut out, e.puid)
+        w16o_push_str(mut out, e.item_id)
+        out.push(e.kind.to_u8())
+        out.push(e.op.to_u8())
+        push_u64_le(mut out, e.quantity)
+        push_u64_le(mut out, e.timestamp_ms)
+        w16o_push_str(mut out, e.chain_digest)
+    }
+    push_u32_le(mut out, st.entitlements.inventories.len().to_u32())
+    for i in 0u64..st.entitlements.inventories.len() {
+        if st.entitlements.inventories.key_at(i) is .Some(pk) && st.entitlements.inventories.val_at_view(i) is .Some(inv) {
+            w16o_push_str(mut out, pk.to_owned())
+            push_u32_le(mut out, inv.len().to_u32())
+            for j in 0u64..inv.len() {
+                if inv.val_at_view(j) is .Some(it) {
+                    w16o_push_str(mut out, it.item_id)
+                    out.push(it.kind.to_u8())
+                    push_u64_le(mut out, it.quantity)
+                    out.push(if it.revoked { 1u8 } else { 0u8 })
+                }
+            }
+        }
+    }
+    w16o_push_str(mut out, st.entitlements.ledger_digest)
+}
+
+/// Strictly bounds-checked lossless decoder for `OnlineSubsystemState`.
+/// Validates EVERY count against remaining bytes BEFORE allocating `Vec`, rejects non-finite
+/// floats, validates `MatchmakingConfig`, `Glicko2Rating`, `CLSV` bundles, and the chained
+/// BLAKE3 `EntitlementLedger` digest!
+@deterministic
+pub fn OnlineSubsystemState.decode_snapshot(bytes: [u8], mut pos: u64) -> OnlineSubsystemState fails { NetworkError } {
+    // 1. IdentityGraph
+    let id_seed = read_u32_le(bytes, mut pos)?
+    let id_next_seq = read_u64_le(bytes, mut pos)?
+    let prof_n = w16o_read_count(bytes, mut pos, 27u64, W16O_MAX_ENTRIES)?
+    let profiles = pe_codec.SortedMap.new<AccountProfile>()
+    for _ in 0u64..prof_n {
+        let puid = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let display_name = read_len_str(bytes, mut pos, ONLINE_MAX_DISPLAY_NAME_BYTES)?
+        let lnk_n = w16o_read_count(bytes, mut pos, 2u64, 16u64)?
+        let linked = Vec.with_capacity<AccountId>(lnk_n)
+        for _ in 0u64..lnk_n {
+            let pb = w16o_read_u8(bytes, mut pos)?
+            let .Some(platform) = PlatformKind.from_u8(pb) else {
+                fail net_fault("invalid_w16o", "invalid PlatformKind byte")
+            }
+            let ext_id = read_len_str(bytes, mut pos, ONLINE_MAX_EXT_ID_BYTES)?
+            linked.push(AccountId.new(platform, ext_id)?)
+        }
+        let scopes = read_u32_le(bytes, mut pos)?
+        let created_at_ms = read_u64_le(bytes, mut pos)?
+        let updated_at_ms = read_u64_le(bytes, mut pos)?
+        let disabled = w16o_read_bool(bytes, mut pos)?
+        let pk = puid.clone()
+        let _ = profiles.insert(move pk, AccountProfile {
+            puid: move puid
+            display_name: move display_name
+            linked: move linked
+            scopes
+            created_at_ms
+            updated_at_ms
+            disabled
+        })
+    }
+    let account_to_puid = w16o_read_str_map(bytes, mut pos, W16O_MAX_ENTRIES, 256u64, ONLINE_MAX_PUID_BYTES)?
+    let merged_aliases = w16o_read_str_map(bytes, mut pos, W16O_MAX_ENTRIES, ONLINE_MAX_PUID_BYTES, ONLINE_MAX_PUID_BYTES)?
+    let identity = IdentityGraph {
+        seed: id_seed
+        next_seq: id_next_seq
+        profiles: move profiles
+        account_to_puid: move account_to_puid
+        merged_aliases: move merged_aliases
+    }
+
+    // 2. TokenValidator
+    let tok_iss = read_len_str(bytes, mut pos, ONLINE_MAX_CLAIM_STR_BYTES)?
+    let tok_aud = read_len_str(bytes, mut pos, ONLINE_MAX_CLAIM_STR_BYTES)?
+    let tok_skew = read_u64_le(bytes, mut pos)?
+    let tok_max_nonces = read_u64_le(bytes, mut pos)?
+    let tok_keys = w16o_read_str_map(bytes, mut pos, 256u64, 64u64, W16O_MAX_STR_BYTES)?
+    let tok_revoked = w16o_read_u64_map(bytes, mut pos, W16O_MAX_ENTRIES, ONLINE_MAX_PUID_BYTES)?
+    let tok_nonces = w16o_read_u64_map(bytes, mut pos, W16O_MAX_ENTRIES, ONLINE_MAX_CLAIM_STR_BYTES)?
+    let tokens = TokenValidator {
+        expected_issuer: move tok_iss
+        expected_audience: move tok_aud
+        clock_skew_ms: tok_skew
+        keys: move tok_keys
+        revoked_before_ms: move tok_revoked
+        seen_nonces: move tok_nonces
+        max_nonce_cache: tok_max_nonces
+    }
+
+    // 3. TokenRefreshMachine
+    let rcfg = RefreshConfig {
+        window_ms: read_u64_le(bytes, mut pos)?
+        max_refreshes_per_window: read_u32_le(bytes, mut pos)?
+        _pad0: 0u32
+        min_interval_ms: read_u64_le(bytes, mut pos)?
+        cooldown_ms: read_u64_le(bytes, mut pos)?
+        access_ttl_ms: read_u64_le(bytes, mut pos)?
+    }
+    let ref_iss = read_len_str(bytes, mut pos, ONLINE_MAX_CLAIM_STR_BYTES)?
+    let ref_aud = read_len_str(bytes, mut pos, ONLINE_MAX_CLAIM_STR_BYTES)?
+    let sess_n = w16o_read_count(bytes, mut pos, 44u64, W16O_MAX_ENTRIES)?
+    let sessions = pe_codec.SortedMap.new<RefreshSession>()
+    for _ in 0u64..sess_n {
+        let puid = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let .Some(platform) = PlatformKind.from_u8(w16o_read_u8(bytes, mut pos)?) else {
+            fail net_fault("invalid_w16o", "invalid refresh session platform")
+        }
+        let external_id = read_len_str(bytes, mut pos, ONLINE_MAX_EXT_ID_BYTES)?
+        let scopes = read_u32_le(bytes, mut pos)?
+        let state = refresh_state_from_u8(w16o_read_u8(bytes, mut pos)?)?
+        let generation = read_u32_le(bytes, mut pos)?
+        let refresh_secret_sha256 = read_len_str(bytes, mut pos, 64u64)?
+        let prior_n = w16o_read_count(bytes, mut pos, 5u64, 64u64)?
+        let prior_secrets = Vec.with_capacity<PriorRefreshSecret>(prior_n)
+        for _ in 0u64..prior_n {
+            let pgen = read_u32_le(bytes, mut pos)?
+            let psha = read_len_str(bytes, mut pos, 64u64)?
+            prior_secrets.push(PriorRefreshSecret { generation: pgen, secret_sha256: move psha })
+        }
+        let window_start_ms = read_u64_le(bytes, mut pos)?
+        let attempts_in_window = read_u32_le(bytes, mut pos)?
+        let last_refresh_ms = read_u64_le(bytes, mut pos)?
+        let cooldown_until_ms = read_u64_le(bytes, mut pos)?
+        let pk = puid.clone()
+        let _ = sessions.insert(move pk, RefreshSession {
+            puid: move puid
+            platform
+            external_id: move external_id
+            scopes
+            state
+            generation
+            refresh_secret_sha256: move refresh_secret_sha256
+            prior_secrets: move prior_secrets
+            window_start_ms
+            attempts_in_window
+            last_refresh_ms
+            cooldown_until_ms
+        })
+    }
+    let refresh = TokenRefreshMachine {
+        config: rcfg
+        issuer: move ref_iss
+        audience: move ref_aud
+        sessions: move sessions
+    }
+
+    // 4. MatchmakingQueue
+    let mm_cfg = MatchmakingConfig {
+        team_count: read_u32_le(bytes, mut pos)?
+        team_size: read_u32_le(bytes, mut pos)?
+        base_skill_window: w16o_read_finite_f64(bytes, mut pos)?
+        skill_expand_per_sec: w16o_read_finite_f64(bytes, mut pos)?
+        max_skill_window: w16o_read_finite_f64(bytes, mut pos)?
+        base_max_ping_ms: read_u32_le(bytes, mut pos)?
+        ping_expand_per_sec_ms: read_u32_le(bytes, mut pos)?
+        max_ping_ms: read_u32_le(bytes, mut pos)?
+        _pad0: 0u32
+        party_skill_bonus: w16o_read_finite_f64(bytes, mut pos)?
+    }
+    mm_cfg.validate()?
+    let reg_n = w16o_read_count(bytes, mut pos, 1u64, MM_MAX_REGIONS)?
+    let regions = Vec.with_capacity<str>(reg_n)
+    for _ in 0u64..reg_n {
+        regions.push(read_len_str(bytes, mut pos, 32u64)?)
+    }
+    let inter_region_ms = w16o_read_u32_map(bytes, mut pos, W16O_MAX_ENTRIES, 80u64)?
+    let next_match_seq = read_u64_le(bytes, mut pos)?
+    let tk_n = w16o_read_count(bytes, mut pos, 35u64, W16O_MAX_ENTRIES)?
+    let tickets = Vec.with_capacity<MatchTicket>(tk_n)
+    for _ in 0u64..tk_n {
+        let ticket_id = read_len_str(bytes, mut pos, 128u64)?
+        let party_id = w16o_read_opt_str(bytes, mut pos, 128u64)?
+        let enqueued_ms = read_u64_le(bytes, mut pos)?
+        let effective_rating = w16o_read_finite_f64(bytes, mut pos)?
+        let effective_rd = w16o_read_finite_f64(bytes, mut pos)?
+        let effective_region_pings = w16o_read_u32_map(bytes, mut pos, MM_MAX_REGIONS, 32u64)?
+        let allow_backfill = w16o_read_bool(bytes, mut pos)?
+        let mem_n = w16o_read_count(bytes, mut pos, 37u64, MM_MAX_PARTY_SIZE)?
+        let members = Vec.with_capacity<PartyMember>(mem_n)
+        for _ in 0u64..mem_n {
+            let puid = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+            let rating = Glicko2Rating {
+                rating: w16o_read_finite_f64(bytes, mut pos)?
+                rd: w16o_read_finite_f64(bytes, mut pos)?
+                volatility: w16o_read_finite_f64(bytes, mut pos)?
+                matches_played: read_u32_le(bytes, mut pos)?
+                _pad: 0u32
+            }
+            rating.validate()?
+            let region_pings = w16o_read_u32_map(bytes, mut pos, MM_MAX_REGIONS, 32u64)?
+            let blk_n = w16o_read_count(bytes, mut pos, 1u64, SOCIAL_MAX_BLOCKS)?
+            let blocked_puids = Vec.with_capacity<str>(blk_n)
+            for _ in 0u64..blk_n {
+                blocked_puids.push(read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?)
+            }
+            members.push(PartyMember {
+                puid: move puid
+                rating
+                region_pings: move region_pings
+                blocked_puids: move blocked_puids
+            })
+        }
+        tickets.push(MatchTicket {
+            ticket_id: move ticket_id
+            party_id: move party_id
+            members: move members
+            enqueued_ms
+            effective_rating
+            effective_rd
+            effective_region_pings: move effective_region_pings
+            allow_backfill
+        })
+    }
+    let queued_puids = w16o_read_str_map(bytes, mut pos, W16O_MAX_ENTRIES, ONLINE_MAX_PUID_BYTES, 128u64)?
+    let blocked_by = w16o_read_str_vec_map(bytes, mut pos, W16O_MAX_ENTRIES, SOCIAL_MAX_BLOCKS, ONLINE_MAX_PUID_BYTES)?
+    let matchmaking = MatchmakingQueue {
+        config: mm_cfg
+        region_matrix: RegionPingMatrix { regions: move regions, inter_region_ms: move inter_region_ms }
+        tickets: move tickets
+        queued_puids: move queued_puids
+        blocked_by: move blocked_by
+        next_match_seq
+    }
+
+    // 5. SocialService
+    let friends = w16o_read_str_vec_map(bytes, mut pos, W16O_MAX_ENTRIES, SOCIAL_MAX_FRIENDS, ONLINE_MAX_PUID_BYTES)?
+    let inv_n = w16o_read_count(bytes, mut pos, 10u64, SOCIAL_MAX_INVITES)?
+    let pending_invites = Vec.with_capacity<FriendInvite>(inv_n)
+    for _ in 0u64..inv_n {
+        let from_puid = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let to_puid = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let sent_at_ms = read_u64_le(bytes, mut pos)?
+        pending_invites.push(FriendInvite { from_puid: move from_puid, to_puid: move to_puid, sent_at_ms })
+    }
+    let blocks = w16o_read_str_vec_map(bytes, mut pos, W16O_MAX_ENTRIES, SOCIAL_MAX_BLOCKS, ONLINE_MAX_PUID_BYTES)?
+    let pr_n = w16o_read_count(bytes, mut pos, 26u64, W16O_MAX_ENTRIES)?
+    let presences = pe_codec.SortedMap.new<RichPresence>()
+    for _ in 0u64..pr_n {
+        let puid = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let status = presence_status_from_u8(w16o_read_u8(bytes, mut pos)?)?
+        let activity = read_len_str(bytes, mut pos, SOCIAL_MAX_ACTIVITY_BYTES)?
+        let lobby_id = w16o_read_opt_str(bytes, mut pos, 64u64)?
+        let joinable = w16o_read_bool(bytes, mut pos)?
+        let friends_only = w16o_read_bool(bytes, mut pos)?
+        let party_size = read_u32_le(bytes, mut pos)?
+        let party_max = read_u32_le(bytes, mut pos)?
+        let updated_at_ms = read_u64_le(bytes, mut pos)?
+        let metadata = w16o_read_str_map(bytes, mut pos, SOCIAL_MAX_META_KEYS, 64u64, 256u64)?
+        let rp = RichPresence {
+            puid: puid.clone()
+            status
+            activity: move activity
+            lobby_id: move lobby_id
+            joinable
+            friends_only
+            party_size
+            party_max
+            updated_at_ms
+            metadata: move metadata
+        }
+        rp.validate()?
+        let _ = presences.insert(move puid, move rp)
+    }
+    let social = SocialService {
+        friends: move friends
+        pending_invites: move pending_invites
+        blocks: move blocks
+        presences: move presences
+    }
+
+    // 6. StatsAchievementService
+    let sd_n = w16o_read_count(bytes, mut pos, 26u64, STATS_MAX_DEFINITIONS)?
+    let stat_defs = pe_codec.SortedMap.new<StatDefinition>()
+    for _ in 0u64..sd_n {
+        let stat_id = read_len_str(bytes, mut pos, 64u64)?
+        let aggregation = stat_agg_from_u8(w16o_read_u8(bytes, mut pos)?)?
+        let default_value = read_u64_le(bytes, mut pos)?.to_i64()
+        let min_bound = read_u64_le(bytes, mut pos)?.to_i64()
+        let max_bound = read_u64_le(bytes, mut pos)?.to_i64()
+        let sk = stat_id.clone()
+        let _ = stat_defs.insert(move sk, StatDefinition {
+            stat_id: move stat_id
+            aggregation
+            default_value
+            min_bound
+            max_bound
+        })
+    }
+    let ad_n = w16o_read_count(bytes, mut pos, 7u64, STATS_MAX_DEFINITIONS)?
+    let achievement_defs = pe_codec.SortedMap.new<AchievementDef>()
+    for _ in 0u64..ad_n {
+        let achievement_id = read_len_str(bytes, mut pos, 64u64)?
+        let title = read_len_str(bytes, mut pos, 256u64)?
+        let hidden = w16o_read_bool(bytes, mut pos)?
+        let cond_n = w16o_read_count(bytes, mut pos, 10u64, ACHIEVEMENT_MAX_CONDS)?
+        let conditions = Vec.with_capacity<AchievementCondition>(cond_n)
+        for _ in 0u64..cond_n {
+            let cid = read_len_str(bytes, mut pos, 64u64)?
+            let op = cmp_op_from_u8(w16o_read_u8(bytes, mut pos)?)?
+            let threshold = read_u64_le(bytes, mut pos)?.to_i64()
+            conditions.push(AchievementCondition { stat_id: move cid, op, threshold })
+        }
+        let ak = achievement_id.clone()
+        let _ = achievement_defs.insert(move ak, AchievementDef {
+            achievement_id: move achievement_id
+            title: move title
+            conditions: move conditions
+            hidden
+        })
+    }
+    let stp_n = w16o_read_count(bytes, mut pos, 9u64, W16O_MAX_ENTRIES)?
+    let stat_players = pe_codec.SortedMap.new<PlayerStatRecord>()
+    for _ in 0u64..stp_n {
+        let pk = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let vn = w16o_read_count(bytes, mut pos, 9u64, STATS_MAX_DEFINITIONS)?
+        let values = pe_codec.SortedMap.new<i64>()
+        for _ in 0u64..vn {
+            let sk = read_len_str(bytes, mut pos, 64u64)?
+            let sv = read_u64_le(bytes, mut pos)?.to_i64()
+            let _ = values.insert(move sk, sv)
+        }
+        let an = w16o_read_count(bytes, mut pos, 7u64, STATS_MAX_DEFINITIONS)?
+        let achievements = pe_codec.SortedMap.new<AchievementProgress>()
+        for _ in 0u64..an {
+            let aid = read_len_str(bytes, mut pos, 64u64)?
+            let unlocked = w16o_read_bool(bytes, mut pos)?
+            let has_ts = w16o_read_bool(bytes, mut pos)?
+            let unlocked_at_ms: Option<u64> = if has_ts { .Some(read_u64_le(bytes, mut pos)?) } else { .None }
+            let progress_pct = w16o_read_finite_f32(bytes, mut pos)?
+            let ak = aid.clone()
+            let _ = achievements.insert(move ak, AchievementProgress {
+                achievement_id: move aid
+                unlocked
+                unlocked_at_ms
+                progress_pct
+            })
+        }
+        let _ = stat_players.insert(move pk, PlayerStatRecord { values: move values, achievements: move achievements })
+    }
+    let stats = StatsAchievementService {
+        stat_defs: move stat_defs
+        achievement_defs: move achievement_defs
+        players: move stat_players
+    }
+
+    // 7. CloudSaveService
+    let cs_n = w16o_read_count(bytes, mut pos, 10u64, W16O_MAX_ENTRIES)?
+    let cloud_saves = CloudSaveService.new()
+    for _ in 0u64..cs_n {
+        let puid = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let clsv_raw = read_len_bytes(bytes, mut pos, 16u64 * 1024u64 * 1024u64)?
+        let slots = decode_clsv_bundle(clsv_raw.view_of())?
+        let smap = pe_codec.SortedMap.new<CloudSaveSlot>()
+        for si in 0u64..slots.len() {
+            let k = slots[si].slot_name.clone()
+            let _ = smap.insert(move k, slots[si].duplicate())
+        }
+        let _ = cloud_saves.player_slots.insert(move puid, move smap)
+    }
+
+    // 8. AntiCheatValidator
+    let ac_cfg = AntiCheatConfig {
+        max_speed_mps: w16o_read_finite_f64(bytes, mut pos)?
+        max_vertical_speed_mps: w16o_read_finite_f64(bytes, mut pos)?
+        teleport_threshold_m: w16o_read_finite_f64(bytes, mut pos)?
+        speed_slack_ratio: w16o_read_finite_f64(bytes, mut pos)?
+        lag_comp_tolerance_ms: read_u64_le(bytes, mut pos)?
+        min_fire_interval_ms: read_u64_le(bytes, mut pos)?
+        fire_jitter_grace_ms: read_u64_le(bytes, mut pos)?
+        max_resource_gain_per_event: read_u64_le(bytes, mut pos)?.to_i64()
+        kick_trust_threshold: w16o_read_finite_f32(bytes, mut pos)?
+        trust_recovery_per_sec: w16o_read_finite_f32(bytes, mut pos)?
+    }
+    let acp_n = w16o_read_count(bytes, mut pos, 74u64, W16O_MAX_ENTRIES)?
+    let ac_players = pe_codec.SortedMap.new<PlayerAntiCheatState>()
+    for _ in 0u64..acp_n {
+        let pk = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let has_pos = w16o_read_bool(bytes, mut pos)?
+        let lx = w16o_read_finite_f64(bytes, mut pos)?
+        let ly = w16o_read_finite_f64(bytes, mut pos)?
+        let lz = w16o_read_finite_f64(bytes, mut pos)?
+        let last_move_ms = read_u64_le(bytes, mut pos)?
+        let horiz_slack_used_m = w16o_read_finite_f64(bytes, mut pos)?
+        let vert_slack_used_m = w16o_read_finite_f64(bytes, mut pos)?
+        let has_tp = w16o_read_bool(bytes, mut pos)?
+        let authorized_teleport_pos: Option<[f64; 3]> = if has_tp {
+            let tx = w16o_read_finite_f64(bytes, mut pos)?
+            let ty = w16o_read_finite_f64(bytes, mut pos)?
+            let tz = w16o_read_finite_f64(bytes, mut pos)?
+            .Some([tx, ty, tz])
+        } else {
+            .None
+        }
+        let last_action_ms = w16o_read_u64_map(bytes, mut pos, 256u64, 128u64)?
+        let action_window_start_ms = w16o_read_u64_map(bytes, mut pos, 256u64, 128u64)?
+        let action_window_count = w16o_read_u32_map(bytes, mut pos, 256u64, 128u64)?
+        let cooldown_ready_ms = w16o_read_u64_map(bytes, mut pos, 256u64, 128u64)?
+        let trust_score = w16o_read_finite_f32(bytes, mut pos)?
+        let flag_count = read_u32_le(bytes, mut pos)?
+        let _ = ac_players.insert(move pk, PlayerAntiCheatState {
+            has_pos
+            last_pos: [lx, ly, lz]
+            last_move_ms
+            horiz_slack_used_m
+            vert_slack_used_m
+            authorized_teleport_pos
+            last_action_ms: move last_action_ms
+            action_window_start_ms: move action_window_start_ms
+            action_window_count: move action_window_count
+            cooldown_ready_ms: move cooldown_ready_ms
+            trust_score
+            flag_count
+        })
+    }
+    let ace_n = w16o_read_count(bytes, mut pos, 32u64, ANTICHEAT_MAX_AUDIT_EVENTS)?
+    let ac_events = Vec.with_capacity<AntiCheatFlag>(ace_n)
+    for _ in 0u64..ace_n {
+        let puid = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let kind = ac_flag_kind_from_u8(w16o_read_u8(bytes, mut pos)?)?
+        let severity = ac_severity_from_u8(w16o_read_u8(bytes, mut pos)?)?
+        let weight = w16o_read_finite_f32(bytes, mut pos)?
+        let timestamp_ms = read_u64_le(bytes, mut pos)?
+        let measured = w16o_read_finite_f64(bytes, mut pos)?
+        let limit = w16o_read_finite_f64(bytes, mut pos)?
+        let detail = read_len_str(bytes, mut pos, 512u64)?
+        ac_events.push(AntiCheatFlag {
+            puid: move puid
+            kind
+            severity
+            weight
+            timestamp_ms
+            measured
+            limit
+            detail: move detail
+        })
+    }
+    let anti_cheat = AntiCheatValidator {
+        config: move ac_cfg
+        players: move ac_players
+        events: move ac_events
+    }
+
+    // 9. EntitlementLedger (with full BLAKE3 chain verification!)
+    let le_n = w16o_read_count(bytes, mut pos, 30u64, W16O_MAX_ENTRIES)?
+    let entries = Vec.with_capacity<LedgerEntry>(le_n)
+    let tx_index = pe_codec.SortedMap.new<u64>()
+    for ei in 0u64..le_n {
+        let seq = read_u64_le(bytes, mut pos)?
+        let tx_id = read_len_str(bytes, mut pos, LEDGER_MAX_ID_BYTES)?
+        let puid = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let item_id = read_len_str(bytes, mut pos, LEDGER_MAX_ID_BYTES)?
+        let kind = ent_kind_from_u8(w16o_read_u8(bytes, mut pos)?)?
+        let op = ledger_op_from_u8(w16o_read_u8(bytes, mut pos)?)?
+        let quantity = read_u64_le(bytes, mut pos)?
+        let timestamp_ms = read_u64_le(bytes, mut pos)?
+        let chain_digest = read_len_str(bytes, mut pos, 64u64)?
+        let _ = tx_index.insert(tx_id.clone(), ei)
+        entries.push(LedgerEntry {
+            seq
+            tx_id: move tx_id
+            puid: move puid
+            item_id: move item_id
+            kind
+            op
+            quantity
+            timestamp_ms
+            chain_digest: move chain_digest
+        })
+    }
+    let invp_n = w16o_read_count(bytes, mut pos, 5u64, W16O_MAX_ENTRIES)?
+    let inventories = pe_codec.SortedMap.new<pe_codec.SortedMap<InventoryItem>>()
+    for _ in 0u64..invp_n {
+        let pk = read_len_str(bytes, mut pos, ONLINE_MAX_PUID_BYTES)?
+        let it_n = w16o_read_count(bytes, mut pos, 11u64, W16O_MAX_ENTRIES)?
+        let inv = pe_codec.SortedMap.new<InventoryItem>()
+        for _ in 0u64..it_n {
+            let item_id = read_len_str(bytes, mut pos, LEDGER_MAX_ID_BYTES)?
+            let kind = ent_kind_from_u8(w16o_read_u8(bytes, mut pos)?)?
+            let quantity = read_u64_le(bytes, mut pos)?
+            let revoked = w16o_read_bool(bytes, mut pos)?
+            let ik = item_id.clone()
+            let _ = inv.insert(move ik, InventoryItem { item_id: move item_id, kind, quantity, revoked })
+        }
+        let _ = inventories.insert(move pk, move inv)
+    }
+    let ledger_digest = read_len_str(bytes, mut pos, 64u64)?
+    let entitlements = EntitlementLedger {
+        entries: move entries
+        tx_index: move tx_index
+        inventories: move inventories
+        ledger_digest: move ledger_digest
+    }
+    if !entitlements.verify_chain_digest() {
+        fail net_fault("invalid_w16o", "EntitlementLedger BLAKE3 chain digest verification failed")
+    }
+
+    OnlineSubsystemState {
+        identity: move identity
+        tokens: move tokens
+        refresh: move refresh
+        matchmaking: move matchmaking
+        social: move social
+        stats: move stats
+        cloud_saves: move cloud_saves
+        anti_cheat: move anti_cheat
+        entitlements: move entitlements
+    }
+}

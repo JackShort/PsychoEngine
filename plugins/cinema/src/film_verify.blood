@@ -1,0 +1,399 @@
+/// Compares pictures in detail and checks the manifest of a film.
+namespace pe_cinema
+
+// ============================================================================
+// Detailed PNG & Linear EXR Diagnostics (`plugins/cinema/src/diagnostics.rs`)
+// ============================================================================
+
+/// Detailed RGB8 pixel diff with PSNR, luminance shift in stops, and plain-English summary.
+pub fn compare_rgb8_detailed(a: [u8], b: [u8], max_mean: f64, max_p99: u8) -> std.json.Value fails { CinemaError } {
+    let base = compare_rgb8(a, b, max_mean, max_p99)?
+    let out = JObj.new()
+    out.put("compared", jstr("display RGB8"))
+    out.put("match", jbool(base.matched))
+    out.put("equalPixels", jbool(base.equal_pixels))
+    out.put("meanAbsolute8", jf64(base.mean_abs_8))
+    out.put("p99Absolute8", ju32(base.p99_abs_8.to_u32()))
+    out.put("maxAbsolute8", ju32(base.max_abs_8.to_u32()))
+    out.put("samples", ju64(base.samples))
+    if base.max_abs_8 > 0u8 {
+        let mse_sum: f64 = 0.0
+        let luma_a: f64 = 0.0
+        let luma_b: f64 = 0.0
+        let px = a.len() / 3u64
+        for i in 0u64..px {
+            let off = i * 3u64
+            let dr = a[off].to_f64() - b[off].to_f64()
+            let dg = a[off + 1u64].to_f64() - b[off + 1u64].to_f64()
+            let db = a[off + 2u64].to_f64() - b[off + 2u64].to_f64()
+            mse_sum = mse_sum + dr * dr + dg * dg + db * db
+            luma_a = luma_a + a[off].to_f64() * 0.2126 + a[off + 1u64].to_f64() * 0.7152 + a[off + 2u64].to_f64() * 0.0722
+            luma_b = luma_b + b[off].to_f64() * 0.2126 + b[off + 1u64].to_f64() * 0.7152 + b[off + 2u64].to_f64() * 0.0722
+        }
+        let mse = mse_sum / a.len().to_f64()
+        let psnr = if mse > 0.0 { 10.0 * std.f64.log10(65025.0 / mse) } else { 99.0 }
+        let ma = luma_a / px.to_f64()
+        let mb = luma_b / px.to_f64()
+        let stops = if ma > 0.5 && mb > 0.5 { std.f64.log2(mb / ma) } else { 0.0 }
+        let summary: str = if stops > 0.15 { "brighter" }
+            else if stops < -0.15 { "darker" }
+            else if base.mean_abs_8 <= 1.0 { "near-identical" }
+            else { "local pixel change" }
+        out.put("psnr", jf64(psnr))
+        out.put("exposureStops", jf64(stops))
+        out.put("summary", jstr(summary))
+    }
+    out.build()
+}
+
+/// Linear OpenEXR pixel comparison (`diagnostics.rs::compare_linear`).
+pub fn compare_exr_linear(a: DecodedExr, b: DecodedExr, kind: str, max_rmse: f64) -> std.json.Value fails { CinemaError } {
+    if a.width != b.width || a.height != b.height || a.channels.len() != b.channels.len() {
+        fail cin_err("different OpenEXR channels or extents")
+    }
+    let discrete = kind == "objectId" || kind == "materialId" || kind == "depth" || kind == "normal" || kind == "motion"
+    let squared: f64 = 0.0
+    let max_abs: f64 = 0.0
+    let count: u64 = 0u64
+    let exact = true
+    let n = a.rgba.len()
+    for i in 0u64..n {
+        let pa = a.rgba[i]
+        let pb = b.rgba[i]
+        let da = std.f64.abs(pa[3u64].to_f64() - pb[3u64].to_f64())
+        if !std.f64.is_finite(da) || (kind == "beauty" && da != 0.0) {
+            fail cin_err("nonfinite sample or differing alpha")
+        }
+        let ch_cnt: u64 = if kind == "depth" || kind == "objectId" || kind == "materialId" { 1u64 }
+            else if kind == "motion" { 2u64 }
+            else { 3u64 }
+        for c in 0u64..ch_cnt {
+            let d = std.f64.abs(pa[c].to_f64() - pb[c].to_f64())
+            if !std.f64.is_finite(d) { fail cin_err("nonfinite EXR sample") }
+            if d != 0.0 { exact = false }
+            if d > max_abs { max_abs = d }
+            squared = squared + d * d
+            count += 1u64
+        }
+    }
+    let rmse = if count > 0u64 { std.f64.sqrt(squared / count.to_f64()) } else { 0.0 }
+    let matched = if discrete { exact } else { rmse <= max_rmse }
+    let o = JObj.new()
+    o.put("compared", jstr(if discrete { "unfiltered values" } else { "linear RGB" }))
+    o.put("match", jbool(matched))
+    o.put("equalPixels", jbool(exact))
+    o.put("rmse", jf64(rmse))
+    o.put("maximumAbsolute", jf64(max_abs))
+    o.put("samples", ju64(count))
+    o.build()
+}
+
+/// Display RGB8 frame statistics (`diagnostics.rs::display_tile`).
+pub fn inspect_rgb8_stats(rgb: [u8]) -> std.json.Value {
+    let px = rgb.len() / 3u64
+    let sum: f64 = 0.0
+    let clipped: u64 = 0u64
+    let black: u64 = 0u64
+    for i in 0u64..px {
+        let r = rgb[i * 3u64]
+        let g = rgb[i * 3u64 + 1u64]
+        let b = rgb[i * 3u64 + 2u64]
+        sum = sum + r.to_f64() * 0.2126 + g.to_f64() * 0.7152 + b.to_f64() * 0.0722
+        if r == 255u8 || g == 255u8 || b == 255u8 { clipped += 1u64 }
+        if r == 0u8 && g == 0u8 && b == 0u8 { black += 1u64 }
+    }
+    let nf = if px > 0u64 { px.to_f64() } else { 1.0 }
+    let o = JObj.new()
+    o.put("format", jstr("sRGB8"))
+    o.put("displayLuma8", jf64(sum / nf))
+    o.put("clippedFraction", jf64(clipped.to_f64() / nf))
+    o.put("blackFraction", jf64(black.to_f64() / nf))
+    o.build()
+}
+
+/// Linear EXR frame statistics (`diagnostics.rs::linear_tile`).
+pub fn inspect_exr_stats(exr: DecodedExr, plane: str) -> std.json.Value {
+    let n = exr.rgba.len()
+    let nf = if n > 0u64 { n.to_f64() } else { 1.0 }
+    let min_v = f64_inf()
+    let max_v = f64_neg_inf()
+    let sum_luma: f64 = 0.0
+    let peak_rgb: f64 = f64_neg_inf()
+    let clipped: u64 = 0u64
+    let high_comp: u64 = 0u64
+    let is_id = plane == "materialId" || plane == "objectId"
+    let is_scene_rgb = !is_id && plane != "normal" && plane != "depth" && plane != "motion"
+    for i in 0u64..n {
+        let p = exr.rgba[i]
+        let r = p[0u64].to_f64()
+        let g = p[1u64].to_f64()
+        let b = p[2u64].to_f64()
+        let l = r * 0.2126 + g * 0.7152 + b * 0.0722
+        if l < min_v { min_v = l }
+        if l > max_v { max_v = l }
+        sum_luma = sum_luma + l
+        if is_scene_rgb {
+            if r > peak_rgb { peak_rgb = r }
+            if g > peak_rgb { peak_rgb = g }
+            if b > peak_rgb { peak_rgb = b }
+            if r > 1.0 { high_comp += 1u64 }
+            if g > 1.0 { high_comp += 1u64 }
+            if b > 1.0 { high_comp += 1u64 }
+        }
+        if p[0u64] > 1.0f32 || p[1u64] > 1.0f32 || p[2u64] > 1.0f32 { clipped += 1u64 }
+    }
+
+    let ch_obj = JObj.new()
+    for ci in 0u64..exr.channels.len() {
+        let cn = exr.channels[ci]
+        let is_uint_id = cn == "ID" && exr.ids.len() == n
+        let slot: u64 = if cn == "R" || cn == "X" || cn == "U" || (cn == "Z" && exr.channels.len() == 1u64) || (cn == "Y" && exr.channels.len() == 1u64) || cn == "ID" { 0u64 }
+            else if cn == "G" || cn == "Y" || cn == "V" { 1u64 }
+            else if cn == "B" || cn == "Z" { 2u64 }
+            else if cn == "A" { 3u64 }
+            else { 0u64 }
+        let c_min = f64_inf()
+        let c_max = f64_neg_inf()
+        let c_sum: f64 = 0.0
+        let c_sq: f64 = 0.0
+        let c_nz: u64 = 0u64
+        for i in 0u64..n {
+            let val: f64 = if is_uint_id { exr.ids[i].to_f64() } else { exr.rgba[i][slot].to_f64() }
+            if val < c_min { c_min = val }
+            if val > c_max { c_max = val }
+            if val != 0.0 { c_nz += 1u64 }
+            c_sum = c_sum + val
+            c_sq = c_sq + val * val
+        }
+        let c_type: str = if is_uint_id { "uint" }
+            else if plane == "depth" || plane == "normal" || plane == "motion" { "float" }
+            else { "half" }
+        let cs = JObj.new()
+        cs.put("min", jf64(if std.f64.is_finite(c_min) { c_min } else { 0.0 }))
+        cs.put("max", jf64(if std.f64.is_finite(c_max) { c_max } else { 0.0 }))
+        cs.put("mean", jf64(c_sum / nf))
+        cs.put("rms", jf64(std.f64.sqrt(c_sq / nf)))
+        cs.put("nonzero", ju64(c_nz))
+        cs.put("type", jstr(c_type))
+        ch_obj.put(cn.clone(), cs.build())
+    }
+
+    let lin = JObj.new()
+    lin.put("mean", jf64(sum_luma / nf))
+    lin.put("min", jf64(if std.f64.is_finite(min_v) { min_v } else { 0.0 }))
+    lin.put("peak", jf64(if std.f64.is_finite(max_v) { max_v } else { 0.0 }))
+    let o = JObj.new()
+    o.put("format", jstr("OpenEXR"))
+    o.put("compression", jstr("Uncompressed"))
+    o.put("plane", jstr(plane))
+    o.put("width", ju32(exr.width))
+    o.put("height", ju32(exr.height))
+    o.put("pixels", ju64(n))
+    o.put("channels", ch_obj.build())
+    o.put("linear", lin.build())
+    if is_scene_rgb {
+        o.put("primaries", jstr("sRGB D65"))
+        o.put("meanLinearLuminance", jf64(sum_luma / nf))
+        o.put("peak", jf64(if std.f64.is_finite(peak_rgb) { peak_rgb } else { 0.0 }))
+        o.put("componentsAboveOne", ju64(high_comp))
+    }
+    o.put("clippedFraction", jf64(clipped.to_f64() / nf))
+    o.build()
+}
+
+// ============================================================================
+// Real Film Manifest & Receipt Integrity Verifier (`film.verify` / `records.rs`)
+// ============================================================================
+
+priv fn verify_manifest_blob(
+    path: str,
+    meta: std.json.Value,
+    read_file: str -> Result<Vec<u8>, CinemaError>,
+    mut problems: Vec<str>,
+    mut checked_files: u64,
+    mut checked_bytes: u64,
+    mut decoded_cache: pe_codec.SortedMap<u8>,
+) -> bool {
+    let exp_bytes = jread_u64(meta, "bytes", 0u64, path) catch { _ => 0u64 }
+    let exp_sha = jread_str(meta, "sha256", "", path) catch { _ => "" }
+    if exp_sha.is_empty() {
+        problems.push("${path}: missing sha256 in receipt")
+        return false
+    }
+    let bytes = match read_file(path) {
+        .Ok(b) => move b
+        .Err(e) => {
+            problems.push("${path}: ${e.message}")
+            return false
+        }
+    }
+    if bytes.len() != exp_bytes {
+        problems.push("${path}: byte length mismatch (expected ${exp_bytes}, got ${bytes.len()})")
+        return false
+    }
+    let got_sha = pe_codec.sha256(bytes.view_of())
+    if got_sha != exp_sha {
+        problems.push("${path}: sha256 mismatch (expected ${exp_sha}, got ${got_sha})")
+        return false
+    }
+    if path.ends_with(".png") {
+        let ck = "png:${got_sha}"
+        if !decoded_cache.contains(ck) {
+            let dec = try decode_png_rgb8(bytes.view_of())
+            if dec is .Err(e) {
+                problems.push("${path}: invalid PNG (${e.message})")
+                return false
+            }
+            let _ = decoded_cache.insert(ck, 1u8)
+        }
+    } else if path.ends_with(".exr") {
+        let ck = "exr:${got_sha}"
+        if !decoded_cache.contains(ck) {
+            let dec = try decode_exr_plane(bytes.view_of())
+            if dec is .Err(e) {
+                problems.push("${path}: invalid OpenEXR (${e.message})")
+                return false
+            }
+            let _ = decoded_cache.insert(ck, 1u8)
+        }
+    } else if path.ends_with(".wav") {
+        let samples = if bytes.len() >= 44u64 { (bytes.len() - 44u64) / 4u64 } else { 0u64 }
+        let ok_w = try validate_wav(bytes.view_of(), samples)
+        if ok_w is .Err(e) {
+            problems.push("${path}: invalid WAV (${e.message})")
+            return false
+        }
+    }
+    checked_files += 1u64
+    checked_bytes += bytes.len()
+    true
+}
+
+/// Verifies every committed frame receipt v2 seal, every referenced image/audio file
+/// SHA-256 + byte extent + container magic (PNG/EXR/WAV), and audio receipt seal.
+/// Returns `{ valid, complete, plan, build, manifest, checkedFrames, expectedFrames, checkedFiles, checked, bytes, expectedSamples, audioVerified, problems, failures, issues, samplingSeed, sampling }`.
+pub fn verify_film_manifest(
+    plan: PlanRecord,
+    manifest: std.json.Value,
+    frame_receipts: pe_codec.SortedMap<std.json.Value>,
+    audio_receipt: Option<std.json.Value>,
+    read_file: str -> Result<Vec<u8>, CinemaError>,
+) -> std.json.Value {
+    let problems = Vec.new<str>()
+    let checked_frames: u64 = 0u64
+    let checked_files: u64 = 0u64
+    let checked_bytes: u64 = 0u64
+    let decoded_cache = pe_codec.SortedMap.new<u8>()
+    let m_plan = jread_str(manifest, "plan", "", "manifest") catch { _ => "" }
+    if m_plan != plan.id {
+        problems.push("manifest plan ID mismatch")
+    }
+    let m_files = match jget(manifest, "files") { .Some(v) => move v, .None => jobj_empty() }
+
+    // Check every frame in plan
+    for fi in 0u64..plan.settings.frames.len() {
+        let frame = plan.settings.frames[fi]
+        let fk = "${frame}"
+        let .Some(rec) = frame_receipts.get_view(fk) else {
+            problems.push("missing receipt for frame ${frame}")
+            continue
+        }
+        let r_files = match jget(rec, "files") { .Some(v) => move v, .None => jobj_empty() }
+        let r_sched = match jget(rec, "schedule") { .Some(v) => move v, .None => jobj_empty() }
+        let r_samp = match jget(rec, "sample") { .Some(v) => move v, .None => jobj_empty() }
+        let r_tc = jread_str(rec, "timecode", "", "receipt") catch { _ => "" }
+        let r_seal = jread_str(rec, "seal", "", "receipt") catch { _ => "" }
+        let expected_tc = timecode(frame, plan.sequence.fps)
+        if r_tc != expected_tc {
+            problems.push("frame ${frame}: timecode mismatch")
+            continue
+        }
+        let expected_seal = seal_frame_receipt(ReceiptSealInput {
+            plan_id: plan.id.clone()
+            frame
+            files_json: jencode_canonical(r_files)
+            schedule_json: jencode_canonical(r_sched)
+            sample_json: jencode_canonical(r_samp)
+            timecode: r_tc
+        })
+        if r_seal != expected_seal {
+            problems.push("frame ${frame}: receipt seal tampered")
+            continue
+        }
+        let planes = plan.settings.planes()
+        for pi in 0u64..planes.len() {
+            let imgs = plan.settings.images(frame, planes[pi])
+            for ii in 0u64..imgs.len() {
+                let ip = imgs[ii]
+                match jget(r_files, ip) {
+                    .Some(meta) => { let _ = verify_manifest_blob(ip, meta, read_file, mut problems, mut checked_files, mut checked_bytes, mut decoded_cache) }
+                    .None => problems.push("frame ${frame}: missing expected output ${ip}")
+                }
+            }
+        }
+        checked_frames += 1u64
+    }
+
+    // Check audio receipt & WAV files when plan includes WAV
+    let audio_verified = !plan.settings.has("wav")
+    if plan.settings.has("wav") {
+        match audio_receipt {
+            .Some(arec) => {
+                let a_files = match jget(arec, "files") { .Some(v) => move v, .None => jobj_empty() }
+                let a_rep = match jget(arec, "report") { .Some(v) => move v, .None => jobj_empty() }
+                let a_in = jread_str(arec, "input", "", "audio.receipt") catch { _ => "" }
+                let a_seal = jread_str(arec, "seal", "", "audio.receipt") catch { _ => "" }
+                let exp_seal = seal_audio_receipt(plan.id, a_in, a_files, a_rep)
+                if a_seal != exp_seal {
+                    problems.push("audio.receipt.json: seal mismatch")
+                } else {
+                    let sfiles = plan.settings.sound()
+                    let all_ok = true
+                    for si in 0u64..sfiles.len() {
+                        let sp = sfiles[si]
+                        match jget(a_files, sp) {
+                            .Some(meta) => { if !verify_manifest_blob(sp, meta, read_file, mut problems, mut checked_files, mut checked_bytes, mut decoded_cache) { all_ok = false } }
+                            .None => { problems.push("audio receipt missing ${sp}"); all_ok = false }
+                        }
+                    }
+                    match jget(a_files, "mix.json") {
+                        .Some(meta) => { if !verify_manifest_blob("mix.json", meta, read_file, mut problems, mut checked_files, mut checked_bytes, mut decoded_cache) { all_ok = false } }
+                        .None => { problems.push("audio receipt missing mix.json"); all_ok = false }
+                    }
+                    audio_verified = all_ok
+                }
+            }
+            .None => problems.push("missing audio.receipt.json for WAV plan")
+        }
+    }
+
+    // Check contact sheet if listed in manifest
+    if jget(m_files, "contact.png") is .Some(cm) {
+        let _ = verify_manifest_blob("contact.png", cm, read_file, mut problems, mut checked_files, mut checked_bytes, mut decoded_cache)
+    }
+
+    let is_valid = problems.is_empty() && checked_frames == plan.settings.frames.len() && audio_verified
+    let expected_samples: u64 = if plan.settings.has("wav") {
+        plan.sequence.sample(plan.settings.range[1u64]) - plan.sequence.sample(plan.settings.range[0u64])
+    } else { 0u64 }
+    let out = JObj.new()
+    out.put("valid", jbool(is_valid))
+    out.put("complete", jbool(is_valid))
+    out.put("plan", jstr(plan.id))
+    out.put("build", jstr(plan.build))
+    out.put("manifest", jstr(".engine/films/${plan.id}/manifest.json"))
+    out.put("frames", ju64(plan.settings.frames.len()))
+    out.put("checkedFrames", ju64(checked_frames))
+    out.put("expectedFrames", ju64(plan.settings.frames.len()))
+    out.put("checkedFiles", ju64(checked_files))
+    out.put("checked", ju64(checked_files))
+    out.put("bytes", ju64(checked_bytes))
+    out.put("expectedSamples", ju64(expected_samples))
+    out.put("audioVerified", jbool(audio_verified))
+    out.put("problems", jstr_list(problems.view_of()))
+    out.put("failures", ju64(problems.len()))
+    out.put("issues", jstr_list(problems.view_of()))
+    out.put("samplingSeed", match plan.settings.sampling_seed { .Some(sv) => ju32(sv), .None => jnull() })
+    out.put("sampling", sampling_source(plan.settings.sampling_seed))
+    out.build()
+}

@@ -1,0 +1,772 @@
+/// Turns the behaviour, birth and signals of an emitter into modules.
+namespace pe_vfx
+
+// ============================================================================
+// Appearance Provenance (`plugins/vfx/src/cook/appearance.rs`)
+// ============================================================================
+
+priv fn writes_contains(writes: std.json.Value, key: str) -> bool {
+    match writes {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if items[i].as_str().unwrap_or("") == key { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn appearance_channel_report(
+    source: str,
+    initial: f32,
+    writer: Option<str>,
+    factors: Vec<str>,
+) -> std.json.Value {
+    let zero = (writer is .None) && initial == 0.0f32
+    let first: str = if zero {
+        source.clone()
+    } else if writer is .Some(w) {
+        w.clone()
+    } else if !factors.is_empty() {
+        factors[factors.len() - 1u64].clone()
+    } else {
+        source.clone()
+    }
+    let o = JObj.new()
+    o.put("source", jstr(source))
+    o.put("initial", jf32(initial))
+    o.put("writer", match writer { .Some(w) => jstr(w), .None => jnull() })
+    o.put("multipliers", jstrs(factors.view_of()))
+    o.put("zeroFromSource", jbool(zero))
+    o.put("inspect", jstr(first))
+    o.build()
+}
+
+pub fn appearance_describe(s: CookSystem, e: PlanEmitter, source: std.json.Value) -> std.json.Value {
+    let alpha_writer: Option<str> = .None
+    let alpha_factors = Vec.new<str>()
+    let width_writer: Option<str> = .None
+    let width_factors = Vec.new<str>()
+    let upd_list = match jget(source, "update") {
+        .Some(v) => match v { .List { items } => items.len(), _ => 0u64 }
+        .None => 0u64
+    }
+    let spawn_mods = match jget(jget_or_null(source, "spawn"), "modules") {
+        .Some(v) => v
+        .None => jnull()
+    }
+    let mc = e.module_count.to_u64()
+    for i in upd_list..mc {
+        let si = i - upd_list
+        let label = match spawn_mods {
+            .List { items } => if si < items.len() { jget_or_null(items[si], "id").as_str().unwrap_or("").clone() } else { "" }
+            _ => ""
+        }
+        let path = "spawn/modules/${label}"
+        let writes = jget_or_null(s.modules[e.modules[i].mode.to_u64()], "writes")
+        if writes_contains(writes, "tint") { alpha_writer = .Some(path.clone()) }
+        if writes_contains(writes, "size") { width_writer = .Some(path.clone()) }
+    }
+    let upd_val = jget_or_null(source, "update")
+    for i in 0u64..upd_list {
+        let label = match upd_val {
+            .List { items } => if i < items.len() { jget_or_null(items[i], "id").as_str().unwrap_or("").clone() } else { "" }
+            _ => ""
+        }
+        let path = "update/${label}"
+        let op = e.modules[i].op
+        if op == OP_CUSTOM {
+            let writes = jget_or_null(s.modules[e.modules[i].mode.to_u64()], "writes")
+            if writes_contains(writes, "tint") { alpha_writer = .Some(path.clone()) }
+            if writes_contains(writes, "size") { width_writer = .Some(path.clone()) }
+        } else if op == OP_OPACITY || op == OP_COLOR {
+            alpha_factors.push(path)
+        } else if op == OP_SIZE {
+            width_factors.push(path)
+        }
+    }
+    let o = JObj.new()
+    o.put("alpha", appearance_channel_report("init/tint", e.tint[3u64], alpha_writer, alpha_factors))
+    o.put("width", appearance_channel_report("init/width", e.width, width_writer, width_factors))
+    o.build()
+}
+
+// ============================================================================
+// Behavior, Birth, Signals, Response Lowering
+// ============================================================================
+
+priv struct AttrSlotSig {
+    pub slot: u64
+    pub ty: str
+}
+
+priv struct AttrInitSig {
+    pub name: str
+    pub val: f32
+}
+
+priv fn behavior_track(
+    report: std.json.Value,
+    step: str,
+    label: str,
+    mut e: PlanEmitter,
+    mut schema: pe_codec.SortedMap<AttrSlotSig>,
+    mut attrs: Vec<Option<AttrInitSig>>,
+    mut writes: std.json.Value,
+) fails { VfxError } {
+    if jget(report, "attributes") is .Some(aobj) {
+        if aobj is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for idx in 0u64..n {
+                let k = keys[idx]
+                let d = values[idx]
+                let .Some(slot) = jget_or_null(d, "slot").as_u64() else { fail vfx_err("missing typed attribute slot") }
+                let .Some(ty) = jget_or_null(d, "type").as_str() else { fail vfx_err("missing attribute type") }
+                let lanes: u64 = if ty == "number" || ty == "boolean" { 1u64 }
+                    else if ty == "vec2" { 2u64 }
+                    else if ty == "vec3" { 3u64 }
+                    else if ty == "vec4" { 4u64 }
+                    else { fail vfx_err("${step}.${label}: unknown attribute type ${ty}") }
+                if slot > 4u64 - lanes { fail vfx_err("${step}.${label}: invalid slot at attributes.${k}") }
+                if schema.get_view(k) is .Some(old) {
+                    if old.slot != slot || old.ty != ty {
+                        fail vfx_err("${step}.${label}: conflicting type or slot at attributes.${k}")
+                    }
+                } else {
+                    let _ = schema.insert(k.clone(), AttrSlotSig { slot, ty: ty.clone() })
+                }
+                let init_arr = jget_or_null(report, "initial")
+                for lane in slot..(slot + lanes) {
+                    let lv: Option<f64> = match init_arr {
+                        .List { items } => if lane < items.len() { items[lane].as_f64() } else { Option<f64>.None }
+                        _ => Option<f64>.None
+                    }
+                    let .Some(dv) = lv else { fail vfx_err("missing attribute initializer") }
+                    let val = dv.to_f32()
+                    if attrs[lane] is .Some(old_a) {
+                        if old_a.name != k || old_a.val != val {
+                            fail vfx_err("${step}.${label}: conflicting initializer at attributes.${k} lane ${lane}")
+                        }
+                    } else {
+                        attrs[lane] = .Some(AttrInitSig { name: k.clone(), val })
+                    }
+                    e.attributes[lane] = val
+                }
+            }
+        }
+    }
+    if jget(report, "writes") is .Some(wlist) {
+        if wlist is .List { items } {
+            for i in 0u64..items.len() {
+                if items[i].as_str() is .Some(field) {
+                    jset(mut writes, field, jstr(label))
+                    if field == "size" { jset(mut writes, "width", jstr(label)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn behavior_collision(
+    mut s: CookSystem,
+    ei: u64,
+    m: std.json.Value,
+    mut n: PlanModule,
+    mut first: u64,
+) -> str fails { VfxError } {
+    if (n.mode & COLL_SCENE) != 0u32 {
+        if n.a[1u64] > 0.0f32 && n.a[1u64] < 0.001f32 {
+            fail vfx_err("radius: use zero for a ray or 0.001..100 m for a swept sphere")
+        }
+        let layer = check_uint(m, "layer", 1u32, 1u32, 0xffff_ffffu32)?
+        let mask = check_uint(m, "mask", 0xffff_ffffu32, 1u32, 0xffff_ffffu32)?
+        n.b = [
+            (layer & 65535u32).to_f32(),
+            (layer >> 16u32).to_f32(),
+            (mask & 65535u32).to_f32(),
+            (mask >> 16u32).to_f32(),
+        ]
+        if check_flag(m, "sensors")? { n.mode = n.mode | COLL_SENSORS }
+        if !jhas(m, "ignoreOwner") || check_flag(m, "ignoreOwner")? { n.mode = n.mode | COLL_IGNORE_OWNER }
+        return "response surface planeY radius restitution friction fallback maxContacts layer mask sensors ignoreOwner"
+    }
+    if (n.mode & COLL_SDF) != 0u32 {
+        let dims = check_vec3(jget_or_null(m, "dimensions"), "dimensions")?
+        for k in 0u64..3u64 {
+            if dims[k] < 2.0f32 || dims[k] > 31.0f32 || std.f32.floor(dims[k]) != dims[k] {
+                fail vfx_err("dimensions: expected three integer sample counts of at least 2")
+            }
+        }
+        let count = (dims[0u64] * dims[1u64] * dims[2u64]).to_u64()
+        let rows = 1u64 + (count + 3u64) / 4u64
+        if rows > 32u64 - first {
+            fail vfx_err("values: ${count} scalar distances need ${rows} rows, only ${32u64 - first} free after shapes and fields")
+        }
+        let orig = check_xyz(m, "origin", [0.0f32; 3])?
+        let spacing = check_num(m, "spacing", 1.0f32, 0.0001f32, 1.0e5f32)?
+        n.b = [orig[0u64], orig[1u64], orig[2u64], spacing]
+        n.mode = n.mode | (first.to_u32() << COLL_GRID_SHIFT)
+        let base = ei * 32u64 + first
+        s.plan.points[base] = [dims[0u64], dims[1u64], dims[2u64], 0.0f32]
+        let vals = check_arr(m, "values", count, count)?
+        for j in 0u64..count {
+            let fv = check_float(vals[j], "values[${j}]", -1.0e5f32, 1.0e5f32)?
+            let row_idx = base + 1u64 + j / 4u64
+            let lane = j % 4u64
+            let r = s.plan.points[row_idx]
+            r[lane] = fv
+            s.plan.points[row_idx] = r
+        }
+        first += rows
+        return "response surface planeY radius restitution friction fallback maxContacts origin spacing dimensions values"
+    }
+    "response surface planeY radius restitution friction fallback maxContacts"
+}
+
+priv fn behavior_module(
+    mut s: CookSystem,
+    ei: u64,
+    m: std.json.Value,
+    shape: u32,
+    mut next_point: u64,
+) -> PlanModule fails { VfxError } {
+    let n = PlanModule.default()
+    let what = check_string(m, "type")?
+    let allowed: str = if what == "gravity" {
+        n.op = if check_selector(m, "frame", "world instance", "world")? == 0u32 { OP_GRAVITY } else { OP_INSTANCE_GRAVITY }
+        let v = check_vec3(jget_or_null(m, "value"), "value")?
+        n.a = [v[0u64], v[1u64], v[2u64], 0.0f32]
+        "value frame"
+    } else if what == "drag" || what == "speedLimit" {
+        n.op = if what == "drag" { OP_DRAG } else { OP_LIMIT }
+        n.a[0u64] = check_float(jget_or_null(m, "value"), "value", 0.0f32, 100000.0f32)?
+        "value"
+    } else if what == "collide" {
+        n.op = OP_COLLIDE
+        let resp = check_selector(m, "response", "expire bounce slide stick", "expire")?
+        let surf = check_selector(m, "surface", "plane water terrain scene sdf", "plane")?
+        let sbits: u32 = if surf == 0u32 { 0u32 } else if surf == 1u32 { 16u32 } else if surf == 2u32 { 32u32 } else if surf == 3u32 { COLL_SCENE } else { COLL_SDF }
+        n.mode = resp | sbits
+        n.mode = n.mode | (check_uint(m, "maxContacts", 0u32, 0u32, 65535u32)? << COLL_LIMIT_SHIFT)
+        if check_selector(m, "fallback", "ignore plane", "ignore")? != 0u32 {
+            if (n.mode & (48u32 | COLL_SCENE | COLL_SDF)) == 0u32 {
+                fail vfx_err("collision fallback only applies to scene, sdf, terrain or water")
+            }
+            n.mode = n.mode | COLL_PLANE_FALLBACK
+        }
+        n.a = [
+            check_num(m, "planeY", 0.0f32, -1.0e5f32, 1.0e5f32)?,
+            check_num(m, "radius", 0.0f32, 0.0f32, 100.0f32)?,
+            check_num(m, "restitution", 0.5f32, 0.0f32, 1.0f32)?,
+            check_num(m, "friction", 0.2f32, 0.0f32, 1.0f32)?,
+        ]
+        behavior_collision(mut s, ei, m, mut n, mut next_point)?
+    } else if what == "attract" || what == "repel" || what == "vortex" || what == "orbit" {
+        let framed = check_selector(m, "frame", "world instance", "world")? != 0u32
+        n.op = if what == "vortex" {
+            if framed { OP_INSTANCE_VORTEX } else { OP_VORTEX }
+        } else if what == "orbit" {
+            if framed { OP_INSTANCE_ORBIT } else { OP_ORBIT }
+        } else {
+            if framed { OP_INSTANCE_ATTRACT } else { OP_ATTRACT }
+        }
+        let k = check_num(m, "strength", 1.0f32, -1.0e5f32, 1.0e5f32)?
+        let orig = check_xyz(m, "origin", [0.0f32; 3])?
+        n.a = [orig[0u64], orig[1u64], orig[2u64], if what == "repel" { -k } else { k }]
+        let ax = check_xyz(m, "axis", [0.0f32, 1.0f32, 0.0f32])?
+        n.b = [ax[0u64], ax[1u64], ax[2u64], 0.0f32]
+        let ax_len2 = ax[0u64] * ax[0u64] + ax[1u64] * ax[1u64] + ax[2u64] * ax[2u64]
+        if (ax[0u64] == 0.0f32 && ax[1u64] == 0.0f32 && ax[2u64] == 0.0f32)
+            || (framed && (what == "vortex" || what == "orbit") && ax_len2 <= 1.0e-16f32) {
+            fail vfx_err("axis: expected a nonzero axis with usable length")
+        }
+        "origin axis strength frame"
+    } else if what == "curlNoise" {
+        n.op = OP_NOISE
+        n.a = [
+            check_num(m, "strength", 1.0f32, 0.0f32, 1.0e4f32)?,
+            check_num(m, "frequency", 1.0f32, 0.0f32, 1000.0f32)?,
+            check_num(m, "speed", 1.0f32, -1000.0f32, 1000.0f32)?,
+            0.0f32,
+        ]
+        "strength frequency speed"
+    } else if what == "wind" {
+        n.op = OP_WIND
+        let fb = check_xyz(m, "fallback", [0.0f32; 3])?
+        n.a = [fb[0u64], fb[1u64], fb[2u64], check_num(m, "coupling", 1.0f32, 0.0f32, 1000.0f32)?]
+        "fallback coupling"
+    } else if what == "vectorField" {
+        n.op = OP_FIELD
+        let dims = check_vec3(jget_or_null(m, "dimensions"), "dimensions")?
+        for k in 0u64..3u64 {
+            if dims[k] < 1.0f32 || dims[k] > 32.0f32 || std.f32.floor(dims[k]) != dims[k] {
+                fail vfx_err("dimensions must be three integers in 1..32")
+            }
+        }
+        let count = (dims[0u64] * dims[1u64] * dims[2u64]).to_u64()
+        if count > 32u64 - next_point {
+            fail vfx_err("values: ${count} samples exceed ${32u64 - next_point} remaining points after shape and other fields")
+        }
+        n.mode = 1u32 + next_point.to_u32()
+        let orig = check_xyz(m, "origin", [0.0f32; 3])?
+        n.a = [orig[0u64], orig[1u64], orig[2u64], check_num(m, "spacing", 1.0f32, 0.0001f32, 1.0e5f32)?]
+        n.b = [dims[0u64], dims[1u64], dims[2u64], 0.0f32]
+        let vals = check_arr(m, "values", count, count)?
+        for j in 0u64..count {
+            let v = check_vec3(vals[j], "values[${j}]")?
+            s.plan.points[ei * 32u64 + next_point] = [v[0u64], v[1u64], v[2u64], 0.0f32]
+            next_point += 1u64
+        }
+        "origin spacing dimensions values"
+    } else if what == "custom" {
+        n.op = OP_CUSTOM
+        let k = check_string(m, "module")?
+        let .Some(mid) = s.programs.get_cloned(k) else { fail vfx_err("unknown program ${k}") }
+        n.mode = mid
+        "module"
+    } else if what == "followSpline" {
+        if shape != 6u32 { fail vfx_err("followSpline requires shape.type spline") }
+        n.op = OP_FOLLOW
+        n.a[0u64] = check_num(m, "speed", 1.0f32, 0.0f32, 1.0e4f32)?
+        n.a[1u64] = check_num(m, "offset", 0.0f32, 0.0f32, 1.0f32)?
+        n.mode = if check_flag(m, "loop")? { 1u32 } else { 0u32 }
+        "speed offset loop"
+    } else if what == "sizeOverLife" || what == "opacityOverLife" || what == "colorOverLife"
+        || what == "stretchOverLife" || what == "dragOverLife" || what == "rotationOverLife"
+        || what == "temperatureOverLife" {
+        n.op = if what == "sizeOverLife" { OP_SIZE }
+            else if what == "opacityOverLife" { OP_OPACITY }
+            else if what == "colorOverLife" { OP_COLOR }
+            else if what == "dragOverLife" { OP_DRAG_CURVE }
+            else if what == "rotationOverLife" { OP_ROTATION }
+            else if what == "temperatureOverLife" { OP_TEMPERATURE }
+            else { OP_STRETCH }
+        let slot = s.plan.curve_count.to_u64()
+        if slot >= PLAN_CURVES { fail vfx_err("at most ${PLAN_CURVES} lifetime curves") }
+        let c = PlanCurve.default()
+        let interp = check_selector(m, "interpolation", "linear step", "linear")?
+        let extrap = check_selector(m, "extrapolate", "clamp repeat mirror", "clamp")?
+        c.mode = interp | (extrap << 1u32)
+        let keys = check_arr(m, "keys", 1u64, 16u64)?
+        for j in 0u64..keys.len() {
+            match keys[j] {
+                .List { items } => {
+                    if items.len() != 2u64 { fail vfx_err("keys[${j}]: expected [age,value]") }
+                    c.x[j] = check_float(items[0u64], "age", 0.0f32, 1.0f32)?
+                    if j > 0u64 && c.x[j] <= c.x[j - 1u64] { fail vfx_err("keys[${j}]: ages must increase") }
+                    if n.op == OP_COLOR {
+                        c.y[j] = check_color(items[1u64])?
+                    } else {
+                        let lo = if n.op == OP_ROTATION { -1.0e5f32 } else if n.op == OP_TEMPERATURE { 1000.0f32 } else { 0.0f32 }
+                        let hi = if n.op == OP_ROTATION { 1.0e5f32 } else if n.op == OP_TEMPERATURE { 12000.0f32 } else if n.op == OP_OPACITY { 1.0f32 } else { 1000.0f32 }
+                        let yv = check_float(items[1u64], "value", lo, hi)?
+                        c.y[j] = [yv, yv, yv, yv]
+                    }
+                    c.count += 1u32
+                }
+                _ => fail vfx_err("keys[${j}]: expected [age,value]")
+            }
+        }
+        let samples = Vec.with_capacity<std.json.Value>(9u64)
+        for j in 0u32..9u32 {
+            let f = j.to_f32() / 8.0f32
+            let pair = Vec.with_capacity<std.json.Value>(2u64)
+            pair.push(jf32(f)); pair.push(jvec4(sample_curve(c, f)))
+            samples.push(jlist(move pair))
+        }
+        s.plan.curves[slot] = move c
+        s.plan.curve_count += 1u32
+        n.curve = slot.to_u32() + 1u32
+        let co = JObj.new()
+        co.put("emitter", jstr(s.names[ei]))
+        co.put("module", jget_or_null(m, "id"))
+        co.put("keys", jget_or_null(m, "keys"))
+        co.put("samples", jlist(move samples))
+        s.curves.push(co.build())
+        "keys interpolation extrapolate"
+    } else {
+        fail vfx_err("type: unsupported update module ${what}")
+    }
+    check_fields(m, "id type param ${allowed}")?
+    if jget(m, "param") is .Some(kp) {
+        if n.op == OP_CUSTOM || n.op == OP_COLLIDE {
+            fail vfx_err("param not consumed by this module. Bind custom inputs individually")
+        }
+        let .Some(ks) = kp.as_str() else { fail vfx_err("expected a parameter name") }
+        n.param = s.lookup(ks)?
+        if s.plan.params[n.param.to_u64() - 1u64].kind > 3u32 { fail vfx_err("expected scalar strength") }
+    }
+    n
+}
+
+pub fn behavior_lower(mut s: CookSystem, ei: u64, mut e: PlanEmitter, row: std.json.Value) -> std.json.Value fails { VfxError } {
+    let writes_b = JObj.new()
+    writes_b.put("velocity", jstr("init")); writes_b.put("tint", jstr("init"))
+    writes_b.put("width", jstr("init")); writes_b.put("position", jstr("shape"))
+    writes_b.put("life", jstr("init"))
+    let writes = writes_b.build()
+    let seen = pe_codec.SortedMap.new<bool>()
+    let attrs = Vec.with_capacity<Option<AttrInitSig>>(4u64)
+    for _ in 0u64..4u64 { attrs.push(.None) }
+    let schema = pe_codec.SortedMap.new<AttrSlotSig>()
+    let next_point = e.point_count.to_u64()
+    if s.variants.get_view(variant_key(s.names[ei], "")) is .Some(vc) {
+        next_point = next_point * vc.items.len()
+    }
+    let limit: Option<u32> = .None
+    let updates = check_arr(row, "update", 0u64, 16u64)?
+    let spawn_obj = jget_or_null(row, "spawn")
+    let births = check_arr(spawn_obj, "modules", 0u64, 16u64)?
+    if births.len() + updates.len() > 16u64 {
+        fail vfx_err("spawn.modules and update permit 16 steps combined")
+    }
+    let streams = Vec.new<u32>()
+    for j in 0u64..births.len() {
+        let m = births[j]
+        let label = check_name(check_string(m, "id")?)?
+        let stream = vfx_key(label)
+        let dup_stream = false
+        for si in 0u64..streams.len() { if streams[si] == stream { dup_stream = true; break } }
+        if seen.contains(label) || stream == 0u32 || dup_stream {
+            fail vfx_err("spawn.modules.${label}: duplicate ID or stream collision")
+        }
+        let _ = seen.insert(label.clone(), true)
+        streams.push(stream)
+        check_fields(m, "id module") catch { VfxError { message } => fail vfx_err("spawn.modules.${label}.${message}") }
+        let program = check_string(m, "module")?
+        let .Some(mode) = s.programs.get_cloned(program) else {
+            fail vfx_err("spawn.modules.${label}: unknown module ${program}")
+        }
+        let rep = s.modules[mode.to_u64()]
+        let st = jget_or_null(rep, "stage").as_str().unwrap_or("")
+        let op: u32 = if st == "particleSpawn" {
+            OP_BIRTH
+        } else if st == "particleEvent" {
+            if jget_or_null(spawn_obj, "eventOnly").as_bool().unwrap_or(false) {
+                OP_RESPONSE
+            } else {
+                fail vfx_err("spawn.modules.${label}: particleEvent requires spawn.eventOnly:true")
+            }
+        } else {
+            fail vfx_err("spawn.modules.${label}: declare module ${program} with stage particleSpawn or particleEvent")
+        }
+        behavior_track(rep, "spawn.modules", label, mut e, mut schema, mut attrs, mut writes)?
+        let pm = PlanModule.default()
+        pm.op = op; pm.mode = mode; pm.param = stream
+        e.modules[updates.len() + j] = pm
+        e.module_count += 1u32
+    }
+
+    for j in 0u64..updates.len() {
+        let m = updates[j]
+        let label = check_name(check_string(m, "id")?)?
+        if seen.contains(label) { fail vfx_err("update.${label}: duplicate module ID") }
+        let _ = seen.insert(label.clone(), true)
+        let first = next_point
+        let node = behavior_module(mut s, ei, m, e.shape, mut next_point) catch {
+            VfxError { message } => fail vfx_err("update.${label}.${message}")
+        }
+        if s.variants.get_view(variant_key(s.names[ei], label)) is .Some(vc_ref) {
+            let vc = vc_ref.duplicate()
+            let slot = s.lookup(vc.param)?
+            if node.curve != 0u32 {
+                s.plan.choices.curves[node.curve.to_u64() - 1u64] = slot
+            } else {
+                s.plan.choices.fields[ei * 32u64 + first] = slot
+            }
+            for ord in 0u64..vc.items.len() {
+                let item = vc.items[ord]
+                if ord > 0u64 {
+                    if node.curve == 0u32 {
+                        if !jequal(jget_or_null(item, "origin"), jget_or_null(m, "origin"))
+                            || !jequal(jget_or_null(item, "spacing"), jget_or_null(m, "spacing"))
+                            || !jequal(jget_or_null(item, "dimensions"), jget_or_null(m, "dimensions")) {
+                            fail vfx_err("update.${label}.asset.${vc.param}[${ord}]: expected matching origin, spacing and dimensions")
+                        }
+                    }
+                    let _ = behavior_module(mut s, ei, item, e.shape, mut next_point) catch {
+                        VfxError { message } => fail vfx_err("update.${label}.asset.${vc.param}[${ord}]: ${message}")
+                    }
+                }
+                if node.curve != 0u32 && !s.curves.is_empty() {
+                    let last_idx = s.curves.len() - 1u64
+                    let sample = jclone(s.curves[last_idx])
+                    jset(mut sample, "parameter", jstr(vc.param))
+                    let ch_val = match jget_or_null(jget_or_null(s.definitions, vc.param), "values") {
+                        .List { items } => if ord < items.len() { jclone(items[ord]) } else { jnull() }
+                        _ => jnull()
+                    }
+                    jset(mut sample, "choice", move ch_val)
+                    s.curves[last_idx] = move sample
+                }
+            }
+        }
+        if node.op == OP_COLLIDE {
+            let val = node.mode >> COLL_LIMIT_SHIFT
+            if limit is .Some(prior) {
+                if prior != val {
+                    fail vfx_err("update.${label}.maxContacts: specify the same lifetime cap on all collision modules")
+                }
+            } else {
+                limit = .Some(val)
+            }
+        }
+        let output: str = if node.op == OP_COLLIDE || node.op == OP_ORBIT || node.op == OP_INSTANCE_ORBIT || node.op == OP_FOLLOW {
+            "position"
+        } else if node.op == OP_SIZE {
+            "width"
+        } else if node.op == OP_OPACITY || node.op == OP_COLOR || node.op == OP_TEMPERATURE {
+            "tint"
+        } else if node.op == OP_STRETCH {
+            "stretch"
+        } else if node.op == OP_ROTATION {
+            "rotation"
+        } else if node.op == OP_CUSTOM {
+            let rep = s.modules[node.mode.to_u64()]
+            let st = jget_or_null(rep, "stage").as_str().unwrap_or("")
+            if st != "particleUpdate" {
+                fail vfx_err("update.${label}: ${st} belongs in spawn.modules")
+            }
+            behavior_track(rep, "update", label, mut e, mut schema, mut attrs, mut writes)?
+            ""
+        } else {
+            "velocity"
+        }
+        if !output.is_empty() { jset(mut writes, output, jstr(label)) }
+        e.modules[j] = node
+        e.module_count += 1u32
+    }
+    writes
+}
+
+pub fn birth_describe(mut s: CookSystem, ei: u64, e: PlanEmitter, spawn: std.json.Value) fails { VfxError } {
+    let calls = check_arr(spawn, "modules", 0u64, 16u64)?
+    if calls.is_empty() { return }
+    let steps = Vec.with_capacity<std.json.Value>(calls.len())
+    let writes_life = false
+    let cost: u64 = 0u64
+    let slots = jobj_empty()
+    for ci in 0u64..calls.len() {
+        let call = calls[ci]
+        let id = check_string(call, "id")?
+        let module = check_string(call, "module")?
+        let .Some(mi) = s.programs.get_cloned(module) else { fail vfx_err("unknown module") }
+        let rep = s.modules[mi.to_u64()]
+        let units = jget_or_null(rep, "unitsPerParticle").as_u64().unwrap_or(0u64)
+        cost += units
+        if jhas(jget_or_null(rep, "outputTypes"), "life") { writes_life = true }
+        let aobj = jget_or_null(rep, "attributes")
+        if aobj is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for k in 0u64..n { jset(mut slots, keys[k], jclone(values[k])) }
+        }
+        let so = JObj.new()
+        so.put("id", jstr(id)); so.put("module", jstr(module))
+        so.put("stage", jget_or_null(rep, "stage")); so.put("stream", ju32(vfx_key(id)))
+        so.put("reads", jget_or_null(rep, "reads")); so.put("writes", jget_or_null(rep, "writes"))
+        so.put("units", ju64(units))
+        steps.push(so.build())
+    }
+    let charge = spawn_charge(s.plan, e)
+    let budget_credits = spawn_credits(s.plan)
+    if charge > budget_credits {
+        fail vfx_err("spawn.modules: ${charge} credits exceed the shared limit of ${budget_credits} even for a single birth")
+    }
+    let limit = budget_credits / charge
+    for bi in 0u64..e.burst_count.to_u64() {
+        if e.bursts[bi][1u64] > limit {
+            let w = JObj.new()
+            w.put("rule", jstr("spawn.creditPressure"))
+            w.put("path", jstr("emitters.${s.names[ei]}.spawn.bursts"))
+            w.put("maximumIfAlone", ju32(limit))
+            w.put("basis", jstr("Scheduled burst exceeds the shared spawn program budget."))
+            s.warnings.push(w.build())
+            break
+        }
+    }
+    let sp = JObj.new()
+    sp.put("steps", jlist(move steps)); sp.put("slots", move slots)
+    sp.put("writesLifetime", jbool(writes_life)); sp.put("unitsPerBirth", ju64(cost))
+    sp.put("unitsAtTickBirthLimit", ju64(cost * limit.to_u64()))
+    sp.put("creditsPerBirth", ju32(charge)); sp.put("sharedCreditsPerTick", ju32(budget_credits))
+    sp.put("maxBirthsIfAlone", ju32(limit))
+    sp.put("limits", jstr("8 credits per call plus 1 per instruction. Shared in admission order. See stats.birthLimited."))
+    sp.put("basis", jstr("VIR1 instruction weights. Excludes scheduling, shape sampling, stream setup and appearance."))
+    sp.put("execution", jstr("Once on each accepted birth, after attachment and event inheritance, before appearance."))
+    sp.put("inspect", jstr("previewBirth"))
+    sp.put("random", jstr("p.birthRandom is a read-only vec4 in [0,1) keyed by birth seed and local step ID."))
+    sp.put("shader", jstr("For standalone WGSL pass trace.birthRandom as the fifth argument of bound_<function>."))
+    jset(mut s.info[ei], "spawnPrograms", sp.build())
+}
+
+priv struct ScalarAttr {
+    pub lane: u64
+    pub min: f32
+    pub max: f32
+}
+
+priv fn signal_scalar(s: CookSystem, doc: std.json.Value, prog: u64, id: str, written: bool) -> ScalarAttr fails { VfxError } {
+    let rep = s.modules[prog]
+    let field = jget_or_null(jget_or_null(rep, "attributes"), id)
+    if jget_or_null(field, "type").as_str().unwrap_or("") != "number" {
+        fail vfx_err("expected a declared number attribute, got '${id}'")
+    }
+    if written && jget_or_null(jget_or_null(rep, "outputTypes"), id).as_str().unwrap_or("") != "number" {
+        fail vfx_err("module does not write '${id}'")
+    }
+    let mods = jget_or_null(doc, "modules")
+    let decl_mod = match mods { .List { items } => if prog < items.len() { jclone(items[prog]) } else { jnull() }, _ => jnull() }
+    let decl = jget_or_null(jget_or_null(decl_mod, "attributes"), id)
+    let .Some(lane) = jget_or_null(field, "slot").as_u64() else { fail vfx_err("missing attribute lane") }
+    let mn = jget_or_null(decl, "min").as_f64().unwrap_or(-1.0e12).to_f32()
+    let mx = jget_or_null(decl, "max").as_f64().unwrap_or(1.0e12).to_f32()
+    ScalarAttr { lane, min: mn, max: mx }
+}
+
+priv fn signal_dest(s: CookSystem, doc: std.json.Value, target: u64, id: str, from: ScalarAttr) -> u64 fails { VfxError } {
+    let e = s.plan.emitters[target]
+    let slot: Option<u64> = .None
+    for mi in 0u64..e.module_count.to_u64() {
+        let m = e.modules[mi]
+        if m.op != OP_CUSTOM && !op_is_initializer(m.op) { continue }
+        let p = m.mode.to_u64()
+        if !jhas(jget_or_null(s.modules[p], "attributes"), id) { continue }
+        let to = signal_scalar(s, doc, p, id, false)?
+        if from.min < to.min || from.max > to.max {
+            fail vfx_err("copy.${id}: source bounds [${from.min},${from.max}] exceed child bounds [${to.min},${to.max}]")
+        }
+        slot = .Some(to.lane)
+    }
+    let .Some(lane) = slot else {
+        fail vfx_err("copy.${id}: no declared child attribute on ${s.names[target]}")
+    }
+    lane
+}
+
+pub fn signals_link(mut s: CookSystem, doc: std.json.Value, emitters: [std.json.Value]) fails { VfxError } {
+    for i in 0u64..emitters.len() {
+        let src = emitters[i]
+        let evs = check_arr(src, "events", 0u64, 8u64)?
+        let descs = Vec.new<std.json.Value>()
+        for j in 0u64..evs.len() {
+            let v = evs[j]
+            if jget_or_null(v, "on").as_str().unwrap_or("") != "module" { continue }
+            if !jhas(v, "version") {
+                fail vfx_err("emitters.${s.names[i]}.events.${j}.version: module events require version 1")
+            }
+            let _ = check_uint(v, "version", 1u32, 1u32, 1u32) catch {
+                VfxError { message } => fail vfx_err("emitters.${s.names[i]}.events.${j}.${message}")
+            }
+            let id = check_name(check_string(v, "name")?)?
+            let code = vfx_key(id)
+            for prev in 0u64..j {
+                if s.plan.signals[i * 8u64 + prev].key == code {
+                    fail vfx_err("emitters.${s.names[i]}.events.${j}.name: duplicate or colliding event '${id}'")
+                }
+            }
+            let step_id = check_string(v, "module")?
+            let upd_arr = check_arr(src, "update", 1u64, 16u64)?
+            let step_idx: i64 = -1i64
+            for ui in 0u64..upd_arr.len() {
+                if jget_or_null(upd_arr[ui], "id").as_str().unwrap_or("") == step_id { step_idx = ui.to_i64(); break }
+            }
+            if step_idx < 0i64 {
+                fail vfx_err("emitters.${s.names[i]}.events.${j}.module: expected a custom update ID, got '${step_id}'")
+            }
+            let step = step_idx.to_u64()
+            let e = s.plan.emitters[i]
+            let node = e.modules[step]
+            if node.op != OP_CUSTOM {
+                fail vfx_err("emitters.${s.names[i]}.events.${j}.module: expected a custom update step")
+            }
+            let prog = node.mode.to_u64()
+            let attr_name = check_string(v, "attribute")?
+            let inp = signal_scalar(s, doc, prog, attr_name, true) catch {
+                VfxError { message } => fail vfx_err("emitters.${s.names[i]}.events.${j}.attribute: ${message}")
+            }
+            let falling = check_selector(v, "crossing", "rising falling", "rising")?
+            let thresh = check_float(jget_or_null(v, "threshold"), "threshold", inp.min, inp.max)?
+            let copy = [0u32; 4]
+            if jget(v, "copy") is .Some(cmap) {
+                check_obj(cmap, "copy")?
+                if cmap is .Object { keys, values } {
+                    let cn = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    for ci in 0u64..cn {
+                        let fk = keys[ci]
+                        let .Some(tk) = values[ci].as_str() else {
+                            fail vfx_err("emitters.${s.names[i]}.events.${j}.copy.${fk}: expected a child attribute name")
+                        }
+                        let field = signal_scalar(s, doc, prog, fk, true) catch {
+                            VfxError { message } => fail vfx_err("emitters.${s.names[i]}.events.${j}.copy.${fk}: ${message}")
+                        }
+                        let lane = signal_dest(s, doc, e.events[j].target.to_u64(), tk, field)?
+                        if copy[lane] != 0u32 {
+                            fail vfx_err("emitters.${s.names[i]}.events.${j}.copy: duplicate destination '${tk}'")
+                        }
+                        copy[lane] = field.lane.to_u32() + 1u32
+                    }
+                }
+            }
+            let spec = PlanSignal { key: code, step: step.to_u32(), lane: inp.lane.to_u32(), falling, threshold: thresh, copy }
+            s.plan.magic = PLAN_EVENT_MAGIC
+            s.plan.signals[i * 8u64 + j] = spec
+            let ub = JObj.new()
+            ub.put("groups", ju32(e.capacity))
+            ub.put("childRequests", ju32(e.capacity * e.events[j].count))
+            let d = JObj.new()
+            d.put("version", ju32(1u32)); d.put("index", ju64(j))
+            d.put("name", jget_or_null(v, "name")); d.put("key", ju32(spec.key))
+            d.put("perTickUpperBound", ub.build())
+            d.put("module", jget_or_null(v, "module")); d.put("step", ju32(spec.step))
+            d.put("attribute", jget_or_null(v, "attribute")); d.put("slot", ju32(spec.lane))
+            d.put("threshold", jf32(spec.threshold))
+            d.put("crossing", jstr(if spec.falling == 1u32 { "falling" } else { "rising" }))
+            d.put("emit", jget_or_null(v, "emit")); d.put("copy", jget_or_null(v, "copy"))
+            d.put("delivery", jstr("next simulation tick"))
+            descs.push(d.build())
+        }
+        if !descs.is_empty() { jset(mut s.info[i], "moduleEvents", jlist(move descs)) }
+    }
+}
+
+pub fn response_link(mut s: CookSystem) fails { VfxError } {
+    for target in 0u64..s.names.len() {
+        if !requires_event(s.plan.emitters[target]) { continue }
+        let routes = Vec.new<std.json.Value>()
+        let seen = pe_codec.SortedMap.new<bool>()
+        for i in 0u64..s.names.len() {
+            let e = s.plan.emitters[i]
+            let ev_info = jget_or_null(s.info[i], "events")
+            for j in 0u64..e.event_count.to_u64() {
+                let r = e.events[j]
+                if r.target.to_u64() != target { continue }
+                let kind = if r.on < MODULE_EVENT { r.on } else { MODULE_EVENT }
+                let sig_key = s.plan.signals[i * 8u64 + j].key
+                let rkey = "${i}:${kind}:${sig_key}:${r.count}"
+                if seen.contains(rkey) {
+                    fail vfx_err("emitters.${s.names[i]}.events.${j}: indistinguishable route to ${s.names[target]}. Combine counts or split into separate response emitters")
+                }
+                let _ = seen.insert(move rkey, true)
+                let ev_row = match ev_info { .List { items } => if j < items.len() { jclone(items[j]) } else { jnull() }, _ => jnull() }
+                let ro = JObj.new()
+                ro.put("emitter", jstr(s.names[i])); ro.put("sourceKey", ju32(e.key))
+                ro.put("edge", ju64(j)); ro.put("kind", ju32(kind))
+                ro.put("name", jget_or_null(ev_row, "name")); ro.put("nameKey", ju32(sig_key))
+                ro.put("count", ju32(r.count)); ro.put("inherit", jf32(r.inherit))
+                ro.put("tint", jbool((r.flags & 1u32) != 0u32))
+                ro.put("follow", jbool((r.flags & 2u32) != 0u32))
+                routes.push(ro.build())
+            }
+        }
+        if routes.is_empty() {
+            fail vfx_err("emitters.${s.names[target]}.spawn.modules: particleEvent requires an incoming event")
+        }
+        let sp = jget_or_null(s.info[target], "spawnPrograms")
+        jset(mut sp, "requiresEvent", jbool(true))
+        jset(mut sp, "routes", jlist(move routes))
+        jset(mut sp, "inspect", jstr("previewBirth with expected digest, event from queuedEvent or measurement.events.samples, eventIndex, ordinal and seed"))
+        jset(mut sp, "shader", jstr("For a particleEvent step, pass trace.birthRandom and birthSample.eventData as arguments five and six of bound_<function>."))
+        jset(mut s.info[target], "spawnPrograms", move sp)
+    }
+}

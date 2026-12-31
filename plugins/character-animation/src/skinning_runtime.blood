@@ -1,0 +1,412 @@
+/// Publishes dual quaternion palettes, and serves skinning and pose search to scripts.
+namespace pe_animation
+
+// ============================================================================
+// 5. Dual-Quaternion Skinning Live Runtime (`skinningMode: "lbs" | "dualQuat"`)
+// ============================================================================
+
+@deterministic
+pub fn effective_skinning_config(
+    global_mode: SkinningMode,
+    actor_id: str,
+    overrides: pe_codec.SortedMap<ActorSkinningConfig>,
+) -> ActorSkinningConfig {
+    if overrides.get_view(actor_id) is .Some(ov) {
+        return ActorSkinningConfig { mode: ov.mode, dq_blend: ov.dq_blend }
+    }
+    ActorSkinningConfig.for_mode(global_mode)
+}
+
+/// Evaluates Kavan et al. (2007) `DualQuat` skinning palettes live per tick for all actors using
+/// `skinningMode == "dualQuat"` (or per-actor override), using `SimPool` when >= 4 actors (`1T == 4T` bit-exact).
+/// Zero-cost no-op when `global_mode is .Lbs` and `skinning_configs` is empty!
+@deterministic
+pub fn dq_publish_all(
+    tick: u32,
+    global_mode: SkinningMode,
+    skinning_configs: pe_codec.SortedMap<ActorSkinningConfig>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    mut dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+) {
+    if global_mode is .Lbs && skinning_configs.is_empty() { return }
+    let n_cache = pose_cache.len()
+    if n_cache == 0u64 { return }
+
+    let active_indices = Vec.new<u64>()
+    let active_cfgs = Vec.new<ActorSkinningConfig>()
+    for i in 0u64..n_cache {
+        let .Some(aid) = pose_cache.key_at(i) else { continue }
+        let cfg = effective_skinning_config(global_mode, aid, skinning_configs)
+        if cfg.mode is .DualQuat || cfg.dq_blend > 0.0f32 {
+            active_indices.push(i)
+            active_cfgs.push(cfg)
+        }
+    }
+    let m = active_indices.len()
+    if m == 0u64 { return }
+
+    let built = Vec.with_capacity<Vec<DualQuat>>(m)
+    for _ in 0u64..m { built.push(Vec.new<DualQuat>()) }
+    let empty_inv = Vec.new<pe_math.Mat4>()
+
+    if m >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Vec<DualQuat>>(mut built.items.slice_mut(0u64, m), 1u64, |idx, mut slice| {
+            let ci = active_indices[idx]
+            if pose_cache.val_at_view(ci) is .Some(cache) {
+                slice[0u64] = build_dq_skinning_palette(cache.current.view_of(), empty_inv.view_of())
+            }
+        })
+    } else {
+        for idx in 0u64..m {
+            let ci = active_indices[idx]
+            if pose_cache.val_at_view(ci) is .Some(cache) {
+                built[idx] = build_dq_skinning_palette(cache.current.view_of(), empty_inv.view_of())
+            }
+        }
+    }
+
+    for idx in 0u64..m {
+        let ci = active_indices[idx]
+        let .Some(aid) = pose_cache.key_at(ci) else { continue }
+        let cfg = active_cfgs[idx]
+        let dqs = std.mem.take(mut built[idx])
+        if dq_palettes.index_of(aid) is .Some(pidx) {
+            dq_palettes.with_val_mut_arg(pidx, move dqs, |mut cow: std.Cow<ActorDqPalette>, move next_dqs: Vec<DualQuat>| {
+                let own = cow.edit()
+                if own[0u64].tick != tick && !own[0u64].current.is_empty() {
+                    own[0u64].previous = std.mem.take(mut own[0u64].current)
+                    own[0u64].previous_tick = own[0u64].tick
+                } else if own[0u64].previous.is_empty() {
+                    let prev = Vec.with_capacity<DualQuat>(next_dqs.len())
+                    for j in 0u64..next_dqs.len() { prev.push(next_dqs[j]) }
+                    own[0u64].previous = move prev
+                    own[0u64].previous_tick = sat_sub_u32(tick, 1u32)
+                }
+                own[0u64].current = move next_dqs
+                own[0u64].tick = tick
+                own[0u64].mode = cfg.mode
+                own[0u64].dq_blend = cfg.dq_blend
+            })
+        } else {
+            let prev = Vec.with_capacity<DualQuat>(dqs.len())
+            for j in 0u64..dqs.len() { prev.push(dqs[j]) }
+            let pal = ActorDqPalette {
+                tick
+                previous_tick: sat_sub_u32(tick, 1u32)
+                mode: cfg.mode
+                dq_blend: cfg.dq_blend
+                current: move dqs
+                previous: move prev
+            }
+            let _ = dq_palettes.insert(aid.to_owned(), std.Cow.new(move pal))
+        }
+    }
+}
+
+/// Shifts all world-space `DualQuat` palettes, retarget pins, and retarget outputs on floating-origin rebase.
+@deterministic
+pub fn ue6_shift_frame(
+    mut dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+    mut retarget_bindings: pe_codec.SortedMap<RetargetActorBinding>,
+    mut retarget_outputs: pe_codec.SortedMap<std.Cow<RetargetPose>>,
+    delta: [f32; 3],
+) {
+    for i in 0u64..dq_palettes.len() {
+        dq_palettes.with_val_mut(i, |mut cow: std.Cow<ActorDqPalette>| {
+            let own = cow.edit()
+            for j in 0u64..own[0u64].current.len() {
+                let dq = own[0u64].current[j]
+                own[0u64].current[j] = DualQuat.from_rot_trans(dq.real, add3(dq.translation(), delta))
+            }
+            for j in 0u64..own[0u64].previous.len() {
+                let dq = own[0u64].previous[j]
+                own[0u64].previous[j] = DualQuat.from_rot_trans(dq.real, add3(dq.translation(), delta))
+            }
+        })
+    }
+    for i in 0u64..retarget_bindings.len() {
+        if !retarget_bindings.val(i).pins.is_empty() {
+            retarget_bindings.with_val_mut(i, |mut b: RetargetActorBinding| {
+                for pi in 0u64..b.pins.len() {
+                    b.pins[pi].world_pos = add3(b.pins[pi].world_pos, delta)
+                }
+            })
+        }
+    }
+    for i in 0u64..retarget_outputs.len() {
+        retarget_outputs.with_val_mut(i, |mut cow: std.Cow<RetargetPose>| {
+            let own = cow.edit()
+            for j in 0u64..own[0u64].global_pos.len() {
+                own[0u64].global_pos[j] = add3(own[0u64].global_pos[j], delta)
+            }
+            if !own[0u64].local_pos.is_empty() {
+                own[0u64].local_pos[0u64] = add3(own[0u64].local_pos[0u64], delta)
+            }
+        })
+    }
+}
+
+pub fn dq_handle_command(
+    args: std.json.Value,
+    tick: u32,
+    global_mode: SkinningMode,
+    mut skinning_configs: pe_codec.SortedMap<ActorSkinningConfig>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    mut dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+) -> (SkinningMode, str) fails { AnimError } {
+    let .Some(mv) = json_get_some(args, "mode") else { fail anim_err("skinningMode requires mode ('lbs' | 'dualQuat')") }
+    let mode = SkinningMode.from_str(json_parse_str(mv, "skinningMode.mode")?)?
+    let dq_blend = match json_get_some(args, "dqBlend") {
+        .Some(bv) => {
+            let b = json_parse_f32(bv, "skinningMode.dqBlend")?
+            check_f32_range(b, 0.0f32, 1.0f32, "skinningMode.dqBlend")?
+            b
+        }
+        .None => match mode { .Lbs => 0.0f32, .DualQuat => 1.0f32 }
+    }
+    if json_get_some(args, "actor") is .Some(av) {
+        let actor = json_parse_str(av, "skinningMode.actor")?
+        let _ = skinning_configs.insert(actor.clone(), ActorSkinningConfig { mode, dq_blend })
+        if mode is .Lbs && dq_blend == 0.0f32 {
+            let _ = dq_palettes.remove(actor)
+        } else {
+            dq_publish_all(tick, global_mode, skinning_configs, pose_cache, mut dq_palettes)
+        }
+        return (global_mode, "{\"accepted\":true,\"actor\":${json_esc(actor)},\"mode\":${json_esc(mode.as_str())},\"dqBlend\":${json_fmt_f32(dq_blend)}}")
+    }
+    let next_mode = mode
+    if next_mode is .DualQuat {
+        dq_publish_all(tick, next_mode, skinning_configs, pose_cache, mut dq_palettes)
+    }
+    (next_mode, "{\"accepted\":true,\"mode\":${json_esc(next_mode.as_str())},\"dqBlend\":${json_fmt_f32(dq_blend)}}")
+}
+
+pub fn dq_query_skinning(
+    args: std.json.Value,
+    global_mode: SkinningMode,
+    skinning_configs: pe_codec.SortedMap<ActorSkinningConfig>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+) -> str fails { AnimError } {
+    let actor = match json_get_some(args, "actor") {
+        .Some(v) => json_parse_str(v, "skinning.actor")?
+        .None => ""
+    }
+    let cfg = effective_skinning_config(global_mode, actor, skinning_configs)
+    if dq_palettes.get_view(actor) is .Some(pal_cow) {
+        let pal = pal_cow.view()
+        let n = pal.current.len()
+        if json_get_some(args, "joint") is .Some(jv) {
+            let j = json_parse_u32(jv, "skinning.joint")?.to_u64()
+            if j < n {
+                let dq = pal.current[j]
+                return "{\"found\":true,\"skinningMode\":${json_esc(pal.mode.as_str())},\"dqBlend\":${json_fmt_f32(pal.dq_blend)},\"tick\":${pal.tick},\"jointCount\":${n},\"gpuBytes\":${n * 32u64},\"joint\":${j},\"real\":${json_fmt_v4(dq.real)},\"dual\":${json_fmt_v4(dq.dual)},\"translation\":${json_fmt_v3(dq.translation())}}"
+            }
+            return "{\"found\":false,\"skinningMode\":${json_esc(pal.mode.as_str())},\"dqBlend\":${json_fmt_f32(pal.dq_blend)},\"tick\":${pal.tick},\"jointCount\":${n},\"gpuBytes\":${n * 32u64}}"
+        }
+        let qb = std.bytes.Bytes.with_capacity(n * 80u64 + 2u64)
+        qb.push_byte(91u8)
+        for i in 0u64..n {
+            if i > 0u64 { qb.push_byte(44u8) }
+            let dq = pal.current[i]
+            qb.push_str("{\"real\":${json_fmt_v4(dq.real)},\"dual\":${json_fmt_v4(dq.dual)},\"translation\":${json_fmt_v3(dq.translation())}}")
+        }
+        qb.push_byte(93u8)
+        return "{\"found\":true,\"skinningMode\":${json_esc(pal.mode.as_str())},\"dqBlend\":${json_fmt_f32(pal.dq_blend)},\"tick\":${pal.tick},\"jointCount\":${n},\"gpuBytes\":${n * 32u64},\"dualQuats\":${std.text.from_utf8_lossy(qb.view_of())}}"
+    }
+    let jc = match pose_cache.get_view(actor) { .Some(c) => c.current.len(), .None => 0u64 }
+    let tick_v = match pose_cache.get_view(actor) { .Some(c) => c.tick, .None => 0u32 }
+    "{\"found\":${if jc > 0u64 { "true" } else { "false" }},\"skinningMode\":${json_esc(cfg.mode.as_str())},\"dqBlend\":${json_fmt_f32(cfg.dq_blend)},\"tick\":${tick_v},\"jointCount\":${jc},\"gpuBytes\":${jc * 64u64},\"dualQuats\":[]}"
+}
+
+pub fn dq_query_skin_vertices(
+    args: std.json.Value,
+    global_mode: SkinningMode,
+    skinning_configs: pe_codec.SortedMap<ActorSkinningConfig>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+) -> str fails { AnimError } {
+    let .Some(av) = json_get_some(args, "actor") else { fail anim_err("skinVertices requires actor") }
+    let actor = json_parse_str(av, "skinVertices.actor")?
+    let .Some(vv) = json_get_some(args, "vertices") else { fail anim_err("skinVertices requires vertices array") }
+    let .List { items } = vv else { fail anim_err("skinVertices.vertices must be array") }
+    let verts = Vec.with_capacity<SkinVertexIn>(items.len())
+    for i in 0u64..items.len() {
+        let vi = items[i]
+        let pos = match json_get_some(vi, "pos") { .Some(x) => json_parse_v3(x, "vertex.pos")?, .None => ZERO_V3 }
+        let normal = match json_get_some(vi, "normal") { .Some(x) => json_parse_v3(x, "vertex.normal")?, .None => UP }
+        let j4 = match json_get_some(vi, "joints") { .Some(x) => json_parse_u32_4(x, "vertex.joints")?, .None => [0u32; 4] }
+        let w4 = match json_get_some(vi, "weights") { .Some(x) => json_parse_v4(x, "vertex.weights")?, .None => [1.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        verts.push(SkinVertexIn {
+            pos, normal,
+            joints: [j4[0u64].to_u16(), j4[1u64].to_u16(), j4[2u64].to_u16(), j4[3u64].to_u16()],
+            weights: w4,
+        })
+    }
+    let cfg = effective_skinning_config(global_mode, actor, skinning_configs)
+    let blend = match json_get_some(args, "dqBlend") {
+        .Some(bv) => saturate(json_parse_f32(bv, "skinVertices.dqBlend")?)
+        .None => cfg.dq_blend
+    }
+    let (found, out) = if pose_cache.get_view(actor) is .Some(c) {
+        let lbs = c.current.view_of()
+        if dq_palettes.get_view(actor) is .Some(pc) {
+            let p = pc.view()
+            let dqs = p.current.view_of()
+            (!lbs.is_empty() || !dqs.is_empty(), skin_vertices_dq(verts.view_of(), dqs, lbs, blend))
+        } else {
+            let empty_inv = Vec.new<pe_math.Mat4>()
+            let dq_mats = build_dq_skinning_palette(lbs, empty_inv.view_of())
+            (!lbs.is_empty() || !dq_mats.is_empty(), skin_vertices_dq(verts.view_of(), dq_mats.view_of(), lbs, blend))
+        }
+    } else {
+        let empty_lbs = Vec.new<pe_math.Mat4>()
+        if dq_palettes.get_view(actor) is .Some(pc) {
+            let p = pc.view()
+            let dqs = p.current.view_of()
+            (!dqs.is_empty(), skin_vertices_dq(verts.view_of(), dqs, empty_lbs.view_of(), blend))
+        } else {
+            let empty_dq = Vec.new<DualQuat>()
+            (false, skin_vertices_dq(verts.view_of(), empty_dq.view_of(), empty_lbs.view_of(), blend))
+        }
+    }
+    let ob = std.bytes.Bytes.with_capacity(out.len() * 64u64 + 2u64)
+    ob.push_byte(91u8)
+    for i in 0u64..out.len() {
+        if i > 0u64 { ob.push_byte(44u8) }
+        ob.push_str("{\"pos\":${json_fmt_v3(out[i].pos)},\"normal\":${json_fmt_v3(out[i].normal)}}")
+    }
+    ob.push_byte(93u8)
+    "{\"found\":${if found { "true" } else { "false" }},\"skinningMode\":${json_esc(cfg.mode.as_str())},\"dqBlend\":${json_fmt_f32(blend)},\"vertices\":${std.text.from_utf8_lossy(ob.view_of())}}"
+}
+
+// ============================================================================
+// 6. Pose Search KD-Tree Commands & Queries
+// ============================================================================
+
+pub fn kdtree_handle_command(
+    method: str,
+    args: std.json.Value,
+    pose_search_mode: PoseSearchMode,
+    mut kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+    mut kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
+) -> (PoseSearchMode, str) fails { AnimError } {
+    if method == "poseSearchConfig" {
+        let next_mode = pose_search_mode
+        if json_get_some(args, "mode") is .Some(mv) {
+            next_mode = PoseSearchMode.from_str(json_parse_str(mv, "poseSearchConfig.mode")?)?
+        }
+        let db_id = match json_get_some(args, "database") {
+            .Some(dv) => json_parse_str(dv, "poseSearchConfig.database")?
+            .None => ""
+        }
+        if !db_id.is_empty() {
+            let cfg = resolve_kd_search_config(kd_configs, db_id)
+            if json_get_some(args, "sameClipBonus") is .Some(v) {
+                cfg.same_clip_bonus = pe_math.f32_max(json_parse_f32(v, "sameClipBonus")?, 0.0f32)
+            }
+            if json_get_some(args, "exactFullDim") is .Some(v) {
+                cfg.exact_full_dim = json_parse_bool(v, "exactFullDim")?
+            }
+            if json_get_some(args, "minBlendJumpFrames") is .Some(v) {
+                cfg.min_blend_jump_frames = json_parse_u32(v, "minBlendJumpFrames")?
+            }
+            if json_get_some(args, "blendDuration") is .Some(v) {
+                cfg.blend_duration = pe_math.f32_clamp(json_parse_f32(v, "blendDuration")?, 0.016f32, 2.0f32)
+            }
+            if json_get_some(args, "maxLeaves") is .Some(v) {
+                cfg.max_leaves = json_parse_u32(v, "maxLeaves")?
+            }
+            let _ = kd_configs.insert(db_id.clone(), cfg)
+        }
+        return (next_mode, "{\"accepted\":true,\"poseSearchMode\":${json_esc(next_mode.as_str())}}")
+    }
+    if method == "registerPoseDb" {
+        let .Some(idv) = json_get_some(args, "id") else { fail anim_err("registerPoseDb requires id") }
+        let id = json_parse_str(idv, "registerPoseDb.id")?
+        let .Some(fv) = json_get_some(args, "frames") else { fail anim_err("registerPoseDb requires frames array") }
+        let .List { items } = fv else { fail anim_err("registerPoseDb.frames: expected array") }
+        let weights = default_pose_feature_weights()
+        if json_get_some(args, "weights") is .Some(wv) {
+            let .List { items: wi } = wv else { fail anim_err("registerPoseDb.weights: expected 24 floats") }
+            if wi.len() != POSE_FEATURE_DIM { fail anim_err("registerPoseDb.weights: expected 24 floats") }
+            for d in 0u64..POSE_FEATURE_DIM { weights[d] = json_parse_f32(wi[d], "registerPoseDb.weights")? }
+        }
+        let builder = PoseDatabaseBuilder.with_capacity(items.len(), weights)
+        for i in 0u64..items.len() {
+            let fr = items[i]
+            let cid = match json_get_some(fr, "clipId") { .Some(x) => json_parse_u32(x, "frame.clipId")?, .None => 1u32 }
+            let fic = match json_get_some(fr, "frameInClip") { .Some(x) => json_parse_u32(x, "frame.frameInClip")?, .None => i.to_u32() }
+            let flags = match json_get_some(fr, "flags") { .Some(x) => json_parse_u32(x, "frame.flags")?, .None => 0u32 }
+            let .Some(feat_v) = json_get_some(fr, "features") else { fail anim_err("registerPoseDb.frames[${i}].features required") }
+            let .List { items: fi } = feat_v else { fail anim_err("registerPoseDb.frames[${i}].features: expected 24 floats") }
+            if fi.len() != POSE_FEATURE_DIM { fail anim_err("registerPoseDb.frames[${i}].features: expected 24 floats") }
+            let arr: [f32; 24] = [0.0f32; 24]
+            for d in 0u64..POSE_FEATURE_DIM { arr[d] = json_parse_f32(fi[d], "frame.features")? }
+            builder.add_frame(cid, fic, flags, arr)
+        }
+        let tree = PoseKdTree.build(builder)
+        let fc = tree.frame_count
+        let nc = tree.nodes.len()
+        let evr = tree.pca.explained_variance_ratio
+        let _ = kd_trees.insert(id.clone(), std.Cow.new(make_standalone_kd_index(move tree)))
+        return (pose_search_mode, "{\"accepted\":true,\"id\":${json_esc(id)},\"frames\":${fc},\"nodes\":${nc},\"explainedVariance\":${json_fmt_f32(evr)}}")
+    }
+    fail anim_err("unknown poseSearch command ${method}")
+}
+
+pub fn kdtree_query(
+    method: str,
+    args: std.json.Value,
+    pose_search_mode: PoseSearchMode,
+    kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+    kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
+    kd_last_results: pe_codec.SortedMap<PoseSearchResult>,
+) -> str fails { AnimError } {
+    if method == "poseSearchState" {
+        let actor = match json_get_some(args, "actor") { .Some(v) => json_parse_str(v, "poseSearchState.actor")?, .None => "" }
+        let db = match json_get_some(args, "database") { .Some(v) => json_parse_str(v, "poseSearchState.database")?, .None => "" }
+        let has_res = !actor.is_empty() && kd_last_results.get_view(actor).is_some()
+        let res = match kd_last_results.get_view(actor) {
+            .Some(r) => PoseSearchResult {
+                frame_index: r.frame_index, clip_id: r.clip_id, frame_in_clip: r.frame_in_clip,
+                cost: r.cost, pca_dist_sq: r.pca_dist_sq, nodes_visited: r.nodes_visited,
+                leaves_visited: r.leaves_visited, trigger_inertialize: r.trigger_inertialize,
+                blend_duration: r.blend_duration,
+            }
+            .None => PoseSearchResult.empty()
+        }
+        let (db_frames, db_nodes, db_var) = match kd_trees.get_view(db) {
+            .Some(c) => (c.view().total_frames, c.view().tree.nodes.len(), c.view().tree.pca.explained_variance_ratio)
+            .None => (0u64, 0u64, 0.0f32)
+        }
+        return "{\"poseSearchMode\":${json_esc(pose_search_mode.as_str())},\"linearThreshold\":${POSE_SEARCH_LINEAR_THRESHOLD},\"indexedDatabases\":${kd_trees.len()},\"dbFrames\":${db_frames},\"dbNodes\":${db_nodes},\"explainedVariance\":${json_fmt_f32(db_var)},\"hasResult\":${if has_res { "true" } else { "false" }},\"frameIndex\":${res.frame_index},\"clipId\":${res.clip_id},\"frameInClip\":${res.frame_in_clip},\"cost\":${json_fmt_f32(if has_res { res.cost } else { 0.0f32 })},\"nodesVisited\":${res.nodes_visited},\"leavesVisited\":${res.leaves_visited},\"triggerInertialize\":${if res.trigger_inertialize { "true" } else { "false" }}}"
+    }
+    if method == "poseSearch" {
+        let .Some(dv) = json_get_some(args, "database") else { fail anim_err("poseSearch requires database") }
+        let db = json_parse_str(dv, "poseSearch.database")?
+        let .Some(idx_cow) = kd_trees.get_view(db) else {
+            return "{\"found\":false,\"frameIndex\":4294967295,\"clipId\":0,\"frameInClip\":0,\"cost\":0,\"nodesVisited\":0,\"leavesVisited\":0,\"triggerInertialize\":false,\"blendDuration\":0}"
+        }
+        let .Some(fv) = json_get_some(args, "features") else { fail anim_err("poseSearch requires 24-float features array") }
+        let .List { items: fi } = fv else { fail anim_err("poseSearch.features: expected array of 24 floats") }
+        if fi.len() != POSE_FEATURE_DIM { fail anim_err("poseSearch.features: expected 24 floats") }
+        let feat: [f32; 24] = [0.0f32; 24]
+        for d in 0u64..POSE_FEATURE_DIM { feat[d] = json_parse_f32(fi[d], "poseSearch.features")? }
+        let cur_clip = match json_get_some(args, "currentClipId") { .Some(v) => json_parse_u32(v, "currentClipId")?, .None => 0u32 }
+        let cur_fic = match json_get_some(args, "currentFrameInClip") { .Some(v) => json_parse_u32(v, "currentFrameInClip")?, .None => 0u32 }
+        let cur_idx = match json_get_some(args, "currentFrameIndex") { .Some(v) => json_parse_u32(v, "currentFrameIndex")?, .None => POSE_INVALID_FRAME }
+        let cfg = resolve_kd_search_config(kd_configs, db)
+        if json_get_some(args, "sameClipBonus") is .Some(v) {
+            cfg.same_clip_bonus = pe_math.f32_max(json_parse_f32(v, "sameClipBonus")?, 0.0f32)
+        }
+        if json_get_some(args, "exactFullDim") is .Some(v) {
+            cfg.exact_full_dim = json_parse_bool(v, "exactFullDim")?
+        }
+        let q = PosePerformerQuery.new(feat, cur_clip, cur_fic, cur_idx)
+        let r = idx_cow.view().tree.query(q, cfg)
+        let found = r.frame_index != POSE_INVALID_FRAME
+        return "{\"found\":${if found { "true" } else { "false" }},\"frameIndex\":${r.frame_index},\"clipId\":${r.clip_id},\"frameInClip\":${r.frame_in_clip},\"cost\":${json_fmt_f32(if found { r.cost } else { 0.0f32 })},\"pcaDistSq\":${json_fmt_f32(if found { r.pca_dist_sq } else { 0.0f32 })},\"nodesVisited\":${r.nodes_visited},\"leavesVisited\":${r.leaves_visited},\"triggerInertialize\":${if r.trigger_inertialize { "true" } else { "false" }},\"blendDuration\":${json_fmt_f32(r.blend_duration)}}"
+    }
+    fail anim_err("unknown poseSearch query ${method}")
+}

@@ -1,0 +1,348 @@
+/// Samples the poses of a take at any time, and the anchor of a subject.
+namespace pe_cinema
+
+@deterministic
+pub fn Take.continuous(t: Take, a: u32, b: u32) -> bool {
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    if ai >= t.level_entered.len() || bi >= t.level_entered.len() { return true }
+    t.level_entered[ai] == t.level_entered[bi]
+}
+
+@deterministic
+pub fn Take.alpha(t: Take, raw: f64) -> f64 {
+    let lo = std.f64.floor(raw).to_u32()
+    let hi = std.f64.ceil(raw).to_u32()
+    if t.continuous(lo, hi) {
+        1.0 - (std.f64.ceil(raw) - raw)
+    } else {
+        1.0
+    }
+}
+
+@deterministic
+pub fn Take.moved(t: Take, from: u32, tick: u32) -> pe_math.DVec3 {
+    let fi = from.to_u64()
+    let ti = tick.to_u64()
+    if fi >= t.frames.len() || ti >= t.frames.len() { return pe_math.DVec3.zero() }
+    let at_tick = pe_math.Vec3.from_array(t.frames[ti]).as_dvec3()
+    if t.continuous(from, tick) {
+        at_tick.sub(pe_math.Vec3.from_array(t.frames[fi]).as_dvec3())
+    } else {
+        at_tick
+    }
+}
+
+@deterministic
+pub fn Take.subject(t: Take, id: str, raw: f64, shot: Shot, frame: f64) -> (SubjectShape, Pose) fails { CinemaError } {
+    let left = std.f64.floor(raw).to_u32()
+    let right = std.f64.ceil(raw).to_u32()
+    let ri = right.to_u64()
+    if ri >= t.rows.len() { fail cin_err("tick ${right} outside take") }
+    let .Some(b) = t.row_pose(ri, id) else {
+        fail cin_err("shot ${shot.id} frame ${frame}: subject ${id} unavailable at tick ${right}")
+    }
+    let .Some(sh_v) = t.shapes.get_view(id) else { fail cin_err("unresolved binding ${id}") }
+    let sh_tags = Vec.with_capacity<u32>(sh_v.tags.len())
+    for k in 0u64..sh_v.tags.len() { sh_tags.push(sh_v.tags[k]) }
+    let shape = SubjectShape {
+        entity: sh_v.entity.clone(), socket: sh_v.socket.clone(), source: sh_v.source.clone(),
+        center: sh_v.center, half: sh_v.half, anchor: sh_v.anchor, tags: move sh_tags, desired: sh_v.desired
+    }
+    let a = b.clone_pose()
+    let joined = t.continuous(left, right)
+    if joined && left.to_u64() < t.rows.len() {
+        if t.row_pose(left.to_u64(), id) is .Some(av) {
+            a = Pose { at: av.at.add(t.moved(left, right)), q: av.q, scale: av.scale }
+        }
+    }
+    let frac = f64_fract_pos(raw)
+    let pose = Pose.lerp(a, b, frac)
+    if shot.actors.get_view(shape.entity) is .Some(actor) {
+        if actor.tracks.get_view("scale") is .Some(st) { pose.scale = st.value(frame).truncate() }
+        if actor.tracks.get_view("opacity") is .Some(ot) {
+            if ot.value(frame).x <= 0.0 { fail cin_err("binding ${id} is hidden by opacity track") }
+        }
+        if actor.tracks.get_view("translation") is .Some(tt) { pose.at = tt.value(frame).truncate() }
+        if actor.tracks.get_view("rotation") is .Some(rt) {
+            pose.q = pe_math.DQuat.from_array(rt.value(frame).to_array()).normalize()
+        }
+    }
+    (move shape, pose)
+}
+
+@deterministic
+priv fn sample_cinema_pose_track(
+    pt: PoseTrack,
+    actor_id: str,
+    frame: f64,
+    elapsed_sec: f64,
+    cat: world.AnimatedCatalog,
+) -> Option<world.StagedPose> {
+    let .Some(asset_id) = cat.asset_id_of(actor_id) else { return .None }
+    let sp = world.StagedPose { part: pt.part.clone(), asset: move asset_id, inherit: pt.inherit }
+    for i in 0u64..pt.layers.len() {
+        let l = pt.layers[i]
+        let sec = match l.seconds {
+            .Some(tr) => tr.sample_value(frame, false).x.to_f32()
+            .None => elapsed_sec.to_f32()
+        }
+        let w = match l.weight {
+            .Some(tr) => pe_math.f32_clamp(tr.sample_value(frame, false).x.to_f32(), 0.0f32, 1.0f32)
+            .None => 1.0f32
+        }
+        let mask: Option<str> = match l.mask {
+            .Some(m) => match cat.resolve_bone_index(actor_id, m) {
+                .Some(idx) => .Some("#${idx}")
+                .None => .Some(m.clone())
+            }
+            .None => .None
+        }
+        sp.layers.push(world.ClipLayer {
+            clip: l.clip.clone()
+            seconds: sec
+            speed: 1.0f32
+            looping: l.looping
+            weight: w
+            additive: l.additive
+            mask: move mask
+        })
+    }
+    for i in 0u64..pt.joints.len() {
+        let j = pt.joints[i]
+        let .Some(idx) = cat.resolve_bone_index(actor_id, j.node) else { continue }
+        let w = match j.weight {
+            .Some(tr) => pe_math.f32_clamp(tr.sample_value(frame, false).x.to_f32(), 0.0f32, 1.0f32)
+            .None => 1.0f32
+        }
+        let tr_v: Option<[f32; 3]> = match j.translation {
+            .Some(tr) => {
+                let s = tr.sample_value(frame, false)
+                .Some([s.x.to_f32(), s.y.to_f32(), s.z.to_f32()])
+            }
+            .None => .None
+        }
+        let rot_v: Option<[f32; 4]> = match j.rotation {
+            .Some(tr) => {
+                let s = tr.sample_value(frame, true)
+                let q = pe_math.DQuat { x: s.x, y: s.y, z: s.z, w: s.w }.normalize()
+                .Some([q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()])
+            }
+            .None => .None
+        }
+        let sc_v: Option<[f32; 3]> = match j.scale {
+            .Some(tr) => {
+                let s = tr.sample_value(frame, false)
+                .Some([s.x.to_f32(), s.y.to_f32(), s.z.to_f32()])
+            }
+            .None => .None
+        }
+        sp.joints.push(world.StagedJoint {
+            node: idx.to_u32()
+            weight: w
+            after_ik: j.after_ik
+            additive: j.additive
+            translation: tr_v
+            rotation: rot_v
+            scale: sc_v
+        })
+    }
+    for i in 0u64..pt.look.len() {
+        let l = pt.look[i]
+        let .Some(idx) = cat.resolve_bone_index(actor_id, l.node) else { continue }
+        let tgt = l.target.sample_value(frame, false)
+        let w = match l.weight {
+            .Some(tr) => pe_math.f32_clamp(tr.sample_value(frame, false).x.to_f32(), 0.0f32, 1.0f32)
+            .None => 1.0f32
+        }
+        let axis = l.axis ?? [0.0f32, 0.0f32, 1.0f32]
+        let limit = l.limit ?? 3.14159265f32
+        sp.look.push(world.LookTarget {
+            node: "#${idx}"
+            axis
+            target: [tgt.x.to_f32(), tgt.y.to_f32(), tgt.z.to_f32()]
+            weight: w
+            limit
+        })
+    }
+    for i in 0u64..pt.ik.len() {
+        let k = pt.ik[i]
+        let .Some(ri) = cat.resolve_bone_index(actor_id, k.root) else { continue }
+        let .Some(ji) = cat.resolve_bone_index(actor_id, k.joint) else { continue }
+        let .Some(ei) = cat.resolve_bone_index(actor_id, k.end) else { continue }
+        let tgt = k.target.sample_value(frame, false)
+        let pole_v: Option<[f32; 3]> = match k.pole {
+            .Some(tr) => {
+                let pv = tr.sample_value(frame, false)
+                .Some([pv.x.to_f32(), pv.y.to_f32(), pv.z.to_f32()])
+            }
+            .None => .None
+        }
+        let w = match k.weight {
+            .Some(tr) => pe_math.f32_clamp(tr.sample_value(frame, false).x.to_f32(), 0.0f32, 1.0f32)
+            .None => 1.0f32
+        }
+        sp.ik.push(world.LimbTarget {
+            root: "#${ri}"
+            joint: "#${ji}"
+            end: "#${ei}"
+            target: [tgt.x.to_f32(), tgt.y.to_f32(), tgt.z.to_f32()]
+            pole: pole_v
+            weight: w
+        })
+    }
+    for i in 0u64..pt.morphs.len() {
+        let m = pt.morphs[i]
+        let .Some(idx) = cat.resolve_bone_index(actor_id, m.node) else { continue }
+        let w = m.weight.sample_value(frame, false).x.to_f32()
+        let mix = match m.mix {
+            .Some(tr) => pe_math.f32_clamp(tr.sample_value(frame, false).x.to_f32(), 0.0f32, 1.0f32)
+            .None => 1.0f32
+        }
+        sp.morphs.push(world.MorphControl {
+            node: "#${idx}"
+            target: m.target.clone()
+            weight: w
+            mix
+        })
+    }
+    .Some(move sp)
+}
+
+@deterministic
+priv fn blend_cinema_actor_pose(
+    before: ActorMoment,
+    after: ActorMoment,
+    shift: pe_math.DVec3,
+    alpha: f32,
+) -> ActorMoment {
+    let (prev, curr): (view world.ActorPose, view world.ActorPose) = (before.pose, after.pose)
+    let out = after.clone()
+    if alpha >= 1.0f32 { return move out }
+    let a = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let pt = pe_math.Vec3.new(
+        prev.at.translation[0u64] + shift.x.to_f32(),
+        prev.at.translation[1u64] + shift.y.to_f32(),
+        prev.at.translation[2u64] + shift.z.to_f32(),
+    )
+    let ct = pe_math.Vec3.from_array(curr.at.translation)
+    out.pose.at.translation = pt.lerp(ct, a).to_array()
+    let pq = pe_math.Quat.from_array(prev.at.rotation).normalize()
+    let cq = pe_math.Quat.from_array(curr.at.rotation).normalize()
+    out.pose.at.rotation = pq.slerp(cq, a).normalize().to_array()
+    let ps = pe_math.Vec3.from_array(prev.at.scale)
+    let cs = pe_math.Vec3.from_array(curr.at.scale)
+    out.pose.at.scale = ps.lerp(cs, a).to_array()
+    if prev.look.clip == curr.look.clip {
+        out.seconds = before.seconds + (after.seconds - before.seconds) * a
+    }
+    move out
+}
+
+@deterministic
+pub fn Take.anchor(t: Take, id: str, raw: f64, shot: Shot, frame: f64, live: bool = false) -> Pose fails { CinemaError } {
+    if t.rig_targets.get_view(id) is .Some(rt) {
+        let .Some(am) = t.catalog.actors.get_view(rt.entity) else {
+            fail cin_err("binding ${id} has no bound actor model for ${rt.entity}")
+        }
+        let .Some(ba) = t.catalog.assets.get_view(rt.asset_id) else {
+            fail cin_err("binding ${id} has no bound rig asset ${rt.asset_id}")
+        }
+        let left = std.f64.floor(raw).to_u32()
+        let right = std.f64.ceil(raw).to_u32()
+        let ri = right.to_u64()
+        if ri >= t.rows.len() { fail cin_err("tick ${right} outside take") }
+        let alpha = t.alpha(raw).to_f32()
+        let moment: ActorMoment = match t.rows[ri].actor_poses.get_view(rt.entity) {
+            .Some(curr) => {
+                if t.continuous(left, right) && left != right && left.to_u64() < t.rows.len() {
+                    match t.rows[left.to_u64()].actor_poses.get_view(rt.entity) {
+                        .Some(prev) => blend_cinema_actor_pose(prev, curr, t.moved(left, right), alpha)
+                        .None => curr.to_owned()
+                    }
+                } else {
+                    curr.to_owned()
+                }
+            }
+            .None => {
+                let (_, base_pose) = t.subject(id, raw, shot, frame)?
+                let pres = world.Presentation {
+                    translation: [base_pose.at.x.to_f32(), base_pose.at.y.to_f32(), base_pose.at.z.to_f32()]
+                    rotation: [base_pose.q.x.to_f32(), base_pose.q.y.to_f32(), base_pose.q.z.to_f32(), base_pose.q.w.to_f32()]
+                    scale: [base_pose.scale.x.to_f32(), base_pose.scale.y.to_f32(), base_pose.scale.z.to_f32()]
+                }
+                let ap = world.ActorPose.new(pres)
+                ap.look.clip = match am.default_clip { .Some(c) => .Some(c.clone()), .None => .None }
+                ActorMoment { pose: move ap, seconds: pe_math.f32_max((raw.to_f32()) / 60.0f32, 0.0f32) }
+            }
+        }
+        let ActorMoment { pose: actor_pose, seconds } = move moment
+        if shot.actors.get_view(rt.entity) is .Some(actor) {
+            if actor.clip is .Some(cl) { actor_pose.look.clip = .Some(cl.clone()) }
+            if actor.tracks.get_view("opacity") is .Some(ot) {
+                let op_v = ot.value(frame).x
+                if op_v <= 0.0 { fail cin_err("binding ${id} is hidden by opacity track") }
+                actor_pose.look.opacity = op_v.to_f32()
+            }
+            if actor.tracks.get_view("translation") is .Some(tt) {
+                let v = tt.value(frame).truncate()
+                actor_pose.at.translation = [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
+            }
+            if actor.tracks.get_view("rotation") is .Some(rtk) {
+                let q = pe_math.DQuat.from_array(rtk.value(frame).to_array()).normalize()
+                actor_pose.at.rotation = [q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()]
+            }
+            if actor.tracks.get_view("scale") is .Some(st) {
+                let v = st.value(frame).truncate()
+                actor_pose.at.scale = [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
+            }
+            if actor.tracks.get_view("seconds") is .Some(sect) {
+                seconds = sect.sample_value(frame, false).x.to_f32()
+            }
+            if actor.pose is .Some(pt) {
+                let elapsed = pe_math.f64_max(frame - shot.range[0u64].to_f64(), 0.0) * t.seconds_per_frame
+                if sample_cinema_pose_track(pt, rt.entity, frame, elapsed, t.catalog) is .Some(sp) {
+                    actor_pose.look.set_staged(.Some(move sp))
+                }
+            }
+        }
+        if !actor_pose.look.visible || actor_pose.look.opacity <= 0.0f32 {
+            fail cin_err("binding ${id} is hidden at tick ${right}")
+        }
+        let (model_mat, rig_world) = ba.evaluate_nodes(am, actor_pose.seen(), seconds)
+        if rt.node_index >= rig_world.len() {
+            fail cin_err("binding ${id} rig node index ${rt.node_index} out of bounds")
+        }
+        let m = if rt.socket_name is .Some(sn) {
+            match ba.sockets.get_view(sn) {
+                .Some(sock) => {
+                    let sock_m = pe_math.Mat4.from_scale_rotation_translation(
+                        pe_math.Vec3.one(),
+                        pe_math.Quat.from_array(sock.rotation).normalize(),
+                        pe_math.Vec3.from_array(sock.offset),
+                    )
+                    model_mat.mul_mat4(rig_world[rt.node_index]).mul_mat4(sock_m)
+                }
+                .None => model_mat.mul_mat4(rig_world[rt.node_index])
+            }
+        } else {
+            model_mat.mul_mat4(rig_world[rt.node_index])
+        }
+        let anchor = Pose.from_mat4(m)
+        anchor.at = m.transform_point3(pe_math.Vec3.from_array(rt.offset)).as_dvec3()
+        return anchor
+    }
+    let (shape, pose) = t.subject(id, raw, shot, frame)?
+    if live {
+        // Realtime `SequencePlayer` (`world/src/sequence.rs::evaluate` + `aim.rs::spot`)
+        // applies `shot.actors` overrides onto `f32` `Presentation` -> `Mat4` before
+        // transforming the binding offset back to `DVec3`.
+        let q32 = pe_math.Quat.from_array([pose.q.x.to_f32(), pose.q.y.to_f32(), pose.q.z.to_f32(), pose.q.w.to_f32()]).normalize()
+        let m = pe_math.Mat4.from_scale_rotation_translation(pose.scale.as_vec3(), q32, pose.at.as_vec3())
+        let anchor = Pose.from_mat4(m)
+        anchor.at = m.transform_point3(shape.anchor.as_vec3()).as_dvec3()
+        return anchor
+    }
+    pose.at = pose.transform(shape.anchor)
+    pose
+}

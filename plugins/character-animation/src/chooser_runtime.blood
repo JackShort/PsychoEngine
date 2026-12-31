@@ -1,0 +1,583 @@
+/// Runs chooser tables and retargeters, with their commands and queries.
+namespace pe_animation
+
+// ============================================================================
+// 2. Live 0-Alloc Chooser Table Runtime + Commands / Queries
+// ============================================================================
+
+/// Evaluates all bound actor choosers in `PrePhysics` with ZERO heap allocations when steady.
+/// Optionally forwards matched `result_id` to `Mover.input[3][1]` (action filter) when `auto_apply_mover`.
+@deterministic
+pub fn chooser_update_all(
+    tick: u32,
+    choosers: pe_codec.SortedMap<std.Cow<ChooserTable>>,
+    mut chooser_states: pe_codec.SortedMap<ActorChooserState>,
+    mut movers: pe_codec.SortedMap<MoverComponent>,
+) {
+    let n = chooser_states.len()
+    if n == 0u64 { return }
+    for ki in 0u64..n {
+        let st = chooser_states.val(ki)
+        let .Some(tbl_cow) = choosers.get_view(st.table) else { continue }
+        let res = tbl_cow.view().evaluate(st.ctx)
+        let changed = res != st.last_result || st.last_tick != tick
+        let auto_apply = st.auto_apply_mover
+        if changed {
+            chooser_states.with_val_mut(ki, |mut cs: ActorChooserState| {
+                cs.last_result = res
+                cs.last_tick = tick
+            })
+        }
+        if auto_apply && res.matched {
+            if chooser_states.key_at(ki) is .Some(actor_id) {
+                if movers.index_of(actor_id) is .Some(midx) {
+                    let target_action = res.result_id.to_f32()
+                    if movers.val(midx).input[3u64][1u64] != target_action {
+                        movers.with_val_mut(midx, |mut m: MoverComponent| {
+                            m.input[3u64][1u64] = target_action
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses a JSON object `{ colName: value, ... }` into a stack-resident `ChooserContext`.
+pub fn chooser_parse_context(
+    table: ChooserTable,
+    vals_obj: std.json.Value,
+) -> ChooserContext fails { AnimError } {
+    let .Object { keys, values } = vals_obj else {
+        fail anim_err("chooser values must be a JSON object")
+    }
+    let ctx = ChooserContext.new()
+    for i in 0u64..keys.len() {
+        let col_name = keys[i]
+        let val = values[i]
+        let .Some(col_idx) = table.resolve_col(col_name) else {
+            fail anim_err("ChooserTable '${table.name}': unknown column '${col_name}'")
+        }
+        let kind = table.col_kinds[col_idx]
+        match kind {
+            .Enum => {
+                match val {
+                    .Str { value } => {
+                        let .Some(ev) = table.resolve_enum(col_idx, value) else {
+                            fail anim_err("ChooserTable '${table.name}': unknown enum '${value}' for column '${col_name}'")
+                        }
+                        ctx.set_enum(col_idx, ev)
+                    }
+                    _ => ctx.set_enum(col_idx, json_parse_u32(val, col_name)?)
+                }
+            }
+            .Bool => {
+                ctx.set_bool(col_idx, json_parse_bool(val, col_name)?)
+            }
+            .Range => {
+                ctx.set_num(col_idx, json_parse_f32(val, col_name)?)
+            }
+            .Tags => {
+                match val {
+                    .List { items } => {
+                        let mask = 0u64
+                        for ti in 0u64..items.len() {
+                            let tn = json_parse_str(items[ti], col_name)?
+                            mask = mask | table.resolve_tag(tn)
+                        }
+                        ctx.set_tags(col_idx, mask)
+                    }
+                    _ => ctx.set_tags(col_idx, json_parse_u64(val, col_name)?)
+                }
+            }
+        }
+    }
+    ctx
+}
+
+pub fn chooser_format_result_json(found: bool, table: Option<view ChooserTable>, res: ChooserResult) -> str {
+    let rname: Option<str> = if found {
+        match table {
+            .Some(t) => t.result_name(res)
+            .None => .None
+        }
+    } else { .None }
+    "{\"found\":${if found { "true" } else { "false" }},\"matched\":${if res.matched { "true" } else { "false" }},\"usedFallback\":${if res.used_fallback { "true" } else { "false" }},\"rowIndex\":${res.row_index},\"resultId\":${res.result_id},\"result\":${json_fmt_opt_str(rname)},\"priority\":${res.priority},\"rowsEvaluated\":${res.rows_evaluated}}"
+}
+
+pub fn chooser_handle_command(
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    mut choosers: pe_codec.SortedMap<std.Cow<ChooserTable>>,
+    mut chooser_states: pe_codec.SortedMap<ActorChooserState>,
+) -> str fails { AnimError } {
+    if method == "registerChooser" {
+        let table_val = match json_get(args, "table") {
+            .Some(tv) => tv
+            .None => args.clone()
+        }
+        let table_json = std.json.encode<std.json.Value>(table_val)
+        let table = ChooserTable.from_json(table_json)?
+        let id = match json_get_some(args, "id") {
+            .Some(v) => json_parse_str(v, "registerChooser.id")?
+            .None => table.name.clone()
+        }
+        if id.is_empty() { fail anim_err("registerChooser: id must be non-empty") }
+        let ncols = table.col_kinds.len()
+        let nrows = table.rows.len()
+        let _ = choosers.insert(id.clone(), std.Cow.new(move table))
+        return "{\"accepted\":true,\"id\":${json_esc(id)},\"columns\":${ncols},\"rows\":${nrows}}"
+    }
+    if method == "bindChooser" {
+        let .Some(av) = json_get_some(args, "actor") else { fail anim_err("bindChooser requires actor") }
+        let actor = json_parse_str(av, "bindChooser.actor")?
+        let .Some(tv) = json_get_some(args, "table") else { fail anim_err("bindChooser requires table") }
+        let table_id = json_parse_str(tv, "bindChooser.table")?
+        let .Some(tbl_cow) = choosers.get_view(table_id) else {
+            return "{\"accepted\":false,\"reason\":\"unknown chooser table\"}"
+        }
+        let auto_apply = match json_get_some(args, "autoApplyMover") {
+            .Some(v) => json_parse_bool(v, "bindChooser.autoApplyMover")?
+            .None => false
+        }
+        let ctx = match json_get_some(args, "values") {
+            .Some(vv) => chooser_parse_context(tbl_cow.view(), vv)?
+            .None => ChooserContext.new()
+        }
+        let res = tbl_cow.view().evaluate(ctx)
+        let rname = tbl_cow.view().result_name(res)
+        let _ = chooser_states.insert(actor, ActorChooserState {
+            table: table_id
+            ctx
+            auto_apply_mover: auto_apply
+            last_result: res
+            last_tick: tick
+        })
+        return "{\"accepted\":true,\"matched\":${if res.matched { "true" } else { "false" }},\"usedFallback\":${if res.used_fallback { "true" } else { "false" }},\"resultId\":${res.result_id},\"result\":${json_fmt_opt_str(rname)},\"rowIndex\":${res.row_index}}"
+    }
+    fail anim_err("unknown chooser command ${method}")
+}
+
+pub fn chooser_query(
+    args: std.json.Value,
+    choosers: pe_codec.SortedMap<std.Cow<ChooserTable>>,
+    chooser_states: pe_codec.SortedMap<ActorChooserState>,
+) -> str fails { AnimError } {
+    let actor_opt: Option<str> = match json_get_some(args, "actor") {
+        .Some(v) => .Some(json_parse_str(v, "evaluateChooser.actor")?)
+        .None => .None
+    }
+    let table_id = match json_get_some(args, "table") {
+        .Some(v) => json_parse_str(v, "evaluateChooser.table")?
+        .None => match actor_opt {
+            .Some(aid) => match chooser_states.get_view(aid) {
+                .Some(cs) => cs.table.clone()
+                .None => ""
+            }
+            .None => ""
+        }
+    }
+    let .Some(tbl_cow) = choosers.get_view(table_id) else {
+        return chooser_format_result_json(false, .None, ChooserResult.none(0u32))
+    }
+    let tbl = tbl_cow.view()
+    let ctx = match json_get_some(args, "values") {
+        .Some(vv) => chooser_parse_context(tbl, vv)?
+        .None => match actor_opt {
+            .Some(aid) => match chooser_states.get_view(aid) {
+                .Some(cs) => cs.ctx
+                .None => ChooserContext.new()
+            }
+            .None => ChooserContext.new()
+        }
+    }
+    let res = tbl.evaluate(ctx)
+    chooser_format_result_json(true, .Some(tbl), res)
+}
+
+// ============================================================================
+// 3. Universal Cross-Proportion IK Retargeter Runtime + Commands / Queries
+// ============================================================================
+
+pub fn retarget_parse_skeleton(v: std.json.Value, label: str) -> RetargetSkeleton fails { AnimError } {
+    let .Object { .. } = v else { fail anim_err("${label}: expected object") }
+    let .Some(nv) = json_get_some(v, "names") else { fail anim_err("${label}.names: required") }
+    let .List { items: n_items } = nv else { fail anim_err("${label}.names: expected array") }
+    let n = n_items.len()
+    if n == 0u64 || n > MAX_RIG_JOINTS { fail anim_err("${label}.names: expected 1..${MAX_RIG_JOINTS} bones") }
+    let names = Vec.with_capacity<str>(n)
+    for i in 0u64..n { names.push(json_parse_str(n_items[i], "${label}.names")?) }
+
+    let .Some(pv) = json_get_some(v, "parents") else { fail anim_err("${label}.parents: required") }
+    let .List { items: p_items } = pv else { fail anim_err("${label}.parents: expected array") }
+    if p_items.len() != n { fail anim_err("${label}.parents: length mismatch") }
+    let parents = Vec.with_capacity<i32>(n)
+    for i in 0u64..n {
+        let pf = json_parse_f64(p_items[i], "${label}.parents")?
+        if std.f64.floor(pf) != pf || pf < -1.0 || pf >= n.to_f64() {
+            fail anim_err("${label}.parents[${i}]: out of range")
+        }
+        parents.push(pf.to_i64().to_i32())
+    }
+
+    let .Some(lpv) = json_get_some(v, "restLocalPos") else { fail anim_err("${label}.restLocalPos: required") }
+    let .List { items: lp_items } = lpv else { fail anim_err("${label}.restLocalPos: expected array") }
+    if lp_items.len() != n { fail anim_err("${label}.restLocalPos: length mismatch") }
+    let lpos = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n { lpos.push(json_parse_v3(lp_items[i], "${label}.restLocalPos")?) }
+
+    let lrot = Vec.with_capacity<[f32; 4]>(n)
+    if json_get_some(v, "restLocalRot") is .Some(lrv) {
+        let .List { items: lr_items } = lrv else { fail anim_err("${label}.restLocalRot: expected array") }
+        if lr_items.len() != n { fail anim_err("${label}.restLocalRot: length mismatch") }
+        for i in 0u64..n { lrot.push(qnorm(json_parse_v4(lr_items[i], "${label}.restLocalRot")?)) }
+    } else {
+        for _ in 0u64..n { lrot.push(IDENTITY) }
+    }
+
+    let root_index = match json_get_some(v, "rootIndex") {
+        .Some(rv) => json_parse_u32(rv, "${label}.rootIndex")?
+        .None => 0u32
+    }
+    if root_index.to_u64() >= n { fail anim_err("${label}.rootIndex out of range") }
+    let floor_y = match json_get_some(v, "floorY") {
+        .Some(fv) => json_parse_f32(fv, "${label}.floorY")?
+        .None => 0.0f32
+    }
+    RetargetSkeleton.new(move names, move parents, move lpos, move lrot, root_index, floor_y)
+}
+
+pub fn retarget_parse_chain(v: std.json.Value, label: str, n_src: u64, n_dst: u64) -> RetargetChain fails { AnimError } {
+    let .Object { .. } = v else { fail anim_err("${label}: expected object") }
+    let name = match json_get_some(v, "name") {
+        .Some(nv) => json_parse_str(nv, "${label}.name")?
+        .None => "Chain"
+    }
+    let kind_s = match json_get_some(v, "kind") {
+        .Some(kv) => json_parse_str(kv, "${label}.kind")?
+        .None => "generic"
+    }
+    let kind: RetargetChainKind = if kind_s == "spine" || kind_s == "Spine" { .Spine }
+        else if kind_s == "arm" || kind_s == "Arm" { .Arm }
+        else if kind_s == "leg" || kind_s == "Leg" { .Leg }
+        else if kind_s == "generic" || kind_s == "Generic" { .Generic }
+        else { fail anim_err("${label}.kind: unknown '${kind_s}'") }
+
+    let .Some(sbv) = json_get_some(v, "srcBones") else { fail anim_err("${label}.srcBones: required") }
+    let src_bones = json_parse_vec_u32(sbv, "${label}.srcBones")?
+    for i in 0u64..src_bones.len() {
+        if src_bones[i].to_u64() >= n_src { fail anim_err("${label}.srcBones[${i}] out of range") }
+    }
+    let .Some(dbv) = json_get_some(v, "dstBones") else { fail anim_err("${label}.dstBones: required") }
+    let dst_bones = json_parse_vec_u32(dbv, "${label}.dstBones")?
+    for i in 0u64..dst_bones.len() {
+        if dst_bones[i].to_u64() >= n_dst { fail anim_err("${label}.dstBones[${i}] out of range") }
+    }
+
+    let ik_blend = match json_get_some(v, "ikBlend") {
+        .Some(iv) => saturate(json_parse_f32(iv, "${label}.ikBlend")?)
+        .None => if kind is .Leg || kind is .Arm { 1.0f32 } else { 0.0f32 }
+    }
+    let pin_to_floor = match json_get_some(v, "pinToFloor") {
+        .Some(pv) => json_parse_bool(pv, "${label}.pinToFloor")?
+        .None => kind is .Leg
+    }
+    let floor_contact_tol = match json_get_some(v, "floorContactTol") {
+        .Some(fv) => pe_math.f32_max(json_parse_f32(fv, "${label}.floorContactTol")?, 0.0f32)
+        .None => 0.02f32
+    }
+    let pole_hint = match json_get_some(v, "poleHint") {
+        .Some(phv) => json_parse_v3(phv, "${label}.poleHint")?
+        .None => if kind is .Arm { [0.0f32, 0.0f32, -1.0f32] } else { [0.0f32, 0.0f32, 1.0f32] }
+    }
+    let stride_scale_override = match json_get_some(v, "strideScaleOverride") {
+        .Some(sv) => pe_math.f32_max(json_parse_f32(sv, "${label}.strideScaleOverride")?, 0.0f32)
+        .None => 0.0f32
+    }
+    RetargetChain {
+        name, kind, src_bones: move src_bones, dst_bones: move dst_bones,
+        ik_blend, pin_to_floor, floor_contact_tol, pole_hint, stride_scale_override,
+    }
+}
+
+pub fn retarget_parse_pins(v: std.json.Value, label: str) -> Vec<RetargetPinOverride> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected array") }
+    let out = Vec.with_capacity<RetargetPinOverride>(items.len())
+    for i in 0u64..items.len() {
+        let pv = items[i]
+        let ci = match json_get_some(pv, "chainIndex") {
+            .Some(x) => json_parse_u32(x, "${label}.chainIndex")?
+            .None => fail anim_err("${label}[${i}].chainIndex: required")
+        }
+        let wp = match json_get_some(pv, "worldPos") {
+            .Some(x) => json_parse_v3(x, "${label}.worldPos")?
+            .None => fail anim_err("${label}[${i}].worldPos: required")
+        }
+        let wr = match json_get_some(pv, "worldRot") {
+            .Some(x) => qnorm(json_parse_v4(x, "${label}.worldRot")?)
+            .None => IDENTITY
+        }
+        let weight = match json_get_some(pv, "weight") {
+            .Some(x) => saturate(json_parse_f32(x, "${label}.weight")?)
+            .None => 1.0f32
+        }
+        let pin_rot = match json_get_some(pv, "pinRot") {
+            .Some(x) => json_parse_bool(x, "${label}.pinRot")?
+            .None => false
+        }
+        out.push(RetargetPinOverride { chain_index: ci, world_pos: wp, world_rot: wr, weight, pin_rot })
+    }
+    out
+}
+
+pub fn retarget_parse_def(v: std.json.Value) -> IkRetargeter fails { AnimError } {
+    let .Some(sv) = json_get_some(v, "src") else { fail anim_err("retargeter.src: required") }
+    let .Some(dv) = json_get_some(v, "dst") else { fail anim_err("retargeter.dst: required") }
+    let src = retarget_parse_skeleton(sv, "retargeter.src")?
+    let dst = retarget_parse_skeleton(dv, "retargeter.dst")?
+    let n_src = src.parents.len()
+    let n_dst = dst.parents.len()
+    let chains = Vec.new<RetargetChain>()
+    if json_get_some(v, "chains") is .Some(cv) {
+        let .List { items } = cv else { fail anim_err("retargeter.chains: expected array") }
+        for i in 0u64..items.len() {
+            chains.push(retarget_parse_chain(items[i], "retargeter.chains[${i}]", n_src, n_dst)?)
+        }
+    }
+    let auto_align = match json_get_some(v, "autoAlignRestPose") {
+        .Some(av) => json_parse_bool(av, "retargeter.autoAlignRestPose")?
+        .None => true
+    }
+    let pelvis_drop = match json_get_some(v, "enablePelvisDrop") {
+        .Some(pv) => json_parse_bool(pv, "retargeter.enablePelvisDrop")?
+        .None => true
+    }
+    let ret = IkRetargeter.new(move src, move dst, move chains, auto_align)
+    ret.enable_pelvis_drop = pelvis_drop
+    ret
+}
+
+pub fn retarget_format_pose_json(
+    ret_id: str,
+    height_scale: f32,
+    stride_scale: f32,
+    pose: RetargetPose,
+) -> str {
+    let gp = std.bytes.Bytes.with_capacity(pose.global_pos.len() * 28u64 + 2u64)
+    gp.push_byte(91u8)
+    for i in 0u64..pose.global_pos.len() {
+        if i > 0u64 { gp.push_byte(44u8) }
+        gp.push_str(json_fmt_v3(pose.global_pos[i]))
+    }
+    gp.push_byte(93u8)
+
+    let lp = std.bytes.Bytes.with_capacity(pose.local_pos.len() * 28u64 + 2u64)
+    lp.push_byte(91u8)
+    for i in 0u64..pose.local_pos.len() {
+        if i > 0u64 { lp.push_byte(44u8) }
+        lp.push_str(json_fmt_v3(pose.local_pos[i]))
+    }
+    lp.push_byte(93u8)
+
+    "{\"found\":true,\"retargeter\":${json_esc(ret_id)},\"heightScale\":${json_fmt_f32(height_scale)},\"strideScale\":${json_fmt_f32(stride_scale)},\"boneCount\":${pose.global_pos.len()},\"globalPos\":${std.text.from_utf8_lossy(gp.view_of())},\"globalRot\":${json_fmt_v4_slice(pose.global_rot.view_of())},\"localPos\":${std.text.from_utf8_lossy(lp.view_of())},\"localRot\":${json_fmt_v4_slice(pose.local_rot.view_of())}}"
+}
+
+/// Evaluates all live actor retarget bindings during `Animation`, publishing solved `RetargetPose`s
+/// into `retarget_outputs` and optionally projecting world matrices into `pose_cache` (`PoseProvider`).
+@deterministic
+pub fn retarget_update_all_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    tick: u32,
+    retargeters: pe_codec.SortedMap<std.Cow<IkRetargeter>>,
+    bindings: pe_codec.SortedMap<RetargetActorBinding>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    physics: P,
+    poses: S,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    mut retarget_outputs: pe_codec.SortedMap<std.Cow<RetargetPose>>,
+) {
+    let n = bindings.len()
+    if n == 0u64 { return }
+    for ki in 0u64..n {
+        let .Some(actor_id_v) = bindings.key_at(ki) else { continue }
+        let actor_id = actor_id_v.to_owned()
+        let b = bindings.val(ki)
+        let .Some(ret_cow) = retargeters.get_view(b.retargeter) else { continue }
+        let ret = ret_cow.view()
+        let n_src = ret.src.parents.len()
+
+        // Build source pose from live source actor Posture (if present), else source rest pose
+        let src_pose = match b.source_actor {
+            .Some(src_id) => match postures.get_view(src_id) {
+                .Some(sp) => {
+                    let gpos = Vec.with_capacity<[f32; 3]>(n_src)
+                    let grot = Vec.with_capacity<[f32; 4]>(n_src)
+                    for j in 0u64..n_src {
+                        let p = if j < sp.achieved.len() { xyz(sp.achieved[j]) } else { ret.src.rest_global_pos[j] }
+                        let q = if j < sp.orientation.len() { qnorm(sp.orientation[j]) } else { ret.src.rest_global_rot[j] }
+                        gpos.push(p)
+                        grot.push(q)
+                    }
+                    let lpos = Vec.with_capacity<[f32; 3]>(n_src)
+                    let lrot = Vec.with_capacity<[f32; 4]>(n_src)
+                    for j in 0u64..n_src {
+                        let par = ret.src.parents[j]
+                        if par < 0i32 || par.to_u64() >= j {
+                            lpos.push(gpos[j])
+                            lrot.push(grot[j])
+                        } else {
+                            let pu = par.to_u64()
+                            lpos.push(rot3(qinv(grot[pu]), sub3(gpos[j], gpos[pu])))
+                            lrot.push(qnorm(qmul(qinv(grot[pu]), grot[j])))
+                        }
+                    }
+                    RetargetPose { local_pos: move lpos, local_rot: move lrot, global_pos: move gpos, global_rot: move grot }
+                }
+                .None => RetargetPose.from_rest(ret.src)
+            }
+            .None => RetargetPose.from_rest(ret.src)
+        }
+
+        let solved = ret.retarget(src_pose, b.pins.view_of())
+        if b.apply_to_pose_cache {
+            let root = match actor_pose_api<T, P, S>(actor_id, physics, poses) {
+                .Some(ap) => ap
+                .None => ActorPose.identity()
+            }
+            let nb = solved.global_pos.len()
+            let mats = Vec.with_capacity<pe_math.Mat4>(nb)
+            for j in 0u64..nb {
+                mats.push(root.joint_world_matrix(solved.global_pos[j], solved.global_rot[j]))
+            }
+            if pose_cache.index_of(actor_id) is .Some(cidx) {
+                pose_cache.with_val_mut_arg(cidx, move mats, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                    cache.publish(tick, move m)
+                })
+            } else {
+                let cache = ActorJointCache.default()
+                cache.publish(tick, move mats)
+                let _ = pose_cache.insert(actor_id.clone(), move cache)
+            }
+        }
+        let _ = retarget_outputs.insert(move actor_id, std.Cow.new(move solved))
+    }
+}
+
+pub fn retarget_handle_command(
+    method: str,
+    args: std.json.Value,
+    mut retargeters: pe_codec.SortedMap<std.Cow<IkRetargeter>>,
+    mut bindings: pe_codec.SortedMap<RetargetActorBinding>,
+) -> str fails { AnimError } {
+    if method == "registerRetargeter" {
+        let .Some(idv) = json_get_some(args, "id") else { fail anim_err("registerRetargeter requires id") }
+        let id = json_parse_str(idv, "registerRetargeter.id")?
+        if id.is_empty() { fail anim_err("registerRetargeter.id must be non-empty") }
+        let def_v = match json_get_some(args, "retargeter") {
+            .Some(rv) => rv
+            .None => args.clone()
+        }
+        let ret = retarget_parse_def(def_v)?
+        let hs = ret.height_scale
+        let ss = ret.stride_scale
+        let nc = ret.chains.len()
+        let _ = retargeters.insert(id.clone(), std.Cow.new(move ret))
+        return "{\"accepted\":true,\"id\":${json_esc(id)},\"heightScale\":${json_fmt_f32(hs)},\"strideScale\":${json_fmt_f32(ss)},\"chains\":${nc}}"
+    }
+    if method == "bindRetarget" {
+        let .Some(av) = json_get_some(args, "actor") else { fail anim_err("bindRetarget requires actor") }
+        let actor = json_parse_str(av, "bindRetarget.actor")?
+        let .Some(rv) = json_get_some(args, "retargeter") else { fail anim_err("bindRetarget requires retargeter") }
+        let ret_id = json_parse_str(rv, "bindRetarget.retargeter")?
+        if !retargeters.contains(ret_id) {
+            return "{\"accepted\":false,\"reason\":\"unknown retargeter\"}"
+        }
+        let src_actor: Option<str> = match json_get_some(args, "sourceActor") {
+            .Some(sv) => .Some(json_parse_str(sv, "bindRetarget.sourceActor")?)
+            .None => .None
+        }
+        let apply_cache = match json_get_some(args, "applyToPoseCache") {
+            .Some(bv) => json_parse_bool(bv, "bindRetarget.applyToPoseCache")?
+            .None => true
+        }
+        let pins = match json_get_some(args, "pins") {
+            .Some(pv) => retarget_parse_pins(pv, "bindRetarget.pins")?
+            .None => Vec.new<RetargetPinOverride>()
+        }
+        let _ = bindings.insert(actor, RetargetActorBinding {
+            retargeter: ret_id
+            source_actor: move src_actor
+            apply_to_pose_cache: apply_cache
+            pins: move pins
+        })
+        return "{\"accepted\":true}"
+    }
+    fail anim_err("unknown retarget command ${method}")
+}
+
+pub fn retarget_query(
+    args: std.json.Value,
+    retargeters: pe_codec.SortedMap<std.Cow<IkRetargeter>>,
+    bindings: pe_codec.SortedMap<RetargetActorBinding>,
+    outputs: pe_codec.SortedMap<std.Cow<RetargetPose>>,
+) -> str fails { AnimError } {
+    let actor_opt: Option<str> = match json_get_some(args, "actor") {
+        .Some(v) => .Some(json_parse_str(v, "retarget.actor")?)
+        .None => .None
+    }
+    let has_explicit_src = json_get_some(args, "sourceLocalPos").is_some()
+        || json_get_some(args, "sourceLocalRot").is_some()
+        || json_get_some(args, "pins").is_some()
+    if actor_opt is .Some(aid) && !has_explicit_src {
+        if outputs.get_view(aid) is .Some(out_cow) {
+            let ret_id = match bindings.get_view(aid) {
+                .Some(b) => b.retargeter.clone()
+                .None => ""
+            }
+            let (hs, ss) = match retargeters.get_view(ret_id) {
+                .Some(rc) => (rc.view().height_scale, rc.view().stride_scale)
+                .None => (1.0f32, 1.0f32)
+            }
+            return retarget_format_pose_json(ret_id, hs, ss, out_cow.view())
+        }
+    }
+
+    let ret_id = match json_get_some(args, "retargeter") {
+        .Some(v) => json_parse_str(v, "retarget.retargeter")?
+        .None => match actor_opt {
+            .Some(aid) => match bindings.get_view(aid) {
+                .Some(b) => b.retargeter.clone()
+                .None => ""
+            }
+            .None => ""
+        }
+    }
+    let .Some(ret_cow) = retargeters.get_view(ret_id) else {
+        return "{\"found\":false,\"boneCount\":0,\"globalPos\":[],\"globalRot\":[],\"localPos\":[],\"localRot\":[]}"
+    }
+    let ret = ret_cow.view()
+    let n_src = ret.src.parents.len()
+    let lpos = Vec.with_capacity<[f32; 3]>(n_src)
+    if json_get_some(args, "sourceLocalPos") is .Some(lpv) {
+        let .List { items } = lpv else { fail anim_err("retarget.sourceLocalPos: expected array") }
+        if items.len() != n_src { fail anim_err("retarget.sourceLocalPos: expected ${n_src} bones") }
+        for i in 0u64..n_src { lpos.push(json_parse_v3(items[i], "retarget.sourceLocalPos")?) }
+    } else {
+        for i in 0u64..n_src { lpos.push(ret.src.rest_local_pos[i]) }
+    }
+    let lrot = Vec.with_capacity<[f32; 4]>(n_src)
+    if json_get_some(args, "sourceLocalRot") is .Some(lrv) {
+        let .List { items } = lrv else { fail anim_err("retarget.sourceLocalRot: expected array") }
+        if items.len() != n_src { fail anim_err("retarget.sourceLocalRot: expected ${n_src} bones") }
+        for i in 0u64..n_src { lrot.push(qnorm(json_parse_v4(items[i], "retarget.sourceLocalRot")?)) }
+    } else {
+        for i in 0u64..n_src { lrot.push(ret.src.rest_local_rot[i]) }
+    }
+    let pins = match json_get_some(args, "pins") {
+        .Some(pv) => retarget_parse_pins(pv, "retarget.pins")?
+        .None => Vec.new<RetargetPinOverride>()
+    }
+    let src_pose = RetargetPose.from_local(ret.src, move lpos, move lrot)
+    let solved = ret.retarget(src_pose, pins.view_of())
+    retarget_format_pose_json(ret_id, ret.height_scale, ret.stride_scale, solved)
+}

@@ -1,0 +1,665 @@
+/// Spreads instances over a scene and keeps them in step with their recipe.
+namespace pe_pcg
+
+// ============================================================================
+// Instancing & Shared Multi-Slot Sync (`instances.rs`)
+// ============================================================================
+
+priv fn scatter_summary_json(data: ScatterResult) -> std.json.Value {
+    let o = JObj.new()
+    o.put("requested", ju64(data.requested))
+    o.put("accepted", ju64(data.placements.len()))
+    o.put("attempts", ju32(data.attempts))
+    o.put("rejected", data.rejected.to_json())
+    o.put("next", data.next.to_json())
+    o.build()
+}
+
+pub fn instances_preview(p: PcgProject, _space: AuthoredSpace, item: std.json.Value, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let raw_gpu = match jget(item, "gpuPlan") {
+        .Some(v) => v
+        .None => jget(args, "gpuPlan") ?? jnull()
+    }
+    let raw_higen = match jget(item, "higen") {
+        .Some(v) => v
+        .None => jget(args, "higen") ?? jnull()
+    }
+    let gpu_opts = PcgGpuPlanOptions.from_json(raw_gpu)?
+    let higen_opts = PcgHiGenOptions.from_json(raw_higen)?
+    let clean_item = if jhas(item, "gpuPlan") || jhas(item, "higen") {
+        jremove(jremove(jclone(item), "gpuPlan"), "higen")
+    } else {
+        item
+    }
+    let sc = Scatter.from_json(clean_item)?
+    let pw: Option<PhysicsWorld> = if sc.clearance is .Some(_) { .Some(AuthoredSpace.new(p)?.physics) } else { .None }
+    let data = sc.build_for_project(p, pw)?
+    let rep = scatter_summary_json(data)
+    let offset: u64 = 0u64
+    let limit: u64 = 2048u64
+    if jget(args, "slice") is .Some(sv) && !(sv is .Null) {
+        jcheck_fields(sv, ["offset", "limit"], "Window")?
+        offset = jget_u64(sv, "offset") ?? 0u64
+        limit = jget_u64(sv, "limit") ?? 2048u64
+    }
+    if offset > data.placements.len() || limit < 1u64 || limit > 4096u64 {
+        fail pcg_err("Expected placement offset in range and limit 1–4096")
+    }
+    let end = min_u64(offset + limit, data.placements.len())
+    let pls = Vec.with_capacity<std.json.Value>(end - offset)
+    for i in offset..end { pls.push(data.placements[i].to_json()) }
+    let o = JObj.new()
+    match rep {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n { o.put(keys[i], jclone(values[i])) }
+        }
+        _ => {}
+    }
+    o.put("placements", jlist(move pls))
+    if end < data.placements.len() { o.put("nextOffset", ju64(end)) } else { o.put("nextOffset", jnull()) }
+    if gpu_opts.enabled {
+        o.put("gpuPlan", pcg_scatter_gpu_plan_report(p, sc, gpu_opts)?)
+    }
+    if higen_opts.enabled {
+        o.put("higen", pcg_scatter_higen_report(p, sc, higen_opts)?)
+    }
+    o.build()
+}
+
+priv fn scale_body_shape(shape: Shape, s: f32) -> Shape {
+    match shape {
+        .Sphere { radius } => .Sphere { radius: radius * s }
+        .Box { half_extents } => .Box { half_extents: [half_extents[0u64] * s, half_extents[1u64] * s, half_extents[2u64] * s] }
+        .Capsule { radius, half_height } => .Capsule { radius: radius * s, half_height: half_height * s }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder {
+            radius: radius * s, half_height: half_height * s,
+            center: [center[0u64] * s, center[1u64] * s, center[2u64] * s], axis,
+        }
+        .Cone { radius, half_height, center, axis } => .Cone {
+            radius: radius * s, half_height: half_height * s,
+            center: [center[0u64] * s, center[1u64] * s, center[2u64] * s], axis,
+        }
+        .Convex { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push([vertices[i][0u64] * s, vertices[i][1u64] * s, vertices[i][2u64] * s]) }
+            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Convex { vertices: move vs, triangles: move ts }
+        }
+        .Mesh { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push([vertices[i][0u64] * s, vertices[i][1u64] * s, vertices[i][2u64] * s]) }
+            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Mesh { vertices: move vs, triangles: move ts }
+        }
+        .Compound { parts } => {
+            let ps = Vec.with_capacity<Shape>(parts.len())
+            for i in 0u64..parts.len() { ps.push(scale_body_shape(parts[i], s)) }
+            .Compound { parts: move ps }
+        }
+    }
+}
+
+priv fn instance_entity(template: Components, slot: Placement, eid: str, tags: [str], terrain: Terrain) -> Entity fails { PcgError } {
+    let c = template.clone_components()
+    let tr = slot.transform
+    let scale = pe_math.Vec3.from_array(tr.scale)
+    let q = pe_math.Quat.from_array(tr.rotation)
+    let ql2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    let smin = pe_math.f32_min(scale.x, pe_math.f32_min(scale.y, scale.z))
+    let smax = pe_math.f32_max(scale.x, pe_math.f32_max(scale.y, scale.z))
+    if ql2 < 0.999f32 || ql2 > 1.001f32 || smin <= 0.0f32 || smax > 10_000.0f32 {
+        fail pcg_err("Invalid instance orientation or scale")
+    }
+    let qn = q.normalize()
+    let c_tr = pe_math.Vec3.from_array(c.transform.translation)
+    let p = pe_math.Vec3.from_array(tr.translation).add(qn.mul_vec3(pe_math.Vec3.new(scale.x * c_tr.x, scale.y * c_tr.y, scale.z * c_tr.z)))
+    let py = p.y - terrain.height(p.x, p.z)
+    let cq = qn.mul_quat(pe_math.Quat.from_array(c.transform.rotation)).normalize()
+    c.transform = Transform {
+        translation: [p.x, py, p.z]
+        rotation: cq.to_array()
+        scale: [scale.x * c.transform.scale[0u64], scale.y * c.transform.scale[1u64], scale.z * c.transform.scale[2u64]]
+    }
+    if c.prop is .Some(_) {
+        c.prop = .Some(Prop { variant: slot.variation % 100u32 })
+    }
+    if c.body is .Some(b) {
+        if tr.scale[0u64] != tr.scale[1u64] || tr.scale[0u64] != tr.scale[2u64] {
+            fail pcg_err("Use uniform instance scale for a Body template")
+        }
+        let nb = b.clone_body()
+        nb.shape = scale_body_shape(b.shape, scale.x)
+        nb.validate()?
+        c.body = .Some(move nb)
+    }
+    let tcopy = Vec.with_capacity<str>(tags.len())
+    for i in 0u64..tags.len() { tcopy.push(tags[i].clone()) }
+    Entity { id: eid.clone(), name: eid.clone(), parent: .None, tags: move tcopy, components: move c }
+}
+
+priv fn build_sorted_index_map(move keys_in: Vec<str>, move vals_in: Vec<u64>) -> pe_codec.SortedMap<u64> {
+    let n = keys_in.len()
+    let sorted = true
+    for i in 1u64..n {
+        if !(pe_codec.cmp_str_bytes(keys_in[i - 1u64], keys_in[i]) is .Less) { sorted = false; break }
+    }
+    if sorted {
+        return pe_codec.SortedMap.from_sorted(move keys_in, move vals_in)
+    }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    sort_key_indices(mut order, keys_in.view_of())
+    let ks = Vec.with_capacity<str>(n)
+    let vs = Vec.with_capacity<u64>(n)
+    for k in 0u64..n {
+        let idx = order[k]
+        if !ks.is_empty() && ks[ks.len() - 1u64] == keys_in[idx] {
+            vs[vs.len() - 1u64] = vals_in[idx]
+        } else {
+            ks.push(keys_in[idx].clone())
+            vs.push(vals_in[idx])
+        }
+    }
+    pe_codec.SortedMap.from_sorted(move ks, move vs)
+}
+
+priv fn originals_map(v: std.json.Value) -> pe_codec.SortedMap<std.json.Value> {
+    if jget(v, "originals") is .Some(.Object { keys, values }) {
+        let n = min_u64(keys.len(), values.len())
+        if n == 0u64 { return pe_codec.SortedMap.new<std.json.Value>() }
+        let sorted = true
+        for i in 1u64..n {
+            if !(pe_codec.cmp_str_bytes(keys[i - 1u64], keys[i]) is .Less) { sorted = false; break }
+        }
+        let ks = Vec.with_capacity<str>(n)
+        let vs = Vec.with_capacity<std.json.Value>(n)
+        if sorted {
+            for i in 0u64..n { ks.push(keys[i].clone()); vs.push(jclone(values[i])) }
+            return pe_codec.SortedMap.from_sorted(move ks, move vs)
+        }
+        let order = Vec.with_capacity<u64>(n)
+        for i in 0u64..n { order.push(i) }
+        sort_key_indices(mut order, keys.slice(0u64, n))
+        for k in 0u64..n {
+            let idx = order[k]
+            if !ks.is_empty() && ks[ks.len() - 1u64] == keys[idx] {
+                vs[vs.len() - 1u64] = jclone(values[idx])
+            } else {
+                ks.push(keys[idx].clone())
+                vs.push(jclone(values[idx]))
+            }
+        }
+        return pe_codec.SortedMap.from_sorted(move ks, move vs)
+    }
+    pe_codec.SortedMap.new<std.json.Value>()
+}
+
+pub struct SyncBatch {
+    pub kind: str
+    pub spec: std.json.Value
+    pub info: std.json.Value
+    pub bounds: [f32; 4]
+    pub outputs: Vec<Entity>
+}
+
+pub fn instances_sync(mut p: PcgProject, args: std.json.Value, move batch: SyncBatch) -> std.json.Value fails { PcgError } {
+    let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("Recipe sync requires id") }
+    let name = check_pcg_id(raw_id)?
+    let k = recipe_key(name)
+    let prior = match p.recipes.get_view(k) {
+        .Some(old) => {
+            if jget_str(old, "kind") != .Some(batch.kind.clone()) || jget_u64(old, "version") != .Some(1u64) {
+                fail pcg_err("Geometry ID already used by a different recipe")
+            }
+            originals_map(old)
+        }
+        .None => pe_codec.SortedMap.new<std.json.Value>()
+    }
+    let prior_used = Vec.with_capacity<bool>(prior.len())
+    for _ in 0u64..prior.len() { prior_used.push(false) }
+
+    let next_keys = Vec.with_capacity<str>(batch.outputs.len() + prior.len())
+    let next_vals = Vec.with_capacity<std.json.Value>(batch.outputs.len() + prior.len())
+    let orphans = Vec.new<str>()
+    let suppressed = Vec.new<str>()
+    let overrides = Vec.new<str>()
+    let changed: u64 = 0u64
+    let pending = Vec.with_capacity<Entity>(batch.outputs.len())
+    let restore = jget_flag(args, "restoreRemoved")
+
+    let lk_keys = Vec.with_capacity<str>(p.entities.len())
+    let lk_vals = Vec.with_capacity<u64>(p.entities.len())
+    for i in 0u64..p.entities.len() { lk_keys.push(p.entities[i].id.clone()); lk_vals.push(i) }
+    let lookup = build_sorted_index_map(move lk_keys, move lk_vals)
+
+    // Fast streaming raw JSON path when authoring fresh entities without large mesh buffers:
+    // encodes each entity ONCE directly to canonical UTF-8 bytes and reuses it in both
+    // `recipes[k].originals` and `p.raw_entity_cache` (zero JSON AST build/clone/re-encode!).
+    let can_fast_raw = p.fast_raw_out && prior.is_empty()
+    if can_fast_raw {
+        for oi in 0u64..batch.outputs.len() {
+            if lookup.contains(batch.outputs[oi].id) || entity_has_large_buffers(batch.outputs[oi]) {
+                can_fast_raw = false; break
+            }
+        }
+    }
+    if can_fast_raw {
+        let out_n = batch.outputs.len()
+        if p.entities.len() + out_n > p.budgets.entities {
+            fail pcg_err("Entity capacity exceeded (limit ${p.budgets.entities}; raise game.budgets.world.entities)")
+        }
+        let bc: u64 = 0u64
+        for i in 0u64..p.entities.len() { if p.entities[i].components.body is .Some(_) { bc += 1u64 } }
+        for i in 0u64..out_n { if batch.outputs[i].components.body is .Some(_) { bc += 1u64 } }
+        if bc > p.budgets.bodies {
+            fail pcg_err("Body capacity exceeded (limit ${p.budgets.bodies}; raise game.budgets.world.bodies)")
+        }
+        let f_keys = Vec.with_capacity<str>(out_n)
+        let f_raws = Vec.with_capacity<str>(out_n)
+        for output in move batch.outputs {
+            let stable = output.id.clone()
+            let raw_ent = encode_entity_canonical(output)
+            f_keys.push(move stable)
+            f_raws.push(move raw_ent)
+            p.entities.push(move output)
+            changed += 1u64
+        }
+        let order = Vec.with_capacity<u64>(out_n)
+        for i in 0u64..out_n { order.push(i) }
+        sort_key_indices(mut order, f_keys.view_of())
+
+        let rb = std.bytes.Bytes.with_capacity(out_n * 320u64 + 1024u64)
+        rb.push_str("{\"bounds\":")
+        push_vec4_canonical(mut rb, batch.bounds)
+        rb.push_str(",\"info\":")
+        push_json_canonical(mut rb, batch.info)
+        rb.push_str(",\"kind\":")
+        push_jstr_canonical(mut rb, batch.kind)
+        rb.push_str(",\"originals\":{")
+        let first_o = true
+        let f_slots = Vec.with_capacity<Option<str>>(out_n)
+        for rv in move f_raws { f_slots.push(.Some(move rv)) }
+        let c_keys = Vec.with_capacity<str>(out_n)
+        let c_vals = Vec.with_capacity<str>(out_n)
+        for idx_i in 0u64..out_n {
+            let idx = order[idx_i]
+            if idx_i + 1u64 < out_n && f_keys[idx] == f_keys[order[idx_i + 1u64]] { continue }
+            if f_slots[idx].take() is .Some(raw_s) {
+                if !first_o { rb.push_byte(44u8) }
+                first_o = false
+                push_jstr_canonical(mut rb, f_keys[idx])
+                rb.push_byte(58u8)
+                rb.push_str(raw_s)
+                c_keys.push(f_keys[idx].clone())
+                c_vals.push(move raw_s)
+            }
+        }
+        rb.push_str("},\"spec\":")
+        push_json_canonical(mut rb, batch.spec)
+        rb.push_str(",\"status\":{\"orphans\":{\"count\":0,\"ids\":[],\"truncated\":false},\"overrides\":{\"count\":0,\"ids\":[],\"truncated\":false},\"suppressed\":{\"count\":0,\"ids\":[],\"truncated\":false}},\"version\":1}")
+        let _ = p.recipes.remove(k)
+        let _ = p.raw_recipes.insert(move k, std.text.from_utf8_lossy(rb.view_of()))
+        if p.raw_entity_cache.is_empty() {
+            p.raw_entity_cache = pe_codec.SortedMap.from_sorted(move c_keys, move c_vals)
+        } else {
+            let c_slots = Vec.with_capacity<Option<str>>(c_vals.len())
+            for v in move c_vals { c_slots.push(.Some(move v)) }
+            for ci in 0u64..c_keys.len() {
+                if c_slots[ci].take() is .Some(v) {
+                    let _ = p.raw_entity_cache.insert(c_keys[ci].clone(), move v)
+                }
+            }
+        }
+        let empty_s = Vec.new<str>()
+        let out = JObj.with_capacity(7u64)
+        out.push_unique("bounds", jvec4(batch.bounds))
+        out.push_unique("changed", ju64(changed))
+        out.push_unique("id", jstr(name))
+        out.push_unique("info", move batch.info)
+        out.push_unique("orphans", compact_ids_json(empty_s.view_of()))
+        out.push_unique("overrides", compact_ids_json(empty_s.view_of()))
+        out.push_unique("suppressed", compact_ids_json(empty_s.view_of()))
+        return out.build()
+    }
+
+    for output in move batch.outputs {
+        let stable = output.id.clone()
+        let sig = entity_baseline(output)
+        let orig_idx_opt: Option<u64> = match prior.index_of(stable) {
+            .Some(pi) => if !prior_used[pi] { prior_used[pi] = true; .Some(pi) } else { .None }
+            .None => .None
+        }
+        if lookup.get_cloned(stable) is .Some(eidx) {
+            let .Some(pi) = orig_idx_opt else {
+                fail pcg_err("An unrelated entity uses a generated slot ID")
+            }
+            let .Some(old_orig_v) = prior.val_at_view(pi) else {
+                fail pcg_err("An unrelated entity uses a generated slot ID")
+            }
+            let cur = p.entities[eidx].clone_entity()
+            let local = Vec.new<str>()
+            let merged_j = three_way_merge(jclone(old_orig_v), entity_baseline(cur), cur.to_json(), output.to_json(), "", mut local)
+            if !local.is_empty() { overrides.push(stable.clone()) }
+            let val = Entity.from_json(merged_j)?
+            if !(val == cur) {
+                changed += 1u64
+                p.entities[eidx] = move val
+            }
+        } else if (orig_idx_opt is .None) || restore {
+            pending.push(move output)
+            changed += 1u64
+        } else {
+            suppressed.push(stable.clone())
+        }
+        next_keys.push(move stable)
+        next_vals.push(move sig)
+    }
+
+    let remove_set = std.Set.new<str>()
+    for pi in 0u64..prior.len() {
+        if prior_used[pi] { continue }
+        let .Some(stable_v) = prior.key_at(pi) else { continue }
+        let .Some(orig_v) = prior.val_at_view(pi) else { continue }
+        let stable = stable_v.to_owned()
+        if lookup.get_cloned(stable) is .Some(eidx) {
+            if jeq(entity_baseline(p.entities[eidx]), orig_v) {
+                let _ = remove_set.insert(move stable)
+                continue
+            }
+            orphans.push(stable.clone())
+        } else {
+            suppressed.push(stable.clone())
+        }
+        next_keys.push(move stable)
+        next_vals.push(jclone(orig_v))
+    }
+    changed += remove_set.len()
+    if p.entities.len() + pending.len() > p.budgets.entities + remove_set.len() {
+        fail pcg_err("Entity capacity exceeded (limit ${p.budgets.entities}; raise game.budgets.world.entities)")
+    }
+    if remove_set.is_empty() {
+        for ent in move pending { p.entities.push(move ent) }
+    } else {
+        let kept = Vec.with_capacity<Entity>(p.entities.len() + pending.len())
+        let prev_ents = Vec.new<Entity>()
+        std.mem.swap(mut prev_ents, mut p.entities)
+        for ent in move prev_ents {
+            if !remove_set.contains(ent.id) {
+                kept.push(move ent)
+            }
+        }
+        for ent in move pending { kept.push(move ent) }
+        p.entities = move kept
+    }
+
+    let bc: u64 = 0u64
+    for i in 0u64..p.entities.len() { if p.entities[i].components.body is .Some(_) { bc += 1u64 } }
+    if bc > p.budgets.bodies {
+        fail pcg_err("Body capacity exceeded (limit ${p.budgets.bodies}; raise game.budgets.world.bodies)")
+    }
+
+    let st_o = JObj.with_capacity(3u64)
+    let orph_j = compact_ids_json(orphans.view_of())
+    let supp_j = compact_ids_json(suppressed.view_of())
+    let ov_j = compact_ids_json(overrides.view_of())
+    st_o.push_unique("orphans", jclone(orph_j))
+    st_o.push_unique("overrides", jclone(ov_j))
+    st_o.push_unique("suppressed", jclone(supp_j))
+    let status = st_o.build()
+
+    // Sort `next_keys`/`next_vals` in O(M log M) and build `orig_obj` in O(M) with deduplication (move values, zero jclone).
+    let nn = next_keys.len()
+    let order = Vec.with_capacity<u64>(nn)
+    for i in 0u64..nn { order.push(i) }
+    sort_key_indices(mut order, next_keys.view_of())
+    let val_slots = Vec.with_capacity<Option<std.json.Value>>(nn)
+    for v in move next_vals { val_slots.push(.Some(move v)) }
+    let orig_obj = JObj.with_capacity(nn)
+    for idx_i in 0u64..nn {
+        let idx = order[idx_i]
+        if idx_i + 1u64 < nn && next_keys[idx] == next_keys[order[idx_i + 1u64]] { continue }
+        if val_slots[idx].take() is .Some(nv) {
+            orig_obj.push_unique(next_keys[idx].clone(), move nv)
+        }
+    }
+
+    let rec = JObj.with_capacity(7u64)
+    rec.push_unique("kind", jstr(batch.kind))
+    rec.push_unique("version", ju64(1u64))
+    rec.push_unique("spec", jclone(batch.spec))
+    rec.push_unique("info", jclone(batch.info))
+    rec.push_unique("status", move status)
+    rec.push_unique("bounds", jvec4(batch.bounds))
+    rec.push_unique("originals", orig_obj.build())
+    let _ = p.recipes.insert(move k, rec.build())
+
+    let out = JObj.with_capacity(7u64)
+    out.push_unique("id", jstr(name))
+    out.push_unique("changed", ju64(changed))
+    out.push_unique("info", move batch.info)
+    out.push_unique("bounds", jvec4(batch.bounds))
+    out.push_unique("orphans", move orph_j)
+    out.push_unique("suppressed", move supp_j)
+    out.push_unique("overrides", move ov_j)
+    out.build()
+}
+
+pub fn instances_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.instance requires id") }
+    let name = check_pcg_id(raw_id)?
+    if name.len() > 80u64 { fail pcg_err("Instance recipe IDs may use 80 characters") }
+    let k = recipe_key(name)
+    let old_val: std.json.Value = match p.recipes.get_view(k) { .Some(v) => jclone(v), .None => jnull() }
+    if !(old_val is .Null) {
+        if jget_str(old_val, "kind") != .Some("instances") || jget_u64(old_val, "version") != .Some(1u64) {
+            fail pcg_err("Geometry ID already used by a different recipe")
+        }
+    }
+    let spec: std.json.Value = match jget(args, "recipe") {
+        .Some(rv) => if rv is .Null { jget(old_val, "spec") ?? jnull() } else { move rv }
+        .None => jget(old_val, "spec") ?? jnull()
+    }
+    jcheck_fields(spec, ["scatter", "path", "transforms", "visual", "body", "prefab", "tags"], "InstanceSource")?
+    let template = match (jget(spec, "visual"), jget_str(spec, "prefab")) {
+        (.Some(vv), .None) => {
+            if vv is .Null { fail pcg_err("Provide one Visual template or prefab ID") }
+            let c = Components.default()
+            c.visual = .Some(Visual.from_json(vv)?)
+            move c
+        }
+        (.None, .Some(pname)) => {
+            let .Some(pc) = p.prefabs.get_view(pname) else { fail pcg_err("Unknown instance prefab") }
+            pc.clone_components()
+        }
+        _ => fail pcg_err("Provide one Visual template or prefab ID")
+    }
+    if template.has_camera { fail pcg_err("Expected a scenery prefab") }
+    if template.visual is .Some(v) { v.validate()? }
+    if jget(spec, "body") is .Some(bv) && !(bv is .Null) { template.body = .Some(Body.from_json(bv)?) }
+    if template.body is .Some(b) { b.validate()? }
+    let tags = match jget(spec, "tags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+
+    let has_scatter = match jget(spec, "scatter") { .Some(v) => !(v is .Null), .None => false }
+    let has_path = match jget(spec, "path") { .Some(v) => !(v is .Null), .None => false }
+    let has_transforms = match jget(spec, "transforms") {
+        .Some(.List { items }) => items.len() > 0u64
+        _ => false
+    }
+    let mode_count = (if has_scatter { 1u32 } else { 0u32 }) + (if has_path { 1u32 } else { 0u32 }) + (if has_transforms { 1u32 } else { 0u32 })
+    if mode_count != 1u32 { fail pcg_err("Choose one of scatter, path or transforms") }
+
+    let prior = originals_map(old_val)
+    let placements = Vec.new<Placement>()
+    let bounds: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let info = jobj_empty()
+
+    if has_scatter {
+        let .Some(sv) = jget(spec, "scatter") else { fail pcg_err("Missing scatter") }
+        let sc = Scatter.from_json(sv)?
+        let phys_opt: Option<PhysicsWorld> = if sc.clearance is .Some(_) {
+            let clean = p.clone_project()
+            let skip = pe_codec.SortedMap.new<bool>()
+            let pk = prior.keys_cloned()
+            for i in 0u64..pk.len() { let _ = skip.insert(pk[i].clone(), true) }
+            let rk = p.recipes.keys_cloned()
+            for i in 0u64..rk.len() {
+                if p.recipes.get_view(rk[i]) is .Some(rv) && jget_str(rv, "kind") == .Some("collision") {
+                    if jget(rv, "spec") is .Some(sp) && jget_str(sp, "entity") is .Some(eid) && prior.contains(eid) {
+                        let co = originals_map(rv)
+                        let cok = co.keys_cloned()
+                        for j in 0u64..cok.len() { let _ = skip.insert(cok[j].clone(), true) }
+                    }
+                }
+            }
+            let kept = Vec.new<Entity>()
+            for i in 0u64..clean.entities.len() {
+                if !skip.contains(clean.entities[i].id) { kept.push(clean.entities[i].clone_entity()) }
+            }
+            clean.entities = move kept
+            .Some(AuthoredSpace.new(clean)?.physics)
+        } else { .None }
+        let res = sc.build_for_project(p, phys_opt)?
+        bounds = sc.bounds
+        info = scatter_summary_json(res)
+        placements = move res.placements
+    } else if has_path {
+        let .Some(pv) = jget(spec, "path") else { fail pcg_err("Missing path") }
+        jcheck_fields(pv, ["curve", "count", "scaleWidth"], "Copies")?
+        let .Some(cv) = jget(pv, "curve") else { fail pcg_err("path requires curve") }
+        let curve = Curve.from_json(cv)?
+        let count = jget_u64(pv, "count") ?? 0u64
+        if count < 1u64 || count > 262_144u64 { fail pcg_err("Use 1–262144 path copies") }
+        let scale_w = jget_flag(pv, "scaleWidth")
+        let arc = curve.prepare(p.terrain)?
+        for i in 0u64..count {
+            let frac = if count == 1u64 { 0.5 } else if curve.closed { i.to_f64() / count.to_f64() } else { i.to_f64() / (count - 1u64).to_f64() }
+            let samp = arc.at_distance(arc.length() * frac)?
+            let s = if scale_w { samp.width } else { 1.0f32 }
+            placements.push(Placement {
+                slot: i.to_u32(), variation: pe_math.mix(i.to_u32()),
+                transform: Transform { translation: samp.position, rotation: samp.rotation, scale: [s, s, s] },
+            })
+        }
+        bounds = curve.footprint()?
+        let io = JObj.new()
+        io.put("accepted", ju64(count))
+        io.put("length", jf64(arc.length()))
+        info = io.build()
+    } else {
+        let .Some(.List { items }) = jget(spec, "transforms") else { fail pcg_err("Missing transforms") }
+        if items.len() > 262_144u64 { fail pcg_err("Use at most 262144 transforms") }
+        let pos = Vec.with_capacity<[f32; 3]>(items.len())
+        for i in 0u64..items.len() {
+            let tr = Transform.from_json(items[i])?
+            pos.push(tr.translation)
+            placements.push(Placement { slot: i.to_u32(), variation: pe_math.mix(i.to_u32()), transform: tr })
+        }
+        bounds = Bounds.measure(pos.view_of())?.xz()
+        let io = JObj.new()
+        io.put("accepted", ju64(items.len()))
+        info = io.build()
+    }
+
+    let info_o = JObj.new()
+    match info {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n { info_o.put(keys[i], jclone(values[i])) }
+        }
+        _ => {}
+    }
+    if template.visual is .Some(v) { info_o.put("sharedVisual", jstr(jfingerprint(v.to_json()))) }
+    else { info_o.put("sharedVisual", jnull()) }
+
+    let outputs = Vec.with_capacity<Entity>(placements.len())
+    for i in 0u64..placements.len() {
+        let pl = placements[i]
+        let stable = "$name--${pl.slot}"
+        let e = instance_entity(template, pl, stable, tags.view_of(), p.terrain)?
+        let x = e.components.transform.translation[0u64]
+        let z = e.components.transform.translation[2u64]
+        bounds = [
+            pe_math.f32_min(bounds[0u64], x), pe_math.f32_min(bounds[1u64], z),
+            pe_math.f32_max(bounds[2u64], x), pe_math.f32_max(bounds[3u64], z),
+        ]
+        outputs.push(move e)
+    }
+    instances_sync(mut p, args, SyncBatch {
+        kind: "instances", spec: move spec, info: info_o.build(), bounds, outputs: move outputs,
+    })?
+}
+
+pub fn instances_inspect(p: PcgProject, revision: str, name: str, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(source) = p.recipes.get_view(recipe_key(name)) else { fail pcg_err("Missing instance recipe") }
+    let origs = originals_map(source)
+    let lookup = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..p.entities.len() { let _ = lookup.insert(p.entities[i].id.clone(), i) }
+    let suppressed = Vec.new<str>()
+    let overrides = Vec.new<str>()
+    let ok = origs.keys_cloned()
+    for i in 0u64..ok.len() {
+        let id = ok[i]
+        let .Some(base) = origs.get_view(id) else { continue }
+        if lookup.get_cloned(id) is .Some(eidx) {
+            if !jeq(entity_baseline(p.entities[eidx]), base) { overrides.push(id.clone()) }
+        } else {
+            suppressed.push(id.clone())
+        }
+    }
+    let bounds_val = jget(source, "bounds") ?? jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let b4 = j_as_vec4_f32(bounds_val) ?? [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let reads = layers_stack(p)?.reads(b4)
+    let ov_take = min_u64(overrides.len(), 64u64)
+    let ov_head = Vec.with_capacity<std.json.Value>(ov_take)
+    for i in 0u64..ov_take { ov_head.push(jstr(overrides[i])) }
+    let o = JObj.new()
+    o.put("id", jstr(name))
+    o.put("revision", jstr(revision))
+    o.put("kind", jget(source, "kind") ?? jstr("instances"))
+    o.put("version", ju64(1u64))
+    o.put("bounds", move bounds_val)
+    o.put("info", jget(source, "info") ?? jobj_empty())
+    o.put("overrides", jlist(move ov_head))
+    o.put("overrideCount", ju64(overrides.len()))
+    o.put("suppressed", compact_ids_json(suppressed.view_of()))
+    let st_orph = match jget(source, "status") {
+        .Some(stv) => jget(stv, "orphans") ?? compact_ids_json(Vec.new<str>().view_of())
+        .None => compact_ids_json(Vec.new<str>().view_of())
+    }
+    o.put("orphans", move st_orph)
+    o.put("terrainLayers", jstr_list(reads.view_of()))
+    if jget_str(source, "kind") == .Some("collision") {
+        o.put("stale", collision_stale(p, jget(source, "info") ?? jobj_empty()))
+    }
+    if jget_flag(args, "source") { o.put("recipe", jget(source, "spec") ?? jnull()) }
+    o.build()
+}
+
+pub fn instances_remove(mut p: PcgProject, name: str) -> std.json.Value fails { PcgError } {
+    let k = recipe_key(name)
+    let origs = match p.recipes.get_view(k) {
+        .Some(source) => originals_map(source)
+        .None => fail pcg_err("Unknown instance recipe")
+    }
+    let orphans = Vec.new<str>()
+    let before = p.entities.len()
+    let kept = Vec.with_capacity<Entity>(before)
+    for i in 0u64..p.entities.len() {
+        let e = p.entities[i]
+        if origs.get_view(e.id) is .Some(base) {
+            if jeq(entity_baseline(e), base) { continue }
+            orphans.push(e.id.clone())
+        }
+        kept.push(e.clone_entity())
+    }
+    p.entities = move kept
+    let _ = p.recipes.remove(k)
+    let o = JObj.new()
+    o.put("id", jstr(name))
+    o.put("removed", ju64(before - p.entities.len()))
+    o.put("orphans", compact_ids_json(orphans.view_of()))
+    o.build()
+}

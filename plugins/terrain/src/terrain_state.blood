@@ -1,0 +1,635 @@
+/// The live terrain of a simulation, and the patches of its changed chunks.
+namespace pe_terrain
+
+// ============================================================================
+// Runtime Simulation State (`TerrainSimState: PluginState`) & `TerrainSimPlugin`
+// ============================================================================
+
+/// GPU erosion job pending execution in `TerrainRenderPlugin.encode(.PreCompute)`.
+pub struct PendingGpuErosionJob {
+    pub cols: u32
+    pub rows: u32
+    pub iterations: u32
+    pub uniforms: ErosionUniformsGpu
+    pub heights: Vec<f32>
+    pub bedrock: Vec<f32>
+    pub region_mask: Vec<f32>
+    pub readback_id: u32
+}
+
+pub struct RenderedChunkMesh {
+    pub coord: PartitionCoord
+    pub anchor: [f32; 3]
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub slot_indices: [u64; 4]
+    pub vertices: Vec<art.ModelVertex>
+    pub indices: Vec<u32>
+    pub collision_vertices: Vec<[f32; 3]>
+    pub collision_triangles: Vec<[u16; 3]>
+    pub collision_surfaces: Vec<str>
+    pub collision_triangle_surfaces: Vec<u16>
+    pub has_sdf_carve: bool
+}
+
+/// Compact live heightfield + normal + encoded RGBA8 splat sub-grid patch exported from
+/// `TerrainSimState.sample_live_heightfield_patch(...)` for runtime GPU/physics sync.
+pub struct LiveHeightfieldPatch {
+    pub ix0: u32
+    pub iz0: u32
+    pub width: u32
+    pub depth: u32
+    pub origin_xz: [f32; 2]
+    pub step_xz: [f32; 2]
+    pub min_y: f32
+    pub max_y: f32
+    pub material_count: u32
+    pub heights: Vec<f32>
+    pub normals: Vec<[f32; 3]>
+    pub splat_rgba8: Vec<[u8; 4]>
+    pub revision: u64
+}
+
+@deterministic
+pub fn LiveHeightfieldPatch.digest(p: LiveHeightfieldPatch) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe.terrain.hf_patch.v1")
+    h.update_u32_le(p.ix0)
+    h.update_u32_le(p.iz0)
+    h.update_u32_le(p.width)
+    h.update_u32_le(p.depth)
+    h.update_u64_le(p.revision)
+    for i in 0u64..p.heights.len() { h.update_f32_le(canon_f32(p.heights[i])) }
+    for i in 0u64..p.normals.len() {
+        h.update_f32_le(canon_f32(p.normals[i][0u64]))
+        h.update_f32_le(canon_f32(p.normals[i][1u64]))
+        h.update_f32_le(canon_f32(p.normals[i][2u64]))
+    }
+    for i in 0u64..p.splat_rgba8.len() {
+        let c = p.splat_rgba8[i]
+        h.update_u32_le(c[0u64].to_u32() | (c[1u64].to_u32() << 8u32) | (c[2u64].to_u32() << 16u32) | (c[3u64].to_u32() << 24u32))
+    }
+    h.finish_hex()
+}
+
+/// Compact physics-collider delta for one dirty spatial terrain partition chunk.
+pub struct DirtyChunkColliderPatch {
+    pub coord: PartitionCoord
+    pub anchor: [f32; 3]
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub vertices: Vec<[f32; 3]>
+    pub triangles: Vec<[u16; 3]>
+    pub surfaces: Vec<str>
+    pub triangle_surfaces: Vec<u16>
+    pub has_sdf_carve: bool
+    pub revision: u64
+}
+
+/// Returns world-space collider vertex positions (`anchor + local_vertex`).
+@deterministic
+pub fn DirtyChunkColliderPatch.world_vertices(c: DirtyChunkColliderPatch) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(c.vertices.len())
+    for i in 0u64..c.vertices.len() {
+        let v = c.vertices[i]
+        out.push([v[0u64] + c.anchor[0u64], v[1u64] + c.anchor[1u64], v[2u64] + c.anchor[2u64]])
+    }
+    out
+}
+
+/// Ready-to-upload GPU vertex/normal/splat + index buffer patch, collider delta, and live
+/// heightfield sub-patch for a single dirty terrain partition (ready for `DesktopEffects`/`WebEffects`).
+pub struct DirtyChunkMeshPatch {
+    pub chunk_index: u32
+    pub coord: PartitionCoord
+    pub anchor: [f32; 3]
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub slot_indices: [u64; 4]
+    pub revision: u64
+    pub vertex_count: u32
+    pub index_count: u32
+    pub vertices: Vec<art.ModelVertex>
+    pub indices: Vec<u32>
+    pub vertex_bytes: Vec<u8>
+    pub index_bytes: Vec<u8>
+    pub collider: DirtyChunkColliderPatch
+    pub heightfield: LiveHeightfieldPatch
+    pub has_sdf_carve: bool
+}
+
+@deterministic
+pub fn DirtyChunkMeshPatch.digest(p: DirtyChunkMeshPatch) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe.terrain.mesh_patch.v1")
+    h.update_u32_le(p.chunk_index)
+    h.update_u32_le(p.coord.x)
+    h.update_u32_le(p.coord.z)
+    h.update_u64_le(p.revision)
+    h.update_f32_le(canon_f32(p.anchor[0u64]))
+    h.update_f32_le(canon_f32(p.anchor[1u64]))
+    h.update_f32_le(canon_f32(p.anchor[2u64]))
+    h.update(p.vertex_bytes.view_of())
+    h.update(p.index_bytes.view_of())
+    h.update_u64_le(p.collider.triangles.len())
+    h.update_str(p.heightfield.digest())
+    h.finish_hex()
+}
+
+/// Deterministic `std.Cow`-backed runtime simulation state for `pe-terrain` (`docs/shared-state.md`).
+/// Copying a small or large terrain state performs O(1) reference-count bumps (zero deep copies),
+/// and mutating a dirty partition only clones that single chunk's `std.Cow<RenderedChunkMesh>`.
+pub struct TerrainSimState {
+    pub active: bool
+    pub tick: u32
+    pub seed: u32
+    pub anchor: std.Cow<TerrainWorldAnchor>
+    pub spec: std.Cow<Option<TerrainSpec>>
+    pub field: std.Cow<Option<TerrainField>>
+    pub chunks: std.Cow<Vec<std.Cow<RenderedChunkMesh>>>
+    pub dirty_chunks: std.Cow<Vec<bool>>
+    pub chunk_revisions: std.Cow<Vec<u64>>
+    pub patch_revision: u64
+    pub pending_erosion: std.Cow<Option<PendingGpuErosionJob>>
+    pub gpu_erosion_dispatches: u32
+    pub last_field_digest: std.Cow<str>
+    pub deform: std.Cow<Option<RuntimeTerrainDeform>>
+    pub data_layers: std.Cow<Option<DataLayerStack>>
+}
+
+pub fn TerrainSimState.dormant() -> TerrainSimState {
+    TerrainSimState {
+        active: false
+        tick: 0u32
+        seed: 0u32
+        anchor: std.Cow.new(TerrainWorldAnchor.zero())
+        spec: std.Cow.new(Option<TerrainSpec>.None)
+        field: std.Cow.new(Option<TerrainField>.None)
+        chunks: std.Cow.new(Vec.new<std.Cow<RenderedChunkMesh>>())
+        dirty_chunks: std.Cow.new(Vec.new<bool>())
+        chunk_revisions: std.Cow.new(Vec.new<u64>())
+        patch_revision: 0u64
+        pending_erosion: std.Cow.new(Option<PendingGpuErosionJob>.None)
+        gpu_erosion_dispatches: 0u32
+        last_field_digest: std.Cow.new("")
+        deform: std.Cow.new(Option<RuntimeTerrainDeform>.None)
+        data_layers: std.Cow.new(Option<DataLayerStack>.None)
+    }
+}
+
+pub fn TerrainSimState.field_digest(s: TerrainSimState) -> str {
+    s.last_field_digest.view().to_owned()
+}
+
+pub fn TerrainSimState.dirty_chunk_count(s: TerrainSimState) -> u64 {
+    let flags = s.dirty_chunks.view()
+    let cnt: u64 = 0u64
+    for i in 0u64..flags.len() {
+        if flags[i] { cnt += 1u64 }
+    }
+    cnt
+}
+
+priv fn chunk_from_cooked(move cooked: CookedPartition, has_sdf_carve: bool) -> RenderedChunkMesh {
+    RenderedChunkMesh {
+        coord: cooked.coord
+        anchor: cooked.anchor
+        min: cooked.min
+        max: cooked.max
+        slot_indices: cooked.slot_indices
+        vertices: move cooked.imported.stream.vertices
+        indices: move cooked.imported.stream.indices
+        collision_vertices: move cooked.collision_vertices
+        collision_triangles: move cooked.collision_triangles
+        collision_surfaces: move cooked.collision_surfaces
+        collision_triangle_surfaces: move cooked.collision_triangle_surfaces
+        has_sdf_carve
+    }
+}
+
+/// Returns partition world XZ `(min_xz, max_xz)` bounds for `coord` inside `grid`.
+@deterministic
+priv fn partition_world_xz(spec: TerrainSpec, grid: PartitionGrid, coord: PartitionCoord) -> ([f32; 2], [f32; 2]) {
+    let min_x = grid.origin[0u64] + coord.x.to_f32() * grid.partition_size
+    let min_z = grid.origin[1u64] + coord.z.to_f32() * grid.partition_size
+    let max_x = if coord.x + 1u32 < grid.cols {
+        pe_math.f32_min(grid.origin[0u64] + (coord.x + 1u32).to_f32() * grid.partition_size, spec.bounds.max[0u64])
+    } else {
+        spec.bounds.max[0u64]
+    }
+    let max_z = if coord.z + 1u32 < grid.rows {
+        pe_math.f32_min(grid.origin[1u64] + (coord.z + 1u32).to_f32() * grid.partition_size, spec.bounds.max[1u64])
+    } else {
+        spec.bounds.max[1u64]
+    }
+    ([min_x, min_z], [max_x, max_z])
+}
+
+/// Returns deterministic ascending chunk indices in `chunks` overlapping `[lo_xz, hi_xz]` padded by `halo_m`.
+@deterministic
+priv fn collect_overlapping_chunk_indices(
+    spec: TerrainSpec,
+    grid: PartitionGrid,
+    chunks: [std.Cow<RenderedChunkMesh>],
+    lo_xz: [f32; 2],
+    hi_xz: [f32; 2],
+    halo_m: f32,
+) -> Vec<u64> {
+    let pad = pe_math.f32_max(halo_m, 0.0f32)
+    let qlx = lo_xz[0u64] - pad
+    let qlz = lo_xz[1u64] - pad
+    let qhx = hi_xz[0u64] + pad
+    let qhz = hi_xz[1u64] + pad
+    let out = Vec.new<u64>()
+    for i in 0u64..chunks.len() {
+        let coord = chunks[i].view().coord
+        let (plo, phi) = partition_world_xz(spec, grid, coord)
+        if phi[0u64] >= qlx && plo[0u64] <= qhx && phi[1u64] >= qlz && plo[1u64] <= qhz {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn push_unique_u64(mut xs: Vec<u64>, val: u64) {
+    for i in 0u64..xs.len() {
+        if xs[i] == val { return }
+    }
+    xs.push(val)
+}
+
+@deterministic
+priv fn data_layer_world_aabb(field: TerrainField, layer: DataLayer) -> ([f32; 2], [f32; 2]) {
+    let lo = layer.cell_bounds.min
+    let hi = layer.cell_bounds.max
+    for i in 0u64..layer.height_patches.len() {
+        let hp = layer.height_patches[i]
+        if hp.width == 0u32 || hp.depth == 0u32 { continue }
+        let p0 = field.cell_world_xz(min_u64(hp.ix0.to_u64(), field.cols - 1u64), min_u64(hp.iz0.to_u64(), field.rows - 1u64))
+        let p1 = field.cell_world_xz(
+            min_u64(hp.ix0.to_u64() + hp.width.to_u64() - 1u64, field.cols - 1u64),
+            min_u64(hp.iz0.to_u64() + hp.depth.to_u64() - 1u64, field.rows - 1u64),
+        )
+        lo = [pe_math.f32_min(lo[0u64], p0[0u64]), pe_math.f32_min(lo[1u64], p0[1u64])]
+        hi = [pe_math.f32_max(hi[0u64], p1[0u64]), pe_math.f32_max(hi[1u64], p1[1u64])]
+    }
+    for i in 0u64..layer.splat_patches.len() {
+        let sp = layer.splat_patches[i]
+        if sp.width == 0u32 || sp.depth == 0u32 { continue }
+        let p0 = field.cell_world_xz(min_u64(sp.ix0.to_u64(), field.cols - 1u64), min_u64(sp.iz0.to_u64(), field.rows - 1u64))
+        let p1 = field.cell_world_xz(
+            min_u64(sp.ix0.to_u64() + sp.width.to_u64() - 1u64, field.cols - 1u64),
+            min_u64(sp.iz0.to_u64() + sp.depth.to_u64() - 1u64, field.rows - 1u64),
+        )
+        lo = [pe_math.f32_min(lo[0u64], p0[0u64]), pe_math.f32_min(lo[1u64], p0[1u64])]
+        hi = [pe_math.f32_max(hi[0u64], p1[0u64]), pe_math.f32_max(hi[1u64], p1[1u64])]
+    }
+    for i in 0u64..layer.stamps.len() {
+        let (slo, shi) = layer.stamps[i].aabb_xz()
+        lo = [pe_math.f32_min(lo[0u64], slo[0u64]), pe_math.f32_min(lo[1u64], slo[1u64])]
+        hi = [pe_math.f32_max(hi[0u64], shi[0u64]), pe_math.f32_max(hi[1u64], shi[1u64])]
+    }
+    (lo, hi)
+}
+
+@deterministic
+priv fn partition_has_live_sdf_carve(
+    deform_opt: Option<RuntimeTerrainDeform>,
+    plo: [f32; 2],
+    phi: [f32; 2],
+) -> bool {
+    let .Some(df) = deform_opt else { return false }
+    for i in 0u64..df.sdf_carves.len() {
+        let cv = df.sdf_carves[i]
+        if !cv.active { continue }
+        let m = cv.radius + cv.smooth_k + 0.8f32
+        let lx = pe_math.f32_min(cv.p0[0u64], cv.p1[0u64]) - m
+        let hx = pe_math.f32_max(cv.p0[0u64], cv.p1[0u64]) + m
+        let lz = pe_math.f32_min(cv.p0[2u64], cv.p1[2u64]) - m
+        let hz = pe_math.f32_max(cv.p0[2u64], cv.p1[2u64]) + m
+        if hx >= plo[0u64] && lx <= phi[0u64] && hz >= plo[1u64] && lz <= phi[1u64] {
+            return true
+        }
+    }
+    false
+}
+
+/// Initialize an active `TerrainSimState` from a validated `TerrainSpec`, evaluating
+/// the heightfield, cooking partition meshes, and staging an optional GPU erosion pass.
+pub fn TerrainSimState.from_spec(spec: TerrainSpec, stage_gpu_erosion: bool) -> TerrainSimState fails { TerrainError } {
+    spec.validate()?
+    let field = TerrainField.evaluate_base(spec)?
+    let field_digest = field.digest()
+    let grid = PartitionGrid.from_spec(spec)
+    let coords = grid.all_coords()
+    let vol_coords = volumetric_partitions(spec, grid)
+    let compiled_vol: Option<CompiledVolumeModifiers> = if !vol_coords.is_empty() {
+        .Some(CompiledVolumeModifiers.compile(spec))
+    } else {
+        .None
+    }
+
+    let chunks = Vec.with_capacity<std.Cow<RenderedChunkMesh>>(coords.len())
+    let dirty_flags = Vec.filled<bool>(coords.len(), false)
+    let chunk_revs = Vec.filled<u64>(coords.len(), 0u64)
+    for i in 0u64..coords.len() {
+        let coord = coords[i]
+        let is_vol = for vi in 0u64..vol_coords.len() {
+            if vol_coords[vi].x == coord.x && vol_coords[vi].z == coord.z { break true }
+        } else { false }
+        let cooked = match compiled_vol {
+            .Some(cv) => {
+                if is_vol {
+                    build_volumetric_partition(spec, grid, field, cv, coord, .None, encode_splat_vertex_color)?
+                } else {
+                    build_partition(spec, grid, field, coord, .None, encode_splat_vertex_color)?
+                }
+            }
+            .None => build_partition(spec, grid, field, coord, .None, encode_splat_vertex_color)?
+        }
+        chunks.push(std.Cow.new(chunk_from_cooked(move cooked, is_vol)))
+    }
+
+    let pending_erosion: Option<PendingGpuErosionJob> = if stage_gpu_erosion {
+        let er_mod = ErosionModifier.default()
+        for mi in 0u64..spec.modifiers.len() {
+            if spec.modifiers[mi] is .Erosion { m } {
+                er_mod = ErosionModifier {
+                    id: match m.id { .Some(s) => Option<str>.Some(s.clone()), .None => Option<str>.None }
+                    iterations: m.iterations
+                    hydraulic: m.hydraulic
+                    thermal: m.thermal
+                    region_id: match m.region_id { .Some(s) => Option<str>.Some(s.clone()), .None => Option<str>.None }
+                }
+                break
+            }
+        }
+        let iters = if er_mod.iterations > 0u32 { er_mod.iterations } else { 4u32 }
+        let n = field.len()
+        let hs = Vec.with_capacity<f32>(n)
+        let bed = Vec.with_capacity<f32>(n)
+        let mask = Vec.filled<f32>(n, 1.0f32)
+        for i in 0u64..n {
+            hs.push(field.heights[i])
+            bed.push(field.heights[i] - er_mod.hydraulic.bedrock_depth)
+        }
+        let u = build_erosion_uniforms_gpu(field, spec, er_mod, 0u32)
+        .Some(PendingGpuErosionJob {
+            cols: field.cols.to_u32()
+            rows: field.rows.to_u32()
+            iterations: iters
+            uniforms: u
+            heights: move hs
+            bedrock: move bed
+            region_mask: move mask
+            readback_id: 1u32
+        })
+    } else {
+        .None
+    }
+
+    let cx = 0.5f32 * (spec.bounds.min[0u64] + spec.bounds.max[0u64])
+    let cz = 0.5f32 * (spec.bounds.min[1u64] + spec.bounds.max[1u64])
+    let part_anchors = Vec.with_capacity<std.WorldPos>(chunks.len())
+    for i in 0u64..chunks.len() {
+        let ca = chunks[i].view().anchor
+        part_anchors.push(std.WorldPos.new(ca[0u64].to_f64(), ca[1u64].to_f64(), ca[2u64].to_f64()))
+    }
+    let anchor = TerrainWorldAnchor {
+        origin: std.WorldPos.new(cx.to_f64(), 0.0f64, cz.to_f64())
+        bounds_min: std.WorldPos.new(spec.bounds.min[0u64].to_f64(), spec.bounds.min_y.to_f64(), spec.bounds.min[1u64].to_f64())
+        bounds_max: std.WorldPos.new(spec.bounds.max[0u64].to_f64(), spec.bounds.max_y.to_f64(), spec.bounds.max[1u64].to_f64())
+        partition_anchors: move part_anchors
+        pad_centers: Vec.new<std.WorldPos>()
+        cave_anchors: Vec.new<std.WorldPos>()
+    }
+
+    TerrainSimState {
+        active: true
+        tick: 0u32
+        seed: spec.seed
+        anchor: std.Cow.new(move anchor)
+        spec: std.Cow.new(Option<TerrainSpec>.Some(spec.clone_spec()))
+        field: std.Cow.new(Option<TerrainField>.Some(move field))
+        chunks: std.Cow.new(move chunks)
+        dirty_chunks: std.Cow.new(move dirty_flags)
+        chunk_revisions: std.Cow.new(move chunk_revs)
+        patch_revision: 0u64
+        pending_erosion: std.Cow.new(move pending_erosion)
+        gpu_erosion_dispatches: 0u32
+        last_field_digest: std.Cow.new(move field_digest)
+        deform: std.Cow.new(Option<RuntimeTerrainDeform>.None)
+        data_layers: std.Cow.new(Option<DataLayerStack>.None)
+    }
+}
+
+/// Incrementally rebuild ONLY spatial partitions listed in `dirty_indices`, preserving
+/// `std.Cow<RenderedChunkMesh>` sharing for every untouched partition!
+fn TerrainSimState.rebuild_dirty_partitions(
+    mut s: TerrainSimState,
+    dirty_indices: [u64],
+) fails { TerrainError } {
+    if dirty_indices.is_empty() { return }
+    let .Some(sp_v) = s.spec.view() else { return }
+    let .Some(fl_v) = s.field.view() else { return }
+    let sp = sp_v.clone_spec()
+    let grid = PartitionGrid.from_spec(sp)
+    let vol_coords = volumetric_partitions(sp, grid)
+    let compiled_vol: Option<CompiledVolumeModifiers> = if !vol_coords.is_empty() {
+        .Some(CompiledVolumeModifiers.compile(sp))
+    } else {
+        .None
+    }
+
+    s.patch_revision += 1u64
+    let rev = s.patch_revision
+    let rebuilt = Vec.with_capacity<(u64, RenderedChunkMesh)>(dirty_indices.len())
+    for k in 0u64..dirty_indices.len() {
+        let ci = dirty_indices[k]
+        if ci >= s.chunks.view().len() { continue }
+        let coord = s.chunks.view()[ci].view().coord
+        let is_vol = for vi in 0u64..vol_coords.len() {
+            if vol_coords[vi].x == coord.x && vol_coords[vi].z == coord.z { break true }
+        } else { false }
+        let cooked = match compiled_vol {
+            .Some(cv) => {
+                if is_vol {
+                    build_volumetric_partition(sp, grid, fl_v, cv, coord, .None, encode_splat_vertex_color)?
+                } else {
+                    build_partition(sp, grid, fl_v, coord, .None, encode_splat_vertex_color)?
+                }
+            }
+            .None => build_partition(sp, grid, fl_v, coord, .None, encode_splat_vertex_color)?
+        }
+        let (plo, phi) = partition_world_xz(sp, grid, coord)
+        let has_carve = is_vol || partition_has_live_sdf_carve(s.deform.view(), plo, phi)
+        rebuilt.push((ci, chunk_from_cooked(move cooked, has_carve)))
+    }
+
+    let chunks_own = s.chunks.edit()
+    let dirty_own = s.dirty_chunks.edit()
+    let rev_own = s.chunk_revisions.edit()
+    while dirty_own[0u64].len() < chunks_own[0u64].len() { dirty_own[0u64].push(false) }
+    while rev_own[0u64].len() < chunks_own[0u64].len() { rev_own[0u64].push(0u64) }
+    for pair in move rebuilt {
+        let ci = pair.0
+        chunks_own[0u64][ci] = std.Cow.new(move pair.1)
+        dirty_own[0u64][ci] = true
+        rev_own[0u64][ci] = rev
+    }
+}
+
+/// Sample a compact live height + unit-normal + RGBA8 splat sub-patch over world `[world_lo, world_hi]`.
+/// Strictly read-only (never clones or mutates `TerrainSimState`).
+@deterministic
+pub fn TerrainSimState.sample_live_heightfield_patch(
+    s: TerrainSimState,
+    world_lo: [f32; 2],
+    world_hi: [f32; 2],
+) -> Option<LiveHeightfieldPatch> {
+    let .Some(fl) = s.field.view() else { return .None }
+    let (ix0, iz0, ix1, iz1, hit) = aabb_to_cell_rect(fl, world_lo, world_hi)
+    if !hit { return .None }
+    let slots: [u64; 4] = if !s.chunks.view().is_empty() {
+        s.chunks.view()[0u64].view().slot_indices
+    } else {
+        [0u64, 1u64, 2u64, 3u64]
+    }
+    let w = ix1 - ix0 + 1u64
+    let d = iz1 - iz0 + 1u64
+    let n = w * d
+    let heights = Vec.with_capacity<f32>(n)
+    let normals = Vec.with_capacity<[f32; 3]>(n)
+    let splats = Vec.with_capacity<[u8; 4]>(n)
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+    let mc = fl.material_count
+    let w_view = fl.weights.view_of()
+
+    for iz in iz0..(iz1 + 1u64) {
+        let row = iz * fl.cols
+        for ix in ix0..(ix1 + 1u64) {
+            let idx = row + ix
+            let y = fl.heights[idx]
+            if y < min_y { min_y = y }
+            if y > max_y { max_y = y }
+            heights.push(y)
+            normals.push(fl.normals[idx])
+            let w4 = extract_slot_weights_at(w_view, idx * mc, slots, mc)
+            splats.push(encode_splat_vertex_color(w4))
+        }
+    }
+    if !std.f32.is_finite(min_y) { min_y = 0.0f32; max_y = 0.0f32 }
+    let orig = fl.cell_world_xz(ix0, iz0)
+    .Some(LiveHeightfieldPatch {
+        ix0: ix0.to_u32()
+        iz0: iz0.to_u32()
+        width: w.to_u32()
+        depth: d.to_u32()
+        origin_xz: orig
+        step_xz: [fl.step_x, fl.step_z]
+        min_y
+        max_y
+        material_count: mc.to_u32()
+        heights: move heights
+        normals: move normals
+        splat_rgba8: move splats
+        revision: s.patch_revision
+    })
+}
+
+/// Read-only export of a single partition chunk's GPU vertex/normal/splat buffer patch,
+/// physics-collider delta, and live heightfield sub-patch.
+@deterministic
+pub fn TerrainSimState.export_chunk_mesh_patch(
+    s: TerrainSimState,
+    chunk_idx: u64,
+) -> Option<DirtyChunkMeshPatch> {
+    let chunks_v = s.chunks.view()
+    if chunk_idx >= chunks_v.len() { return .None }
+    let .Some(sp) = s.spec.view() else { return .None }
+    let ch: view RenderedChunkMesh = chunks_v[chunk_idx].view()
+    let rev = if chunk_idx < s.chunk_revisions.view().len() { s.chunk_revisions.view()[chunk_idx] } else { s.patch_revision }
+
+    let verts = Vec.with_capacity<art.ModelVertex>(ch.vertices.len())
+    for i in 0u64..ch.vertices.len() { verts.push(ch.vertices[i]) }
+    let idxs = Vec.with_capacity<u32>(ch.indices.len())
+    for i in 0u64..ch.indices.len() { idxs.push(ch.indices[i]) }
+    let vb_bytes = pack_model_verts_le(verts.view_of())
+    let ib_bytes = pack_u32_slice_le(idxs.view_of())
+
+    let col_v = Vec.with_capacity<[f32; 3]>(ch.collision_vertices.len())
+    for i in 0u64..ch.collision_vertices.len() { col_v.push(ch.collision_vertices[i]) }
+    let col_t = Vec.with_capacity<[u16; 3]>(ch.collision_triangles.len())
+    for i in 0u64..ch.collision_triangles.len() { col_t.push(ch.collision_triangles[i]) }
+    let col_s = Vec.with_capacity<str>(ch.collision_surfaces.len())
+    for i in 0u64..ch.collision_surfaces.len() { col_s.push(ch.collision_surfaces[i].clone()) }
+    let col_ts = Vec.with_capacity<u16>(ch.collision_triangle_surfaces.len())
+    for i in 0u64..ch.collision_triangle_surfaces.len() { col_ts.push(ch.collision_triangle_surfaces[i]) }
+
+    let grid = PartitionGrid.from_spec(sp)
+    let (plo, phi) = partition_world_xz(sp, grid, ch.coord)
+    let hf = match s.sample_live_heightfield_patch(plo, phi) {
+        .Some(p) => move p
+        .None => LiveHeightfieldPatch {
+            ix0: 0u32, iz0: 0u32, width: 0u32, depth: 0u32,
+            origin_xz: plo, step_xz: [1.0f32, 1.0f32], min_y: 0.0f32, max_y: 0.0f32,
+            material_count: 0u32, heights: Vec.new<f32>(), normals: Vec.new<[f32; 3]>(),
+            splat_rgba8: Vec.new<[u8; 4]>(), revision: rev,
+        }
+    }
+
+    .Some(DirtyChunkMeshPatch {
+        chunk_index: chunk_idx.to_u32()
+        coord: ch.coord
+        anchor: ch.anchor
+        min: ch.min
+        max: ch.max
+        slot_indices: ch.slot_indices
+        revision: rev
+        vertex_count: verts.len().to_u32()
+        index_count: idxs.len().to_u32()
+        vertices: move verts
+        indices: move idxs
+        vertex_bytes: move vb_bytes
+        index_bytes: move ib_bytes
+        collider: DirtyChunkColliderPatch {
+            coord: ch.coord
+            anchor: ch.anchor
+            min: ch.min
+            max: ch.max
+            vertices: move col_v
+            triangles: move col_t
+            surfaces: move col_s
+            triangle_surfaces: move col_ts
+            has_sdf_carve: ch.has_sdf_carve
+            revision: rev
+        }
+        heightfield: move hf
+        has_sdf_carve: ch.has_sdf_carve
+    })
+}
+
+/// Drain all dirty terrain partition chunks into compact ready-to-upload GPU mesh/normal/splat
+/// patches + physics collider deltas + live heightfield patches, clearing the dirty flags.
+/// Subsequent calls with no new edits return an empty `Vec` in O(chunks).
+pub fn TerrainSimState.take_dirty_mesh_patches(mut s: TerrainSimState) -> Vec<DirtyChunkMeshPatch> {
+    let dirty_idxs = Vec.new<u64>()
+    let flags = s.dirty_chunks.view()
+    for i in 0u64..flags.len() {
+        if flags[i] { dirty_idxs.push(i) }
+    }
+    let out = Vec.with_capacity<DirtyChunkMeshPatch>(dirty_idxs.len())
+    if dirty_idxs.is_empty() { return out }
+    for k in 0u64..dirty_idxs.len() {
+        if s.export_chunk_mesh_patch(dirty_idxs[k]) is .Some(patch) {
+            out.push(move patch)
+        }
+    }
+    let dirty_own = s.dirty_chunks.edit()
+    for k in 0u64..dirty_idxs.len() {
+        let ci = dirty_idxs[k]
+        if ci < dirty_own[0u64].len() { dirty_own[0u64][ci] = false }
+    }
+    out
+}

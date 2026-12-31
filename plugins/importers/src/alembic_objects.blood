@@ -1,0 +1,368 @@
+/// Walks an Alembic archive and turns its curves and meshes into an imported scene.
+namespace pe_importers
+
+priv fn abc_extract_curves_geom(
+    bytes: [u8],
+    geom_group_off: u64,
+    indexed_meta: [str],
+    limits: ImportLimits,
+    mut out: AlembicCurves,
+) fails { ImportError } {
+    let kids = ogawa_read_group(bytes, geom_group_off)?
+    if kids.len() < 2u64 { return }
+    let hdr_c = kids[kids.len() - 1u64]
+    if !hdr_c.is_data || hdr_c.offset == 0u64 { return }
+    let hdrs = abc_parse_prop_headers(bytes, ogawa_read_data_slice(bytes, hdr_c.offset)?, indexed_meta)?
+    let n = if hdrs.len() < kids.len() - 1u64 { hdrs.len() } else { kids.len() - 1u64 }
+    let has_bounds = false
+
+    for i in 0u64..n {
+        if kids[i].is_data || kids[i].offset == 0u64 { continue }
+        let h = hdrs[i]
+        let is_arr = h.prop_type == ABC_PROP_ARRAY
+        if h.name == "P" {
+            out.points = abc_read_vec3_array(bytes, kids[i].offset, is_arr, h.pod, limits.max_vertices)?
+        } else if h.name == "nVertices" {
+            let raw_nv = abc_read_i32_array(bytes, kids[i].offset, is_arr, limits.max_vertices)?
+            out.n_vertices.clear()
+            for k in 0u64..raw_nv.len() {
+                if raw_nv[k] < 0i32 { fail .InvalidData { reason: "negative nVertices in Alembic ICurves" } }
+                out.n_vertices.push(raw_nv[k].to_u32())
+            }
+        } else if h.name == "width" || h.name == "widths" || h.name == ".widths" {
+            if h.prop_type == ABC_PROP_COMPOUND {
+                if abc_read_geom_param_f32(bytes, kids[i].offset, indexed_meta, limits.max_vertices)? is .Some(ws) {
+                    out.widths = move ws
+                }
+            } else {
+                out.widths = abc_read_f32_array(bytes, kids[i].offset, is_arr, h.pod, limits.max_vertices)?
+            }
+        } else if h.name == "uv" || h.name == "UV" {
+            if h.prop_type == ABC_PROP_COMPOUND {
+                if abc_read_geom_param_v2(bytes, kids[i].offset, indexed_meta, limits.max_vertices)? is .Some(uvs) {
+                    out.uvs = move uvs
+                }
+            } else {
+                out.uvs = abc_read_vec2_array(bytes, kids[i].offset, is_arr, h.pod, limits.max_vertices)?
+            }
+        } else if h.name == ".selfBnds" {
+            if abc_read_bounds_scalar(bytes, kids[i].offset, h.pod)? is .Some((bmin, bmax)) {
+                out.bounds_min = bmin
+                out.bounds_max = bmax
+                has_bounds = true
+            }
+        } else if h.name == "curveBasisAndType" {
+            let (sl, cnt) = abc_read_sample0_payload(bytes, kids[i].offset, false, 1u64)?
+            if cnt >= 3u64 {
+                out.curve_type = AlembicCurveType.from_u8(bytes[sl.start])
+                out.periodic = bytes[sl.start + 1u64] != 0u8
+                out.basis = AlembicCurveBasis.from_u8(bytes[sl.start + 2u64])
+            }
+        } else if h.name == ".arbGeomParams" && h.prop_type == ABC_PROP_COMPOUND && out.widths.is_empty() {
+            // Look for `width` / `widths` / `groom_width` inside `.arbGeomParams`
+            let akids = ogawa_read_group(bytes, kids[i].offset)?
+            if akids.len() >= 2u64 {
+                let ahc = akids[akids.len() - 1u64]
+                if ahc.is_data && ahc.offset != 0u64 {
+                    let ahdrs = abc_parse_prop_headers(bytes, ogawa_read_data_slice(bytes, ahc.offset)?, indexed_meta)?
+                    let an = if ahdrs.len() < akids.len() - 1u64 { ahdrs.len() } else { akids.len() - 1u64 }
+                    for ai in 0u64..an {
+                        if !akids[ai].is_data && akids[ai].offset != 0u64 {
+                            let aname = ahdrs[ai].name
+                            if aname == "width" || aname == "widths" || aname == "groom_width" {
+                                if ahdrs[ai].prop_type == ABC_PROP_COMPOUND {
+                                    if abc_read_geom_param_f32(bytes, akids[ai].offset, indexed_meta, limits.max_vertices)? is .Some(ws) {
+                                        out.widths = move ws
+                                    }
+                                } else {
+                                    out.widths = abc_read_f32_array(bytes, akids[ai].offset, ahdrs[ai].prop_type == ABC_PROP_ARRAY, ahdrs[ai].pod, limits.max_vertices)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_bounds && !out.points.is_empty() {
+        let bmin = out.points[0u64]
+        let bmax = out.points[0u64]
+        for pi in 1u64..out.points.len() {
+            let p = out.points[pi]
+            for c in 0u64..3u64 {
+                if p[c] < bmin[c] { bmin[c] = p[c] }
+                if p[c] > bmax[c] { bmax[c] = p[c] }
+            }
+        }
+        out.bounds_min = bmin
+        out.bounds_max = bmax
+    }
+}
+
+priv fn abc_extract_polymesh_geom(
+    bytes: [u8],
+    geom_group_off: u64,
+    indexed_meta: [str],
+    limits: ImportLimits,
+    mut out: AlembicPolyMesh,
+) fails { ImportError } {
+    let kids = ogawa_read_group(bytes, geom_group_off)?
+    if kids.len() < 2u64 { return }
+    let hdr_c = kids[kids.len() - 1u64]
+    if !hdr_c.is_data || hdr_c.offset == 0u64 { return }
+    let hdrs = abc_parse_prop_headers(bytes, ogawa_read_data_slice(bytes, hdr_c.offset)?, indexed_meta)?
+    let n = if hdrs.len() < kids.len() - 1u64 { hdrs.len() } else { kids.len() - 1u64 }
+    let has_bounds = false
+
+    for i in 0u64..n {
+        if kids[i].is_data || kids[i].offset == 0u64 { continue }
+        let h = hdrs[i]
+        let is_arr = h.prop_type == ABC_PROP_ARRAY
+        if h.name == "P" {
+            out.positions = abc_read_vec3_array(bytes, kids[i].offset, is_arr, h.pod, limits.max_vertices)?
+        } else if h.name == ".faceIndices" {
+            out.face_indices = abc_read_i32_array(bytes, kids[i].offset, is_arr, limits.max_triangles * 4u64)?
+        } else if h.name == ".faceCounts" {
+            out.face_counts = abc_read_i32_array(bytes, kids[i].offset, is_arr, limits.max_triangles)?
+        } else if h.name == "N" {
+            let max_fv = std.num.max(limits.max_vertices, limits.max_triangles * 4u64)
+            if h.prop_type == ABC_PROP_COMPOUND {
+                if abc_read_geom_param_v3(bytes, kids[i].offset, indexed_meta, max_fv)? is .Some(ns) {
+                    out.normals = move ns
+                }
+            } else {
+                out.normals = abc_read_vec3_array(bytes, kids[i].offset, is_arr, h.pod, max_fv)?
+            }
+        } else if h.name == "uv" || h.name == "UV" {
+            let max_fv = std.num.max(limits.max_vertices, limits.max_triangles * 4u64)
+            if h.prop_type == ABC_PROP_COMPOUND {
+                if abc_read_geom_param_v2(bytes, kids[i].offset, indexed_meta, max_fv)? is .Some(uvs) {
+                    out.uvs = move uvs
+                }
+            } else {
+                out.uvs = abc_read_vec2_array(bytes, kids[i].offset, is_arr, h.pod, max_fv)?
+            }
+        } else if h.name == ".selfBnds" {
+            if abc_read_bounds_scalar(bytes, kids[i].offset, h.pod)? is .Some((bmin, bmax)) {
+                out.bounds_min = bmin
+                out.bounds_max = bmax
+                has_bounds = true
+            }
+        }
+    }
+
+    if !has_bounds && !out.positions.is_empty() {
+        let bmin = out.positions[0u64]
+        let bmax = out.positions[0u64]
+        for pi in 1u64..out.positions.len() {
+            let p = out.positions[pi]
+            for c in 0u64..3u64 {
+                if p[c] < bmin[c] { bmin[c] = p[c] }
+                if p[c] > bmax[c] { bmax[c] = p[c] }
+            }
+        }
+        out.bounds_min = bmin
+        out.bounds_max = bmax
+    }
+}
+
+priv fn abc_walk_object(
+    bytes: [u8],
+    obj_group_off: u64,
+    obj_name: str,
+    obj_path: str,
+    obj_meta: str,
+    indexed_meta: [str],
+    limits: ImportLimits,
+    parent_xform: pe_math.Mat4,
+    depth: u64,
+    mut arch: AlembicArchive,
+) fails { ImportError } {
+    if depth > OGAWA_MAX_DEPTH {
+        fail .LimitExceeded { reason: "Alembic object hierarchy exceeds max depth" }
+    }
+    if obj_group_off == 0u64 { return }
+    std.fuel.charge(1u64)
+    let kids = ogawa_read_group(bytes, obj_group_off)?
+    if kids.is_empty() { return }
+
+    // Child 0: Compound Property Group (`.prop`)
+    let cur_xform = parent_xform
+    let schema = abc_meta_get(obj_meta, "schema") ?? ""
+    if !kids[0u64].is_data && kids[0u64].offset != 0u64 {
+        let pkids = ogawa_read_group(bytes, kids[0u64].offset)?
+        if pkids.len() >= 2u64 {
+            let phc = pkids[pkids.len() - 1u64]
+            if phc.is_data && phc.offset != 0u64 {
+                let phdrs = abc_parse_prop_headers(bytes, ogawa_read_data_slice(bytes, phc.offset)?, indexed_meta)?
+                let pn = if phdrs.len() < pkids.len() - 1u64 { phdrs.len() } else { pkids.len() - 1u64 }
+                // Pass 1: Accumulate `.xform` (`IXform`) before extracting sibling `.geom` or child objects.
+                for pi in 0u64..pn {
+                    if phdrs[pi].name == ".xform" && !pkids[pi].is_data && pkids[pi].offset != 0u64 {
+                        let (local_mat, inherits) = abc_read_xform_compound(bytes, pkids[pi].offset, indexed_meta)?
+                        cur_xform = if inherits { parent_xform.mul_mat4(local_mat) } else { local_mat }
+                    }
+                }
+                // Pass 2: Extract `.geom` (`ICurves` / `IPolyMesh`) and bake accumulated world `cur_xform`.
+                for pi in 0u64..pn {
+                    if phdrs[pi].name == ".geom" && !pkids[pi].is_data && pkids[pi].offset != 0u64 {
+                        let gschema = abc_meta_get(phdrs[pi].metadata, "schema") ?? schema
+                        if gschema.contains("Curve") || schema.contains("Curve") {
+                            let c = AlembicCurves.new(obj_name, obj_path)
+                            c.schema = if !gschema.is_empty() { gschema.clone() } else { "AbcGeom_Curve_v2" }
+                            abc_extract_curves_geom(bytes, pkids[pi].offset, indexed_meta, limits, mut c)?
+                            abc_apply_xform_to_curves(cur_xform, mut c)
+                            arch.curves.push(move c)
+                        } else if gschema.contains("PolyMesh") || schema.contains("PolyMesh") {
+                            let m = AlembicPolyMesh.new(obj_name, obj_path)
+                            m.schema = if !gschema.is_empty() { gschema.clone() } else { "AbcGeom_PolyMesh_v1" }
+                            abc_extract_polymesh_geom(bytes, pkids[pi].offset, indexed_meta, limits, mut m)?
+                            abc_apply_xform_to_polymesh(cur_xform, mut m)
+                            arch.meshes.push(move m)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Children `1 .. kids.len() - 2`: child IObjects, described by last child `kids[kids.len() - 1]`!
+    if kids.len() >= 3u64 {
+        let ohc = kids[kids.len() - 1u64]
+        if ohc.is_data && ohc.offset != 0u64 {
+            let n_child_objs = kids.len() - 2u64
+            let ohdrs = abc_parse_obj_headers(bytes, ogawa_read_data_slice(bytes, ohc.offset)?, indexed_meta, n_child_objs)?
+            let cnt = if ohdrs.len() < n_child_objs { ohdrs.len() } else { n_child_objs }
+            for ci in 0u64..cnt {
+                let child = kids[1u64 + ci]
+                if child.is_data || child.offset == 0u64 { continue }
+                let ch = ohdrs[ci]
+                let child_path = if obj_path == "/" { "/${ch.name}" } else { "${obj_path}/${ch.name}" }
+                abc_walk_object(bytes, child.offset, ch.name, child_path, ch.metadata, indexed_meta, limits, cur_xform, depth + 1u64, mut arch)?
+            }
+        }
+    }
+}
+
+/// Top-level pure-Venom Alembic `.abc` Ogawa binary container parser.
+pub fn parse_alembic_ogawa(bytes: [u8], limits: ImportLimits) -> AlembicArchive fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes {
+        fail .LimitExceeded { reason: "Alembic .abc file exceeds max_file_bytes" }
+    }
+    if bytes.len() < 16u64 || !bytes_starts_with(bytes, OGAWA_MAGIC) {
+        fail .InvalidFormat { reason: "not an Ogawa Alembic (.abc) container (missing 'Ogawa' magic)" }
+    }
+    let frozen_b = bytes[5u64]
+    if frozen_b != 0x00u8 && frozen_b != 0xffu8 {
+        fail .InvalidFormat { reason: "invalid Ogawa frozen flag byte ${frozen_b}" }
+    }
+    // Ogawa version is 2 bytes big-endian (`[0x00, 0x01]` -> version 1)
+    let ogawa_ver = (bytes[6u64].to_u16() << 8u16) | bytes[7u64].to_u16()
+    if ogawa_ver != 1u16 {
+        fail .Unsupported { reason: "unsupported Ogawa version ${ogawa_ver}" }
+    }
+    let root_off = read_u64_le(bytes, 8u64)?
+    if root_off == 0u64 || root_off >= bytes.len() {
+        fail .Truncated { reason: "invalid Ogawa root group offset" }
+    }
+
+    let root_kids = ogawa_read_group(bytes, root_off)?
+    if root_kids.len() < 3u64 {
+        fail .InvalidFormat { reason: "Ogawa archive root group has fewer than 3 children" }
+    }
+
+    let arch = AlembicArchive.new()
+    arch.ogawa_version = ogawa_ver
+    arch.frozen = frozen_b == 0xffu8
+
+    if root_kids[0u64].is_data && root_kids[0u64].offset != 0u64 {
+        let s0 = ogawa_read_data_slice(bytes, root_kids[0u64].offset)?
+        if s0.len >= 4u64 { arch.archive_version = read_u32_le(bytes, s0.start)? }
+    }
+    if root_kids[1u64].is_data && root_kids[1u64].offset != 0u64 {
+        let s1 = ogawa_read_data_slice(bytes, root_kids[1u64].offset)?
+        if s1.len >= 4u64 { arch.file_version = read_u32_le(bytes, s1.start)? }
+    }
+    if root_kids.len() >= 4u64 && root_kids[3u64].is_data && root_kids[3u64].offset != 0u64 {
+        let s3 = ogawa_read_data_slice(bytes, root_kids[3u64].offset)?
+        arch.metadata = std.text.from_utf8_lossy(bytes[s3.start..(s3.start + s3.len)])
+    }
+    let indexed_meta = if root_kids.len() >= 6u64 && root_kids[5u64].is_data && root_kids[5u64].offset != 0u64 {
+        abc_parse_indexed_metadata(bytes, ogawa_read_data_slice(bytes, root_kids[5u64].offset)?)?
+    } else {
+        let m = Vec.new<str>()
+        m.push("")
+        move m
+    }
+
+    // Child 2: Top `IObject` group ("/")
+    if !root_kids[2u64].is_data && root_kids[2u64].offset != 0u64 {
+        abc_walk_object(bytes, root_kids[2u64].offset, "", "/", "", indexed_meta.view_of(), limits, pe_math.Mat4.identity(), 0u64, mut arch)?
+    }
+    arch
+}
+
+/// Converts parsed Alembic `IPolyMesh` objects into a standard `ImportedScene`.
+pub fn AlembicArchive.to_imported_scene(
+    arch: view AlembicArchive,
+    file: str,
+    limits: ImportLimits,
+) -> ImportedScene fails { ImportError } {
+    let scene = ImportedScene.new(.Obj, file) // pure scene container (reuses standard triangulated ImportMesh IR)
+    scene.up_axis = .Y
+    scene.meters_per_unit = 1.0f32
+    let outline = Vec.new<pe_math.Vec3>()
+    let tris = Vec.new<[u64; 3]>()
+
+    for mi in 0u64..arch.meshes.len() {
+        let pm = arch.meshes[mi]
+        if pm.positions.len() > limits.max_vertices {
+            fail .LimitExceeded { reason: "Alembic PolyMesh positions exceed limit" }
+        }
+        let ni = scene.nodes.len().to_u32()
+        scene.nodes.push(SceneNode.new(pm.name, .None))
+        let im = ImportMesh.new(pm.name)
+        im.node_index = .Some(ni)
+        let corner: u64 = 0u64
+        for fi in 0u64..pm.face_counts.len() {
+            let fc = pm.face_counts[fi]
+            if fc < 3i32 { corner += if fc > 0i32 { fc.to_u64() } else { 0u64 }; continue }
+            let fcu = fc.to_u64()
+            if corner + fcu > pm.face_indices.len() { break }
+            outline.clear()
+            for k in 0u64..fcu {
+                let pi = pm.face_indices[corner + k]
+                if pi < 0i32 || pi.to_u64() >= pm.positions.len() {
+                    fail .ValidationFailed { reason: "Alembic faceIndices out of range" }
+                }
+                outline.push(pe_math.Vec3.from_array(pm.positions[pi.to_u64()]))
+            }
+            let _ = triangulate_polygon(outline.view_of(), mut tris)
+            for ti in 0u64..tris.len() {
+                let tri = tris[ti]
+                let a = outline[tri[0u64]]
+                let b = outline[tri[1u64]]
+                let c = outline[tri[2u64]]
+                let facet = art.vec3_normalize_or(b.sub(a).cross(c.sub(a)), pe_math.Vec3.unit_y())
+                for k in 0u64..3u64 {
+                    let cidx = corner + tri[k]
+                    let pidx = pm.face_indices[cidx].to_u64()
+                    let vi = im.positions.len().to_u32()
+                    im.positions.push(pm.positions[pidx])
+                    if cidx < pm.normals.len() { im.normals.push(pm.normals[cidx]) }
+                    else if pidx < pm.normals.len() { im.normals.push(pm.normals[pidx]) }
+                    else { im.normals.push(facet.to_array()) }
+                    if cidx < pm.uvs.len() { im.uv0.push([pm.uvs[cidx][0u64], 1.0f32 - pm.uvs[cidx][1u64]]) }
+                    else if pidx < pm.uvs.len() { im.uv0.push([pm.uvs[pidx][0u64], 1.0f32 - pm.uvs[pidx][1u64]]) }
+                    else { im.uv0.push([0.0f32, 0.0f32]) }
+                    im.indices.push(vi)
+                }
+            }
+            corner += fcu
+        }
+        im.recompute_bounds()
+        scene.meshes.push(move im)
+    }
+    scene
+}

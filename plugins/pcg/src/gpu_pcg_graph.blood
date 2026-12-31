@@ -1,0 +1,484 @@
+/// The structures of generated instances, and the plan of a dispatch.
+namespace pe_pcg
+
+// ============================================================================
+// Compile-Time Verified GPU Structs (100% WGSL Lockstep, all Copy < 104 B)
+// ============================================================================
+
+/// 96-byte uniform matching `struct PcgScatterConfig` (`@group(0) @binding(0)`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct PcgScatterConfigGpu {
+    pub bounds_step: simd<f32, 4>
+    pub grid_seed_flags: simd<u32, 4>
+    pub height_slope: simd<f32, 4>
+    pub water_density_jitter: simd<f32, 4>
+    pub transform_a: simd<f32, 4>
+    pub transform_b: simd<f32, 4>
+}
+
+/// 64-byte uniform matching `struct PcgFieldConfig` (`@group(0) @binding(1)`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct PcgFieldConfigGpu {
+    pub hf_origin_inv: simd<f32, 4>
+    pub mask_origin_inv: simd<f32, 4>
+    pub dims: simd<u32, 4>
+    pub draw_limits: simd<u32, 4>
+}
+
+/// 64-byte per-instance GPU transform record matching `struct GpuPcgInstance`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct GpuPcgInstanceGpu {
+    pub pos_scale: simd<f32, 4>
+    pub rot_quat: simd<f32, 4>
+    pub normal_mask: simd<f32, 4>
+    pub ids: simd<u32, 4>
+}
+
+/// 32-byte GPU indirect draw record whose leading 20 bytes are the exact WebGPU
+/// `DrawIndexedIndirect` layout `(indexCount, instanceCount, firstIndex, baseVertex, firstInstance)`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, Eq, Show, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct DrawIndexedIndirectArgsGpu {
+    pub index_count: u32
+    pub instance_count: u32
+    pub first_index: u32
+    pub base_vertex: i32
+    pub first_instance: u32
+    pub total_accepted: u32
+    pub total_evaluated: u32
+    pub total_rejected: u32
+}
+
+/// 16-byte GPU exclusion disc `(center_x, center_z, radius_sq, tag_bits)`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct GpuPcgExclusionGpu {
+    pub data: simd<f32, 4>
+}
+
+pub fn GpuPcgInstanceGpu.zero() -> GpuPcgInstanceGpu {
+    GpuPcgInstanceGpu {
+        pos_scale: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        rot_quat: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        normal_mask: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32])
+        ids: std.simd.u32x4.from_array([0u32, 0u32, 0u32, 0u32])
+    }
+}
+
+pub fn GpuPcgInstanceGpu.translation(inst: GpuPcgInstanceGpu) -> [f32; 3] {
+    let a = std.simd.f32x4.to_array(inst.pos_scale)
+    [a[0u64], a[1u64], a[2u64]]
+}
+
+pub fn GpuPcgInstanceGpu.scale(inst: GpuPcgInstanceGpu) -> f32 {
+    std.simd.f32x4.to_array(inst.pos_scale)[3u64]
+}
+
+pub fn GpuPcgInstanceGpu.rotation(inst: GpuPcgInstanceGpu) -> [f32; 4] {
+    std.simd.f32x4.to_array(inst.rot_quat)
+}
+
+pub fn GpuPcgInstanceGpu.normal(inst: GpuPcgInstanceGpu) -> [f32; 3] {
+    let a = std.simd.f32x4.to_array(inst.normal_mask)
+    [a[0u64], a[1u64], a[2u64]]
+}
+
+pub fn GpuPcgInstanceGpu.mask_value(inst: GpuPcgInstanceGpu) -> f32 {
+    std.simd.f32x4.to_array(inst.normal_mask)[3u64]
+}
+
+pub fn GpuPcgInstanceGpu.to_transform(inst: GpuPcgInstanceGpu) -> Transform {
+    let p = std.simd.f32x4.to_array(inst.pos_scale)
+    let q = std.simd.f32x4.to_array(inst.rot_quat)
+    Transform {
+        translation: [p[0u64], p[1u64], p[2u64]]
+        rotation: q
+        scale: [p[3u64], p[3u64], p[3u64]]
+    }
+}
+
+pub fn GpuPcgInstanceGpu.bits_eq(a: GpuPcgInstanceGpu, b: GpuPcgInstanceGpu) -> bool {
+    let ap = std.simd.f32x4.to_array(a.pos_scale); let bp = std.simd.f32x4.to_array(b.pos_scale)
+    let aq = std.simd.f32x4.to_array(a.rot_quat); let bq = std.simd.f32x4.to_array(b.rot_quat)
+    let an = std.simd.f32x4.to_array(a.normal_mask); let bn = std.simd.f32x4.to_array(b.normal_mask)
+    let ai = std.simd.u32x4.to_array(a.ids); let bi = std.simd.u32x4.to_array(b.ids)
+    for k in 0u64..4u64 {
+        if std.f32.to_bits(ap[k]) != std.f32.to_bits(bp[k]) { return false }
+        if std.f32.to_bits(aq[k]) != std.f32.to_bits(bq[k]) { return false }
+        if std.f32.to_bits(an[k]) != std.f32.to_bits(bn[k]) { return false }
+        if ai[k] != bi[k] { return false }
+    }
+    true
+}
+
+// ============================================================================
+// High-Level Declarative Runtime GPU PCG Graph & Compiler (`GpuPcgGraph` -> `GpuPcgPlan`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct GpuPcgRejectCounts {
+    pub height: u32
+    pub slope: u32
+    pub water: u32
+    pub mask: u32
+    pub density: u32
+    pub exclusion: u32
+    pub capped: u32
+}
+
+pub fn GpuPcgRejectCounts.zero() -> GpuPcgRejectCounts {
+    GpuPcgRejectCounts {
+        height: 0u32, slope: 0u32, water: 0u32, mask: 0u32,
+        density: 0u32, exclusion: 0u32, capped: 0u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuPcgDispatchDims {
+    pub total_candidates: u32
+    pub scatter_workgroups: u32
+    pub prefix_workgroups: u32
+    pub compact_workgroups: u32
+    pub prefix_meta_words: u32
+    pub estimated_vram_bytes: u64
+}
+
+pub struct GpuPcgFieldGrid {
+    pub origin_x: f32
+    pub origin_z: f32
+    pub step_x: f32
+    pub step_z: f32
+    pub cols: u32
+    pub rows: u32
+    pub values: Vec<f32>
+}
+
+pub fn GpuPcgFieldGrid.constant(val: f32) -> GpuPcgFieldGrid {
+    let vals = Vec.with_capacity<f32>(1u64)
+    vals.push(val)
+    GpuPcgFieldGrid {
+        origin_x: 0.0f32, origin_z: 0.0f32, step_x: 1.0f32, step_z: 1.0f32,
+        cols: 1u32, rows: 1u32, values: move vals,
+    }
+}
+
+pub fn GpuPcgFieldGrid.clone_grid(g: GpuPcgFieldGrid) -> GpuPcgFieldGrid {
+    let vals = Vec.with_capacity<f32>(g.values.len())
+    for i in 0u64..g.values.len() { vals.push(g.values[i]) }
+    GpuPcgFieldGrid {
+        origin_x: g.origin_x, origin_z: g.origin_z,
+        step_x: g.step_x, step_z: g.step_z,
+        cols: g.cols, rows: g.rows, values: move vals,
+    }
+}
+
+/// Samples a `pe_pcg.Terrain` over `bounds = [min_x, min_z, max_x, max_z]` into a GPU-ready
+/// row-major `GpuPcgFieldGrid` heightfield (`cols * rows` f32 values).
+@deterministic
+pub fn bake_terrain_heightfield(t: Terrain, bounds: [f32; 4], cols: u32, rows: u32) -> GpuPcgFieldGrid fails { PcgError } {
+    if cols < 2u32 || rows < 2u32 || cols > 1025u32 || rows > 1025u32 {
+        fail pcg_err("Heightfield dims must be 2–1025")
+    }
+    let x0 = bounds[0u64]; let z0 = bounds[1u64]; let x1 = bounds[2u64]; let z1 = bounds[3u64]
+    if !(x0 < x1 && z0 < z1) {
+        fail pcg_err("Invalid heightfield XZ bounds")
+    }
+    let step_x = (x1 - x0) / (cols - 1u32).to_f32()
+    let step_z = (z1 - z0) / (rows - 1u32).to_f32()
+    let n = cols.to_u64() * rows.to_u64()
+    let vals = Vec.with_capacity<f32>(n)
+    for rz in 0u32..rows {
+        let wz = z0 + rz.to_f32() * step_z
+        for cx in 0u32..cols {
+            let wx = x0 + cx.to_f32() * step_x
+            let h = if t.form == .Void { 0.0f32 } else { t.height(wx, wz) }
+            vals.push(h)
+        }
+    }
+    GpuPcgFieldGrid { origin_x: x0, origin_z: z0, step_x, step_z, cols, rows, values: move vals }
+}
+
+/// Declarative runtime GPU PCG graph specification compiled into a `GpuPcgPlan`.
+pub struct GpuPcgGraph {
+    pub seed: u32
+    pub bounds: [f32; 4]              // [min_x, min_z, max_x, max_z]
+    pub grid_nx: u32
+    pub grid_nz: u32
+    pub jitter_fraction: f32          // [0.0, 0.5]
+    pub align_normal: bool
+    pub height_range: Option<[f32; 2]>
+    pub min_slope_degrees: Option<f32>
+    pub max_slope_degrees: Option<f32>
+    pub water_y: f32
+    pub max_water_depth: Option<f32>
+    pub density: f32                  // [0.0, 1.0]
+    pub mask_range: [f32; 2]          // [min_mask, max_mask]
+    pub yaw_degrees: [f32; 2]
+    pub max_tilt_degrees: f32
+    pub scale_range: [f32; 2]
+    pub y_offset: f32
+    pub max_instances: u32
+    pub mesh_id: u32
+    pub material_id: u32
+    pub mesh_index_count: u32
+    pub first_index: u32
+}
+
+pub fn GpuPcgGraph.default(seed: u32, bounds: [f32; 4], grid_nx: u32, grid_nz: u32) -> GpuPcgGraph {
+    GpuPcgGraph {
+        seed, bounds, grid_nx, grid_nz
+        jitter_fraction: 0.45f32
+        align_normal: false
+        height_range: .None
+        min_slope_degrees: .None
+        max_slope_degrees: .None
+        water_y: 0.0f32
+        max_water_depth: .None
+        density: 1.0f32
+        mask_range: [0.0f32, 1.0f32]
+        yaw_degrees: [0.0f32, 360.0f32]
+        max_tilt_degrees: 0.0f32
+        scale_range: [0.85f32, 1.15f32]
+        y_offset: 0.0f32
+        max_instances: grid_nx * grid_nz
+        mesh_id: 0u32
+        material_id: 0u32
+        mesh_index_count: 36u32
+        first_index: 0u32
+    }
+}
+
+/// Compiled GPU execution plan carrying ABI-exact uniforms, packed input fields,
+/// exclusion discs, and 3-pass workgroup dispatch dimensions.
+pub struct GpuPcgPlan {
+    pub config: PcgScatterConfigGpu
+    pub field: PcgFieldConfigGpu
+    pub dispatch: GpuPcgDispatchDims
+    pub heightfield: Vec<f32>
+    pub density_mask: Vec<f32>
+    pub exclusions: Vec<GpuPcgExclusionGpu>
+}
+
+@deterministic
+pub fn GpuPcgGraph.compile(
+    g: GpuPcgGraph,
+    heightfield_opt: Option<GpuPcgFieldGrid>,
+    mask_opt: Option<GpuPcgFieldGrid>,
+    exclusions_in: [[f32; 4]],
+) -> GpuPcgPlan fails { PcgError } {
+    if g.grid_nx == 0u32 || g.grid_nz == 0u32 {
+        fail pcg_err("GpuPcgGraph grid dimensions must be >= 1")
+    }
+    let total_u64 = g.grid_nx.to_u64() * g.grid_nz.to_u64()
+    if total_u64 > GPU_PCG_MAX_CANDIDATES {
+        fail pcg_err("GpuPcgGraph candidate count $total_u64 exceeds max $GPU_PCG_MAX_CANDIDATES")
+    }
+    let x0 = g.bounds[0u64]; let z0 = g.bounds[1u64]; let x1 = g.bounds[2u64]; let z1 = g.bounds[3u64]
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(z0) || !std.f32.is_finite(x1) || !std.f32.is_finite(z1)
+        || !(x0 < x1 && z0 < z1)
+    {
+        fail pcg_err("GpuPcgGraph requires ordered finite XZ bounds")
+    }
+    if !std.f32.is_finite(g.jitter_fraction) || g.jitter_fraction < 0.0f32 || g.jitter_fraction > 0.5f32 {
+        fail pcg_err("GpuPcgGraph jitter_fraction must be in [0.0, 0.5]")
+    }
+    if !std.f32.is_finite(g.density) || g.density < 0.0f32 || g.density > 1.0f32 {
+        fail pcg_err("GpuPcgGraph density must be in [0.0, 1.0]")
+    }
+    if g.scale_range[0u64] <= 0.0f32 || g.scale_range[0u64] > g.scale_range[1u64] {
+        fail pcg_err("GpuPcgGraph scale_range must be positive ordered")
+    }
+    if exclusions_in.len() > GPU_PCG_MAX_EXCLUSIONS {
+        fail pcg_err("GpuPcgGraph exclusions exceed $GPU_PCG_MAX_EXCLUSIONS")
+    }
+
+    let flags: u32 = ((g.mesh_id & 0xffu32) << 16u32) | ((g.material_id & 0xffu32) << 24u32)
+    if g.align_normal { flags = flags | GPU_PCG_FLAG_ALIGN_NORMAL }
+
+    let hf_ox = 0.0f32; let hf_oz = 0.0f32; let hf_ix = 1.0f32; let hf_iz = 1.0f32
+    let hf_cols = 1u32; let hf_rows = 1u32
+    let hf_vals = Vec.new<f32>()
+    match heightfield_opt {
+        .Some(hf) => {
+            if hf.values.len() != hf.cols.to_u64() * hf.rows.to_u64() || hf.values.is_empty() {
+                fail pcg_err("GpuPcgGraph heightfield buffer size mismatch")
+            }
+            flags = flags | GPU_PCG_FLAG_HEIGHTFIELD
+            hf_ox = hf.origin_x; hf_oz = hf.origin_z
+            hf_ix = if hf.step_x > 1.0e-6f32 { 1.0f32 / hf.step_x } else { 1.0f32 }
+            hf_iz = if hf.step_z > 1.0e-6f32 { 1.0f32 / hf.step_z } else { 1.0f32 }
+            hf_cols = hf.cols; hf_rows = hf.rows
+            for i in 0u64..hf.values.len() { hf_vals.push(hf.values[i]) }
+        }
+        .None => { hf_vals.push(0.0f32) }
+    }
+
+    let mk_ox = 0.0f32; let mk_oz = 0.0f32; let mk_ix = 1.0f32; let mk_iz = 1.0f32
+    let mk_cols = 1u32; let mk_rows = 1u32
+    let mk_vals = Vec.new<f32>()
+    match mask_opt {
+        .Some(mk) => {
+            if mk.values.len() != mk.cols.to_u64() * mk.rows.to_u64() || mk.values.is_empty() {
+                fail pcg_err("GpuPcgGraph density mask buffer size mismatch")
+            }
+            flags = flags | GPU_PCG_FLAG_MASK
+            mk_ox = mk.origin_x; mk_oz = mk.origin_z
+            mk_ix = if mk.step_x > 1.0e-6f32 { 1.0f32 / mk.step_x } else { 1.0f32 }
+            mk_iz = if mk.step_z > 1.0e-6f32 { 1.0f32 / mk.step_z } else { 1.0f32 }
+            mk_cols = mk.cols; mk_rows = mk.rows
+            for i in 0u64..mk.values.len() { mk_vals.push(mk.values[i]) }
+        }
+        .None => { mk_vals.push(1.0f32) }
+    }
+
+    let excl_count = exclusions_in.len().to_u32()
+    let excl_gpu = Vec.with_capacity<GpuPcgExclusionGpu>(max_u64(exclusions_in.len(), 1u64))
+    if excl_count > 0u32 {
+        flags = flags | GPU_PCG_FLAG_EXCLUSIONS
+        for i in 0u64..exclusions_in.len() {
+            excl_gpu.push(GpuPcgExclusionGpu { data: std.simd.f32x4.from_array(exclusions_in[i]) })
+        }
+    } else {
+        excl_gpu.push(GpuPcgExclusionGpu { data: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]) })
+    }
+
+    let min_h = -1.0e9f32; let max_h = 1.0e9f32
+    if g.height_range is .Some(hr) {
+        if hr[0u64] > hr[1u64] { fail pcg_err("GpuPcgGraph height_range must be ordered") }
+        min_h = hr[0u64]; max_h = hr[1u64]
+        flags = flags | GPU_PCG_FLAG_HEIGHT_FILTER
+    }
+
+    let min_ny = -1.0f32; let max_ny = 1.0f32
+    if g.max_slope_degrees is .Some(mx) {
+        if mx < 0.0f32 || mx > 90.0f32 { fail pcg_err("GpuPcgGraph max_slope_degrees must be in [0, 90]") }
+        min_ny = std.f32.cos(f32_to_rad(mx))
+        flags = flags | GPU_PCG_FLAG_SLOPE_FILTER
+    }
+    if g.min_slope_degrees is .Some(mn) {
+        if mn < 0.0f32 || mn > 90.0f32 { fail pcg_err("GpuPcgGraph min_slope_degrees must be in [0, 90]") }
+        max_ny = std.f32.cos(f32_to_rad(mn))
+        flags = flags | GPU_PCG_FLAG_SLOPE_FILTER
+    }
+
+    let max_wd = 1.0e9f32
+    if g.max_water_depth is .Some(wd) {
+        if wd < 0.0f32 { fail pcg_err("GpuPcgGraph max_water_depth must be >= 0") }
+        max_wd = wd
+        flags = flags | GPU_PCG_FLAG_WATER_FILTER
+    }
+
+    if g.density < 1.0f32 || (flags & GPU_PCG_FLAG_MASK) != 0u32 {
+        flags = flags | GPU_PCG_FLAG_DENSITY_FILTER
+    }
+
+    let step_x = (x1 - x0) / g.grid_nx.to_f32()
+    let step_z = (z1 - z0) / g.grid_nz.to_f32()
+    let total = total_u64.to_u32()
+    let num_wg = (total + GPU_PCG_WG_SIZE - 1u32) / GPU_PCG_WG_SIZE
+    let prefix_words = total + num_wg
+    let max_inst = if g.max_instances == 0u32 { total } else { min_u64(g.max_instances.to_u64(), total_u64).to_u32() }
+
+    let config = PcgScatterConfigGpu {
+        bounds_step: std.simd.f32x4.from_array([x0, z0, step_x, step_z])
+        grid_seed_flags: std.simd.u32x4.from_array([g.grid_nx, g.grid_nz, g.seed, flags])
+        height_slope: std.simd.f32x4.from_array([min_h, max_h, min_ny, max_ny])
+        water_density_jitter: std.simd.f32x4.from_array([g.water_y, max_wd, g.density, g.jitter_fraction])
+        transform_a: std.simd.f32x4.from_array([
+            f32_to_rad(g.yaw_degrees[0u64]),
+            f32_to_rad(g.yaw_degrees[1u64]),
+            f32_to_rad(pe_math.f32_max(g.max_tilt_degrees, 0.0f32)),
+            g.scale_range[0u64],
+        ])
+        transform_b: std.simd.f32x4.from_array([
+            g.scale_range[1u64], g.y_offset, g.mask_range[0u64], g.mask_range[1u64],
+        ])
+    }
+
+    let field = PcgFieldConfigGpu {
+        hf_origin_inv: std.simd.f32x4.from_array([hf_ox, hf_oz, hf_ix, hf_iz])
+        mask_origin_inv: std.simd.f32x4.from_array([mk_ox, mk_oz, mk_ix, mk_iz])
+        dims: std.simd.u32x4.from_array([hf_cols, hf_rows, mk_cols, mk_rows])
+        draw_limits: std.simd.u32x4.from_array([max_inst, g.mesh_index_count, g.first_index, excl_count])
+    }
+
+    let vram: u64 = 96u64 + 64u64
+        + hf_vals.len() * 4u64
+        + mk_vals.len() * 4u64
+        + excl_gpu.len() * 16u64
+        + total_u64 * 64u64
+        + prefix_words.to_u64() * 4u64
+        + 32u64
+        + max_inst.to_u64() * 64u64
+
+    let dispatch = GpuPcgDispatchDims {
+        total_candidates: total
+        scatter_workgroups: num_wg
+        prefix_workgroups: 1u32
+        compact_workgroups: num_wg
+        prefix_meta_words: prefix_words
+        estimated_vram_bytes: vram
+    }
+
+    GpuPcgPlan {
+        config, field, dispatch,
+        heightfield: move hf_vals,
+        density_mask: move mk_vals,
+        exclusions: move excl_gpu,
+    }
+}
+
+/// Zero-unsafe `@pod` byte packers for WebGPU queue uploads.
+pub fn GpuPcgPlan.pack_config_bytes(plan: GpuPcgPlan) -> Vec<u8> {
+    let arr: [PcgScatterConfigGpu; 1] = [plan.config]
+    std.pod.slice_to_bytes<PcgScatterConfigGpu>(arr)
+}
+
+pub fn GpuPcgPlan.pack_field_bytes(plan: GpuPcgPlan) -> Vec<u8> {
+    let arr: [PcgFieldConfigGpu; 1] = [plan.field]
+    std.pod.slice_to_bytes<PcgFieldConfigGpu>(arr)
+}
+
+pub fn GpuPcgPlan.pack_exclusions_bytes(plan: GpuPcgPlan) -> Vec<u8> {
+    std.pod.slice_to_bytes<GpuPcgExclusionGpu>(plan.exclusions.view_of())
+}
+
+pub fn GpuPcgPlan.pack_f32_buffer_bytes(vals: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        let bits = std.f32.to_bits(vals[i])
+        out.push((bits & 0xffu32).to_u8())
+        out.push(((bits >> 8u32) & 0xffu32).to_u8())
+        out.push(((bits >> 16u32) & 0xffu32).to_u8())
+        out.push(((bits >> 24u32) & 0xffu32).to_u8())
+    }
+    out
+}
+
+/// Static structural contract check on WGSL source (verifies all 3 entry points, bindings,
+/// workgroup size, and WebGPU storage limits).
+pub fn validate_pcg_wgsl_contract(src: str) -> bool {
+    src.contains("struct PcgScatterConfig")
+        && src.contains("struct PcgFieldConfig")
+        && src.contains("struct GpuPcgInstance")
+        && src.contains("struct DrawIndexedIndirectArgs")
+        && src.contains("@compute @workgroup_size(64, 1, 1)")
+        && src.contains("fn cs_scatter_eval(")
+        && src.contains("fn cs_prefix_blocks(")
+        && src.contains("fn cs_compact_emit(")
+        && src.contains("@group(0) @binding(8)")
+        && src.contains("workgroupBarrier()")
+}

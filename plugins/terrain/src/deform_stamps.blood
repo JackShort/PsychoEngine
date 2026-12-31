@@ -1,0 +1,562 @@
+/// The stamps that deform the ground, and the volumes that they carve out.
+namespace pe_terrain
+
+pub const PEDF_MAGIC: u32 = 0x46444550u32 // b"PEDF" LE
+pub const PEDF_VERSION: u32 = 1u32
+pub const DEFORM_MAT_NONE: u16 = 0xffffu16
+pub const DEFAULT_DEFORM_TILE_CELLS: u32 = 16u32
+
+/// Runtime deformation stamp kind.
+@derive(Copy, Eq, Show)
+pub enum DeformKind {
+    Crater
+    Trench
+    TireRut
+    Flatten
+    RaiseLower
+    SdfCarve
+}
+
+@deterministic
+pub fn DeformKind.to_u8(k: DeformKind) -> u8 {
+    match k {
+        .Crater => 0u8
+        .Trench => 1u8
+        .TireRut => 2u8
+        .Flatten => 3u8
+        .RaiseLower => 4u8
+        .SdfCarve => 5u8
+    }
+}
+
+@deterministic
+pub fn DeformKind.from_u8(b: u8) -> Option<DeformKind> {
+    if b == 0u8 { return .Some(.Crater) }
+    if b == 1u8 { return .Some(.Trench) }
+    if b == 2u8 { return .Some(.TireRut) }
+    if b == 3u8 { return .Some(.Flatten) }
+    if b == 4u8 { return .Some(.RaiseLower) }
+    if b == 5u8 { return .Some(.SdfCarve) }
+    .None
+}
+
+/// Compact 68-byte deterministic deformation stamp (`< 104 B` perf-guard compliant).
+///
+/// Field semantics by `kind`:
+/// - `Crater`:     `p0 = [cx, 0, cz]`, `radius` = bowl radius, `depth` = center depth (>0 carves),
+///                 `rim_height` = raised ejecta rim height, `rim_width` = outer rim width,
+///                 `falloff` = outer skirt fade, `material_idx`/`splat_strength` = scorch splat.
+/// - `Trench`:     `p0 = [ax, 0, az]`, `p1 = [bx, 0, bz]`, `radius` = half-width, `depth` = carve depth,
+///                 `rim_height` = outer berm height, `rim_width` = outer berm width, `falloff` = bank softness.
+/// - `TireRut`:    `p0 = [ax, 0, az]`, `p1 = [bx, 0, bz]`, `radius` = single-track half-width,
+///                 `depth` = track depression depth, `rim_height` = displaced mud ridge height,
+///                 `rim_width` = center-to-center track spacing between left & right wheels.
+/// - `Flatten`:    `p0 = [cx, 0, cz]`, `radius` = outer radius, `depth` = target Y elevation,
+///                 `rim_width` = inner flat core fraction `[0, 1]`, `falloff` = blend strength `[0, 1]`.
+/// - `RaiseLower`: `p0 = [cx, 0, cz]`, `radius` = outer radius, `depth` = signed height delta (+raise / -lower),
+///                 `falloff` = edge falloff width (m).
+/// - `SdfCarve`:   `p0 = [ax, ay, az]`, `p1 = [bx, by, bz]`, `radius` = 3D tunnel/cavity radius,
+///                 `rim_height` = CSG smooth blend `k`, `rim_width` = floor flatness `[0, 1]`.
+@derive(Copy, Eq, Show)
+pub struct DeformStamp {
+    pub id: u64
+    pub tick: u32
+    pub kind: DeformKind
+    pub p0: [f32; 3]
+    pub p1: [f32; 3]
+    pub radius: f32
+    pub depth: f32
+    pub rim_height: f32
+    pub rim_width: f32
+    pub falloff: f32
+    pub splat_strength: f32
+    pub material_idx: u16
+    pub flags: u16
+}
+
+pub fn DeformStamp.crater(
+    cx: f32,
+    cz: f32,
+    radius: f32,
+    depth: f32,
+    rim_height: f32,
+    rim_width: f32,
+    scorch_material: u16,
+    scorch_strength: f32,
+) -> DeformStamp {
+    DeformStamp {
+        id: 0u64
+        tick: 0u32
+        kind: .Crater
+        p0: [cx, 0.0f32, cz]
+        p1: [cx, 0.0f32, cz]
+        radius: pe_math.f32_max(radius, 0.1f32)
+        depth: pe_math.f32_max(depth, 0.0f32)
+        rim_height: pe_math.f32_max(rim_height, 0.0f32)
+        rim_width: pe_math.f32_max(rim_width, 0.0f32)
+        falloff: pe_math.f32_max(radius * 0.2f32, 0.25f32)
+        splat_strength: pe_math.f32_clamp(scorch_strength, 0.0f32, 1.0f32)
+        material_idx: scorch_material
+        flags: 0u16
+    }
+}
+
+pub fn DeformStamp.trench(
+    start_xz: [f32; 2],
+    end_xz: [f32; 2],
+    half_width: f32,
+    depth: f32,
+    berm_height: f32,
+    falloff: f32,
+    material_idx: u16,
+    splat_strength: f32,
+) -> DeformStamp {
+    let hw = pe_math.f32_max(half_width, 0.1f32)
+    let fo = pe_math.f32_max(falloff, 0.2f32)
+    DeformStamp {
+        id: 0u64
+        tick: 0u32
+        kind: .Trench
+        p0: [start_xz[0u64], 0.0f32, start_xz[1u64]]
+        p1: [end_xz[0u64], 0.0f32, end_xz[1u64]]
+        radius: hw
+        depth: pe_math.f32_max(depth, 0.0f32)
+        rim_height: pe_math.f32_max(berm_height, 0.0f32)
+        rim_width: pe_math.f32_max(hw * 0.9f32, fo)
+        falloff: fo
+        splat_strength: pe_math.f32_clamp(splat_strength, 0.0f32, 1.0f32)
+        material_idx
+        flags: 0u16
+    }
+}
+
+pub fn DeformStamp.tire_rut(
+    start_xz: [f32; 2],
+    end_xz: [f32; 2],
+    track_spacing: f32,
+    track_half_width: f32,
+    depth: f32,
+    material_idx: u16,
+    splat_strength: f32,
+) -> DeformStamp {
+    let tw = pe_math.f32_max(track_half_width, 0.08f32)
+    let sp = pe_math.f32_max(track_spacing, tw * 2.5f32)
+    let d = pe_math.f32_max(depth, 0.0f32)
+    DeformStamp {
+        id: 0u64
+        tick: 0u32
+        kind: .TireRut
+        p0: [start_xz[0u64], 0.0f32, start_xz[1u64]]
+        p1: [end_xz[0u64], 0.0f32, end_xz[1u64]]
+        radius: tw
+        depth: d
+        rim_height: d * 0.25f32
+        rim_width: sp
+        falloff: tw * 0.8f32
+        splat_strength: pe_math.f32_clamp(splat_strength, 0.0f32, 1.0f32)
+        material_idx
+        flags: 0u16
+    }
+}
+
+pub fn DeformStamp.flatten(
+    cx: f32,
+    cz: f32,
+    radius: f32,
+    core_fraction: f32,
+    target_height: f32,
+    strength: f32,
+    material_idx: u16,
+    splat_strength: f32,
+) -> DeformStamp {
+    DeformStamp {
+        id: 0u64
+        tick: 0u32
+        kind: .Flatten
+        p0: [cx, 0.0f32, cz]
+        p1: [cx, 0.0f32, cz]
+        radius: pe_math.f32_max(radius, 0.1f32)
+        depth: target_height
+        rim_height: 0.0f32
+        rim_width: pe_math.f32_clamp(core_fraction, 0.0f32, 1.0f32)
+        falloff: pe_math.f32_clamp(strength, 0.0f32, 1.0f32)
+        splat_strength: pe_math.f32_clamp(splat_strength, 0.0f32, 1.0f32)
+        material_idx
+        flags: 0u16
+    }
+}
+
+pub fn DeformStamp.raise_lower(
+    cx: f32,
+    cz: f32,
+    radius: f32,
+    delta_y: f32,
+    falloff: f32,
+    material_idx: u16,
+    splat_strength: f32,
+) -> DeformStamp {
+    let r = pe_math.f32_max(radius, 0.1f32)
+    DeformStamp {
+        id: 0u64
+        tick: 0u32
+        kind: .RaiseLower
+        p0: [cx, 0.0f32, cz]
+        p1: [cx, 0.0f32, cz]
+        radius: r
+        depth: delta_y
+        rim_height: 0.0f32
+        rim_width: 0.0f32
+        falloff: pe_math.f32_clamp(falloff, 0.0f32, r)
+        splat_strength: pe_math.f32_clamp(splat_strength, 0.0f32, 1.0f32)
+        material_idx
+        flags: 0u16
+    }
+}
+
+pub fn DeformStamp.sdf_carve(
+    start_xyz: [f32; 3],
+    end_xyz: [f32; 3],
+    radius: f32,
+    smooth_k: f32,
+    floor_flatness: f32,
+    material_idx: u16,
+) -> DeformStamp {
+    DeformStamp {
+        id: 0u64
+        tick: 0u32
+        kind: .SdfCarve
+        p0: start_xyz
+        p1: end_xyz
+        radius: pe_math.f32_max(radius, 0.2f32)
+        depth: 0.0f32
+        rim_height: pe_math.f32_max(smooth_k, 0.0f32)
+        rim_width: pe_math.f32_clamp(floor_flatness, 0.0f32, 1.0f32)
+        falloff: 0.5f32
+        splat_strength: 1.0f32
+        material_idx
+        flags: 0u16
+    }
+}
+
+@deterministic
+pub fn DeformStamp.with_tick(s: DeformStamp, tick: u32) -> DeformStamp {
+    let out = s
+    out.tick = tick
+    out
+}
+
+/// Tight world-space XZ AABB `(lo_xz, hi_xz)` affected by `s`.
+@deterministic
+pub fn DeformStamp.aabb_xz(s: DeformStamp) -> ([f32; 2], [f32; 2]) {
+    match s.kind {
+        .Crater => {
+            let reach = s.radius + pe_math.f32_max(s.rim_width, s.radius * 0.25f32) + pe_math.f32_max(s.falloff, 0.0f32)
+            ([s.p0[0u64] - reach, s.p0[2u64] - reach], [s.p0[0u64] + reach, s.p0[2u64] + reach])
+        }
+        .Trench => {
+            let reach = s.radius + pe_math.f32_max(s.rim_width, s.falloff) + pe_math.f32_max(s.falloff, 0.0f32)
+            let lx = pe_math.f32_min(s.p0[0u64], s.p1[0u64]) - reach
+            let lz = pe_math.f32_min(s.p0[2u64], s.p1[2u64]) - reach
+            let hx = pe_math.f32_max(s.p0[0u64], s.p1[0u64]) + reach
+            let hz = pe_math.f32_max(s.p0[2u64], s.p1[2u64]) + reach
+            ([lx, lz], [hx, hz])
+        }
+        .TireRut => {
+            let reach = 0.5f32 * s.rim_width + s.radius * 2.0f32 + pe_math.f32_max(s.falloff, 0.0f32)
+            let lx = pe_math.f32_min(s.p0[0u64], s.p1[0u64]) - reach
+            let lz = pe_math.f32_min(s.p0[2u64], s.p1[2u64]) - reach
+            let hx = pe_math.f32_max(s.p0[0u64], s.p1[0u64]) + reach
+            let hz = pe_math.f32_max(s.p0[2u64], s.p1[2u64]) + reach
+            ([lx, lz], [hx, hz])
+        }
+        .Flatten | .RaiseLower => {
+            let reach = s.radius
+            ([s.p0[0u64] - reach, s.p0[2u64] - reach], [s.p0[0u64] + reach, s.p0[2u64] + reach])
+        }
+        .SdfCarve => {
+            let reach = s.radius + s.rim_height + 0.8f32
+            let lx = pe_math.f32_min(s.p0[0u64], s.p1[0u64]) - reach
+            let lz = pe_math.f32_min(s.p0[2u64], s.p1[2u64]) - reach
+            let hx = pe_math.f32_max(s.p0[0u64], s.p1[0u64]) + reach
+            let hz = pe_math.f32_max(s.p0[2u64], s.p1[2u64]) + reach
+            ([lx, lz], [hx, hz])
+        }
+    }
+}
+
+@deterministic
+pub fn DeformStamp.shift_frame(s: DeformStamp, delta: [f32; 3]) -> DeformStamp {
+    let out = s
+    out.p0 = [s.p0[0u64] + delta[0u64], s.p0[1u64] + delta[1u64], s.p0[2u64] + delta[2u64]]
+    out.p1 = [s.p1[0u64] + delta[0u64], s.p1[1u64] + delta[1u64], s.p1[2u64] + delta[2u64]]
+    if s.kind == .Flatten {
+        out.depth = s.depth + delta[1u64]
+    }
+    out
+}
+
+@deterministic
+pub fn DeformStamp.validate(s: DeformStamp) fails { TerrainError } {
+    if !std.f32.is_finite(s.p0[0u64]) || !std.f32.is_finite(s.p0[1u64]) || !std.f32.is_finite(s.p0[2u64])
+        || !std.f32.is_finite(s.p1[0u64]) || !std.f32.is_finite(s.p1[1u64]) || !std.f32.is_finite(s.p1[2u64])
+        || !std.f32.is_finite(s.radius) || !std.f32.is_finite(s.depth)
+        || !std.f32.is_finite(s.rim_height) || !std.f32.is_finite(s.rim_width)
+        || !std.f32.is_finite(s.falloff) || !std.f32.is_finite(s.splat_strength)
+    {
+        fail terrain_err("deform stamp parameters must be finite")
+    }
+    if !(s.radius > 0.0f32 && s.radius <= 2048.0f32) {
+        fail terrain_err("deform stamp radius must be within (0, 2048] m")
+    }
+    if s.splat_strength < 0.0f32 || s.splat_strength > 1.0f32 {
+        fail terrain_err("deform stamp splat_strength must be within [0, 1]")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Cell Deterministic Stamp Evaluation
+// ---------------------------------------------------------------------------
+
+/// Evaluate one height/splat stamp at world `(wx, wz)`, returning `(new_height, splat_alpha)`.
+/// Pure scalar function so single-stamp, tile-parallel batch, and rollback replay are 100% bit-exact.
+@deterministic
+pub fn eval_deform_stamp_at(s: DeformStamp, wx: f32, wz: f32, cur_h: f32) -> (f32, f32) {
+    match s.kind {
+        .Crater => {
+            let dx = wx - s.p0[0u64]
+            let dz = wz - s.p0[2u64]
+            let r = pe_math.f32_max(s.radius, 0.1f32)
+            let rw = pe_math.f32_max(s.rim_width, r * 0.25f32)
+            let rim_out = r + rw
+            let dist2 = dx * dx + dz * dz
+            if dist2 >= rim_out * rim_out { return (cur_h, 0.0f32) }
+            let d = std.f32.sqrt(dist2)
+            let dh: f32 = 0.0f32
+            if d < r {
+                let u = d / r
+                let bowl = 1.0f32 - u * u
+                dh -= s.depth * bowl * bowl
+            }
+            if s.rim_height > 0.0f32 {
+                let rim_in = r * 0.65f32
+                if d > rim_in && d < rim_out {
+                    let rise = smoothstep_f32(rim_in, r, d)
+                    let fall = 1.0f32 - smoothstep_f32(r, rim_out, d)
+                    dh += s.rim_height * rise * fall
+                }
+            }
+            let scorch_outer = r + 0.5f32 * rw
+            let alpha: f32 = if s.material_idx != DEFORM_MAT_NONE && s.splat_strength > 0.0f32 && d < scorch_outer {
+                s.splat_strength * (1.0f32 - smoothstep_f32(r * 0.5f32, scorch_outer, d))
+            } else {
+                0.0f32
+            }
+            (cur_h + dh, alpha)
+        }
+        .Trench => {
+            let a: [f32; 2] = [s.p0[0u64], s.p0[2u64]]
+            let b: [f32; 2] = [s.p1[0u64], s.p1[2u64]]
+            let hw = pe_math.f32_max(s.radius, 0.1f32)
+            let bw = pe_math.f32_max(s.rim_width, pe_math.f32_max(s.falloff, 0.25f32))
+            let outer = hw + bw
+            let d2 = point_segment_dist_sq([wx, wz], a, b)
+            if d2 >= outer * outer { return (cur_h, 0.0f32) }
+            let d = std.f32.sqrt(d2)
+            let dh: f32 = 0.0f32
+            if d < hw {
+                let wall_in = hw * 0.55f32
+                dh -= s.depth * (1.0f32 - smoothstep_f32(wall_in, hw, d))
+            }
+            if s.rim_height > 0.0f32 {
+                let berm_in = hw * 0.85f32
+                let berm_peak = hw + 0.35f32 * bw
+                if d > berm_in && d < outer {
+                    let rise = smoothstep_f32(berm_in, berm_peak, d)
+                    let fall = 1.0f32 - smoothstep_f32(berm_peak, outer, d)
+                    dh += s.rim_height * rise * fall
+                }
+            }
+            let splat_out = hw + 0.5f32 * bw
+            let alpha: f32 = if s.material_idx != DEFORM_MAT_NONE && s.splat_strength > 0.0f32 && d < splat_out {
+                s.splat_strength * (1.0f32 - smoothstep_f32(hw * 0.7f32, splat_out, d))
+            } else {
+                0.0f32
+            }
+            (cur_h + dh, alpha)
+        }
+        .TireRut => {
+            let ax = s.p0[0u64]; let az = s.p0[2u64]
+            let bx = s.p1[0u64]; let bz = s.p1[2u64]
+            let ex = bx - ax; let ez = bz - az
+            let elen = std.f32.sqrt(ex * ex + ez * ez)
+            let dx_dir = if elen > 1.0e-5f32 { ex / elen } else { 1.0f32 }
+            let dz_dir = if elen > 1.0e-5f32 { ez / elen } else { 0.0f32 }
+            let px = -dz_dir
+            let pz = dx_dir
+            let hs = 0.5f32 * s.rim_width
+            let a_left: [f32; 2] = [ax + px * hs, az + pz * hs]
+            let b_left: [f32; 2] = [bx + px * hs, bz + pz * hs]
+            let a_right: [f32; 2] = [ax - px * hs, az - pz * hs]
+            let b_right: [f32; 2] = [bx - px * hs, bz - pz * hs]
+            let d2_l = point_segment_dist_sq([wx, wz], a_left, b_left)
+            let d2_r = point_segment_dist_sq([wx, wz], a_right, b_right)
+            let d2 = pe_math.f32_min(d2_l, d2_r)
+            let tw = pe_math.f32_max(s.radius, 0.08f32)
+            let outer = tw * 1.8f32
+            if d2 >= outer * outer { return (cur_h, 0.0f32) }
+            let d = std.f32.sqrt(d2)
+            let dh: f32 = 0.0f32
+            if d < tw {
+                let u = d / tw
+                dh -= s.depth * (1.0f32 - u * u)
+            }
+            if s.rim_height > 0.0f32 && d > tw * 0.8f32 && d < outer {
+                let peak = tw * 1.2f32
+                let rise = smoothstep_f32(tw * 0.8f32, peak, d)
+                let fall = 1.0f32 - smoothstep_f32(peak, outer, d)
+                dh += s.rim_height * rise * fall
+            }
+            let alpha: f32 = if s.material_idx != DEFORM_MAT_NONE && s.splat_strength > 0.0f32 && d < tw * 1.35f32 {
+                s.splat_strength * (1.0f32 - smoothstep_f32(tw * 0.6f32, tw * 1.35f32, d))
+            } else {
+                0.0f32
+            }
+            (cur_h + dh, alpha)
+        }
+        .Flatten => {
+            let dx = wx - s.p0[0u64]
+            let dz = wz - s.p0[2u64]
+            let r = pe_math.f32_max(s.radius, 0.1f32)
+            let dist2 = dx * dx + dz * dz
+            if dist2 >= r * r { return (cur_h, 0.0f32) }
+            let d = std.f32.sqrt(dist2)
+            let core = r * pe_math.f32_clamp(s.rim_width, 0.0f32, 1.0f32)
+            let fall = if d <= core { 1.0f32 } else { 1.0f32 - smoothstep_f32(core, r, d) }
+            let w = fall * pe_math.f32_clamp(s.falloff, 0.0f32, 1.0f32)
+            let new_h = cur_h + (s.depth - cur_h) * w
+            let alpha: f32 = if s.material_idx != DEFORM_MAT_NONE && s.splat_strength > 0.0f32 {
+                fall * s.splat_strength
+            } else {
+                0.0f32
+            }
+            (new_h, alpha)
+        }
+        .RaiseLower => {
+            let dx = wx - s.p0[0u64]
+            let dz = wz - s.p0[2u64]
+            let r = pe_math.f32_max(s.radius, 0.1f32)
+            let dist2 = dx * dx + dz * dz
+            if dist2 >= r * r { return (cur_h, 0.0f32) }
+            let d = std.f32.sqrt(dist2)
+            let inner = pe_math.f32_max(r - pe_math.f32_max(s.falloff, 0.0f32), 0.0f32)
+            let w = if d <= inner { 1.0f32 } else { 1.0f32 - smoothstep_f32(inner, r, d) }
+            let alpha: f32 = if s.material_idx != DEFORM_MAT_NONE && s.splat_strength > 0.0f32 {
+                w * s.splat_strength
+            } else {
+                0.0f32
+            }
+            (cur_h + s.depth * w, alpha)
+        }
+        .SdfCarve => (cur_h, 0.0f32)
+    }
+}
+
+/// Apply normalized material splat alpha onto one cell's weight slice `[0..mat_count]`.
+@deterministic
+@inline
+pub fn apply_cell_splat(mut weights: [f32], base: u64, mat_count: u64, mat_idx: u16, alpha_in: f32) {
+    if mat_count == 0u64 || mat_idx == DEFORM_MAT_NONE { return }
+    let mi = mat_idx.to_u64()
+    if mi >= mat_count { return }
+    let alpha = pe_math.f32_clamp(alpha_in, 0.0f32, 1.0f32)
+    if alpha <= 0.0f32 { return }
+    let keep = 1.0f32 - alpha
+    let sum: f32 = 0.0f32
+    for m in 0u64..mat_count {
+        let v = pe_math.f32_max(weights[base + m] * keep, 0.0f32)
+        weights[base + m] = v
+        sum += v
+    }
+    weights[base + mi] += alpha
+    sum += alpha
+    if sum > 1.0e-6f32 {
+        let inv = 1.0f32 / sum
+        for m in 0u64..mat_count { weights[base + m] *= inv }
+    } else {
+        for m in 0u64..mat_count { weights[base + m] = 0.0f32 }
+        weights[base] = 1.0f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live 3D Overhang / Tunnel Volume Carve (`SdfCarveVolume` — 56 B < 104 B)
+// ---------------------------------------------------------------------------
+
+/// Pre-compiled runtime 3D capsule/sphere cavity for overhangs and tunnels.
+@derive(Copy, Eq, Show)
+pub struct SdfCarveVolume {
+    pub stamp_idx: u32
+    pub p0: [f32; 3]
+    pub p1: [f32; 3]
+    pub radius: f32
+    pub smooth_k: f32
+    pub floor_flatness: f32
+    pub material_idx: u16
+    pub active: bool
+}
+
+@deterministic
+pub fn SdfCarveVolume.from_stamp(stamp_idx: u32, s: DeformStamp) -> SdfCarveVolume {
+    SdfCarveVolume {
+        stamp_idx
+        p0: s.p0
+        p1: s.p1
+        radius: pe_math.f32_max(s.radius, 0.2f32)
+        smooth_k: pe_math.f32_max(s.rim_height, 0.0f32)
+        floor_flatness: pe_math.f32_clamp(s.rim_width, 0.0f32, 1.0f32)
+        material_idx: s.material_idx
+        active: true
+    }
+}
+
+@deterministic
+pub fn SdfCarveVolume.shift_frame(v: SdfCarveVolume, delta: [f32; 3]) -> SdfCarveVolume {
+    let out = v
+    out.p0 = [v.p0[0u64] + delta[0u64], v.p0[1u64] + delta[1u64], v.p0[2u64] + delta[2u64]]
+    out.p1 = [v.p1[0u64] + delta[0u64], v.p1[1u64] + delta[1u64], v.p1[2u64] + delta[2u64]]
+    out
+}
+
+/// Evaluate signed distance to this carved cavity (`< 0` inside carved void, `> 0` outside).
+@deterministic
+pub fn SdfCarveVolume.eval_cavity_sdf(v: SdfCarveVolume, p: pe_math.Vec3) -> f32 {
+    let a = pe_math.Vec3.from_array(v.p0)
+    let b = pe_math.Vec3.from_array(v.p1)
+    let ab = b.sub(a)
+    let ap = p.sub(a)
+    let l2 = ab.dot(ab)
+    let t = if l2 > 1.0e-12f32 { pe_math.f32_clamp(ap.dot(ab) / l2, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let closest = a.add(ab.scale(t))
+    let d_cap = p.sub(closest).length() - v.radius
+    if v.floor_flatness > 0.0f32 {
+        let floor_y = closest.y - v.radius * (1.0f32 - 0.35f32 * v.floor_flatness)
+        let d_floor = floor_y - p.y
+        return smax(d_cap, d_floor, pe_math.f32_max(0.25f32 * v.radius, 0.1f32))
+    }
+    d_cap
+}
+
+@deterministic
+@inline
+pub fn SdfCarveVolume.contains_point_padded(v: SdfCarveVolume, p: pe_math.Vec3) -> bool {
+    let m = v.radius + v.smooth_k + 0.8f32
+    let min_x = pe_math.f32_min(v.p0[0u64], v.p1[0u64]) - m
+    let max_x = pe_math.f32_max(v.p0[0u64], v.p1[0u64]) + m
+    if p.x < min_x || p.x > max_x { return false }
+    let min_z = pe_math.f32_min(v.p0[2u64], v.p1[2u64]) - m
+    let max_z = pe_math.f32_max(v.p0[2u64], v.p1[2u64]) + m
+    if p.z < min_z || p.z > max_z { return false }
+    let min_y = pe_math.f32_min(v.p0[1u64], v.p1[1u64]) - m
+    let max_y = pe_math.f32_max(v.p0[1u64], v.p1[1u64]) + m
+    p.y >= min_y && p.y <= max_y
+}

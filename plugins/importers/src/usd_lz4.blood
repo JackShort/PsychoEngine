@@ -1,0 +1,351 @@
+/// The LZ4 blocks and packed integers of binary USD files.
+namespace pe_importers
+
+// ============================================================================
+// Pure-Blood LZ4 Block Decompressor & Compressor + OpenUSD Framing
+// ============================================================================
+
+priv const USDC_MAX_ARRAY_ELEMS: u64 = 4_194_304u64
+priv const USDC_MAX_ARRAY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+@inline
+priv fn check_usd_bounds(total: u64, start: u64, len: u64, reason: str) fails { ImportError } {
+    if start > total || len > total - start {
+        fail .Truncated { reason: reason.clone() }
+    }
+}
+
+/// Pure-Blood LZ4 block decompressor with strict output-size and overlap-safe match copying.
+pub fn lz4_decompress_block(src: [u8], expected_size: u64) -> Vec<u8> fails { ImportError } {
+    let dst = Vec.with_capacity<u8>(expected_size)
+    let ip: u64 = 0u64
+    let slen = src.len()
+    while ip < slen {
+        if (ip & 255u64) == 0u64 { std.fuel.charge(1u64) }
+        let token = src[ip]
+        ip += 1u64
+
+        // Literal length
+        let lit_len = (token >> 4u8).to_u64()
+        if lit_len == 15u64 {
+            while true {
+                if ip >= slen { fail .Truncated { reason: "LZ4 truncated literal length" } }
+                let b = src[ip].to_u64()
+                ip += 1u64
+                if b > expected_size - lit_len { fail .LimitExceeded { reason: "LZ4 literal exceeds expected output" } }
+                lit_len += b
+                if b != 255u64 { break }
+            }
+        }
+        if lit_len > slen - ip {
+            fail .Truncated { reason: "LZ4 literal payload exceeds input" }
+        }
+        if lit_len > expected_size - dst.len() {
+            fail .LimitExceeded { reason: "LZ4 output exceeds expected_size" }
+        }
+        for k in 0u64..lit_len {
+            dst.push(src[ip + k])
+        }
+        ip += lit_len
+
+        // End of block check (LZ4 last sequence has literals only)
+        if ip >= slen { break }
+
+        // Match offset (16-bit LE)
+        if slen - ip < 2u64 { fail .Truncated { reason: "LZ4 truncated match offset" } }
+        let offset = src[ip].to_u64() | (src[ip + 1u64].to_u64() << 8u64)
+        ip += 2u64
+        if offset == 0u64 || offset > dst.len() {
+            fail .InvalidData { reason: "LZ4 invalid match offset ${offset}" }
+        }
+
+        // Match length
+        let match_len = (token & 0x0fu8).to_u64() + 4u64
+        if (token & 0x0fu8) == 15u8 {
+            while true {
+                if ip >= slen { fail .Truncated { reason: "LZ4 truncated match length" } }
+                let b = src[ip].to_u64()
+                ip += 1u64
+                if match_len > expected_size - dst.len() || b > (expected_size - dst.len()) - match_len {
+                    fail .LimitExceeded { reason: "LZ4 match exceeds expected_size" }
+                }
+                match_len += b
+                if b != 255u64 { break }
+            }
+        }
+        if match_len > expected_size - dst.len() {
+            fail .LimitExceeded { reason: "LZ4 match copy exceeds expected_size" }
+        }
+        // Byte-by-byte copy handles overlapping RLE matches correctly
+        for _ in 0u64..match_len {
+            let b = dst[dst.len() - offset]
+            dst.push(b)
+        }
+    }
+    if dst.len() != expected_size {
+        fail .InvalidData { reason: "LZ4 decompressed ${dst.len()} bytes, expected ${expected_size}" }
+    }
+    dst
+}
+
+/// Pure-Blood LZ4 block compressor (deterministic 4-byte hash-table matcher).
+pub fn lz4_compress_block(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.with_capacity<u8>(n + (n / 255u64) + 16u64)
+    if n == 0u64 { return out }
+    let table = Vec.filled<u32>(4096u64, 0xffff_ffffu32)
+    let anchor: u64 = 0u64
+    let ip: u64 = 0u64
+    let mflimit: u64 = if n > 12u64 { n - 12u64 } else { 0u64 }
+    let match_limit: u64 = if n > 5u64 { n - 5u64 } else { 0u64 }
+
+    while ip < mflimit {
+        let v = src[ip].to_u32()
+            | (src[ip + 1u64].to_u32() << 8u32)
+            | (src[ip + 2u64].to_u32() << 16u32)
+            | (src[ip + 3u64].to_u32() << 24u32)
+        let h = ((v.wrapping_mul(2654435761u32)) >> 20u32).to_u64() & 4095u64
+        let prev = table[h]
+        table[h] = ip.to_u32()
+
+        let matched = false
+        let m_off: u64 = 0u64
+        if prev != 0xffff_ffffu32 {
+            let p = prev.to_u64()
+            if ip > p && (ip - p) <= 65535u64
+                && src[p] == src[ip]
+                && src[p + 1u64] == src[ip + 1u64]
+                && src[p + 2u64] == src[ip + 2u64]
+                && src[p + 3u64] == src[ip + 3u64]
+            {
+                matched = true
+                m_off = ip - p
+            }
+        }
+        if !matched {
+            ip += 1u64
+            continue
+        }
+
+        // Extend match
+        let mlen: u64 = 4u64
+        while ip + mlen < match_limit && src[ip - m_off + mlen] == src[ip + mlen] {
+            mlen += 1u64
+        }
+        let lit_len = ip - anchor
+        let l_tok: u8 = if lit_len >= 15u64 { 15u8 } else { lit_len.to_u8() }
+        let m_extra = mlen - 4u64
+        let m_tok: u8 = if m_extra >= 15u64 { 15u8 } else { m_extra.to_u8() }
+        out.push((l_tok << 4u8) | m_tok)
+        if lit_len >= 15u64 {
+            let rem = lit_len - 15u64
+            while rem >= 255u64 { out.push(255u8); rem -= 255u64 }
+            out.push(rem.to_u8())
+        }
+        for k in 0u64..lit_len { out.push(src[anchor + k]) }
+        out.push((m_off & 0xffu64).to_u8())
+        out.push(((m_off >> 8u64) & 0xffu64).to_u8())
+        if m_extra >= 15u64 {
+            let rem = m_extra - 15u64
+            while rem >= 255u64 { out.push(255u8); rem -= 255u64 }
+            out.push(rem.to_u8())
+        }
+        ip += mlen
+        anchor = ip
+    }
+
+    // Emit final literals
+    let last_lit = n - anchor
+    let l_tok: u8 = if last_lit >= 15u64 { 15u8 } else { last_lit.to_u8() }
+    out.push(l_tok << 4u8)
+    if last_lit >= 15u64 {
+        let rem = last_lit - 15u64
+        while rem >= 255u64 { out.push(255u8); rem -= 255u64 }
+        out.push(rem.to_u8())
+    }
+    for k in 0u64..last_lit { out.push(src[anchor + k]) }
+    out
+}
+
+/// Decodes OpenUSD `TfFastCompression` buffer (`[0, lz4_block...]` or `[n_chunks, (i32_len, lz4_block)...]`).
+pub fn usd_lz4_decompress(src: [u8], uncompressed_size: u64) -> Vec<u8> fails { ImportError } {
+    if uncompressed_size == 0u64 { return Vec.new<u8>() }
+    if uncompressed_size > USDC_MAX_TEXT {
+        fail .LimitExceeded { reason: "OpenUSD LZ4 uncompressed_size exceeds budget" }
+    }
+    if src.is_empty() { fail .Truncated { reason: "empty OpenUSD LZ4 payload" } }
+    let chunks = src[0u64]
+    if chunks == 0u8 {
+        return lz4_decompress_block(src[1u64..src.len()], uncompressed_size)?
+    }
+    // Multi-chunk OpenUSD compression (each chunk up to 127 MiB)
+    let out = Vec.with_capacity<u8>(uncompressed_size)
+    let pos: u64 = 1u64
+    let max_chunk: u64 = 127u64 * 1024u64 * 1024u64
+    for ci in 0u64..chunks.to_u64() {
+        let clen = read_i32_le(src, pos)?
+        pos += 4u64
+        if clen <= 0i32 {
+            fail .Truncated { reason: "invalid OpenUSD LZ4 chunk size" }
+        }
+        check_usd_bounds(src.len(), pos, clen.to_u64(), "invalid OpenUSD LZ4 chunk size")?
+        if out.len() > uncompressed_size {
+            fail .LimitExceeded { reason: "OpenUSD multi-chunk LZ4 output overflow" }
+        }
+        let rem = uncompressed_size - out.len()
+        let chunk_uncomp = if ci + 1u64 == chunks.to_u64() {
+            rem
+        } else if rem > max_chunk { max_chunk } else { rem }
+        let part = lz4_decompress_block(src[pos..pos + clen.to_u64()], chunk_uncomp)?
+        push_bytes(mut out, part.view_of())
+        pos += clen.to_u64()
+    }
+    if out.len() != uncompressed_size {
+        fail .InvalidData { reason: "OpenUSD multi-chunk LZ4 output size mismatch" }
+    }
+    out
+}
+
+/// Encodes OpenUSD single-chunk `TfFastCompression` buffer (`[0u8, lz4_block...]`).
+pub fn usd_lz4_compress(src: [u8]) -> Vec<u8> {
+    let comp = lz4_compress_block(src)
+    let out = Vec.with_capacity<u8>(1u64 + comp.len())
+    out.push(0u8)
+    push_bytes(mut out, comp.view_of())
+    out
+}
+
+// ============================================================================
+// OpenUSD Integer Coding (`Usd_IntegerCompression` for USDC tables)
+// ============================================================================
+
+/// Decodes OpenUSD delta-encoded `i32` array from an LZ4-compressed integer coding payload.
+pub fn usd_decode_ints(comp_bytes: [u8], count: u64) -> Vec<i32> fails { ImportError } {
+    if count == 0u64 { return Vec.new<i32>() }
+    if count > USDC_MAX_TABLE * 8u64 {
+        fail .LimitExceeded { reason: "USDC integer array count exceeds budget" }
+    }
+    // Worst-case uncompressed buffer size: 4 + ceil(count/4) + count*4
+    let code_bytes = (count + 3u64) / 4u64
+    let max_raw = 4u64 + code_bytes + count * 4u64
+    // OpenUSD stores integer-coded payloads compressed with TfFastCompression (LZ4)
+    // Decode until src ends without knowing exact raw size via streaming LZ4 decode:
+    let raw = lz4_decompress_unknown_size(comp_bytes, max_raw)?
+    if raw.len() < 4u64 + code_bytes {
+        fail .Truncated { reason: "truncated USDC integer-coded buffer" }
+    }
+    let common = read_i32_le(raw.view_of(), 0u64)?
+    let out = Vec.with_capacity<i32>(count)
+    let vpos = 4u64 + code_bytes
+    let prev: i32 = 0i32
+    for i in 0u64..count {
+        let code = (raw[4u64 + (i >> 2u64)] >> ((i & 3u64).to_u8() * 2u8)) & 3u8
+        let delta: i32 = if code == 0u8 {
+            common
+        } else if code == 1u8 {
+            if vpos >= raw.len() { fail .Truncated { reason: "USDC int8 delta EOF" } }
+            let d = raw[vpos].to_i8().to_i32()
+            vpos += 1u64
+            d
+        } else if code == 2u8 {
+            let d = read_i16_le(raw.view_of(), vpos)?.to_i32()
+            vpos += 2u64
+            d
+        } else {
+            let d = read_i32_le(raw.view_of(), vpos)?
+            vpos += 4u64
+            d
+        }
+        prev = prev.wrapping_add(delta)
+        out.push(prev)
+    }
+    out
+}
+
+/// Decompresses an OpenUSD single-chunk LZ4 buffer when exact uncompressed size is bounded by `max_size`.
+priv fn lz4_decompress_unknown_size(src: [u8], max_size: u64) -> Vec<u8> fails { ImportError } {
+    if src.is_empty() { return Vec.new<u8>() }
+    let data = if src[0u64] == 0u8 { src[1u64..src.len()] } else { src }
+    let dst = Vec.new<u8>()
+    let ip: u64 = 0u64
+    let slen = data.len()
+    while ip < slen {
+        if (ip & 255u64) == 0u64 { std.fuel.charge(1u64) }
+        let token = data[ip]
+        ip += 1u64
+        let lit_len = (token >> 4u8).to_u64()
+        if lit_len == 15u64 {
+            while true {
+                if ip >= slen { fail .Truncated { reason: "LZ4 truncated literal length" } }
+                let b = data[ip].to_u64()
+                ip += 1u64
+                if lit_len > max_size - dst.len() || b > (max_size - dst.len()) - lit_len {
+                    fail .LimitExceeded { reason: "LZ4 stream exceeded max_size" }
+                }
+                lit_len += b
+                if b != 255u64 { break }
+            }
+        }
+        if lit_len > slen - ip || lit_len > max_size - dst.len() {
+            fail .Truncated { reason: "LZ4 stream literal overflow" }
+        }
+        for k in 0u64..lit_len { dst.push(data[ip + k]) }
+        ip += lit_len
+        if ip >= slen { break }
+        if slen - ip < 2u64 { fail .Truncated { reason: "LZ4 stream match offset EOF" } }
+        let offset = data[ip].to_u64() | (data[ip + 1u64].to_u64() << 8u64)
+        ip += 2u64
+        if offset == 0u64 || offset > dst.len() { fail .InvalidData { reason: "LZ4 invalid match offset" } }
+        let match_len = (token & 0x0fu8).to_u64() + 4u64
+        if (token & 0x0fu8) == 15u8 {
+            while true {
+                if ip >= slen { fail .Truncated { reason: "LZ4 truncated match length" } }
+                let b = data[ip].to_u64()
+                ip += 1u64
+                if match_len > max_size - dst.len() || b > (max_size - dst.len()) - match_len {
+                    fail .LimitExceeded { reason: "LZ4 stream match exceeded max_size" }
+                }
+                match_len += b
+                if b != 255u64 { break }
+            }
+        }
+        if match_len > max_size - dst.len() { fail .LimitExceeded { reason: "LZ4 stream overflow" } }
+        for _ in 0u64..match_len {
+            let b = dst[dst.len() - offset]
+            dst.push(b)
+        }
+    }
+    dst
+}
+
+/// Encodes an `i32` array using OpenUSD delta integer coding + LZ4 framing (for USDC crate writer).
+pub fn usd_encode_ints(vals: [i32]) -> Vec<u8> {
+    let n = vals.len()
+    if n == 0u64 { return Vec.new<u8>() }
+    let code_bytes = (n + 3u64) / 4u64
+    let raw = Vec.with_capacity<u8>(4u64 + code_bytes + n * 4u64)
+    let common: i32 = 1i32
+    push_u32_le(mut raw, common.to_u32())
+    for _ in 0u64..code_bytes { raw.push(0u8) }
+    let prev: i32 = 0i32
+    for i in 0u64..n {
+        let delta = vals[i].wrapping_sub(prev)
+        prev = vals[i]
+        let code: u8 = if delta == common {
+            0u8
+        } else if delta >= -128i32 && delta <= 127i32 {
+            raw.push(delta.to_i8().to_u8())
+            1u8
+        } else if delta >= -32768i32 && delta <= 32767i32 {
+            push_u16_le(mut raw, delta.to_i16().to_u16())
+            2u8
+        } else {
+            push_u32_le(mut raw, delta.to_u32())
+            3u8
+        }
+        let byte_idx = 4u64 + (i >> 2u64)
+        let shift = ((i & 3u64).to_u8()) * 2u8
+        raw[byte_idx] = raw[byte_idx] | (code << shift)
+    }
+    usd_lz4_compress(raw.view_of())
+}

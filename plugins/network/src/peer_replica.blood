@@ -1,0 +1,699 @@
+/// The replica of one peer: its trace, its inputs, its prediction and what it receives.
+namespace pe_network
+
+// ============================================================================
+// 3. Trace Log, Fault Injection, Input Ring Buffer & Peer Prediction / Rollback
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct TraceEntry {
+    pub cursor: u64
+    pub tick: u32
+    pub kind: str
+    pub client: str
+    pub detail: str
+}
+
+pub struct Trace {
+    pub tick: u32
+    pub cursor: u64
+    pub entries: Vec<TraceEntry>
+    pub mismatches: u64
+}
+
+pub fn Trace.new() -> Trace {
+    Trace { tick: 0u32, cursor: 0u64, entries: Vec.new<TraceEntry>(), mismatches: 0u64 }
+}
+
+pub fn Trace.note(mut t: Trace, tick: u32, kind: str, client: str, detail: str) {
+    t.cursor += 1u64
+    if t.entries.len() >= 8192u64 {
+        // Amortized O(1) batch trim instead of per-call O(8192) front-shift swaps.
+        let keep_from: u64 = 1024u64
+        let trimmed = Vec.with_capacity<TraceEntry>(8192u64)
+        for i in keep_from..t.entries.len() {
+            let e = t.entries[i]
+            trimmed.push(TraceEntry {
+                cursor: e.cursor
+                tick: e.tick
+                kind: e.kind.clone()
+                client: e.client.clone()
+                detail: e.detail.clone()
+            })
+        }
+        t.entries = move trimmed
+    }
+    t.entries.push(TraceEntry {
+        cursor: t.cursor
+        tick
+        kind: kind.clone()
+        client: client.clone()
+        detail: detail.clone()
+    })
+}
+
+/// Bounded diagnostic fault injection offset on one entity axis (`trace.rs::Fault`).
+@derive(Eq, Show)
+pub struct DiagnosticFault {
+    pub tick: u32
+    pub entity: str
+    pub axis: u64
+    pub amount: f32
+}
+
+/// Bounded O(1) ring buffer storing unacknowledged client inputs for prediction & rollback replay.
+pub struct InputRingBuffer {
+    pub capacity: u64
+    priv items: Vec<Proposal>
+    priv head: u64 = 0u64
+    priv count: u64 = 0u64
+}
+
+pub fn InputRingBuffer.new(capacity: u64) -> InputRingBuffer {
+    InputRingBuffer { capacity, items: Vec.with_capacity<Proposal>(capacity), head: 0u64, count: 0u64 }
+}
+
+pub fn InputRingBuffer.len(b: InputRingBuffer) -> u64 { b.count }
+
+pub fn InputRingBuffer.push(mut b: InputRingBuffer, move p: Proposal) {
+    if b.capacity == 0u64 { return }
+    if b.items.len() < b.capacity {
+        b.items.push(move p)
+        b.count += 1u64
+    } else if b.count < b.capacity {
+        let slot = (b.head + b.count) % b.capacity
+        b.items[slot] = move p
+        b.count += 1u64
+    } else {
+        b.items[b.head] = move p
+        b.head = (b.head + 1u64) % b.capacity
+    }
+}
+
+pub fn InputRingBuffer.prune_acked(mut b: InputRingBuffer, ack_seq: u32) {
+    while b.count > 0u64 && b.items[b.head].sequence <= ack_seq {
+        b.head = (b.head + 1u64) % b.items.len()
+        b.count -= 1u64
+    }
+    if b.count == 0u64 {
+        b.head = 0u64
+        return
+    }
+    // Check if any out-of-order acked item remains after the front.
+    let has_stale = false
+    let n = b.items.len()
+    for i in 0u64..b.count {
+        if b.items[(b.head + i) % n].sequence <= ack_seq {
+            has_stale = true
+            break
+        }
+    }
+    if !has_stale { return }
+    let kept = Vec.with_capacity<Proposal>(b.capacity)
+    for i in 0u64..b.count {
+        let slot = (b.head + i) % n
+        if b.items[slot].sequence > ack_seq {
+            kept.push(b.items[slot].duplicate())
+        }
+    }
+    b.count = kept.len()
+    b.items = move kept
+    b.head = 0u64
+}
+
+pub fn InputRingBuffer.at(b: InputRingBuffer, idx: u64) -> view Proposal {
+    b.items[(b.head + idx) % b.items.len()]
+}
+
+@derive(Copy, Eq, Show)
+pub struct PredictionErrors {
+    pub samples: u32
+    pub misses: u32
+    pub corrections: u32
+    pub rewound_ticks: u32
+    pub replayed_ticks: u32
+    pub last_correction: Option<u32>
+    pub max_error_meters: f32
+    pub last_error_meters: f32
+    pub degraded_ticks: u32
+    pub repairs: u32
+}
+
+pub fn PredictionErrors.zero() -> PredictionErrors {
+    PredictionErrors {
+        samples: 0u32, misses: 0u32, corrections: 0u32, rewound_ticks: 0u32,
+        replayed_ticks: 0u32, last_correction: .None, max_error_meters: 0.0f32,
+        last_error_meters: 0.0f32, degraded_ticks: 0u32, repairs: 0u32,
+    }
+}
+
+struct Forecast {
+    pub tick: u32
+    pub digest: str
+    pub owned_pos: Option<[f32; 3]>
+}
+
+/// Serialized wire envelope for client->server proposal & server->client commit delta.
+fn encode_proposal_wire(p: Proposal) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(32u64)
+    out.push(if p.raw_input.is_empty() { 0xA1u8 } else { 0xA3u8 })
+    write_uvarint(mut out, p.sequence.to_u64())
+    write_uvarint(mut out, p.seat.to_u64())
+    write_uvarint(mut out, p.tick.to_u64())
+    write_uvarint(mut out, p.axes.len())
+    for i in 0u64..p.axes.len() {
+        if p.axes.key_at(i) is .Some(k) && p.axes.val_at_view(i) is .Some(v) {
+            let kb: [u8] = k; write_len_bytes(mut out, kb)
+            let iv: i16 = v
+            write_ivarint(mut out, iv.to_i32())
+        }
+    }
+    if !p.raw_input.is_empty() { write_len_bytes(mut out, p.raw_input) }
+    match p.condition {
+        .Some(rc) => {
+            out.push(1u8)
+            write_uvarint(mut out, rc.tick.to_u64())
+            let ob: [u8] = rc.observer; write_len_bytes(mut out, ob)
+            let tb: [u8] = rc.target; write_len_bytes(mut out, tb)
+            push_f32_le(mut out, rc.meters)
+        }
+        .None => out.push(0u8)
+    }
+    out
+}
+
+fn decode_proposal_wire(raw: [u8]) -> Proposal fails { NetworkError } {
+    if raw.len() < 4u64 || (raw[0u64] != 0xA1u8 && raw[0u64] != 0xA3u8) { fail net_err("invalid proposal wire frame") }
+    let pos: u64 = 1u64
+    let sequence = read_uvarint(raw, mut pos)?.to_u32()
+    let seat = counted_seat(read_uvarint(raw, mut pos)?)?
+    let tick = read_uvarint(raw, mut pos)?.to_u32()
+    let n = read_uvarint(raw, mut pos)?
+    let axes = pe_codec.SortedMap.new<i16>()
+    for _ in 0u64..n {
+        let k = read_len_str(raw, mut pos, 96u64)?
+        let v = read_ivarint(raw, mut pos)?.to_i16()
+        let _ = axes.insert(move k, v)
+    }
+    let raw_input = if raw[0u64] == 0xA3u8 { read_len_str(raw, mut pos, 16384u64)? } else { "" }
+    let cond: Option<RangeCheck> = if pos < raw.len() && raw[pos] == 1u8 {
+        pos += 1u64
+        let rt = read_uvarint(raw, mut pos)?.to_u32()
+        let obs = read_len_str(raw, mut pos, 96u64)?
+        let tgt = read_len_str(raw, mut pos, 96u64)?
+        let m = read_f32_le(raw, mut pos)?
+        .Some(RangeCheck { tick: rt, observer: move obs, target: move tgt, meters: m })
+    } else {
+        .None
+    }
+    Proposal { sequence, seat, tick, axes: move axes, condition: move cond, raw_input }
+}
+
+fn encode_lockstep_delta_wire(from: u32, to: u32, ack: u32, commits: [AuthCommit]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64u64)
+    let extended = false
+    for i in 0u64..commits.len() {
+        for j in 0u64..commits[i].seat_frames.len() {
+            if !commits[i].seat_frames[j].raw_input.is_empty() { extended = true; break }
+        }
+        if extended { break }
+    }
+    out.push(if extended { 0xA4u8 } else { 0xA2u8 })
+    write_uvarint(mut out, from.to_u64())
+    write_uvarint(mut out, to.to_u64())
+    write_uvarint(mut out, ack.to_u64())
+    write_uvarint(mut out, commits.len())
+    for i in 0u64..commits.len() {
+        let c = commits[i]
+        write_uvarint(mut out, c.tick.to_u64())
+        let db: [u8] = c.digest; write_len_bytes(mut out, db)
+        write_uvarint(mut out, c.seat_frames.len())
+        for fi in 0u64..c.seat_frames.len() {
+            let sf = c.seat_frames[fi]
+            write_wire_seat_opt(mut out, .Some(sf.seat))
+            write_uvarint(mut out, sf.axes.len())
+            for ai in 0u64..sf.axes.len() {
+                if sf.axes.key_at(ai) is .Some(k) && sf.axes.val_at_view(ai) is .Some(v) {
+                    let kb: [u8] = k; write_len_bytes(mut out, kb)
+                    let iv: i16 = v
+                    write_ivarint(mut out, iv.to_i32())
+                }
+            }
+            if extended { write_len_bytes(mut out, sf.raw_input) }
+        }
+        write_uvarint(mut out, c.event_ids.len())
+        for ei in 0u64..c.event_ids.len() {
+            let eb: [u8] = c.event_ids[ei]; write_len_bytes(mut out, eb)
+        }
+    }
+    out
+}
+
+struct DecodedLockstepDelta {
+    pub from: u32
+    pub to: u32
+    pub ack: u32
+    pub commits: Vec<AuthCommit>
+    poses: Vec<u8>
+}
+
+fn decode_lockstep_delta_wire(raw: [u8]) -> DecodedLockstepDelta fails { NetworkError } {
+    if raw.len() < 4u64 || (raw[0u64] != 0xA2u8 && raw[0u64] != 0xA4u8) { fail net_err("invalid lockstep delta frame") }
+    let pos: u64 = 1u64
+    let from = read_uvarint(raw, mut pos)?.to_u32()
+    let to = read_uvarint(raw, mut pos)?.to_u32()
+    let ack = read_uvarint(raw, mut pos)?.to_u32()
+    let cn = read_uvarint(raw, mut pos)?
+    if cn > raw.len() - pos { fail net_err("invalid lockstep commit count") }
+    let commits = Vec.with_capacity<AuthCommit>(cn)
+    for _ in 0u64..cn {
+        let tick = read_uvarint(raw, mut pos)?.to_u32()
+        let digest = read_len_str(raw, mut pos, 128u64)?
+        let sfn = read_uvarint(raw, mut pos)?
+        if sfn > raw.len() - pos { fail net_err("invalid lockstep seat count") }
+        let sfs = Vec.with_capacity<SeatAxisFrame>(sfn)
+        for _ in 0u64..sfn {
+            let seat = read_wire_seat(raw, mut pos)?
+            let an = read_uvarint(raw, mut pos)?
+            let axes = pe_codec.SortedMap.new<i16>()
+            for _ in 0u64..an {
+                let k = read_len_str(raw, mut pos, 96u64)?
+                let v = read_ivarint(raw, mut pos)?.to_i16()
+                let _ = axes.insert(move k, v)
+            }
+            let raw_input = if raw[0u64] == 0xA4u8 { read_len_str(raw, mut pos, 16384u64)? } else { "" }
+            sfs.push(SeatAxisFrame { seat, axes: move axes, raw_input })
+        }
+        let en = read_uvarint(raw, mut pos)?
+        if en > raw.len() - pos { fail net_err("invalid lockstep event count") }
+        let evs = Vec.with_capacity<str>(en)
+        for _ in 0u64..en { evs.push(read_len_str(raw, mut pos, 128u64)?) }
+        commits.push(AuthCommit { tick, digest: move digest, seat_frames: move sfs, event_ids: move evs })
+    }
+    let poses = Vec.new<u8>()
+    if pos < raw.len() { poses.push_bytes(raw[pos..raw.len()]) }
+    DecodedLockstepDelta { from, to, ack, commits: move commits, poses: move poses }
+}
+
+/// Independent peer replica with confirmed & predicted simulations, rollback/re-simulation,
+/// snapshot interpolation/extrapolation, fault injection & auto-repair, and per-seat projection.
+pub struct PeerReplica {
+    pub id: str
+    pub seat: u32
+    pub generation: u32
+    pub interest: Interest
+    pub link: SimulatedLinkPair
+    pub has_replicas: bool
+    pub confirmed: SimWorld
+    pub predicted: SimWorld
+    history: Vec<Forecast>
+    pub proposals: InputRingBuffer
+    pub pending_faults: Vec<DiagnosticFault>
+    pub next_seq: u32
+    pub ack: u32
+    pub last_requested: u32
+    pub last_arrival: u32
+    pub last_processed: u32
+    pub sent_tick: u32
+    pub previous_tick: u32
+    pub confirmed_tick: u32
+    pub confirmed_digest: str
+    /// Lazily sealed for a sync cursor behind the authority; never part of the room's journal.
+    pub sync_baseline: str = ""
+    pub replica_steps: u64
+    pub disconnected_until: Option<u32>
+    pub errors: PredictionErrors
+    pub projection: SeatProjectionState
+    pub prev_poses: pe_codec.SortedMap<ActorPose>
+    pub cur_poses: pe_codec.SortedMap<ActorPose>
+    sent_poses: pe_codec.SortedMap<ActorPose>
+    pub cur_velocities: pe_codec.SortedMap<[f32; 3]>
+    reorder_upstream: Vec<Proposal>
+    reorder_downstream: Vec<DecodedLockstepDelta>
+}
+
+pub fn PeerReplica.attach(
+    id: str,
+    seat: u32,
+    generation: u32,
+    move interest: Interest,
+    impairment: Impairment,
+    cfg: RoomConfig,
+    auth: Authority,
+    with_replicas: bool,
+) -> PeerReplica {
+    let conf = auth.world.duplicate()
+    let pred = auth.world.duplicate()
+    let tick = conf.tick
+    let dig = conf.digest()
+    let cur_p = pe_codec.SortedMap.new<ActorPose>()
+    let sent = pe_codec.SortedMap.new<ActorPose>()
+    let origin = interest.origin(conf)
+    let prev_p = pe_codec.SortedMap.new<ActorPose>()
+    let vels = pe_codec.SortedMap.new<[f32; 3]>()
+    for i in 0u64..conf.entities.len() {
+        let e = conf.entities[i]
+        if seat.to_u64() >= cfg.seats.len() || !interest.permits(cfg.seats[seat.to_u64()], e, origin) { continue }
+        let pose = ActorPose { at: e.translation, rotation: e.rotation }
+        let _ = sent.insert(e.id.clone(), pose)
+        let _ = cur_p.insert(e.id.clone(), pose)
+        let _ = prev_p.insert(e.id.clone(), pose)
+        let _ = vels.insert(e.id.clone(), e.velocity)
+    }
+    PeerReplica {
+        id: id.clone()
+        seat
+        generation
+        interest: move interest
+        link: SimulatedLinkPair.new(id, impairment, cfg.seed)
+        has_replicas: with_replicas
+        confirmed: move conf
+        predicted: move pred
+        history: Vec.new<Forecast>()
+        proposals: InputRingBuffer.new(256u64)
+        pending_faults: Vec.new<DiagnosticFault>()
+        next_seq: 1u32
+        ack: 0u32
+        last_requested: tick
+        last_arrival: tick
+        last_processed: 0u32
+        sent_tick: tick
+        previous_tick: tick
+        confirmed_tick: tick
+        confirmed_digest: move dig
+        replica_steps: 0u64
+        disconnected_until: .None
+        errors: PredictionErrors.zero()
+        projection: SeatProjectionState.new()
+        prev_poses: move prev_p
+        cur_poses: move cur_p
+        sent_poses: move sent
+        cur_velocities: move vels
+        reorder_upstream: Vec.new<Proposal>()
+        reorder_downstream: Vec.new<DecodedLockstepDelta>()
+    }
+}
+
+pub fn PeerReplica.confirmed_digest_str(p: PeerReplica) -> str {
+    if p.has_replicas { p.confirmed.digest() } else { p.confirmed_digest.clone() }
+}
+
+pub fn PeerReplica.predicted_digest_str(p: PeerReplica) -> str {
+    if p.has_replicas { p.predicted.digest() } else { p.confirmed_digest.clone() }
+}
+
+pub fn PeerReplica.submit_input(
+    mut p: PeerReplica,
+    cfg: RoomConfig,
+    world: SimWorld,
+    now_wire_tick: u32,
+    extra_delay: u32,
+    requested_tick: u32,
+    move axes: pe_codec.SortedMap<i16>,
+    move condition: Option<RangeCheck>,
+    raw_input: str = "",
+) -> u32 fails { NetworkError } {
+    if p.disconnected_until is .Some(_) { fail net_err("reconnect before sending input") }
+    let seq = p.next_seq
+    let prop = Proposal { sequence: seq, seat: p.seat, tick: requested_tick, axes: move axes, condition: move condition, raw_input: raw_input.clone() }
+    let vworld = if p.has_replicas { p.confirmed } else { world }
+    prop.validate(cfg, vworld, p.seat)?
+    if prop.tick <= p.last_requested || prop.tick <= world.tick {
+        fail net_err("send at most one input per seat per tick, in tick order")
+    }
+    let wire = encode_proposal_wire(prop)
+    NetTransport.send_packet(mut p.link.upstream, now_wire_tick, extra_delay, wire.view_of())?
+    p.last_requested = prop.tick
+    p.next_seq += 1u32
+    p.proposals.push(move prop)
+    seq
+}
+
+pub fn PeerReplica.deliver_upstream(
+    mut p: PeerReplica,
+    cfg: RoomConfig,
+    now_wire_tick: u32,
+    mut auth: Authority,
+) fails { NetworkError } {
+    // Pull all currently-arrived wire packets into the reliable-ordered reorder buffer.
+    loop {
+        let .Some(raw) = NetTransport.recv_packet(mut p.link.upstream, now_wire_tick) else { break }
+        let prop = decode_proposal_wire(raw.view_of())?
+        if prop.sequence <= p.last_processed { continue } // ignore duplicate/stale
+        let dup = for i in 0u64..p.reorder_upstream.len() {
+            if p.reorder_upstream[i].sequence == prop.sequence { break true }
+        } else { false }
+        if !dup { p.reorder_upstream.push(move prop) }
+    }
+    // Drain contiguous proposals in strict sequence order (`last_processed + 1`).
+    loop {
+        let found: Option<u64> = .None
+        for i in 0u64..p.reorder_upstream.len() {
+            if p.reorder_upstream[i].sequence == p.last_processed + 1u32 {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { break }
+        let last = p.reorder_upstream.len() - 1u64
+        if idx != last { p.reorder_upstream.swap(idx, last) }
+        let prop = p.reorder_upstream.pop() catch { std.NotFound { .. } => break }
+        p.last_arrival = auth.propose(cfg, p.seat, p.id, move prop, p.last_arrival)?
+        p.last_processed += 1u32
+    }
+}
+
+/// Client-side prediction up to `min(target, confirmed.tick + cfg.max_prediction)`.
+fn PeerReplica.predict_game<G: RoomGame>(mut p: PeerReplica, cfg: RoomConfig, target: u32, replay: bool, mut game: G) fails { NetworkError } {
+    if !p.has_replicas { return }
+    let limit = u32_min(target, p.confirmed.tick + cfg.max_prediction)
+    while p.predicted.tick < limit && !p.predicted.ended {
+        let next_tick = p.predicted.tick + 1u32
+        let predicted_frames = Vec.new<SeatAxisFrame>()
+        // Apply any queued local unacknowledged proposal targeting this tick.
+        for i in 0u64..p.proposals.len() {
+            let prop = p.proposals.at(i)
+            if prop.tick == next_tick {
+                let dup_axes = prop.duplicate().axes
+                let sf = SeatAxisFrame.for_seat(prop.seat, move dup_axes, prop.raw_input)
+                p.predicted.set_seat_input(sf.duplicate())
+                predicted_frames.push(move sf)
+            }
+        }
+        if game.play(mut p.predicted, cfg, predicted_frames.view_of(), "predicted/${p.id}") is .Err(why) {
+            fail net_err(why)
+        }
+        p.replica_steps += 1u64
+        if replay { p.errors.replayed_ticks += 1u32 }
+        let owned_pos: Option<[f32; 3]> = if p.seat.to_u64() < cfg.seats.len() && !cfg.seats[p.seat.to_u64()].entities.is_empty() {
+            match p.predicted.pose_of(cfg.seats[p.seat.to_u64()].entities[0u64]) {
+                .Some(ap) => .Some(ap.at)
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        p.history.push(Forecast { tick: next_tick, digest: p.predicted.digest(), owned_pos })
+    }
+    if target > limit && !replay {
+        p.errors.degraded_ticks += 1u32
+    }
+}
+
+pub fn PeerReplica.send_delta(
+    mut p: PeerReplica,
+    cfg: RoomConfig,
+    auth: Authority,
+    now_wire_tick: u32,
+) fails { NetworkError } {
+    let to = auth.world.tick
+    if to == p.sent_tick || !p.link.downstream.available() { return }
+    let ack: u32 = match auth.processed.get_view(p.id) { .Some(v) => v, .None => p.ack }
+    if cfg.mode == .Projected {
+        if ack > p.ack { p.ack = ack }
+        p.proposals.prune_acked(p.ack)
+        p.previous_tick = p.sent_tick
+        p.sent_tick = to
+        p.confirmed_tick = to
+        p.confirmed_digest = auth.world.digest()
+        return
+    }
+    let slice = Vec.new<AuthCommit>()
+    let lo = if p.sent_tick > auth.commits_base_tick { (p.sent_tick - auth.commits_base_tick).to_u64() } else { 0u64 }
+    for i in lo..auth.commits.len() {
+        let c = auth.commits[i]
+        if c.tick > p.sent_tick && c.tick <= to {
+            slice.push(c.duplicate())
+        }
+    }
+    let wire = encode_lockstep_delta_wire(p.sent_tick, to, ack, slice.view_of())
+    let sent = pose_update(mut wire, p, cfg, auth.world)
+    NetTransport.send_packet(mut p.link.downstream, now_wire_tick, 0u32, wire.view_of())?
+    p.sent_poses = move sent
+    p.sent_tick = to
+}
+
+/// Receives authoritative server deltas, verifies commit digests, repairs faults,
+/// and performs deterministic rollback + re-simulation on prediction misses!
+fn PeerReplica.receive_game_deltas<G: RoomGame>(
+    mut p: PeerReplica,
+    mut game: G,
+    cfg: RoomConfig,
+    auth: Authority,
+    now_wire_tick: u32,
+    mut trace: Trace,
+) fails { NetworkError } {
+    // Pull all currently-arrived downstream packets into the reliable-ordered reorder buffer.
+    loop {
+        let .Some(raw) = NetTransport.recv_packet(mut p.link.downstream, now_wire_tick) else { break }
+        let delta = decode_lockstep_delta_wire(raw.view_of())?
+        if delta.to <= p.confirmed_tick { continue } // ignore duplicate/stale
+        let dup = for i in 0u64..p.reorder_downstream.len() {
+            if p.reorder_downstream[i].from == delta.from && p.reorder_downstream[i].to == delta.to {
+                break true
+            }
+        } else { false }
+        if !dup { p.reorder_downstream.push(move delta) }
+    }
+    // Drain contiguous server deltas in strict `delta.from == p.confirmed_tick` order.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0u64..p.reorder_downstream.len() {
+            if p.reorder_downstream[i].from == p.confirmed_tick {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { break }
+        let last = p.reorder_downstream.len() - 1u64
+        if idx != last { p.reorder_downstream.swap(idx, last) }
+        let delta = p.reorder_downstream.pop() catch { std.NotFound { .. } => break }
+        if delta.to <= p.confirmed_tick { continue }
+
+        let first_error: Option<u32> = .None
+        if p.has_replicas {
+            for ci in 0u64..delta.commits.len() {
+                let commit = delta.commits[ci]
+                for fi in 0u64..commit.seat_frames.len() {
+                    p.confirmed.set_seat_input(commit.seat_frames[fi].duplicate())
+                }
+                if game.play(mut p.confirmed, cfg, commit.seat_frames.view_of(), "confirmed/${p.id}") is .Err(why) {
+                    fail net_err(why)
+                }
+                p.replica_steps += 1u64
+
+                // Apply any diagnostic injected fault for this tick.
+                let kept_faults = Vec.new<DiagnosticFault>()
+                for flti in 0u64..p.pending_faults.len() {
+                    let f = p.pending_faults[flti]
+                    if f.tick == commit.tick {
+                        if p.confirmed.find_entity(f.entity) is .Some(ei) {
+                            p.confirmed.game_digest = ""
+                            p.confirmed.entities[ei].translation[f.axis] =
+                                p.confirmed.entities[ei].translation[f.axis] + f.amount
+                        }
+                    } else if f.tick > commit.tick {
+                        kept_faults.push(DiagnosticFault {
+                            tick: f.tick, entity: f.entity.clone(), axis: f.axis, amount: f.amount
+                        })
+                    }
+                }
+                p.pending_faults = move kept_faults
+
+                // Divergence detection & authoritative repair!
+                if p.confirmed.digest() != commit.digest {
+                    trace.mismatches += 1u64
+                    trace.note(commit.tick, "divergence", p.id, "repairing committed mismatch")
+                    let repaired = auth.rewind_to(cfg, commit.tick) catch {
+                        NetworkError { .. } => auth.world.duplicate()
+                    }
+                    p.confirmed = move repaired
+                    p.errors.repairs += 1u32
+                    trace.note(commit.tick, "repair", p.id, "restored authoritative baseline")
+                }
+
+                // Compare predicted forecast against authoritative commit.
+                if !p.history.is_empty() && p.history[0u64].tick == commit.tick {
+                    let f_dig = p.history[0u64].digest.clone()
+                    let f_pos = p.history[0u64].owned_pos
+                    let hi: u64 = 0u64
+                    while hi + 1u64 < p.history.len() {
+                        p.history.swap(hi, hi + 1u64)
+                        hi += 1u64
+                    }
+                    p.history.truncate(p.history.len() - 1u64)
+
+                    let err_m: f32 = 0.0f32
+                    if f_pos is .Some(pred_p) && p.seat.to_u64() < cfg.seats.len() && !cfg.seats[p.seat.to_u64()].entities.is_empty() {
+                        if p.confirmed.pose_of(cfg.seats[p.seat.to_u64()].entities[0u64]) is .Some(conf_p) {
+                            err_m = vec3_distance(conf_p.at, pred_p)
+                        }
+                    }
+                    let ok = f_dig == commit.digest
+                    p.errors.samples += 1u32
+                    p.errors.last_error_meters = err_m
+                    p.errors.max_error_meters = pe_math.f32_max(p.errors.max_error_meters, err_m)
+                    if !ok {
+                        p.errors.misses += 1u32
+                        if first_error is .None { first_error = .Some(commit.tick) }
+                    }
+                }
+            }
+            p.confirmed_tick = p.confirmed.tick
+            p.confirmed_digest = p.confirmed.digest()
+
+        } else {
+            p.confirmed_tick = delta.to
+            if !delta.commits.is_empty() {
+                p.confirmed_digest = delta.commits[delta.commits.len() - 1u64].digest.clone()
+            } else {
+                p.confirmed_digest = auth.world.digest()
+            }
+        }
+
+        if !delta.poses.is_empty() { p.receive_poses(delta.poses.view_of())? }
+
+        if delta.ack > p.ack { p.ack = delta.ack }
+        p.proposals.prune_acked(p.ack)
+        p.previous_tick = delta.from
+
+        // Server reconciliation: rollback predicted world to confirmed + replay unacked inputs!
+        if p.has_replicas {
+            let old_head = p.predicted.tick
+            if first_error is .Some(_) || old_head < delta.to {
+                p.predicted = p.confirmed.duplicate()
+                p.history.clear()
+                if first_error is .Some(at) {
+                    p.errors.corrections += 1u32
+                    p.errors.last_correction = .Some(at)
+                    let rw = if old_head >= at { old_head - at + 1u32 } else { 1u32 }
+                    p.errors.rewound_ticks += rw
+                    trace.note(at, "rollback", p.id, "reconciled to tick ${delta.to}")
+                }
+                p.predict_game(cfg, old_head, true, mut game)?
+            }
+        }
+    }
+}
+
+/// Deterministic snapshot interpolation (`alpha in [0, 1]`) and bounded extrapolation (`alpha > 1`).
+@deterministic
+pub fn PeerReplica.sample_pose(p: PeerReplica, entity_id: str, alpha: f32, max_extrap_sec: f32) -> Option<ActorPose> {
+    let .Some(cur_v) = p.cur_poses.get_view(entity_id) else { return .None }
+    let cur: ActorPose = cur_v.to_owned()
+    if alpha <= 1.0f32 {
+        let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+        let prev: ActorPose = match p.prev_poses.get_view(entity_id) { .Some(pv) => pv.to_owned(), .None => cur }
+        return .Some(prev.blend(cur, t))
+    }
+    let dt_extra = pe_math.f32_min((alpha - 1.0f32) * SIM_DT, pe_math.f32_max(max_extrap_sec, 0.0f32))
+    let vel: [f32; 3] = match p.cur_velocities.get_view(entity_id) { .Some(vv) => vv.to_owned(), .None => [0.0f32, 0.0f32, 0.0f32] }
+    .Some(ActorPose {
+        at: [
+            cur.at[0u64] + vel[0u64] * dt_extra,
+            cur.at[1u64] + vel[1u64] * dt_extra,
+            cur.at[2u64] + vel[2u64] * dt_extra,
+        ]
+        rotation: cur.rotation
+    })
+}

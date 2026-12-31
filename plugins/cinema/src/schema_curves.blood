@@ -1,0 +1,478 @@
+/// Constants, component declarations, curves, keys and tracks of the film schema.
+namespace pe_cinema
+
+pub const CINEMA_HZ: u32 = 60u32
+pub const AUDIO_RATE: u64 = 48000u64
+pub const AUDIO_TICK_SAMPLES: u32 = 800u32
+pub const MAX_PLAY_TICKS: u32 = 2_160_000u32
+pub const MAX_DAMPING_FRAMES: u32 = 24u32
+pub const MAX_PARAMS: u64 = 64u64
+pub const MAX_FIXTURES_REALTIME: u64 = 16u64
+pub const MAX_CUES_REALTIME: u64 = 32u64
+pub const CHECKPOINT_STEP: u32 = 120u32
+pub const CHECKPOINT_LIMIT: u64 = 2_147_483_648u64          // 2 GiB
+pub const CHECKPOINT_SHARE: u64 = 1_610_612_736u64          // 1.5 GiB
+pub const MAX_MOVING_SAMPLES: u64 = 44_739_242u64           // (1 << 30) / 24 bytes
+pub const LEAD_TICKS: u32 = 480u32
+pub const STRETCH_TICKS: u32 = 1800u32
+pub const FILM_KNEE: f32 = 0.48f32
+pub const NEUTRAL_KNEE: f32 = 0.72f32
+pub const MAX_HEADROOM: f32 = 64.0f32
+
+pub const COMP_CAMERA_RIG: str = "cinema.CameraRig"
+pub const COMP_CLIP_PLANES: str = "cinema.ClipPlanes"
+pub const COMP_STABILIZATION: str = "cinema.Stabilization"
+pub const COMP_GRADE: str = "cinema.Grade"
+pub const COMP_LIGHT_FIXTURE: str = "cinema.LightFixture"
+
+pub fn known_bus(name: str) -> bool {
+    name == "master" || name == "music" || name == "sfx" || name == "ambience" || name == "voice" || name == "ui"
+}
+
+pub fn known_sub_bus(name: str) -> bool {
+    name == "music" || name == "sfx" || name == "ambience" || name == "voice" || name == "ui"
+}
+
+pub fn all_buses() -> [str; 6] {
+    ["master", "music", "sfx", "ambience", "voice", "ui"]
+}
+
+pub fn known_socket(name: str) -> bool {
+    name == "root" || name == "center" || name == "top"
+}
+
+@deterministic
+pub fn default_crop() -> [f64; 4] { [0.0, 0.0, 1.0, 1.0] }
+
+@deterministic
+pub fn default_safe() -> [f64; 4] { [0.05, 0.05, 0.95, 0.95] }
+
+@deterministic
+pub fn valid_rect(r: [f64; 4]) -> bool {
+    let l = r[0u64]
+    let t = r[1u64]
+    let ri = r[2u64]
+    let b = r[3u64]
+    std.f64.is_finite(l) && std.f64.is_finite(t) && std.f64.is_finite(ri) && std.f64.is_finite(b)
+        && l >= 0.0 && t >= 0.0 && ri <= 1.0 && b <= 1.0 && l < ri && t < b
+}
+
+@deterministic
+pub fn crop_midpoint(r: [f64; 4]) -> pe_math.DVec2 {
+    let l = r[0u64]
+    let t = r[1u64]
+    let ri = r[2u64]
+    let b = r[3u64]
+    pe_math.DVec2 { x: (0.5 - l) / (ri - l), y: (0.5 - t) / (b - t) }
+}
+
+// ============================================================================
+// Venom v3 `@world_coord`, `@state`, and `@component` Compiler-Checked Derives
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for streamed cinema frames.
+/// `@derive(std.WorldCoord)` synthesizes `std.WorldCoord.shift_frame(mut anchor, delta)`
+/// shifting every `std.WorldPos` field so no camera keyframe, rig, target, light,
+/// or dolly rail coordinate can be missed on floating-origin rebase.
+/// `@derive(std.State)` synthesizes canonical binary `snapshot`/`restore`/`state_hash`.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct CinemaWorldAnchor {
+    pub frame: std.WorldPos
+    pub camera_eye: std.WorldPos
+    pub camera_target: std.WorldPos
+    pub keyframe_eyes: Vec<std.WorldPos>
+    pub keyframe_targets: Vec<std.WorldPos>
+    pub light_positions: Vec<std.WorldPos>
+    pub light_targets: Vec<std.WorldPos>
+    pub rail_waypoints: Vec<std.WorldPos>
+}
+
+pub fn CinemaWorldAnchor.zero() -> CinemaWorldAnchor {
+    CinemaWorldAnchor {
+        frame: std.WorldPos.zero()
+        camera_eye: std.WorldPos.zero()
+        camera_target: std.WorldPos.zero()
+        keyframe_eyes: Vec.new<std.WorldPos>()
+        keyframe_targets: Vec.new<std.WorldPos>()
+        light_positions: Vec.new<std.WorldPos>()
+        light_targets: Vec.new<std.WorldPos>()
+        rail_waypoints: Vec.new<std.WorldPos>()
+    }
+}
+
+pub fn CinemaWorldAnchor.clone_anchor(a: CinemaWorldAnchor) -> CinemaWorldAnchor {
+    let ke = Vec.with_capacity<std.WorldPos>(a.keyframe_eyes.len())
+    for i in 0u64..a.keyframe_eyes.len() { ke.push(a.keyframe_eyes[i]) }
+    let kt = Vec.with_capacity<std.WorldPos>(a.keyframe_targets.len())
+    for i in 0u64..a.keyframe_targets.len() { kt.push(a.keyframe_targets[i]) }
+    let lp = Vec.with_capacity<std.WorldPos>(a.light_positions.len())
+    for i in 0u64..a.light_positions.len() { lp.push(a.light_positions[i]) }
+    let lt = Vec.with_capacity<std.WorldPos>(a.light_targets.len())
+    for i in 0u64..a.light_targets.len() { lt.push(a.light_targets[i]) }
+    let rw = Vec.with_capacity<std.WorldPos>(a.rail_waypoints.len())
+    for i in 0u64..a.rail_waypoints.len() { rw.push(a.rail_waypoints[i]) }
+    CinemaWorldAnchor {
+        frame: a.frame
+        camera_eye: a.camera_eye
+        camera_target: a.camera_target
+        keyframe_eyes: move ke
+        keyframe_targets: move kt
+        light_positions: move lp
+        light_targets: move lt
+        rail_waypoints: move rw
+    }
+}
+
+/// Compiler-checked `@component` & `@world_coord` descriptor for `cinema.CameraRig`.
+@derive(Eq, Show, std.Component, std.WorldCoord)
+pub struct CinemaCameraRigMeta {
+    pub eye: std.WorldPos
+    pub target: std.WorldPos
+    pub focal_mm: f32
+    pub sensor_mm: f32
+    pub aperture: f32
+    pub focus_meters: f32
+    pub shutter_deg: f32
+    pub roll_rad: f32
+}
+
+/// Compiler-checked `@component` descriptor for `cinema.ClipPlanes`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct CinemaClipPlanesMeta {
+    pub near_meters: f32
+    pub far_meters: f32
+    pub enabled: bool
+}
+
+/// Compiler-checked `@component` descriptor for `cinema.Stabilization`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct CinemaStabilizationMeta {
+    pub version: u32
+    pub transport_mode: bool
+    pub up_x: f32
+    pub up_y: f32
+    pub up_z: f32
+}
+
+/// Compiler-checked `@component` descriptor for `cinema.Grade`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct CinemaGradeMeta {
+    pub curve_code: u32
+    pub stops: f32
+    pub contrast: f32
+    pub saturation: f32
+    pub gamma: f32
+    pub vignette: f32
+    pub bloom: f32
+    pub bloom_threshold: f32
+    pub sharpen: f32
+    pub grain: f32
+}
+
+/// Compiler-checked `@component` & `@world_coord` descriptor for `cinema.LightFixture`.
+@derive(Eq, Show, std.Component, std.WorldCoord)
+pub struct CinemaLightMeta {
+    pub position: std.WorldPos
+    pub target: std.WorldPos
+    pub lumens: f32
+    pub radius: f32
+    pub scattering: f32
+    pub inner_deg: f32
+    pub outer_deg: f32
+    pub camera_relative: bool
+}
+
+// ============================================================================
+// Curves, Keyframes, Layers & Tracks (`timeline.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CurveMode {
+    Hold
+    Linear
+    Cubic
+}
+
+pub fn CurveMode.name(m: CurveMode) -> str {
+    match m {
+        .Hold => "hold"
+        .Linear => "linear"
+        .Cubic => "cubic"
+    }
+}
+
+pub fn CurveMode.from_str(s: str) -> CurveMode fails { CinemaError } {
+    if s == "hold" || s == "step" { return .Hold }
+    if s == "linear" { return .Linear }
+    if s == "cubic" { return .Cubic }
+    fail cin_err("unknown interpolation mode ${s}")
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackNumber {
+    Scalar { v: f64 }
+    Pair { v: [f64; 2] }
+    Vector { v: [f64; 3] }
+    Rotation { v: [f64; 4] }
+}
+
+@deterministic
+@inline
+pub fn TrackNumber.dim(n: TrackNumber) -> u8 {
+    match n {
+        .Scalar { .. } => 1u8
+        .Pair { .. } => 2u8
+        .Vector { .. } => 3u8
+        .Rotation { .. } => 4u8
+    }
+}
+
+@deterministic
+@inline
+pub fn TrackNumber.unpack(n: TrackNumber) -> DVec4 {
+    match n {
+        .Scalar { v } => DVec4.splat(v)
+        .Pair { v } => DVec4 { x: v[0u64], y: v[1u64], z: 0.0, w: 0.0 }
+        .Vector { v } => DVec4 { x: v[0u64], y: v[1u64], z: v[2u64], w: 0.0 }
+        .Rotation { v } => DVec4.from_array(v)
+    }
+}
+
+pub fn TrackNumber.to_json(n: TrackNumber) -> std.json.Value {
+    match n {
+        .Scalar { v } => jf64(v)
+        .Pair { v } => jvec2_f64(v)
+        .Vector { v } => jvec3_f64(v)
+        .Rotation { v } => jvec4_f64(v)
+    }
+}
+
+pub fn TrackNumber.from_json(val: std.json.Value) -> TrackNumber fails { CinemaError } {
+    match val {
+        .Number { .. } => {
+            let .Some(x) = val.as_f64() else { fail cin_err("invalid numeric track value") }
+            TrackNumber.Scalar { v: x }
+        }
+        .List { items } => {
+            let n = items.len()
+            if n == 2u64 {
+                let a = items[0u64].as_f64().unwrap_or(std.f64.NAN)
+                let b = items[1u64].as_f64().unwrap_or(std.f64.NAN)
+                return TrackNumber.Pair { v: [a, b] }
+            }
+            if n == 3u64 {
+                let a = items[0u64].as_f64().unwrap_or(std.f64.NAN)
+                let b = items[1u64].as_f64().unwrap_or(std.f64.NAN)
+                let c = items[2u64].as_f64().unwrap_or(std.f64.NAN)
+                return TrackNumber.Vector { v: [a, b, c] }
+            }
+            if n == 4u64 {
+                let a = items[0u64].as_f64().unwrap_or(std.f64.NAN)
+                let b = items[1u64].as_f64().unwrap_or(std.f64.NAN)
+                let c = items[2u64].as_f64().unwrap_or(std.f64.NAN)
+                let d = items[3u64].as_f64().unwrap_or(std.f64.NAN)
+                return TrackNumber.Rotation { v: [a, b, c, d] }
+            }
+            fail cin_err("track vector must have 2, 3, or 4 components")
+        }
+        _ => fail cin_err("expected number or numeric array for track value")
+    }
+}
+
+@derive(Eq, Show)
+pub struct Key {
+    pub frame: u32
+    pub value: TrackNumber
+    pub interpolation: Option<CurveMode>
+    pub in_tangent: Option<TrackNumber>
+    pub out_tangent: Option<TrackNumber>
+}
+
+pub fn Key.simple(frame: u32, value: TrackNumber) -> Key {
+    Key { frame, value, interpolation: .None, in_tangent: .None, out_tangent: .None }
+}
+
+pub fn Key.clone_key(k: Key) -> Key {
+    Key { frame: k.frame, value: k.value, interpolation: k.interpolation, in_tangent: k.in_tangent, out_tangent: k.out_tangent }
+}
+
+pub fn Key.to_json(k: Key) -> std.json.Value {
+    let o = JObj.new()
+    o.put("frame", ju32(k.frame))
+    o.put("value", k.value.to_json())
+    if k.interpolation is .Some(m) { o.put("interpolation", jstr(m.name())) }
+    if k.in_tangent is .Some(t) { o.put("inTangent", t.to_json()) }
+    if k.out_tangent is .Some(t) { o.put("outTangent", t.to_json()) }
+    o.build()
+}
+
+pub fn Key.from_json(v: std.json.Value) -> Key fails { CinemaError } {
+    check_unknown_fields(v, ["frame", "value", "interpolation", "inTangent", "outTangent"], "key")?
+    let frame = jread_u32(v, "frame", 0u32, "key")?
+    if !jhas(v, "frame") { fail cin_err("key missing frame") }
+    let .Some(val_j) = jget(v, "value") else { fail cin_err("key missing value") }
+    let value = TrackNumber.from_json(val_j)?
+    let interpolation: Option<CurveMode> = match jread_opt_str(v, "interpolation", "key")? {
+        .Some(s) => .Some(CurveMode.from_str(s)?)
+        .None => .None
+    }
+    let in_tangent: Option<TrackNumber> = match jget(v, "inTangent") {
+        .Some(.Null) | .None => .None
+        .Some(tv) => .Some(TrackNumber.from_json(tv)?)
+    }
+    let out_tangent: Option<TrackNumber> = match jget(v, "outTangent") {
+        .Some(.Null) | .None => .None
+        .Some(tv) => .Some(TrackNumber.from_json(tv)?)
+    }
+    Key { frame, value, interpolation, in_tangent, out_tangent }
+}
+
+@derive(Eq, Show)
+pub struct AdditiveLayer {
+    pub weight: f64
+    pub interpolation: CurveMode
+    pub keys: Vec<Key>
+}
+
+pub fn AdditiveLayer.clone_layer(l: AdditiveLayer) -> AdditiveLayer {
+    let ks = Vec.with_capacity<Key>(l.keys.len())
+    for i in 0u64..l.keys.len() { ks.push(l.keys[i].clone_key()) }
+    AdditiveLayer { weight: l.weight, interpolation: l.interpolation, keys: move ks }
+}
+
+pub fn AdditiveLayer.from_json(v: std.json.Value) -> AdditiveLayer fails { CinemaError } {
+    check_unknown_fields(v, ["weight", "interpolation", "keys"], "additiveLayer")?
+    if !jhas(v, "weight") { fail cin_err("additive layer missing weight") }
+    let weight = jread_f64(v, "weight", 0.0, "additiveLayer")?
+    let interpolation: CurveMode = match jread_opt_str(v, "interpolation", "additiveLayer")? {
+        .Some(s) => CurveMode.from_str(s)?
+        .None => .Linear
+    }
+    let .Some(kj) = jget(v, "keys") else { fail cin_err("additive layer missing keys") }
+    let keys = Vec.new<Key>()
+    match kj {
+        .List { items } => {
+            for i in 0u64..items.len() { keys.push(Key.from_json(items[i])?) }
+        }
+        _ => fail cin_err("additive layer keys must be an array")
+    }
+    AdditiveLayer { weight, interpolation, keys: move keys }
+}
+
+@derive(Eq, Show)
+pub struct Curve {
+    pub interpolation: CurveMode
+    pub keys: Vec<Key>
+    pub additive: Vec<AdditiveLayer>
+}
+
+pub fn Curve.clone_curve(c: Curve) -> Curve {
+    let ks = Vec.with_capacity<Key>(c.keys.len())
+    for i in 0u64..c.keys.len() { ks.push(c.keys[i].clone_key()) }
+    let ads = Vec.with_capacity<AdditiveLayer>(c.additive.len())
+    for i in 0u64..c.additive.len() { ads.push(c.additive[i].clone_layer()) }
+    Curve { interpolation: c.interpolation, keys: move ks, additive: move ads }
+}
+
+pub fn Curve.to_json(c: Curve) -> std.json.Value {
+    let o = JObj.new()
+    o.put("interpolation", jstr(c.interpolation.name()))
+    let ks = Vec.with_capacity<std.json.Value>(c.keys.len())
+    for i in 0u64..c.keys.len() { ks.push(c.keys[i].to_json()) }
+    o.put("keys", jlist(move ks))
+    if !c.additive.is_empty() {
+        let ads = Vec.with_capacity<std.json.Value>(c.additive.len())
+        for i in 0u64..c.additive.len() {
+            let lo = JObj.new()
+            lo.put("weight", jf64(c.additive[i].weight))
+            lo.put("interpolation", jstr(c.additive[i].interpolation.name()))
+            let lks = Vec.with_capacity<std.json.Value>(c.additive[i].keys.len())
+            for j in 0u64..c.additive[i].keys.len() { lks.push(c.additive[i].keys[j].to_json()) }
+            lo.put("keys", jlist(move lks))
+            ads.push(lo.build())
+        }
+        o.put("additive", jlist(move ads))
+    }
+    o.build()
+}
+
+pub fn Curve.from_json(v: std.json.Value) -> Curve fails { CinemaError } {
+    check_unknown_fields(v, ["interpolation", "keys", "additive"], "curve")?
+    let interpolation: CurveMode = match jread_opt_str(v, "interpolation", "curve")? {
+        .Some(s) => CurveMode.from_str(s)?
+        .None => .Linear
+    }
+    let .Some(kj) = jget(v, "keys") else { fail cin_err("curve missing keys") }
+    let keys = Vec.new<Key>()
+    match kj {
+        .List { items } => {
+            for i in 0u64..items.len() { keys.push(Key.from_json(items[i])?) }
+        }
+        _ => fail cin_err("curve keys must be an array")
+    }
+    let additive = Vec.new<AdditiveLayer>()
+    if jget(v, "additive") is .Some(aj) {
+        match aj {
+            .Null => {}
+            .List { items } => {
+                for i in 0u64..items.len() { additive.push(AdditiveLayer.from_json(items[i])?) }
+            }
+            _ => fail cin_err("curve additive must be an array")
+        }
+    }
+    Curve { interpolation, keys: move keys, additive: move additive }
+}
+
+@derive(Eq, Show)
+pub enum Track {
+    Constant { value: TrackNumber }
+    Animated { curve: Curve }
+}
+
+pub fn Track.clone_track(t: Track) -> Track {
+    match t {
+        .Constant { value } => Track.Constant { value }
+        .Animated { curve } => Track.Animated { curve: curve.clone_curve() }
+    }
+}
+
+pub fn Track.to_json(t: Track) -> std.json.Value {
+    match t {
+        .Constant { value } => value.to_json()
+        .Animated { curve } => curve.to_json()
+    }
+}
+
+pub fn Track.from_json(v: std.json.Value) -> Track fails { CinemaError } {
+    match v {
+        .Object { .. } => Track.Animated { curve: Curve.from_json(v)? }
+        _ => Track.Constant { value: TrackNumber.from_json(v)? }
+    }
+}
+
+/// Shift all 3D world-space keyframe values in a track by `delta` metres (floating-origin rebase).
+/// Tangents are derivatives and remain invariant under translation.
+@deterministic
+pub fn Track.shift_world_in_place(mut t: Track, delta: pe_math.DVec3) {
+    let cur = std.mem.replace(mut t, Track.Constant { value: TrackNumber.Scalar { v: 0.0 } })
+    match move cur {
+        .Constant { value } => {
+            let shifted = match value {
+                .Vector { v } => TrackNumber.Vector { v: [v[0u64] + delta.x, v[1u64] + delta.y, v[2u64] + delta.z] }
+                other => other
+            }
+            t = Track.Constant { value: shifted }
+        }
+        .Animated { curve } => {
+            for i in 0u64..curve.keys.len() {
+                match curve.keys[i].value {
+                    .Vector { v } => {
+                        curve.keys[i].value = TrackNumber.Vector { v: [v[0u64] + delta.x, v[1u64] + delta.y, v[2u64] + delta.z] }
+                    }
+                    _ => {}
+                }
+            }
+            t = Track.Animated { curve: move curve }
+        }
+    }
+}

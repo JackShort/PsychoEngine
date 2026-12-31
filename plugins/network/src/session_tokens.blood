@@ -1,0 +1,614 @@
+/// Mints signed session tokens and reads their JSON strictly.
+namespace pe_network
+
+// ============================================================================
+// 5. Pure-Venom RFC 2104 Raw HMAC-SHA256 & Strict HS256 JWT Session Tokens
+// ============================================================================
+
+/// Standard RFC 2104 HMAC-SHA256 returning the raw 32-byte authentication tag.
+@deterministic
+pub fn hmac_sha256_raw(key: [u8], message: [u8]) -> [u8; 32] {
+    let k: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let kh = pe_codec.sha256_bytes(key)
+        for i in 0u64..32u64 { k[i] = kh[i] }
+    } else {
+        for i in 0u64..key.len() { k[i] = key[i] }
+    }
+    let ipad: [u8; 64] = [0x36u8; 64]
+    let opad: [u8; 64] = [0x5Cu8; 64]
+    for i in 0u64..64u64 {
+        ipad[i] = ipad[i] ^ k[i]
+        opad[i] = opad[i] ^ k[i]
+    }
+    let inner = pe_codec.Sha256Hasher.new()
+    inner.update(ipad)
+    inner.update(message)
+    let ih = inner.finish_bytes()
+
+    let outer = pe_codec.Sha256Hasher.new()
+    outer.update(opad)
+    outer.update(ih)
+    outer.finish_bytes()
+}
+
+/// Verified claims payload of an HS256 signed online session JWT.
+@derive(Eq, Show)
+pub struct SessionClaims {
+    pub sub: str
+    pub platform: PlatformKind
+    pub external_id: str
+    pub iss: str
+    pub aud: str
+    pub iat_ms: u64
+    pub nbf_ms: u64
+    pub exp_ms: u64
+    pub jti: str
+    pub scopes: u32
+    pub session_gen: u32
+}
+
+@deterministic
+pub fn SessionClaims.duplicate(c: SessionClaims) -> SessionClaims {
+    SessionClaims {
+        sub: c.sub.clone()
+        platform: c.platform
+        external_id: c.external_id.clone()
+        iss: c.iss.clone()
+        aud: c.aud.clone()
+        iat_ms: c.iat_ms
+        nbf_ms: c.nbf_ms
+        exp_ms: c.exp_ms
+        jti: c.jti.clone()
+        scopes: c.scopes
+        session_gen: c.session_gen
+    }
+}
+
+@deterministic
+pub fn SessionClaims.has_scopes(c: SessionClaims, required: u32) -> bool {
+    scopes_allow(c.scopes, required)
+}
+
+@deterministic
+pub fn SessionClaims.require_scopes(c: SessionClaims, required: u32) fails { NetworkError } {
+    if !scopes_allow(c.scopes, required) {
+        fail net_fault("forbidden_scope", "session token lacks required RBAC permission scope")
+    }
+}
+
+@deterministic
+priv fn validate_claim_str(s: str, max_len: u64, field: str) fails { NetworkError } {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > max_len {
+        fail net_fault("invalid_claims", "JWT claim '${field}' has invalid length")
+    }
+    for i in 0u64..b.len() {
+        if b[i] < 32u8 || b[i] == 127u8 {
+            fail net_fault("invalid_claims", "JWT claim '${field}' contains control byte")
+        }
+    }
+}
+
+@deterministic
+priv fn validate_hmac_secret(secret: str) fails { NetworkError } {
+    let b: [u8] = secret
+    if b.len() < ONLINE_MIN_HMAC_SECRET_BYTES || b.len() > ONLINE_MAX_HMAC_SECRET_BYTES {
+        fail net_fault("invalid_secret", "HMAC signing secret must be 8..512 bytes")
+    }
+}
+
+@deterministic
+priv fn online_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@deterministic
+priv fn online_parse_u64_strict(raw: str) -> u64 fails { NetworkError } {
+    let b: [u8] = raw
+    if b.is_empty() || b.len() > 20u64 {
+        fail net_fault("invalid_number", "expected unsigned 64-bit integer")
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 {
+            fail net_fault("invalid_number", "non-digit in unsigned integer")
+        }
+        let d = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 {
+            fail net_fault("invalid_number", "unsigned 64-bit integer overflow")
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+@deterministic
+priv fn online_push_u64_dec(mut out: Vec<u8>, v_in: u64) {
+    if v_in == 0u64 {
+        out.push(48u8)
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v = v_in
+    while v > 0u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push(digits[n])
+    }
+}
+
+/// Mints a deterministic RFC 7519 HS256 JWT signed with `secret` and optional `kid`.
+@deterministic
+pub fn mint_session_jwt(claims: SessionClaims, secret: str, kid: Option<str>) -> str fails { NetworkError } {
+    validate_hmac_secret(secret)?
+    validate_claim_str(claims.sub, ONLINE_MAX_PUID_BYTES, "sub")?
+    validate_claim_str(claims.iss, ONLINE_MAX_CLAIM_STR_BYTES, "iss")?
+    validate_claim_str(claims.aud, ONLINE_MAX_CLAIM_STR_BYTES, "aud")?
+    validate_claim_str(claims.jti, ONLINE_MAX_NONCE_BYTES, "jti")?
+    let acc = AccountId { platform: claims.platform, external_id: claims.external_id.clone() }
+    acc.validate()?
+    if claims.exp_ms <= claims.iat_ms {
+        fail net_fault("invalid_claims", "JWT exp_ms must exceed iat_ms")
+    }
+    if claims.nbf_ms > claims.exp_ms {
+        fail net_fault("invalid_claims", "JWT nbf_ms cannot exceed exp_ms")
+    }
+    if (claims.scopes & (SCOPE_ALL_VALID_MASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        fail net_fault("invalid_scope", "unknown scope bits in JWT claims")
+    }
+
+    // Build canonical header JSON
+    let hdr = Vec.with_capacity<u8>(64u64)
+    push_bytes(mut hdr, b"{\"alg\":\"HS256\",\"typ\":\"JWT\"")
+    if kid is .Some(k) {
+        validate_claim_str(k, 64u64, "kid")?
+        push_bytes(mut hdr, b",\"kid\":")
+        append_json_escaped_str(mut hdr, k)
+    }
+    hdr.push(125u8)
+
+    // Build canonical payload JSON
+    let pay = Vec.with_capacity<u8>(256u64)
+    push_bytes(mut pay, b"{\"sub\":")
+    append_json_escaped_str(mut pay, claims.sub)
+    push_bytes(mut pay, b",\"platform\":")
+    append_json_escaped_str(mut pay, claims.platform.as_str())
+    push_bytes(mut pay, b",\"ext_id\":")
+    append_json_escaped_str(mut pay, claims.external_id)
+    push_bytes(mut pay, b",\"iss\":")
+    append_json_escaped_str(mut pay, claims.iss)
+    push_bytes(mut pay, b",\"aud\":")
+    append_json_escaped_str(mut pay, claims.aud)
+    push_bytes(mut pay, b",\"iat\":")
+    online_push_u64_dec(mut pay, claims.iat_ms)
+    push_bytes(mut pay, b",\"nbf\":")
+    online_push_u64_dec(mut pay, claims.nbf_ms)
+    push_bytes(mut pay, b",\"exp\":")
+    online_push_u64_dec(mut pay, claims.exp_ms)
+    push_bytes(mut pay, b",\"jti\":")
+    append_json_escaped_str(mut pay, claims.jti)
+    push_bytes(mut pay, b",\"scope\":")
+    append_json_escaped_str(mut pay, format_scopes(claims.scopes))
+    push_bytes(mut pay, b",\"gen\":")
+    online_push_u64_dec(mut pay, claims.session_gen.to_u64())
+    pay.push(125u8)
+
+    let h_b64 = pe_codec.base64_url_encode(hdr.view_of())
+    let p_b64 = pe_codec.base64_url_encode(pay.view_of())
+    let signing_input = "${h_b64}.${p_b64}"
+    let kb: [u8] = secret
+    let mb: [u8] = signing_input
+    let mac = hmac_sha256_raw(kb, mb)
+    let s_b64 = pe_codec.base64_url_encode(mac)
+    "${signing_input}.${s_b64}"
+}
+
+/// Stateful, replay-hardened HS256 JWT validator supporting key rotation (`kid`),
+/// audience/issuer binding, expiry/nbf checks, subject revocation, and bounded nonce tracking.
+@derive(Eq)
+pub struct TokenValidator {
+    pub expected_issuer: str
+    pub expected_audience: str
+    pub clock_skew_ms: u64
+    pub keys: pe_codec.SortedMap<str>
+    pub revoked_before_ms: pe_codec.SortedMap<u64>
+    pub seen_nonces: pe_codec.SortedMap<u64>
+    pub max_nonce_cache: u64
+}
+
+@deterministic
+pub fn TokenValidator.new(issuer: str, audience: str, default_secret: str) -> TokenValidator fails { NetworkError } {
+    validate_claim_str(issuer, ONLINE_MAX_CLAIM_STR_BYTES, "iss")?
+    validate_claim_str(audience, ONLINE_MAX_CLAIM_STR_BYTES, "aud")?
+    validate_hmac_secret(default_secret)?
+    let keys = pe_codec.SortedMap.new<str>()
+    let _ = keys.insert("default", default_secret.clone())
+    TokenValidator {
+        expected_issuer: issuer.clone()
+        expected_audience: audience.clone()
+        clock_skew_ms: ONLINE_DEFAULT_CLOCK_SKEW_MS
+        keys: move keys
+        revoked_before_ms: pe_codec.SortedMap.new<u64>()
+        seen_nonces: pe_codec.SortedMap.new<u64>()
+        max_nonce_cache: ONLINE_DEFAULT_NONCE_CACHE
+    }
+}
+
+@deterministic
+pub fn TokenValidator.add_key(mut v: TokenValidator, kid: str, secret: str) fails { NetworkError } {
+    validate_claim_str(kid, 64u64, "kid")?
+    validate_hmac_secret(secret)?
+    let _ = v.keys.insert(kid.clone(), secret.clone())
+}
+
+@deterministic
+pub fn TokenValidator.remove_key(mut v: TokenValidator, kid: str) -> bool {
+    v.keys.remove(kid) is .Some(_)
+}
+
+/// Revokes all tokens for `puid` issued at or before `cutoff_ms`.
+@deterministic
+pub fn TokenValidator.revoke_subject_before(mut v: TokenValidator, puid: str, cutoff_ms: u64) {
+    let prev = match v.revoked_before_ms.get_view(puid) {
+        .Some(t) => t
+        .None => 0u64
+    }
+    let next = u64_max(prev, cutoff_ms)
+    let _ = v.revoked_before_ms.insert(puid.clone(), next)
+}
+
+/// Deterministically prunes expired nonces from the replay guard cache.
+@deterministic
+pub fn TokenValidator.prune_expired_nonces(mut v: TokenValidator, now_ms: u64) -> u64 {
+    if v.seen_nonces.is_empty() { return 0u64 }
+    let removed: u64 = 0u64
+    let fresh = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..v.seen_nonces.len() {
+        if v.seen_nonces.key_at(i) is .Some(k) && v.seen_nonces.val_at_view(i) is .Some(exp_ms) {
+            let keep_until = if exp_ms > 18446744073709551615u64 - v.clock_skew_ms {
+                18446744073709551615u64
+            } else {
+                exp_ms + v.clock_skew_ms
+            }
+            if keep_until >= now_ms {
+                let _ = fresh.insert(k.to_owned(), exp_ms)
+            } else {
+                removed += 1u64
+            }
+        }
+    }
+    v.seen_nonces = move fresh
+    removed
+}
+
+@deterministic
+priv fn jwt_hex_nibble(c: u8) -> Option<u32> {
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8).to_u32()) }
+    if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8).to_u32()) }
+    if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8).to_u32()) }
+    .None
+}
+
+@deterministic
+priv fn jwt_parse_hex4(b: [u8], pos: u64) -> u32 fails { NetworkError } {
+    if pos + 4u64 > b.len() {
+        fail net_fault("invalid_jwt", "truncated JSON unicode escape")
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let .Some(nib) = jwt_hex_nibble(b[pos + i]) else {
+            fail net_fault("invalid_jwt", "invalid hex digit in JSON unicode escape")
+        }
+        acc = (acc << 4u32) | nib
+    }
+    acc
+}
+
+@deterministic
+priv fn jwt_push_utf8_cp(mut out: Vec<u8>, cp: u32) fails { NetworkError } {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        fail net_fault("invalid_jwt", "invalid unicode scalar in JSON string")
+    }
+}
+
+@deterministic
+priv fn jwt_skip_json_ws(b: [u8], mut pos: u64) {
+    while pos < b.len() {
+        let c = b[pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+/// Decodes a single RFC 8259 JSON string starting at `b[pos] == '"'`, resolving all escapes
+/// including `\uXXXX` and UTF-16 surrogate pairs so escaped duplicate keys are caught.
+@deterministic
+priv fn jwt_decode_json_string(b: [u8], mut pos: u64) -> str fails { NetworkError } {
+    if pos >= b.len() || b[pos] != 34u8 {
+        fail net_fault("invalid_jwt", "expected JSON string")
+    }
+    pos += 1u64
+    let out = Vec.new<u8>()
+    while pos < b.len() {
+        let c = b[pos]
+        if c == 34u8 {
+            pos += 1u64
+            let s = std.text.from_utf8(out) catch {
+                _ => fail net_fault("invalid_jwt", "invalid UTF-8 in JSON string")
+            }
+            return s
+        }
+        if c < 32u8 {
+            fail net_fault("invalid_jwt", "unescaped control byte in JSON string")
+        }
+        if c == 92u8 {
+            pos += 1u64
+            if pos >= b.len() {
+                fail net_fault("invalid_jwt", "truncated JSON escape sequence")
+            }
+            let esc = b[pos]
+            pos += 1u64
+            if esc == 34u8 { out.push(34u8) }
+            else if esc == 92u8 { out.push(92u8) }
+            else if esc == 47u8 { out.push(47u8) }
+            else if esc == 98u8 { out.push(8u8) }
+            else if esc == 102u8 { out.push(12u8) }
+            else if esc == 110u8 { out.push(10u8) }
+            else if esc == 114u8 { out.push(13u8) }
+            else if esc == 116u8 { out.push(9u8) }
+            else if esc == 117u8 {
+                let u1 = jwt_parse_hex4(b, pos)?
+                pos += 4u64
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if pos + 6u64 > b.len() || b[pos] != 92u8 || b[pos + 1u64] != 117u8 {
+                        fail net_fault("invalid_jwt", "unpaired high surrogate in JSON string")
+                    }
+                    let u2 = jwt_parse_hex4(b, pos + 2u64)?
+                    if u2 < 0xDC00u32 || u2 > 0xDFFFu32 {
+                        fail net_fault("invalid_jwt", "invalid low surrogate in JSON string")
+                    }
+                    pos += 6u64
+                    let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                    jwt_push_utf8_cp(mut out, cp)?
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    fail net_fault("invalid_jwt", "unpaired low surrogate in JSON string")
+                } else {
+                    jwt_push_utf8_cp(mut out, u1)?
+                }
+            } else {
+                fail net_fault("invalid_jwt", "unknown JSON escape sequence")
+            }
+        } else {
+            out.push(c)
+            pos += 1u64
+        }
+    }
+    fail net_fault("invalid_jwt", "unterminated JSON string")
+}
+
+/// Recursively walks raw JSON text and strictly rejects ANY duplicate object keys
+/// (RFC 7515 §4 / RFC 7519 §4), even when encoded via `\uXXXX` escapes or in nested objects.
+@deterministic
+priv fn jwt_walk_json_no_dups(b: [u8], mut pos: u64, depth: u32) fails { NetworkError } {
+    if depth > 32u32 {
+        fail net_fault("invalid_jwt", "JWT JSON nesting depth exceeded")
+    }
+    jwt_skip_json_ws(b, mut pos)
+    if pos >= b.len() {
+        fail net_fault("invalid_jwt", "unexpected end of JWT JSON")
+    }
+    let c = b[pos]
+    if c == 123u8 { // '{'
+        pos += 1u64
+        jwt_skip_json_ws(b, mut pos)
+        if pos < b.len() && b[pos] == 125u8 {
+            pos += 1u64
+            return
+        }
+        let seen = pe_codec.SortedMap.new<u8>()
+        loop {
+            jwt_skip_json_ws(b, mut pos)
+            let key = jwt_decode_json_string(b, mut pos)?
+            if seen.contains(key) {
+                fail net_fault("duplicate_json_key", "duplicate JSON key '${key}' rejected (RFC 7515/7519)")
+            }
+            let _ = seen.insert(move key, 1u8)
+            jwt_skip_json_ws(b, mut pos)
+            if pos >= b.len() || b[pos] != 58u8 {
+                fail net_fault("invalid_jwt", "expected ':' after JSON object key")
+            }
+            pos += 1u64
+            jwt_walk_json_no_dups(b, mut pos, depth + 1u32)?
+            jwt_skip_json_ws(b, mut pos)
+            if pos >= b.len() {
+                fail net_fault("invalid_jwt", "unterminated JSON object")
+            }
+            if b[pos] == 44u8 {
+                pos += 1u64
+            } else if b[pos] == 125u8 {
+                pos += 1u64
+                break
+            } else {
+                fail net_fault("invalid_jwt", "malformed JSON object separator")
+            }
+        }
+    } else if c == 91u8 { // '['
+        pos += 1u64
+        jwt_skip_json_ws(b, mut pos)
+        if pos < b.len() && b[pos] == 93u8 {
+            pos += 1u64
+            return
+        }
+        loop {
+            jwt_walk_json_no_dups(b, mut pos, depth + 1u32)?
+            jwt_skip_json_ws(b, mut pos)
+            if pos >= b.len() {
+                fail net_fault("invalid_jwt", "unterminated JSON array")
+            }
+            if b[pos] == 44u8 {
+                pos += 1u64
+            } else if b[pos] == 93u8 {
+                pos += 1u64
+                break
+            } else {
+                fail net_fault("invalid_jwt", "malformed JSON array separator")
+            }
+        }
+    } else if c == 34u8 { // '"'
+        let _ = jwt_decode_json_string(b, mut pos)?
+    } else {
+        // Primitive token (number, true, false, null): validated by `std.json.Value.parse`.
+        while pos < b.len() {
+            let p = b[pos]
+            if p == 32u8 || p == 9u8 || p == 10u8 || p == 13u8 || p == 44u8 || p == 125u8 || p == 93u8 {
+                break
+            }
+            pos += 1u64
+        }
+    }
+}
+
+@deterministic
+priv fn jwt_reject_duplicate_json_keys(text: str) fails { NetworkError } {
+    let b: [u8] = text
+    let pos: u64 = 0u64
+    jwt_skip_json_ws(b, mut pos)
+    if pos >= b.len() || b[pos] != 123u8 {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    jwt_walk_json_no_dups(b, mut pos, 0u32)?
+    jwt_skip_json_ws(b, mut pos)
+    if pos != b.len() {
+        fail net_fault("invalid_jwt", "trailing data in JWT JSON segment")
+    }
+}
+
+@deterministic
+priv fn jwt_check_parsed_obj_no_dups(obj: std.json.Value) fails { NetworkError } {
+    let .Object { keys, .. } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        for j in (i + 1u64)..keys.len() {
+            if keys[i] == keys[j] {
+                fail net_fault("duplicate_json_key", "duplicate JSON key '${keys[i]}' in parsed JWT object")
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn jwt_obj_reject_key(obj: std.json.Value, forbidden: str) fails { NetworkError } {
+    let .Object { keys, .. } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        if keys[i] == forbidden {
+            fail net_fault("unsupported_crit", "JWT header extension '${forbidden}' is not supported")
+        }
+    }
+}
+
+@deterministic
+priv fn jwt_obj_req_str(obj: std.json.Value, key: str, max_len: u64) -> str fails { NetworkError } {
+    let .Object { keys, values } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            if values[i] is .Str { value } {
+                validate_claim_str(value, max_len, key)?
+                return value.clone()
+            }
+            fail net_fault("invalid_jwt", "JWT field '${key}' must be a string")
+        }
+    }
+    fail net_fault("invalid_jwt", "JWT missing required field '${key}'")
+}
+
+@deterministic
+priv fn jwt_obj_opt_str(obj: std.json.Value, key: str, max_len: u64) -> Option<str> fails { NetworkError } {
+    let .Object { keys, values } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            if values[i] is .Str { value } {
+                validate_claim_str(value, max_len, key)?
+                return .Some(value.clone())
+            }
+            fail net_fault("invalid_jwt", "JWT optional field '${key}' must be a string")
+        }
+    }
+    .None
+}
+
+@deterministic
+priv fn jwt_obj_opt_scope_str(obj: std.json.Value, key: str, max_len: u64) -> Option<str> fails { NetworkError } {
+    let .Object { keys, values } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            if values[i] is .Str { value } {
+                let b: [u8] = value
+                if b.len() > max_len {
+                    fail net_fault("invalid_claims", "JWT claim '${key}' exceeds length limit")
+                }
+                for j in 0u64..b.len() {
+                    if b[j] < 32u8 || b[j] == 127u8 {
+                        fail net_fault("invalid_claims", "JWT claim '${key}' contains control byte")
+                    }
+                }
+                return .Some(value.clone())
+            }
+            fail net_fault("invalid_jwt", "JWT optional field '${key}' must be a string")
+        }
+    }
+    .None
+}
+@deterministic
+priv fn jwt_obj_req_u64(obj: std.json.Value, key: str) -> u64 fails { NetworkError } {
+    let .Object { keys, values } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            if values[i] is .Number { value } {
+                return online_parse_u64_strict(value.text)?
+            }
+            fail net_fault("invalid_jwt", "JWT field '${key}' must be an unsigned integer")
+        }
+    }
+    fail net_fault("invalid_jwt", "JWT missing required integer field '${key}'")
+}

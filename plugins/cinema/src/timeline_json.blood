@@ -1,0 +1,533 @@
+/// Reads and writes shots and sequences as JSON.
+namespace pe_cinema
+
+// ============================================================================
+// Sequence JSON Deserialization (`Sequence.from_json`)
+// ============================================================================
+
+priv fn parse_track_map(v: std.json.Value, path: str) -> pe_codec.SortedMap<Track> fails { CinemaError } {
+    let out = pe_codec.SortedMap.new<Track>()
+    match v {
+        .Null => return out
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let _ = out.insert(keys[i].clone(), Track.from_json(values[i])?)
+            }
+            out
+        }
+        _ => fail cin_err("${path}: expected tracks object")
+    }
+}
+
+priv fn parse_opt_track(v: std.json.Value, key: str) -> Option<Track> fails { CinemaError } {
+    match jget(v, key) {
+        .None | .Some(.Null) => .None
+        .Some(tv) => .Some(Track.from_json(tv)?)
+    }
+}
+
+priv fn parse_pose_track(v: std.json.Value) -> PoseTrack fails { CinemaError } {
+    check_unknown_fields(v, ["part", "inherit", "layers", "joints", "look", "ik", "morphs"], "pose")?
+    let part = jread_str(v, "part", "Visual", "pose")?
+    let inherit = jread_bool(v, "inherit", true, "pose")?
+    let layers = Vec.new<PoseLayer>()
+    if jget(v, "layers") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["clip", "mask", "seconds", "weight", "looping", "additive"], "pose.layer")?
+            layers.push(PoseLayer {
+                clip: jread_req_str(it, "clip", "pose.layer")?
+                mask: jread_opt_str(it, "mask", "pose.layer")?
+                seconds: parse_opt_track(it, "seconds")?
+                weight: parse_opt_track(it, "weight")?
+                looping: jread_bool(it, "looping", true, "pose.layer")?
+                additive: jread_bool(it, "additive", false, "pose.layer")?
+            })
+        }
+    }
+    let joints = Vec.new<PoseJoint>()
+    if jget(v, "joints") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["node", "translation", "rotation", "scale", "weight", "additive", "afterIk"], "pose.joint")?
+            joints.push(PoseJoint {
+                node: jread_req_str(it, "node", "pose.joint")?
+                translation: parse_opt_track(it, "translation")?
+                rotation: parse_opt_track(it, "rotation")?
+                scale: parse_opt_track(it, "scale")?
+                weight: parse_opt_track(it, "weight")?
+                additive: jread_bool(it, "additive", false, "pose.joint")?
+                after_ik: jread_bool(it, "afterIk", true, "pose.joint")?
+            })
+        }
+    }
+    let look = Vec.new<PoseLook>()
+    if jget(v, "look") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["node", "target", "axis", "limit", "weight"], "pose.look")?
+            let .Some(tv) = jget(it, "target") else { fail cin_err("pose.look missing target") }
+            let axis: Option<[f32; 3]> = if jhas(it, "axis") {
+                match jget(it, "axis") { .None | .Some(.Null) => .None, _ => .Some(jread_vec3_f32(it, "axis", [0.0f32, 0.0f32, 1.0f32], "pose.look")?) }
+            } else { .None }
+            let limit: Option<f32> = match jread_opt_f64(it, "limit", "pose.look")? { .Some(x) => .Some(x.to_f32()), .None => .None }
+            look.push(PoseLook {
+                node: jread_req_str(it, "node", "pose.look")?
+                target: Track.from_json(tv)?
+                axis, limit
+                weight: parse_opt_track(it, "weight")?
+            })
+        }
+    }
+    let ik = Vec.new<PoseIk>()
+    if jget(v, "ik") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["root", "joint", "end", "target", "pole", "weight"], "pose.ik")?
+            let .Some(tv) = jget(it, "target") else { fail cin_err("pose.ik missing target") }
+            ik.push(PoseIk {
+                root: jread_req_str(it, "root", "pose.ik")?
+                joint: jread_req_str(it, "joint", "pose.ik")?
+                end: jread_req_str(it, "end", "pose.ik")?
+                target: Track.from_json(tv)?
+                pole: parse_opt_track(it, "pole")?
+                weight: parse_opt_track(it, "weight")?
+            })
+        }
+    }
+    let morphs = Vec.new<PoseMorph>()
+    if jget(v, "morphs") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["node", "target", "weight", "mix"], "pose.morph")?
+            let .Some(wv) = jget(it, "weight") else { fail cin_err("pose.morph missing weight") }
+            morphs.push(PoseMorph {
+                node: jread_req_str(it, "node", "pose.morph")?
+                target: jread_req_str(it, "target", "pose.morph")?
+                weight: Track.from_json(wv)?
+                mix: parse_opt_track(it, "mix")?
+            })
+        }
+    }
+    PoseTrack { part, inherit, layers: move layers, joints: move joints, look: move look, ik: move ik, morphs: move morphs }
+}
+
+pub fn pose_track_to_json(pt: PoseTrack) -> std.json.Value {
+    let o = JObj.new()
+    o.put("part", jstr(pt.part))
+    o.put("inherit", jbool(pt.inherit))
+    if !pt.layers.is_empty() {
+        let ls = Vec.with_capacity<std.json.Value>(pt.layers.len())
+        for i in 0u64..pt.layers.len() {
+            let l = pt.layers[i]
+            let lo = JObj.new()
+            lo.put("clip", jstr(l.clip))
+            if l.mask is .Some(m) { lo.put("mask", jstr(m)) }
+            if l.seconds is .Some(s) { lo.put("seconds", s.to_json()) }
+            if l.weight is .Some(w) { lo.put("weight", w.to_json()) }
+            lo.put("looping", jbool(l.looping))
+            lo.put("additive", jbool(l.additive))
+            ls.push(lo.build())
+        }
+        o.put("layers", jlist(move ls))
+    }
+    if !pt.joints.is_empty() {
+        let js = Vec.with_capacity<std.json.Value>(pt.joints.len())
+        for i in 0u64..pt.joints.len() {
+            let j = pt.joints[i]
+            let jo = JObj.new()
+            jo.put("node", jstr(j.node))
+            if j.translation is .Some(t) { jo.put("translation", t.to_json()) }
+            if j.rotation is .Some(r) { jo.put("rotation", r.to_json()) }
+            if j.scale is .Some(s) { jo.put("scale", s.to_json()) }
+            if j.weight is .Some(w) { jo.put("weight", w.to_json()) }
+            jo.put("additive", jbool(j.additive))
+            jo.put("afterIk", jbool(j.after_ik))
+            js.push(jo.build())
+        }
+        o.put("joints", jlist(move js))
+    }
+    if !pt.look.is_empty() {
+        let lks = Vec.with_capacity<std.json.Value>(pt.look.len())
+        for i in 0u64..pt.look.len() {
+            let l = pt.look[i]
+            let lo = JObj.new()
+            lo.put("node", jstr(l.node))
+            lo.put("target", l.target.to_json())
+            if l.axis is .Some(a) { lo.put("axis", jvec3_f32(a)) }
+            if l.limit is .Some(lm) { lo.put("limit", jf32(lm)) }
+            if l.weight is .Some(w) { lo.put("weight", w.to_json()) }
+            lks.push(lo.build())
+        }
+        o.put("look", jlist(move lks))
+    }
+    if !pt.ik.is_empty() {
+        let iks = Vec.with_capacity<std.json.Value>(pt.ik.len())
+        for i in 0u64..pt.ik.len() {
+            let k = pt.ik[i]
+            let ko = JObj.new()
+            ko.put("root", jstr(k.root))
+            ko.put("joint", jstr(k.joint))
+            ko.put("end", jstr(k.end))
+            ko.put("target", k.target.to_json())
+            if k.pole is .Some(p) { ko.put("pole", p.to_json()) }
+            if k.weight is .Some(w) { ko.put("weight", w.to_json()) }
+            iks.push(ko.build())
+        }
+        o.put("ik", jlist(move iks))
+    }
+    if !pt.morphs.is_empty() {
+        let ms = Vec.with_capacity<std.json.Value>(pt.morphs.len())
+        for i in 0u64..pt.morphs.len() {
+            let m = pt.morphs[i]
+            let mo = JObj.new()
+            mo.put("node", jstr(m.node))
+            mo.put("target", jstr(m.target))
+            mo.put("weight", m.weight.to_json())
+            if m.mix is .Some(mx) { mo.put("mix", mx.to_json()) }
+            ms.push(mo.build())
+        }
+        o.put("morphs", jlist(move ms))
+    }
+    o.build()
+}
+
+priv fn parse_actor_override(v: std.json.Value) -> ActorOverride fails { CinemaError } {
+    check_unknown_fields(v, ["pose", "clip", "tracks"], "actor")?
+    let pose: Option<PoseTrack> = match jget(v, "pose") {
+        .None | .Some(.Null) => .None
+        .Some(pv) => .Some(parse_pose_track(pv)?)
+    }
+    let tracks = match jget(v, "tracks") {
+        .Some(tv) => parse_track_map(tv, "actor.tracks")?
+        .None => pe_codec.SortedMap.new<Track>()
+    }
+    ActorOverride {
+        pose: move pose
+        clip: jread_opt_str(v, "clip", "actor")?
+        tracks: move tracks
+    }
+}
+
+pub fn Shot.from_json(v: std.json.Value) -> Shot fails { CinemaError } {
+    check_unknown_fields(v, [
+        "id", "range", "camera", "grade", "follow", "lookAt", "focusOn", "focusFrom",
+        "dampingFrames", "stabilization", "local", "startTick", "speed", "muteEvents",
+        "dissolve", "tracks", "actors", "lights", "params", "framing", "rig",
+    ], "shot")?
+    let id = jread_req_str(v, "id", "shot")?
+    if !jhas(v, "range") { fail cin_err("shot missing range") }
+    let range = jread_u32_pair(v, "range", [0u32, 0u32], "shot")?
+    let grade: Option<Grade> = match jget(v, "grade") {
+        .None | .Some(.Null) => .None
+        .Some(gv) => .Some(Grade.from_json(gv)?)
+    }
+    let stabilization: Option<StabilizationControl> = match jget(v, "stabilization") {
+        .None | .Some(.Null) => .None
+        .Some(sv) => .Some(StabilizationControl.from_json(sv)?)
+    }
+    let framing: Option<FramingFit> = match jget(v, "framing") {
+        .None | .Some(.Null) => .None
+        .Some(fv) => .Some(FramingFit.from_json(fv)?)
+    }
+    let rig: Option<ShotRigSpec> = match jget(v, "rig") {
+        .None | .Some(.Null) => .None
+        .Some(rv) => .Some(ShotRigSpec.from_json(rv)?)
+    }
+    let tracks = match jget(v, "tracks") {
+        .Some(tv) => parse_track_map(tv, "shot.tracks")?
+        .None => pe_codec.SortedMap.new<Track>()
+    }
+    let params = match jget(v, "params") {
+        .Some(pv) => parse_track_map(pv, "shot.params")?
+        .None => pe_codec.SortedMap.new<Track>()
+    }
+    let actors = pe_codec.SortedMap.new<ActorOverride>()
+    if jget(v, "actors") is .Some(av) {
+        match av {
+            .Null => {}
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let _ = actors.insert(keys[i].clone(), parse_actor_override(values[i])?)
+                }
+            }
+            _ => fail cin_err("shot.actors must be an object")
+        }
+    }
+    let lights = pe_codec.SortedMap.new<LightFixture>()
+    if jget(v, "lights") is .Some(lv) {
+        match lv {
+            .Null => {}
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let _ = lights.insert(keys[i].clone(), LightFixture.from_json(values[i])?)
+                }
+            }
+            _ => fail cin_err("shot.lights must be an object")
+        }
+    }
+    Shot {
+        id, range,
+        camera: jread_opt_str(v, "camera", "shot")?
+        grade,
+        follow: jread_opt_str(v, "follow", "shot")?
+        look_at: jread_opt_str(v, "lookAt", "shot")?
+        focus_on: jread_opt_str(v, "focusOn", "shot")?
+        focus_from: jread_opt_str(v, "focusFrom", "shot")?
+        damping_frames: jread_u32(v, "dampingFrames", 0u32, "shot")?
+        stabilization,
+        local: jread_bool(v, "local", false, "shot")?
+        start_tick: jread_opt_f64(v, "startTick", "shot")?
+        speed: jread_f64(v, "speed", 1.0, "shot")?
+        mute_events: jread_bool(v, "muteEvents", false, "shot")?
+        dissolve: jread_u32(v, "dissolve", 0u32, "shot")?
+        tracks: move tracks, actors: move actors, lights: move lights, params: move params, framing, rig
+    }
+}
+
+pub fn Sequence.from_json(v: std.json.Value) -> Sequence fails { CinemaError } {
+    check_unknown_fields(v, [
+        "version", "title", "fps", "sensorMm", "sensorWidthMm", "crop", "aspect",
+        "shutter", "shutterAngle", "aperture", "startTick", "shots", "bindings",
+        "cues", "audio", "markers", "subtitles",
+    ], "sequence")?
+    let version = jread_u32(v, "version", 0u32, "sequence")?
+    let title = jread_str(v, "title", "", "sequence")?
+    let fps = jread_u32_pair(v, "fps", [24u32, 1u32], "sequence")?
+    let sensor_mm = if jhas(v, "sensorMm") {
+        jread_f64(v, "sensorMm", 36.0, "sequence")?
+    } else {
+        jread_f64(v, "sensorWidthMm", 36.0, "sequence")?
+    }
+    let crop = jread_vec4_f64(v, "crop", default_crop(), "sequence")?
+    let aspect: Option<[u32; 2]> = if jhas(v, "aspect") {
+        match jget(v, "aspect") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_u32_pair(v, "aspect", [16u32, 9u32], "sequence")?)
+        }
+    } else { .None }
+    let shutter = if jhas(v, "shutter") {
+        jread_f64(v, "shutter", 180.0, "sequence")?
+    } else {
+        jread_f64(v, "shutterAngle", 180.0, "sequence")?
+    }
+    let aperture = jread_f64(v, "aperture", 4.0, "sequence")?
+    let start_tick = jread_f64(v, "startTick", 0.0, "sequence")?
+    let shots = Vec.new<Shot>()
+    let .Some(sv) = jget(v, "shots") else { fail cin_err("sequence missing shots") }
+    match sv {
+        .List { items } => {
+            for i in 0u64..items.len() { shots.push(Shot.from_json(items[i])?) }
+        }
+        _ => fail cin_err("sequence.shots must be an array")
+    }
+    let bindings = pe_codec.SortedMap.new<Binding>()
+    if jget(v, "bindings") is .Some(bv) {
+        match bv {
+            .Null => {}
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let _ = bindings.insert(keys[i].clone(), Binding.from_json(values[i])?)
+                }
+            }
+            _ => fail cin_err("sequence.bindings must be an object")
+        }
+    }
+    let cues = Vec.new<AudioCue>()
+    if jget(v, "cues") is .Some(cv) {
+        match cv {
+            .Null => {}
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let item = items[i]
+                    check_unknown_fields(item, ["frame", "offsetSamples", "cue", "gain", "pitch", "bus", "at", "caption"], "cue")?
+                    let at: Option<[f32; 3]> = if jhas(item, "at") {
+                        match jget(item, "at") {
+                            .None | .Some(.Null) => .None
+                            _ => .Some(jread_vec3_f32(item, "at", [0.0f32, 0.0f32, 0.0f32], "cue")?)
+                        }
+                    } else { .None }
+                    cues.push(AudioCue {
+                        frame: jread_u32(item, "frame", 0u32, "cue")?
+                        offset_samples: jread_opt_u32(item, "offsetSamples", "cue")?
+                        cue: jread_req_str(item, "cue", "cue")?
+                        gain: jread_f64(item, "gain", 1.0, "cue")?
+                        pitch: jread_f64(item, "pitch", 1.0, "cue")?
+                        bus: jread_opt_str(item, "bus", "cue")?
+                        at,
+                        caption: jread_opt_str(item, "caption", "cue")?
+                    })
+                }
+            }
+            _ => fail cin_err("sequence.cues must be an array")
+        }
+    }
+    let markers = Vec.new<Marker>()
+    if jget(v, "markers") is .Some(mv) {
+        match mv {
+            .Null => {}
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let item = items[i]
+                    check_unknown_fields(item, ["frame", "label"], "marker")?
+                    markers.push(Marker {
+                        frame: jread_u32(item, "frame", 0u32, "marker")?
+                        label: jread_req_str(item, "label", "marker")?
+                    })
+                }
+            }
+            _ => fail cin_err("sequence.markers must be an array")
+        }
+    }
+    let audio_json = match jget(v, "audio") {
+        .Some(av) => {
+            if !av.is_null() && !av.is_object() { fail cin_err("audio must be an object") }
+            jencode_canonical(av)
+        }
+        .None => "null"
+    }
+    let subtitles = match pe_codec.read_subtitles(v) {
+        .Ok(lines) => move lines
+        .Err(why) => { fail cin_err(why) }
+    }
+    Sequence {
+        version, title, fps, sensor_mm, crop, aspect, shutter, aperture, start_tick,
+        subtitles: move subtitles
+        shots: move shots, bindings: move bindings, cues: move cues, audio_json, markers: move markers
+    }
+}
+
+pub fn Sequence.to_json(seq: Sequence) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju32(seq.version))
+    o.put("title", jstr(seq.title))
+    o.put("fps", ju32_pair(seq.fps[0u64], seq.fps[1u64]))
+    o.put("sensorMm", jf64(seq.sensor_mm))
+    o.put("crop", jvec4_f64(seq.crop))
+    if seq.aspect is .Some(a) { o.put("aspect", ju32_pair(a[0u64], a[1u64])) }
+    o.put("shutter", jf64(seq.shutter))
+    o.put("aperture", jf64(seq.aperture))
+    o.put("startTick", jf64(seq.start_tick))
+    let sh = Vec.with_capacity<std.json.Value>(seq.shots.len())
+    for i in 0u64..seq.shots.len() {
+        let s = seq.shots[i]
+        let so = JObj.new()
+        so.put("id", jstr(s.id))
+        so.put("range", ju32_pair(s.range[0u64], s.range[1u64]))
+        if s.camera is .Some(c) { so.put("camera", jstr(c)) }
+        if s.grade is .Some(g) { so.put("grade", g.to_json()) }
+        if s.follow is .Some(f) { so.put("follow", jstr(f)) }
+        if s.look_at is .Some(l) { so.put("lookAt", jstr(l)) }
+        if s.focus_on is .Some(f) { so.put("focusOn", jstr(f)) }
+        if s.focus_from is .Some(f) { so.put("focusFrom", jstr(f)) }
+        so.put("dampingFrames", ju32(s.damping_frames))
+        if s.stabilization is .Some(st) { so.put("stabilization", st.to_json()) }
+        so.put("local", jbool(s.local))
+        if s.start_tick is .Some(st) { so.put("startTick", jf64(st)) }
+        so.put("speed", jf64(s.speed))
+        so.put("muteEvents", jbool(s.mute_events))
+        so.put("dissolve", ju32(s.dissolve))
+        let to = JObj.new()
+        for ti in 0u64..s.tracks.len() {
+            if s.tracks.key_at(ti) is .Some(tk) && s.tracks.val_at_view(ti) is .Some(tv) {
+                to.put(tk.to_owned(), tv.to_json())
+            }
+        }
+        so.put("tracks", to.build())
+        if !s.params.is_empty() {
+            let po = JObj.new()
+            for pi in 0u64..s.params.len() {
+                if s.params.key_at(pi) is .Some(pk) && s.params.val_at_view(pi) is .Some(pv) {
+                    po.put(pk.to_owned(), pv.to_json())
+                }
+            }
+            so.put("params", po.build())
+        }
+        if !s.lights.is_empty() {
+            let lo = JObj.new()
+            for li in 0u64..s.lights.len() {
+                if s.lights.key_at(li) is .Some(lk) && s.lights.val_at_view(li) is .Some(lv) {
+                    lo.put(lk.to_owned(), lv.to_json())
+                }
+            }
+            so.put("lights", lo.build())
+        }
+        if !s.actors.is_empty() {
+            let ao = JObj.new()
+            for ai in 0u64..s.actors.len() {
+                if s.actors.key_at(ai) is .Some(ak) && s.actors.val_at_view(ai) is .Some(av) {
+                    let aobj = JObj.new()
+                    if av.pose is .Some(pt) { aobj.put("pose", pose_track_to_json(pt)) }
+                    if av.clip is .Some(cl) { aobj.put("clip", std.json.Value.Str { value: cl.clone() }) }
+                    let ato = JObj.new()
+                    for ati in 0u64..av.tracks.len() {
+                        if av.tracks.key_at(ati) is .Some(tk) && av.tracks.val_at_view(ati) is .Some(tv) {
+                            ato.put(tk.to_owned(), tv.to_json())
+                        }
+                    }
+                    aobj.put("tracks", ato.build())
+                    ao.put(ak.to_owned(), aobj.build())
+                }
+            }
+            so.put("actors", ao.build())
+        }
+        if s.framing is .Some(fr) { so.put("framing", fr.to_json()) }
+        if s.rig is .Some(rg) { so.put("rig", rg.to_json()) }
+        sh.push(so.build())
+    }
+    o.put("shots", jlist(move sh))
+    if !seq.bindings.is_empty() {
+        let bo = JObj.new()
+        for bi in 0u64..seq.bindings.len() {
+            if seq.bindings.key_at(bi) is .Some(bk) && seq.bindings.val_at_view(bi) is .Some(bv) {
+                bo.put(bk.to_owned(), bv.to_json())
+            }
+        }
+        o.put("bindings", bo.build())
+    }
+    if seq.audio_json != "null" && !seq.audio_json.is_empty() {
+        if (try parse_json_str(seq.audio_json)) is .Ok(av) {
+            o.put("audio", move av)
+        }
+    }
+    if !seq.cues.is_empty() {
+        let cs = Vec.with_capacity<std.json.Value>(seq.cues.len())
+        for ci in 0u64..seq.cues.len() {
+            let c = seq.cues[ci]
+            let co = JObj.new()
+            co.put("frame", ju32(c.frame))
+            if c.offset_samples is .Some(os) { co.put("offsetSamples", ju32(os)) }
+            co.put("cue", jstr(c.cue))
+            co.put("gain", jf64(c.gain))
+            co.put("pitch", jf64(c.pitch))
+            if c.bus is .Some(b) { co.put("bus", jstr(b)) }
+            if c.at is .Some(a) { co.put("at", jvec3_f32(a)) }
+            if c.caption is .Some(cap) { co.put("caption", jstr(cap)) }
+            cs.push(co.build())
+        }
+        o.put("cues", jlist(move cs))
+    }
+    let mk = Vec.with_capacity<std.json.Value>(seq.markers.len())
+    for i in 0u64..seq.markers.len() {
+        let mo = JObj.new()
+        mo.put("frame", ju32(seq.markers[i].frame))
+        mo.put("label", jstr(seq.markers[i].label))
+        mk.push(mo.build())
+    }
+    o.put("markers", jlist(move mk))
+    if !seq.subtitles.is_empty() {
+        let subtitles = Vec.with_capacity<std.json.Value>(seq.subtitles.len())
+        for line in seq.subtitles {
+            let entry = JObj.new()
+            entry.put("range", ju32_pair(line.start, line.end))
+            entry.put("text", line.text.clone())
+            subtitles.push(entry.build())
+        }
+        o.put("subtitles", jlist(move subtitles))
+    }
+    o.build()
+}

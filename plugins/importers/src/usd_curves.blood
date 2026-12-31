@@ -1,0 +1,245 @@
+/// Reads hair curves from a USD stage.
+namespace pe_importers
+
+// ============================================================================
+// W13-8: USD `UsdGeomBasisCurves` Hair Groom Extractor (`.usda` / `.usdc` / `.usdz`)
+// ============================================================================
+
+/// Extracted OpenUSD `UsdGeomBasisCurves` prim (points/widths normalized to PsychoEngine Y-up metres).
+pub struct UsdBasisCurves {
+    pub path: str
+    pub name: str
+    pub curve_vertex_counts: Vec<u32>
+    pub points: Vec<[f32; 3]>
+    pub widths: Vec<f32>
+    pub widths_interpolation: str
+    pub curve_type: str
+    pub basis: str
+    pub wrap: str
+    pub display_colors: Vec<[f32; 3]>
+    pub display_color_interpolation: str
+    pub uvs: Vec<[f32; 2]>
+    pub uv_interpolation: str
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+}
+
+@deterministic
+priv fn usd_stage_prim_world_matrix(stage: view UsdStage, prim_idx: u32) -> pe_math.Mat4 {
+    // Walk ancestors up to root or first `!resetXformStack!` and compose root-to-leaf
+    let chain = Vec.new<u32>()
+    let cur: Option<u32> = .Some(prim_idx)
+    while cur is .Some(pi) {
+        if pi == 0u32 { break }
+        chain.push(pi)
+        let (_, reset) = eval_usd_xform(stage.prims[pi.to_u64()])
+        if reset { break }
+        cur = stage.prims[pi.to_u64()].parent
+    }
+    let world_m = pe_math.Mat4.identity()
+    let ci = chain.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let (local_m, _) = eval_usd_xform(stage.prims[chain[ci].to_u64()])
+        world_m = world_m.mul_mat4(local_m)
+    }
+    world_m
+}
+
+@deterministic
+priv fn usd_normalize_curve_point(p: pe_math.Vec3, up_axis: UpAxis, mpu: f32) -> [f32; 3] {
+    let scaled = p.scale(mpu)
+    match up_axis {
+        // Z-up -> Y-up right-handed rotation (-90 deg around X): (x, y, z) -> (x, z, -y)
+        .Z => [scaled.x, scaled.z, -scaled.y]
+        .X => [-scaled.y, scaled.x, scaled.z]
+        .Y => [scaled.x, scaled.y, scaled.z]
+    }
+}
+
+/// Extracts all `def BasisCurves` prims from a parsed `UsdStage`, applying ancestor `Xform` stacks,
+/// `upAxis` (`Z -> Y`), and `metersPerUnit` normalization cleanly.
+pub fn extract_usd_basis_curves(stage: UsdStage, limits: ImportLimits) -> Vec<UsdBasisCurves> fails { ImportError } {
+    let out = Vec.new<UsdBasisCurves>()
+    let mpu = if stage.meters_per_unit > 0.0f32 && std.f32.is_finite(stage.meters_per_unit) {
+        stage.meters_per_unit
+    } else {
+        1.0f32
+    }
+
+    for pi in 1u64..stage.prims.len() {
+        std.fuel.charge(1u64)
+        let pr = stage.prims[pi]
+        if pr.type_name != "BasisCurves" && pr.type_name != "NurbsCurves" { continue }
+
+        // Respect `visibility = "invisible"`
+        if pr.find_attr_idx("visibility") is .Some(vi) {
+            if pr.attrs[vi].value is .Some(vv) {
+                if usd_val_as_str(vv) is .Some(vs) {
+                    if vs == "invisible" { continue }
+                }
+            }
+        }
+
+        let .Some(pt_ai) = pr.find_attr_idx("points") else { continue }
+        let .Some(cv_ai) = pr.find_attr_idx("curveVertexCounts") else { continue }
+        let .Some(.Vec3List { items: raw_pts }) = pr.attrs[pt_ai].value else { continue }
+        let .Some(.IntList { items: raw_counts }) = pr.attrs[cv_ai].value else { continue }
+
+        if raw_pts.len() > limits.max_vertices {
+            fail .LimitExceeded { reason: "USD BasisCurves points exceed max_vertices limit" }
+        }
+        let curve_counts = Vec.with_capacity<u32>(raw_counts.len())
+        let total_cv: u64 = 0u64
+        for ci in 0u64..raw_counts.len() {
+            let cnt = raw_counts[ci]
+            if cnt < 2i64 || cnt > 65536i64 {
+                fail .ValidationFailed { reason: "USD BasisCurves curveVertexCounts[${ci}] invalid (${cnt})" }
+            }
+            curve_counts.push(cnt.to_u32())
+            total_cv += cnt.to_u64()
+        }
+        if total_cv > raw_pts.len() {
+            fail .ValidationFailed { reason: "USD BasisCurves curveVertexCounts sum (${total_cv}) exceeds points length (${raw_pts.len()})" }
+        }
+
+        let world_m = usd_stage_prim_world_matrix(stage, pi.to_u32())
+        let points = Vec.with_capacity<[f32; 3]>(raw_pts.len())
+        let bmin: [f32; 3] = [1.0e30f32, 1.0e30f32, 1.0e30f32]
+        let bmax: [f32; 3] = [-1.0e30f32, -1.0e30f32, -1.0e30f32]
+        for k in 0u64..raw_pts.len() {
+            let rp = raw_pts[k]
+            if !std.f32.is_finite(rp[0u64]) || !std.f32.is_finite(rp[1u64]) || !std.f32.is_finite(rp[2u64]) {
+                fail .InvalidData { reason: "non-finite point in USD BasisCurves" }
+            }
+            let wp = world_m.transform_point3(pe_math.Vec3.from_array(rp))
+            let np = usd_normalize_curve_point(wp, stage.up_axis, mpu)
+            points.push(np)
+            for c in 0u64..3u64 {
+                if np[c] < bmin[c] { bmin[c] = np[c] }
+                if np[c] > bmax[c] { bmax[c] = np[c] }
+            }
+        }
+        if points.is_empty() {
+            bmin = [0.0f32, 0.0f32, 0.0f32]
+            bmax = [0.0f32, 0.0f32, 0.0f32]
+        }
+
+        // Optional `widths` (`float[] widths` or scalar `float widths`) scaled by `metersPerUnit`
+        let widths = Vec.new<f32>()
+        let widths_interp = "vertex"
+        if pr.find_attr_idx("widths") is .Some(wai) {
+            if pr.attrs[wai].interpolation is .Some(ip) { widths_interp = ip.clone() }
+            match pr.attrs[wai].value {
+                .Some(.FloatList { items: wl }) => {
+                    widths.reserve(wl.len())
+                    for k in 0u64..wl.len() { widths.push(pe_math.f32_max(wl[k] * mpu, 1.0e-6f32)) }
+                }
+                .Some(.Float { v }) => {
+                    widths.push(pe_math.f32_max(v.to_f32() * mpu, 1.0e-6f32))
+                    widths_interp = "constant"
+                }
+                _ => {}
+            }
+        }
+
+        let curve_type = match pr.find_attr_idx("type") {
+            .Some(ai) => match pr.attrs[ai].value {
+                .Some(v) => usd_val_as_str(v) ?? "cubic"
+                .None => "cubic"
+            }
+            .None => "cubic"
+        }
+        let basis = match pr.find_attr_idx("basis") {
+            .Some(ai) => match pr.attrs[ai].value {
+                .Some(v) => usd_val_as_str(v) ?? "bezier"
+                .None => "bezier"
+            }
+            .None => if curve_type == "linear" { "linear" } else { "bezier" }
+        }
+        let wrap = match pr.find_attr_idx("wrap") {
+            .Some(ai) => match pr.attrs[ai].value {
+                .Some(v) => usd_val_as_str(v) ?? "nonperiodic"
+                .None => "nonperiodic"
+            }
+            .None => "nonperiodic"
+        }
+
+        // Optional `primvars:displayColor` (`color3f[]` or `vec3f[]` or single `color3f`/`vec3f`)
+        let display_colors = Vec.new<[f32; 3]>()
+        let display_color_interp = "constant"
+        if pr.find_attr_idx("primvars:displayColor") is .Some(cai) {
+            if pr.attrs[cai].interpolation is .Some(ip) { display_color_interp = ip.clone() }
+            match pr.attrs[cai].value {
+                .Some(.Vec3List { items: cl }) => {
+                    display_colors.reserve(cl.len())
+                    for k in 0u64..cl.len() { display_colors.push(cl[k]) }
+                }
+                .Some(.Vec3 { v }) => { display_colors.push(v) }
+                _ => {}
+            }
+        }
+
+        // Optional root/strand UVs (`primvars:groom_root_uv`, `primvars:st`, `primvars:uv`)
+        let uvs = Vec.new<[f32; 2]>()
+        let uv_interp = "uniform"
+        let uv_attr_opt: Option<u64> = match pr.find_attr_idx("primvars:groom_root_uv") {
+            .Some(ai) => .Some(ai)
+            .None => match pr.find_attr_idx("primvars:st") {
+                .Some(ai) => .Some(ai)
+                .None => pr.find_attr_idx("primvars:uv")
+            }
+        }
+        if uv_attr_opt is .Some(uai) {
+            if pr.attrs[uai].interpolation is .Some(ip) { uv_interp = ip.clone() }
+            if pr.attrs[uai].value is .Some(.Vec2List { items: ulist }) {
+                uvs.reserve(ulist.len())
+                for k in 0u64..ulist.len() { uvs.push(ulist[k]) }
+            }
+        }
+
+        out.push(UsdBasisCurves {
+            path: pr.path.clone()
+            name: pr.name.clone()
+            curve_vertex_counts: move curve_counts
+            points: move points
+            widths: move widths
+            widths_interpolation: move widths_interp
+            curve_type: move curve_type
+            basis: move basis
+            wrap: move wrap
+            display_colors: move display_colors
+            display_color_interpolation: move display_color_interp
+            uvs: move uvs
+            uv_interpolation: move uv_interp
+            bounds_min: bmin
+            bounds_max: bmax
+        })
+    }
+    out
+}
+
+/// Top-level pure-Venom USD `UsdGeomBasisCurves` parser handling `.usda`, `.usdc`, and `.usdz`.
+pub fn parse_usd_basis_curves(file: str, bytes: [u8], limits: ImportLimits) -> Vec<UsdBasisCurves> fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes {
+        fail .LimitExceeded { reason: "USD file exceeds max_file_bytes" }
+    }
+    let fmt = detect_format(file, bytes)
+    let stage = if fmt == .Usdz || bytes_starts_with(bytes, [80u8, 75u8, 3u8, 4u8]) {
+        let arch = parse_zip_archive(bytes, limits.max_file_bytes)?
+        let .Some(root_name) = zip_first_usd_member(bytes) else {
+            fail .InvalidFormat { reason: "USDZ archive contains no root USD layer" }
+        }
+        let .Some(layer_bytes) = arch.files.get_view(root_name) else {
+            fail .InvalidData { reason: "USDZ root layer missing after unpack" }
+        }
+        let inner = layer_bytes.view_of()
+        if bytes_starts_with_str(inner, "PXR-USDC") { parse_usdc_stage(inner)? }
+        else { parse_usda_stage(inner)? }
+    } else if fmt == .Usdc || bytes_starts_with_str(bytes, "PXR-USDC") {
+        parse_usdc_stage(bytes)?
+    } else {
+        parse_usda_stage(bytes)?
+    }
+    extract_usd_basis_curves(stage, limits)?
+}

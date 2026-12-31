@@ -1,0 +1,416 @@
+/// The compiled steps of a sound graph and the state of each node.
+namespace pe_audio
+
+// ============================================================================
+// Compiled Flat Execution Ops & Per-Node Runtime States (Zero-Alloc Execution)
+// ============================================================================
+
+priv struct CompiledParamSlot {
+    pub name: str
+    pub port_type: PortType
+    pub wire_slot: u32
+    pub float_val: f32
+    pub int_val: i32
+    pub bool_val: bool
+    pub time_val: f32
+    pub pending_due: Vec<u64>
+    pub pending_count: u64
+}
+
+priv fn CompiledParamSlot.clone_slot(s: CompiledParamSlot) -> CompiledParamSlot {
+    let pd = Vec.with_capacity<u64>(s.pending_due.len())
+    for i in 0u64..s.pending_due.len() { pd.push(s.pending_due[i]) }
+    CompiledParamSlot {
+        name: s.name.clone(), port_type: s.port_type, wire_slot: s.wire_slot,
+        float_val: s.float_val, int_val: s.int_val, bool_val: s.bool_val, time_val: s.time_val,
+        pending_due: move pd, pending_count: s.pending_count,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClockRt {
+    pub samples_until_next: f64
+    pub cur_step_len: f64
+    pub step_count: u64
+    pub started: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct CounterRt {
+    pub value: i32
+    pub triggers_seen: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbRt {
+    pub rng_state: u32
+}
+
+pub struct TrigDelayRt {
+    pub due_samples: Vec<u64>
+    pub head: u64
+    pub count: u64
+}
+
+pub fn TrigDelayRt.new() -> TrigDelayRt {
+    TrigDelayRt {
+        due_samples: Vec.filled<u64>(METASOUND_MAX_TRIG_DELAY_PENDING, 0u64),
+        head: 0u64,
+        count: 0u64,
+    }
+}
+
+pub fn TrigDelayRt.clone_rt(t: TrigDelayRt) -> TrigDelayRt {
+    let ds = Vec.with_capacity<u64>(t.due_samples.len())
+    for i in 0u64..t.due_samples.len() { ds.push(t.due_samples[i]) }
+    TrigDelayRt { due_samples: move ds, head: t.head, count: t.count }
+}
+
+pub struct OscRt {
+    pub phase: f64
+    pub tri_state: f64
+    pub rng_state: u32
+    pub pink_b0: f64
+    pub pink_b1: f64
+    pub pink_b2: f64
+    pub pink_b3: f64
+    pub pink_b4: f64
+    pub pink_b5: f64
+    pub pink_b6: f64
+}
+
+pub fn OscRt.clone_rt(o: OscRt) -> OscRt {
+    OscRt {
+        phase: o.phase, tri_state: o.tri_state, rng_state: o.rng_state,
+        pink_b0: o.pink_b0, pink_b1: o.pink_b1, pink_b2: o.pink_b2,
+        pink_b3: o.pink_b3, pink_b4: o.pink_b4, pink_b5: o.pink_b5, pink_b6: o.pink_b6,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AdsrRt {
+    pub stage: MetaSoundAdsrStage
+    pub level: f64
+    pub start_level: f64
+    pub stage_elapsed: u64
+    pub hold_remaining: u64
+    pub prev_gate: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct SvfRt {
+    pub ic1eq: f64
+    pub ic2eq: f64
+}
+
+pub struct DelayRt {
+    pub buf_l: Vec<f32>
+    pub buf_r: Vec<f32>
+    pub write_pos: u64
+    pub damp_l: f64
+    pub damp_r: f64
+}
+
+pub fn DelayRt.clone_rt(d: DelayRt) -> DelayRt {
+    let bl = Vec.with_capacity<f32>(d.buf_l.len())
+    for i in 0u64..d.buf_l.len() { bl.push(d.buf_l[i]) }
+    let br = Vec.with_capacity<f32>(d.buf_r.len())
+    for i in 0u64..d.buf_r.len() { br.push(d.buf_r[i]) }
+    DelayRt { buf_l: move bl, buf_r: move br, write_pos: d.write_pos, damp_l: d.damp_l, damp_r: d.damp_r }
+}
+
+priv enum CompiledOp {
+    TriggerRepeat {
+        rt_idx: u32
+        bpm: f32
+        subdivision: u32
+        beats_per_bar: u32
+        swing: f32
+        enabled: bool
+        fire_on_start: bool
+        in_enable: u32
+        in_reset: u32
+        in_bpm: u32
+        out_trig: u32
+        out_beat: u32
+        out_bar: u32
+        out_step: u32
+        out_phase: u32
+    }
+    TriggerCounter {
+        rt_idx: u32
+        start_value: i32
+        step_size: i32
+        reset_count: i32
+        in_trig: u32
+        in_reset: u32
+        out_count: u32
+        out_value: u32
+        out_on_trig: u32
+        out_on_reset: u32
+    }
+    TriggerProbability {
+        rt_idx: u32
+        probability: f32
+        in_trig: u32
+        in_prob: u32
+        out_heads: u32
+        out_tails: u32
+    }
+    TriggerDelay {
+        rt_idx: u32
+        delay_s: f32
+        in_trig: u32
+        in_delay: u32
+        in_reset: u32
+        out_trig: u32
+    }
+    WaveOsc {
+        rt_idx: u32
+        wave: MetaSoundWave
+        freq_hz: f32
+        pulse_width: f32
+        gain: f32
+        in_freq: u32
+        in_fm: u32
+        in_sync: u32
+        in_gain: u32
+        in_pw: u32
+        out_audio: u32
+    }
+    AdsrEnvelope {
+        rt_idx: u32
+        attack_s: f32
+        decay_s: f32
+        sustain: f32
+        release_s: f32
+        curve: AdsrCurve
+        auto_release_s: f32
+        in_trigger: u32
+        in_release: u32
+        in_audio: u32
+        in_gate: u32
+        in_attack: u32
+        in_decay: u32
+        in_sustain: u32
+        in_release_time: u32
+        out_audio: u32
+        out_env: u32
+        out_done: u32
+    }
+    StateVariableFilter {
+        rt_idx: u32
+        mode: SvfMode
+        cutoff_hz: f32
+        q: f32
+        cutoff_mod_hz: f32
+        in_audio: u32
+        in_cutoff: u32
+        in_cutoff_mod: u32
+        in_q: u32
+        in_q_mod: u32
+        out_main: u32
+        out_lp: u32
+        out_hp: u32
+        out_bp: u32
+        out_notch: u32
+    }
+    StereoDelay {
+        rt_idx: u32
+        delay_left_s: f32
+        delay_right_s: f32
+        feedback: f32
+        damping_hz: f32
+        mix: f32
+        ping_pong: bool
+        in_l: u32
+        in_r: u32
+        in_delay_l: u32
+        in_delay_r: u32
+        in_feedback: u32
+        in_mix: u32
+        out_l: u32
+        out_r: u32
+    }
+    Mixer {
+        input_count: u32
+        gains: [f32; 8]
+        pans: [f32; 8]
+        master_gain: f32
+        in_audio: [u32; 8]
+        in_gain: [u32; 8]
+        in_pan: [u32; 8]
+        in_master_gain: u32
+        out_l: u32
+        out_r: u32
+        out_mono: u32
+    }
+    WaveShaper {
+        mode: WaveShaperMode
+        drive: f32
+        out_gain: f32
+        mix: f32
+        in_audio: u32
+        in_drive: u32
+        in_mix: u32
+        out_audio: u32
+    }
+    MathOp {
+        op: MetaSoundMathKind
+        a: f32
+        b: f32
+        in_min: f32
+        in_max: f32
+        out_min: f32
+        out_max: f32
+        clamp_output: bool
+        in_a: u32
+        in_b: u32
+        in_a_audio: u32
+        in_b_audio: u32
+        out_float: u32
+        out_audio: u32
+    }
+    MidiToFreq {
+        midi_note: f32
+        tuning_a4_hz: f32
+        in_midi: u32
+        in_midi_int: u32
+        out_freq: u32
+    }
+    AudioOut {
+        gain: f32
+        soft_limit: bool
+        in_l: u32
+        in_r: u32
+    }
+}
+
+priv fn CompiledOp.clone_op(src: CompiledOp) -> CompiledOp {
+    match src {
+        .TriggerRepeat { rt_idx, bpm, subdivision, beats_per_bar, swing, enabled, fire_on_start, in_enable, in_reset, in_bpm, out_trig, out_beat, out_bar, out_step, out_phase } =>
+            .TriggerRepeat { rt_idx, bpm, subdivision, beats_per_bar, swing, enabled, fire_on_start, in_enable, in_reset, in_bpm, out_trig, out_beat, out_bar, out_step, out_phase }
+        .TriggerCounter { rt_idx, start_value, step_size, reset_count, in_trig, in_reset, out_count, out_value, out_on_trig, out_on_reset } =>
+            .TriggerCounter { rt_idx, start_value, step_size, reset_count, in_trig, in_reset, out_count, out_value, out_on_trig, out_on_reset }
+        .TriggerProbability { rt_idx, probability, in_trig, in_prob, out_heads, out_tails } =>
+            .TriggerProbability { rt_idx, probability, in_trig, in_prob, out_heads, out_tails }
+        .TriggerDelay { rt_idx, delay_s, in_trig, in_delay, in_reset, out_trig } =>
+            .TriggerDelay { rt_idx, delay_s, in_trig, in_delay, in_reset, out_trig }
+        .WaveOsc { rt_idx, wave, freq_hz, pulse_width, gain, in_freq, in_fm, in_sync, in_gain, in_pw, out_audio } =>
+            .WaveOsc { rt_idx, wave, freq_hz, pulse_width, gain, in_freq, in_fm, in_sync, in_gain, in_pw, out_audio }
+        .AdsrEnvelope { rt_idx, attack_s, decay_s, sustain, release_s, curve, auto_release_s, in_trigger, in_release, in_audio, in_gate, in_attack, in_decay, in_sustain, in_release_time, out_audio, out_env, out_done } =>
+            .AdsrEnvelope { rt_idx, attack_s, decay_s, sustain, release_s, curve, auto_release_s, in_trigger, in_release, in_audio, in_gate, in_attack, in_decay, in_sustain, in_release_time, out_audio, out_env, out_done }
+        .StateVariableFilter { rt_idx, mode, cutoff_hz, q, cutoff_mod_hz, in_audio, in_cutoff, in_cutoff_mod, in_q, in_q_mod, out_main, out_lp, out_hp, out_bp, out_notch } =>
+            .StateVariableFilter { rt_idx, mode, cutoff_hz, q, cutoff_mod_hz, in_audio, in_cutoff, in_cutoff_mod, in_q, in_q_mod, out_main, out_lp, out_hp, out_bp, out_notch }
+        .StereoDelay { rt_idx, delay_left_s, delay_right_s, feedback, damping_hz, mix, ping_pong, in_l, in_r, in_delay_l, in_delay_r, in_feedback, in_mix, out_l, out_r } =>
+            .StereoDelay { rt_idx, delay_left_s, delay_right_s, feedback, damping_hz, mix, ping_pong, in_l, in_r, in_delay_l, in_delay_r, in_feedback, in_mix, out_l, out_r }
+        .Mixer { input_count, gains, pans, master_gain, in_audio, in_gain, in_pan, in_master_gain, out_l, out_r, out_mono } =>
+            .Mixer { input_count, gains, pans, master_gain, in_audio, in_gain, in_pan, in_master_gain, out_l, out_r, out_mono }
+        .WaveShaper { mode, drive, out_gain, mix, in_audio, in_drive, in_mix, out_audio } =>
+            .WaveShaper { mode, drive, out_gain, mix, in_audio, in_drive, in_mix, out_audio }
+        .MathOp { op, a, b, in_min, in_max, out_min, out_max, clamp_output, in_a, in_b, in_a_audio, in_b_audio, out_float, out_audio } =>
+            .MathOp { op, a, b, in_min, in_max, out_min, out_max, clamp_output, in_a, in_b, in_a_audio, in_b_audio, out_float, out_audio }
+        .MidiToFreq { midi_note, tuning_a4_hz, in_midi, in_midi_int, out_freq } =>
+            .MidiToFreq { midi_note, tuning_a4_hz, in_midi, in_midi_int, out_freq }
+        .AudioOut { gain, soft_limit, in_l, in_r } =>
+            .AudioOut { gain, soft_limit, in_l, in_r }
+    }
+}
+
+/// Flat, topologically sorted, zero-allocation MetaSound runtime engine.
+pub struct CompiledMetaSound {
+    pub sample_rate: f64
+    pub block_size: u64
+    pub sample_clock: u64
+    pub blocks_rendered: u64
+    pub topo_names: Vec<str>
+    priv plan: Vec<CompiledOp>
+    priv params: Vec<CompiledParamSlot>
+
+    // Flat pre-allocated per-wire block buffers (zero allocations in `render_block`!)
+    priv num_audio_wires: u32
+    priv num_float_wires: u32
+    priv num_int_wires: u32
+    priv num_bool_wires: u32
+    priv num_time_wires: u32
+    priv num_trigger_wires: u32
+    priv audio_bufs: Vec<f32>
+    priv float_bufs: Vec<f32>
+    priv int_bufs: Vec<i32>
+    priv bool_bufs: Vec<u8>
+    priv time_bufs: Vec<f32>
+    priv trigger_bufs: Vec<u8>
+
+    // Flat per-node DSP states
+    priv clock_rts: Vec<ClockRt>
+    priv counter_rts: Vec<CounterRt>
+    priv prob_rts: Vec<ProbRt>
+    priv trig_delay_rts: Vec<TrigDelayRt>
+    priv osc_rts: Vec<OscRt>
+    priv adsr_rts: Vec<AdsrRt>
+    priv svf_rts: Vec<SvfRt>
+    priv delay_rts: Vec<DelayRt>
+
+    // AudioOut sink wires
+    priv out_l_wire: u32
+    priv out_r_wire: u32
+    priv out_gain: f32
+    priv out_soft_limit: bool
+}
+
+pub fn CompiledMetaSound.clone_compiled(m: CompiledMetaSound) -> CompiledMetaSound {
+    let topo_names = Vec.with_capacity<str>(m.topo_names.len())
+    for i in 0u64..m.topo_names.len() { topo_names.push(m.topo_names[i].clone()) }
+    let plan = Vec.with_capacity<CompiledOp>(m.plan.len())
+    for i in 0u64..m.plan.len() { plan.push(m.plan[i].clone_op()) }
+    let params = Vec.with_capacity<CompiledParamSlot>(m.params.len())
+    for i in 0u64..m.params.len() { params.push(m.params[i].clone_slot()) }
+
+    let audio_bufs = Vec.with_capacity<f32>(m.audio_bufs.len())
+    for i in 0u64..m.audio_bufs.len() { audio_bufs.push(m.audio_bufs[i]) }
+    let float_bufs = Vec.with_capacity<f32>(m.float_bufs.len())
+    for i in 0u64..m.float_bufs.len() { float_bufs.push(m.float_bufs[i]) }
+    let int_bufs = Vec.with_capacity<i32>(m.int_bufs.len())
+    for i in 0u64..m.int_bufs.len() { int_bufs.push(m.int_bufs[i]) }
+    let bool_bufs = Vec.with_capacity<u8>(m.bool_bufs.len())
+    for i in 0u64..m.bool_bufs.len() { bool_bufs.push(m.bool_bufs[i]) }
+    let time_bufs = Vec.with_capacity<f32>(m.time_bufs.len())
+    for i in 0u64..m.time_bufs.len() { time_bufs.push(m.time_bufs[i]) }
+    let trigger_bufs = Vec.with_capacity<u8>(m.trigger_bufs.len())
+    for i in 0u64..m.trigger_bufs.len() { trigger_bufs.push(m.trigger_bufs[i]) }
+
+    let clock_rts = Vec.with_capacity<ClockRt>(m.clock_rts.len())
+    for i in 0u64..m.clock_rts.len() { clock_rts.push(m.clock_rts[i]) }
+    let counter_rts = Vec.with_capacity<CounterRt>(m.counter_rts.len())
+    for i in 0u64..m.counter_rts.len() { counter_rts.push(m.counter_rts[i]) }
+    let prob_rts = Vec.with_capacity<ProbRt>(m.prob_rts.len())
+    for i in 0u64..m.prob_rts.len() { prob_rts.push(m.prob_rts[i]) }
+    let trig_delay_rts = Vec.with_capacity<TrigDelayRt>(m.trig_delay_rts.len())
+    for i in 0u64..m.trig_delay_rts.len() { trig_delay_rts.push(m.trig_delay_rts[i].clone_rt()) }
+    let osc_rts = Vec.with_capacity<OscRt>(m.osc_rts.len())
+    for i in 0u64..m.osc_rts.len() { osc_rts.push(m.osc_rts[i].clone_rt()) }
+    let adsr_rts = Vec.with_capacity<AdsrRt>(m.adsr_rts.len())
+    for i in 0u64..m.adsr_rts.len() { adsr_rts.push(m.adsr_rts[i]) }
+    let svf_rts = Vec.with_capacity<SvfRt>(m.svf_rts.len())
+    for i in 0u64..m.svf_rts.len() { svf_rts.push(m.svf_rts[i]) }
+    let delay_rts = Vec.with_capacity<DelayRt>(m.delay_rts.len())
+    for i in 0u64..m.delay_rts.len() { delay_rts.push(m.delay_rts[i].clone_rt()) }
+
+    CompiledMetaSound {
+        sample_rate: m.sample_rate, block_size: m.block_size,
+        sample_clock: m.sample_clock, blocks_rendered: m.blocks_rendered,
+        topo_names: move topo_names, plan: move plan, params: move params,
+        num_audio_wires: m.num_audio_wires, num_float_wires: m.num_float_wires,
+        num_int_wires: m.num_int_wires, num_bool_wires: m.num_bool_wires,
+        num_time_wires: m.num_time_wires, num_trigger_wires: m.num_trigger_wires,
+        audio_bufs: move audio_bufs, float_bufs: move float_bufs,
+        int_bufs: move int_bufs, bool_bufs: move bool_bufs,
+        time_bufs: move time_bufs, trigger_bufs: move trigger_bufs,
+        clock_rts: move clock_rts, counter_rts: move counter_rts,
+        prob_rts: move prob_rts, trig_delay_rts: move trig_delay_rts,
+        osc_rts: move osc_rts, adsr_rts: move adsr_rts,
+        svf_rts: move svf_rts, delay_rts: move delay_rts,
+        out_l_wire: m.out_l_wire, out_r_wire: m.out_r_wire,
+        out_gain: m.out_gain, out_soft_limit: m.out_soft_limit,
+    }
+}

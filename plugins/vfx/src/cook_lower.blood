@@ -1,0 +1,740 @@
+/// Lowers a whole effect with its shapes, emitters and variants.
+namespace pe_vfx
+
+// ============================================================================
+// Core Effect Lowering (`plugins/vfx/src/cook/lower.rs`)
+// ============================================================================
+
+priv fn lower_parameter(label: str, d: std.json.Value) -> PlanParam fails { VfxError } {
+    let is_asset = jget_or_null(d, "type").as_str().unwrap_or("") == "asset"
+    check_fields(
+        d,
+        if is_asset { "type kind unit default values affects binding smooth" }
+        else { "type unit min max default smooth binding values affects" },
+    )?
+    if jget(d, "unit") is .Some(u) {
+        let .Some(us) = u.as_str() else { fail vfx_err("expected unit label") }
+        let ub: [u8] = us
+        if ub.len() == 0u64 || ub.len() > 48u64 { fail vfx_err("expected unit label") }
+        for i in 0u64..ub.len() { if ub[i] < 32u8 || ub[i] == 127u8 { fail vfx_err("expected unit label") } }
+    }
+    let kind = if is_asset {
+        KIND_SPLINE + check_selector(d, "kind", "spline mask mesh vectorField distanceField", "")?
+    } else {
+        check_selector(d, "type", "number integer boolean enum vector color curve gradient", "number")?
+    }
+    let p = PlanParam.default()
+    p.key = vfx_key(label)
+    p.kind = kind
+    p.binding = check_selector(d, "binding", "manual age speed distance wind windSpeed", "manual")?
+    p.smooth = check_num(d, "smooth", 0.0f32, 0.0f32, 3600.0f32)?
+    if (kind == 1u32 || kind == 2u32 || kind_is_named(kind)) && (p.smooth > 0.0f32 || p.binding > 0u32) {
+        fail vfx_err("discrete parameters need manual, unsmoothed values")
+    }
+    if p.binding != 0u32 && p.kind != (if p.binding == 4u32 { 4u32 } else { 0u32 }) {
+        fail vfx_err("wind requires vector. Age, speed, distance and windSpeed require number")
+    }
+    if kind == 2u32 {
+        p.max[0u64] = 1.0f32
+        p.default_val[0u64] = if check_flag(d, "default")? { 1.0f32 } else { 0.0f32 }
+    } else if kind == 3u32 || (kind >= KIND_CURVE && kind <= KIND_DISTANCE_FIELD) {
+        if kind >= KIND_CURVE && (jhas(d, "min") || jhas(d, "max")) {
+            fail vfx_err("resource choices use values, not numeric bounds")
+        }
+        let values = check_arr(d, "values", 1u64, if kind == 3u32 { 256u64 } else { 32u64 })?
+        let seen = pe_codec.SortedMap.new<bool>()
+        let def_val = jget_or_null(d, "default")
+        let def_idx: i64 = -1i64
+        for i in 0u64..values.len() {
+            let .Some(lbl) = values[i].as_str() else { fail vfx_err("choice labels must be strings") }
+            if seen.contains(lbl) { fail vfx_err("duplicate choice label") }
+            let _ = seen.insert(lbl.clone(), true)
+            if jequal(values[i], def_val) { def_idx = i.to_i64() }
+        }
+        if def_idx < 0i64 { fail vfx_err("default must name a declared choice") }
+        p.default_val[0u64] = def_idx.to_f32()
+        p.max[0u64] = (values.len() - 1u64).to_f32()
+    } else if kind == 4u32 || kind == 5u32 {
+        p.max = if kind == 5u32 { [256.0f32, 256.0f32, 256.0f32, 1.0f32] } else { [100000.0f32; 4] }
+        if kind == 4u32 { p.min = [-100000.0f32; 4] }
+        if jget(d, "min") is .Some(a) { p.min = check_vec4(a, "min")? }
+        if jget(d, "max") is .Some(b) { p.max = check_vec4(b, "max")? }
+        p.default_val = if kind == 5u32 { check_color(jget_or_null(d, "default"))? } else { check_vec4(jget_or_null(d, "default"), "default")? }
+    } else {
+        p.min[0u64] = check_float(jget_or_null(d, "min"), "min", -1.0e6f32, 1.0e6f32)?
+        p.max[0u64] = check_float(jget_or_null(d, "max"), "max", p.min[0u64], 1.0e6f32)?
+        p.default_val[0u64] = check_float(jget_or_null(d, "default"), "default", p.min[0u64], p.max[0u64])?
+        if kind == 1u32 {
+            if std.f32.floor(p.min[0u64]) != p.min[0u64]
+                || std.f32.floor(p.max[0u64]) != p.max[0u64]
+                || std.f32.floor(p.default_val[0u64]) != p.default_val[0u64] {
+                fail vfx_err("expected integer bounds and default")
+            }
+        }
+    }
+    for i in 0u64..4u64 {
+        if p.min[i] > p.default_val[i] || p.default_val[i] > p.max[i] {
+            fail vfx_err("default outside declared bounds")
+        }
+    }
+    p
+}
+
+priv fn lower_multiplier(s: CookSystem, v: std.json.Value, k: str, default_val: f32) -> (f32, u32) fails { VfxError } {
+    let x = jget_or_null(v, k)
+    if !x.is_object() { return (check_num(v, k, default_val, 0.0f32, 1.0e7f32)?, 0u32) }
+    check_fields(x, "param scale")?
+    let index = s.lookup(check_string(x, "param")?)?
+    let param = s.plan.params[index.to_u64() - 1u64]
+    if param.kind > 3u32 || param.min[0u64] < 0.0f32 {
+        fail vfx_err("${k}.param: expected nonnegative scalar multiplier")
+    }
+    (check_num(x, "scale", 1.0f32, 0.0f32, 1.0e7f32)?, index)
+}
+
+priv fn lower_render(r: std.json.Value) -> (u32, Vec<std.json.Value>, Option<NativeLight>, Option<SurfaceFilter>, f32) fails { VfxError } {
+    let flags: u32 = 0u32
+    let passes = Vec.new<std.json.Value>()
+    let light: Option<NativeLight> = .None
+    let filter: Option<SurfaceFilter> = .None
+    let soft_fade: Option<f32> = .None
+    let list = check_arr(r, "render", 1u64, 6u64)?
+    for i in 0u64..list.len() {
+        let rr = list[i]
+        let which = check_selector(rr, "type", "sprite mesh ribbon decal light distortion", "sprite")?
+        if which == 4u32 && check_selector(rr, "transport", "screen native", "screen")? == 1u32 {
+            check_fields(rr, "type transport lumens radius priority scattering")?
+            light = .Some(NativeLight {
+                lumens: check_float(jget_or_null(rr, "lumens"), "render.light.lumens", 0.0f32, 200000.0f32)?
+                radius: check_float(jget_or_null(rr, "radius"), "render.light.radius", 0.1f32, 100.0f32)?
+                priority: check_uint(rr, "priority", 0u32, 0u32, 0xffff_ffffu32)?
+                scattering: check_num(rr, "scattering", 0.0f32, 0.0f32, 4.0f32)?
+            })
+        } else if which == 4u32 {
+            check_fields(rr, "type appearance soft softFadeDistance align blend emissive transport")?
+        } else if which == 3u32 {
+            check_fields(rr, "type appearance soft softFadeDistance align blend emissive materialFilter")?
+            if jget(rr, "materialFilter") is .Some(row) {
+                let f = surfaces_parse(row) catch {
+                    VfxError { message } => fail vfx_err("render.decal.materialFilter.${message}")
+                }
+                filter = .Some(f)
+            }
+        } else {
+            check_fields(rr, "type appearance soft softFadeDistance align blend emissive")?
+        }
+        if (flags & (1u32 << which)) != 0u32 { fail vfx_err("render: duplicate renderer") }
+        flags = flags | (1u32 << which)
+        if check_selector(rr, "blend", "alpha add", "alpha")? != 0u32 { flags = flags | 64u32 }
+        if check_flag(rr, "emissive")? { flags = flags | 128u32 }
+        if check_flag(rr, "soft")? { flags = flags | 512u32 }
+        if jget(rr, "softFadeDistance") is .Some(raw_fade) {
+            if jget_or_null(rr, "soft") is .Bool { value: false } {
+                fail vfx_err("render.softFadeDistance requires soft: true (or omitted)")
+            }
+            let dist = check_float(raw_fade, "render.softFadeDistance", 1.0e-4f32, 1.0e5f32)?
+            if soft_fade is .Some(prev) {
+                if prev != dist {
+                    fail vfx_err("render: conflicting softFadeDistance values on one emitter")
+                }
+            }
+            soft_fade = .Some(dist)
+            flags = flags | 512u32
+        }
+        let align = check_selector(rr, "align", "camera velocity axis", "camera")?
+        if align == 1u32 { flags = flags | 256u32 } else if align == 2u32 { flags = flags | 1024u32 }
+        let app = check_selector(rr, "appearance", "generic water flame leaf mist flipbook", "generic")?
+        if app != 0u32 && (flags & 0xf000u32) != 0u32 { fail vfx_err("render: only one appearance per emitter") }
+        flags = flags | (app << 12u32)
+        passes.push(jget_or_null(rr, "type"))
+    }
+    (flags, move passes, light, filter, match soft_fade { .Some(v) => v, .None => 0.0f32 })
+}
+
+priv fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0u64] - b[0u64]; let dy = a[1u64] - b[1u64]; let dz = a[2u64] - b[2u64]
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn lower_shape(s: CookSystem, mut e: PlanEmitter, x: std.json.Value, mut pts: [[f32; 4]; 32]) fails { VfxError } {
+    check_fields(x, "type from to at radius scale points weights triangles")?
+    e.shape = check_selector(x, "type", "point line box sphere disc cone spline mask mesh", "point")?
+    let (radius, radius_param) = lower_multiplier(s, x, "radius", 0.0f32)?
+    let (scale_val, scale_param) = lower_multiplier(s, x, "scale", 1.0f32)?
+    if radius_param != 0u32 && scale_param != 0u32 {
+        fail vfx_err("specify a parameter binding on either radius or scale, not both")
+    }
+    if radius_param != 0u32 && !(e.shape >= 3u32 && e.shape <= 5u32) {
+        fail vfx_err("radius parameter binding requires shape.type sphere, disc or cone")
+    }
+    e.radius = radius
+    e.shape_scale_param = if radius_param != 0u32 { radius_param } else { scale_param }
+    let collapse_static = scale_val == 0.0f32 && e.shape_scale_param == 0u32
+    e.shape_scale = if e.shape_scale_param == 0u32 && (scale_val == 1.0f32 || collapse_static) { 0.0f32 } else { scale_val }
+    if e.shape == 1u32 || e.shape == 2u32 || e.shape == 5u32 {
+        e.a = check_vec3(jget_or_null(x, "from"), "from")?
+        e.b = check_vec3(jget_or_null(x, "to"), "to")?
+    } else {
+        e.a = check_xyz(x, "at", [0.0f32; 3])?
+    }
+    let total: f32 = 0.0f32
+    if e.shape == 6u32 || e.shape == 7u32 {
+        let rows = check_arr(x, "points", if e.shape == 6u32 { 2u64 } else { 1u64 }, 32u64)?
+        let weights = if e.shape == 7u32 { check_arr(x, "weights", rows.len(), rows.len())? } else { Vec.new<std.json.Value>() }
+        let prev: Option<[f32; 3]> = .None
+        for i in 0u64..rows.len() {
+            let pos = check_vec3(rows[i], "point")?
+            let inc = if e.shape == 7u32 {
+                check_float(weights[i], "weight", 0.0f32, 1.0e6f32)?
+            } else {
+                match prev { .Some(p) => dist3(p, pos), .None => 0.0f32 }
+            }
+            total = total + inc
+            pts[i] = [pos[0u64], pos[1u64], pos[2u64], total]
+            e.point_count += 1u32
+            prev = .Some(pos)
+        }
+    }
+    if e.shape == 8u32 {
+        let tris = check_arr(x, "triangles", 1u64, 10u64)?
+        for j in 0u64..tris.len() {
+            let row = tris[j]
+            match row {
+                .List { items } => {
+                    if items.len() != 3u64 { fail vfx_err("triangles[${j}]: expected three positions") }
+                    let a = check_vec3(items[0u64], "triangles")?
+                    let b = check_vec3(items[1u64], "triangles")?
+                    let c = check_vec3(items[2u64], "triangles")?
+                    let u = v3_sub(b, a); let v = v3_sub(c, a)
+                    let cr = v3_cross(u, v)
+                    let area = 0.5f32 * dist3(cr, [0.0f32; 3])
+                    if !(area > 0.0f32 && std.f32.is_finite(area)) {
+                        fail vfx_err("triangles[${j}]: degenerate surface")
+                    }
+                    total = total + area
+                    let tri_pts = [a, b, c]
+                    for ti in 0u64..3u64 {
+                        let p = tri_pts[ti]
+                        pts[e.point_count.to_u64()] = [p[0u64], p[1u64], p[2u64], total]
+                        e.point_count += 1u32
+                    }
+                }
+                _ => fail vfx_err("triangles[${j}]: expected three positions")
+            }
+        }
+    }
+    if e.shape >= 6u32 && !(total > 0.0f32 && std.f32.is_finite(total)) {
+        fail vfx_err("expected positive length or total weight")
+    }
+    if e.shape >= 7u32 {
+        for i in 0u64..e.point_count.to_u64() { pts[i][3u64] = pts[i][3u64] / total }
+    }
+    if collapse_static {
+        e.radius = 0.0f32
+        if e.shape == 1u32 || e.shape == 2u32 {
+            let mid: [f32; 3] = [
+                0.5f32 * (e.a[0u64] + e.b[0u64]),
+                0.5f32 * (e.a[1u64] + e.b[1u64]),
+                0.5f32 * (e.a[2u64] + e.b[2u64]),
+            ]
+            e.a = mid; e.b = mid
+        } else if e.shape >= 6u32 {
+            for i in 0u64..e.point_count.to_u64() { pts[i][0u64] = 0.0f32; pts[i][1u64] = 0.0f32; pts[i][2u64] = 0.0f32 }
+        }
+    }
+}
+
+priv fn lower_emitter(mut s: CookSystem, ei: u64, r: std.json.Value, doc: std.json.Value) -> PlanEmitter fails { VfxError } {
+    check_fields(r, "id space init spawn start duration period capacity overflow shape render update events fallback presentation description")?
+    let e = PlanEmitter.default()
+    e.key = vfx_key(s.names[ei])
+    e.first = s.slots
+    e.capacity = check_uint(r, "capacity", 0u32, 1u32, PLAN_MAX_SLOTS)?
+    let sp_sel = check_selector(r, "space", "world local", "world")?
+    let ov_sel = check_selector(r, "overflow", "drop replaceOldest", "drop")?
+    e.flags = sp_sel | (ov_sel << 1u32)
+    e.start = check_seconds(r, "start")?
+    e.duration = if jhas(r, "duration") { check_seconds(r, "duration")? } else { check_seconds(doc, "duration")? }
+    e.period = if jhas(r, "period") { check_seconds(r, "period")? } else { check_seconds(doc, "period")? }
+
+    let spawn = jget_or_null(r, "spawn")
+    check_fields(spawn, "rate perMetre bursts eventOnly inherit teleport bridge modules")?
+    let (rt, rtp) = lower_multiplier(s, spawn, "rate", 0.0f32)?
+    e.rate = rt; e.rate_param = rtp
+    e.per_metre = check_num(spawn, "perMetre", 0.0f32, 0.0f32, 1.0e6f32)?
+    e.teleport = check_num(spawn, "teleport", 10.0f32, 0.0f32, 1.0e5f32)?
+    e.inherit = check_num(spawn, "inherit", 0.0f32, -16.0f32, 16.0f32)?
+    if check_flag(spawn, "bridge")? { e.flags = e.flags | 4u32 }
+    let bursts = check_arr(spawn, "bursts", 0u64, 8u64)?
+    for j in 0u64..bursts.len() {
+        check_fields(bursts[j], "time count")?
+        e.bursts[j] = [check_seconds(bursts[j], "time")?, check_uint(bursts[j], "count", 0u32, 1u32, PLAN_MAX_SLOTS)?]
+        e.burst_count += 1u32
+    }
+    if check_flag(spawn, "eventOnly")? && (e.burst_count != 0u32 || e.per_metre > 0.0f32 || e.rate > 0.0f32) {
+        fail vfx_err("spawn.eventOnly conflicts with continuous and scheduled births")
+    }
+    if check_flag(doc, "loop")? && e.period == 0u32 { e.period = e.duration }
+    if e.period > 0u32 && e.duration > e.period { fail vfx_err("duration cannot exceed period") }
+    for bi in 0u64..e.burst_count.to_u64() {
+        let bt = e.bursts[bi][0u64]
+        if (e.duration != 0u32 && bt >= e.duration) || (e.period != 0u32 && bt >= e.period) {
+            fail vfx_err("spawn.bursts: tick ${bt} outside emission window")
+        }
+    }
+
+    if jget(r, "shape") is .Some(x) {
+        let pts = [[0.0f32; 4]; 32]
+        lower_shape(s, mut e, x, mut pts) catch { VfxError { message } => fail vfx_err("shape.${message}") }
+        for k in 0u64..32u64 { s.plan.points[ei * 32u64 + k] = pts[k] }
+    }
+    if s.variants.get_view(variant_key(s.names[ei], "")) is .Some(vc_ref) {
+        let vc = vc_ref.duplicate()
+        let slot = s.lookup(vc.param)?
+        s.plan.choices.shapes[ei] = slot
+        let count = e.point_count.to_u64()
+        if count * vc.items.len() > 32u64 {
+            fail vfx_err("shape.asset.${vc.param}: all variants must fit 32 points")
+        }
+        for ord in 1u64..vc.items.len() {
+            let next_e = PlanEmitter.default()
+            let pts = [[0.0f32; 4]; 32]
+            lower_shape(s, mut next_e, vc.items[ord], mut pts) catch {
+                VfxError { message } => fail vfx_err("shape.asset.${vc.param}[${ord}]: ${message}")
+            }
+            if next_e.shape != e.shape || next_e.point_count != e.point_count {
+                fail vfx_err("shape.asset.${vc.param}[${ord}]: expected the same shape and ${count} points")
+            }
+            for k in 0u64..count { s.plan.points[ei * 32u64 + ord * count + k] = pts[k] }
+        }
+    }
+
+    let init = jget_or_null(r, "init")
+    check_fields(init, "life velocity spread width tint stretch scalePosition")?
+    if jget(init, "scalePosition") is .Some(x) {
+        check_fields(x, "param")?
+        let index = s.lookup(check_string(x, "param")?)?
+        let param = s.plan.params[index.to_u64() - 1u64]
+        if param.kind > 1u32 || param.min[0u64] < 0.0f32 || param.max[0u64] > 1024.0f32 {
+            fail vfx_err("init.scalePosition.param: expected scalar bounded within 0..1024")
+        }
+        e.flags = e.flags | (index << 8u32)
+    }
+    e.life = check_float(jget_or_null(init, "life"), "init.life", 1.0f32 / 60.0f32, 3600.0f32)?
+    e.velocity = check_xyz(init, "velocity", [0.0f32; 3])?
+    e.spread = check_xyz(init, "spread", [0.0f32; 3])?
+    for k in 0u64..3u64 { if e.spread[k] < 0.0f32 { fail vfx_err("init.spread: negative extent") } }
+    let (w, wp) = lower_multiplier(s, init, "width", 0.12f32)?
+    e.width = w; e.width_param = wp
+    e.stretch = check_num(init, "stretch", 1.0f32, 0.0f32, 128.0f32)?
+    e.tint = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    if jget(init, "tint") is .Some(t) {
+        if t.is_object() {
+            e.tint_param = s.lookup(check_string(t, "param")?)?
+            if s.plan.params[e.tint_param.to_u64() - 1u64].kind != 5u32 {
+                fail vfx_err("init.tint.param: expected a color parameter")
+            }
+        } else {
+            e.tint = check_color(t)?
+        }
+    }
+
+    let evs = check_arr(r, "events", 0u64, 8u64)?
+    for j in 0u64..evs.len() {
+        let ev = evs[j]
+        let on = check_selector(ev, "on", "firstContact contact death birth module", "firstContact")?
+        if on == MODULE_EVENT {
+            check_fields(ev, "on emit count inherit tint follow version name module attribute crossing threshold copy")?
+            on = on + j.to_u32()
+        } else {
+            check_fields(ev, "on emit count inherit tint follow")?
+        }
+        let target = s.emitter_idx(check_string(ev, "emit")?)?
+        let cnt = check_uint(ev, "count", 1u32, 1u32, 256u32)?
+        let inh = check_num(ev, "inherit", 0.0f32, -16.0f32, 16.0f32)?
+        let fl: u32 = (if check_flag(ev, "tint")? { 1u32 } else { 0u32 }) | (if check_flag(ev, "follow")? { 2u32 } else { 0u32 })
+        e.events[j] = PlanEvent { on, target, count: cnt, inherit: inh, flags: fl }
+        e.event_count += 1u32
+    }
+
+    let (main, passes, light, filter, soft_fade) = lower_render(r)?
+    e.render = main
+    e.soft_fade_distance = soft_fade
+    if light is .Some(spec) {
+        s.plan.magic = PLAN_LIGHT_MAGIC
+        s.plan.lights[ei] = spec
+        e.flags = e.flags | NATIVE_LIGHT
+    }
+    let fallback = jnull()
+    if jget(r, "fallback") is .Some(lod) {
+        check_fields(lod, "through render minimumRatePercent trailPercent")?
+        let (draw, choices, _, _, _) = lower_render(lod) catch {
+            VfxError { message } => fail vfx_err("fallback.${message}")
+        }
+        if (draw & 63u32) != 1u32 && (draw & 63u32) != 4u32 {
+            fail vfx_err("fallback.render: expected a single sprite or ribbon")
+        }
+        let through = check_uint(lod, "through", 1u32, 0u32, 2u32)?
+        let floor = check_uint(lod, "minimumRatePercent", 0u32, 0u32, 100u32)?
+        let tail = check_uint(lod, "trailPercent", 100u32, 1u32, 100u32)?
+        if tail < 100u32 && (draw & 4u32) == 0u32 { fail vfx_err("fallback.trailPercent requires a ribbon") }
+        e.render = e.render | (draw << 16u32)
+        e.flags = e.flags | (through << 5u32) | (floor << 16u32) | (tail << 24u32)
+        let fb = JObj.new()
+        fb.put("through", ju32(through)); fb.put("minimumRatePercent", ju32(floor))
+        fb.put("trailPercent", ju32(tail)); fb.put("renderers", jlist(move choices))
+        fb.put("flags", ju32(draw)); fb.put("policy", jstr("committed instance tier, inclusive"))
+        fallback = fb.build()
+    }
+
+    let writers = behavior_lower(mut s, ei, mut e, r)?
+    let app_desc = appearance_describe(s, e, r)
+    let info = JObj.new()
+    info.put("id", jstr(s.names[ei])); info.put("key", ju32(e.key))
+    info.put("first", ju32(e.first)); info.put("capacity", ju32(e.capacity))
+    info.put("order", ju64(ei)); info.put("startTick", ju32(e.start))
+    info.put("durationTicks", ju32(e.duration)); info.put("periodTicks", ju32(e.period))
+    info.put("renderers", jlist(move passes)); info.put("events", jget_or_null(r, "events"))
+    info.put("mode", jstr(check_text(r, "space", "world")?))
+    info.put("drawScale", jget_or_null(init, "scalePosition"))
+    info.put("lastWriter", move writers); info.put("appearanceSources", move app_desc)
+    info.put("modules", ju32(e.module_count)); info.put("flags", ju32(main))
+    info.put("fallback", move fallback)
+    let info_val = info.build()
+
+    // Force frames metadata
+    let forces = Vec.new<std.json.Value>()
+    if jget(r, "update") is .Some(uarr) {
+        if uarr is .List { items } {
+            for step in 0u64..items.len() {
+                let op = e.modules[step].op
+                let fr = if op == OP_GRAVITY || op == OP_ATTRACT || op == OP_VORTEX || op == OP_ORBIT {
+                    "world"
+                } else if op >= OP_INSTANCE_GRAVITY && op <= OP_INSTANCE_ORBIT {
+                    "instance"
+                } else {
+                    ""
+                }
+                if !fr.is_empty() {
+                    let fo = JObj.new()
+                    fo.put("id", jget_or_null(items[step], "id"))
+                    fo.put("type", jget_or_null(items[step], "type"))
+                    fo.put("step", ju64(step)); fo.put("frame", jstr(fr))
+                    fo.put("explicit", jbool(jhas(items[step], "frame")))
+                    forces.push(fo.build())
+                }
+            }
+        }
+    }
+    if !forces.is_empty() { jset(mut info_val, "forceFrames", jlist(move forces)) }
+    if filter is .Some(spec) {
+        jset(mut info_val, "materialFilter", surfaces_describe(spec, ei))
+        s.surfaces[ei] = .Some(spec)
+    }
+    if light is .Some(spec) {
+        jset(mut info_val, "flags", ju32((main & (16u32 ^ 0xffff_ffffu32)) | NATIVE_DRAW))
+        let nl = JObj.new()
+        nl.put("channel", jstr("lamps")); nl.put("lumens", jf32(spec.lumens))
+        nl.put("radius", jf32(spec.radius)); nl.put("priority", ju32(spec.priority))
+        nl.put("scattering", jf32(spec.scattering)); nl.put("screenFallback", jbool(false))
+        jset(mut info_val, "nativeLight", nl.build())
+    }
+    if soft_fade > 0.0f32 { jset(mut info_val, "softFadeDistance", jf32(soft_fade)) }
+    s.info.push(move info_val)
+    e
+}
+
+priv fn inputs_bind_param(obj: std.json.Value, label: str) -> bool {
+    match obj {
+        .Object { values, .. } => {
+            for i in 0u64..values.len() {
+                if jget_or_null(values[i], "param").as_str().unwrap_or("") == label { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn lower_usage(mut s: CookSystem, doc: std.json.Value) fails { VfxError } {
+    let pks = s.params.keys_cloned()
+    let em_list = jget_or_null(doc, "emitters")
+    let mod_list = jget_or_null(doc, "modules")
+    for pi in 0u64..pks.len() {
+        let label = pks[pi]
+        let index = match s.params.get_cloned(label) { .Some(v) => v, .None => 0u32 }
+        let slot = index + 1u32
+        let spawn = Vec.new<str>()
+        let live = Vec.new<str>()
+        for i in 0u64..s.names.len() {
+            let e = s.plan.emitters[i]
+            let id = s.names[i]
+            let edoc = match em_list { .List { items } => if i < items.len() { jclone(items[i]) } else { jnull() }, _ => jnull() }
+            let pres = jget_or_null(edoc, "presentation")
+            if inputs_bind_param(jget_or_null(pres, "inputs"), label) {
+                live.push("emitters.${id}.presentation")
+            }
+            if inputs_bind_param(jget_or_null(jget_or_null(pres, "grid"), "inputs"), label) {
+                live.push("emitters.${id}.presentation.grid")
+            }
+            if e.rate_param == slot { spawn.push("emitters.${id}.spawn.rate") }
+            if s.plan.choices.shapes[i] == slot || e.shape_scale_param == slot {
+                spawn.push("emitters.${id}.shape")
+            }
+            if e.width_param == slot { live.push("emitters.${id}.init.width") }
+            if e.tint_param == slot { live.push("emitters.${id}.init.tint") }
+            if ((e.flags >> 8u32) & 255u32) == slot { live.push("emitters.${id}.init.scalePosition") }
+            let upd_arr = jget_or_null(edoc, "update")
+            let upd_len = match upd_arr { .List { items } => items.len(), _ => 0u64 }
+            let smods = jget_or_null(jget_or_null(edoc, "spawn"), "modules")
+            for j in 0u64..e.module_count.to_u64() {
+                let m = e.modules[j]
+                let m_inputs = if m.op == OP_CUSTOM || op_is_initializer(m.op) {
+                    let mdoc = match mod_list { .List { items } => if m.mode.to_u64() < items.len() { jclone(items[m.mode.to_u64()]) } else { jnull() }, _ => jnull() }
+                    inputs_bind_param(jget_or_null(mdoc, "inputs"), label)
+                } else {
+                    false
+                }
+                if op_is_initializer(m.op) {
+                    if m_inputs {
+                        let sidx = j - upd_len
+                        let step = match smods { .List { items } => if sidx < items.len() { jclone(items[sidx]) } else { jnull() }, _ => jnull() }
+                        spawn.push("emitters.${id}.spawn.modules.${check_string(step, "id")?}")
+                    }
+                    continue
+                }
+                let step = match upd_arr { .List { items } => if j < items.len() { jclone(items[j]) } else { jnull() }, _ => jnull() }
+                let sid = check_string(step, "id")?
+                let selected = match s.variants.get_view(variant_key(id, sid)) {
+                    .Some(vc) => vc.param == label
+                    .None => false
+                }
+                if m.param == slot || m_inputs || selected || (m.op == OP_FOLLOW && s.plan.choices.shapes[i] == slot) {
+                    live.push("emitters.${id}.update.${sid}")
+                }
+            }
+        }
+        let scope = if spawn.is_empty() && live.is_empty() {
+            "unused"
+        } else if !spawn.is_empty() && live.is_empty() {
+            "new"
+        } else if spawn.is_empty() && !live.is_empty() {
+            "live"
+        } else {
+            "both"
+        }
+        if scope == "unused" && s.plan.params[index.to_u64()].kind >= KIND_CURVE {
+            fail vfx_err("params.${label}: bind this resource parameter with asset.param")
+        }
+        let pdef = jget_or_null(jget_or_null(doc, "params"), label)
+        if jget(pdef, "affects") is .Some(decl) {
+            if decl.as_str().unwrap_or("") != scope {
+                fail vfx_err("params.${label}.affects: declared ${jbrief(decl)}, actual ${scope}")
+            }
+        }
+        let uo = JObj.new()
+        uo.put("affects", jstr(scope))
+        uo.put("new", jstrs(spawn.view_of()))
+        uo.put("live", jstrs(live.view_of()))
+        let _ = s.usage.insert(label.clone(), uo.build())
+    }
+}
+
+pub fn lower_with_variants(doc: std.json.Value, move variants: pe_codec.SortedMap<VariantChoice>) -> CookSystem fails { VfxError } {
+    check_fields(doc, "schema id seed seedPolicy params emitters modules duration loop period quality bounds graphics description parent overrides units")?
+    let _ = check_uint(doc, "schema", 1u32, 1u32, 1u32)?
+    let id = check_name(check_string(doc, "id")?)?
+    let s = CookSystem.new(move variants, jget_or_null(doc, "params"))
+    s.plan.magic = PLAN_MAGIC
+    s.plan.key = vfx_key(id)
+    s.plan.seed = check_uint(doc, "seed", 1u32, 0u32, 0xffff_ffffu32)?
+    s.plan.flags = if check_flag(doc, "loop")? { 1u32 } else { 0u32 }
+
+    if jget(doc, "units") is .Some(units) {
+        check_fields(units, "distance time velocity angular up color")?
+        if check_text(units, "distance", "m")? != "m" { fail vfx_err("units.distance must be m") }
+        if check_text(units, "time", "s")? != "s" { fail vfx_err("units.time must be s") }
+        if check_text(units, "velocity", "m/s")? != "m/s" { fail vfx_err("units.velocity must be m/s") }
+        if check_text(units, "angular", "rad")? != "rad" { fail vfx_err("units.angular must be rad") }
+        if check_text(units, "up", "+Y")? != "+Y" { fail vfx_err("units.up must be +Y") }
+        if check_text(units, "color", "linear")? != "linear" { fail vfx_err("units.color must be linear") }
+    }
+    if jget(doc, "bounds") is .Some(bounds) {
+        check_fields(bounds, "min max")?
+        let a = check_vec3(jget_or_null(bounds, "min"), "bounds.min")?
+        let b = check_vec3(jget_or_null(bounds, "max"), "bounds.max")?
+        for k in 0u64..3u64 {
+            if a[k] >= b[k] { fail vfx_err("bounds.max must exceed bounds.min on every axis") }
+        }
+    }
+
+    if jget(doc, "params") is .Some(entries) {
+        check_obj(entries, "params")?
+        // Preserve document insertion order matching Rust `serde_json` (`preserve_order` / IndexMap).
+        if entries is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            if n > 16u64 { fail vfx_err("params: expected at most 16") }
+            for i in 0u64..n {
+                let label = keys[i]
+                let d = values[i]
+                let _ = check_name(label)?
+                let p = lower_parameter(label, d) catch {
+                    VfxError { message } => fail vfx_err("params.${label}.${message}")
+                }
+                for prev in 0u64..i {
+                    if s.plan.params[prev].key == p.key {
+                        fail vfx_err("parameter key conflict on ${label}")
+                    }
+                }
+                s.plan.params[i] = p
+                if kind_is_named(p.kind) {
+                    let vals = check_arr(d, "values", 1u64, 256u64)?
+                    s.plan.choices.ranges[i] = [s.plan.choices.used, vals.len().to_u32()]
+                    let ckeys = Vec.with_capacity<u32>(vals.len())
+                    for vi in 0u64..vals.len() {
+                        let vs = vals[vi].as_str().unwrap_or("")
+                        let vb: [u8] = vs
+                        let dg = pe_codec.sha256_bytes(vb)
+                        let t0 = dg[0u64].to_u32() | (dg[1u64].to_u32() << 8u32) | (dg[2u64].to_u32() << 16u32) | (dg[3u64].to_u32() << 24u32)
+                        let t1 = dg[4u64].to_u32() | (dg[5u64].to_u32() << 8u32) | (dg[6u64].to_u32() << 16u32) | (dg[7u64].to_u32() << 24u32)
+                        let t2 = dg[8u64].to_u32() | (dg[9u64].to_u32() << 8u32) | (dg[10u64].to_u32() << 16u32) | (dg[11u64].to_u32() << 24u32)
+                        let dup = false
+                        for ck in 0u64..ckeys.len() { if ckeys[ck] == t0 { dup = true; break } }
+                        if t0 == 0u32 || dup {
+                            fail vfx_err("params.${label}.values: choice key collision on ${vs}, rename the option")
+                        }
+                        ckeys.push(t0)
+                        s.plan.choices.labels[s.plan.choices.used.to_u64()] = [t0, t1, t2]
+                        s.plan.choices.used += 1u32
+                    }
+                }
+                let _ = s.params.insert(label.clone(), i.to_u32())
+            }
+            s.plan.param_count = n.to_u32()
+        }
+    }
+
+    let mod_defs = check_arr(doc, "modules", 0u64, PLAN_PROGRAMS)?
+    let params_val = jget_or_null(doc, "params")
+    for i in 0u64..mod_defs.len() {
+        let def = mod_defs[i]
+        let label = check_name(check_string(def, "id")?)?
+        if s.programs.contains(label) { fail vfx_err("modules.${label}: duplicate ID") }
+        let _ = s.programs.insert(label.clone(), i.to_u32())
+        let linked = vir_bind_module(def, params_val)?
+        let comp = vir_compile_module(linked) catch {
+            VfxError { message } => fail vfx_err("modules.${label}.${message}")
+        }
+        s.plan.programs[i] = move comp.program
+        s.modules.push(move comp.report)
+    }
+    s.plan.program_count = mod_defs.len().to_u32()
+
+    let seed_flag = FLAG_FIXED_SEED * check_selector(doc, "seedPolicy", "instance fixed", "instance")?
+    let quality_flag = FLAG_FIXED_QUALITY * check_selector(doc, "quality", "adaptive fixed", "adaptive")?
+    let emitters = check_arr(doc, "emitters", 1u64, PLAN_EMITTERS)?
+    for i in 0u64..emitters.len() {
+        let label = check_name(check_string(emitters[i], "id")?)?
+        for j in 0u64..s.names.len() {
+            if vfx_key(s.names[j]) == vfx_key(label) {
+                fail vfx_err("emitters.${label}: duplicate ID or key")
+            }
+        }
+        s.names.push(move label)
+    }
+    s.plan.emitter_count = emitters.len().to_u32()
+    for i in 0u64..emitters.len() {
+        let label = s.names[i]
+        let e = lower_emitter(mut s, i, emitters[i], doc) catch {
+            VfxError { message } => fail vfx_err("emitters.${label}.${message}")
+        }
+        if jget(emitters[i], "presentation") is .Some(pdef) {
+            presentation_compile(mut s, i, e, pdef) catch {
+                VfxError { message } => fail vfx_err("emitters.${label}.presentation: ${message}")
+            }
+        }
+        e.flags = e.flags | seed_flag | quality_flag
+        let next_slots = s.slots.to_u64() + e.capacity.to_u64()
+        if next_slots > PLAN_MAX_SLOTS.to_u64() {
+            fail vfx_err("emitters.${label}.capacity: aggregate exceeds ${PLAN_MAX_SLOTS} slots")
+        }
+        s.slots = next_slots.to_u32()
+        s.plan.emitters[i] = e
+    }
+    for i in 0u64..emitters.len() {
+        let label = s.names[i]
+        let e = s.plan.emitters[i]
+        birth_describe(mut s, i, e, jget_or_null(emitters[i], "spawn")) catch {
+            VfxError { message } => fail vfx_err("emitters.${label}.${message}")
+        }
+    }
+    signals_link(mut s, doc, emitters.view_of())?
+    response_link(mut s)?
+    if s.plan.choices.used != 0u32 { s.plan.magic = PLAN_CHOICE_MAGIC }
+    lower_usage(mut s, doc)?
+
+    // Acyclic child graph check + capacity estimates
+    let reach = [0u32; 16]
+    let rates = [0.0f32; 16]
+    let indegree = [0u32; 16]
+    for i in 0u64..emitters.len() {
+        let e = s.plan.emitters[i]
+        rates[i] = e.rate * (if e.rate_param == 0u32 { 1.0f32 } else { s.plan.params[e.rate_param.to_u64() - 1u64].max[0u64] })
+        for j in 0u64..e.event_count.to_u64() {
+            let t = e.events[j].target.to_u64()
+            reach[i] = reach[i] | (1u32 << t.to_u32())
+            indegree[t] += 1u32
+        }
+    }
+    for j in 0u64..emitters.len() {
+        for i in 0u64..emitters.len() {
+            if (reach[i] & (1u32 << j.to_u32())) != 0u32 { reach[i] = reach[i] | reach[j] }
+        }
+    }
+    for i in 0u64..emitters.len() {
+        if (reach[i] & (1u32 << i.to_u32())) != 0u32 {
+            fail vfx_err("emitters.${s.names[i]}.events: cyclic child graph")
+        }
+    }
+    for _ in 0u64..emitters.len() {
+        let pick: i64 = -1i64
+        for k in 0u64..emitters.len() {
+            if indegree[k] == 0u32 { pick = k.to_i64(); break }
+        }
+        if pick < 0i64 { fail vfx_err("cyclic child graph") }
+        let i = pick.to_u64()
+        let e = s.plan.emitters[i]
+        let estimate = std.f32.ceil(rates[i] * e.life)
+        jset(mut s.info[i], "estimatedRate", jf32(rates[i]))
+        jset(mut s.info[i], "lifetimeCapacityEstimate", jf32(estimate))
+        indegree[i] = 0xffff_ffffu32
+        let writes_life = jget_or_null(jget_or_null(s.info[i], "spawnPrograms"), "writesLifetime").as_bool().unwrap_or(false)
+        if writes_life {
+            jset(mut s.info[i], "lifetimeCapacityEstimate", jnull())
+            let w = JObj.new()
+            w.put("rule", jstr("capacity.dynamicLife"))
+            w.put("path", jstr("emitters.${s.names[i]}.spawn.modules"))
+            w.put("basis", jstr("A birth module writes life. Use a fixed-seed report to measure peak occupancy."))
+            s.warnings.push(w.build())
+        } else if estimate > e.capacity.to_f32() {
+            let w = JObj.new()
+            w.put("rule", jstr("capacity.risk"))
+            w.put("path", jstr("emitters.${s.names[i]}.capacity"))
+            w.put("slots", ju32(e.capacity))
+            w.put("estimated", jf32(estimate))
+            w.put("basis", jstr("rate × lifetime, one event per edge, excludes bursts, repeated crossings and early death"))
+            s.warnings.push(w.build())
+        }
+        for j in 0u64..e.event_count.to_u64() {
+            let k = e.events[j].target.to_u64()
+            rates[k] = rates[k] + rates[i] * e.events[j].count.to_f32()
+            indegree[k] -= 1u32
+        }
+    }
+    if !plan_valid(s.plan) { fail vfx_err("compiled plan violates the runtime layout or value bounds") }
+    s
+}
+
+pub fn lower_single(doc: std.json.Value) -> CookSystem fails { VfxError } {
+    lower_with_variants(doc, pe_codec.SortedMap.new<VariantChoice>())?
+}

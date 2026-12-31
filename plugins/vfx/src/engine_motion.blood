@@ -1,0 +1,420 @@
+/// Motion and contacts of one particle, and the fast path for straight motion.
+namespace pe_vfx
+
+// ============================================================================
+// Motion, Contacts, Linear Fast Path & Full Step (`update.rs`, `linear.rs`)
+// ============================================================================
+
+priv fn EngineState.follow_parent(mut s: EngineState, plan: Plan, mut a: Particle) {
+    let ei = a.parent_emitter.to_u64()
+    let e = plan.emitters[ei]
+    for j in 0u32..s.emitters[ei].live {
+        if s.lookup_budget == 0u32 {
+            s.emitters[ei].field_misses = sat_add_u32(s.emitters[ei].field_misses, 1u32)
+            return
+        }
+        s.lookup_budget -= 1u32
+        let p = s.particles[ring_slot(e, s.heads[ei], j)]
+        if p.handle == a.handle && p.id == a.parent {
+            a.body.position = v3_add(a.body.position, v3_sub(p.body.position, p.body.previous))
+            return
+        }
+    }
+    a.flags = a.flags & (PFLAG_FOLLOWING ^ 0xffff_ffffu32)
+}
+
+priv fn EngineState.step_motion<C, E: VfxEnvironment<C>>(
+    mut s: EngineState,
+    plan: Plan,
+    ei: u64,
+    e: PlanEmitter,
+    mut a: Particle,
+    stages: Stages,
+    mut env: E,
+    ctx: C,
+    track_hits: bool,
+    mut hits: SignalHits,
+) -> bool {
+    a.body.previous = a.body.position
+    if (a.flags & PFLAG_FOLLOWING) != 0u32 { s.follow_parent(plan, mut a) }
+    let frame = s.frame
+    let v = s.instances[handle_index(a.handle)]
+    if (e.flags & EFLAG_LOCAL) != 0u32 {
+        a.body.position = local_transform(v.previous, v.current, a.body.position, true)
+        a.body.velocity = local_transform(v.previous, v.current, a.body.velocity, false)
+        if e.teleport > 0.0f32 && v3_length(v.movement()) > e.teleport && (e.flags & EFLAG_BRIDGE) == 0u32 {
+            a.body.previous = a.body.position
+        }
+    }
+    a.ticks = sat_add_u32(a.ticks, 1u32)
+    a.body.age = a.ticks.to_f32() * VFX_DT
+    if (a.flags & PFLAG_STUCK) != 0u32 { return true }
+
+    let has_path = false
+    let path_pos = [0.0f32; 3]
+    let mask = stages.motion
+    let params_view = v.params[0u64..plan.param_count.to_u64()]
+    while mask != 0u32 {
+        let step_idx = ctz_u32(mask)
+        mask = mask & (mask - 1u32)
+        let m = e.modules[step_idx.to_u64()]
+        let factor = v.factor(m.param)
+        let dt = VFX_DT * factor
+        if m.op == OP_GRAVITY {
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(v3_xyz(m.a), dt))
+        } else if m.op == OP_DRAG {
+            a.body.velocity = v3_scale(a.body.velocity, 1.0f32 / (1.0f32 + pe_math.f32_max(dt * m.a[0u64], 0.0f32)))
+        } else if m.op == OP_DRAG_CURVE {
+            let t = pe_math.f32_clamp(a.body.age / a.body.life, 0.0f32, 1.0f32)
+            let drag = sample_curve(plan.curves[v.curve_index(plan, m.curve)], t)[0u64]
+            a.body.velocity = v3_scale(a.body.velocity, 1.0f32 / (1.0f32 + pe_math.f32_max(dt * drag, 0.0f32)))
+        } else if m.op == OP_LIMIT {
+            let max_v = pe_math.f32_max(factor * m.a[0u64], 0.0f32)
+            let q = v3_dot(a.body.velocity, a.body.velocity)
+            if q > max_v * max_v { a.body.velocity = v3_scale(a.body.velocity, max_v / vfx_root(q)) }
+        } else if m.op == OP_ATTRACT {
+            let dir = v3_unit(v3_sub(v3_xyz(m.a), v3_sub(a.body.position, frame)))
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(dir, dt * m.a[3u64]))
+        } else if m.op == OP_VORTEX {
+            let dir = v3_unit(v3_cross(v3_xyz(m.b), v3_sub(v3_sub(a.body.position, frame), v3_xyz(m.a))))
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(dir, dt * m.a[3u64]))
+        } else if m.op == OP_NOISE {
+            let f = curl_noise(v3_sub(a.body.position, frame), a.body.age * m.a[2u64], m.a[1u64])
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(f, dt * m.a[0u64]))
+        } else if m.op == OP_WIND {
+            let w = match VfxEnvironment.wind(mut env, ctx, a.body.position) {
+                .Some(wv) => wv
+                .None => {
+                    s.emitters[ei].field_misses = sat_add_u32(s.emitters[ei].field_misses, 1u32)
+                    v3_xyz(m.a)
+                }
+            }
+            a.body.velocity = v3_mix(a.body.velocity, w, pe_math.f32_clamp(dt * m.a[3u64], 0.0f32, 1.0f32))
+        } else if m.op == OP_ORBIT {
+            rotate_vir_particle(mut a.body, v3_add(v3_xyz(m.a), frame), v3_unit(v3_xyz(m.b)), dt * m.a[3u64])
+        } else if m.op >= OP_INSTANCE_GRAVITY && m.op <= OP_INSTANCE_ORBIT {
+            eval_instance_force(v, m, mut a.body, dt)
+        } else if m.op == OP_FOLLOW {
+            let pts = v.shape_points_slice(plan, ei, e)
+            let len = pts[pts.len() - 1u64][3u64]
+            let d = m.a[1u64] * len + a.body.age * m.a[0u64] * factor
+            if m.mode == 1u32 && len > 0.0f32 { d = vfx_wrap(d / len) * len }
+            path_pos = v.current.point(spline_path(pts, d))
+            has_path = true
+        } else if m.op == OP_FIELD {
+            let start = if m.mode > 0u32 { (m.mode - 1u32).to_u64() } else { 0u64 }
+            if plan.magic == PLAN_CHOICE_MAGIC {
+                let stride = (m.b[0u64] * m.b[1u64] * m.b[2u64]).to_u64()
+                start += v.selected(plan, plan.choices.fields[ei * 32u64 + start]) * stride
+            }
+            let base = ei * 32u64 + start
+            let f = sample_vector_field(v3_sub(a.body.position, frame), plan.points.view_of()[base..(ei + 1u64) * 32u64], m)
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(f, dt))
+        } else if m.op == OP_CUSTOM {
+            let before = a.body.attrs
+            if !eval_vir_at_opening(frame, plan.programs[m.mode.to_u64()], mut a.body, VFX_DT, a.ordinal, params_view, [0.0f32; 4], .None) {
+                s.emitters[ei].custom_errors = sat_add_u32(s.emitters[ei].custom_errors, 1u32)
+                return false
+            }
+            if track_hits { hits.record(plan, ei, step_idx, before, a.body.attrs) }
+        }
+    }
+    if has_path {
+        a.body.velocity = v3_scale(v3_sub(path_pos, a.body.previous), 60.0f32)
+        a.body.position = path_pos
+    } else {
+        a.body.position = v3_add(a.body.position, v3_scale(a.body.velocity, VFX_DT))
+    }
+    true
+}
+
+fn EngineState.step_contacts<C, E: VfxEnvironment<C>>(
+    mut s: EngineState,
+    plan: Plan,
+    ei: u64,
+    e: PlanEmitter,
+    mut a: Particle,
+    stages: Stages,
+    mut env: E,
+    ctx: C,
+) -> bool {
+    if (a.flags & PFLAG_STUCK) != 0u32 { return true }
+    let mask = stages.contacts
+    let pts_row = plan.points.view_of()[ei * 32u64..(ei + 1u64) * 32u64]
+    while mask != 0u32 {
+        let idx = ctz_u32(mask).to_u64()
+        mask = mask & (mask - 1u32)
+        let m = e.modules[idx]
+        let maximum = m.mode >> COLL_LIMIT_SHIFT
+        if maximum != 0u32 && (a.flags >> 16u32) >= maximum { continue }
+        let plane = Surface {
+            tick: s.tick, wet: 1u32, point: [0.0f32, m.a[0u64] + s.frame[1u64], 0.0f32],
+            normal: [0.0f32, 1.0f32, 0.0f32], velocity: [0.0f32; 3],
+        }
+        let sample: Option<Surface> = if (m.mode & COLL_WATER) != 0u32 {
+            let v = s.instances[handle_index(a.handle)]
+            let sf = v.surface
+            if v.has_surface == 0u32 || sf.tick > s.tick || s.tick - sf.tick > 1u32 {
+                .None
+            } else {
+                sf.point = v3_add(sf.point, v3_scale(sf.velocity, (s.tick - sf.tick).to_f32() * VFX_DT))
+                .Some(sf)
+            }
+        } else if (m.mode & COLL_TERRAIN) != 0u32 {
+            VfxEnvironment.terrain(mut env, ctx, a.body.previous, a.body.position)
+        } else if (m.mode & COLL_SCENE) != 0u32 {
+            let before = VfxEnvironment.cast_counts(env)
+            let hit = VfxEnvironment.sweep(mut env, ctx, a.body.previous, a.body.position, m, s.instances[handle_index(a.handle)].owner)
+            let after = VfxEnvironment.cast_counts(env)
+            s.scene_casts[ei][0u64] = sat_add_u32(s.scene_casts[ei][0u64], sat_sub_u32(after[0u64], before[0u64]))
+            s.scene_casts[ei][1u64] = sat_add_u32(s.scene_casts[ei][1u64], sat_sub_u32(after[1u64], before[1u64]))
+            hit
+        } else if (m.mode & COLL_SDF) != 0u32 {
+            let sel = m
+            if plan.magic == PLAN_CHOICE_MAGIC {
+                let head = ((m.mode >> COLL_GRID_SHIFT) & 31u32).to_u64()
+                let dims = pts_row[head]
+                let stride = 1u64 + ((dims[0u64] * dims[1u64] * dims[2u64]).to_u64() + 3u64) / 4u64
+                let v = s.instances[handle_index(a.handle)]
+                let choice = v.selected(plan, plan.choices.fields[ei * 32u64 + head])
+                sel.mode = sel.mode + ((stride * choice).to_u32() << COLL_GRID_SHIFT)
+            }
+            match sdf_sample(pts_row, sel, v3_sub(a.body.position, s.frame), s.tick) {
+                .Some(hit) => {
+                    let sh = hit
+                    sh.point = v3_add(hit.point, s.frame)
+                    .Some(sh)
+                }
+                .None => .None
+            }
+        } else {
+            .Some(plane)
+        }
+        let surface = match sample {
+            .Some(hit) => {
+                if hit.wet == 0u32 { continue }
+                hit
+            }
+            .None => {
+                s.emitters[ei].surface_misses = sat_add_u32(s.emitters[ei].surface_misses, 1u32)
+                if (m.mode & COLL_PLANE_FALLBACK) == 0u32 { continue }
+                plane
+            }
+        }
+        let n = surface.normal
+        let radius = pe_math.f32_max(m.a[1u64], 0.0f32)
+        let now = v3_dot(v3_sub(a.body.position, surface.point), n) - radius
+        if now > 0.0f32 { continue }
+        let shift = v3_scale(surface.velocity, VFX_DT)
+        let prior = v3_dot(v3_add(v3_sub(a.body.previous, surface.point), shift), n) - radius
+        let rel = v3_sub(a.body.velocity, surface.velocity)
+        let speed = v3_dot(rel, n)
+        if prior <= 0.0f32 && speed >= 0.0f32 && now >= prior { continue }
+        let time = if prior > 0.0f32 { prior / (prior - now) } else { 0.0f32 }
+        let center = v3_mix(a.body.previous, a.body.position, time)
+        let surface_at = v3_sub(surface.point, v3_scale(shift, 1.0f32 - time))
+        let contact = v3_sub(center, v3_scale(n, v3_dot(v3_sub(center, surface_at), n)))
+        let first = (a.flags & PFLAG_TOUCHED) == 0u32
+        if first { s.emitters[ei].first_contacts = sat_add_u32(s.emitters[ei].first_contacts, 1u32) }
+        s.emitters[ei].contacts = sat_add_u32(s.emitters[ei].contacts, 1u32)
+        s.emitters[ei].last_contact = contact
+        s.emitters[ei].last_normal = n
+        s.emitters[ei].last_contact_tick = s.tick
+        a.flags = a.flags | PFLAG_TOUCHED
+        if maximum != 0u32 { a.flags = a.flags + (1u32 << 16u32) }
+        a.body.position = contact
+        if e.event_count != 0u32 {
+            if first { s.emit_signal(e, ei, a, 0u32, n) }
+            s.emit_signal(e, ei, a, 1u32, n)
+        }
+        let response = m.mode & 3u32
+        if response == 0u32 { return false }
+        a.body.position = v3_add(v3_add(contact, v3_scale(n, radius)), v3_scale(shift, 1.0f32 - time))
+        if response == 3u32 {
+            a.body.velocity = [0.0f32; 3]
+            a.flags = a.flags | PFLAG_STUCK
+            return true
+        }
+        let tangent = v3_sub(rel, v3_scale(n, speed))
+        let bounce = if response == 1u32 { pe_math.f32_max(-speed, 0.0f32) * pe_math.f32_clamp(m.a[2u64], 0.0f32, 1.0f32) } else { 0.0f32 }
+        let out = v3_add(v3_scale(tangent, 1.0f32 - pe_math.f32_clamp(m.a[3u64], 0.0f32, 1.0f32)), v3_scale(n, bounce))
+        a.body.velocity = v3_add(out, surface.velocity)
+        a.body.position = v3_add(a.body.position, v3_scale(out, (1.0f32 - time) * VFX_DT))
+    }
+    true
+}
+
+fn EngineState.step_standard<C, E: VfxEnvironment<C>>(
+    mut s: EngineState,
+    p: Plan,
+    ei: u64,
+    e: PlanEmitter,
+    src: u64,
+    stages: Stages,
+    mut env: E,
+    ctx: C,
+) -> bool {
+    let particle = s.particles[src]
+    let ix = handle_index(particle.handle)
+    let track_named = (p.magic == PLAN_EVENT_MAGIC || p.magic == PLAN_CHOICE_MAGIC) && e.event_count != 0u32
+    let hits = SignalHits.default()
+    let ok = s.step_motion(p, ei, e, mut particle, stages, mut env, ctx, track_named, mut hits)
+        && eval_appearance(p, e, s.instances[ix], mut particle, stages)
+    if ok && track_named {
+        let m = hits.mask
+        while m != 0u32 {
+            let j = ctz_u32(m)
+            m = m & (m - 1u32)
+            let snap = particle
+            snap.body.attrs = hits.attrs[j.to_u64()]
+            s.emit_signal(e, ei, snap, MODULE_EVENT + j, [0.0f32; 3])
+        }
+    }
+    if !ok || (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut particle, stages, mut env, ctx))
+        || particle.body.age >= particle.body.life
+    {
+        s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
+        if !ok {
+            s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
+        } else if e.event_count != 0u32 {
+            s.emit_signal(e, ei, particle, 2u32, [0.0f32; 3])
+        }
+        return false
+    }
+    s.particles[src] = particle
+    true
+}
+
+@derive(Copy)
+priv struct LinearCoeffs {
+    pub dv: [f32; 3]
+    pub plane: f32
+    pub alpha: f32
+    pub slope: f32
+    pub end: f32
+}
+
+@deterministic
+priv fn linear_coefficients(p: Plan, e: PlanEmitter, frame: [f32; 3]) -> Option<LinearCoeffs> {
+    if (e.flags & EFLAG_LOCAL) != 0u32 || e.width_param != 0u32 || e.tint_param != 0u32 { return .None }
+    let k = LinearCoeffs { dv: [0.0f32; 3], plane: -3.4028234e38f32, alpha: 1.0f32, slope: 0.0f32, end: 1.0f32 }
+    let has_force = false
+    let has_opacity = false
+    for i in 0u64..e.module_count.to_u64() {
+        let m = e.modules[i]
+        if m.param != 0u32 { return .None }
+        if m.op == OP_GRAVITY && !has_force {
+            has_force = true
+            k.dv = v3_scale(v3_xyz(m.a), VFX_DT)
+        } else if m.op == OP_COLLIDE && (m.mode & (COLL_WATER | COLL_TERRAIN | COLL_SCENE | COLL_SDF)) == 0u32 {
+            let pl = m.a[0u64] + frame[1u64] + pe_math.f32_max(m.a[1u64], 0.0f32)
+            if pl > k.plane { k.plane = pl }
+        } else if m.op == OP_OPACITY && !has_opacity {
+            has_opacity = true
+            if m.curve == 0u32 {
+                k.alpha = m.a[0u64]; k.end = k.alpha
+                continue
+            }
+            if p.magic == PLAN_CHOICE_MAGIC && p.choices.curves[m.curve.to_u64() - 1u64] != 0u32 { return .None }
+            let c = p.curves[m.curve.to_u64() - 1u64]
+            if c.count != 2u32 || c.mode != 0u32 || c.x[0u64] != 0.0f32 || c.x[1u64] != 1.0f32 { return .None }
+            k.alpha = c.y[0u64][0u64]; k.end = c.y[1u64][0u64]; k.slope = k.end - k.alpha
+        } else {
+            return .None
+        }
+    }
+    .Some(k)
+}
+
+/// Exact 4-wide `std.simd.f32x4` equivalent of `vfx_root` (identical 3 Newton iterations, 0-ULP).
+@deterministic @inline
+priv fn vfx_root_4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let xa = std.simd.f32x4.to_array(x)
+    let a = std.simd.f32x4.from_array([
+        if xa[0u64] <= 0.0f32 { 1.0f32 } else { std.f32.from_bits((std.f32.to_bits(xa[0u64]) >> 1u32) + 0x1fc0_0000u32) },
+        if xa[1u64] <= 0.0f32 { 1.0f32 } else { std.f32.from_bits((std.f32.to_bits(xa[1u64]) >> 1u32) + 0x1fc0_0000u32) },
+        if xa[2u64] <= 0.0f32 { 1.0f32 } else { std.f32.from_bits((std.f32.to_bits(xa[2u64]) >> 1u32) + 0x1fc0_0000u32) },
+        if xa[3u64] <= 0.0f32 { 1.0f32 } else { std.f32.from_bits((std.f32.to_bits(xa[3u64]) >> 1u32) + 0x1fc0_0000u32) },
+    ])
+    let half = std.simd.f32x4.splat(0.5f32)
+    a = half * (a + x / a)
+    a = half * (a + x / a)
+    a = half * (a + x / a)
+    std.simd.f32x4.select(x <= std.simd.f32x4.splat(0.0f32), std.simd.f32x4.splat(0.0f32), a)
+}
+
+@deterministic @inline
+priv fn finite_f32x4(v: simd<f32, 4>) -> simd<bool, 4> {
+    std.simd.f32x4.abs(v) <= std.simd.f32x4.splat(std.f32.MAX)
+}
+
+/// Exact 4-wide `std.simd.f32x4` equivalents of `vfx_wrap`, `vfx_quadrant_sine`, `vfx_sincos` (0-ULP bit-exact!).
+@deterministic @inline
+priv fn vfx_wrap_4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let xa = std.simd.f32x4.to_array(x)
+    let trunc = std.simd.f32x4.from_array([
+        xa[0u64].to_i32().to_f32(),
+        xa[1u64].to_i32().to_f32(),
+        xa[2u64].to_i32().to_f32(),
+        xa[3u64].to_i32().to_f32(),
+    ])
+    let f = x - trunc
+    std.simd.f32x4.select(f < std.simd.f32x4.splat(0.0f32), f + std.simd.f32x4.splat(1.0f32), f)
+}
+
+@deterministic @inline
+priv fn vfx_quadrant_sine_4(x_in: simd<f32, 4>) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let half = std.simd.f32x4.splat(0.5f32)
+    let neg_half = std.simd.f32x4.splat(-0.5f32)
+    let qtr = std.simd.f32x4.splat(0.25f32)
+    let neg_qtr = std.simd.f32x4.splat(-0.25f32)
+    let x = std.simd.f32x4.select(x_in > half, x_in - one, x_in)
+    x = std.simd.f32x4.select(x > qtr, half - x, std.simd.f32x4.select(x < neg_qtr, neg_half - x, x))
+    x = x * std.simd.f32x4.splat(VFX_TAU)
+    let y = x * x
+    let c2 = std.simd.f32x4.splat(-1.0f32 / 6.0f32)
+    let c3 = std.simd.f32x4.splat(1.0f32 / 120.0f32)
+    let c4 = std.simd.f32x4.splat(-1.0f32 / 5040.0f32)
+    let c5 = std.simd.f32x4.splat(1.0f32 / 362880.0f32)
+    let c6 = std.simd.f32x4.splat(39916800.0f32)
+    x * (one + y * (c2 + y * (c3 + y * (c4 + y * (c5 - y / c6)))))
+}
+
+@deterministic @inline
+priv fn vfx_sincos_4(radians: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let t = vfx_wrap_4(radians / std.simd.f32x4.splat(VFX_TAU))
+    (vfx_quadrant_sine_4(t), vfx_quadrant_sine_4(vfx_wrap_4(t + std.simd.f32x4.splat(0.25f32))))
+}
+
+/// Returns true if all motion modules in `stages.motion` can be evaluated 4-wide in `f32x4`.
+@deterministic
+priv fn motion_simd4_eligible(p: Plan, e: PlanEmitter, stages: Stages) -> bool {
+    if (e.flags & EFLAG_LOCAL) != 0u32 || e.width_param != 0u32 || e.tint_param != 0u32 { return false }
+    if stages.contacts != 0u32 { return false }
+    if (p.magic == PLAN_EVENT_MAGIC || p.magic == PLAN_CHOICE_MAGIC) && e.event_count != 0u32 { return false }
+    let mask = stages.motion
+    while mask != 0u32 {
+        let idx = ctz_u32(mask).to_u64()
+        mask = mask & (mask - 1u32)
+        let m = e.modules[idx]
+        if m.param != 0u32 { return false }
+        if m.op != OP_GRAVITY && m.op != OP_DRAG && m.op != OP_LIMIT && m.op != OP_ATTRACT && m.op != OP_VORTEX && m.op != OP_NOISE && m.op != OP_WIND {
+            return false
+        }
+    }
+    let amask = stages.appearance
+    while amask != 0u32 {
+        let idx = ctz_u32(amask).to_u64()
+        amask = amask & (amask - 1u32)
+        let m = e.modules[idx]
+        if m.param != 0u32 { return false }
+        if p.magic == PLAN_CHOICE_MAGIC && m.curve != 0u32 && p.choices.curves[m.curve.to_u64() - 1u64] != 0u32 {
+            return false
+        }
+        if m.op != OP_OPACITY && m.op != OP_SIZE && m.op != OP_COLOR && m.op != OP_STRETCH {
+            return false
+        }
+    }
+    true
+}

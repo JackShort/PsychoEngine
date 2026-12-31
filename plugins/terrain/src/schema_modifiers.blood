@@ -1,0 +1,582 @@
+/// The modifiers of a terrain, one structure for each kind.
+namespace pe_terrain
+
+// ---------------------------------------------------------------------------
+// All 14 Modifier Structs & Supporting Enums
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum LandformPrimitive {
+    Fbm
+    Ridged
+    VoronoiCrags
+    Mesa
+    Island
+    Valley
+    Dune
+    Terrace
+    Flat
+    Heightmap
+}
+
+pub fn LandformPrimitive.name(p: LandformPrimitive) -> str {
+    match p {
+        .Fbm => "fbm"
+        .Ridged => "ridged"
+        .VoronoiCrags => "voronoiCrags"
+        .Mesa => "mesa"
+        .Island => "island"
+        .Valley => "valley"
+        .Dune => "dune"
+        .Terrace => "terrace"
+        .Flat => "flat"
+        .Heightmap => "heightmap"
+    }
+}
+
+pub fn LandformPrimitive.from_name(s: str) -> LandformPrimitive fails { TerrainError } {
+    if s == "fbm" { return .Fbm }
+    if s == "ridged" { return .Ridged }
+    if s == "voronoiCrags" { return .VoronoiCrags }
+    if s == "mesa" { return .Mesa }
+    if s == "island" { return .Island }
+    if s == "valley" { return .Valley }
+    if s == "dune" { return .Dune }
+    if s == "terrace" { return .Terrace }
+    if s == "flat" { return .Flat }
+    if s == "heightmap" { return .Heightmap }
+    fail terrain_err("unknown landform primitive \"$s\"")
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    Add
+    Replace
+    Max
+    Min
+    Multiply
+}
+
+pub fn BlendMode.name(b: BlendMode) -> str {
+    match b {
+        .Add => "add"
+        .Replace => "replace"
+        .Max => "max"
+        .Min => "min"
+        .Multiply => "multiply"
+    }
+}
+
+pub fn BlendMode.from_name(s: str) -> BlendMode fails { TerrainError } {
+    if s == "add" { return .Add }
+    if s == "replace" { return .Replace }
+    if s == "max" { return .Max }
+    if s == "min" { return .Min }
+    if s == "multiply" { return .Multiply }
+    fail terrain_err("unknown blend mode \"$s\"")
+}
+
+@derive(Eq, Show)
+pub struct InlineHeightmap {
+    pub columns: u32
+    pub rows: u32
+    pub low: f32
+    pub high: f32
+    pub values: Vec<f32>
+}
+
+pub fn InlineHeightmap.clone_hm(hm: InlineHeightmap) -> InlineHeightmap {
+    let vals = Vec.with_capacity<f32>(hm.values.len())
+    for i in 0u64..hm.values.len() { vals.push(hm.values[i]) }
+    InlineHeightmap { columns: hm.columns, rows: hm.rows, low: hm.low, high: hm.high, values: move vals }
+}
+
+pub fn InlineHeightmap.to_json(hm: InlineHeightmap) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(5u64)
+    let vs = Vec.with_capacity<std.json.Value>(5u64)
+    jpush_kv(mut ks, mut vs, "columns", ju32(hm.columns))
+    jpush_kv(mut ks, mut vs, "rows", ju32(hm.rows))
+    jpush_kv(mut ks, mut vs, "low", jf32(hm.low))
+    jpush_kv(mut ks, mut vs, "high", jf32(hm.high))
+    let vals = Vec.with_capacity<std.json.Value>(hm.values.len())
+    for i in 0u64..hm.values.len() { vals.push(jf32(hm.values[i])) }
+    jpush_kv(mut ks, mut vs, "values", jlist(move vals))
+    jobj(move ks, move vs)
+}
+
+pub fn InlineHeightmap.from_json(v: std.json.Value) -> InlineHeightmap fails { TerrainError } {
+    jcheck_allowed_keys(v, ["columns", "rows", "low", "high", "values"], "heightmap")?
+    InlineHeightmap {
+        columns: jreq_u32(v, "columns", "heightmap")?
+        rows: jreq_u32(v, "rows", "heightmap")?
+        low: jreq_f32(v, "low", "heightmap")?
+        high: jreq_f32(v, "high", "heightmap")?
+        values: jreq_f32_list(v, "values", "heightmap")?
+    }
+}
+
+@derive(Eq, Show)
+pub struct LandformModifier {
+    pub id: Option<str>
+    pub primitive: LandformPrimitive
+    pub blend: BlendMode
+    pub seed_offset: u32
+    pub amplitude: f32
+    pub wavelength: f32
+    pub octaves: u8
+    pub lacunarity: f32
+    pub gain: f32
+    pub offset_y: f32
+    pub terrace_steps: u8
+    pub region_id: Option<str>
+    pub heightmap: Option<InlineHeightmap>
+}
+
+pub fn LandformModifier.default() -> LandformModifier {
+    LandformModifier {
+        id: .None
+        primitive: .Fbm
+        blend: .Add
+        seed_offset: 0u32
+        amplitude: 24.0f32
+        wavelength: 120.0f32
+        octaves: 5u8
+        lacunarity: 2.0f32
+        gain: 0.5f32
+        offset_y: 0.0f32
+        terrace_steps: 0u8
+        region_id: .None
+        heightmap: .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HydraulicParams {
+    pub enabled: bool
+    pub rain_rate: f32
+    pub evaporation: f32
+    pub sediment_capacity: f32
+    pub erosion_rate: f32
+    pub deposition_rate: f32
+    pub bedrock_depth: f32
+    pub strata_strength: f32
+}
+
+pub fn HydraulicParams.default() -> HydraulicParams {
+    HydraulicParams {
+        enabled: true
+        rain_rate: 0.015f32
+        evaporation: 0.02f32
+        sediment_capacity: 1.2f32
+        erosion_rate: 0.25f32
+        deposition_rate: 0.25f32
+        bedrock_depth: 8.0f32
+        strata_strength: 0.0f32
+    }
+}
+
+pub fn HydraulicParams.to_json(h: HydraulicParams) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(8u64)
+    let vs = Vec.with_capacity<std.json.Value>(8u64)
+    jpush_kv(mut ks, mut vs, "enabled", jbool(h.enabled))
+    jpush_kv(mut ks, mut vs, "rainRate", jf32(h.rain_rate))
+    jpush_kv(mut ks, mut vs, "evaporation", jf32(h.evaporation))
+    jpush_kv(mut ks, mut vs, "sedimentCapacity", jf32(h.sediment_capacity))
+    jpush_kv(mut ks, mut vs, "erosionRate", jf32(h.erosion_rate))
+    jpush_kv(mut ks, mut vs, "depositionRate", jf32(h.deposition_rate))
+    jpush_kv(mut ks, mut vs, "bedrockDepth", jf32(h.bedrock_depth))
+    jpush_kv(mut ks, mut vs, "strataStrength", jf32(h.strata_strength))
+    jobj(move ks, move vs)
+}
+
+pub fn HydraulicParams.from_json(v: std.json.Value) -> HydraulicParams fails { TerrainError } {
+    jcheck_allowed_keys(v, ["enabled", "rainRate", "evaporation", "sedimentCapacity", "erosionRate", "depositionRate", "bedrockDepth", "strataStrength"], "hydraulic")?
+    HydraulicParams {
+        enabled: jdef_bool(v, "enabled", true, "hydraulic")?
+        rain_rate: jdef_f32(v, "rainRate", 0.015f32, "hydraulic")?
+        evaporation: jdef_f32(v, "evaporation", 0.02f32, "hydraulic")?
+        sediment_capacity: jdef_f32(v, "sedimentCapacity", 1.2f32, "hydraulic")?
+        erosion_rate: jdef_f32(v, "erosionRate", 0.25f32, "hydraulic")?
+        deposition_rate: jdef_f32(v, "depositionRate", 0.25f32, "hydraulic")?
+        bedrock_depth: jdef_f32(v, "bedrockDepth", 8.0f32, "hydraulic")?
+        strata_strength: jdef_f32(v, "strataStrength", 0.0f32, "hydraulic")?
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ThermalParams {
+    pub enabled: bool
+    pub talus_angle_deg: f32
+    pub rate: f32
+    pub crumble: f32
+}
+
+pub fn ThermalParams.default() -> ThermalParams {
+    ThermalParams {
+        enabled: true
+        talus_angle_deg: 38.0f32
+        rate: 0.25f32
+        crumble: 0.0f32
+    }
+}
+
+pub fn ThermalParams.to_json(t: ThermalParams) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(4u64)
+    let vs = Vec.with_capacity<std.json.Value>(4u64)
+    jpush_kv(mut ks, mut vs, "enabled", jbool(t.enabled))
+    jpush_kv(mut ks, mut vs, "talusAngleDeg", jf32(t.talus_angle_deg))
+    jpush_kv(mut ks, mut vs, "rate", jf32(t.rate))
+    jpush_kv(mut ks, mut vs, "crumble", jf32(t.crumble))
+    jobj(move ks, move vs)
+}
+
+pub fn ThermalParams.from_json(v: std.json.Value) -> ThermalParams fails { TerrainError } {
+    jcheck_allowed_keys(v, ["enabled", "talusAngleDeg", "rate", "crumble"], "thermal")?
+    ThermalParams {
+        enabled: jdef_bool(v, "enabled", true, "thermal")?
+        talus_angle_deg: jdef_f32(v, "talusAngleDeg", 38.0f32, "thermal")?
+        rate: jdef_f32(v, "rate", 0.25f32, "thermal")?
+        crumble: jdef_f32(v, "crumble", 0.0f32, "thermal")?
+    }
+}
+
+@derive(Eq, Show)
+pub struct ErosionModifier {
+    pub id: Option<str>
+    pub iterations: u32
+    pub hydraulic: HydraulicParams
+    pub thermal: ThermalParams
+    pub region_id: Option<str>
+}
+
+pub fn ErosionModifier.default() -> ErosionModifier {
+    ErosionModifier {
+        id: .None
+        iterations: 64u32
+        hydraulic: HydraulicParams.default()
+        thermal: ThermalParams.default()
+        region_id: .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum SpatialAnchor {
+    Point { pos: [f32; 2] }
+    Named { name: str }
+}
+
+pub fn SpatialAnchor.clone_anchor(a: SpatialAnchor) -> SpatialAnchor {
+    match a {
+        .Point { pos } => .Point { pos }
+        .Named { name } => .Named { name: name.clone() }
+    }
+}
+
+pub fn SpatialAnchor.to_json(a: SpatialAnchor) -> std.json.Value {
+    match a {
+        .Point { pos } => jvec2(pos)
+        .Named { name } => jstr(name)
+    }
+}
+
+pub fn SpatialAnchor.from_json(v: std.json.Value, ctx: str) -> SpatialAnchor fails { TerrainError } {
+    match v {
+        .Str { value } => .Named { name: value.clone() }
+        .List { .. } => .Point { pos: jval_to_vec2(v, ctx)? }
+        _ => fail terrain_err("$ctx: expected [x, z] or named region/pad id")
+    }
+}
+
+@derive(Eq)
+pub struct PadModifier {
+    pub id: str
+    pub region_id: Option<str>
+    pub shape: Option<RegionShape>
+    pub elevation: Option<f32>
+    pub skirt_width: f32
+    pub skirt_slope_deg: f32
+    pub material: Option<str>
+}
+
+@derive(Eq)
+pub struct RoadModifier {
+    pub id: str
+    pub from: SpatialAnchor
+    pub to: SpatialAnchor
+    pub waypoints: Vec<[f32; 2]>
+    pub width: f32
+    pub max_grade: f32
+    pub bank_slope_deg: f32
+    pub auto_switchback: bool
+    pub material: Option<str>
+    pub clearance_margin: f32
+}
+
+@derive(Eq)
+pub enum RiverSource {
+    AutoFlow { min_accumulation: f32, count: u8 }
+    Spline { points: Vec<[f32; 2]> }
+}
+
+pub fn RiverSource.clone_source(s: RiverSource) -> RiverSource {
+    match s {
+        .AutoFlow { min_accumulation, count } => .AutoFlow { min_accumulation, count }
+        .Spline { points } => {
+            let out = Vec.with_capacity<[f32; 2]>(points.len())
+            for i in 0u64..points.len() { out.push(points[i]) }
+            .Spline { points: move out }
+        }
+    }
+}
+
+@derive(Eq)
+pub struct RiverModifier {
+    pub id: str
+    pub source: RiverSource
+    pub width: f32
+    pub depth: f32
+    pub bank_slope_deg: f32
+    pub monotonic: bool
+    pub bed_material: Option<str>
+    pub bank_material: Option<str>
+}
+
+@derive(Eq)
+pub struct LakeModifier {
+    pub id: str
+    pub region_id: Option<str>
+    pub shape: Option<RegionShape>
+    pub water_y: f32
+    pub depth: f32
+    pub shore_slope_deg: f32
+    pub bed_material: Option<str>
+}
+
+@derive(Eq)
+pub struct CaveModifier {
+    pub id: str
+    pub points: Vec<[f32; 3]>
+    pub radius: f32
+    pub radii: Vec<f32>
+    pub floor_flatness: f32
+    pub roughness_amplitude: f32
+    pub roughness_wavelength: f32
+    pub wall_material: Option<str>
+    pub floor_material: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ArchModifier {
+    pub id: str
+    pub start: [f32; 3]
+    pub end: [f32; 3]
+    pub rise: f32
+    pub thickness: f32
+    pub width: f32
+    pub roughness_amplitude: f32
+    pub material: Option<str>
+}
+
+@derive(Eq)
+pub struct OverhangModifier {
+    pub id: str
+    pub points: Vec<[f32; 2]>
+    pub base_y: f32
+    pub crest_y: f32
+    pub depth: f32
+    pub lip_thickness: f32
+    pub direction: [f32; 2]
+    pub roughness_amplitude: f32
+    pub material: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum BooleanOp {
+    Add
+    Subtract
+    SmoothAdd
+    SmoothSubtract
+}
+
+pub fn BooleanOp.name(op: BooleanOp) -> str {
+    match op {
+        .Add => "add"
+        .Subtract => "subtract"
+        .SmoothAdd => "smoothAdd"
+        .SmoothSubtract => "smoothSubtract"
+    }
+}
+
+pub fn BooleanOp.from_name(s: str) -> BooleanOp fails { TerrainError } {
+    if s == "add" { return .Add }
+    if s == "subtract" { return .Subtract }
+    if s == "smoothAdd" { return .SmoothAdd }
+    if s == "smoothSubtract" { return .SmoothSubtract }
+    fail terrain_err("unknown boolean op \"$s\"")
+}
+
+@derive(Copy, Eq, Show)
+pub enum BooleanShape {
+    Sphere
+    Box
+    Capsule
+    Cylinder
+    Ellipsoid
+}
+
+pub fn BooleanShape.name(sh: BooleanShape) -> str {
+    match sh {
+        .Sphere => "sphere"
+        .Box => "box"
+        .Capsule => "capsule"
+        .Cylinder => "cylinder"
+        .Ellipsoid => "ellipsoid"
+    }
+}
+
+pub fn BooleanShape.from_name(s: str) -> BooleanShape fails { TerrainError } {
+    if s == "sphere" { return .Sphere }
+    if s == "box" { return .Box }
+    if s == "capsule" { return .Capsule }
+    if s == "cylinder" { return .Cylinder }
+    if s == "ellipsoid" { return .Ellipsoid }
+    fail terrain_err("unknown boolean shape \"$s\"")
+}
+
+@derive(Eq, Show)
+pub struct BooleanModifier {
+    pub id: str
+    pub op: BooleanOp
+    pub smooth_k: f32
+    pub shape: BooleanShape
+    pub center: [f32; 3]
+    pub rotation_deg: [f32; 3]
+    pub size: [f32; 3]
+    pub material: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct Noise3dModifier {
+    pub id: Option<str>
+    pub amplitude: f32
+    pub wavelength: f32
+    pub octaves: u8
+    pub min_slope_deg: f32
+    pub seed_offset: u32
+    pub region_id: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct RemeshModifier {
+    pub id: Option<str>
+    pub min_edge: f32
+    pub max_edge: f32
+    pub curvature_weight: f32
+    pub gameplay_boost: bool
+    pub region_id: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct WeightRule {
+    pub material: str
+    pub strength: f32
+    pub sharpness: f32
+    pub min_elevation: Option<f32>
+    pub max_elevation: Option<f32>
+    pub min_slope_deg: Option<f32>
+    pub max_slope_deg: Option<f32>
+    pub min_curvature: Option<f32>
+    pub max_curvature: Option<f32>
+    pub min_flow: Option<f32>
+    pub min_wear: Option<f32>
+    pub min_sediment: Option<f32>
+    pub min_talus: Option<f32>
+    pub min_wetness: Option<f32>
+    pub cave_interior: bool
+    pub ceiling: bool
+    pub region_id: Option<str>
+}
+
+pub fn WeightRule.default_for(material: str) -> WeightRule {
+    WeightRule {
+        material: material.clone()
+        strength: 1.0f32
+        sharpness: 0.5f32
+        min_elevation: .None
+        max_elevation: .None
+        min_slope_deg: .None
+        max_slope_deg: .None
+        min_curvature: .None
+        max_curvature: .None
+        min_flow: .None
+        min_wear: .None
+        min_sediment: .None
+        min_talus: .None
+        min_wetness: .None
+        cave_interior: false
+        ceiling: false
+        region_id: .None
+    }
+}
+
+pub fn WeightRule.clone_rule(r: WeightRule) -> WeightRule {
+    let reg = match r.region_id { .Some(s) => Option<str>.Some(s.clone()), .None => Option<str>.None }
+    WeightRule {
+        material: r.material.clone()
+        strength: r.strength
+        sharpness: r.sharpness
+        min_elevation: r.min_elevation
+        max_elevation: r.max_elevation
+        min_slope_deg: r.min_slope_deg
+        max_slope_deg: r.max_slope_deg
+        min_curvature: r.min_curvature
+        max_curvature: r.max_curvature
+        min_flow: r.min_flow
+        min_wear: r.min_wear
+        min_sediment: r.min_sediment
+        min_talus: r.min_talus
+        min_wetness: r.min_wetness
+        cave_interior: r.cave_interior
+        ceiling: r.ceiling
+        region_id: move reg
+    }
+}
+
+@derive(Eq, Show)
+pub struct WeightsModifier {
+    pub id: Option<str>
+    pub rules: Vec<WeightRule>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaintMode {
+    Set
+    Add
+    Erase
+}
+
+pub fn PaintMode.name(m: PaintMode) -> str {
+    match m {
+        .Set => "set"
+        .Add => "add"
+        .Erase => "erase"
+    }
+}
+
+pub fn PaintMode.from_name(s: str) -> PaintMode fails { TerrainError } {
+    if s == "set" { return .Set }
+    if s == "add" { return .Add }
+    if s == "erase" { return .Erase }
+    fail terrain_err("unknown paint mode \"$s\"")
+}
+
+@derive(Eq)
+pub struct PaintModifier {
+    pub id: Option<str>
+    pub material: str
+    pub points: Vec<[f32; 2]>
+    pub radius: f32
+    pub core: f32
+    pub weight: f32
+    pub mode: PaintMode
+}

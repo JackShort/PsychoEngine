@@ -1,0 +1,388 @@
+/// Runs the facial action channels of all actors, with their commands and queries.
+namespace pe_animation
+
+// ============================================================================
+// 4. 52-Channel ARKit/MetaHuman FACS Live Runtime + Commands / Queries
+// ============================================================================
+
+@deterministic
+priv fn facs_scaled_omegas(smoothing: f32) -> [f32; 52] {
+    let s = pe_math.f32_clamp(smoothing, 0.1f32, 4.0f32)
+    let w: [f32; 52] = [18.0f32 * s; 52]
+    for i in 0u64..14u64 { w[i] = 28.0f32 * s }
+    for i in 14u64..41u64 { w[i] = 22.0f32 * s }
+    for i in 41u64..51u64 { w[i] = 12.0f32 * s }
+    w[51u64] = 24.0f32 * s
+    w
+}
+
+@deterministic
+priv fn facs_merge_mood_and_eyes(
+    base: FacsEmotion,
+    mood: [f32; 4],
+    eyes: [f32; 4],
+    blink_merge: bool,
+) -> FacsEmotion {
+    let out = base
+    let warmth = mood[0u64]
+    let brow = mood[1u64]
+    let narrowing = mood[2u64]
+    out.joy = pe_math.f32_max(out.joy, saturate(warmth))
+    out.sadness = pe_math.f32_max(out.sadness, saturate(-warmth))
+    out.anger = pe_math.f32_max(out.anger, pe_math.f32_max(saturate(-brow), saturate(narrowing * 0.7f32)))
+    out.surprise = pe_math.f32_max(out.surprise, saturate(brow))
+    if out.gaze_x == 0.0f32 && out.gaze_y == 0.0f32 {
+        out.gaze_x = pe_math.f32_clamp(eyes[2u64], -1.0f32, 1.0f32)
+        out.gaze_y = pe_math.f32_clamp(eyes[3u64], -1.0f32, 1.0f32)
+    }
+    if blink_merge {
+        out.blink_left = pe_math.f32_max(out.blink_left, saturate(eyes[0u64]))
+        out.blink_right = pe_math.f32_max(out.blink_right, saturate(eyes[1u64]))
+    }
+    out
+}
+
+@deterministic
+priv fn facs_merge_dialogue_mouth(mut rig: FacsRig, mouth: [f32; 4]) {
+    let jaw = saturate(mouth[0u64])
+    let round = saturate(mouth[1u64])
+    let spread = saturate(mouth[2u64])
+    let seal = saturate(mouth[3u64])
+    let open_scale = 1.0f32 - seal
+
+    rig.target[FACS_JAW_OPEN] = saturate(rig.target[FACS_JAW_OPEN] * open_scale + jaw * 0.90f32 * open_scale)
+    rig.target[FACS_MOUTH_LOWER_DOWN_LEFT] = saturate(rig.target[FACS_MOUTH_LOWER_DOWN_LEFT] + jaw * 0.45f32 * open_scale)
+    rig.target[FACS_MOUTH_LOWER_DOWN_RIGHT] = saturate(rig.target[FACS_MOUTH_LOWER_DOWN_RIGHT] + jaw * 0.45f32 * open_scale)
+    rig.target[FACS_MOUTH_FUNNEL] = saturate(rig.target[FACS_MOUTH_FUNNEL] * open_scale + round * 0.85f32 * open_scale)
+    rig.target[FACS_MOUTH_PUCKER] = saturate(rig.target[FACS_MOUTH_PUCKER] + round * 0.65f32 * open_scale)
+    rig.target[FACS_MOUTH_STRETCH_LEFT] = saturate(rig.target[FACS_MOUTH_STRETCH_LEFT] + spread * 0.72f32)
+    rig.target[FACS_MOUTH_STRETCH_RIGHT] = saturate(rig.target[FACS_MOUTH_STRETCH_RIGHT] + spread * 0.72f32)
+    rig.target[FACS_MOUTH_SMILE_LEFT] = saturate(rig.target[FACS_MOUTH_SMILE_LEFT] + spread * 0.35f32)
+    rig.target[FACS_MOUTH_SMILE_RIGHT] = saturate(rig.target[FACS_MOUTH_SMILE_RIGHT] + spread * 0.35f32)
+    if seal > 0.0f32 {
+        rig.target[FACS_MOUTH_CLOSE] = pe_math.f32_max(rig.target[FACS_MOUTH_CLOSE], seal)
+        rig.target[FACS_MOUTH_PRESS_LEFT] = saturate(rig.target[FACS_MOUTH_PRESS_LEFT] + seal * 0.78f32)
+        rig.target[FACS_MOUTH_PRESS_RIGHT] = saturate(rig.target[FACS_MOUTH_PRESS_RIGHT] + seal * 0.78f32)
+        rig.target[FACS_MOUTH_ROLL_LOWER] = saturate(rig.target[FACS_MOUTH_ROLL_LOWER] + seal * 0.32f32)
+        rig.target[FACS_MOUTH_ROLL_UPPER] = saturate(rig.target[FACS_MOUTH_ROLL_UPPER] + seal * 0.28f32)
+    }
+}
+
+@deterministic
+priv fn facs_step_one_actor(
+    actor_id: str,
+    tick: u32,
+    dt: f32,
+    cfg: FacsActorConfig,
+    performers: pe_codec.SortedMap<PerformerComponent>,
+    legacy_tracks: pe_codec.SortedMap<PerformerTrack>,
+    dialogues: pe_codec.SortedMap<DialogueComponent>,
+    mut rig: FacsRig,
+) {
+    let emo = cfg.emotion
+    let has_dialogue = dialogues.get_view(actor_id).is_some()
+    let has_performer = performers.get_view(actor_id).is_some()
+
+    if dialogues.get_view(actor_id) is .Some(dlg) {
+        emo = facs_merge_mood_and_eyes(emo, dlg.mood, dlg.eyes, cfg.blink_merge)
+        if cfg.blink_merge {
+            emo.blink_left = pe_math.f32_max(emo.blink_left, saturate(dlg.blink))
+            emo.blink_right = pe_math.f32_max(emo.blink_right, saturate(dlg.blink))
+        }
+    } else if performers.get_view(actor_id) is .Some(perf) {
+        let eyes = match legacy_tracks.get_view(actor_id) {
+            .Some(tr) => tr.face.eyes
+            .None => perf.eyes
+        }
+        emo = facs_merge_mood_and_eyes(emo, perf.mood, eyes, cfg.blink_merge)
+        if cfg.blink_merge {
+            emo.blink_left = pe_math.f32_max(emo.blink_left, saturate(perf.blink))
+            emo.blink_right = pe_math.f32_max(emo.blink_right, saturate(perf.blink))
+        }
+    }
+
+    if cfg.lip_sync_merge && has_performer && !has_dialogue {
+        if performers.get_view(actor_id) is .Some(perf) {
+            let seconds = if tick >= perf.speech_tick {
+                sat_sub_u32(tick, perf.speech_tick).to_f32() * dt * perf.speech_rate
+            } else {
+                -1.0f32
+            }
+            let _ = rig.drive_speech_and_emotion(seconds, perf.speech, emo)
+        }
+    } else {
+        let _ = rig.drive_speech_and_emotion(0.0f32, [ZERO_V4; 8], emo)
+        if cfg.lip_sync_merge {
+            if dialogues.get_view(actor_id) is .Some(dlg) {
+                facs_merge_dialogue_mouth(mut rig, dlg.mouth)
+            }
+        }
+    }
+
+    for oi in 0u64..cfg.overrides.len() {
+        let ov = cfg.overrides[oi]
+        rig.set_target(ov.channel.to_u64(), ov.weight)
+    }
+
+    rig.omega = facs_scaled_omegas(cfg.smoothing)
+    rig.step(dt)
+}
+
+/// Evaluates all active 52-channel FACS facial rigs in `PrePhysics` (CoW-clean, zero-cost when off).
+@deterministic
+pub fn facs_update_all(
+    tick: u32,
+    dt: f32,
+    global_cfg: FacsGlobalConfig,
+    facs_configs: pe_codec.SortedMap<FacsActorConfig>,
+    performers: pe_codec.SortedMap<PerformerComponent>,
+    legacy_tracks: pe_codec.SortedMap<PerformerTrack>,
+    dialogues: pe_codec.SortedMap<DialogueComponent>,
+    mut facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>,
+) {
+    if !global_cfg.enabled && facs_configs.is_empty() { return }
+
+    // Collect deterministic sorted actor list (explicit facs_configs + auto performers/dialogues when global enabled)
+    let actors = Vec.new<str>()
+    for i in 0u64..facs_configs.len() {
+        if facs_configs.key_at(i) is .Some(k) && facs_configs.val(i).enabled {
+            actors.push(k.to_owned())
+        }
+    }
+    if global_cfg.enabled {
+        for i in 0u64..performers.len() {
+            if performers.key_at(i) is .Some(k) {
+                if !facs_configs.contains(k) {
+                    actors.push(k.to_owned())
+                }
+            }
+        }
+        for i in 0u64..dialogues.len() {
+            if dialogues.key_at(i) is .Some(k) {
+                if !facs_configs.contains(k) && !performers.contains(k) {
+                    actors.push(k.to_owned())
+                }
+            }
+        }
+    }
+    if actors.is_empty() { return }
+    pe_codec.sort_strings(mut actors)
+
+    for ai in 0u64..actors.len() {
+        let actor_id = actors[ai]
+        let cfg = match facs_configs.get_view(actor_id) {
+            .Some(fc) => FacsActorConfig {
+                enabled: fc.enabled, smoothing: fc.smoothing, blink_merge: fc.blink_merge,
+                lip_sync_merge: fc.lip_sync_merge, emotion: fc.emotion,
+                overrides: fc.overrides.clone(),
+            }
+            .None => FacsActorConfig.from_global(global_cfg)
+        }
+        if !cfg.enabled { continue }
+        if facs_rigs.index_of(actor_id) is .Some(ridx) {
+            facs_rigs.with_val_mut(ridx, |mut cow: std.Cow<FacsRig>| {
+                let own = cow.edit()
+                facs_step_one_actor(actor_id, tick, dt, cfg, performers, legacy_tracks, dialogues, mut own[0u64])
+            })
+        } else {
+            let rig = FacsRig.default_metahuman()
+            facs_step_one_actor(actor_id, tick, dt, cfg, performers, legacy_tracks, dialogues, mut rig)
+            let _ = facs_rigs.insert(actor_id.clone(), std.Cow.new(move rig))
+        }
+    }
+}
+
+/// Projects non-zero 52-channel FACS weights onto `world.Poses` `anim.expressions` and `anim.morphs`
+/// when `writePresentation: true`. Zero-cost no-op when `facs_rigs` is empty!
+@deterministic
+pub fn facs_sync_presentation_world(
+    facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>,
+    mut poses: world.Poses,
+) {
+    if facs_rigs.is_empty() { return }
+    for ki in 0u64..facs_rigs.len() {
+        let .Some(actor_id) = facs_rigs.key_at(ki) else { continue }
+        let .Some(who) = poses.ref_of(actor_id) else { continue }
+        let rig = facs_rigs.val(ki).view()
+        let final_w = rig.final_weights
+        let _ = poses.edit(who, { mut pose: world.ActorLook =>
+            let anim = match pose.animation {
+                .Some(existing) => existing.get()
+                .None => world.Animation {}
+            }
+            anim.expressions.clear()
+            anim.morphs.clear()
+            for ch in 0u64..FACS_CHANNEL_COUNT {
+                let w = final_w[ch]
+                if w > 1.0e-4f32 {
+                    let name = FACS_CHANNEL_NAMES[ch]
+                    anim.expressions.push(world.NamedWeight { name: name.clone(), value: w })
+                    anim.morphs.push(world.MorphControl { node: "head", target: name.clone(), weight: w, mix: 1.0f32 })
+                }
+            }
+            anim.expressions.sort_by(|a: world.NamedWeight, b: world.NamedWeight| -> Ordering {
+                pe_codec.cmp_str_bytes(a.name, b.name)
+            })
+            pose.set_animation(.Some(move anim))
+        })
+    }
+}
+
+pub fn facs_parse_actor_config(v: std.json.Value, move base: FacsActorConfig) -> FacsActorConfig fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Facs: expected object") }
+    let cfg = move base
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "actor" || k == "snap" { continue }
+        else if k == "enabled" { cfg.enabled = json_parse_bool(val, "Facs.enabled")? }
+        else if k == "smoothing" { cfg.smoothing = json_parse_f32(val, "Facs.smoothing")? }
+        else if k == "blinkMerge" { cfg.blink_merge = json_parse_bool(val, "Facs.blinkMerge")? }
+        else if k == "lipSyncMerge" { cfg.lip_sync_merge = json_parse_bool(val, "Facs.lipSyncMerge")? }
+        else if k == "emotion" {
+            let .Object { keys: ek, values: ev } = val else { fail anim_err("Facs.emotion: expected object") }
+            for ei in 0u64..ek.len() {
+                let ekey = ek[ei]
+                let eval = ev[ei]
+                if ekey == "joy" { cfg.emotion.joy = json_parse_f32(eval, "Facs.emotion.joy")? }
+                else if ekey == "sadness" { cfg.emotion.sadness = json_parse_f32(eval, "Facs.emotion.sadness")? }
+                else if ekey == "anger" { cfg.emotion.anger = json_parse_f32(eval, "Facs.emotion.anger")? }
+                else if ekey == "surprise" { cfg.emotion.surprise = json_parse_f32(eval, "Facs.emotion.surprise")? }
+                else if ekey == "fear" { cfg.emotion.fear = json_parse_f32(eval, "Facs.emotion.fear")? }
+                else if ekey == "disgust" { cfg.emotion.disgust = json_parse_f32(eval, "Facs.emotion.disgust")? }
+                else if ekey == "gazeX" { cfg.emotion.gaze_x = json_parse_f32(eval, "Facs.emotion.gazeX")? }
+                else if ekey == "gazeY" { cfg.emotion.gaze_y = json_parse_f32(eval, "Facs.emotion.gazeY")? }
+                else if ekey == "blinkLeft" { cfg.emotion.blink_left = json_parse_f32(eval, "Facs.emotion.blinkLeft")? }
+                else if ekey == "blinkRight" { cfg.emotion.blink_right = json_parse_f32(eval, "Facs.emotion.blinkRight")? }
+                else { fail anim_err("Facs.emotion: unknown field '${ekey}'") }
+            }
+        } else if k == "weights" {
+            match val {
+                .List { items } => {
+                    if items.len() != FACS_CHANNEL_COUNT {
+                        fail anim_err("Facs.weights array must have exactly 52 entries")
+                    }
+                    cfg.overrides.clear()
+                    for ch in 0u64..FACS_CHANNEL_COUNT {
+                        let w = json_parse_f32(items[ch], "Facs.weights")?
+                        if w != 0.0f32 {
+                            cfg.overrides.push(FacsChannelOverride { channel: ch.to_u16(), pad: 0u16, weight: w })
+                        }
+                    }
+                }
+                .Object { keys: wk, values: wv } => {
+                    cfg.overrides.clear()
+                    for wi in 0u64..wk.len() {
+                        let .Some(ch) = facs_channel_index(wk[wi]) else {
+                            fail anim_err("Facs.weights: unknown ARKit AU '${wk[wi]}'")
+                        }
+                        let w = json_parse_f32(wv[wi], wk[wi])?
+                        cfg.overrides.push(FacsChannelOverride { channel: ch.to_u16(), pad: 0u16, weight: w })
+                    }
+                }
+                _ => fail anim_err("Facs.weights: expected 52-float array or named AU object")
+            }
+        } else {
+            fail anim_err("Facs: unknown field '${k}'")
+        }
+    }
+    cfg.validate()?
+    move cfg
+}
+
+pub fn facs_handle_command(
+    args: std.json.Value,
+    global_cfg: FacsGlobalConfig,
+    mut facs_configs: pe_codec.SortedMap<FacsActorConfig>,
+    mut facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>,
+) -> (FacsGlobalConfig, str) fails { AnimError } {
+    if json_get_some(args, "actor") is .Some(av) {
+        let actor = json_parse_str(av, "facs.actor")?
+        let base = match facs_configs.get_view(actor) {
+            .Some(existing) => FacsActorConfig {
+                enabled: existing.enabled, smoothing: existing.smoothing,
+                blink_merge: existing.blink_merge, lip_sync_merge: existing.lip_sync_merge,
+                emotion: existing.emotion, overrides: existing.overrides.clone(),
+            }
+            .None => FacsActorConfig.default()
+        }
+        let cfg = facs_parse_actor_config(args, move base)?
+        let snap_now = match json_get_some(args, "snap") {
+            .Some(sv) => json_parse_bool(sv, "facs.snap")?
+            .None => false
+        }
+        if snap_now && cfg.enabled {
+            let omegas = facs_scaled_omegas(cfg.smoothing)
+            let emo = cfg.emotion
+            if facs_rigs.index_of(actor) is .Some(ridx) {
+                facs_rigs.with_val_mut(ridx, |mut cow: std.Cow<FacsRig>| {
+                    let own = cow.edit()
+                    let _ = own[0u64].drive_speech_and_emotion(0.0f32, [ZERO_V4; 8], emo)
+                    for oi in 0u64..cfg.overrides.len() {
+                        own[0u64].set_target(cfg.overrides[oi].channel.to_u64(), cfg.overrides[oi].weight)
+                    }
+                    own[0u64].omega = omegas
+                    own[0u64].snap_to_targets()
+                })
+            } else {
+                let rig = FacsRig.default_metahuman()
+                let _ = rig.drive_speech_and_emotion(0.0f32, [ZERO_V4; 8], emo)
+                for oi in 0u64..cfg.overrides.len() {
+                    rig.set_target(cfg.overrides[oi].channel.to_u64(), cfg.overrides[oi].weight)
+                }
+                rig.omega = omegas
+                rig.snap_to_targets()
+                let _ = facs_rigs.insert(actor.clone(), std.Cow.new(move rig))
+            }
+        }
+        let en = cfg.enabled
+        let ov_cnt = cfg.overrides.len()
+        let _ = facs_configs.insert(actor.clone(), move cfg)
+        return (global_cfg, "{\"accepted\":true,\"actor\":${json_esc(actor)},\"enabled\":${if en { "true" } else { "false" }},\"overrides\":${ov_cnt}}")
+    }
+    let next_g = FacsGlobalConfig.from_json_value(args)?
+    (next_g, "{\"accepted\":true,\"enabled\":${if next_g.enabled { "true" } else { "false" }},\"smoothing\":${json_fmt_f32(next_g.smoothing)},\"blinkMerge\":${if next_g.blink_merge { "true" } else { "false" }},\"lipSyncMerge\":${if next_g.lip_sync_merge { "true" } else { "false" }}}")
+}
+
+pub fn facs_query(
+    args: std.json.Value,
+    facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>,
+) -> str fails { AnimError } {
+    let actor = match json_get_some(args, "actor") {
+        .Some(v) => json_parse_str(v, "facsState.actor")?
+        .None => ""
+    }
+    let .Some(rig_cow) = facs_rigs.get_view(actor) else {
+        return "{\"found\":false,\"channels\":52,\"weights\":[],\"filtered\":[],\"correctives\":[],\"active\":{}}"
+    }
+    let rig = rig_cow.view()
+    let wb = std.bytes.Bytes.with_capacity(512u64)
+    wb.push_byte(91u8)
+    for i in 0u64..FACS_CHANNEL_COUNT {
+        if i > 0u64 { wb.push_byte(44u8) }
+        wb.push_str(json_fmt_f32(rig.final_weights[i]))
+    }
+    wb.push_byte(93u8)
+
+    let fb = std.bytes.Bytes.with_capacity(512u64)
+    fb.push_byte(91u8)
+    for i in 0u64..FACS_CHANNEL_COUNT {
+        if i > 0u64 { fb.push_byte(44u8) }
+        fb.push_str(json_fmt_f32(rig.filtered[i]))
+    }
+    fb.push_byte(93u8)
+
+    let ab = std.bytes.Bytes.with_capacity(256u64)
+    ab.push_byte(123u8)
+    let first = true
+    for i in 0u64..FACS_CHANNEL_COUNT {
+        if rig.final_weights[i] > 1.0e-4f32 {
+            if !first { ab.push_byte(44u8) }
+            first = false
+            ab.push_str("${json_esc(FACS_CHANNEL_NAMES[i])}:${json_fmt_f32(rig.final_weights[i])}")
+        }
+    }
+    ab.push_byte(125u8)
+
+    "{\"found\":true,\"channels\":52,\"weights\":${std.text.from_utf8_lossy(wb.view_of())},\"filtered\":${std.text.from_utf8_lossy(fb.view_of())},\"correctives\":${json_fmt_f32_slice(rig.corrective_weights.view_of())},\"active\":${std.text.from_utf8_lossy(ab.view_of())}}"
+}

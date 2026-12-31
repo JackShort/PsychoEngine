@@ -1,0 +1,647 @@
+/// MIDI messages, their two wire forms, and the time code in quarter frames.
+namespace pe_cinema
+
+// ============================================================================
+// 3. MIDI 1.0, MIDI 2.0 UMP, MTC Quarter-Frame Reassembly & `MidiRouter`
+// ============================================================================
+
+/// Unified MIDI 1.0 / MIDI 2.0 UMP message representation (small `Copy` enum <= 24 B).
+/// Stores full high-resolution MIDI 2.0 values (`velocity16`, `value32`) alongside MIDI 1.0 7/14-bit forms.
+@derive(Copy, Eq, Show)
+pub enum MidiMessage {
+    /// MIDI 1.0 NoteOff (`velocity: 0..127`) or MIDI 2.0 (`velocity16: 0..65535`, `is_midi2: true`).
+    NoteOff { group: u8, channel: u8, note: u8, velocity: u8, velocity16: u16, is_midi2: bool }
+    /// MIDI 1.0 NoteOn (`velocity: 0..127`) or MIDI 2.0 (`velocity16: 0..65535`, `is_midi2: true`).
+    NoteOn { group: u8, channel: u8, note: u8, velocity: u8, velocity16: u16, is_midi2: bool }
+    /// Polyphonic Key Pressure (7-bit `pressure` or MIDI 2.0 32-bit `value32`).
+    PolyAftertouch { group: u8, channel: u8, note: u8, pressure: u8, value32: u32, is_midi2: bool }
+    /// Control Change (7-bit `value` or MIDI 2.0 32-bit `value32`).
+    ControlChange { group: u8, channel: u8, controller: u8, value: u8, value32: u32, is_midi2: bool }
+    /// Program Change (`program: 0..127`, optional MIDI 2.0 bank select).
+    ProgramChange { group: u8, channel: u8, program: u8, bank_valid: bool, bank_msb: u8, bank_lsb: u8 }
+    /// Channel Pressure (7-bit `pressure` or MIDI 2.0 32-bit `value32`).
+    ChannelAftertouch { group: u8, channel: u8, pressure: u8, value32: u32, is_midi2: bool }
+    /// Pitch Bend (MIDI 1.0 14-bit `value14: 0..16383` center `8192`, or MIDI 2.0 32-bit `value32` center `0x80000000`).
+    PitchBend { group: u8, channel: u8, value14: u16, value32: u32, is_midi2: bool }
+    /// MIDI Time Code (MTC) Quarter-Frame message (`0xF1 <data>`).
+    MtcQuarterFrame { group: u8, data: u8 }
+    /// MIDI 1.0 System Real-Time 1-byte status (`0xF8..0xFF`).
+    SystemRealtime { group: u8, status: u8 }
+}
+
+/// Scales 7-bit MIDI 1.0 (`0..=127`) up to 16-bit (`0..=65535`) via MIDI 2.0 bit-replication.
+@deterministic
+pub fn midi_scale_7_to_16(v7: u8) -> u16 {
+    let v = (v7 & 0x7fu8).to_u16()
+    let hi = v << 9u16
+    if v <= 64u16 {
+        hi
+    } else {
+        let rep = v & 0x3fu16
+        hi | (rep << 3u16) | (rep >> 3u16)
+    }
+}
+
+/// Scales 7-bit MIDI 1.0 (`0..=127`) up to 32-bit (`0..=0xFFFF_FFFF`) via MIDI 2.0 bit-replication.
+@deterministic
+pub fn midi_scale_7_to_32(v7: u8) -> u32 {
+    let v = (v7 & 0x7fu8).to_u32()
+    let hi = v << 25u32
+    if v <= 64u32 {
+        hi
+    } else {
+        let rep = v & 0x3fu32
+        hi | (rep << 19u32) | (rep << 13u32) | (rep << 7u32) | (rep << 1u32) | (rep >> 5u32)
+    }
+}
+
+/// Scales 14-bit MIDI 1.0 (`0..=16383`) up to 32-bit (`0..=0xFFFF_FFFF`) via MIDI 2.0 bit-replication.
+@deterministic
+pub fn midi_scale_14_to_32(v14: u16) -> u32 {
+    let v = (v14 & 0x3fffu16).to_u32()
+    let hi = v << 18u32
+    if v <= 8192u32 {
+        hi
+    } else {
+        let rep = v & 0x1fffu32
+        hi | (rep << 5u32) | (rep >> 8u32)
+    }
+}
+
+// --- MIDI 1.0 Byte Stream Encoder & Running-Status Decoder ---
+
+/// Encodes a single `MidiMessage` into canonical MIDI 1.0 wire bytes.
+@deterministic
+pub fn encode_midi1_message(msg: MidiMessage, mut out: Vec<u8>) {
+    match msg {
+        .NoteOff { group: _, channel, note, velocity, velocity16, is_midi2 } => {
+            let v7 = if is_midi2 { ((velocity16 >> 9u16) & 0x7fu16).to_u8() } else { velocity & 0x7fu8 }
+            out.push(0x80u8 | (channel & 0x0fu8))
+            out.push(note & 0x7fu8)
+            out.push(v7)
+        }
+        .NoteOn { group: _, channel, note, velocity, velocity16, is_midi2 } => {
+            let v7 = if is_midi2 {
+                let s = ((velocity16 >> 9u16) & 0x7fu16).to_u8()
+                if velocity16 > 0u16 && s == 0u8 { 1u8 } else { s }
+            } else {
+                velocity & 0x7fu8
+            }
+            out.push(0x90u8 | (channel & 0x0fu8))
+            out.push(note & 0x7fu8)
+            out.push(v7)
+        }
+        .PolyAftertouch { group: _, channel, note, pressure, value32, is_midi2 } => {
+            let p7 = if is_midi2 { ((value32 >> 25u32) & 0x7fu32).to_u8() } else { pressure & 0x7fu8 }
+            out.push(0xa0u8 | (channel & 0x0fu8))
+            out.push(note & 0x7fu8)
+            out.push(p7)
+        }
+        .ControlChange { group: _, channel, controller, value, value32, is_midi2 } => {
+            let v7 = if is_midi2 { ((value32 >> 25u32) & 0x7fu32).to_u8() } else { value & 0x7fu8 }
+            out.push(0xb0u8 | (channel & 0x0fu8))
+            out.push(controller & 0x7fu8)
+            out.push(v7)
+        }
+        .ProgramChange { group: _, channel, program, bank_valid: _, bank_msb: _, bank_lsb: _ } => {
+            out.push(0xc0u8 | (channel & 0x0fu8))
+            out.push(program & 0x7fu8)
+        }
+        .ChannelAftertouch { group: _, channel, pressure, value32, is_midi2 } => {
+            let p7 = if is_midi2 { ((value32 >> 25u32) & 0x7fu32).to_u8() } else { pressure & 0x7fu8 }
+            out.push(0xd0u8 | (channel & 0x0fu8))
+            out.push(p7)
+        }
+        .PitchBend { group: _, channel, value14, value32, is_midi2 } => {
+            let v14 = if is_midi2 { ((value32 >> 18u32) & 0x3fffu32).to_u16() } else { value14 & 0x3fffu16 }
+            out.push(0xe0u8 | (channel & 0x0fu8))
+            out.push((v14 & 0x7fu16).to_u8())
+            out.push(((v14 >> 7u16) & 0x7fu16).to_u8())
+        }
+        .MtcQuarterFrame { group: _, data } => {
+            out.push(0xf1u8)
+            out.push(data & 0x7fu8)
+        }
+        .SystemRealtime { group: _, status } => {
+            if status >= 0xf8u8 { out.push(status) }
+        }
+    }
+}
+
+/// Encodes a 14-bit high-resolution MIDI 1.0 CC pair (MSB on `cc_msb in 0..31`, LSB on `cc_msb + 32`).
+@deterministic
+pub fn encode_midi1_cc14(channel: u8, cc_msb: u8, value14: u16, mut out: Vec<u8>) fails { CinemaError } {
+    if cc_msb > 31u8 { fail cin_err("MIDI 14-bit CC MSB controller must be in 0..=31") }
+    let v = value14 & 0x3fffu16
+    let msb = ((v >> 7u16) & 0x7fu16).to_u8()
+    let lsb = (v & 0x7fu16).to_u8()
+    let st = 0xb0u8 | (channel & 0x0fu8)
+    out.push(st); out.push(cc_msb); out.push(msb)
+    out.push(st); out.push(cc_msb + 32u8); out.push(lsb)
+}
+
+@deterministic
+priv fn midi1_next_data_byte(
+    bytes: [u8],
+    mut off: u64,
+    mut out_msgs: Vec<MidiMessage>,
+) -> u8 fails { CinemaError } {
+    while off < bytes.len() {
+        let b = bytes[off]
+        off += 1u64
+        if b >= 0xf8u8 {
+            // System Real-Time can legally interleave inside multi-byte messages without breaking running status.
+            out_msgs.push(.SystemRealtime { group: 0u8, status: b })
+            continue
+        }
+        if b >= 0x80u8 {
+            fail cin_err("MIDI 1.0 unexpected status byte while reading data byte")
+        }
+        return b
+    }
+    fail cin_err("MIDI 1.0 truncated data byte")
+}
+
+/// Bounds-checked MIDI 1.0 stream decoder supporting full Running Status, interleaved
+/// System Real-Time, Channel Voice messages, SysEx skipping, and MTC Quarter-Frames.
+@deterministic
+pub fn decode_midi1_stream(bytes: [u8]) -> Vec<MidiMessage> fails { CinemaError } {
+    let msgs = Vec.new<MidiMessage>()
+    let running_status: u8 = 0u8
+    let off: u64 = 0u64
+
+    while off < bytes.len() {
+        let b = bytes[off]
+        if b >= 0xf8u8 {
+            msgs.push(.SystemRealtime { group: 0u8, status: b })
+            off += 1u64
+            continue
+        }
+        let status: u8 = if b >= 0x80u8 {
+            off += 1u64
+            if b < 0xf0u8 {
+                running_status = b
+            } else {
+                // System Common clears running status per MIDI 1.0 spec.
+                running_status = 0u8
+            }
+            b
+        } else {
+            if running_status == 0u8 {
+                fail cin_err("MIDI 1.0 data byte encountered with no active running status")
+            }
+            running_status
+        }
+
+        if status < 0xf0u8 {
+            let kind = status & 0xf0u8
+            let ch = status & 0x0fu8
+            if kind == 0x80u8 {
+                let note = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let vel = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.NoteOff { group: 0u8, channel: ch, note, velocity: vel, velocity16: midi_scale_7_to_16(vel), is_midi2: false })
+            } else if kind == 0x90u8 {
+                let note = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let vel = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.NoteOn { group: 0u8, channel: ch, note, velocity: vel, velocity16: midi_scale_7_to_16(vel), is_midi2: false })
+            } else if kind == 0xa0u8 {
+                let note = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let press = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.PolyAftertouch { group: 0u8, channel: ch, note, pressure: press, value32: midi_scale_7_to_32(press), is_midi2: false })
+            } else if kind == 0xb0u8 {
+                let cc = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let val = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.ControlChange { group: 0u8, channel: ch, controller: cc, value: val, value32: midi_scale_7_to_32(val), is_midi2: false })
+            } else if kind == 0xc0u8 {
+                let prog = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.ProgramChange { group: 0u8, channel: ch, program: prog, bank_valid: false, bank_msb: 0u8, bank_lsb: 0u8 })
+            } else if kind == 0xd0u8 {
+                let press = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.ChannelAftertouch { group: 0u8, channel: ch, pressure: press, value32: midi_scale_7_to_32(press), is_midi2: false })
+            } else if kind == 0xe0u8 {
+                let lsb = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let msb = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let v14 = (msb.to_u16() << 7u16) | lsb.to_u16()
+                msgs.push(.PitchBend { group: 0u8, channel: ch, value14: v14, value32: midi_scale_14_to_32(v14), is_midi2: false })
+            }
+        } else if status == 0xf1u8 {
+            let d = midi1_next_data_byte(bytes, mut off, mut msgs)?
+            msgs.push(.MtcQuarterFrame { group: 0u8, data: d })
+        } else if status == 0xf0u8 {
+            // Skip SysEx payload until 0xF7 EOX (bounds-checked!)
+            let terminated = false
+            while off < bytes.len() {
+                let sb = bytes[off]
+                off += 1u64
+                if sb == 0xf7u8 { terminated = true; break }
+                if sb >= 0xf8u8 {
+                    msgs.push(.SystemRealtime { group: 0u8, status: sb })
+                } else if sb >= 0x80u8 {
+                    fail cin_err("MIDI 1.0 unterminated SysEx interrupted by status byte")
+                }
+            }
+            if !terminated { fail cin_err("MIDI 1.0 unterminated SysEx") }
+        } else if status == 0xf2u8 {
+            let _ = midi1_next_data_byte(bytes, mut off, mut msgs)?
+            let _ = midi1_next_data_byte(bytes, mut off, mut msgs)?
+        } else if status == 0xf3u8 {
+            let _ = midi1_next_data_byte(bytes, mut off, mut msgs)?
+        } else if status == 0xf6u8 {
+            // Tune Request (0 data bytes)
+        } else {
+            fail cin_err("MIDI 1.0 unsupported or stray system status byte")
+        }
+    }
+    msgs
+}
+
+// --- MIDI 2.0 UMP (Universal MIDI Packet, M2-104-UM) Binary Codec ---
+
+/// Returns the fixed 32-bit word count (`1..=4`) for a UMP Message Type (`0x0..0xF`).
+@deterministic
+pub fn ump_word_count_for_mt(mt: u8) -> u64 {
+    match mt & 0x0fu8 {
+        0x0u8 => 1u64
+        0x1u8 => 1u64
+        0x2u8 => 1u64
+        0x3u8 => 2u64
+        0x4u8 => 2u64
+        0x5u8 => 4u64
+        0x6u8 => 1u64
+        0x7u8 => 1u64
+        0x8u8 => 2u64
+        0x9u8 => 2u64
+        0xau8 => 2u64
+        0xbu8 => 3u64
+        0xcu8 => 3u64
+        0xdu8 => 4u64
+        0xeu8 => 4u64
+        _ => 4u64
+    }
+}
+
+/// Encodes a `MidiMessage` as a MIDI 2.0 UMP (`MT=0x4` 64-bit Channel Voice or `MT=0x1` 32-bit System).
+@deterministic
+pub fn encode_ump_midi2(msg: MidiMessage, mut out: Vec<u8>) {
+    match msg {
+        .NoteOff { group, channel, note, velocity, velocity16, is_midi2 } => {
+            let v16 = if is_midi2 { velocity16 } else { midi_scale_7_to_16(velocity) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0x8u32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | ((note & 0x7fu8).to_u32() << 8u32)
+            let w1 = v16.to_u32() << 16u32
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, w1)
+        }
+        .NoteOn { group, channel, note, velocity, velocity16, is_midi2 } => {
+            let v16 = if is_midi2 { velocity16 } else { midi_scale_7_to_16(velocity) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0x9u32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | ((note & 0x7fu8).to_u32() << 8u32)
+            let w1 = v16.to_u32() << 16u32
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, w1)
+        }
+        .PolyAftertouch { group, channel, note, pressure, value32, is_midi2 } => {
+            let v32 = if is_midi2 { value32 } else { midi_scale_7_to_32(pressure) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xau32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | ((note & 0x7fu8).to_u32() << 8u32)
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, v32)
+        }
+        .ControlChange { group, channel, controller, value, value32, is_midi2 } => {
+            let v32 = if is_midi2 { value32 } else { midi_scale_7_to_32(value) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xbu32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | ((controller & 0x7fu8).to_u32() << 8u32)
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, v32)
+        }
+        .ProgramChange { group, channel, program, bank_valid, bank_msb, bank_lsb } => {
+            let flags = if bank_valid { 1u32 } else { 0u32 }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xcu32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | flags
+            let w1 = ((program & 0x7fu8).to_u32() << 24u32)
+                | ((bank_msb & 0x7fu8).to_u32() << 8u32)
+                | (bank_lsb & 0x7fu8).to_u32()
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, w1)
+        }
+        .ChannelAftertouch { group, channel, pressure, value32, is_midi2 } => {
+            let v32 = if is_midi2 { value32 } else { midi_scale_7_to_32(pressure) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xdu32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, v32)
+        }
+        .PitchBend { group, channel, value14, value32, is_midi2 } => {
+            let v32 = if is_midi2 { value32 } else { midi_scale_14_to_32(value14) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xeu32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, v32)
+        }
+        .MtcQuarterFrame { group, data } => {
+            let w0 = (0x1u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xf1u32 << 16u32)
+                | ((data & 0x7fu8).to_u32() << 8u32)
+            vp_put_u32_be(mut out, w0)
+        }
+        .SystemRealtime { group, status } => {
+            let w0 = (0x1u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (status.to_u32() << 16u32)
+            vp_put_u32_be(mut out, w0)
+        }
+    }
+}
+
+/// Bounds-checked Universal MIDI Packet (UMP) decoder supporting `MT=0x1` (System/MTC),
+/// `MT=0x2` (MIDI 1.0 Channel Voice in UMP), and `MT=0x4` (64-bit MIDI 2.0 Channel Voice).
+@deterministic
+pub fn decode_ump_packets(bytes: [u8]) -> Vec<MidiMessage> fails { CinemaError } {
+    if (bytes.len() % 4u64) != 0u64 {
+        fail cin_err("UMP stream byte length must be a multiple of 4")
+    }
+    let msgs = Vec.new<MidiMessage>()
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        let w0 = vp_get_u32_be(bytes, mut off)?
+        let mt = ((w0 >> 28u32) & 0x0fu32).to_u8()
+        let group = ((w0 >> 24u32) & 0x0fu32).to_u8()
+        let words = ump_word_count_for_mt(mt)
+        let extra_bytes = (words - 1u64) * 4u64
+        if off + extra_bytes > bytes.len() {
+            fail cin_err("UMP packet truncated for message type")
+        }
+
+        if mt == 0x1u8 {
+            // 32-bit System Common & System Real-Time
+            let status = ((w0 >> 16u32) & 0xffu32).to_u8()
+            let d1 = ((w0 >> 8u32) & 0x7fu32).to_u8()
+            if status == 0xf1u8 {
+                msgs.push(.MtcQuarterFrame { group, data: d1 })
+            } else if status >= 0xf8u8 {
+                msgs.push(.SystemRealtime { group, status })
+            }
+        } else if mt == 0x2u8 {
+            // 32-bit MIDI 1.0 Channel Voice inside UMP
+            let status = ((w0 >> 16u32) & 0xffu32).to_u8()
+            let kind = status & 0xf0u8
+            let ch = status & 0x0fu8
+            let d1 = ((w0 >> 8u32) & 0x7fu32).to_u8()
+            let d2 = (w0 & 0x7fu32).to_u8()
+            if kind == 0x80u8 {
+                msgs.push(.NoteOff { group, channel: ch, note: d1, velocity: d2, velocity16: midi_scale_7_to_16(d2), is_midi2: false })
+            } else if kind == 0x90u8 {
+                msgs.push(.NoteOn { group, channel: ch, note: d1, velocity: d2, velocity16: midi_scale_7_to_16(d2), is_midi2: false })
+            } else if kind == 0xa0u8 {
+                msgs.push(.PolyAftertouch { group, channel: ch, note: d1, pressure: d2, value32: midi_scale_7_to_32(d2), is_midi2: false })
+            } else if kind == 0xb0u8 {
+                msgs.push(.ControlChange { group, channel: ch, controller: d1, value: d2, value32: midi_scale_7_to_32(d2), is_midi2: false })
+            } else if kind == 0xc0u8 {
+                msgs.push(.ProgramChange { group, channel: ch, program: d1, bank_valid: false, bank_msb: 0u8, bank_lsb: 0u8 })
+            } else if kind == 0xd0u8 {
+                msgs.push(.ChannelAftertouch { group, channel: ch, pressure: d1, value32: midi_scale_7_to_32(d1), is_midi2: false })
+            } else if kind == 0xe0u8 {
+                let v14 = (d2.to_u16() << 7u16) | d1.to_u16()
+                msgs.push(.PitchBend { group, channel: ch, value14: v14, value32: midi_scale_14_to_32(v14), is_midi2: false })
+            } else {
+                fail cin_err("UMP MT=0x2 invalid channel voice status")
+            }
+        } else if mt == 0x4u8 {
+            // 64-bit MIDI 2.0 Channel Voice
+            let w1 = vp_get_u32_be(bytes, mut off)?
+            let op = ((w0 >> 20u32) & 0x0fu32).to_u8()
+            let ch = ((w0 >> 16u32) & 0x0fu32).to_u8()
+            let idx = ((w0 >> 8u32) & 0x7fu32).to_u8()
+            if op == 0x8u8 {
+                let v16 = ((w1 >> 16u32) & 0xffffu32).to_u16()
+                msgs.push(.NoteOff { group, channel: ch, note: idx, velocity: ((v16 >> 9u16) & 0x7fu16).to_u8(), velocity16: v16, is_midi2: true })
+            } else if op == 0x9u8 {
+                let v16 = ((w1 >> 16u32) & 0xffffu32).to_u16()
+                let v7_raw = ((v16 >> 9u16) & 0x7fu16).to_u8()
+                let v7 = if v16 > 0u16 && v7_raw == 0u8 { 1u8 } else { v7_raw }
+                msgs.push(.NoteOn { group, channel: ch, note: idx, velocity: v7, velocity16: v16, is_midi2: true })
+            } else if op == 0xau8 {
+                msgs.push(.PolyAftertouch { group, channel: ch, note: idx, pressure: ((w1 >> 25u32) & 0x7fu32).to_u8(), value32: w1, is_midi2: true })
+            } else if op == 0xbu8 {
+                msgs.push(.ControlChange { group, channel: ch, controller: idx, value: ((w1 >> 25u32) & 0x7fu32).to_u8(), value32: w1, is_midi2: true })
+            } else if op == 0xcu8 {
+                let bank_valid = (w0 & 1u32) != 0u32
+                let prog = ((w1 >> 24u32) & 0x7fu32).to_u8()
+                let bmsb = ((w1 >> 8u32) & 0x7fu32).to_u8()
+                let blsb = (w1 & 0x7fu32).to_u8()
+                msgs.push(.ProgramChange { group, channel: ch, program: prog, bank_valid, bank_msb: bmsb, bank_lsb: blsb })
+            } else if op == 0xdu8 {
+                msgs.push(.ChannelAftertouch { group, channel: ch, pressure: ((w1 >> 25u32) & 0x7fu32).to_u8(), value32: w1, is_midi2: true })
+            } else if op == 0xeu8 {
+                let v14 = ((w1 >> 18u32) & 0x3fffu32).to_u16()
+                msgs.push(.PitchBend { group, channel: ch, value14: v14, value32: w1, is_midi2: true })
+            } else {
+                // Other MIDI 2.0 per-note / RPN / NRPN opcodes skipped cleanly
+            }
+        } else {
+            // Skip remaining words of other valid UMP message types (Utility, Data, Flex, Stream)
+            off += extra_bytes
+        }
+    }
+    msgs
+}
+
+// --- MIDI Time Code (MTC) Quarter-Frame Reassembler -> `SmpteTimecode` ---
+
+/// Stateful 8-piece MIDI Time Code (MTC) Quarter-Frame reassembler (`0xF1 <piece<<4 | nibble>`).
+@derive(Copy, Eq, Show)
+pub struct MtcQuarterFrameDecoder {
+    pub frames_lo: u8
+    pub frames_hi: u8
+    pub seconds_lo: u8
+    pub seconds_hi: u8
+    pub minutes_lo: u8
+    pub minutes_hi: u8
+    pub hours_lo: u8
+    pub hours_hi: u8
+    pub rate_code: u8
+    pub received_mask: u8
+    pub last_piece: u8
+    pub has_last_piece: bool
+    /// Contiguous sequence direction: `0` = idle, `1` = forward (`0..7`), `-1` = reverse (`7..0`).
+    pub direction: i8
+    /// When `true` (MTC spec default), forward assembly adds `+2` frames to compensate for the
+    /// 8 quarter-frame transmission duration (2 full frames elapsed between piece 0 and piece 7).
+    pub compensate_two_frame_delay: bool
+}
+
+@deterministic
+pub fn MtcQuarterFrameDecoder.new(compensate_two_frame_delay: bool) -> MtcQuarterFrameDecoder {
+    MtcQuarterFrameDecoder {
+        frames_lo: 0u8
+        frames_hi: 0u8
+        seconds_lo: 0u8
+        seconds_hi: 0u8
+        minutes_lo: 0u8
+        minutes_hi: 0u8
+        hours_lo: 0u8
+        hours_hi: 0u8
+        rate_code: 0u8
+        received_mask: 0u8
+        last_piece: 0u8
+        has_last_piece: false
+        direction: 0i8
+        compensate_two_frame_delay
+    }
+}
+
+@deterministic
+pub fn MtcQuarterFrameDecoder.reset(mut d: MtcQuarterFrameDecoder) {
+    d.frames_lo = 0u8
+    d.frames_hi = 0u8
+    d.seconds_lo = 0u8
+    d.seconds_hi = 0u8
+    d.minutes_lo = 0u8
+    d.minutes_hi = 0u8
+    d.hours_lo = 0u8
+    d.hours_hi = 0u8
+    d.rate_code = 0u8
+    d.received_mask = 0u8
+    d.last_piece = 0u8
+    d.has_last_piece = false
+    d.direction = 0i8
+}
+
+@deterministic
+priv fn mtc_rate_from_code(code: u8) -> SmpteFrameRate {
+    match code & 0x03u8 {
+        0u8 => .Fps24
+        1u8 => .Fps25
+        2u8 => .Fps2997Df
+        _ => .Fps30
+    }
+}
+
+@deterministic
+priv fn mtc_code_from_rate(rate: SmpteFrameRate) -> u8 fails { CinemaError } {
+    match rate {
+        .Fps24 => 0u8
+        .Fps25 => 1u8
+        .Fps2997Df => 2u8
+        .Fps30 => 3u8
+        _ => fail cin_err("MTC Quarter-Frame supports 24, 25, 29.97 DF, and 30 fps only")
+    }
+}
+
+/// Encodes a `SmpteTimecode` into the 8 canonical MIDI 1.0 MTC Quarter-Frame messages (16 bytes).
+@deterministic
+pub fn encode_mtc_quarter_frames(tc: SmpteTimecode) -> Vec<u8> fails { CinemaError } {
+    if !tc.is_valid() { fail cin_err("cannot encode invalid SMPTE timecode to MTC") }
+    let rc = mtc_code_from_rate(tc.rate)?
+    let out = Vec.with_capacity<u8>(16u64)
+    let pieces: [u8; 8] = [
+        (0u8 << 4u8) | (tc.frames & 0x0fu8),
+        (1u8 << 4u8) | ((tc.frames >> 4u8) & 0x01u8),
+        (2u8 << 4u8) | (tc.seconds & 0x0fu8),
+        (3u8 << 4u8) | ((tc.seconds >> 4u8) & 0x03u8),
+        (4u8 << 4u8) | (tc.minutes & 0x0fu8),
+        (5u8 << 4u8) | ((tc.minutes >> 4u8) & 0x03u8),
+        (6u8 << 4u8) | (tc.hours & 0x0fu8),
+        (7u8 << 4u8) | ((rc & 0x03u8) << 1u8) | ((tc.hours >> 4u8) & 0x01u8),
+    ]
+    for i in 0u64..8u64 {
+        out.push(0xf1u8)
+        out.push(pieces[i])
+    }
+    out
+}
+
+@deterministic
+priv fn mtc_store_piece(mut d: MtcQuarterFrameDecoder, piece: u8, nibble: u8) {
+    match piece {
+        0u8 => { d.frames_lo = nibble }
+        1u8 => { d.frames_hi = nibble & 0x01u8 }
+        2u8 => { d.seconds_lo = nibble }
+        3u8 => { d.seconds_hi = nibble & 0x03u8 }
+        4u8 => { d.minutes_lo = nibble }
+        5u8 => { d.minutes_hi = nibble & 0x03u8 }
+        6u8 => { d.hours_lo = nibble }
+        _ => {
+            d.hours_hi = nibble & 0x01u8
+            d.rate_code = (nibble >> 1u8) & 0x03u8
+        }
+    }
+}
+
+/// Feeds one MTC Quarter-Frame data byte (`0..=127`). Requires a strictly contiguous 8-piece
+/// monotonic sequence (`0 -> 1 -> ... -> 7` forward with `+2` frame compensation;
+/// `7 -> 6 -> ... -> 0` reverse), resetting accumulator state on any out-of-sequence piece
+/// so mid-stream joins never stitch torn nibbles or lock permanently to reverse.
+@deterministic
+pub fn MtcQuarterFrameDecoder.feed_byte(
+    mut d: MtcQuarterFrameDecoder,
+    data_byte: u8,
+) -> Option<SmpteTimecode> fails { CinemaError } {
+    if data_byte >= 0x80u8 { fail cin_err("MTC quarter-frame data byte must be < 0x80") }
+    let piece = (data_byte >> 4u8) & 0x07u8
+    let nibble = data_byte & 0x0fu8
+
+    if d.has_last_piece {
+        let contiguous_fwd = d.direction == 1i8 && d.last_piece < 7u8 && piece == d.last_piece + 1u8
+        let contiguous_rev = d.direction == -1i8 && d.last_piece > 0u8 && piece + 1u8 == d.last_piece
+        if contiguous_fwd || contiguous_rev {
+            let is_forward = contiguous_fwd
+            mtc_store_piece(mut d, piece, nibble)
+            d.received_mask = d.received_mask | (1u8 << piece)
+            d.last_piece = piece
+            if d.received_mask == 0xffu8 {
+                let ff = (d.frames_hi << 4u8) | d.frames_lo
+                let ss = (d.seconds_hi << 4u8) | d.seconds_lo
+                let mm = (d.minutes_hi << 4u8) | d.minutes_lo
+                let hh = (d.hours_hi << 4u8) | d.hours_lo
+                let rate = mtc_rate_from_code(d.rate_code)
+                d.reset()
+                let raw_tc = SmpteTimecode.new(hh, mm, ss, ff, rate)?
+                let out_tc = if d.compensate_two_frame_delay && is_forward {
+                    raw_tc.add_frames(2i64)
+                } else {
+                    raw_tc
+                }
+                return .Some(out_tc)
+            }
+            return .None
+        }
+        // Out-of-sequence piece: discard partial state cleanly before checking for a new start.
+        d.reset()
+    }
+
+    if piece == 0u8 {
+        mtc_store_piece(mut d, 0u8, nibble)
+        d.received_mask = 1u8
+        d.last_piece = 0u8
+        d.has_last_piece = true
+        d.direction = 1i8
+    } else if piece == 7u8 {
+        mtc_store_piece(mut d, 7u8, nibble)
+        d.received_mask = 0x80u8
+        d.last_piece = 7u8
+        d.has_last_piece = true
+        d.direction = -1i8
+    }
+    .None
+}

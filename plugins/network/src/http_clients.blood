@@ -1,0 +1,499 @@
+/// Clients for sockets, HTTP, JSON lines and datagrams.
+namespace pe_network
+
+// ============================================================================
+// 3. Real OS RFC 6455 WebSocket Client (`WsClient`) & HTTP Client (`http_call`)
+// ============================================================================
+
+/// Real OS TCP RFC 6455 WebSocket client (`ws://`), with verified `Sec-WebSocket-Accept`,
+/// incremental `WsFrameParser`, client masking, and non-blocking timeout reads.
+pub linear struct WsClient {
+    pub fd: std.os.Fd
+    pub parser: WsFrameParser
+    pub mask_state: u32
+    pub url: str
+}
+
+priv fn next_mask_key(mut state: u32) -> [u8; 4] {
+    state = mix_u32(u32_wrap_add(state, 0x9e3779b9u32))
+    [
+        (state & 0xffu32).to_u8(),
+        ((state >> 8u32) & 0xffu32).to_u8(),
+        ((state >> 16u32) & 0xffu32).to_u8(),
+        ((state >> 24u32) & 0xffu32).to_u8(),
+    ]
+}
+
+priv fn make_ws_client_key(seed: u64) -> str {
+    let raw: [u8; 16] = [0u8; 16]
+    let st = (seed & 0xFFFF_FFFFu64).to_u32() ^ ((seed >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    for i in 0u64..4u64 {
+        st = mix_u32(u32_wrap_add(st, 0x7f4a7c15u32 + i.to_u32()))
+        raw[4u64 * i]        = (st & 0xffu32).to_u8()
+        raw[4u64 * i + 1u64] = ((st >> 8u32) & 0xffu32).to_u8()
+        raw[4u64 * i + 2u64] = ((st >> 16u32) & 0xffu32).to_u8()
+        raw[4u64 * i + 3u64] = ((st >> 24u32) & 0xffu32).to_u8()
+    }
+    pe_codec.base64_encode(raw)
+}
+
+/// Connects to a real `ws://` server over OS TCP and completes RFC 6455 HTTP/1.1 Upgrade.
+pub fn WsClient.connect(
+    url: str,
+    extra_headers: [HttpHeader],
+    timeout_ms: u64,
+) -> WsClient needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let parsed = WsUrl.parse(url)?
+    if parsed.tls {
+        fail net_err("use pe.ffi.net_tls.TlsWsClient for audited OpenSSL wss:// connections")
+    }
+    let addr = resolve_host_port(parsed.host, parsed.port)?
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64()
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    })) catch { _ => fail net_err("cannot connect TCP to ${parsed.host}:${parsed.port}") }
+    let nb_ok = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_ok is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail net_err("failed to set non-blocking mode on WebSocket client")
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let key = make_ws_client_key(now_ns ^ parsed.port.to_u64())
+    let host_hdr = if parsed.port == 80u16 { parsed.host.clone() } else { "${parsed.host}:${parsed.port}" }
+    let req = "GET ${parsed.path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n"
+    let req_bytes = Vec.with_capacity<u8>(req.len() + 128u64)
+    let rb: [u8] = req
+    push_bytes(mut req_bytes, rb)
+    for i in 0u64..extra_headers.len() {
+        let line = "${extra_headers[i].name}: ${extra_headers[i].value}\r\n"
+        let lb: [u8] = line
+        push_bytes(mut req_bytes, lb)
+    }
+    push_bytes(mut req_bytes, b"\r\n")
+
+    let wres = try net_write_all(fd, req_bytes.view_of(), timeout_ms)
+    if wres is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+
+    // Read HTTP 101 Switching Protocols response and verify Sec-WebSocket-Accept!
+    let resp_buf = Vec.with_capacity<u8>(512u64)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let hend: u64 = 0u64
+    loop {
+        if find_crlf_crlf(resp_buf.view_of()) is .Some(pos) {
+            hend = pos
+            break
+        }
+        if resp_buf.len() > MAX_HTTP_HEADERS {
+            std.sys.Net.close_quiet(move fd)
+            fail net_err("WebSocket handshake response too large")
+        }
+        if std.sys.Clock.now() >= deadline {
+            std.sys.Net.close_quiet(move fd)
+            fail net_err("WebSocket handshake timed out")
+        }
+        let r = try net_try_recv(fd, 4096u64)
+        match r {
+            .Ok(.Some(chunk)) => push_bytes(mut resp_buf, chunk.view_of())
+            .Ok(.None) => std.sys.Clock.sleep(std.time.millis(1i64))
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+    }
+
+    let head = utf8_from_slice(resp_buf.view_of()[0u64..hend]) catch {
+        e => { std.sys.Net.close_quiet(move fd); fail e }
+    }
+    let expected_accept = ws_accept_key(key)
+    let status_ok: bool = false
+    let accept_ok: bool = false
+    let upgrade_ok: bool = false
+    let hb: [u8] = head
+    let lstart: u64 = 0u64
+    let line_idx: u64 = 0u64
+    for i in 0u64..(hb.len() + 1u64) {
+        if i == hb.len() || hb[i] == 10u8 {
+            let lend = if i > lstart && hb[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let line = str_slice_range(head, lstart, lend)
+            if line_idx == 0u64 {
+                if line.starts_with("HTTP/1.1 101") { status_ok = true }
+            } else if str_find_byte(line, 58u8) is .Some(colon) {
+                let k = ascii_lower(str_slice_range(line, 0u64, colon).trim())
+                let v = str_slice_from(line, colon + 1u64).trim()
+                if k == "sec-websocket-accept" && v == expected_accept { accept_ok = true }
+                if k == "upgrade" && ascii_lower(v) == "websocket" { upgrade_ok = true }
+            }
+            line_idx += 1u64
+            lstart = i + 1u64
+        }
+    }
+    if !status_ok || !accept_ok || !upgrade_ok {
+        std.sys.Net.close_quiet(move fd)
+        fail net_err("WebSocket server upgrade rejected or Sec-WebSocket-Accept mismatch")
+    }
+
+    let parser = WsFrameParser.new(4u64 * 1024u64 * 1024u64, false)
+    let body_start = hend + 4u64
+    if resp_buf.len() > body_start {
+        parser.push(resp_buf.view_of()[body_start..resp_buf.len()])
+    }
+    WsClient {
+        fd: move fd
+        parser: move parser
+        mask_state: mix_u32((now_ns & 0xFFFF_FFFFu64).to_u32() ^ 0x5a17u32)
+        url: url.clone()
+    }
+}
+
+pub fn WsClient.send_text(mut c: WsClient, text: str) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let mk = next_mask_key(mut c.mask_state)
+    let tb: [u8] = text
+    let wire = ws_write_frame(.Text, tb, true, mk)
+    net_write_all(c.fd, wire.view_of(), 5000u64)?
+}
+
+pub fn WsClient.send_binary(mut c: WsClient, data: [u8]) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let mk = next_mask_key(mut c.mask_state)
+    let wire = ws_write_frame(.Binary, data, true, mk)
+    net_write_all(c.fd, wire.view_of(), 5000u64)?
+}
+
+pub fn WsClient.send_ping(mut c: WsClient, payload: [u8]) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let mk = next_mask_key(mut c.mask_state)
+    let wire = ws_write_frame(.Ping, payload, true, mk)
+    net_write_all(c.fd, wire.view_of(), 5000u64)?
+}
+
+pub fn WsClient.send_pong(mut c: WsClient, payload: [u8]) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let mk = next_mask_key(mut c.mask_state)
+    let wire = ws_write_frame(.Pong, payload, true, mk)
+    net_write_all(c.fd, wire.view_of(), 5000u64)?
+}
+
+pub fn WsClient.recv_frame(mut c: WsClient, timeout_ms: u64) -> Option<WsFrame> needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    if c.parser.next_frame()? is .Some(fr) {
+        return .Some(move fr)
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        if c.parser.next_frame()? is .Some(fr) {
+            return .Some(move fr)
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .None
+        }
+        match net_try_recv(c.fd, 8192u64)? {
+            .Some(chunk) => c.parser.push(chunk.view_of())
+            .None => std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+}
+
+pub fn WsClient.close(move c: WsClient) needs { std.sys.Net, std.sys.Clock } {
+    let WsClient { fd, parser: _, mask_state, url: _ } = move c
+    let ms = mask_state
+    let mk = next_mask_key(mut ms)
+    let wire = ws_write_close_frame(1000u16, true, mk)
+    let _ = try net_write_all(fd, wire.view_of(), 200u64)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Real OS HTTP/1.1 client response.
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    let target = ascii_lower(name)
+    for i in 0u64..r.headers.len() {
+        if r.headers[i].name == target { return .Some(r.headers[i].value.clone()) }
+    }
+    .None
+}
+
+pub fn HttpResponse.body_text(r: HttpResponse) -> str {
+    std.text.from_utf8_lossy(r.body.view_of())
+}
+
+/// Performs one real OS TCP HTTP/1.1 request (`GET`, `POST`, `OPTIONS`) against `host:port`.
+pub fn http_call(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    extra_headers: [HttpHeader],
+    body: [u8],
+    timeout_ms: u64,
+) -> HttpResponse needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let addr = resolve_host_port(host, port)?
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64()
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    })) catch { _ => fail net_err("HTTP connect failed to ${host}:${port}") }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail net_err("set_nonblocking failed") }
+
+    let head = "${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n"
+    let req = Vec.with_capacity<u8>(head.len() + body.len() + 128u64)
+    let hb: [u8] = head
+    push_bytes(mut req, hb)
+    for i in 0u64..extra_headers.len() {
+        let line = "${extra_headers[i].name}: ${extra_headers[i].value}\r\n"
+        let lb: [u8] = line
+        push_bytes(mut req, lb)
+    }
+    push_bytes(mut req, b"\r\n")
+    push_bytes(mut req, body)
+    net_write_all(fd, req.view_of(), timeout_ms)?
+
+    let raw = Vec.with_capacity<u8>(1024u64)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let hend: Option<u64> = .None
+    let content_len: Option<u64> = .None
+    loop {
+        if hend is .None {
+            if find_crlf_crlf(raw.view_of()) is .Some(pos) {
+                hend = .Some(pos)
+                let hstr = utf8_from_slice(raw.view_of()[0u64..pos])?
+                let hbytes: [u8] = hstr
+                let ls: u64 = 0u64
+                for idx in 0u64..(hbytes.len() + 1u64) {
+                    if idx == hbytes.len() || hbytes[idx] == 10u8 {
+                        let le = if idx > ls && hbytes[idx - 1u64] == 13u8 { idx - 1u64 } else { idx }
+                        let line = str_slice_range(hstr, ls, le)
+                        if str_find_byte(line, 58u8) is .Some(c) {
+                            let k = ascii_lower(str_slice_range(line, 0u64, c).trim())
+                            if k == "content-length" {
+                                content_len = .Some(parse_u64_decimal(str_slice_from(line, c + 1u64).trim())?)
+                            }
+                        }
+                        ls = idx + 1u64
+                    }
+                }
+            }
+        }
+        if hend is .Some(he) && content_len is .Some(cl) && raw.len() >= he + 4u64 + cl {
+            break
+        }
+        if std.sys.Clock.now() >= deadline { break }
+        let r = try net_try_recv(fd, 8192u64)
+        match r {
+            .Ok(.Some(chunk)) => push_bytes(mut raw, chunk.view_of())
+            .Ok(.None) => std.sys.Clock.sleep(std.time.millis(1i64))
+            .Err(e) => {
+                if e.code == "eof" { break }
+                fail e
+            }
+        }
+    }
+
+    let .Some(he) = hend else { fail net_err("incomplete HTTP response") }
+    let hstr = utf8_from_slice(raw.view_of()[0u64..he])?
+    let hbytes: [u8] = hstr
+    let status: u16 = 0u16
+    let headers = Vec.new<HttpHeader>()
+    let ls: u64 = 0u64
+    let li: u64 = 0u64
+    for idx in 0u64..(hbytes.len() + 1u64) {
+        if idx == hbytes.len() || hbytes[idx] == 10u8 {
+            let le = if idx > ls && hbytes[idx - 1u64] == 13u8 { idx - 1u64 } else { idx }
+            let line = str_slice_range(hstr, ls, le)
+            if li == 0u64 {
+                if str_find_byte(line, 32u8) is .Some(sp1) {
+                    let rest = str_slice_from(line, sp1 + 1u64)
+                    let code_s = match str_find_byte(rest, 32u8) {
+                        .Some(sp2) => str_slice_range(rest, 0u64, sp2)
+                        .None => rest
+                    }
+                    status = parse_u16_strict(code_s)?
+                }
+            } else if str_find_byte(line, 58u8) is .Some(c) {
+                headers.push(HttpHeader {
+                    name: ascii_lower(str_slice_range(line, 0u64, c).trim())
+                    value: str_slice_from(line, c + 1u64).trim()
+                })
+            }
+            li += 1u64
+            ls = idx + 1u64
+        }
+    }
+    let body_start = he + 4u64
+    let blen = match content_len {
+        .Some(cl) => u64_min(cl, if raw.len() > body_start { raw.len() - body_start } else { 0u64 })
+        .None => if raw.len() > body_start { raw.len() - body_start } else { 0u64 }
+    }
+    let rbody = Vec.with_capacity<u8>(blen)
+    if blen > 0u64 {
+        push_bytes(mut rbody, raw.view_of()[body_start..(body_start + blen)])
+    }
+    HttpResponse { status, headers: move headers, body: move rbody }
+}
+
+// ============================================================================
+// 4. `tcp-json` Bounded JSON-Lines Frame Parser & Client (`tcp.rs`)
+// ============================================================================
+
+/// Parses one bounded `<= 33,792` byte newline-terminated `{"invitation":"...","message":{...}}\n` frame.
+pub fn parse_json_line_request(raw: [u8]) -> HostRequest {
+    if raw.is_empty() || raw.len() > JSON_LINE_MAX_BYTES || raw[raw.len() - 1u64] != 10u8 {
+        return .Invalid
+    }
+    let text = utf8_from_slice(raw[0u64..(raw.len() - 1u64)]) catch { _ => return .Invalid }
+    let val = std.json.Value.parse(text) catch { _ => return .Invalid }
+    match val {
+        .Object { keys, values } => {
+            if keys.len() != 2u64 { return .Invalid }
+            let inv: Option<str> = .None
+            let msg_body: Option<Vec<u8>> = .None
+            for i in 0u64..keys.len() {
+                if keys[i] == "invitation" {
+                    if values[i] is .Str { value } { inv = .Some(value.clone()) } else { return .Invalid }
+                } else if keys[i] == "message" {
+                    let s = canonical_json_value(values[i])
+                    let sb: [u8] = s
+                    let b = Vec.with_capacity<u8>(sb.len())
+                    push_bytes(mut b, sb)
+                    msg_body = .Some(move b)
+                } else {
+                    return .Invalid
+                }
+            }
+            match (inv, msg_body) {
+                (.Some(invitation), .Some(body)) => .Message { invitation: move invitation, body: move body }
+                _ => .Invalid
+            }
+        }
+        _ => .Invalid
+    }
+}
+
+/// Real OS TCP `tcp-json` single request/response client matching `tcp.rs`.
+pub fn json_lines_call(
+    host: str,
+    port: u16,
+    invitation: str,
+    message_json: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let addr = resolve_host_port(host, port)?
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64()
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    })) catch { _ => fail net_err("tcp-json connect failed") }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail net_err("set_nonblocking failed") }
+
+    let line = "{\"invitation\":${json_str_lit(invitation)},\"message\":${message_json}}\n"
+    let lb: [u8] = line
+    net_write_all(fd, lb, timeout_ms)?
+
+    let raw = Vec.with_capacity<u8>(256u64)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        for i in 0u64..raw.len() {
+            if raw[i] == 10u8 {
+                return utf8_from_slice(raw.view_of()[0u64..i])?
+            }
+        }
+        if std.sys.Clock.now() >= deadline { fail net_err("tcp-json response timed out") }
+        match net_try_recv(fd, 4096u64)? {
+            .Some(chunk) => push_bytes(mut raw, chunk.view_of())
+            .None => std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+}
+
+// ============================================================================
+// 5. Real OS UDP `0xD1` Datagram Transport (`datagram.rs` over `std.sys.Net`)
+// ============================================================================
+
+/// Real OS non-blocking UDP socket carrying `0xD1` fragmented frames with optional diagnostic loss.
+pub linear struct OsUdpDatagramPeer {
+    pub fd: std.os.Fd
+    pub local_port: u16
+    pub next_frame_id: u32
+    pub reassembly: DatagramReassembly
+    pub loss: DiagnosticLoss
+    pub stats: TransportCounts
+}
+
+pub fn OsUdpDatagramPeer.bind(bind_addr: std.sys.SocketAddr, loss_percent: u32) -> OsUdpDatagramPeer needs { std.sys.Net } fails { NetworkError } {
+    let fd = std.sys.bind_udp(bind_addr) catch { _ => fail net_err("UDP bind failed") }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail net_err("UDP set_nonblocking failed")
+    }
+    let port = std.sys.Net.local_port(fd) catch {
+        _ => { std.sys.Net.close_quiet(move fd); fail net_err("UDP local_port failed") }
+    }
+    OsUdpDatagramPeer {
+        fd: move fd
+        local_port: port
+        next_frame_id: 1u32
+        reassembly: DatagramReassembly.new()
+        loss: DiagnosticLoss.new(loss_percent)
+        stats: TransportCounts.zero()
+    }
+}
+
+pub fn OsUdpDatagramPeer.send_frame(
+    mut p: OsUdpDatagramPeer,
+    dst: std.sys.SocketAddr,
+    frame: [u8],
+) -> bool needs { std.sys.Net } {
+    let id = p.next_frame_id
+    p.next_frame_id = u32_wrap_add(p.next_frame_id, 1u32)
+    let .Some(parts) = split_datagram(id, frame, DATAGRAM_FRAG_BYTES) else { return false }
+    for i in 0u64..parts.len() {
+        if p.loss.drops() {
+            p.stats.dropped += 1u64
+            continue
+        }
+        let sent = try std.sys.Net.send_to(p.fd, dst, parts[i].view_of())
+        if sent is .Ok(n) {
+            p.stats.transmissions += 1u64
+            p.stats.sent_bytes += n
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn OsUdpDatagramPeer.try_recv_frame(
+    mut p: OsUdpDatagramPeer,
+) -> Option<(std.sys.SocketAddr, Vec<u8>)> needs { std.sys.Net } {
+    for _ in 0u32..64u32 {
+        let buf = std.bytes.Bytes.new()
+        let res = try std.sys.Net.recv_from(p.fd, mut buf, DATAGRAM_HEADER + DATAGRAM_FRAG_BYTES + 64u64)
+        match res {
+            .Ok(info) => {
+                if p.loss.drops() {
+                    p.stats.dropped += 1u64
+                    continue
+                }
+                let raw = buf.into_vec()
+                p.stats.received_bytes += raw.len()
+                if p.reassembly.accept(raw.view_of()) is .Some(frame) {
+                    p.stats.delivered += 1u64
+                    return .Some((info.addr, move frame))
+                }
+            }
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+pub fn OsUdpDatagramPeer.close(move p: OsUdpDatagramPeer) needs { std.sys.Net } {
+    let OsUdpDatagramPeer { fd, local_port: _, next_frame_id: _, reassembly: _, loss: _, stats: _ } = move p
+    std.sys.Net.close_quiet(move fd)
+}

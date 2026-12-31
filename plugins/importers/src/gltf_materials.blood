@@ -1,0 +1,231 @@
+/// Reads the images, textures and materials of a glTF document.
+namespace pe_importers
+
+/// Reads the images, including those that lie in a buffer view or in the archive.
+priv fn gltf_read_images(
+    doc: std.json.Value,
+    file: str,
+    archive: Option<view ArchiveMap>,
+    limits: ImportLimits,
+    views: [GltfBufferView],
+    glb_buf_idx: i64,
+    glb_bin_slice: [u8],
+    buffers: [Vec<u8>],
+    mut scene: ImportedScene,
+) fails { ImportError } {
+    if doc.get_view("images") is .Some(imgv) {
+        if imgv is .List { items } {
+            if items.len() > limits.max_images { fail .LimitExceeded { reason: "too many glTF images" } }
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let name = json_str(it, "name", "image-${i}")
+                let mime = json_str(it, "mimeType", "application/octet-stream")
+                let raw = match json_u64_opt(it, "bufferView") {
+                    .Some(bvi) => {
+                        if bvi >= views.len() { fail .ValidationFailed { reason: "image ${i} bad bufferView" } }
+                        let bv = views[bvi]
+                        let cp = Vec.with_capacity<u8>(bv.byte_length)
+                        let src_b = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin_slice, buffers)
+                        push_bytes(mut cp, src_b[bv.byte_offset..bv.byte_offset + bv.byte_length])
+                        move cp
+                    }
+                    .None => match it.get_view("uri") {
+                        .Some(uv) => match uv.as_str() {
+                            .Some(uri) => {
+                                if uri.starts_with("data:") {
+                                    decode_data_uri(uri)?
+                                } else {
+                                    match archive {
+                                        .Some(arch) => match arch.lookup_view(file, uri) {
+                                            .Some(found) => {
+                                                let cp = Vec.with_capacity<u8>(found.len())
+                                                push_bytes(mut cp, found.view_of())
+                                                move cp
+                                            }
+                                            .None => Vec.new<u8>()
+                                        }
+                                        .None => Vec.new<u8>()
+                                    }
+                                }
+                            }
+                            .None => Vec.new<u8>()
+                        }
+                        .None => Vec.new<u8>()
+                    }
+                }
+                scene.images.push(EmbeddedImage.from_raw(name, mime, raw.view_of()))
+            }
+        }
+    }
+}
+
+/// Returns the image of each texture, also for `KHR_texture_basisu`.
+priv fn gltf_texture_sources(doc: std.json.Value) -> Vec<u32> {
+    let tex_sources = Vec.new<u32>()
+    if doc.get_view("textures") is .Some(tv) {
+        if tv is .List { items } {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let src = match json_u64_opt(it, "source") {
+                    .Some(s) => s
+                    .None => match it.get_view("extensions") {
+                        .Some(ext) => match ext.get_view("KHR_texture_basisu") {
+                            .Some(bu) => json_u64_opt(bu, "source") ?? 0u64
+                            .None => 0u64
+                        }
+                        .None => 0u64
+                    }
+                }
+                tex_sources.push(src.to_u32())
+            }
+        }
+    }
+    tex_sources
+}
+
+/// Reads the materials with their KHR extensions and the metadata that a former export carried.
+priv fn gltf_read_materials(
+    doc: std.json.Value,
+    limits: ImportLimits,
+    tex_sources: [u32],
+    mut scene: ImportedScene,
+) fails { ImportError } {
+    if doc.get_view("materials") is .Some(mv) {
+        if mv is .List { items } {
+            if items.len() > limits.max_materials { fail .LimitExceeded { reason: "too many materials" } }
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let mname = json_str(it, "name", "material-${i}")
+                let mat = PbrMaterial.default_named(mname)
+                if it.get_view("pbrMetallicRoughness") is .Some(pbr) {
+                    mat.base_color = json_vec4(pbr, "baseColorFactor", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+                    mat.metallic = json_f32(pbr, "metallicFactor", 1.0f32)
+                    mat.roughness = json_f32(pbr, "roughnessFactor", 1.0f32)
+                    mat.base_color_tex = parse_texture_ref(pbr, "baseColorTexture", tex_sources, .None)
+                    mat.metallic_roughness_tex = parse_texture_ref(pbr, "metallicRoughnessTexture", tex_sources, .None)
+                }
+                mat.normal_tex = parse_texture_ref(it, "normalTexture", tex_sources, .Some("scale"))
+                if mat.normal_tex is .Some(nt) { mat.normal_scale = nt.scale }
+                mat.occlusion_tex = parse_texture_ref(it, "occlusionTexture", tex_sources, .Some("strength"))
+                if mat.occlusion_tex is .Some(ot) { mat.occlusion_strength = ot.scale }
+                mat.emissive_tex = parse_texture_ref(it, "emissiveTexture", tex_sources, .None)
+                mat.emissive = json_vec3(it, "emissiveFactor", [0.0f32, 0.0f32, 0.0f32])
+                mat.double_sided = json_bool(it, "doubleSided", false)
+
+                let am = json_str(it, "alphaMode", "OPAQUE")
+                if am == "MASK" {
+                    mat.alpha_mode = .Mask
+                    mat.alpha_cutoff = json_f32(it, "alphaCutoff", 0.5f32)
+                } else if am == "BLEND" {
+                    mat.alpha_mode = .Blend
+                } else {
+                    mat.alpha_mode = .Opaque
+                    mat.base_color[3u64] = 1.0f32
+                }
+
+                // KHR material extensions
+                if it.get_view("extensions") is .Some(ext) {
+                    if ext.get_view("KHR_materials_emissive_strength") is .Some(es) {
+                        let st = json_f32(es, "emissiveStrength", 1.0f32)
+                        mat.emissive_strength = st
+                        mat.emissive = [mat.emissive[0u64] * st, mat.emissive[1u64] * st, mat.emissive[2u64] * st]
+                    }
+                    if ext.get_view("KHR_materials_ior") is .Some(ior_ext) {
+                        let raw_ior = json_f32(ior_ext, "ior", 1.5f32)
+                        if raw_ior > 2.5f32 {
+                            scene.add_warning("${mat.name} index of refraction clamped to 2.5.")
+                        }
+                        mat.ior = pe_math.f32_clamp(raw_ior, 1.0f32, 2.5f32)
+                    }
+                    if ext.get_view("KHR_materials_specular") is .Some(sp_ext) {
+                        let sf = json_f32(sp_ext, "specularFactor", 1.0f32)
+                        if !std.f32.is_finite(sf) || sf < 0.0f32 || sf > 1.0f32 {
+                            fail .ValidationFailed { reason: "${mat.name} specularFactor must be in [0, 1]" }
+                        }
+                        mat.specular_factor = sf
+                    }
+                    if ext.get_view("KHR_materials_unlit") is .Some(_) {
+                        mat.unlit = true
+                        mat.shading_family = .Unlit
+                    }
+                    if ext.get_view("KHR_materials_transmission") is .Some(tr_ext) {
+                        let tf = json_f32(tr_ext, "transmissionFactor", 0.0f32)
+                        if tf > 0.0f32 {
+                            mat.transmission = pe_math.f32_clamp(tf, 0.0f32, 1.0f32)
+                            mat.shading_family = .Glass
+                            if tr_ext.get_view("transmissionTexture") is .Some(_) {
+                                scene.add_warning("${mat.name} uses the scalar transmission factor. Spatial transmission is unavailable.")
+                            }
+                        }
+                    }
+                    if ext.get_view("KHR_materials_clearcoat") is .Some(cc_ext) {
+                        let cf = json_f32(cc_ext, "clearcoatFactor", 0.0f32)
+                        let cr = json_f32(cc_ext, "clearcoatRoughnessFactor", 0.0f32)
+                        mat.clearcoat = pe_math.f32_clamp(cf, 0.0f32, 1.0f32)
+                        mat.clearcoat_roughness = pe_math.f32_clamp(cr, 0.0f32, 1.0f32)
+                        if mat.transmission > 0.0f32 {
+                            scene.add_warning("${mat.name} uses transmission in preference to its second clearcoat lobe.")
+                        } else if cf > 0.0f32 && !mat.unlit {
+                            mat.shading_family = .Clearcoat
+                        }
+                    }
+                    if ext.get_view("KHR_materials_sheen") is .Some(sh_ext) {
+                        mat.sheen_color = json_vec3(sh_ext, "sheenColorFactor", [0.0f32, 0.0f32, 0.0f32])
+                        mat.sheen_roughness = pe_math.f32_clamp(json_f32(sh_ext, "sheenRoughnessFactor", 0.0f32), 0.0f32, 1.0f32)
+                    }
+                    if ext.get_view("KHR_materials_anisotropy") is .Some(an_ext) {
+                        mat.anisotropy_strength = pe_math.f32_clamp(json_f32(an_ext, "anisotropyStrength", 0.0f32), 0.0f32, 1.0f32)
+                        mat.anisotropy_rotation = json_f32(an_ext, "anisotropyRotation", 0.0f32)
+                        mat.anisotropy_tex = parse_texture_ref(an_ext, "anisotropyTexture", tex_sources, .None)
+                    }
+                }
+
+                // Carried `extras.psychoengine` metadata (version 1)
+                if it.get_view("extras") is .Some(ex) {
+                    if ex.get_view("psychoengine") is .Some(pe) {
+                        let ver = json_u64_opt(pe, "version") ?? 0u64
+                        if ver != CARRIED_EXTRAS_VERSION {
+                            fail .Unsupported { reason: "material ${mat.name} carries unsupported extras.psychoengine version ${ver}" }
+                        }
+                        mat.carried_version = ver.to_u32()
+                        if pe.get_view("material") is .Some(mrv) {
+                            if mrv.as_str() is .Some(mr) { mat.material_ref = .Some(mr.clone()) }
+                        }
+                        mat.height_tex = parse_texture_ref(pe, "height", tex_sources, .None)
+                        if pe.get_view("heightMm") is .Some(hv) {
+                            if hv.as_f64() is .Some(hf) {
+                                mat.height_mm = .Some(hf.to_f32())
+                            } else if hv.as_i64() is .Some(hi) {
+                                mat.height_mm = .Some(hi.to_f32())
+                            } else if hv.as_u64() is .Some(hu) {
+                                mat.height_mm = .Some(hu.to_f32())
+                            }
+                        }
+                        if pe.get_view("shading") is .Some(sv) {
+                            mat.carried_shading_json = .Some(std.json.encode<std.json.Value>(sv.to_owned()))
+                        }
+                        if pe.get_view("groom") is .Some(gv) {
+                            mat.carried_groom_json = .Some(std.json.encode<std.json.Value>(gv.to_owned()))
+                        }
+                        if pe.get_view("wetness") is .Some(wv) {
+                            if wv.as_f64() is .Some(wf) {
+                                mat.carried_wetness = .Some(wf.to_f32())
+                            } else if wv.as_i64() is .Some(wi) {
+                                mat.carried_wetness = .Some(wi.to_f32())
+                            } else if wv.as_u64() is .Some(wu) {
+                                mat.carried_wetness = .Some(wu.to_f32())
+                            }
+                        }
+                        if pe.get_view("loadEarly") is .Some(lv) {
+                            if lv.as_bool() is .Some(lb) { mat.carried_load_early = .Some(lb) }
+                        }
+                        if pe.get_view("relief") is .Some(rv) {
+                            if rv.as_bool() is .Some(rb) { mat.carried_relief = .Some(rb) }
+                        }
+                    }
+                }
+                scene.materials.push(move mat)
+            }
+        }
+    }
+}
