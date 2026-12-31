@@ -2,8 +2,12 @@
 /// headers before inflating any payload. Never materialise filesystem paths.
 namespace pe_codec
 
-pub const FAB_MEMBER_BYTES: u64 = 384u64 * 1024u64 * 1024u64
-pub const FAB_EXPANDED_BYTES: u64 = 2u64 * FAB_MEMBER_BYTES
+pub const FAB_ARCHIVE_BYTES: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+pub const FAB_MEMBER_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+/// All members together, which nobody inflates at once
+pub const FAB_EXPANDED_BYTES: u64 = 2u64 * FAB_ARCHIVE_BYTES
+/// What `fab_archive` inflates into memory
+pub const FAB_INFLATED_BYTES: u64 = 2u64 * FAB_MEMBER_BYTES
 
 pub struct ArchiveEntry {
     pub name: str
@@ -163,15 +167,18 @@ pub fn fab_data_member(name: str) -> bool {
 }
 
 pub fn fab_entries(raw: [u8]) -> Result<Vec<ArchiveEntry>,str> {
-    if raw.len()>FAB_MEMBER_BYTES { return .Err("Fab source exceeds the archive budget") }
+    if raw.len()>FAB_ARCHIVE_BYTES { return .Err("Fab source exceeds the archive budget") }
     archive_entries(raw,65535u64,FAB_MEMBER_BYTES,FAB_EXPANDED_BYTES)
 }
 
 pub fn fab_archive(raw: [u8]) -> Result<SortedMap<Vec<u8>>,str> {
     let entries=fab_entries(raw)?
     let files=Vec.with_capacity<(str,Vec<u8>)>(entries.len())
+    let room=FAB_INFLATED_BYTES
     for entry in move entries {
         if fab_data_member(entry.name) {
+            if entry.bytes>room { return .Err("ZIP expansion budget exceeded") }
+            room-=entry.bytes
             let data=entry.decode(raw)?
             files.push((entry.name,move data))
         }
