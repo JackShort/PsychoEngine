@@ -1,0 +1,323 @@
+name: Prebuilt Native Libraries
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. prebuilt-libs-2026-12-31); auto-generated from Dawn revision if omitted"
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: "Publish SHA-256-pinned bundles as a GitHub Release (false builds and uploads CI artifacts only)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: prebuilt-libs-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Builds and pins PsychoEngine's C/C++ static FFI libraries per OS/arch:
+#   - macos-arm64  -> ffi/wgpu/lib/libpe_wgpu.a, ffi/codecs/vendor/macos-arm64/lib/libmeshoptimizer.a
+#   - linux-x64    -> ffi/wgpu/lib/libpe_wgpu.a, ffi/codecs/vendor/linux-x64/lib/libmeshoptimizer.a
+#   - windows-x64  -> ffi/wgpu/lib/pe_wgpu.lib,  ffi/codecs/vendor/windows-x64/lib/{meshoptimizer.lib,brotli.lib}
+# Publishes deterministic per-platform archives alongside `SHA256SUMS.txt` and `metadata.json`
+# so fresh clones and CI runners can verify and unpack prebuilt static libs without C++ compilation.
+
+jobs:
+  build-libs:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+            ext: tar.gz
+          - target: linux-x64
+            os: ubuntu-24.04
+            ext: tar.gz
+          - target: windows-x64
+            os: windows-2025
+            ext: zip
+
+    steps:
+      - name: Exclude workspace from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP)) {
+            if ($p) {
+              try {
+                Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+              } catch {
+                Write-Host "Defender exclusion skipped for $p"
+              }
+            }
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host C/C++ build prerequisites (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm binutils pigz
+
+      - name: Install fast parallel gzip (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install --quiet pigz
+
+      - name: Build Dawn WebGPU, meshoptimizer, and brotli static libraries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/native_libraries.py --platform "$TARGET"
+          python3 -B scripts/native_libraries.py --platform "$TARGET" --check
+          python3 -B scripts/dawn_build.py --platform "$TARGET" --force
+
+      - name: Package deterministic prebuilt library bundle and metadata
+        shell: python
+        env:
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          import gzip, hashlib, json, os, pathlib, platform, shutil, subprocess, sys, tarfile, zipfile
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          import dawn_build, native_libraries
+
+          target = os.environ["TARGET"]
+          ext = os.environ["EXT"]
+          out_dir = pathlib.Path("dist/prebuilt-libs")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          rel_paths = []
+          wgpu_lib = pathlib.Path("ffi/wgpu/lib") / dawn_build.ARTIFACTS[target]["output"]
+          if not wgpu_lib.is_file():
+              raise SystemExit(f"Missing built Dawn library: {wgpu_lib}")
+          rel_paths.append(wgpu_lib)
+          wgpu_stamp = wgpu_lib.with_name(wgpu_lib.name + ".stamp")
+          if wgpu_stamp.is_file():
+              rel_paths.append(wgpu_stamp)
+
+          vendor_dir = pathlib.Path("ffi/codecs/vendor") / target
+          if not vendor_dir.is_dir():
+              raise SystemExit(f"Missing built codecs vendor dir: {vendor_dir}")
+          for p in sorted(vendor_dir.rglob("*")):
+              if p.is_file() and not p.is_symlink():
+                  rel_paths.append(p)
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          bundle_name = f"psychoengine-prebuilt-libs-{target}.{ext}"
+          bundle_path = out_dir / bundle_name
+          files_meta = {}
+          for p in sorted(rel_paths, key=lambda x: x.as_posix()):
+              rel = p.as_posix()
+              files_meta[rel] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
+
+          if ext == "zip":
+              with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                  for rel in sorted(files_meta):
+                      p = pathlib.Path(rel)
+                      info = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
+                      info.create_system = 3
+                      info.external_attr = 0o100644 << 16
+                      zf.writestr(info, p.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+          else:
+              def write_tar(stream):
+                  with tarfile.open(fileobj=stream, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+                      for rel in sorted(files_meta):
+                          p = pathlib.Path(rel)
+                          info = tarfile.TarInfo(rel)
+                          info.mode = 0o644
+                          info.mtime = 0
+                          info.size = p.stat().st_size
+                          with p.open("rb") as src:
+                              tf.addfile(info, src)
+
+              pigz = shutil.which("pigz")
+              if pigz:
+                  with bundle_path.open("wb") as f:
+                      proc = subprocess.Popen([pigz, "-n", "-6"], stdin=subprocess.PIPE, stdout=f)
+                      write_tar(proc.stdin)
+                      proc.stdin.close()
+                      if proc.wait() != 0:
+                          raise SystemExit("pigz compression failed")
+              else:
+                  with bundle_path.open("wb") as f, gzip.GzipFile(filename="", fileobj=f, mode="wb", mtime=0, compresslevel=6) as gz:
+                      write_tar(gz)
+
+          meta = {
+              "schema": "psychoengine.prebuilt-libs.v1",
+              "target": target,
+              "commit": os.environ["GITHUB_SHA"],
+              "runner": f"{platform.system()}/{platform.machine()}",
+              "dawn": {
+                  "release": dawn_build.RELEASE,
+                  "revision": dawn_build.REVISION,
+                  "archiveSha256": dawn_build.ARTIFACTS[target]["sha256"],
+                  "output": dawn_build.ARTIFACTS[target]["output"],
+              },
+              "brotliSha256": native_libraries.BROTLI["sha256"] if target.startswith("windows") else None,
+              "bundle": {
+                  "name": bundle_name,
+                  "bytes": bundle_path.stat().st_size,
+                  "sha256": sha256_file(bundle_path),
+              },
+              "files": files_meta,
+          }
+          (out_dir / f"metadata-{target}.json").write_text(
+              json.dumps(meta, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+
+      - name: Upload per-target prebuilt library bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-libs-${{ matrix.target }}
+          path: dist/prebuilt-libs/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-libs:
+    name: Assemble Checksums & Publish
+    needs: [build-libs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all prebuilt library bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: prebuilt-libs-*
+          path: dist/release
+          merge-multiple: true
+
+      - name: Build unified metadata.json and SHA256SUMS.txt
+        id: manifest
+        shell: python
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          import hashlib, json, os, pathlib, sys
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          import dawn_build
+
+          rel_dir = pathlib.Path("dist/release")
+          targets = {}
+          expected_targets = ("macos-arm64", "linux-x64", "windows-x64")
+          for target in expected_targets:
+              meta_path = rel_dir / f"metadata-{target}.json"
+              if not meta_path.is_file():
+                  raise SystemExit(f"Missing per-target metadata: {meta_path}")
+              data = json.loads(meta_path.read_text(encoding="utf-8"))
+              bundle_path = rel_dir / data["bundle"]["name"]
+              if not bundle_path.is_file():
+                  raise SystemExit(f"Missing bundle: {bundle_path}")
+              actual_sha = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
+              if actual_sha != data["bundle"]["sha256"]:
+                  raise SystemExit(f"SHA-256 mismatch for {bundle_path.name}")
+              targets[target] = data
+              meta_path.unlink()
+
+          tag = (os.environ.get("INPUT_TAG") or "").strip() or (
+              f"prebuilt-libs-{dawn_build.REVISION[:10]}-{os.environ['GITHUB_RUN_NUMBER']}"
+          )
+          unified = {
+              "schema": "psychoengine.prebuilt-libs.release.v1",
+              "tag": tag,
+              "commit": os.environ["GITHUB_SHA"],
+              "dawnRelease": dawn_build.RELEASE,
+              "dawnRevision": dawn_build.REVISION,
+              "targets": targets,
+          }
+          metadata_path = rel_dir / "metadata.json"
+          metadata_path.write_text(json.dumps(unified, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+          rows = []
+          for path in sorted(rel_dir.iterdir()):
+              if path.is_file() and path.name != "SHA256SUMS.txt":
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  rows.append(f"{digest}  {path.name}\n")
+          (rel_dir / "SHA256SUMS.txt").write_text("".join(rows), encoding="utf-8")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out_f:
+              out_f.write(f"tag={tag}\n")
+
+      - name: Verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload verified prebuilt libraries release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-libs-release-${{ steps.manifest.outputs.tag }}
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release and verify server-side digests
+        if: inputs.publish == true
+        shell: bash
+        env:
+          TAG: ${{ steps.manifest.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "Prebuilt Native Libraries (${TAG})" \
+            --notes "SHA-256-pinned prebuilt static libraries (Dawn WebGPU, meshoptimizer, brotli) for macos-arm64, linux-x64, and windows-x64." \
+            --prerelease \
+            --latest=false \
+            dist/release/*
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" | python3 -B - dist/release <<'PY'
+          import hashlib, json, pathlib, sys
+          rel_dir = pathlib.Path(sys.argv[1])
+          payload = json.load(sys.stdin)
+          expected = {
+              p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in sorted(rel_dir.iterdir())
+              if p.is_file()
+          }
+          remote = {}
+          for item in payload.get("assets") or []:
+              digest = item.get("digest") or ""
+              if digest.startswith("sha256:"):
+                  remote[item["name"]] = digest.removeprefix("sha256:").lower()
+          if remote != expected:
+              raise SystemExit(f"Remote asset digest mismatch: remote={sorted(remote)} expected={sorted(expected)}")
+          print(f"Verified {len(remote)} uploaded prebuilt-lib assets via GitHub API digests.")
+          PY

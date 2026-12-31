@@ -1,4 +1,5 @@
 """Build and independently check each Pure-Venom platform package before signing."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import hashlib
 import json
@@ -59,11 +60,14 @@ def build_assets(root, folder, version, native, player, binaries, private, *, fi
     pub = installers(folder, private, version, fixture, root)
     shared = folder.parent / ("resources-" + version)
     api = common(shared, root, native, player, folder, pub, version, fixture)
-    packages = {}
-    for target, binary in sorted(binaries.items()):
+    staging_root = folder.parent / ("staging-" + version)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    ordered_targets = sorted(binaries.items())
+
+    def _package_one(target, binary):
         print("Packaging", version, target, flush=True)
         effective_triple = (triples or {}).get(target, TRIPLES[target])
-        staging = folder.parent / ("staging-" + version) / target
+        staging = staging_root / target
         staging.mkdir(parents=True)
         licenses = staging / "notices"
         out = staging / "psychoengine"
@@ -84,7 +88,7 @@ def build_assets(root, folder, version, native, player, binaries, private, *, fi
         require(verified == built, "Package changed between generation and verification")
         artifact = archive(out, folder)
         entries, members = check_package(artifact, (out / "distribution.json").read_bytes(), verified)
-        packages[target] = dict(
+        return dict(
             archive=artifact.name,
             archiveBytes=artifact.stat().st_size,
             archiveFiles=entries,
@@ -93,6 +97,20 @@ def build_assets(root, folder, version, native, player, binaries, private, *, fi
             inventory=built,
             notices=notices,
         )
+
+    results = {}
+    if len(ordered_targets) > 1:
+        with ThreadPoolExecutor(max_workers=len(ordered_targets)) as pool:
+            futures = {
+                target: pool.submit(_package_one, target, binary)
+                for target, binary in ordered_targets
+            }
+            for target, _ in ordered_targets:
+                results[target] = futures[target].result()
+    else:
+        for target, binary in ordered_targets:
+            results[target] = _package_one(target, binary)
+    packages = {target: results[target] for target, _ in ordered_targets}
     receipt = dict(
         toolchain="venom",
         api=api,

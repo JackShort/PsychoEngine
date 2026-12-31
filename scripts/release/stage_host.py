@@ -43,8 +43,74 @@ ACCEPTED_TRIPLES = {
     "linux-x64": ("x86_64-unknown-linux-gnu",),
     "windows-x64": ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
 }
+X64_DISTRIBUTED_CPU = "x86-64-v2"
 MAC_DYLIB_RE = re.compile(r"lib(?:SDL3|crypto|ssl|brotli(?:dec|enc|common))(?:\.[0-9]+)*\.dylib")
 SAFE_REL_RE = re.compile(r"[A-Za-z0-9_.+/@-]+")
+
+
+def blood_cache_dir(env=None):
+    """Return a persistent outside-checkout 0700 BLOOD_CACHE_DIR (respecting caller overrides)."""
+    e = os.environ if env is None else env
+    explicit = (e.get("BLOOD_CACHE_DIR") or "").strip()
+    if explicit:
+        cache_dir = Path(explicit).expanduser()
+    elif os.name == "nt":
+        local_app = (e.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_app) if local_app else (Path(e.get("USERPROFILE") or Path.home()) / "AppData" / "Local")
+        cache_dir = base / "psychoengine-blood"
+    else:
+        home = Path(e.get("HOME") or Path.home())
+        cache_dir = home / ".cache" / "psychoengine-blood"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            if not explicit or (stat.S_IMODE(cache_dir.stat().st_mode) & 0o077):
+                os.chmod(cache_dir, 0o700)
+        except OSError:
+            if not explicit:
+                raise
+    return cache_dir
+
+
+def release_db_dir(root=ROOT, env=None, *, kind="release"):
+    """Return a persistent per-checkout Venom DB directory under BLOOD_CACHE_DIR."""
+    e = os.environ if env is None else env
+    env_var = "PE_WASM_DB" if kind == "wasm" else "VENOM_DB"
+    explicit = (e.get(env_var) or "").strip()
+    if explicit:
+        db_dir = Path(explicit).expanduser()
+    else:
+        checkout_id = hashlib.sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()[:12]
+        db_dir = blood_cache_dir(e) / "db" / f"{kind}-{checkout_id}"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    return db_dir
+
+
+def configure_release_cache(env, *, root=ROOT):
+    """Populate persistent outside-checkout 0700 BLOOD_CACHE_DIR without forcing one shared VENOM_DB.
+
+    Leaving VENOM_DB / PE_WASM_DB unset (unless explicitly supplied by the caller) lets each
+    entrypoint (`pe`, `player`, `authoring`, `test`, `wasm`, `recorder`) use its own isolated
+    `--slot` inside the shared `BLOOD_CACHE_DIR` (`v1/objs` + `thinlto`), avoiding the 19-27 s
+    cross-entry `selection.index` check thrash and `rebases=1` while sharing 100% of `.o` shards.
+    """
+    updated = dict(env)
+    cache_dir = blood_cache_dir(updated)
+    updated["BLOOD_CACHE_DIR"] = str(cache_dir)
+    if not (updated.get("BLOOD_DB") or "").strip():
+        updated.pop("BLOOD_DB", None)
+    return updated
+
+
+def apply_target_cpu(env, target):
+    """Default BLOOD_CPU=x86-64-v2 for distributed x86_64 binaries; never leak BLOOD_CPU into wasm32."""
+    updated = dict(env)
+    if target == "wasm32":
+        updated.pop("BLOOD_CPU", None)
+    elif target in ("linux-x64", "windows-x64"):
+        if not (updated.get("BLOOD_CPU") or "").strip():
+            updated["BLOOD_CPU"] = X64_DISTRIBUTED_CPU
+    return updated
 
 
 def require(ok, message):
@@ -99,18 +165,19 @@ def resolve_venom_bin(venom):
 
 def build_host_cli(root, env, *, target):
     """Build native `target/release/engine(.exe)` cleanly without needing POSIX sh on Windows."""
-    venom = resolve_venom_bin(env["VENOM_BIN"])
-    store = env["BLOOD_STD_STORE"]
+    build_env = apply_target_cpu(configure_release_cache(env, root=root), target)
+    venom = resolve_venom_bin(build_env["VENOM_BIN"])
+    store = build_env["BLOOD_STD_STORE"]
     require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
     require(Path(store).is_dir(), f"Venom std-store not found at BLOOD_STD_STORE={store}")
 
     exe = ".exe" if target == "windows-x64" else ""
-    db_dir = Path(env.get("VENOM_DB") or root / "target/venom-db")
+    store_args = release_env.venom_store_args(build_env, slot="pe")
     out_dir = root / "target/release"
     out_dir.mkdir(parents=True, exist_ok=True)
-    db_dir.mkdir(parents=True, exist_ok=True)
 
     out_bin = out_dir / f"engine{exe}"
+    raw_bin = out_dir / f"engine.raw{exe}"
     tmp_bin = out_dir / f"engine.new{exe}"
     tmp_bin.unlink(missing_ok=True)
 
@@ -119,12 +186,14 @@ def build_host_cli(root, env, *, target):
           file=sys.stderr, flush=True)
     subprocess.run(
         [venom, "build", "pe.main", "--release", "--fp-strict", "--lto", "thin",
-         "--db", str(db_dir), "-o", str(tmp_bin)],
+         *store_args, "-o", str(raw_bin)],
         cwd=root,
-        env=env,
+        env=build_env,
         check=True,
         stdout=sys.stderr,
     )
+    release_env.cleanup_publish_locks(raw_bin, tmp_bin, out_bin)
+    release_env.clone_file(raw_bin, tmp_bin)
     player_sources.mark(tmp_bin, sources, root)
     release_env.host(tmp_bin)
     if os.name == "nt":
@@ -170,7 +239,7 @@ def _write_stage_zip(stage_dir, zip_path):
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = zip_path.with_name(zip_path.name + ".part")
     tmp_zip.unlink(missing_ok=True)
-    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
         for path in sorted(stage_dir.rglob("*")):
             if path.is_dir():
                 continue
@@ -179,7 +248,7 @@ def _write_stage_zip(stage_dir, zip_path):
             info = zipfile.ZipInfo(rel, date_time=(2026, 1, 1, 0, 0, 0))
             mode = 0o755 if (os.name != "nt" and path.stat().st_mode & 0o111) else 0o644
             info.external_attr = (stat.S_IFREG | mode) << 16
-            zf.writestr(info, path.read_bytes())
+            zf.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
     os.replace(tmp_zip, zip_path)
 
 
@@ -196,7 +265,10 @@ def stage_current_host(output, *, root=ROOT, skip_tests=False, allow_dirty=False
     version = workspace_version(root)
     ws_sha = release_licenses.inspect_workspace(root)["workspaceSha256"]
 
-    env = release_env.tool_environment(os.environ)
+    env = apply_target_cpu(
+        configure_release_cache(release_env.tool_environment(os.environ), root=root),
+        target,
+    )
     env["ENGINE_HOME"] = str(root)
     env.pop("ENGINE_SOCKET", None)
 
@@ -213,21 +285,25 @@ def stage_current_host(output, *, root=ROOT, skip_tests=False, allow_dirty=False
                        cwd=root, env=env, check=True, stdout=sys.stderr)
         if not skip_tests:
             venom = resolve_venom_bin(env["VENOM_BIN"])
-            db_dir = Path(env.get("VENOM_DB") or root / "target/venom-db")
-            db_dir.mkdir(parents=True, exist_ok=True)
+            test_store_args = release_env.venom_store_args(env, slot="test")
             print("==> [stage-host] Running venom check --all-errors...", file=sys.stderr, flush=True)
             subprocess.run(
-                [venom, "check", "--all-errors", "--db", str(db_dir),
+                [venom, "check", "--all-errors", *test_store_args,
                  "packages/", "plugins/", "ffi/", "targets/"],
                 cwd=root, env=env, check=True, stdout=sys.stderr,
             )
         cli_src = build_host_cli(root, env, target=target)
         print(f"==> [stage-host] Building native desktop + authoring players ({target})...",
               file=sys.stderr, flush=True)
+        native_env = dict(
+            env,
+            PE_BUILD_LTO=env.get("PE_NATIVE_LTO", "off"),
+            PE_NATIVE_SYMBOLS=env.get("PE_NATIVE_SYMBOLS", "1"),
+        )
         subprocess.run(
             [sys.executable, "-B", str(root / "scripts/native_player.py"),
              "--target", target, "--force", "--self-test"],
-            cwd=root, env=env, check=True, stdout=sys.stderr,
+            cwd=root, env=native_env, check=True, stdout=sys.stderr,
         )
         if target == "windows-x64":
             print("==> [stage-host] Enforcing strict cleared DXC shader compiler check...",

@@ -1,5 +1,6 @@
 """Unified Pure-Venom release driver for PsychoEngine."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -157,6 +158,12 @@ def _add_engine_flags(parser):
         "--use-prebuilt",
         action="store_true",
         help="Dry-run only: stage existing target/release/engine, target/native/psychoengine-player & target/client/*",
+    )
+    parser.add_argument(
+        "--confirm-tag",
+        default=None,
+        metavar="vX.Y.Z",
+        help="Non-interactive CI confirmation matching the resolved release tag (e.g. v0.5.1)",
     )
     parser.add_argument("--repo", default=REPO, help=f"GitHub repository OWNER/REPO (default: {REPO})")
 
@@ -371,11 +378,11 @@ def bump_workspace_version(new_version, root=ROOT):
     version_path = root / VERSION_FILE
     updated = update_workspace_version_text(version_path.read_text(encoding="utf-8"), new_version)
     version_path.write_text(updated, encoding="utf-8")
-    env = release_env.tool_environment(os.environ)
+    env = stage_host.configure_release_cache(release_env.tool_environment(os.environ), root=root)
     venom = env["VENOM_BIN"]
     require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
-    with tempfile.TemporaryDirectory(prefix="pe-bump-db-") as db:
-        run(venom, "check", "--all-errors", "--db", db, "packages/engine", "targets/pe", env=env, root=root)
+    test_store_args = release_env.venom_store_args(env, slot="test")
+    run(venom, "check", "--all-errors", *test_store_args, "packages/engine", "targets/pe", env=env, root=root)
     changed = {
         line[3:].strip()
         for line in read("git", "status", "--porcelain", root=root).splitlines()
@@ -420,6 +427,44 @@ def publication_commands(tag, assets, destination, prerelease, repo=REPO):
     ]
 
 
+def _gh_env(base_env=None):
+    """Build environment for `gh` CLI calls using default HTTP/2 unless PE_RELEASE_GODEBUG overrides GODEBUG."""
+    env = dict(os.environ if base_env is None else base_env)
+    override = (env.get("PE_RELEASE_GODEBUG") or "").strip()
+    if override:
+        env["GODEBUG"] = override
+    return env
+
+
+def _verify_remote_release_digests(release_payload, expected):
+    """Return True iff GitHub API assets[].digest matches every locally verified signed asset."""
+    if not isinstance(release_payload, dict):
+        return False
+    remote_assets = release_payload.get("assets")
+    if not isinstance(remote_assets, list):
+        return False
+    expected_digests = {
+        **expected["files"],
+        "SHA256SUMS": expected["checksums"],
+        "SHA256SUMS.sig": expected["signature"],
+    }
+    remote_digests = {}
+    for item in remote_assets:
+        if not isinstance(item, dict):
+            return False
+        name = item.get("name")
+        digest = item.get("digest")
+        if not isinstance(name, str) or name in remote_digests or not isinstance(digest, str):
+            return False
+        if not digest.startswith("sha256:"):
+            return False
+        hex_digest = digest[len("sha256:"):].lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", hex_digest):
+            return False
+        remote_digests[name] = hex_digest
+    return remote_digests == expected_digests
+
+
 def publish(args, revision, assets, expected):
     """The only mutating remote engine release path. Dry runs never enter this function."""
     repo = getattr(args, "repo", REPO)
@@ -436,31 +481,119 @@ def publish(args, revision, assets, expected):
     run("git", "tag", "-a", tag, revision, "-m", "PsychoEngine " + tag)
     run("git", "-c", "push.followTags=false", "push", "origin", ref + ":" + ref)
     destination = assets.parent / "downloaded"
-    destination.mkdir()
     create, download = publication_commands(tag, assets, destination, args.prerelease, repo=repo)
-    gh_env = {**os.environ, "GODEBUG": "http2client=0"}
+    gh_env = _gh_env()
     run(*create, env=gh_env)
-    run(*download, env=gh_env)
-    require(check(destination, TRUST) == expected, "GitHub release contents differ from the local signed files")
-    return read("gh", "release", "view", tag, "--repo", repo, "--json", "url", "--jq", ".url")
+
+    release_url = None
+    verified_via_api = False
+    try:
+        api_payload = json.loads(read("gh", "api", f"repos/{repo}/releases/tags/{tag}", env=gh_env))
+        if _verify_remote_release_digests(api_payload, expected):
+            verified_via_api = True
+            html_url = api_payload.get("html_url")
+            if isinstance(html_url, str) and html_url.strip():
+                release_url = html_url.strip()
+    except (OSError, ValueError, sp.CalledProcessError):
+        verified_via_api = False
+
+    if not verified_via_api:
+        destination.mkdir(parents=True, exist_ok=True)
+        run(*download, env=gh_env)
+        require(check(destination, TRUST) == expected, "GitHub release contents differ from the local signed files")
+
+    if release_url:
+        return release_url
+    return read("gh", "release", "view", tag, "--repo", repo, "--json", "url", "--jq", ".url", env=gh_env)
+
+
+def _prepared_wasm_player_state(root=ROOT):
+    """Return verified release Wasm player metadata iff target/client matches current sources."""
+    import player_sources
+    root = Path(root)
+    target = root / "target/client"
+    binary = target / "player_bg.wasm"
+    adapter = target / "player.js"
+    video = target / "video.mjs"
+    decoder = target / "transfer.wasm"
+    recorder = target / ("psychoengine-recorder.exe" if os.name == "nt" else "psychoengine-recorder")
+    if not all(p.is_file() and not p.is_symlink() for p in (binary, adapter, video, decoder, recorder)):
+        return None
+    built = binary.stat().st_mtime_ns
+    others = [root / "scripts" / n for n in ("venom.pin", "wasm.sh", "wasm_stage.py", "transfer.py")]
+    others += [root / "web/transfer.mjs", *(root / "tools/transfer").rglob("*.blood"), *(root / "targets/player-recorder").rglob("*.blood")]
+    if any(p.is_file() and p.stat().st_mtime_ns > built for p in others):
+        return None
+    if adapter.read_bytes() != (root / "web/player.mjs").read_bytes():
+        return None
+    if video.read_bytes() != (root / "web/video.mjs").read_bytes():
+        return None
+    if player_sources.compare(binary, root=root) != "same":
+        return None
+    try:
+        info = verify_wasm_zero_imports(binary, require_zero_names=True)
+    except ValueError:
+        return None
+    return {
+        "sha256": info["sha256"],
+        "bytes": info["bytes"],
+        "sourceDigest": player_sources.digest(root, player_sources.WEB_PLAYER),
+    }
+
+
+def _can_reuse_prepared_wasm(out, root=ROOT):
+    """True iff tests() in this run already built and verified target/client/player_bg.wasm at the exact same digest."""
+    checked_path = Path(out) / "checked.json"
+    if not checked_path.is_file():
+        return False
+    try:
+        checked = json.loads(checked_path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    recorded = checked.get("wasmPlayer")
+    if not isinstance(recorded, dict) or not recorded.get("sha256") or not recorded.get("sourceDigest"):
+        return False
+    current = _prepared_wasm_player_state(root)
+    if current is None:
+        return False
+    return (
+        current["sha256"] == recorded["sha256"]
+        and current["sourceDigest"] == recorded["sourceDigest"]
+    )
 
 
 def tests(out, build_env=None):
     print("Testing Pure-Venom workspace, browser logic, packaging and toolchains", flush=True)
     import release_env
-    run(*PY, "scripts/check-privacy.py", "--all")
-    env = release_env.tool_environment(build_env if build_env is not None else os.environ)
+    env = stage_host.configure_release_cache(
+        release_env.tool_environment(build_env if build_env is not None else os.environ),
+        root=ROOT,
+    )
     venom = env["VENOM_BIN"]
     require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
     require(Path(env["BLOOD_STD_STORE"]).is_dir(),
             f"Venom std-store not found at BLOOD_STD_STORE={env['BLOOD_STD_STORE']}")
-    # Build the Dawn WebGPU library via scripts/wgpu.sh.
-    run("sh", "scripts/wgpu.sh", env=env)
-    db_dir = Path(env.get("VENOM_DB") or (out / "venom-db"))
-    db_dir.mkdir(parents=True, exist_ok=True)
-    run(venom, "check", "--all-errors", "--db", str(db_dir), "packages/", "plugins/", "ffi/", "targets/", env=env)
+    test_store_args = release_env.venom_store_args(env, slot="test")
+
+    # Overlap the read-only git privacy scan with Dawn preparation + Venom type-checking.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        privacy_future = pool.submit(run, *PY, "scripts/check-privacy.py", "--all")
+        privacy_err = None
+        try:
+            run("sh", "scripts/wgpu.sh", env=env)
+            if privacy_future.done():
+                privacy_future.result()
+            run(venom, "check", "--all-errors", *test_store_args, "packages/", "plugins/", "ffi/", "targets/", env=env)
+        finally:
+            try:
+                privacy_future.result()
+            except BaseException as err:
+                privacy_err = err
+        if privacy_err is not None:
+            raise privacy_err
+
     run(
-        venom, "test", "--release", "--db", str(db_dir),
+        venom, "test", "--release", "--read-only-store", *test_store_args,
         "--timeout", "360",
         "--timeout=pe.every recipe gives the document that it always gave=400",
         "packages/", "plugins/", "targets/pe", "targets/player-desktop", "targets/author-worker",
@@ -469,37 +602,57 @@ def tests(out, build_env=None):
     # Run hardware GPU / native FFI tests serially so Metal/D3D12 timing benchmarks and
     # multi-frame GPU readbacks never contend with sibling GPU contexts.
     run(
-        venom, "test", "--release", "--db", str(db_dir),
+        venom, "test", "--release", "--read-only-store", *test_store_args,
         "--timeout", "360",
         "ffi/",
         env={**env, "BLOOD_JOBS": "1"},
     )
-    run(*PY, "scripts/run-tests.py", "--prepare-player", env=env)
+    wasm_env = stage_host.apply_target_cpu(env, "wasm32")
+    run(*PY, "scripts/run-tests.py", "--prepare-player", env=wasm_env)
+    wasm_state = _prepared_wasm_player_state(ROOT)
+    if wasm_state is None:
+        run("sh", "scripts/wasm.sh", "web", env={**wasm_env, "PE_WEB_THREADS": "0"})
+        wasm_state = _prepared_wasm_player_state(ROOT)
     suite = json.loads((ROOT / "package.json").read_bytes())["scripts"]["test"].split()
     require(suite[:2] == ["node", "--test"], "Review the web test command")
     run(*suite, env=env)
     unit_tests = ["cross_build", "release_licenses", "release_driver"]
     if (ROOT / "tests/unit/release_venom.py").is_file():
         unit_tests.append("release_venom")
-    for test in unit_tests:
-        run(*PY, "tests/unit/" + test + ".py", env=env)
+    with ThreadPoolExecutor(max_workers=min(len(unit_tests), os.cpu_count() or 4)) as pool:
+        futures = {
+            test: pool.submit(run, *PY, "tests/unit/" + test + ".py", env=env)
+            for test in unit_tests
+        }
+        first_err = None
+        for test in unit_tests:
+            try:
+                futures[test].result()
+            except BaseException as err:
+                if first_err is None:
+                    first_err = err
+        if first_err is not None:
+            raise first_err
     write(out / "checked.json", encode({
         "toolchain": "venom",
         "workspace": True,
         "web": suite[2:],
         "tests": unit_tests,
+        "wasmPlayer": wasm_state,
     }))
 
 
 def compile_targets(out, args, host, build_env=None):
     import release_env
-    env = release_env.tool_environment(build_env if build_env is not None else os.environ)
-    db_dir = Path(env.get("VENOM_DB") or (out / "venom-db"))
-    db_dir.mkdir(parents=True, exist_ok=True)
-    env["VENOM_DB"] = str(db_dir)
-    env["PE_WASM_DB"] = str(out / "venom-db-wasm")
+    env = stage_host.configure_release_cache(
+        release_env.tool_environment(build_env if build_env is not None else os.environ),
+        root=ROOT,
+    )
+    host_env = stage_host.apply_target_cpu(env, host)
+    wasm_env = stage_host.apply_target_cpu(env, "wasm32")
 
     use_prebuilt = bool(getattr(args, "use_prebuilt", False) and args.dry_run)
+    prebuilt_targets = getattr(args, "prebuilt_targets", {}) or {}
     build_root = ROOT
     if use_prebuilt:
         native = ROOT / "target/release/engine"
@@ -511,43 +664,68 @@ def compile_targets(out, args, host, build_env=None):
         verify_wasm_zero_imports(player_dir / "player_bg.wasm", require_zero_names=False)
     elif args.dry_run and args.version != workspace_version():
         # Stamp the dry-run version in an isolated workspace copy without mutating ROOT.
+        # Each target uses its own `--slot` inside shared `BLOOD_CACHE_DIR` (Venom keys
+        # slots per checkout root automatically while sharing warm `v1/objs`).
         build_root = trial.prepare(out / "staged-source", version=args.version, root=ROOT)
-        staged_db = out / "venom-db-staged"
-        staged_db.mkdir(parents=True, exist_ok=True)
-        staged_env = dict(
-            env,
+        staged_host_env = dict(
+            host_env,
             ENGINE_HOME=str(build_root),
-            VENOM_DB=str(staged_db),
             PE_BUILD_LTO="thin",
+            PE_FORCE_CLI="1",
             PE_FORCE_WASM="1",
             PE_FORCE_NATIVE="1",
         )
+        staged_host_env.pop("VENOM_DB", None)
+        staged_host_env.pop("PE_WASM_DB", None)
+        staged_native_env = dict(
+            staged_host_env,
+            PE_BUILD_LTO=host_env.get("PE_NATIVE_LTO", "off"),
+            PE_NATIVE_SYMBOLS=host_env.get("PE_NATIVE_SYMBOLS", "1"),
+        )
+        staged_wasm_env = stage_host.apply_target_cpu(staged_host_env, "wasm32")
         native = build_root / "target/release/engine"
         native.parent.mkdir(parents=True, exist_ok=True)
-        run("sh", str(build_root / "scripts/build.sh"), env=staged_env, root=build_root)
+        run("sh", str(build_root / "scripts/build.sh"), "--no-wasm", env=staged_host_env, root=build_root)
+        run("sh", str(build_root / "scripts/wasm.sh"), "web", env={**staged_wasm_env, "PE_WEB_THREADS": "0"}, root=build_root)
         player_dir = build_root / "target/client"
         native_desktop = None
-        if host in args.targets:
-            run("sh", str(ROOT / "scripts/wgpu.sh"), env=env, root=ROOT)
-            run("sh", str(build_root / "scripts/native.sh"), env=staged_env, root=build_root)
+        if host in args.targets and host not in prebuilt_targets:
+            run("sh", str(ROOT / "scripts/wgpu.sh"), env=host_env, root=ROOT)
+            run("sh", str(build_root / "scripts/native.sh"), env=staged_native_env, root=build_root)
             native_desktop = build_root / "target/native/psychoengine-player"
     else:
-        rel_build_env = dict(env, PE_BUILD_LTO="thin", PE_FORCE_WASM="1", PE_FORCE_NATIVE="1")
-        run("sh", "scripts/build.sh", env=rel_build_env)
+        reuse_wasm = _can_reuse_prepared_wasm(out, ROOT)
+        rel_host_env = dict(
+            host_env,
+            PE_BUILD_LTO="thin",
+            PE_FORCE_CLI="1",
+            PE_FORCE_WASM="0" if reuse_wasm else "1",
+            PE_FORCE_NATIVE="1",
+        )
+        rel_native_env = dict(
+            rel_host_env,
+            PE_BUILD_LTO=host_env.get("PE_NATIVE_LTO", "off"),
+            PE_NATIVE_SYMBOLS=host_env.get("PE_NATIVE_SYMBOLS", "1"),
+        )
+        run("sh", "scripts/build.sh", "--no-wasm", env=rel_host_env)
+        if reuse_wasm:
+            print("Reusing verified target/client/player_bg.wasm built during release tests", flush=True)
+        else:
+            rel_wasm_env = dict(wasm_env, PE_WEB_THREADS="0")
+            run("sh", "scripts/wasm.sh", "web", env=rel_wasm_env)
         native = ROOT / "target/release/engine"
         player_dir = ROOT / "target/client"
         native_desktop = None
-        if host in args.targets:
-            run("sh", "scripts/wgpu.sh", env=env)
-            run("sh", "scripts/native.sh", env=rel_build_env)
+        if host in args.targets and host not in prebuilt_targets:
+            run("sh", "scripts/wgpu.sh", env=host_env)
+            run("sh", "scripts/native.sh", env=rel_native_env)
             native_desktop = ROOT / "target/native" / ("psychoengine-player.exe" if host == "windows-x64" else "psychoengine-player")
 
-    require(json.loads(read(native, "version", env=env))["version"] == args.version, "Unexpected host version")
+    require(json.loads(read(native, "version", env=host_env))["version"] == args.version, "Unexpected host version")
     binaries = {}
     desktop_players = {}
     inspections = {}
     triples = {}
-    prebuilt_targets = getattr(args, "prebuilt_targets", {}) or {}
     expected_revision = None if args.dry_run else read("git", "rev-parse", "HEAD")
     expected_ws_sha = workspace_digest(ROOT)
     for target in args.targets:
@@ -581,6 +759,7 @@ def compile_targets(out, args, host, build_env=None):
             inspections[target] = info
             binaries[target] = binary
             continue
+        target_env = stage_host.apply_target_cpu(env, target)
         if target == host:
             shutil.copy2(native, binary)
         else:
@@ -590,7 +769,7 @@ def compile_targets(out, args, host, build_env=None):
             ]
             if args.bootstrap:
                 cmd.append("--bootstrap")
-            result = json.loads(sp.check_output(cmd, cwd=build_root, text=True, env=env).strip())
+            result = json.loads(sp.check_output(cmd, cwd=build_root, text=True, env=target_env).strip())
             require(
                 result["sha256"] == sha(binary) and result["triple"] in ACCEPTED_TRIPLES[target],
                 "Cross-build receipt and native file disagree",
@@ -599,7 +778,7 @@ def compile_targets(out, args, host, build_env=None):
         info = json.loads(read(*PY, "tests/unit/cross_build.py", "--inspect", target, str(binary)))
         info["ran"] = target == host
         if info["ran"]:
-            require(json.loads(read(binary, "version", env=env))["version"] == args.version, "Wrong native version")
+            require(json.loads(read(binary, "version", env=host_env))["version"] == args.version, "Wrong native version")
 
         # Stage matching target desktop player (`psychoengine-player`) when available / built.
         player_bin = out / "player" / target / ("psychoengine-player.exe" if target == "windows-x64" else "psychoengine-player")
@@ -633,7 +812,7 @@ def compile_targets(out, args, host, build_env=None):
                 *PY, "scripts/cross_build.py", "--package", "desktop",
                 "--target", target, "--output", str(player_bin), "--jobs", str(args.jobs),
             ]
-            presult = json.loads(sp.check_output(pcmd, cwd=build_root, text=True, env=env).strip())
+            presult = json.loads(sp.check_output(pcmd, cwd=build_root, text=True, env=target_env).strip())
             require(
                 presult["sha256"] == sha(player_bin) and presult["triple"] in ACCEPTED_TRIPLES[target],
                 "Desktop player cross-build receipt and file disagree",
@@ -731,6 +910,13 @@ def execute_engine(args, *, resolved=None, confirmed=False, out_override=None):
             not read("git", "ls-remote", "--tags", "origin", "refs/tags/" + args.tag),
             f"The remote tag {args.tag} already exists",
         )
+        confirm_tag = getattr(args, "confirm_tag", None)
+        if confirm_tag is not None:
+            require(
+                confirm_tag == args.tag,
+                f"--confirm-tag {confirm_tag!r} does not match target release tag {args.tag!r}",
+            )
+            confirmed = True
         if not confirmed:
             bump_note = (
                 f" (will bump {VERSION_FILE} {version_info['workspaceVersion']} -> {args.version}, commit & push first)"

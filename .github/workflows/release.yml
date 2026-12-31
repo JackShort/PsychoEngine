@@ -1,0 +1,409 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without 'v' prefix (e.g. 0.5.1 or 0.5.1-rc.1); defaults to packages/engine/src/lib.blood"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Rehearse assembly and signing with a disposable key (no git tag or GitHub release)"
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: "Mark release as prerelease (auto-enabled for SemVer pre-release versions)"
+        required: false
+        type: boolean
+        default: false
+      skip_stage_tests:
+        description: "Pass --skip-tests to stage_host.py on matrix hosts (assemble job still runs full driver verification)"
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*.*.*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Architecture note (live `--emit ir` cross-compilation probe on macOS arm64 with blood 0.0.27):
+#   - `venom build pe.main --release --fp-strict --target x86_64-unknown-linux-gnu --emit ir`
+#     SUCCEEDS (278 LLVM IR shards, ~1.25 GiB uncompressed) even with all `ffi/*` packages present.
+#   - `venom build pe_player_desktop.main --release --fp-strict --target x86_64-unknown-linux-gnu --emit ir`
+#     SUCCEEDS (278 LLVM IR shards, ~0.80 GiB uncompressed).
+#   - Native parallel host runners remain the primary release path because C/C++ FFI shims,
+#     platform SDKs (Dawn, SDL3, DXC, VC++ CRT, macOS frameworks), and live host self-tests
+#     (`pe doctor`, `psychoengine-player --headless --self-test`) require native OS environments.
+#   - Future hybrid CI can pair `--emit ir` shards with prebuilt static libraries published by
+#     `.github/workflows/prebuilt-libs.yml` to skip redundant Blood front-end compilation on targets.
+
+jobs:
+  stage:
+    name: Stage (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+            blood_cpu: ""
+          - target: linux-x64
+            os: ubuntu-24.04
+            blood_cpu: x86-64-v2
+          - target: windows-x64
+            os: windows-2025
+            blood_cpu: x86-64-v2
+
+    steps:
+      - name: Exclude build and cache directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            (Join-Path $env:LOCALAPPDATA "psychoengine-blood"),
+            (Join-Path $env:USERPROFILE ".blood"),
+            $env:RUNNER_TEMP
+          )
+          foreach ($p in $paths) {
+            if ($p) {
+              try {
+                Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+              } catch {
+                Write-Host "Defender exclusion skipped for $p"
+              }
+            }
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install host prerequisites (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install --quiet sdl3 llvm@22 lld@22 openssl@3 brotli pigz
+
+      - name: Install host prerequisites (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld binutils libssl-dev libbrotli-dev pigz pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libwayland-dev libxkbcommon-dev libasound2-dev libpulse-dev libvulkan-dev
+          if apt-cache show libsdl3-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends libsdl3-dev
+          else
+            echo "::notice::libsdl3-dev not in default apt repo; ensure SDL3 is installed in /usr/local"
+          fi
+
+      - name: Configure persistent external Blood cache path
+        id: cache_paths
+        shell: python
+        run: |
+          import os, pathlib
+          if os.name == "nt":
+              base = pathlib.Path(os.environ.get("LOCALAPPDATA") or (pathlib.Path.home() / "AppData/Local"))
+              cache_dir = base / "psychoengine-blood"
+              toolchains = pathlib.Path(os.environ.get("USERPROFILE") or pathlib.Path.home()) / ".blood/toolchains"
+          else:
+              cache_dir = pathlib.Path.home() / ".cache/psychoengine-blood"
+              toolchains = pathlib.Path.home() / ".blood/toolchains"
+          cache_dir.mkdir(parents=True, exist_ok=True)
+          if os.name != "nt":
+              os.chmod(cache_dir, 0o700)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_f:
+              env_f.write(f"BLOOD_CACHE_DIR={cache_dir}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out_f:
+              out_f.write(f"blood_cache={cache_dir}\n")
+              out_f.write(f"blood_toolchains={toolchains}\n")
+
+      - name: Cache Venom toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.cache_paths.outputs.blood_toolchains }}
+          key: venom-toolchain-${{ matrix.target }}-${{ hashFiles('scripts/venom.pin') }}
+
+      - name: Cache external Blood object and ThinLTO store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.cache_paths.outputs.blood_cache }}
+          key: blood-cache-${{ matrix.target }}-${{ hashFiles('scripts/venom.pin') }}-${{ hashFiles('workspace.blood') }}-${{ github.sha }}
+          restore-keys: |
+            blood-cache-${{ matrix.target }}-${{ hashFiles('scripts/venom.pin') }}-${{ hashFiles('workspace.blood') }}-
+            blood-cache-${{ matrix.target }}-${{ hashFiles('scripts/venom.pin') }}-
+
+      - name: Enforce 0700 permissions on external Blood cache (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$BLOOD_CACHE_DIR"
+          chmod 0700 "$BLOOD_CACHE_DIR"
+
+      - name: Install pinned Venom toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh scripts/get-venom.sh
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: python
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          import os, pathlib, re
+          text = pathlib.Path("packages/engine/src/lib.blood").read_text(encoding="utf-8")
+          m = re.search(r'^pub\s+const\s+ENGINE_VERSION\s*:\s*str\s*=\s*"([^"]+)"', text, re.M)
+          assert m, "Missing ENGINE_VERSION in packages/engine/src/lib.blood"
+          ws_version = m.group(1)
+          requested = (os.environ.get("INPUT_VERSION") or "").strip()
+          if not requested and os.environ.get("GITHUB_EVENT_NAME") == "push":
+              ref_name = os.environ.get("GITHUB_REF_NAME", "")
+              if ref_name.startswith("v"):
+                  requested = ref_name[1:]
+          version = requested or ws_version
+          if version != ws_version:
+              raise SystemExit(
+                  f"Release version {version!r} does not match packages/engine/src/lib.blood ({ws_version!r}). "
+                  "Bump and push ENGINE_VERSION before building host stages."
+              )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out_f:
+              out_f.write(f"version={version}\n")
+
+      - name: Build and stage host-native binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BLOOD_CPU: ${{ matrix.blood_cpu }}
+          PE_MAX_GLIBC: "2.39"
+          SKIP_TESTS: ${{ inputs.skip_stage_tests }}
+        run: |
+          set -euo pipefail
+          mkdir -p releases
+          stage_zip="releases/psychoengine-${VERSION}-${TARGET}-stage.zip"
+          extra=()
+          if [ "${SKIP_TESTS:-false}" = "true" ]; then
+            extra+=(--skip-tests)
+          fi
+          python3 -B scripts/release/stage_host.py --output "$stage_zip" "${extra[@]}"
+          python3 -B scripts/release/stage_host.py --verify "$stage_zip"
+          python3 -B - "$stage_zip" <<'PY'
+          import hashlib, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          h = hashlib.sha256()
+          with p.open("rb") as f:
+              for chunk in iter(lambda: f.read(1 << 20), b""):
+                  h.update(chunk)
+          (p.with_name(p.name + ".sha256")).write_text(f"{h.hexdigest()}  {p.name}\n", encoding="utf-8")
+          PY
+
+      - name: Upload immutable host stage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-stage-${{ matrix.target }}
+          path: |
+            releases/psychoengine-${{ steps.meta.outputs.version }}-${{ matrix.target }}-stage.zip
+            releases/psychoengine-${{ steps.meta.outputs.version }}-${{ matrix.target }}-stage.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble-sign-publish:
+    name: Assemble, Sign & Publish
+    needs: [stage]
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install assembly prerequisites (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install --quiet sdl3 llvm@22 lld@22 openssl@3 brotli pigz
+
+      - name: Configure persistent external Blood cache path
+        id: cache_paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_dir="$HOME/.cache/psychoengine-blood"
+          mkdir -p "$cache_dir"
+          chmod 0700 "$cache_dir"
+          echo "BLOOD_CACHE_DIR=$cache_dir" >> "$GITHUB_ENV"
+          echo "blood_cache=$cache_dir" >> "$GITHUB_OUTPUT"
+          echo "blood_toolchains=$HOME/.blood/toolchains" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Venom toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.cache_paths.outputs.blood_toolchains }}
+          key: venom-toolchain-macos-arm64-${{ hashFiles('scripts/venom.pin') }}
+
+      - name: Cache external Blood object and ThinLTO store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.cache_paths.outputs.blood_cache }}
+          key: blood-cache-macos-arm64-${{ hashFiles('scripts/venom.pin') }}-${{ hashFiles('workspace.blood') }}-${{ github.sha }}
+          restore-keys: |
+            blood-cache-macos-arm64-${{ hashFiles('scripts/venom.pin') }}-${{ hashFiles('workspace.blood') }}-
+            blood-cache-macos-arm64-${{ hashFiles('scripts/venom.pin') }}-
+
+      - name: Install pinned Venom toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh scripts/get-venom.sh
+
+      - name: Download all host stage artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: host-stage-*
+          path: ${{ runner.temp }}/incoming-stages
+          merge-multiple: true
+
+      - name: Resolve version and verify all host stage SHA-256 checksums
+        id: verify
+        shell: python
+        env:
+          STAGE_DIR: ${{ runner.temp }}/incoming-stages
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          import hashlib, os, pathlib, re, subprocess, sys
+
+          text = pathlib.Path("packages/engine/src/lib.blood").read_text(encoding="utf-8")
+          m = re.search(r'^pub\s+const\s+ENGINE_VERSION\s*:\s*str\s*=\s*"([^"]+)"', text, re.M)
+          assert m, "Missing ENGINE_VERSION in packages/engine/src/lib.blood"
+          version = (os.environ.get("INPUT_VERSION") or "").strip() or m.group(1)
+
+          # driver.py creates & pushes refs/tags/v<version> during real publication;
+          # on a push of an already-existing tag, run a signed verification rehearsal.
+          if os.environ.get("GITHUB_EVENT_NAME") == "push":
+              dry_run = True
+              ref_name = os.environ.get("GITHUB_REF_NAME", "")
+              if ref_name.startswith("v"):
+                  version = ref_name[1:]
+          else:
+              dry_run = os.environ.get("INPUT_DRY_RUN", "true").lower() != "false"
+
+          prerelease = os.environ.get("INPUT_PRERELEASE", "false").lower() == "true" or ("-" in version)
+          stage_dir = pathlib.Path(os.environ["STAGE_DIR"])
+          for target in ("macos-arm64", "linux-x64", "windows-x64"):
+              zip_path = stage_dir / f"psychoengine-{version}-{target}-stage.zip"
+              sha_path = stage_dir / f"psychoengine-{version}-{target}-stage.zip.sha256"
+              if not zip_path.is_file() or not sha_path.is_file():
+                  raise SystemExit(f"Missing verified stage artifact or checksum for {target}")
+              expected_sha, expected_name = sha_path.read_text(encoding="utf-8").strip().split(None, 1)
+              if expected_name != zip_path.name:
+                  raise SystemExit(f"Checksum filename mismatch for {target}: {expected_name} != {zip_path.name}")
+              h = hashlib.sha256()
+              with zip_path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              if h.hexdigest() != expected_sha:
+                  raise SystemExit(f"SHA-256 mismatch for {zip_path.name}")
+              subprocess.run(
+                  [sys.executable, "-B", "scripts/release/stage_host.py", "--verify", str(zip_path)],
+                  check=True,
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out_f:
+              out_f.write(f"version={version}\n")
+              out_f.write(f"dry_run={'true' if dry_run else 'false'}\n")
+              out_f.write(f"prerelease={'true' if prerelease else 'false'}\n")
+
+      - name: Materialize external signing key (non-dry-run only)
+        if: steps.verify.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          SIGNING_KEY_PEM: ${{ secrets.PSYCHOENGINE_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY_PEM:-}" ]; then
+            echo "error: secrets.PSYCHOENGINE_SIGNING_KEY_PEM is required for live release publication" >&2
+            exit 1
+          fi
+          key_path="${RUNNER_TEMP}/psychoengine-signing-key.pem"
+          umask 077
+          printf '%s\n' "$SIGNING_KEY_PEM" > "$key_path"
+          chmod 0600 "$key_path"
+          echo "PSYCHOENGINE_SIGNING_KEY=$key_path" >> "$GITHUB_ENV"
+
+      - name: Assemble, sign, verify, and publish release
+        shell: bash
+        env:
+          VERSION: ${{ steps.verify.outputs.version }}
+          DRY_RUN: ${{ steps.verify.outputs.dry_run }}
+          PRERELEASE: ${{ steps.verify.outputs.prerelease }}
+          STAGE_DIR: ${{ runner.temp }}/incoming-stages
+          GH_TOKEN: ${{ github.token }}
+          PE_MAX_GLIBC: "2.39"
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/release-out-v${VERSION}"
+          cmd=(
+            python3 -B scripts/release/driver.py engine "$VERSION"
+            --repo "${GITHUB_REPOSITORY}"
+            --output "$out_dir"
+            --prebuilt-target "macos-arm64=${STAGE_DIR}/psychoengine-${VERSION}-macos-arm64-stage.zip"
+            --prebuilt-target "linux-x64=${STAGE_DIR}/psychoengine-${VERSION}-linux-x64-stage.zip"
+            --prebuilt-target "windows-x64=${STAGE_DIR}/psychoengine-${VERSION}-windows-x64-stage.zip"
+          )
+          if [ "$DRY_RUN" = "true" ]; then
+            cmd+=(--dry-run)
+          else
+            cmd+=(--confirm-tag "v${VERSION}")
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            cmd+=(--prerelease)
+          fi
+          "${cmd[@]}"
+
+      - name: Wipe external signing key
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/psychoengine-signing-key.pem"
+
+      - name: Upload release verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-evidence-v${{ steps.verify.outputs.version }}
+          path: |
+            ${{ runner.temp }}/release-out-v${{ steps.verify.outputs.version }}/result.json
+            ${{ runner.temp }}/release-out-v${{ steps.verify.outputs.version }}/local-evidence-*.json
+            ${{ runner.temp }}/release-out-v${{ steps.verify.outputs.version }}/binaries.json
+            ${{ runner.temp }}/release-out-v${{ steps.verify.outputs.version }}/checked.json
+          if-no-files-found: ignore
+          retention-days: 30

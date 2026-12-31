@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -20,6 +22,8 @@ import player_sources
 import wasm_stage
 
 MAC_ARM, LINUX_X64, LINUX_ARM64, WIN, WASM = cross.TARGETS
+DEFAULT_MAX_GLIBC = "2.39"
+GLIBC_VERSION_RE = re.compile(r"\bGLIBC_([0-9]+(?:\.[0-9]+)+)\b")
 
 
 def write_pe(path, dll=False, stack=8 << 20, subsystem=2):
@@ -410,12 +414,77 @@ def windows_linkage(binary):
     return result
 
 
-def inspect_binary(name, path):
+def _parse_glibc_version(text):
+    cross.require(
+        isinstance(text, str) and bool(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", text)),
+        f"Invalid GLIBC version: {text!r}",
+    )
+    return tuple(int(part) for part in text.split("."))
+
+
+def _compare_glibc_versions(left, right):
+    a = _parse_glibc_version(left)
+    b = _parse_glibc_version(right)
+    width = max(len(a), len(b))
+    a_pad = a + (0,) * (width - len(a))
+    b_pad = b + (0,) * (width - len(b))
+    return (a_pad > b_pad) - (a_pad < b_pad)
+
+
+def _extract_glibc_versions(symbol_text):
+    found = set(GLIBC_VERSION_RE.findall(symbol_text or ""))
+    return sorted(found, key=lambda v: (*_parse_glibc_version(v), v))
+
+
+def _read_elf_dynamic_symbols(binary):
+    """Query dynamic symbol versions from a Linux ELF binary via readelf or objdump."""
+    candidates = (
+        ("readelf", ("--dyn-syms", "-W")),
+        ("llvm-readelf", ("--dyn-syms", "-W")),
+        ("objdump", ("-T",)),
+        ("llvm-objdump", ("-T",)),
+    )
+    for tool_name, flags in candidates:
+        tool = shutil.which(tool_name)
+        if not tool:
+            continue
+        try:
+            proc = subprocess.run(
+                [tool, *flags, str(binary)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            continue
+        if proc.returncode == 0:
+            return proc.stdout
+    return None
+
+
+def linux_linkage(binary, *, max_glibc=None):
+    """Inspect Linux ELF GLIBC_* symbol versions and enforce the maximum GLIBC ceiling."""
+    ceiling = (max_glibc if max_glibc is not None else (os.environ.get("PE_MAX_GLIBC") or DEFAULT_MAX_GLIBC)).strip()
+    _parse_glibc_version(ceiling)
+    sym_text = _read_elf_dynamic_symbols(binary)
+    versions = _extract_glibc_versions(sym_text) if sym_text is not None else []
+    max_found = None
+    for ver in versions:
+        if max_found is None or _compare_glibc_versions(ver, max_found) > 0:
+            max_found = ver
+    if max_found is not None and _compare_glibc_versions(max_found, ceiling) > 0:
+        raise ValueError(
+            f"{Path(binary).name} requires GLIBC_{max_found}, exceeding maximum allowed GLIBC_{ceiling}"
+        )
+    return dict(abi="glibc", maxGlibc=max_found)
+
+
+def inspect_binary(name, path, *, max_glibc=None):
     fmt = cross.binary_info(path, name)
     if name == WIN:
         linkage = windows_linkage(path)
     elif name in (LINUX_X64, LINUX_ARM64):
-        linkage = dict(abi="glibc")
+        linkage = linux_linkage(path, max_glibc=max_glibc)
     elif name == WASM:
         linkage = dict(pureVenom=True)
     else:
@@ -674,10 +743,65 @@ class TransferCacheTests(unittest.TestCase):
                 self.assertNotEqual(out3.read_bytes(), first_bytes)
 
 
+class LinuxGlibcCeilingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.elf = self.root / "pe"
+        write_elf(self.elf, 62)
+
+    def test_synthetic_minimal_elf_reports_none_and_passes(self):
+        info = inspect_binary(LINUX_X64, self.elf)
+        self.assertEqual(info["abi"], "glibc")
+        self.assertIsNone(info["maxGlibc"])
+
+    def test_readelf_and_objdump_glibc_version_reporting_and_ceiling(self):
+        readelf_out = (
+            "    12: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND memcpy@GLIBC_2.14 (3)\n"
+            "    15: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND __libc_start_main@GLIBC_2.34 (4)\n"
+            "    18: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND pidfd_getpid@GLIBC_2.39 (5)\n"
+            "    19: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND fopen@GLIBC_2.2.5 (2)\n"
+        )
+        with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/readelf" if name == "readelf" else None), \
+             mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, readelf_out, "")):
+            info = inspect_binary(LINUX_X64, self.elf)
+            self.assertEqual(info["maxGlibc"], "2.39")
+            with self.assertRaisesRegex(ValueError, r"GLIBC_2\.39.*GLIBC_2\.34"):
+                inspect_binary(LINUX_X64, self.elf, max_glibc="2.34")
+            with mock.patch.dict(os.environ, {"PE_MAX_GLIBC": "2.38"}):
+                with self.assertRaisesRegex(ValueError, r"GLIBC_2\.39.*GLIBC_2\.38"):
+                    inspect_binary(LINUX_X64, self.elf)
+
+        objdump_out = (
+            "0000000000000000      DF *UND*\t0000000000000000 (GLIBC_2.17)  clock_gettime\n"
+            "0000000000000000      DF *UND*\t0000000000000000 (GLIBC_2.40)  future_libc_sym\n"
+        )
+        with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/objdump" if name == "objdump" else None), \
+             mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, objdump_out, "")):
+            with self.assertRaisesRegex(ValueError, r"GLIBC_2\.40.*GLIBC_2\.39"):
+                inspect_binary(LINUX_X64, self.elf)
+            allowed = inspect_binary(LINUX_X64, self.elf, max_glibc="2.40")
+            self.assertEqual(allowed["maxGlibc"], "2.40")
+
+    def test_glibc_version_comparison_handles_three_part_versions(self):
+        self.assertLess(_compare_glibc_versions("2.2.5", "2.17"), 0)
+        self.assertEqual(_compare_glibc_versions("2.39", "2.39.0"), 0)
+        self.assertGreater(_compare_glibc_versions("2.39.1", "2.39"), 0)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--inspect"]:
-        if len(sys.argv) != 4 or sys.argv[2] not in cross.TARGETS:
+        args = sys.argv[2:]
+        max_glibc = None
+        if "--max-glibc" in args:
+            idx = args.index("--max-glibc")
+            if idx + 1 >= len(args):
+                raise SystemExit("--max-glibc requires a version argument")
+            max_glibc = args[idx + 1]
+            args = args[:idx] + args[idx + 2:]
+        if len(args) != 2 or args[0] not in cross.TARGETS:
             raise SystemExit("--inspect requires a target name and executable path")
-        print(json.dumps(inspect_binary(sys.argv[2], Path(sys.argv[3]))))
+        print(json.dumps(inspect_binary(args[0], Path(args[1]), max_glibc=max_glibc)))
     else:
         unittest.main()

@@ -48,6 +48,18 @@ def installers(out,private,version,fixture,source):
     subprocess.run(["sh" if os.name=="nt" else "/bin/sh","-n",out/"install.sh"],check=True)
     return pub
 
+def _write_tar_entries(fileobj,home):
+    # K2 uses content-addressed paths longer than the USTAR prefix field.
+    with tarfile.open(fileobj=fileobj,mode="w|",format=tarfile.PAX_FORMAT) as tar:
+        for key,p in entries(home):
+            info=tarfile.TarInfo("psychoengine/"+key)
+            info.mode=0o755 if p.stat().st_mode&0o111 else 0o644
+            info.mtime=0
+            info.size=p.stat().st_size
+            with p.open("rb") as src:
+                tar.addfile(info,src)
+
+
 def archive(home,out):
     pin=verify(home)
     target=pin["target"]
@@ -55,23 +67,45 @@ def archive(home,out):
     filename="psychoengine-"+pin["version"]+"-"+target+(".zip" if zip_file else ".tar.gz")
     dest=out/filename
     if zip_file:
-        with zipfile.ZipFile(dest,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=7) as z:
+        with zipfile.ZipFile(dest,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
             for key,p in entries(home):
                 info=zipfile.ZipInfo("psychoengine/"+key,(1980,1,1,0,0,0))
                 info.create_system=3
                 info.external_attr=(0o100755 if p.stat().st_mode & 0o111 else 0o100644)<<16
-                info.compress_type=zipfile.ZIP_DEFLATED
-                z.writestr(info,p.read_bytes())
+                z.writestr(info,p.read_bytes(),compress_type=zipfile.ZIP_DEFLATED,compresslevel=6)
     else:
-        with dest.open("xb") as f,gzip.GzipFile(filename="",fileobj=f,mode="wb",mtime=0,compresslevel=6) as gz:
-            # K2 uses content-addressed paths longer than the USTAR prefix field.
-            with tarfile.open(fileobj=gz,mode="w|",format=tarfile.PAX_FORMAT) as archive:
-                for key,p in entries(home):
-                    info=tarfile.TarInfo("psychoengine/"+key)
-                    info.mode=0o755 if p.stat().st_mode&0o111 else 0o644
-                    info.size=p.stat().st_size
-                    with p.open("rb") as src:
-                        archive.addfile(info,src)
+        pigz=shutil.which("pigz")
+        if pigz:
+            with dest.open("xb") as f:
+                proc=subprocess.Popen([pigz,"-n","-6"],stdin=subprocess.PIPE,stdout=f,stderr=subprocess.PIPE)
+                try:
+                    _write_tar_entries(proc.stdin,home)
+                    proc.stdin.close()
+                    stderr=proc.stderr.read()
+                    proc.stderr.close()
+                    rc=proc.wait()
+                except BaseException:
+                    if proc.stdin and not proc.stdin.closed:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                    if proc.stderr and not proc.stderr.closed:
+                        try:
+                            proc.stderr.close()
+                        except OSError:
+                            pass
+                    proc.kill()
+                    proc.wait()
+                    dest.unlink(missing_ok=True)
+                    raise
+            if rc!=0:
+                dest.unlink(missing_ok=True)
+                msg=stderr.decode("utf-8",errors="replace").strip()
+                raise ValueError(f"pigz failed (exit {rc}): {msg}" if msg else f"pigz failed (exit {rc})")
+        else:
+            with dest.open("xb") as f,gzip.GzipFile(filename="",fileobj=f,mode="wb",mtime=0,compresslevel=6) as gz:
+                _write_tar_entries(gz,home)
     return dest
 
 def seal(out,private):
