@@ -177,6 +177,7 @@ priv fn build_part_subpieces(
         .Some(f) => part_idx < f.uvs.len() && f.uvs[part_idx].len() == solid.triangles.len()
         .None => false
     }
+    let real = if has_uv { Vec.new<[[f32; 2]; 3]>() } else { real_layout(solid) }
     let skin_weights: Option<Vec<[(u16, f32); 4]>> = match model.skeleton {
         .Some(sk) => sk.weights.get_cloned(part_idx)
         .None => .None
@@ -205,9 +206,7 @@ priv fn build_part_subpieces(
             let tri_uv: [[f32; 2]; 3] = if has_uv {
                 match model.finish { .Some(f) => f.uvs[part_idx][t], .None => [[0.0f32; 2]; 3] }
             } else {
-                let c = solid.corners(t)
-                let proj = box_project_tri(c, solid.normal(t))
-                [[proj[0u64].x.to_f32(), proj[0u64].y.to_f32()], [proj[1u64].x.to_f32(), proj[1u64].y.to_f32()], [proj[2u64].x.to_f32(), proj[2u64].y.to_f32()]]
+                real[t]
             }
             for k in 0u64..3u64 {
                 let sv = stri[k].to_u64()
@@ -516,6 +515,8 @@ priv fn portable_recipe_mesh(model:kernel.Model,reader:kernel.coat.Reader = .Squ
     for part_subs in move all_subs {
         for sub in move part_subs {
             let (finish,name) = build_art_finish(model,sub.mat_idx,model.finish is .Some(f) && f.wears(sub.mat_idx),portable)
+            // A material of the project brings its own image, whether or not the model has one.
+            let placed = model.finish is .Some(_) || (sub.mat_idx is .Some(m) && m.to_u64() < model.materials.len() && model.materials[m.to_u64()].shared is .Some(_))
             let tris = Vec.with_capacity<[u32;3]>(sub.inds.len()/3)
             for t in 0..sub.inds.len()/3 { tris.push([sub.inds[t*3],sub.inds[t*3+1],sub.inds[t*3+2]]) }
             let positions = Vec.with_capacity<DVec3>(sub.verts.len())
@@ -535,7 +536,7 @@ priv fn portable_recipe_mesh(model:kernel.Model,reader:kernel.coat.Reader = .Squ
                 positions:move positions
                 tangents:[v.tangent for v in sub.verts]
                 normals:move sub.exact
-                uvs:if model.finish is .Some(_) {[v.uv for v in sub.verts]} else {[]}
+                uvs:if placed {[v.uv for v in sub.verts]} else {[]}
                 colors:[]
                 joints:if sub.skin is .Some(_) {[v.joints for v in sub.verts]} else {[]}
                 weights:if sub.skin is .Some(_) {[v.weights for v in sub.verts]} else {[]}

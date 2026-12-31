@@ -1,0 +1,62 @@
+/// Texture coordinates in metres, for faces that wear a material of the project. Its image repeats over
+/// them, so they need no room in the model's own image, but every one of them needs a place.
+namespace pe_modeler
+
+/// Three directions of a surface: across the image to the right, up the image, and out of it.
+@derive(Copy)
+priv struct RealFrame { right: DVec3, up: DVec3, out: DVec3 }
+
+/// The image stands upright on a wall and points up a roof. On flat ground its top is the back.
+@deterministic
+priv fn RealFrame.facing(out: DVec3, grain: Option<DVec3>) -> RealFrame {
+    let wanted = if out.y > -0.9 && out.y < 0.9 { DVec3.Y } else { DVec3.Z }
+    if grain is .Some(g) {
+        // The end of a beam has no grain to follow.
+        if std.f64.abs(kernel.normalize_or(g, DVec3.Y).dot(out)) < 0.9 { wanted = g }
+    }
+    let up = kernel.normalize_or(wanted - out * wanted.dot(out), DVec3.Y)
+    RealFrame { right: up.cross(out), up, out }
+}
+
+@deterministic
+priv fn RealFrame.spot(f: RealFrame, p: DVec3) -> [f32; 2] { [p.dot(f.right).to_f32(), (-p.dot(f.up)).to_f32()] }
+
+/// The nearest of six sides around the grain, for a surface that bends too far for one plane.
+@deterministic
+priv fn round_frame(n: DVec3, grain: Option<DVec3>) -> RealFrame {
+    let sides: [DVec3; 3] = [DVec3.X, DVec3.Y, DVec3.Z]
+    if grain is .Some(g) {
+        let up = kernel.normalize_or(g, DVec3.Y)
+        let across = kernel.normalize_or(if std.f64.abs(up.y) < 0.9 { DVec3.Y.cross(up) } else { DVec3.X.cross(up) }, DVec3.X)
+        sides = [across, up, up.cross(across)]
+    }
+    let best = 0u64
+    for k in 1u64..3u64 { if std.f64.abs(n.dot(sides[k])) > std.f64.abs(n.dot(sides[best])) { best = k } }
+    let out = if n.dot(sides[best]) < 0.0 { sides[best] * -1.0 } else { sides[best] }
+    RealFrame.facing(out, grain)
+}
+
+/// Coordinates for every triangle. One unit is a metre on the surface, not on the axes: a surface that
+/// stays within 60 degrees of its own mean direction lies in one plane, so a roof is not stretched.
+fn real_layout(solid: kernel.Solid) -> Vec<[[f32; 2]; 3]> {
+    let mean = Vec.filled<DVec3>(solid.surfaces.len(), DVec3.ZERO)
+    for t in 0u64..solid.triangles.len() {
+        let s = solid.owner[t].to_u64()
+        mean[s] = mean[s] + solid.cross(t)
+    }
+    let whole = Vec.filled<bool>(mean.len(), true)
+    for s in 0u64..mean.len() { mean[s] = kernel.normalize_or(mean[s], DVec3.ZERO) }
+    for t in 0u64..solid.triangles.len() {
+        let s = solid.owner[t].to_u64()
+        if solid.normal(t).dot(mean[s]) < 0.5 { whole[s] = false }
+    }
+    let out = Vec.with_capacity<[[f32; 2]; 3]>(solid.triangles.len())
+    for t in 0u64..solid.triangles.len() {
+        let s = solid.owner[t].to_u64()
+        let grain = solid.surfaces[s].grain
+        let frame = if whole[s] { RealFrame.facing(mean[s], grain) } else { round_frame(solid.normal(t), grain) }
+        let c = solid.corners(t)
+        out.push([frame.spot(c[0]), frame.spot(c[1]), frame.spot(c[2])])
+    }
+    out
+}

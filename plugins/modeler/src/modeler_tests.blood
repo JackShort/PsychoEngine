@@ -138,6 +138,8 @@ priv fn run_test_recipe_source(source: str, input_json: str) -> str {
             let piece = recipe.box(1.0, 1.0, 1.0)
                 .paint_inside(gold, recipe.box(0.25, 0.25, 0.25).shift([0.5, 0.0, 0.0]))
             recipe.part("tank", piece, material: steel)
+        } else if source == "ONLY_SHARED" {
+            recipe.part("tank", recipe.box(1.0, 1.0, 1.0), material: recipe.shared_material("hull", "worn"))
         } else if source == "SIMPLE_CRATE" {
             let wood = recipe.material("wood", .Wood)
             recipe.part("crate", recipe.box(0.8, 0.8, 0.8).shift([0.0, 0.4, 0.0]).paint(wood), collider: .Box)
@@ -1322,6 +1324,35 @@ test "shared material slots keep neutral native factors and resolve current inst
         } else { assert p.material.material_ref is .None }
     }
     assert seen
+    // Beside a painted ring in the atlas, the hull's image lies at its real size, upright on the front.
+    let front = 0u64
+    for p in mesh_set_from_model_file(file, 0u64).pieces {
+        if p.material_name != "hull" { continue }
+        for t in p.triangles {
+            let (a, b, c) = (t[0].to_u64(), t[1].to_u64(), t[2].to_u64())
+            let real = std.math.DVec3.length((p.positions[b] - p.positions[a]).cross(p.positions[c] - p.positions[a]))
+            let (u, v, w) = (p.uvs[a], p.uvs[b], p.uvs[c])
+            let flat = std.f64.abs((v[0] - u[0]).to_f64() * (w[1] - u[1]).to_f64() - (v[1] - u[1]).to_f64() * (w[0] - u[0]).to_f64())
+            assert std.f64.abs(flat - real) < 1.0e-4
+            if p.normals[a].z < -0.99 && p.normals[b].z < -0.99 && p.normals[c].z < -0.99 {
+                front += 1
+                for i in [a, b, c] {
+                    assert std.f64.abs(p.uvs[i][0].to_f64() + p.positions[i].x) < 1.0e-4
+                    assert std.f64.abs(p.uvs[i][1].to_f64() + p.positions[i].y) < 1.0e-4
+                }
+            }
+        }
+    }
+    assert front >= 2u64
+    // A model without an image of its own keeps the places too.
+    let _ = lab.call_json("model.build", r#"{"id":"plain","quality":"draft","source":"ONLY_SHARED","views":[]}"#)
+    let bare = lab.blobs.get_cloned("${lab.asset_digest("plain")}.model") ?? []
+    let .Ok(alone) = try art.ModelFile.read(bare.view_of()) else { assert false; return }
+    let spread = 0.0f32
+    for p in mesh_set_from_model_file(alone, 0u64).pieces {
+        for uv in p.uvs { spread = std.num.max(spread, std.f32.abs(uv[0] - p.uvs[0][0])) }
+    }
+    assert spread > 0.9f32
     let before = lab.call_json("model.inspect", r#"{"id":"tank","views":["front"]}"#)
     lab.write_record("materials/steel.json", r##"{"color":"#dd2211","roughness":0.45,"metallic":0.5}"##)
     let after = lab.call_json("model.inspect", r#"{"id":"tank","views":["front"]}"#)

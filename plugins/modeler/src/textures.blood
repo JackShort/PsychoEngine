@@ -41,21 +41,6 @@ priv fn fbm3(x: f32, y: f32, z: f32) -> f32 {
         + 0.15f32 * noise3(x * 4.07f32 + 31.2f32, y * 4.07f32 + 17.4f32, z * 4.07f32 + 43.9f32)
 }
 
-/// Box-project a single triangle into local 2D coordinates `[u, v]` based on dominant normal axis.
-@deterministic
-pub fn box_project_tri(c: [DVec3; 3], n: DVec3) -> [DVec2; 3] {
-    let ax = std.f64.abs(n.x)
-    let ay = std.f64.abs(n.y)
-    let az = std.f64.abs(n.z)
-    if ax >= ay && ax >= az {
-        [DVec2.new(c[0u64].z, c[0u64].y), DVec2.new(c[1u64].z, c[1u64].y), DVec2.new(c[2u64].z, c[2u64].y)]
-    } else if ay >= az {
-        [DVec2.new(c[0u64].x, c[0u64].z), DVec2.new(c[1u64].x, c[1u64].z), DVec2.new(c[2u64].x, c[2u64].z)]
-    } else {
-        [DVec2.new(c[0u64].x, c[0u64].y), DVec2.new(c[1u64].x, c[1u64].y), DVec2.new(c[2u64].x, c[2u64].y)]
-    }
-}
-
 /// Equal parts can share a chart when the geometry, surface assignments
 /// and sharpness match. Decals and skinned meshes need independent UVs.
 priv fn same_atlas_part(a:kernel.Part,b:kernel.Part)->bool {
@@ -79,6 +64,13 @@ priv fn same_atlas_part(a:kernel.Part,b:kernel.Part)->bool {
 
 priv fn textured_face(part:kernel.Part,owner:u64,textured:[bool])->bool {
     if part.paint(owner) is .Some(m) && m.to_u64()<textured.len() {textured[m.to_u64()]} else {false}
+}
+
+priv fn wears_project_material(model:kernel.Model,part:kernel.Part)->bool {
+    for s in 0..part.solid.surfaces.len() {
+        if part.paint(s) is .Some(m) && m.to_u64()<model.materials.len() && model.materials[m.to_u64()].shared is .Some(_) {return true}
+    }
+    false
 }
 
 priv fn model_atlas(
@@ -137,7 +129,9 @@ priv fn model_atlas(
     for i in 0..n {
         if twin[i]!=i {uvs[i]=uvs[twin[i]].clone();continue}
         if charts[i].is_empty() {continue}
-        uvs[i]=Vec.filled<[[f32;2];3]>(model.parts[i].solid.triangles.len(),[[0.0f32;2];3])
+        // Faces with a material of the project repeat its image in metres, beside those of the atlas.
+        uvs[i]=if wears_project_material(model,model.parts[i]) {real_layout(model.parts[i].solid)}
+            else {Vec.filled<[[f32;2];3]>(model.parts[i].solid.triangles.len(),[[0.0f32;2];3])}
         for chart in charts[i] {
             let placement=places[j]
             j+=1
