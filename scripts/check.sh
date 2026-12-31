@@ -51,42 +51,59 @@ run_venom_slot() {
   fi
 }
 
+# Fails on every lint error, and on a warning in targets/, pe-verify, pe-examples and pe-kits, from the JSON report $1
+# of `venom lint`. With a second argument it names the warnings elsewhere, which older code still has.
+strict_lint() {
+  python3 -B - "$@" <<'PY'
+import json, sys
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+strict_prefixes = ("targets/", "packages/pe-verify/", "packages/pe-examples/", "packages/pe-kits/")
+if "findings" not in data:
+    sys.exit(f"error: venom lint gave no report: {data.get('message', '')}")
+bad, known = [], []
+for f in data.get("findings", []):
+    sev = f.get("severity", "")
+    if sev not in ("error", "warning"):
+        continue
+    span = f.get("span") or {}
+    fp = str(span.get("file", "")).replace("\\", "/")
+    row = (fp, span.get("line", 0), sev, f.get("rule", ""), f.get("message", ""))
+    (bad if sev == "error" or fp.startswith(strict_prefixes) else known).append(row)
+if len(sys.argv) > 2:
+    for fp, line, sev, rule, msg in known:
+        print(f"{fp}:{line}: {sev} [{rule}]: {msg}")
+if bad:
+    for fp, line, sev, rule, msg in bad:
+        print(f"{fp}:{line}: {sev} [{rule}]: {msg}", file=sys.stderr)
+    sys.exit(f"error: {len(bad)} lint error(s), or warning(s) in strict directories ({', '.join(strict_prefixes)})")
+PY
+}
+
 run_venom_lint_ro() {
   slot="$1"
   shift
-  err_tmp=$(mktemp "$ROOT/target/lint-ro-err-XXXXXX")
   if [ -n "${VENOM_DB:-}" ]; then
     mkdir -p "$VENOM_DB"
-    if (cd "$ROOT" && "$VENOM_BIN" lint --read-only-store --db "$VENOM_DB" "$@" 2>"$err_tmp"); then
-      cat "$err_tmp" >&2
-      rm -f "$err_tmp"
-      return 0
-    fi
-    rc=$?
-    if [ "$rc" -eq 2 ] || grep -q -- '--read-only-store' "$err_tmp"; then
-      rm -f "$err_tmp"
-      (cd "$ROOT" && "$VENOM_BIN" lint --db "$VENOM_DB" "$@")
-      return $?
-    fi
-    cat "$err_tmp" >&2
-    rm -f "$err_tmp"
-    return "$rc"
+    set -- --db "$VENOM_DB" "$@"
   else
-    if (cd "$ROOT" && "$VENOM_BIN" lint --read-only-store --slot "$slot" "$@" 2>"$err_tmp"); then
-      cat "$err_tmp" >&2
-      rm -f "$err_tmp"
-      return 0
-    fi
-    rc=$?
-    if [ "$rc" -eq 2 ] || grep -q -- '--read-only-store' "$err_tmp"; then
-      rm -f "$err_tmp"
-      (cd "$ROOT" && "$VENOM_BIN" lint --slot "$slot" "$@")
-      return $?
-    fi
-    cat "$err_tmp" >&2
-    rm -f "$err_tmp"
-    return "$rc"
+    set -- --slot "$slot" "$@"
   fi
+  # A store that is missing or older than the files is refused, on stderr or in the JSON of stdout.
+  # The second call may write, and brings it up to date.
+  said=$(mktemp "$ROOT/target/lint-ro-XXXXXX")
+  rc=0
+  (cd "$ROOT" && "$VENOM_BIN" lint --read-only-store "$@" >"$said" 2>"$said.err") || rc=$?
+  if [ "$rc" -eq 2 ] || { [ "$rc" -ne 0 ] && grep -q -- '--read-only-store' "$said" "$said.err"; }; then
+    rm -f "$said" "$said.err"
+    (cd "$ROOT" && "$VENOM_BIN" lint "$@")
+    return $?
+  fi
+  cat "$said"
+  cat "$said.err" >&2
+  rm -f "$said" "$said.err"
+  return "$rc"
 }
 
 require_venom() {
@@ -275,7 +292,14 @@ run_changed() {
         [ -n "$item" ] || continue
         set -- "$@" "$item"
       done < "$lint_tmp"
-      run_venom_lint_ro test "$@"
+      # As in --fast: it exits 1 for a warning, and 2 or more when it could not look.
+      lint_rc=0
+      run_venom_lint_ro test --format=json "$@" > "$changed_dir/lint.json" || lint_rc=$?
+      if [ "$lint_rc" -gt 1 ]; then
+        echo "error: venom lint failed with exit code $lint_rc" >&2
+        exit "$lint_rc"
+      fi
+      strict_lint "$changed_dir/lint.json" show
     fi
 
     echo "==> [changed] static perf & structural guards"
@@ -361,28 +385,7 @@ run_fast() {
     echo "error: venom lint failed with exit code $lint_rc" >&2
     exit "$lint_rc"
   fi
-  # Enforce strict zero errors/warnings on targets/, pe-verify, pe-examples, and pe-kits from the
-  # single JSON report (exact parity with a dedicated lint pass over those 4 directories).
-  python3 -B - "$lint_json" <<'PY'
-import json, sys
-from pathlib import Path
-
-data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-strict_prefixes = ("targets/", "packages/pe-verify/", "packages/pe-examples/", "packages/pe-kits/")
-bad = []
-for f in data.get("findings", []):
-    sev = f.get("severity", "")
-    if sev not in ("error", "warning"):
-        continue
-    span = f.get("span") or {}
-    fp = str(span.get("file", "")).replace("\\", "/")
-    if fp.startswith(strict_prefixes):
-        bad.append((fp, span.get("line", 0), sev, f.get("rule", ""), f.get("message", "")))
-if bad:
-    for fp, line, sev, rule, msg in bad:
-        print(f"{fp}:{line}: {sev} [{rule}]: {msg}", file=sys.stderr)
-    sys.exit(f"error: {len(bad)} lint error(s)/warning(s) in strict directories ({', '.join(strict_prefixes)})")
-PY
+  strict_lint "$lint_json"
   python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --lint-json "$lint_json"
   rm -f "$lint_json"
   trap - EXIT INT TERM
