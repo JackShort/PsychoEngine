@@ -40,7 +40,7 @@ async function loadScene(q){
   if(active?.key===key && !active.page.isClosed())return {warm,loaded:false}
   const manifest=fs.readFileSync(path.join(q.dir,'manifest.json'))
   if(hash(manifest)!==seal)throw Error('Manifest changed during preview')
-  const {files}=JSON.parse(manifest)
+  const {files,gameWasm}=JSON.parse(manifest)
   const ordersName = 'orders.venom'
   const candidate=new Map()
   if(q.candidate){
@@ -73,7 +73,7 @@ async function loadScene(q){
         return JSON.stringify(copy)
       }
       if(stable(next)!==stable(world))return false
-      const updated=new g.constructor(text,Uint8Array.from(atob(code),c=>c.charCodeAt(0)))
+      const updated=openGame(text,Uint8Array.from(atob(code),c=>c.charCodeAt(0)))
       const initial=updated.save()
       g.free()
       window.g=updated
@@ -127,7 +127,8 @@ async function loadScene(q){
     await page.evaluate(installLevels,!!q.compact)
     await page.evaluate('window.lensOf='+lensOf)
     const app='app-'+build
-    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true,options:{tier:levelOf(q)}})
+    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true,options:{tier:levelOf(q)},
+      gameWasm,navigation:files['navigation.tiles']&&'navigation.tiles'})
     await page.evaluate(async app=>{
       if(world.game.play?.levels?.cells?.stream)window.finishCells=(await import('./'+app+'/levels.mjs')).finishCellFrame
       await fillPages()
@@ -347,7 +348,7 @@ async function resetSeries({seed,seat=0,commands=[],state,code}){
     const scene=structuredClone(world)
     if(!scene.game.play)throw Error("Changing initial state requires a scripted game")
     scene.game.play.state=state
-    const next=new g.constructor(JSON.stringify(scene),Uint8Array.from(atob(code),c=>c.charCodeAt(0)))
+    const next=openGame(JSON.stringify(scene),Uint8Array.from(atob(code),c=>c.charCodeAt(0)))
     window.baseGame=g
     window.g=next
   }

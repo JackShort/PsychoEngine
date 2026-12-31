@@ -265,7 +265,7 @@ export async function initFixture(page,config){
   await page.evaluate(installTiles)
   await page.evaluate(installInterface)
   // A fixture page has only the renderer's files, so it gets the function's text.
-  return page.evaluate(async({batchSource,compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false,wholeTextures=false,orders='orders.venom'})=>{
+  return page.evaluate(async({batchSource,compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false,wholeTextures=false,orders='orders.venom',gameWasm,navigation})=>{
     const canvas=document.querySelector('canvas')
     const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
     if(!adapter)throw Error('No WebGPU adapter')
@@ -296,12 +296,20 @@ export async function initFixture(page,config){
       .map(name=>fetchItem(prefix+'scenery/'+name+'.mesh'))).then(async files=>new Uint8Array(await new Blob(files).arrayBuffer()))
     const start=performance.now()
     const list=fetchItem('scenery.json',true)
-    const [{default:init,Game,Renderer,prepare_background,prepare_virtual_page},world,code,meta,base]=await Promise.all([
+    const [{default:init,Game,Renderer,instantiateGameWasm,prepare_background,prepare_virtual_page},world,code,meta,base,guest,walk]=await Promise.all([
        import('./'+client+'/player.js'),fetchItem('world.json',true),fetchItem(orders),
-       list,list.then(text=>fetchFoundation('',JSON.parse(text).pages))
+       list,list.then(text=>fetchFoundation('',JSON.parse(text).pages)),
+       // The compiled game script and the ground to walk on, which an export has as files of their own.
+       gameWasm&&fetchItem(gameWasm),navigation&&fetchItem(navigation)
     ])
     const wasm=await init()
-    const g=new Game(world,code)
+    const program=guest&&await instantiateGameWasm(guest)
+    const openGame=(world,code)=>{
+      const game=walk?Game.with_navigation(world,code,walk):new Game(world,code)
+      if(program)game.attachGameWasm(program)
+      return game
+    }
+    const g=openGame(world,code)
     const t1=performance.now()
     // `options` is the optional trailing JSON of Renderer.connect, such as {textures:'astc'}.
     // A capture waits for its textures, so it keeps them whole like a film. A
@@ -464,7 +472,7 @@ export async function initFixture(page,config){
         return intervals
     }
     const {serveTiles,settleTiles}=tileStream(r,prepare_virtual_page,fetchItem)
-    Object.assign(window,{r,g,wasm,fetchItem,fetchFoundation,draw,drawStill,along,follow,restBefore,leavePast,pastRun,load,loadBackground,serveTiles,settleTiles,showPages,fillPages,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
+    Object.assign(window,{r,g,openGame,wasm,fetchItem,fetchFoundation,draw,drawStill,along,follow,restBefore,leavePast,pastRun,load,loadBackground,serveTiles,settleTiles,showPages,fillPages,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },{...config,batchSource:pipelineBatch.toString()})
 }
