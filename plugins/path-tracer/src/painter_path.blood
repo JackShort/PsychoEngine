@@ -629,7 +629,9 @@ pub fn PainterPath.step(mut pp: PainterPath, mut t: pe_render.Painter, mut k: pe
                     size: pe_render.u32x4(width, height, 0u32, 0u32)
                     scale: pe_render.f32x4(1.0f32 / job.samples.to_f32(), job.samples.to_f32(), 0.0f32, 0.0f32)
                 }
-                k.dev.queue_write_buffer(job.show_buf, 0u32, std.pod.to_bytes<PathShowUniformGpu>(show_u).view_of()) catch { _ => {} }
+                k.dev.queue_write_buffer(job.show_buf, 0u32, std.pod.to_bytes<PathShowUniformGpu>(show_u).view_of()) catch {
+                    err => { pp.job = .Some(move job); return .Err("path noise upload: ${err}") }
+                }
                 encode_path_noise(mut e, kernels.noise, job.noise_group, width, height)
                 e.request_readback(PATH_NOISE_READBACK, job.noise_buf, 0u32, job.noise_buf.size.to_u32())
                 pp.last_readback = .Some((PATH_NOISE_READBACK, job.noise_buf.size))
@@ -655,13 +657,17 @@ pub fn PainterPath.step(mut pp: PainterPath, mut t: pe_render.Painter, mut k: pe
                     let spp = std.num.max(job.samples, 1u32)
                     let svgf_cfg = PathSvgfConfig.default()
                     let u_temp = gpu_pt_make_svgf_uniform(width, height, aov_base, t_flags, spp, 1u32, fidx, svgf_cfg)
-                    k.dev.queue_write_buffer(st.u_temporal, 0u32, std.pod.to_bytes<PathSvgfUniformGpu>(u_temp).view_of()) catch { _ => {} }
+                    k.dev.queue_write_buffer(st.u_temporal, 0u32, std.pod.to_bytes<PathSvgfUniformGpu>(u_temp).view_of()) catch {
+                        err => { pp.svgf = .Some(move st); pp.job = .Some(move job); return .Err("path filter upload: ${err}") }
+                    }
                     let steps: [u32; 4] = [1u32, 2u32, 4u32, 8u32]
                     let labels: [str; 4] = ["svgf_atrous_1", "svgf_atrous_2", "svgf_atrous_4", "svgf_atrous_8"]
                     for pi in 0u64..4u64 {
                         let pflags: u32 = if pi == 3u64 { SVGF_FLAG_FINAL | SVGF_FLAG_REMODULATE } else { 0u32 }
                         let ua = gpu_pt_make_svgf_uniform(width, height, aov_base, pflags, spp, steps[pi], fidx, svgf_cfg)
-                        k.dev.queue_write_buffer(st.u_atrous[pi], 0u32, std.pod.to_bytes<PathSvgfUniformGpu>(ua).view_of()) catch { _ => {} }
+                        k.dev.queue_write_buffer(st.u_atrous[pi], 0u32, std.pod.to_bytes<PathSvgfUniformGpu>(ua).view_of()) catch {
+                            err => { pp.svgf = .Some(move st); pp.job = .Some(move job); return .Err("path filter upload: ${err}") }
+                        }
                     }
                     let ws = write_slot.to_u64()
                     encode_path_svgf_pass(mut e, "svgf_temporal_accumulate", kernels.svgf_temporal, st.temporal_bg[ws], width, height)
@@ -683,7 +689,9 @@ pub fn PainterPath.step(mut pp: PainterPath, mut t: pe_render.Painter, mut k: pe
                         size: pe_render.u32x4(width, height, 0u32, height)
                         count: pe_render.f32x4(1.0f32 / pe_math.f32_max(job.samples.to_f32(), 1.0f32), job.samples.to_f32(), job.samples.to_f32(), 0.0f32)
                     }
-                    k.dev.queue_write_buffer(cl.uniform, 0u32, std.pod.to_bytes<PathCleanUniformGpu>(clean_u).view_of()) catch { _ => {} }
+                    k.dev.queue_write_buffer(cl.uniform, 0u32, std.pod.to_bytes<PathCleanUniformGpu>(clean_u).view_of()) catch {
+                        err => { job.clean = .Some(move cl); pp.job = .Some(move job); return .Err("path clean upload: ${err}") }
+                    }
                     encode_path_clean_band(mut e, kernels.clean_ready, cl.groups[0u64], width, height)
                     encode_path_clean_band(mut e, kernels.clean_picture, cl.groups[1u64], width, height)
                     cl.finished = true

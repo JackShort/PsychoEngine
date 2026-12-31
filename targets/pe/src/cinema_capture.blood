@@ -191,9 +191,17 @@ priv fn cinema_grade_is_non_default(g: std.json.Value) -> bool {
     false
 }
 
+/// Writes a file that the player reads for the next frame. With the old file it would film the wrong scene.
+priv fn write_staged(path: str, text: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => return .Err(engine.EngineFault.new("io_error", "The film could not stage '${path}': ${kind.message()}"))
+    }
+    .Ok(())
+}
+
 /// The staged project carries authored optics, grade, weather and level.
 /// Per-shutter film lamps and actors go to the renderer at linear precision.
-priv fn cinema_stage_frame_overrides(
+fn cinema_stage_frame_overrides(
     stage_dir: str,
     base_scene_id: str,
     base_game_json: str,
@@ -233,9 +241,9 @@ priv fn cinema_stage_frame_overrides(
 
     if !need_level && !need_grade && !need_optics && !need_planes && !need_weather && !need_actors {
         if staged_dirty {
-            let _ = try std.sys.Fs.write("${stage_dir}/game.json", std.bytes.of_str(base_game_json))
+            write_staged("${stage_dir}/game.json", base_game_json)?
             if base_scenes.get_view(staged_scene_id) is .Some(orig_scene) {
-                let _ = try std.sys.Fs.write("${stage_dir}/scenes/${staged_scene_id}.scene.json", std.bytes.of_str(orig_scene.to_owned()))
+                write_staged("${stage_dir}/scenes/${staged_scene_id}.scene.json", orig_scene.to_owned())?
             }
             staged_dirty = false
             staged_scene_id = base_scene_id.clone()
@@ -246,7 +254,7 @@ priv fn cinema_stage_frame_overrides(
     // Restore any previously dirtied scene file if switching levels or dropping scene overrides
     if staged_dirty && (staged_scene_id != target_scene || (!need_grade && !need_optics && !need_planes && !need_actors)) {
         if base_scenes.get_view(staged_scene_id) is .Some(orig_scene) {
-            let _ = try std.sys.Fs.write("${stage_dir}/scenes/${staged_scene_id}.scene.json", std.bytes.of_str(orig_scene.to_owned()))
+            write_staged("${stage_dir}/scenes/${staged_scene_id}.scene.json", orig_scene.to_owned())?
         }
     }
 
@@ -273,10 +281,10 @@ priv fn cinema_stage_frame_overrides(
                 }
                 pe_cinema.jset(mut g2, "environment", move e2)
             }
-            let _ = try std.sys.Fs.write("${stage_dir}/game.json", std.bytes.of_str(std.json.encode<std.json.Value>(g2)))
+            write_staged("${stage_dir}/game.json", std.json.encode<std.json.Value>(g2))?
         }
     } else if staged_dirty {
-        let _ = try std.sys.Fs.write("${stage_dir}/game.json", std.bytes.of_str(base_game_json))
+        write_staged("${stage_dir}/game.json", base_game_json)?
     }
 
     // Patch `scenes/<target_scene>.scene.json` if camera optics, grade, planes or recorded actors changed
@@ -347,7 +355,7 @@ priv fn cinema_stage_frame_overrides(
             }
             let s2 = move sv
             pe_cinema.jset(mut s2, "entities", pe_cinema.jlist(move ents_out))
-            let _ = try std.sys.Fs.write(scene_path, std.bytes.of_str(std.json.encode<std.json.Value>(s2)))
+            write_staged(scene_path, std.json.encode<std.json.Value>(s2))?
         }
     }
     staged_dirty = true

@@ -31,3 +31,22 @@ test "cinema worker failures quote the final cause, hide host folders and close 
         }
     }
 }
+
+test "a film stops when a frame cannot be staged, and does not film the frame before" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let root = test_folder.fresh("cinema-stage")
+        let game = "{\"scene\":\"main\"}"
+        let scenes = pe_codec.SortedMap.new<str>()
+        let _ = scenes.insert("main", "{\"id\":\"main\",\"entities\":[]}")
+        let dirty = false
+        let staged = "main"
+        let .Ok(rain) = engine.parse_json_obj("{\"rain\":0.5}") else { assert false; return }
+        assert cinema_stage_frame_overrides(root, "main", game, 0.0, 1.0, false, rain, mut scenes, mut dirty, mut staged) is .Ok(_)
+        assert dirty && (std.sys.Fs.read_text("${root}/game.json") catch { _ => "" }).contains("\"rain\":0.5")
+
+        match cinema_stage_frame_overrides("${root}/gone", "main", game, 0.0, 1.0, false, rain, mut scenes, mut dirty, mut staged) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "io_error" && f.message.contains("${root}/gone/scenes/main.scene.json")
+        }
+    }
+}
