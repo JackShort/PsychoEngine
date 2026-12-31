@@ -22,6 +22,16 @@ pub struct ExportPlay {
     pub start: Option<str> = .None
     /// Where pictures of the menu and of the running game go. Nothing for none.
     pub pictures: Option<str> = .None
+    /// The sealed player imports this exact recording through its ordinary save reader.
+    pub recording: Option<str> = .None
+    pub fixed_step: bool = false
+    /// First fixed picture, inclusive. The complete recording is still verified.
+    pub from_tick: Option<u64> = .None
+    pub width: u64 = 1280u64
+    pub height: u64 = 720u64
+    pub profile: Option<str> = .None
+    /// Optional full report, including each timing row and its column names.
+    pub report: Option<str> = .None
     /// Live WGSL shader overrides applied in the browser without rebuilding the export.
     pub shaders: Vec<ShaderOverride> = []
     /// Timestamps in seconds after gameplay starts at which to save `at-<sec>s.png` captures.
@@ -81,6 +91,13 @@ pub fn ExportPlay.parse_args(args: [str]) -> Result<ExportPlay, EngineFault> {
     let seconds: u64 = 5u64
     let start: Option<str> = .None
     let pictures: Option<str> = .None
+    let recording: Option<str> = .None
+    let fixed_step = false
+    let from_tick: Option<u64> = .None
+    let width = 1280u64
+    let height = 720u64
+    let profile: Option<str> = .None
+    let report: Option<str> = .None
     let shaders: Vec<ShaderOverride> = []
     let capture_at: Vec<f64> = []
 
@@ -120,6 +137,39 @@ pub fn ExportPlay.parse_args(args: [str]) -> Result<ExportPlay, EngineFault> {
             if text.trim().is_empty() { return .Err(EngineFault.new("invalid_request", "expected a directory path for --pictures")) }
             pictures = .Some(text)
             i = next_i
+        } else if flag == "--recording" || flag == "--report" {
+            let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
+            if text.trim().is_empty() { return .Err(EngineFault.new("invalid_request", "expected a file for ${flag}")) }
+            if flag == "--recording" { recording = .Some(text) } else { report = .Some(text) }
+            i = next_i
+        } else if flag == "--width" || flag == "--height" {
+            let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
+            let size = std.num.parse_u64(text) catch { _ => return .Err(EngineFault.new("invalid_request", "expected pixels for ${flag}")) }
+            if size < 64u64 || size > 16384u64 {
+                return .Err(EngineFault.new("invalid_request", "capture dimension must be 64 to 16384 pixels"))
+            }
+            if flag == "--width" { width = size } else { height = size }
+            i = next_i
+        } else if flag == "--profile" {
+            let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
+            if pe_render.QualityTier.parse(text) is .None {
+                return .Err(EngineFault.new("invalid_request", "choose a rendering tier for --profile"))
+            }
+            profile = .Some(text)
+            i = next_i
+        } else if flag == "--from-tick" {
+            let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
+            let tick = std.num.parse_u64(text) catch {
+                _ => return .Err(EngineFault.new("invalid_request", "expected a positive tick for --from-tick"))
+            }
+            if tick == 0u64 || tick > 4294967295u64 {
+                return .Err(EngineFault.new("invalid_request", "--from-tick must be in 1..4294967295"))
+            }
+            from_tick = .Some(tick)
+            i = next_i
+        } else if arg == "--fixed-step" {
+            fixed_step = true
+            i += 1u64
         } else if flag == "--shader" {
             let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
             shaders.push(ShaderOverride.parse(text)?)
@@ -140,7 +190,17 @@ pub fn ExportPlay.parse_args(args: [str]) -> Result<ExportPlay, EngineFault> {
     if shaders.len() > MAX_SHADER_OVERRIDE_COUNT {
         return .Err(EngineFault.new("invalid_request", "at most ${MAX_SHADER_OVERRIDE_COUNT} --shader overrides are supported"))
     }
-    .Ok(ExportPlay { folder, seconds, start, pictures, shaders: move shaders, capture_at: move normalized_at })
+    if recording is .Some(_) && start is .Some(_) {
+        return .Err(EngineFault.new("invalid_request", "choose either --recording or --start"))
+    }
+    if fixed_step && recording is .None {
+        return .Err(EngineFault.new("invalid_request", "--fixed-step requires --recording"))
+    }
+    if from_tick is .Some(_) && !fixed_step {
+        return .Err(EngineFault.new("invalid_request", "--from-tick requires --recording and --fixed-step"))
+    }
+    .Ok(ExportPlay { folder, seconds, start, pictures, recording, fixed_step, from_tick, width, height, profile, report,
+        shaders: move shaders, capture_at: move normalized_at })
 }
 
 priv fn parse_at_list(raw: str, mut out: Vec<f64>) -> Result<(), EngineFault> {
@@ -482,7 +542,23 @@ pub fn ExportPlay.build_harness_input(
     jb.push_str(build)
     jb.push_raw(",\"seconds\":")
     jb.push_u64(play.seconds)
-    jb.push_raw(",\"width\":1280,\"height\":720")
+    jb.push_raw(",\"width\":"); jb.push_u64(play.width)
+    jb.push_raw(",\"height\":"); jb.push_u64(play.height)
+    if play.profile is .Some(tier) {
+        jb.push_raw(",\"profile\":"); jb.push_str(tier)
+    }
+    if play.recording is .Some(path) {
+        let record = std.sys.Fs.read_text(path) catch {
+            _ => return .Err(EngineFault.new("invalid_request", "cannot read recording '${path}'"))
+        }
+        // Keep the source bytes intact. The game checks its simulation, digest
+        // and integrity in the same path as a recording opened by hand.
+        jb.push_raw(",\"recordingText\":"); jb.push_str(record)
+        jb.push_raw(",\"fixedStep\":"); jb.push_bool(play.fixed_step)
+        if play.from_tick is .Some(tick) {
+            jb.push_raw(",\"fromTick\":"); jb.push_u64(tick)
+        }
+    }
     if play.start is .Some(id) {
         jb.push_raw(",\"start\":")
         jb.push_str(check_id(id)?)
@@ -532,7 +608,7 @@ pub fn format_export_play_output(
     for key in [
         "build", "verdict", "reason", "failed", "errors", "external",
         "firstPlayableMs", "ticks", "framesPerSecond", "browser", "adapter",
-        "gpuPassTimings", "gpuPasses", "shaderOverrides", "unmatchedShaders",
+        "gpuPassTimings", "gpuPasses", "shaderOverrides", "unmatchedShaders", "replay",
     ] {
         if report.get_view(key) is .Some(v) {
             jb.push_raw(",\"${key}\":${std.json.encode<std.json.Value>(v.to_owned())}")
@@ -564,6 +640,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let work = work_folder(.None, "play")
     defer { let _ = try std.sys.Fs.remove_tree(work) }
     let report = run_browser_harness(home, folder, "", work, input)?
+    if play.report is .Some(path) {
+        let bytes = std.sys.Fs.read("${work}/report.json") catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot read browser report"))
+        }
+        std.sys.Fs.write(path, bytes) catch { _ => return .Err(EngineFault.new("io_error", "cannot write report to '${path}'")) }
+    }
     format_export_play_output(folder, report, work, play.pictures)
 }
 

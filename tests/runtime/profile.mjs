@@ -247,14 +247,18 @@ export function buildGameplayTimeline(schedule,captureAt,duration){
 
 // `show(label)` takes a picture of the menu and of the running game. A picture holds the page up, so a measurement has none.
 // With `own` the page keeps the quality that it chooses for a visitor.
-export async function profileRelease({page,report,url,manifest,args,transfer,show,own}){
+export async function profileRelease({page,report,url,manifest,args,transfer,show,own,moved}){
   const compact=report.profile==='compact', warm=!!args.warm
   const duration=Math.max(3,args.seconds??15)
   const link=compact?{mbps:10,rtt:80}:{mbps:20,rtt:50}
   const portable=!!manifest.files['interface.pui']
   const workload=manifest.presentation?.workload||{}
+  const replay=typeof args.recordingText==='string'
+  const recorded=replay?JSON.parse(args.recordingText):null
+  if(replay&&(!portable||!Number.isSafeInteger(recorded?.ticks)||recorded.ticks<1))
+    throw Error('Replay requires a portable interface and a nonempty recording')
   const startNode=args.start??workload.start??(portable?'begin':'observe')
-  const schedule=args.actions??workload.actions??[]
+  const schedule=replay?[]:args.actions??workload.actions??[]
   let prior=0
   if(!Array.isArray(schedule)||schedule.length>128)throw Error('A profile takes up to 128 input actions')
   const valid=s=>typeof s==='string'&&s.length>0&&s.length<128
@@ -267,24 +271,43 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
   const captureAt=args.captureAt??[]
   const timeline=buildGameplayTimeline(schedule,captureAt,duration)
   report.profileHarness=createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex')
-  const scale=args.scale??'auto'
+  const fixed=replay&&!!args.fixedStep
+  const fromTick=args.fromTick??1
+  if(args.fromTick!==undefined&&(!fixed||!Number.isSafeInteger(fromTick)||fromTick<1||fromTick>recorded.ticks))
+    throw Error('--from-tick requires a tick within the fixed recording')
+  const skipped=fromTick-1
+  const scale=fixed?1:args.scale??'auto'
   const frameLimit=args.frameLimit??'auto'
   if(frameLimit!=='auto'&&(!portable||![30,40,60,90,120].includes(frameLimit)))throw Error('Fixed frameLimit requires a supported cap and portable UI')
   report.settings={warm,duration,link,scale,frameLimit,route:args.actions?'custom':workload.name||'play',
     project:manifest.project,startNode,schedule,motion:true,portable,protocol:3,
     ...(captureAt.length&&{captureAt})}
-  await page.addInitScript(({profile,scale,frameLimit,own})=>{
+  if(replay){
+    report.replay={ticks:recorded.ticks,simulation:recorded.simulation,digest:recorded.digest,
+      sha256:createHash('sha256').update(args.recordingText).digest('hex'),fixedStep:!!args.fixedStep,complete:false}
+    Object.assign(report.settings,{route:'recording',startNode:null,replay:report.replay.sha256,fixedStep:!!args.fixedStep})
+  }
+  if(own&&args.profile&&!portable)throw Error('An explicit quality profile requires a portable interface')
+  await page.addInitScript(({profile,scale,frameLimit,own,fixed,explicit})=>{
      if(!own){
         if(frameLimit!=='auto')localStorage.setItem('game.renderer.cadence',String(frameLimit))
         localStorage.setItem('game.renderer.profile',profile)
         localStorage.setItem('game.renderer.resolution',String(scale))
         localStorage.setItem('banner-preferences',JSON.stringify({profile,scale,sound:true,volume:0}))
      }
+     if(own&&explicit)localStorage.setItem('game.renderer.profile',explicit)
+     // Isolated browser context. Keep every fixed-step picture at viewport
+     // resolution, including the first. Auto may change the workload midway.
+     if(fixed){
+       localStorage.setItem('game.renderer.resolution','1')
+       localStorage.setItem('game.renderer.outputResolution','native')
+     }
      const hist=window.sampled={frames:[],cpu:[],gpu:[],buffers:[],adjustments:[],capture:{},skips:[]}
      const split=(items,N,out)=>{for(let i=0;i<items.length;i+=N)out.push(Array.from(items.subarray(i,i+N)))}
      new PerformanceObserver(list=>{
          for(const {name,detail,startTime} of list.getEntries()){
             if(name==='game-load')hist.load=detail
+            if(name==='game-replay-audit')hist.audit=detail
             if(name==='first-playable')hist.ready=startTime
             if(name==='game-resolution')hist.adjustments.push(detail)
             if(name==='game-frames')hist.frames.push(...detail)
@@ -296,7 +319,7 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
             }
          }
      }).observe({type:'mark',buffered:true})
-  },{profile:report.profile,scale,frameLimit,own})
+  },{profile:report.profile,scale,frameLimit,own,fixed,explicit:args.profile})
   let cold
   const load=async()=>{
     const bytes=transfer.bytes
@@ -334,9 +357,50 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
   }
   await show?.('menu')
   const beginInput=await timed(page)
-  await click(startNode)
-  await page.waitForFunction(()=>['game','playing','failure'].includes(document.body.dataset.phase),null,{timeout:6000})
+  if(replay){
+    await page.evaluate(async({text,fixedStep,fromTick})=>{
+      const player=await import(document.querySelector('script[type=module]').src)
+      if(!player.openRecording)throw Error('Export this player again to enable recording playback')
+      await player.openRecording(new File([text],'replay.json',{type:'application/json'}),{replay:true,fixedStep,fromTick})
+      if(fromTick>1&&player.inspect().opening?.fromTick!==fromTick)
+        throw Error('Export this player again to enable fixed replay windows')
+    },{text:args.recordingText,fixedStep:!!args.fixedStep,fromTick})
+    // A long verification and seek may take longer than a short capture.
+    // Renew the watchdog only when the engine actually completes more ticks.
+    let completed=0
+    for(;;){
+      const update=await page.waitForFunction(async prior=>{
+        if(['replay','paused','result','failure'].includes(document.body.dataset.phase))return true
+        const player=await import(document.querySelector('script[type=module]').src)
+        const {persistence,opening}=player.inspect()
+        if(persistence?.error)throw Error(persistence.error)
+        return opening?.completed>prior&&opening.completed
+      },completed,{timeout:150000,polling:100})
+      const value=await update.jsonValue()
+      await update.dispose()
+      if(value===true)break
+      completed=value
+      moved?.('replay')
+    }
+  }else{
+    await click(startNode)
+    await page.waitForFunction(()=>['game','playing','failure'].includes(document.body.dataset.phase),null,{timeout:6000})
+  }
   if(await page.evaluate(()=>document.body.dataset.phase==='failure'))throw Error('Failed to start game')
+  if(skipped){
+    const ready=await page.evaluate(()=>{
+      // Chromium omits the user timing detail from PerformanceMark.toJSON().
+      const mark=performance.getEntriesByName('game-replay-ready','mark').at(-1)
+      return mark&&{startTime:mark.startTime,detail:mark.detail}
+    })
+    if(ready?.detail?.tick!==skipped||ready.detail.until!==recorded.ticks||!Number.isFinite(ready.detail.seekMs))
+      throw Error('Player did not open at the requested replay boundary')
+    Object.assign(report.replay,{fromTick,skippedTicks:skipped,expectedFrames:recorded.ticks-skipped,
+      importMs:ready.startTime-beginInput,seekMs:ready.detail.seekMs})
+    report.settings.fromTick=fromTick
+    report.replayState={before:{tick:skipped,ui:ready.detail.ui}}
+    moved?.('play')
+  }
   const accepted=await timed(page)
   const start=performance.now()
   const size=duration*1000
@@ -359,42 +423,93 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
         await show(ev.label,0,{atSeconds:ev.sec,elapsedMs:performance.now()-start})
      }
   }
-  await at(1)
+  if(replay){
+    // --seconds is the wall-clock limit. A short replay can end well before it.
+    await page.waitForFunction(()=>['paused','result','failure'].includes(document.body.dataset.phase),
+      null,{timeout:Math.max(1,start+size-performance.now())}).catch(e=>{if(e.name!=='TimeoutError')throw e})
+    const state=await inspect()
+    if(skipped)report.replayState.after={tick:state.tick,ui:state.hud?.ui}
+    Object.assign(report.replay,{reached:state.tick,phase:state.phase,display:state.display,
+      internal:state.metrics.graphics?.internal,recoveries:state.metrics.recoveries,
+      complete:state.tick===recorded.ticks&&['paused','result'].includes(state.phase)})
+  }else await at(1)
   const end=await timed(page)
   // Receive trailing samples after the window closes. Exclude their later frames.
   // Timestamp-query batches are asynchronous. Wait for a complete later batch
   // or a terminal state, limiting how long slower adapters hold the request.
-  await page.waitForFunction(({end,compact})=>{
+  const drained=await page.waitForFunction(({end,compact,finishTick,fixed})=>{
      const hist=window.sampled,last=hist.frames.at(-1)
+     if(finishTick){
+       const final=hist.frames.findLast(r=>r[2]===finishTick&&r[15]>0)
+       // Reports arrive in batches. Timestamp queries can be sparse and
+       // resolve out of order. Wait for the final CPU report and GPU fence.
+       if(!final||fixed&&hist.audit?.tick!==finishTick)return false
+       const tail=hist.buffers.at(-1)
+       return tail?.frame>=final[0]&&(tail.device?.timestampsAvailable===false||
+         hist.gpu.some(r=>r[0]>=final[0]))
+     }
      return last?.[1]>=end+(compact?2150:1110)||['result','failure','paused'].includes(document.body.dataset.phase)
-  },{end,compact},{timeout:5500}).catch(()=>{})
+  },{end,compact,fixed,finishTick:report.replay?.complete?recorded.ticks:0},
+    {timeout:replay?30000:5500}).then(()=>true,e=>{if(e.name!=='TimeoutError')throw e;return false})
   const raw=await page.evaluate(()=>window.sampled)
-  await show?.('playing')
+  await show?.(replay&&report.replay.complete?report.replay.phase:'playing')
   if(!raw.frames.length||!raw.load)throw Error('No timing marks recorded')
-  const frames=raw.frames.filter(r=>r[1]>accepted&&r[1]<end&&r[15]>0&&r[3]>0)
+  const frames=raw.frames.filter(r=>r[1]>(replay?beginInput:accepted)&&r[1]<end&&r[15]>0&&r[3]>0&&(!replay||r[2]>skipped))
   if(!frames.length)throw Error('No active gameplay frames')
   const gpu=raw.gpu.filter(r=>r[0]>=frames[0][0]&&r[0]<=frames.at(-1)[0])
-  const cpu=raw.cpu.filter(r=>r[0]>0&&r[0]<=frames.at(-1)[2])
+  const cpu=raw.cpu.filter(r=>r[0]>skipped&&r[0]<=frames.at(-1)[2])
   const quantiles={}
   for(const [key,data] of Object.entries({frames,gpu,cpu})){
      columns[key].forEach((name,i)=>{quantiles[name]=dist(data.map(r=>r[i]))})
   }
   quantiles.vmActive=dist(cpu.map(r=>r[2]).filter(n=>n>0))
   const {interval,simulationTick,vmActive}=quantiles
-  const peaks=raw.buffers.filter(s=>s.frame>=frames[0][0]&&s.frame<=frames.at(-1)[0]+31)
+  const peaks=raw.buffers.filter(s=>s.frame>=frames[0][0]&&s.frame<=frames.at(-1)[0]+(fixed?0:31))
   const gpuBytes=peaks.length?Math.max(...peaks.map(s=>s.bytes)):null
   const indirectBytes=peaks.length?Math.max(...peaks.map(s=>s.gi)):null
   report.coldTransfer=cold
   report.settings.encoding=cold.encoding
   const limits=compact?{p95:35,p99:50,simulation:5,vm:1.25,gpu:24,gi:5,probeBytes:20*1048576,gpuBytes:192*1048576,wasm:128*1048576,firstMs:7000,wire:6000000}:
     {p95:18,p99:25,simulation:3,vm:.75,gpu:12,gi:3,probeBytes:40*1048576,gpuBytes:384*1048576,wasm:192*1048576,firstMs:5000,wire:8000000}
+  // Use actual submission to receipt time including waits between frames.
+  // Loading a save, and waiting for the paused menu, are outside this span.
+  const last=frames.at(-1)
+  const submitted=r=>r[1]+r[22]-(r[23]??0)
+  const received=r=>submitted(r)+r[11]
+  const measured=replay?received(last)-submitted(frames[0]):end-accepted
+  if(replay){
+     if(!(measured>0))throw Error('Missing replay receipt timestamps')
+     // First submission to first reply, then reply-to-reply. Includes waits,
+     // excludes loading and paused frames. Keep raw callback intervals too.
+     const wall=frames.map((r,i)=>i?received(r)-received(frames[i-1]):r[11])
+     quantiles.receiptInterval=dist(wall)
+     const missed=frames.reduce((n,r,i)=>n+Math.max(0,r[2]-(frames[i-1]?.[2]??skipped)-1),0)
+     const mismatched=frames.filter((r,i)=>r[2]!==fromTick+i).length
+     const output=report.replay.display.outputSize
+     const matches=size=>size?.[0]===report.viewport.width&&size?.[1]===report.viewport.height
+     const full=(!output||matches(output)&&matches(report.replay.internal)&&
+        peaks.every(s=>!s.internal||matches(s.internal)))&&frames.every(r=>r[14]===1)
+     Object.assign(report.replay,{firstSample:frames[0][2],lastSample:last[2],missedTicks:missed,
+       receiptInterval:quantiles.receiptInterval,above16_67ms:wall.filter(ms=>ms>1000/60).length,
+       telemetryDrained:drained,gpuSamples:gpu.length,cpuSamples:cpu.length,
+       wasmBytes:quantiles.wasm.max,gpuBytes,
+       ...(fixed&&{mismatched,fullResolution:full,audit:raw.audit??null,digestMatch:raw.audit?.digest===recorded.digest})})
+     if(skipped){
+       Object.assign(report.replay,{sampledFrames:frames.length,measuredMs:measured})
+       report.replay.complete&&=frames.length===report.replay.expectedFrames
+     }
+     report.replay.complete&&=last[2]===recorded.ticks&&(!fixed||
+       !mismatched&&full&&report.replay.digestMatch&&raw.audit?.tick===recorded.ticks&&
+       !report.replay.recoveries?.length&&wall.every(ms=>Number.isFinite(ms)&&ms>=0))
+  }
+  const cadence=quantiles.receiptInterval??interval
   const metrics={
-     p50:interval.p50,p95:interval.p95,p99:interval.p99,frames:interval.n,over50:interval.over50,over100:interval.over100,
+     p50:cadence.p50,p95:cadence.p95,p99:cadence.p99,frames:interval.n,over50:cadence.over50,over100:cadence.over100,
      simulation:simulationTick.p95,vm:vmActive.p95,gpu:quantiles.gpu.p95,gi:quantiles.giUpdate.p95,
      gpuBytes,probeBytes:indirectBytes,wasm:quantiles.wasm.max,wire:cold.wire,
      observedBytes:first.bytes,firstMs:accepted,firstPlayableMs:first.time,inputMs:accepted-beginInput,
      minScale:quantiles.scale.min,maxScale:quantiles.scale.max,ticks:frames.at(-1)[2],
-     seconds:(end-accepted)/1000,rate:interval.n*1000/(end-accepted)
+     seconds:measured/1000,rate:interval.n*1000/measured
   }
   const checks=Object.entries(limits).map(([k,limit])=>({assert:k,observed:metrics[k],limit,pass:metrics[k]==null?null:metrics[k]<=limit}))
   const adapter=await page.evaluate(async()=>{
@@ -406,9 +521,11 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
      const observed=manifest.counts[key]
      checks.push({assert:'counts.'+key,expected,observed,pass:JSON.stringify(expected)===JSON.stringify(observed)})
   }
-  checks.push(profileCheck(raw.load.profile,report.profile,own))
+  checks.push(profileCheck(raw.load.profile,report.profile,own&&!args.profile))
   if(portable){
      const state=await inspect()
+     if(own&&args.profile&&state.display?.profile!==args.profile)
+       throw Error('Expected renderer profile '+args.profile+', got '+state.display?.profile)
      checks.push({assert:'player.errors',observed:[...state.errors,...(state.failure?[state.failure]:[])],pass:!state.errors.length&&!state.failure})
      report.resolution=state.metrics.resolution
      report.qualityRelief=state.metrics.qualityRelief??state.metrics.resolution?.relief??null
@@ -424,7 +541,7 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
   }
   if(typeof scale==='number')checks.push({assert:'scale',expected:scale,observed:[metrics.minScale,metrics.maxScale],
       pass:Math.abs(metrics.minScale-scale)<.002&&Math.abs(metrics.maxScale-scale)<.002})
-  checks.push({assert:'simulation.progress',observed:metrics.ticks,pass:metrics.ticks>duration*55})
+  checks.push({assert:'simulation.progress',observed:metrics.ticks,pass:replay?report.replay.complete:metrics.ticks>duration*55})
   const verdict=checks.some(c=>c.pass===false)?'fail':checks.some(c=>c.pass==null)?'unavailable':'pass'
   Object.assign(report,{verdict,checks,metrics,adapter,settings:{...report.settings,seed:raw.load.seed??null},
      startup:raw.load,adjustments:raw.adjustments,columns,quantiles,actions,samples:{frames,cpu,gpu},allocations:peaks,transfers:transfer.files,

@@ -809,8 +809,44 @@ class SaveOpening {
   leave(){this.replay?.free();this.replay=null}
 }
 // End of SaveOpening.
+// Keep the untouched recording and the full replay verification. A linked
+// seek rebuilds from the opening, so run that prefix on the private cursor in
+// the same cancellable slices. No live controls or renderer enter these steps.
+function beginSave(data){
+  const save=g.beginSave(data.record,data.state??new Uint8Array(),manifest.build)
+  const skip=(data.restoredView?.fromTick??1)-1
+  if(!skip)return save
+  const until=save.ticks()
+  let next,started
+  return {
+    until,
+    get prepared(){return next},
+    advance(budget){
+      if(!next){
+        if(!data.rewind||!data.restoredView.fixedStep||!Number.isSafeInteger(skip)||skip<0||skip>=until)
+          throw Error('Invalid fixed replay window')
+        if(!save.advance(budget))return false
+        next=g.navigationCopy()
+        next.finishSave(save)
+        if(next.tick()!==until)throw Error('Recording ended before the requested tick')
+        started=now()
+        if(next.seek(0)!==0)throw Error('Could not rewind the verified recording')
+        return false
+      }
+      const count=Math.min(budget,skip-next.tick())
+      const target=next.tick()+count
+      if(next.advance(count)!==target)throw Error('Replay stopped during seek')
+      if(target!==skip)return false
+      data.restoredView.seekMs=now()-started
+      return true
+    },
+    tick:()=>next?until+next.tick():save.tick(),
+    ticks:()=>until+skip,
+    free(){next?.free();save.free()}
+  }
+}
 const saveOpening=new SaveOpening({
-  begin:data=>g.beginSave(data.record,data.state??new Uint8Array(),manifest.build),
+  begin:beginSave,
   finish:openSave,
   tell:({request},tick,ticks)=>send('opening',{request,tick,ticks}),
   fail:({id,request},e)=>send('invalid',{id,request,reason:message(e)}),
@@ -825,6 +861,7 @@ async function openSave(data,replay){
     let until
     await navigate(next=>{
       mine=false
+      if(replay.prepared){until=replay.until;return}
       next.finishSave(replay)
       until=next.tick()
       if(data.rewind)next.seek(0)
@@ -834,7 +871,7 @@ async function openSave(data,replay){
         try{renderer.interface_restore(data.interface);lastUiStatic=null}
         catch(e){renderer.interface_restore(prior);lastUiStatic=null;throw e}
       }
-    })
+    },undefined,replay.prepared)
     renderer?.seekTiles?.()
     hold=!renderer?.seekTiles||renderer.tilesFound()?null:{since:now(),draws:0}
     const nextId=data.restoredView?.external?JSON.parse(data.record).inputs.reduce((n,i)=>{
@@ -1087,13 +1124,13 @@ function publishLevel(bundle,game,kept=false){
   }
   mustRefresh=true;rebuildLevel=true;levelHeld=false;frameClock.reset(true);shownTick=-1;controlKey=null
 }
-async function navigate(mutate,beforeCommit,restart){
+async function navigate(mutate,beforeCommit,restart,prepared){
   if(levels){
     // Only sealed explicit resets hold the renderer through admission.
     // A replay, live edit or scripted transition retains its separate probe.
     if(!restart||!levels.resetResident(g,restart)){
       const active=renderer
-      try { g=await levels.navigate(g,active,mutate,beforeCommit,fixedProducts?restart?.level:null) }
+      try { g=await levels.navigate(g,active,mutate,beforeCommit,fixedProducts?restart?.level:null,prepared) }
       catch(error){
         // No bundle was published. Reconnect the original owner before
         // the next queued frame can observe a partially executed stream.
@@ -1105,7 +1142,7 @@ async function navigate(mutate,beforeCommit,restart){
       }
     }
   }else if(beforeCommit){
-     const next=g.navigationCopy()
+     const next=prepared??g.navigationCopy()
      try{mutate(next);beforeCommit()}catch(e){next.free();throw e}
      g.free();g=next
   }else mutate(g)
@@ -2026,7 +2063,7 @@ async function render(data) {
   // The first submitted frame of a resident world owns the new lighting,
   // geometry and memory figures. A skipped surface must retain the cut.
   const fullReport=rebuildLevel||refreshed||data.reportDisplay||data.liveEdit?.requestShadowSnapshot
-  if(fullReport||(data.sequence&31)===0){
+  if(fullReport||(data.sequence&31)===0||data.auditReplay){
      rebuildLevel=false
      // The report reads the latest timestamp row without taking it, so it goes first.
      const snapshot=JSON.parse(!fullReport&&renderer.frameReport?renderer.frameReport():renderer.report())
@@ -2050,6 +2087,10 @@ async function render(data) {
       breakdown,worker:now()-before,memory:decoders.reduce((sum,d)=>sum+d.bytes,wasm.memory.buffer.byteLength),
       detail:settledNow,detailComplete:settledNow&&failedDetail.length===0,...(failedDetail.length&&{failedDetail}),
       complete:Math.max(1,held.size-activeLoads-activePages-complete.length),sequence:data.sequence},image?[matrix.buffer,image]:[matrix.buffer])
+  // Read the state actually played, after posting the last frame so the
+  // digest's cost is outside its receipt time.
+  if(data.auditReplay&&pictureTick===data.stopAtTick)
+    send('replayAudit',{tick:pictureTick,digest:g.digest(),camera:cameraArm?.resolved??lens,seconds,alpha})
 }
 function checkpoint(id) {
   if (!g) return

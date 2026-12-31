@@ -85,7 +85,7 @@ let outputChoice=outputOptions().output
 function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence.reset(frame)}
 let worker,game,hud,ready=false,busy=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
 let cameraArm
-let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,saveView={hasSave:false}
+let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,fixedReplay=false,saveView={hasSave:false}
 const loads=new Loading()
 let saves,states,progress,otherSaves=[],persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,lastTickTimeMs=null,cut=true,caption='',captionUntil=0
@@ -671,7 +671,7 @@ function download(name){
     setTimeout(()=>URL.revokeObjectURL(a.href),30000)
   }catch(e){persistence={...persistence,error:e.message}}
 }
-function restore(item,mode,external=false,slot=''){
+function restore(item,mode,external=false,slot='',fixedStep=false,fromTick=1){
   const load=item&&loads.begin(mode,slot,item,external)
   if(!load)return
   // A load initiated in the menu may still carry its trusted click. An
@@ -679,7 +679,8 @@ function restore(item,mode,external=false,slot=''){
   const plan=intent('lifecycle',{mode:'restore',operation:mode,captured:cursor.active,sourceBuild:item.build,build})
   if(plan.release)cursor.release()
   persistence.error=null
-  const restoredView={nextId:item.nextId,camera:plan.camera?item.camera:undefined,external}
+  const restoredView={nextId:item.nextId,camera:plan.camera?item.camera:undefined,external,fixedStep}
+  if(fromTick>1)load.fromTick=restoredView.fromTick=fromTick
   const open=state=>{
     if(loads.now!==load)return
     send('restore',{id:mode,request:load.request,record:item.record,state,rewind:plan.replay,restoredView,
@@ -694,6 +695,17 @@ function leaveSave(){
   if(!loads.leave())return
   send('leaveSave');resetInput();previous=0;cursorSync()
 }
+// The file picker and automation open the same validated external recording.
+// Fixed-step replay advances the player clock only. Frame timing stays real.
+// fromTick names the first fixed picture. Open at its predecessor.
+export async function openRecording(file,{replay=false,fixedStep=false,fromTick=1}={}){
+  const filePlan=savePlan('import',{size:file.size,replay})
+  if(filePlan.error)throw Error(filePlan.error)
+  const item=saves.importRecording(await file.text())
+  if(fromTick!==1&&(!replay||!fixedStep||!Number.isSafeInteger(fromTick)||fromTick<1||fromTick>item.tick))
+    throw Error('Choose a tick in the fixed replay')
+  restore(item,filePlan.operation,true,'',replay&&fixedStep,fromTick)
+}
 function importRecording(replay){
   const picker=document.createElement('input')
   picker.type='file';picker.accept='application/json,.json'
@@ -701,9 +713,7 @@ function importRecording(replay){
     const file=picker.files[0]
     if(!file)return
     try{
-       const filePlan=savePlan('import',{size:file.size,replay})
-       if(filePlan.error)throw Error(filePlan.error)
-       restore(saves.importRecording(await file.text()),filePlan.operation,true)
+       await openRecording(file,{replay})
     }catch(e){persistence={...persistence,error:e.message}}
   }
   picker.click()
@@ -1129,6 +1139,7 @@ function receive({data:d}){
       if(d.gpuFault)telemetry.gpuFault=d.gpuFault
       break
    }
+   case 'replayAudit':mark('game-replay-audit',d);break
    case 'snapshot':{
       d.tick??=d.hud.tick;d.camera=camera;d.nextId=nextId
       try{
@@ -1149,6 +1160,7 @@ function receive({data:d}){
       sentControls='';actionTrace.length=0;deviceTrace.length=0
       const plan=intent('lifecycle',{mode:'restored',id:d.id,restored:!!d.restoredView,camera:!!d.restoredView?.camera,
         savedId:d.restoredView?.nextId,workerId:d.nextId,priorId:nextId})
+      fixedReplay=!!d.restoredView?.fixedStep
       if(d.restoredView){
         replayUntil=d.restoredView.until
         camera=plan.view?d.restoredView.camera:baseCamera
@@ -1157,6 +1169,7 @@ function receive({data:d}){
         rules.clearMenu();resetInput()
       }
       tick=hud.tick;previous=0;cut=true
+      if(load?.fromTick)mark('game-replay-ready',{tick,until:replayUntil,seekMs:d.restoredView.seekMs,ui:hud.ui})
       change(plan.phase)
       for(const message of load?.after??[])send(...message)
       break
@@ -1227,7 +1240,7 @@ function receive({data:d}){
       sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode,...(d.views&&{views:d.views})},120)
       timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
         d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence,frame.hz,frame.displayMs,frame.busyCallbacks,frame.heldCallbacks,frame.submitted-frame.time])
-      if(timings.length===16){mark('game-frames',timings);timings=[]}
+      if(timings.length===16||frame.phase==='replay'&&phase!=='replay'){mark('game-frames',timings);timings=[]}
       // Coalesce all missed callbacks into at most one opportunity. Sample
       // fresh input and the actual submission time. The cadence gate still
       // applies, even when a worker completes just before the next refresh.
@@ -1303,7 +1316,17 @@ function step(time,eyes,after=false){
     ...(lookPreview&&{lookPreview}),
     ...(xrHands&&{xrHands}),
     ...(compiled.clusterErrorScale!==null&&{clusterErrorScale:compiled.clusterErrorScale}),
-    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
+    input:activeInput,pulse,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
+ if(phase==='replay'){
+   args.stopAtTick=replayUntil
+   if(fixedReplay&&state.elapsed>0){
+     // A level can otherwise hand a due tick to the next draw. Each fixed
+     // picture is a stop boundary, including the penultimate picture.
+     args.elapsed=1/60
+     args.stopAtTick=Math.min(replayUntil,tick+1)
+     if(args.stopAtTick===replayUntil)args.auditReplay=true
+   }
+ }
  send('frame',args);cut=false;reportDisplay=false
  return sequence
 }
@@ -1488,6 +1511,7 @@ export function inspect(){
  const pct=p=>frames[Math.floor(p*frames.length)]||0
  return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
     display:{...windowDisplay(),...graphicsDisplay(),profile,quality:qualityChoice,resolution:resolution.mode,scale:view?.scale,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'}},
+    ...(loads.now?.fromTick&&{opening:{fromTick:loads.now.fromTick,completed:loads.now.tick??0,total:loads.now.ticks}}),
     ...(startupGate&&{startup:{...startupGate.status}}),
     ...(firstView&&{firstView:{...firstView.status}}),
     persistence,progress:progress?.progress.status,metrics:{load:latestMetrics,shadowCacheMiB:shadowLimit,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},

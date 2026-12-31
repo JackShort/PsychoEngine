@@ -126,7 +126,7 @@ try{
     const {profileRelease}=await import('./profile.mjs')
     const opening=opens&&recordOpening(page,manifest)
     const show=opens?label=>label==='menu'?opening.menu():null:starts?snap:undefined
-    await profileRelease({page,report,url:server.url,manifest,args,transfer:server.transfer,show,own:starts})
+    await profileRelease({page,report,url:server.url,manifest,args,transfer:server.transfer,show,own:starts,moved})
     if(hasShaderOverrides)await collectShaderOverrides(page,report)
     if(starts)Object.assign(report,startReport(report))
     if(opens)report.opening=opening.lists()

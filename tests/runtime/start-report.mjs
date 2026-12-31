@@ -59,9 +59,9 @@ export function summarizeGpuPassTimings(gpuPasses){
   return summary
 }
 
-export function startReport({checks=[],metrics={},errors=[],external=[],gpuPasses,shaderOverrides,unmatchedShaders,seenShaderLabels}){
+export function startReport({checks=[],metrics={},errors=[],external=[],gpuPasses,shaderOverrides,unmatchedShaders,seenShaderLabels,replay}){
   const failed=checks.filter(c=>c.pass===false&&deciding.has(c.assert)).map(c=>c.assert)
-  if(!(metrics.ticks>(metrics.seconds??0)*3))failed.push('simulation.progress')
+  if(replay?!replay.complete:!(metrics.ticks>(metrics.seconds??0)*3))failed.push('simulation.progress')
   const hasOverrides=Array.isArray(shaderOverrides)&&shaderOverrides.length>0
   const unmatched=hasOverrides
     ?(Array.isArray(unmatchedShaders)?unmatchedShaders:shaderOverrides.filter(s=>!(s.matchedCount>0)).map(s=>s.name))

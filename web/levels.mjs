@@ -393,8 +393,8 @@ export class LevelStream {
   }
   // Other resets, restore and seek are two-phase. Decode and replay on a private
   // cursor, then replace the old recorder only after required data is valid.
-  async navigate(game,renderer,mutate,beforeCommit,opening=null){
-    const next=game.navigationCopy(this.index.stream?null:opening)
+  async navigate(game,renderer,mutate,beforeCommit,opening=null,prepared){
+    const next=prepared??game.navigationCopy(this.index.stream?null:opening)
     const from=JSON.parse(game.levelStatus()).id
     let staged=null,job
     try{
