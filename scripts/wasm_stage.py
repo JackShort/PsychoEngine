@@ -81,13 +81,16 @@ def wait(command, cwd, env=None):
 def run(command, cwd):
     env = _child_env(command, cwd)
     if os.name == "nt":
-        saved = {k: os.environ.get(k) for k in ("BLOOD_CPU", "BLOOD_CACHE_DIR", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL", "BLOOD_DB")}
+        keys = (
+            "BLOOD_CPU", "BLOOD_CACHE_DIR", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL",
+            "BLOOD_DB", "BLOOD_DEV_CC", "BLOOD_RELEASE_CC", "BLOOD_TEST_CC",
+        )
+        saved = {k: os.environ.get(k) for k in keys}
         try:
-            if "BLOOD_CPU" not in env:
-                os.environ.pop("BLOOD_CPU", None)
-            if "BLOOD_DB" not in env:
-                os.environ.pop("BLOOD_DB", None)
-            for k in ("BLOOD_CACHE_DIR", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL"):
+            for k in ("BLOOD_CPU", "BLOOD_DB"):
+                if k not in env:
+                    os.environ.pop(k, None)
+            for k in ("BLOOD_CACHE_DIR", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL", "BLOOD_DEV_CC", "BLOOD_RELEASE_CC", "BLOOD_TEST_CC"):
                 if k in env:
                     os.environ[k] = env[k]
             code = windows_build.run(command, cwd)
@@ -137,10 +140,17 @@ def configure_threads(root, stage, database):
     if release_env._is_within(cache_base, stage):
         cache_base = release_env.blood_cache_dir(root=stage)
     atomic_dir = release_env._ensure_private_dir(cache_base / ("atomic-" + version.hexdigest()[:16]))
+    # CRITICAL SAFEGUARD: in Venom (`compiler/emit/cc_digest.blood`), explicit
+    # `BLOOD_{DEV,RELEASE,TEST}_CC=libllvm` wins over a pinned `BLOOD_CC`. Threaded Wasm
+    # MUST route every object/bitcode compile through the `wasm_threads.py` wrapper, so force
+    # all three backend selectors to `clang` here.
     os.environ.update(
         BLOOD_CC=str(wrappers[0]), BLOOD_WASM_LD=str(wrappers[1]),
         PE_THREAD_CC=cc, PE_THREAD_LD=ld,
         BLOOD_CACHE_DIR=str(atomic_dir),
+        BLOOD_DEV_CC="clang",
+        BLOOD_RELEASE_CC="clang",
+        BLOOD_TEST_CC="clang",
     )
 
 

@@ -116,7 +116,7 @@ priv fn survey_game_scripts(scripts: GameScripts) -> Result<(Declared, Vec<Decla
 }
 
 /// Raise it when the code around the scripts changes.
-priv const GAME_WRAPPER_VERSION: u64 = 4u64
+priv const GAME_WRAPPER_VERSION: u64 = 5u64
 
 /// A hook, what it gets besides the state and the frame, and the form in which an author writes it. `all` means
 /// a list of instances.
@@ -565,7 +565,7 @@ pub fn compile_game_wasm(opts: CompileOptions, scripts: GameScripts) -> Result<C
 priv fn build_game(opts: CompileOptions, scripts: GameScripts, entry: Entry, entry_text: str, root: str, db: str, path: str, is_wasm: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if (std.sys.Fs.exists(path) ?? false) { return .None }
     if (try write_workspace(root, opts.cache_dir, scripts, entry_text, is_wasm)).is_err() { return .Some("cannot write the scripts to ${root}") }
-    let cmd = if is_wasm { game_command_wasm(opts, db, path) } else { game_command(opts, artifact_rt_prefix(path), db, path) }
+    let cmd = if is_wasm { game_command_wasm(root, opts, db, path) } else { game_command(root, opts, artifact_rt_prefix(path), db, path) }
     std.sys.in_dir(mut cmd, root)
     let out = std.sys.Process.run_status(cmd) catch { _ => return .Some("cannot start the Venom compiler") }
     if out.status is .Code { code } && code == 0 { return .None }
@@ -624,14 +624,10 @@ priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoEr
     if old != text { std.sys.Fs.write(path, std.bytes.of_str(text))? }
 }
 
-priv fn game_command(opts: CompileOptions, prefix: str, db: str, path: str) -> std.sys.Command needs { std.sys.Env } {
+priv fn game_command(build_root: str, opts: CompileOptions, prefix: str, db: str, path: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
     let (bin, store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
-    let c = if store.len() > 0u64 {
-        command_with_env(bin, [("BLOOD_STD_STORE", store)])
-    } else {
-        std.sys.command(bin)
-    }
-    for a in ["build", "entry", "--emit", "cdylib", "--release", "--fp-strict", "--fuel", "--rt-prefix", prefix.clone(), "--db", db.clone(), "-o", path.clone()] { std.sys.arg(mut c, a) }
+    let c = venom_build_command(bin, store, build_root, [])
+    for a in ["build", "entry", "--emit", "cdylib", "--opt", "2", "--lto", "off", "--fp-strict", "--fuel", "--rt-prefix", prefix.clone(), "--db", db.clone(), "-o", path.clone()] { std.sys.arg(mut c, a) }
     if !opts.target.is_empty() && opts.target != host_target_triple() {
         std.sys.arg(mut c,"--target")
         std.sys.arg(mut c,opts.target)
@@ -646,20 +642,12 @@ priv fn wasm_path_env() -> str needs { std.sys.Env } {
     "${cur}:${extra}"
 }
 
-priv fn game_command_wasm(opts: CompileOptions, db: str, path: str) -> std.sys.Command needs { std.sys.Env } {
+priv fn game_command_wasm(build_root: str, opts: CompileOptions, db: str, path: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
     let (bin, store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
     let c = if std.os.target_os() == 2u8 {
-        if store.len() > 0u64 {
-            command_with_env(bin, [("BLOOD_STD_STORE", store)])
-        } else {
-            std.sys.command(bin)
-        }
+        venom_build_command(bin, store, build_root, [])
     } else {
-        if store.len() > 0u64 {
-            command_with_env(bin, [("BLOOD_STD_STORE", store), ("PATH", wasm_path_env())])
-        } else {
-            command_with_env(bin, [("PATH", wasm_path_env())])
-        }
+        venom_build_command(bin, store, build_root, [("PATH", wasm_path_env())])
     }
     for a in [
         "build", "entry",

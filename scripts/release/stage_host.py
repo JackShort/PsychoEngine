@@ -297,6 +297,7 @@ def stage_current_host(output, *, root=ROOT, skip_tests=False, allow_dirty=False
               file=sys.stderr, flush=True)
         native_env = dict(
             env,
+            PE_RELEASE_BUILD="1",
             PE_BUILD_LTO=env.get("PE_NATIVE_LTO", "off"),
             PE_NATIVE_SYMBOLS=env.get("PE_NATIVE_SYMBOLS", "1"),
         )

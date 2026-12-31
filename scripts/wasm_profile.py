@@ -74,7 +74,7 @@ def leaf(code):
                 exact.append((i, pos, end))
             if body.startswith(b"\x00\x10"):
                 target, tail = number(body, 2)
-                if body[tail:] == marker + b"\x85\x0b":
+                if body[tail:] in (marker + b"\x85\x0b", marker + b"\x85\x0f\x0b"):
                     unfolded[i] = (target, pos, end)
         pos = end
     if pos != len(code):

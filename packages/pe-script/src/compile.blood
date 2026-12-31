@@ -165,8 +165,149 @@ priv fn command_with_env(program: str, overrides: [(str, str)]) -> std.sys.Comma
     cmd
 }
 
+/// Discovers an in-process `libLLVM` shared library when `BLOOD_LIBLLVM` is not already set
+/// (matching `scripts/release_env.py` and `scripts/with-env`), so `.venom` script builds run
+/// in-process instead of spawning `clang` children.
+priv fn discover_libllvm() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_LIBLLVM") is .Some(v) && !v.trim().is_empty() {
+        return .None
+    }
+    let os = std.os.target_os()
+    if os == 2u8 {
+        if std.sys.Env.var("BLOOD_LLVM_DLL") is .Some(v) && !v.trim().is_empty() {
+            return .Some(v)
+        }
+        let cands = Vec.new<str>()
+        if std.sys.Env.var("ProgramFiles") is .Some(pf) && !pf.trim().is_empty() {
+            cands.push("${normalize_slashes(pf)}/LLVM/bin/LLVM-C.dll")
+        }
+        cands.push("C:/Program Files/LLVM/bin/LLVM-C.dll")
+        if std.sys.Env.var("USERPROFILE") is .Some(up) && !up.trim().is_empty() {
+            cands.push("${normalize_slashes(up)}/scoop/apps/llvm/current/bin/LLVM-C.dll")
+        }
+        for i in 0u64..cands.len() {
+            if std.sys.Fs.exists(cands[i]) ?? false { return .Some(cands[i].clone()) }
+        }
+        return .None
+    }
+    if os == 1u8 {
+        for cand in [
+            "/opt/homebrew/opt/llvm@23/lib/libLLVM.dylib",
+            "/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib",
+            "/opt/homebrew/opt/llvm/lib/libLLVM.dylib",
+            "/usr/local/opt/llvm@23/lib/libLLVM.dylib",
+            "/usr/local/opt/llvm@22/lib/libLLVM.dylib",
+            "/usr/local/opt/llvm/lib/libLLVM.dylib",
+        ] {
+            if std.sys.Fs.exists(cand) ?? false { return .Some(cand.clone()) }
+        }
+        return .None
+    }
+    for cand in [
+        "/usr/lib/llvm-23/lib/libLLVM.so",
+        "/usr/lib/llvm-22/lib/libLLVM.so",
+        "/usr/lib/x86_64-linux-gnu/libLLVM-23.so.1",
+        "/usr/lib/x86_64-linux-gnu/libLLVM-22.so.1",
+        "/usr/lib/aarch64-linux-gnu/libLLVM-23.so.1",
+        "/usr/lib/aarch64-linux-gnu/libLLVM-22.so.1",
+        "/usr/lib64/libLLVM.so",
+    ] {
+        if std.sys.Fs.exists(cand) ?? false { return .Some(cand.clone()) }
+    }
+    .None
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let clean = normalize_slashes(path)
+    let b: [u8] = clean
+    let end = b.len()
+    while end > 1u64 && b[end - 1u64] == 47u8 {
+        if end == 3u64 && b[1u64] == 58u8 { break }
+        end -= 1u64
+    }
+    if end == b.len() { clean } else { clean[0u64..end].clone() }
+}
+
+priv fn path_is_within(path: str, root: str) -> bool {
+    let p = trim_trailing_slashes(path)
+    let r = trim_trailing_slashes(root)
+    if r.is_empty() { return false }
+    let fold = std.os.target() is .Windows
+    if env_key_eq(p, r, fold) { return true }
+    let pb: [u8] = p
+    let rb: [u8] = r
+    if pb.len() <= rb.len() { return false }
+    let prefix = p[0u64..rb.len()]
+    env_key_eq(prefix, r, fold) && pb[rb.len()] == 47u8
+}
+
+/// Returns an external shared `BLOOD_CACHE_DIR` (outside `build_root`) when unset or when an
+/// inherited value lies inside `build_root`, so compiled `.venom` scripts share `v1/objs` cleanly.
+/// Never pre-creates the directory so Venom initializes it privately with mode `0700`.
+priv fn resolve_script_blood_cache_dir(build_root: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_CACHE_DIR") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && !path_is_within(trimmed, build_root) {
+            return .None
+        }
+    }
+    let os = std.os.target_os()
+    let cand = if os == 2u8 {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) && !la.trim().is_empty() {
+            "${trim_trailing_slashes(la)}/psychoengine-blood"
+        } else if std.sys.Env.var("USERPROFILE") is .Some(up) && !up.trim().is_empty() {
+            "${trim_trailing_slashes(up)}/AppData/Local/psychoengine-blood"
+        } else {
+            ""
+        }
+    } else if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) && !xdg.trim().is_empty() {
+        "${trim_trailing_slashes(xdg)}/psychoengine-blood"
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        "${trim_trailing_slashes(home)}/.cache/psychoengine-blood"
+    } else {
+        ""
+    }
+    if cand.is_empty() || path_is_within(cand, build_root) {
+        return .None
+    }
+    .Some(cand)
+}
+
+/// Builds a Venom compiler command with `BLOOD_STD_STORE`, discovered `BLOOD_LIBLLVM`
+/// (and `BLOOD_LLVM_DLL` on Windows), shared external `BLOOD_CACHE_DIR`, and `extra_env`.
+priv fn venom_build_command(
+    compiler_bin: str,
+    std_store: str,
+    build_root: str,
+    extra_env: [(str, str)],
+) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let overrides = Vec.new<(str, str)>()
+    if std_store.len() > 0u64 {
+        overrides.push(("BLOOD_STD_STORE", std_store.clone()))
+    }
+    if discover_libllvm() is .Some(libllvm) {
+        overrides.push(("BLOOD_LIBLLVM", libllvm.clone()))
+        if std.os.target_os() == 2u8 {
+            let has_dll = match std.sys.Env.var("BLOOD_LLVM_DLL") {
+                .Some(v) => !v.trim().is_empty()
+                .None => false
+            }
+            if !has_dll {
+                overrides.push(("BLOOD_LLVM_DLL", libllvm))
+            }
+        }
+    }
+    if resolve_script_blood_cache_dir(build_root) is .Some(cache_dir) {
+        overrides.push(("BLOOD_CACHE_DIR", cache_dir))
+    }
+    for i in 0u64..extra_env.len() {
+        overrides.push((extra_env[i].0.clone(), extra_env[i].1.clone()))
+    }
+    command_with_env(compiler_bin, overrides.view_of())
+}
+
 /// Raise it when the wrapper or the flags of the compiler change, so that no older artifact is used.
-priv const WRAPPER_VERSION: u64 = 3u64
+priv const WRAPPER_VERSION: u64 = 4u64
 
 priv fn kits_files_digest() -> str {
     let all = std.bytes.Bytes.new()
@@ -363,10 +504,9 @@ pub fn compile_script(
 ) -> Result<CompiledArtifact, CompileError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let plan = plan_compile(opts, script_source)?
     if plan.found()? is .Some(a) { return .Ok(a) }
-    let key12 = short_hex(plan.key, 12u64)
     let (root, db) = match opts.library {
         .Some(l) => { let at = "${opts.cache_dir}/library/${short_hex(l.digest(), 12u64)}"; (at, "$at/db") }
-        .None => ("${opts.cache_dir}/build/$key12", "${opts.cache_dir}/db/$key12")
+        .None => { let at = "${opts.cache_dir}/standalone"; (at, "$at/db") }
     }
     for folder in ["${opts.cache_dir}/artifacts", "$root/script/src", db.clone()] {
         if (try std.sys.Fs.make_dir_all(folder)).is_err() { return .Err(.Io { msg: "failed to create '$folder'" }) }
@@ -412,21 +552,22 @@ priv fn CompilePlan.build(
         return .Err(.Io { msg: "failed to write confined script wrapper package" })
     }
 
-    // 4. Invoke Venom compiler (`--emit cdylib --release --fp-strict --fuel --rt-prefix pe_scr_<hash>`)
+    // 4. Invoke Venom compiler (`--emit cdylib --opt 2 --lto off --fp-strict --fuel --rt-prefix pe_scr_<hash>`)
+    // Explicitly pass `--lto off` so Release `cdylib` compiles in-process via `libLLVM` instead of
+    // triggering clang ThinLTO on every `.venom` script.
     let (compiler_bin, std_store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
     let rt_prefix = "pe_scr_${short_hex(plan.key, 12u64)}"
     // Beside its place first, so that nobody finds half of it (keeping the native dylib extension for Windows linkers).
     let part = "${opts.cache_dir}/artifacts/.part-${plan.key}${host_dylib_ext()}"
-    let cmd = if std_store.len() > 0u64 {
-        command_with_env(compiler_bin, [("BLOOD_STD_STORE", std_store)])
-    } else {
-        std.sys.command(compiler_bin)
-    }
+    let cmd = venom_build_command(compiler_bin, std_store, build_root, [])
     std.sys.arg(mut cmd, "build")
     std.sys.arg(mut cmd, "pe-user-script")
     std.sys.arg(mut cmd, "--emit")
     std.sys.arg(mut cmd, "cdylib")
-    std.sys.arg(mut cmd, "--release")
+    std.sys.arg(mut cmd, "--opt")
+    std.sys.arg(mut cmd, "2")
+    std.sys.arg(mut cmd, "--lto")
+    std.sys.arg(mut cmd, "off")
     std.sys.arg(mut cmd, "--fp-strict")
     std.sys.arg(mut cmd, "--fuel")
     std.sys.arg(mut cmd, "--rt-prefix")

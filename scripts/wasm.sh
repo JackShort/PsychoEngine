@@ -33,7 +33,7 @@ EOF
     expect_zero_names=1
     ;;
   dev)
-    opt_flag="--opt 0"
+    opt_flag="--dev"
     sym_flag="--symbols"
     expect_zero_names=0
     ;;
@@ -76,6 +76,12 @@ fi
 
 # Never leak a host BLOOD_CPU (e.g. native / x86-64 / apple-m3) into wasm32 builds.
 unset BLOOD_CPU
+
+# For unthreaded Wasm dev builds, in-process libLLVM avoids hundreds of clang child spawns
+# (~4-5x faster than clang on macOS). Threaded builds stay on clang via wasm_threads.py.
+if [ "$mode" = "dev" ] && [ "$threaded" = 0 ] && [ -n "${BLOOD_LIBLLVM:-}" ] && [ -z "${BLOOD_CC:-}" ]; then
+  export BLOOD_DEV_CC="${BLOOD_DEV_CC:-libllvm}"
+fi
 
 if [ -n "${PE_WASM_DB:-}" ]; then
   DB_DIR="$PE_WASM_DB"

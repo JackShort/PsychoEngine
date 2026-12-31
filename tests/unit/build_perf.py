@@ -245,6 +245,53 @@ class WasmSpeedupTests(unittest.TestCase):
                 self.assertNotIn("BLOOD_CPU", env_transfer)
                 self.assertFalse(release_env._is_within(env_transfer["BLOOD_CACHE_DIR"], base / "repo"))
 
+    def test_configure_threads_forces_clang_over_libllvm_selectors(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            self._make_minimal_repo(base)
+            stage = base / "stage"
+            stage.mkdir()
+            db = base / "ext-db"
+            db.mkdir()
+            saved = {
+                k: os.environ.get(k)
+                for k in (
+                    "BLOOD_CC", "BLOOD_WASM_LD", "PE_THREAD_CC", "PE_THREAD_LD",
+                    "BLOOD_CACHE_DIR", "BLOOD_DEV_CC", "BLOOD_RELEASE_CC", "BLOOD_TEST_CC",
+                )
+            }
+            try:
+                os.environ["BLOOD_CC"] = "/usr/bin/clang"
+                os.environ["BLOOD_WASM_LD"] = "/usr/bin/wasm-ld"
+                # Explicit =libllvm wins over BLOOD_CC in Venom's cc_digest.blood; configure_threads MUST override!
+                os.environ["BLOOD_DEV_CC"] = "libllvm"
+                os.environ["BLOOD_RELEASE_CC"] = "libllvm"
+                os.environ["BLOOD_TEST_CC"] = "libllvm"
+                if os.name == "nt":
+                    with mock.patch("windows_build.adapter", lambda folder, name, _cc: folder / (name + ".exe")):
+                        wasm_stage.configure_threads(base, stage, db)
+                else:
+                    wasm_stage.configure_threads(base, stage, db)
+                self.assertEqual(os.environ.get("BLOOD_DEV_CC"), "clang")
+                self.assertEqual(os.environ.get("BLOOD_RELEASE_CC"), "clang")
+                self.assertEqual(os.environ.get("BLOOD_TEST_CC"), "clang")
+                self.assertTrue(Path(os.environ["BLOOD_CC"]).is_relative_to(stage))
+
+                child_env = wasm_stage._child_env(
+                    ["venom", "build", "player-web", "--target", "wasm32-unknown-unknown", "--dev"],
+                    base,
+                )
+                self.assertEqual(child_env.get("BLOOD_DEV_CC"), "clang")
+                self.assertEqual(child_env.get("BLOOD_RELEASE_CC"), "clang")
+                self.assertEqual(child_env.get("BLOOD_TEST_CC"), "clang")
+                self.assertEqual(child_env.get("BLOOD_CC"), os.environ["BLOOD_CC"])
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
     def test_direct_mode_preserves_raw_wasm_uses_per_entry_slots_and_caches_recorder(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
@@ -328,6 +375,19 @@ class WasmSpeedupTests(unittest.TestCase):
                 self.assertIn(flag, seen[0])
             self.assertEqual(wasm.read_bytes(), b"\x00asm\x01\x00\x00\x00opt")
 
+    def test_wasm_profile_leaf_handles_dev_explicit_return_opcode(self):
+        import wasm_profile
+        marker = b"\x42" + wasm_profile.leb(wasm_profile.TAG, signed=True)
+        # Func 0: dummy clock source returning i64 0
+        f0 = b"\x00\x42\x00\x0b"
+        # Func 1: leaf clock (calls func 0, XOR marker, explicit return 0x0f, end 0x0b — emitted by --dev)
+        f1 = b"\x00\x10" + wasm_profile.leb(0) + marker + b"\x85\x0f\x0b"
+        # Func 2: caller (calls func 1, XOR marker, explicit return 0x0f, end 0x0b)
+        f2 = b"\x00\x10" + wasm_profile.leb(1) + marker + b"\x85\x0f\x0b"
+        code = wasm_profile.leb(3) + wasm_profile.block(f0) + wasm_profile.block(f1) + wasm_profile.block(f2)
+        idx, _, _ = wasm_profile.leaf(code)
+        self.assertEqual(idx, 1)
+
 
 class ParallelCppAndNativePlayerTests(unittest.TestCase):
     def test_meshoptimizer_compiles_in_parallel_preserving_object_order(self):
@@ -406,7 +466,11 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
             out_auth = root / "target/native/authoring/psychoengine-player"
             out_auth.parent.mkdir(parents=True, exist_ok=True)
 
-            with mock.patch.dict(os.environ, {"PE_LINK_GAME": "", "PE_NATIVE_SYMBOLS": "0", "VENOM_DB": ""}, clear=False), \
+            with mock.patch.dict(
+                os.environ,
+                {"PE_LINK_GAME": "", "PE_NATIVE_SYMBOLS": "0", "VENOM_DB": "", "PE_RELEASE_BUILD": "", "PE_NATIVE_OPT": ""},
+                clear=False,
+            ), \
                     mock.patch.object(native_player, "ROOT", root), \
                     mock.patch.object(native_player.release_env, "tool_environment", return_value=env), \
                     mock.patch.object(native_player.sys, "platform", "linux"), \
@@ -415,12 +479,25 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
                 native_player.native(out_auth, entry=native_player.AUTHORING_ENTRY)
 
             self.assertEqual(len(seen), 2)
-            # Player used --slot player, --opt 1, --lto off; authoring used --slot authoring, --release, --lto off
+            # Player used --slot player, --dev, --lto off; local authoring used --slot authoring, tiered --opt 2 --pkg-opt ..., --lto off
             self.assertEqual(seen[0][seen[0].index("--slot") + 1], "player")
-            self.assertIn("--opt", seen[0])
+            self.assertIn("--dev", seen[0])
+            self.assertNotIn("--release", seen[0])
             self.assertEqual(seen[0][seen[0].index("--lto") + 1], "off")
             self.assertEqual(seen[1][seen[1].index("--slot") + 1], "authoring")
-            self.assertIn("--release", seen[1])
+            self.assertEqual(seen[1][seen[1].index("--opt") + 1], "2")
+            self.assertEqual(seen[1][seen[1].index("--pkg-opt") + 1], native_player.LOCAL_HOT_PKGS)
+            self.assertNotIn("--release", seen[1])
+
+            # Shipping release env (PE_RELEASE_BUILD=1) or PE_NATIVE_OPT=3 or --lto thin uses full --release (-O3).
+            self.assertEqual(native_player._effective_opt(dev=True, lto="off", env={"PE_RELEASE_BUILD": "1"})[0], ["--dev"])
+            self.assertEqual(native_player._effective_opt(dev=False, lto="off", env={"PE_RELEASE_BUILD": "1"})[0], ["--release"])
+            self.assertEqual(native_player._effective_opt(dev=False, lto="off", env={"PE_NATIVE_OPT": "3"})[0], ["--release"])
+            self.assertEqual(native_player._effective_opt(dev=False, lto="thin", env={})[0], ["--release"])
+            self.assertEqual(
+                native_player._effective_opt(dev=False, lto="off", env={})[0],
+                ["--opt", "2", "--pkg-opt", native_player.LOCAL_HOT_PKGS],
+            )
 
             # Raw `.raw` outputs stay preserved and UN-MARKED; final outputs are marked; publish locks removed!
             raw_player = out_player.with_name("psychoengine-player.raw")
@@ -453,6 +530,40 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
             text=True,
         )
         self.assertIn("--engine vm", out_engine)
+
+    def test_cross_build_uses_external_slot_by_default_and_honors_venom_db(self):
+        import cross_build
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            fake_venom = root / "venom"
+            fake_venom.write_text("#!/bin/sh\n")
+            fake_store = root / "std-store"
+            fake_store.mkdir()
+            env_default = {
+                "VENOM_BIN": str(fake_venom),
+                "BLOOD_STD_STORE": str(fake_store),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            with mock.patch.object(cross_build.release_env, "tool_environment", return_value=env_default), \
+                    mock.patch.object(cross_build, "host_target", return_value="macos-arm64"), \
+                    mock.patch.object(cross_build, "read", return_value="blood 0.0.28"):
+                p = cross_build.plan(cross_build.parse(["--target", "macos-arm64", "--output", str(root / "pe")]))
+                self.assertIn("--slot", p["command"])
+                self.assertEqual(p["command"][p["command"].index("--slot") + 1], "cross-engine-macos-arm64")
+                self.assertNotIn("--db", p["command"])
+
+                chk = cross_build.plan(cross_build.parse(["--target", "macos-arm64", "--output", str(root / "pe"), "--check"]))
+                self.assertEqual(chk["command"][chk["command"].index("--slot") + 1], "test")
+                self.assertNotIn("--db", chk["command"])
+
+            explicit_db = root / "custom-db"
+            env_explicit = dict(env_default, VENOM_DB=str(explicit_db))
+            with mock.patch.object(cross_build.release_env, "tool_environment", return_value=env_explicit), \
+                    mock.patch.object(cross_build, "host_target", return_value="macos-arm64"), \
+                    mock.patch.object(cross_build, "read", return_value="blood 0.0.28"):
+                p2 = cross_build.plan(cross_build.parse(["--target", "macos-arm64", "--output", str(root / "pe")]))
+                self.assertEqual(p2["command"][p2["command"].index("--db") + 1], str(explicit_db))
+                self.assertNotIn("--slot", p2["command"])
 
 
 if __name__ == "__main__":

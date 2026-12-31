@@ -22,8 +22,8 @@ and freestanding 0-import Wasm32 WebGPU player (`targets/player-web` -> `target/
 then verify `./pe --version` and `./pe doctor`.
 
 Defaults to `--opt 2 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --lto off`
-for fast local CLI iteration (`--dev` uses `--opt 1 --lto off`; `--lto thin` or
-`PE_BUILD_LTO=thin` builds full `--release --fp-strict --lto thin`). Both the CLI and
+for fast local CLI iteration (`--dev` uses `--dev --lto off`;
+`--lto thin` or `PE_BUILD_LTO=thin` builds full `--release --fp-strict --lto thin`). Both the CLI and
 `target/client/player_bg.wasm` are skipped when already up-to-date (`--force` / `PE_FORCE_CLI=1`
 and `--force-wasm` / `PE_FORCE_WASM=1` force fresh builds).
 EOF
@@ -127,7 +127,7 @@ stamp_file="$ROOT/target/release/engine.stamp.json"
 
 # Choose optimization profile:
 # - Release LTO (thin/full): full --release (-O3)
-# - --dev: fast --opt 1 --lto off
+# - --dev: true EmitPurpose.Dev (`--dev --fp-strict --lto off`, -O0)
 # - Explicit --opt: --opt <level>
 # - Default local (--lto off): --opt 2 with hot packages at -O3
 if [ -n "$build_opt" ]; then
@@ -135,8 +135,8 @@ if [ -n "$build_opt" ]; then
   profile_key="opt=$build_opt:lto=$build_lto"
 elif [ "$build_dev" = "1" ]; then
   build_lto="off"
-  opt_desc="--opt 1 --fp-strict --lto off"
-  profile_key="dev:opt=1:lto=off"
+  opt_desc="--dev --fp-strict --lto off"
+  profile_key="dev:lto=off"
 elif [ "$build_lto" != "off" ]; then
   opt_desc="--release --fp-strict --lto $build_lto"
   profile_key="release:lto=$build_lto"

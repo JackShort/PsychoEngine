@@ -35,6 +35,8 @@ RECEIPT = NAME + ".json"
 NOTICES = "NATIVE-THIRD-PARTY-NOTICES.txt"
 ENTRY = "pe_player_desktop.main"
 AUTHORING_ENTRY = "pe_player_authoring.main"
+# Hot runtime/render/sim packages kept at -O3 during fast local tiered builds (`--opt 2 --lto off`).
+LOCAL_HOT_PKGS = "world=3,art=3,render=3,pe-math=3,pe-sdf=3,pe-ocean=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3"
 
 # Locked shipping platform matrix (Intel Mac & Linux musl dropped).
 # Native Windows builds use `x86_64-pc-windows-msvc` (see `target_triple()`);
@@ -184,6 +186,21 @@ def _effective_lto(lto=None, *, dev=False):
     return raw
 
 
+def _effective_opt(*, dev=False, lto="off", env=None):
+    """Select optimization flags and a stable profile key for receipts.
+
+    - `--dev`: true `EmitPurpose.Dev` (`--dev`, -O0).
+    - `PE_RELEASE_BUILD=1`, `PE_NATIVE_OPT=3`, or non-off LTO (`thin`/`full`): full `--release` (-O3).
+    - Default local (`--lto off`): tiered `--opt 2 --pkg-opt <LOCAL_HOT_PKGS>` matching `scripts/build.sh`.
+    """
+    if dev:
+        return ["--dev"], "dev"
+    e = os.environ if env is None else env
+    if e.get("PE_RELEASE_BUILD") == "1" or e.get("PE_NATIVE_OPT", "").strip() == "3" or lto != "off":
+        return ["--release"], "release:O3"
+    return ["--opt", "2", "--pkg-opt", LOCAL_HOT_PKGS], "local:opt=2:hot"
+
+
 def _want_symbols(is_authoring, *, symbols=None):
     if sys.platform != "darwin":
         return False
@@ -221,7 +238,7 @@ def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None)
     if dsym.exists():
         shutil.rmtree(dsym, ignore_errors=True)
 
-    opt_flags = ["--opt", "1"] if dev else ["--release"]
+    opt_flags, _ = _effective_opt(dev=dev, lto=eff_lto)
     cmd = [
         venom,
         "build",
@@ -356,7 +373,7 @@ def _read_existing_receipt(out):
 
 def _native_up_to_date(
     binary, existing, *, expected_source, expected_version, expected_pin, want_symbols, target,
-    expected_lto="off", expected_dev=False,
+    expected_lto="off", expected_dev=False, expected_opt_profile=None,
 ):
     if not existing or not binary.is_file():
         return False
@@ -371,6 +388,8 @@ def _native_up_to_date(
     if existing.get("symbols", False) != want_symbols:
         return False
     if existing.get("lto", "off") != expected_lto or existing.get("dev", False) != expected_dev:
+        return False
+    if expected_opt_profile is not None and existing.get("optProfile") != expected_opt_profile:
         return False
     if want_symbols and sys.platform == "darwin" and not binary.with_name(binary.name + ".symbols").is_file():
         return False
@@ -391,7 +410,7 @@ def _native_up_to_date(
 
 def _authoring_up_to_date(
     authoring_binary, existing, *, expected_source, expected_version, expected_pin, want_symbols, target,
-    expected_lto="off", expected_dev=False,
+    expected_lto="off", expected_dev=False, expected_opt_profile=None,
 ):
     if not existing or not authoring_binary.is_file():
         return False
@@ -406,6 +425,8 @@ def _authoring_up_to_date(
     if existing.get("authoringSymbols", False) != want_symbols:
         return False
     if existing.get("lto", "off") != expected_lto or existing.get("dev", False) != expected_dev:
+        return False
+    if expected_opt_profile is not None and existing.get("optProfile") != expected_opt_profile:
         return False
     if want_symbols and sys.platform == "darwin" and not authoring_binary.with_name(authoring_binary.name + ".symbols").is_file():
         return False
@@ -441,6 +462,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
     ver = version()
     pin_sha = _compiler_pin_digest()
     eff_lto = _effective_lto(lto, dev=dev)
+    _, eff_opt_profile = _effective_opt(dev=dev, lto=eff_lto)
     want_player_symbols = _want_symbols(False, symbols=symbols)
     want_author_symbols = _want_symbols(True)
     (out / RECEIPT).unlink(missing_ok=True)
@@ -467,6 +489,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
         target=target,
         expected_lto=eff_lto,
         expected_dev=dev,
+        expected_opt_profile=eff_opt_profile,
     ):
         reused_player = True
         libraries = existing.get("dylibs") or {}
@@ -547,6 +570,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
             target=target,
             expected_lto=eff_lto,
             expected_dev=dev,
+            expected_opt_profile=eff_opt_profile,
         ):
             authoring_libraries = existing.get("authoringDylibs") or {}
             print("==> [native] Reusing up-to-date authoring/psychoengine-player (pass --force or PE_FORCE_NATIVE=1 to rebuild)", file=sys.stderr)
@@ -585,6 +609,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
     record["symbols"] = want_player_symbols
     record["lto"] = eff_lto
     record["dev"] = bool(dev)
+    record["optProfile"] = eff_opt_profile
     if authoring_binary is not None and authoring_source is not None:
         record["authoringSourceSha256"] = authoring_source
         record["authoringSha256"] = sha(authoring_binary.read_bytes())
@@ -629,7 +654,7 @@ def main():
     parser.add_argument(
         "--dev",
         action="store_true",
-        help="Fast local dev build (`--opt 1 --lto off`)",
+        help="Fast local dev build (`--dev --lto off`)",
     )
     parser.add_argument(
         "--lto",

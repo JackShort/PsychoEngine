@@ -188,24 +188,24 @@ def plan(args):
             tools["zig"] = read([zig, "version"], env=env)
             tools["zigTarget"] = zig_arch
 
-    db_dir = Path(env.get("VENOM_DB") or ROOT / "target/venom-db")
     artifact = LAB / "out" / args.target / bin_name
     output = args.output.absolute()
 
     if args.check:
-        command = [venom, "check", "--all-errors", "--db", str(db_dir), pkg_dir]
+        store_args = release_env.venom_store_args(env, slot="test")
+        command = [venom, "check", "--all-errors", *store_args, pkg_dir]
     elif args.target == "wasm32":
         command = [posix_sh(), str(ROOT / "scripts/wasm.sh"), "web"]
         artifact = ROOT / "target/client/player_bg.wasm"
     else:
+        store_args = release_env.venom_store_args(env, slot=f"cross-{package_key}-{args.target}")
         command = [
             venom,
             "build",
             entry,
             "--release",
             "--fp-strict",
-            "--db",
-            str(db_dir),
+            *store_args,
             "-o",
             str(artifact),
         ]

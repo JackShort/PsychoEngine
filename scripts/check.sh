@@ -25,7 +25,6 @@ fi
 mode="${1:---fast}"
 mkdir -p "$ROOT/target/test-state"
 export ENGINE_STATE="${ENGINE_STATE:-$ROOT/target/test-state}"
-export BLOOD_TEST_COHORT="${BLOOD_TEST_COHORT:-1}"
 
 # Per-entry slot selection under external 0700 BLOOD_CACHE_DIR (honoring explicit VENOM_DB).
 store_flag() {
@@ -98,9 +97,17 @@ run_dev() {
   run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
   if [ "$use_vm" -eq 1 ]; then
     export BLOOD_TEST_VM=1
-    echo "==> [dev] venom test --dev (BLOOD_TEST_VM=1, BLOOD_TEST_COHORT=$BLOOD_TEST_COHORT)"
+    echo "==> [dev] venom test --dev (BLOOD_TEST_VM=1)"
   else
-    echo "==> [dev] venom test --dev (BLOOD_TEST_COHORT=$BLOOD_TEST_COHORT)"
+    # On macOS, default `--dev` tests to LLVM + in-process libLLVM rather than `dev_arm64` MAP_JIT
+    # (3-20x faster execution and warm verdict cache hits; respects explicit user overrides).
+    if [ "$(uname -s)" = Darwin ]; then
+      export BLOOD_DEV_BACKEND="${BLOOD_DEV_BACKEND:-llvm}"
+      if [ -n "${BLOOD_LIBLLVM:-}" ] && [ -z "${BLOOD_CC:-}" ]; then
+        export BLOOD_TEST_CC="${BLOOD_TEST_CC:-libllvm}"
+      fi
+    fi
+    echo "==> [dev] venom test --dev (BLOOD_DEV_BACKEND=${BLOOD_DEV_BACKEND:-auto} BLOOD_TEST_CC=${BLOOD_TEST_CC:-auto})"
   fi
   if [ -n "$extra_targets" ]; then
     # shellcheck disable=SC2086
@@ -124,22 +131,86 @@ run_fast() {
   run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
 
   echo "==> [fast] venom lint correctness & static perf/structural guards (single read-only workspace lint pass)"
-  run_venom_lint_ro test targets/ packages/pe-verify packages/pe-examples packages/pe-kits
   lint_json=$(mktemp "$ROOT/target/check-lint-XXXXXX.json")
   trap 'rm -f "$lint_json"' EXIT INT TERM
-  # `venom lint --format=json` exits 1 when workspace advisories/warnings exist; capture JSON for ratchet check.
-  run_venom_lint_ro test --format=json packages/ plugins/ ffi/ targets/ > "$lint_json" || true
+  # `venom lint --format=json` exits 1 when workspace warnings exist (0=clean, 2+=tool error).
+  lint_rc=0
+  run_venom_lint_ro test --format=json packages/ plugins/ ffi/ targets/ > "$lint_json" || lint_rc=$?
+  if [ "$lint_rc" -gt 1 ]; then
+    echo "error: venom lint failed with exit code $lint_rc" >&2
+    exit "$lint_rc"
+  fi
+  # Enforce strict zero errors/warnings on targets/, pe-verify, pe-examples, and pe-kits from the
+  # single JSON report (exact parity with a dedicated lint pass over those 4 directories).
+  python3 -B - "$lint_json" <<'PY'
+import json, sys
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+strict_prefixes = ("targets/", "packages/pe-verify/", "packages/pe-examples/", "packages/pe-kits/")
+bad = []
+for f in data.get("findings", []):
+    sev = f.get("severity", "")
+    if sev not in ("error", "warning"):
+        continue
+    span = f.get("span") or {}
+    fp = str(span.get("file", "")).replace("\\", "/")
+    if fp.startswith(strict_prefixes):
+        bad.append((fp, span.get("line", 0), sev, f.get("rule", ""), f.get("message", "")))
+if bad:
+    for fp, line, sev, rule, msg in bad:
+        print(f"{fp}:{line}: {sev} [{rule}]: {msg}", file=sys.stderr)
+    sys.exit(f"error: {len(bad)} lint error(s)/warning(s) in strict directories ({', '.join(strict_prefixes)})")
+PY
   python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --lint-json "$lint_json"
   rm -f "$lint_json"
   trap - EXIT INT TERM
 
-  # The check and the tests also read the files of tests, so only this finds a program that needs one.
-  # Pass --fp-strict --lto off with per-entry slots and preserved outputs to share host obj cache cleanly.
-  echo "==> [fast] venom build --release --fp-strict --lto off (pe, player-desktop, author-worker)"
-  run_venom_slot pe build pe.main --release --fp-strict --lto off -o "$ROOT/target/check-pe"
-  run_venom_slot player build pe_player_desktop.main --release --fp-strict --lto off -o "$ROOT/target/check-player"
-  run_venom_slot authoring build pe_player_authoring.main --release --fp-strict --lto off -o "$ROOT/target/check-author-worker"
-  rm -f "$ROOT/target/check-pe.publish.lock" "$ROOT/target/check-player.publish.lock" "$ROOT/target/check-author-worker.publish.lock"
+  # The check and the tests also read the files of tests, so only a non-test build finds a program
+  # that accidentally depends on `*_tests.blood` or `test_deps` (and verifies native FFI link).
+  # Align flags and persistent `.raw` outputs with `scripts/build.sh` and `scripts/native_player.py`
+  # so `--headless` and repeated checks get ~0.1s `build_product_hit` instead of rebuilding twice,
+  # and run all 3 isolated-slot builds concurrently via `BLOOD_JOBSERVER=1` when `VENOM_DB` is unset.
+  pe_opt_flags="--opt 2 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --fp-strict --lto off"
+  player_opt_flags="--opt 2 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3,pe-ocean=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3 --fp-strict --lto off"
+  echo "==> [fast] venom build tiered --opt 2 --lto off (pe, player-desktop, author-worker)"
+  exe=""
+  is_win=0
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) exe=.exe; is_win=1 ;;
+  esac
+  mkdir -p "$ROOT/target/release" "$ROOT/target/native/authoring"
+  pe_raw="$ROOT/target/release/engine.raw$exe"
+  player_raw="$ROOT/target/native/psychoengine-player.raw$exe"
+  author_raw="$ROOT/target/native/authoring/psychoengine-player.raw$exe"
+  if [ "$is_win" -eq 0 ] && [ -z "${VENOM_DB:-}" ] && [ "${PE_CHECK_PARALLEL:-1}" != "0" ]; then
+    export BLOOD_JOBSERVER="${BLOOD_JOBSERVER:-1}"
+    # shellcheck disable=SC2086
+    run_venom_slot pe build pe.main $pe_opt_flags -o "$pe_raw" &
+    pid_pe=$!
+    # shellcheck disable=SC2086
+    run_venom_slot player build pe_player_desktop.main $player_opt_flags -o "$player_raw" &
+    pid_player=$!
+    # shellcheck disable=SC2086
+    run_venom_slot authoring build pe_player_authoring.main $player_opt_flags -o "$author_raw" &
+    pid_auth=$!
+    rc_pe=0; rc_player=0; rc_auth=0
+    wait "$pid_pe" || rc_pe=$?
+    wait "$pid_player" || rc_player=$?
+    wait "$pid_auth" || rc_auth=$?
+    rm -f "$pe_raw.publish.lock" "$player_raw.publish.lock" "$author_raw.publish.lock"
+    if [ "$rc_pe" -ne 0 ]; then exit "$rc_pe"; fi
+    if [ "$rc_player" -ne 0 ]; then exit "$rc_player"; fi
+    if [ "$rc_auth" -ne 0 ]; then exit "$rc_auth"; fi
+  else
+    # shellcheck disable=SC2086
+    run_venom_slot pe build pe.main $pe_opt_flags -o "$pe_raw"
+    # shellcheck disable=SC2086
+    run_venom_slot player build pe_player_desktop.main $player_opt_flags -o "$player_raw"
+    # shellcheck disable=SC2086
+    run_venom_slot authoring build pe_player_authoring.main $player_opt_flags -o "$author_raw"
+    rm -f "$pe_raw.publish.lock" "$player_raw.publish.lock" "$author_raw.publish.lock"
+  fi
 
   echo "==> [fast] library of recipes in the program"
   python3 -B "$ROOT/scripts/recipe_texts.py" --check
@@ -337,8 +408,9 @@ EOF
 }
 
 run_headless() {
+  # `run_fast` already runs `--release` tests over all of `packages/` (including `pe-verify`,
+  # `pe-examples`, and `pe-kits`), so no duplicate `run_verify` pass is needed here.
   run_fast
-  run_verify
 
   echo "==> [headless] build Venom CLI + Wasm32 player"
   "$ROOT/scripts/build.sh"
