@@ -94,7 +94,7 @@ A player with another digest, or none, is not used for previews, films, light ba
 
 The web player has a digest of its own sources in the same way, and the engine that of both players. It is read from the file:
 
-- **Before a build.** `build.create`, `build.plan` and `export.web` refuse a player in `target/client` from other sources and name `./scripts/wasm.sh web`. With `PE_WEB_THREADS=1` they look at the player with threads and name its command. A game in packages has a player of its own, which the export builds again by itself.
+- **Before a build.** `build.create`, `build.plan` and `export.web` refuse a player in `target/client` from other sources and name `./scripts/wasm.sh web`. With `PE_WEB_THREADS=1` they look at the player with threads and name its command. A game in packages has a player of its own, which the export builds again by itself. That player belongs to the engine that makes the export: if the sources in the checkout changed since `./scripts/build.sh`, the export is refused, even when a finished player is there. Otherwise two exports before and after a change would hold the same player.
 - **Before a build is played or drawn.** A finished build keeps the player it was made with. Games in the browser, browser previews, browser routes, measurements and multiplayer rooms refuse a build with a player from other sources, and `build.create` makes a new one of the same revision. `export.web` with `build` still copies the older build, and a page on a web server never asks.
 
 - A build of unchanged sources has the same digest, on every computer. Tests, documents and code that only the engine uses are not part of it.

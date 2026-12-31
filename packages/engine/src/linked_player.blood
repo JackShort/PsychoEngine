@@ -96,21 +96,23 @@ fn LinkedPlayer.renewed(l: LinkedPlayer, p: Project) -> Result<Option<Project>, 
     .Ok(.Some(move next))
 }
 
-/// The folder of the player. Builds it if it is not there.
+/// The folder of the player. Builds it if it is not there. One that is there belongs to this engine, so a
+/// checkout whose sources changed since the engine was built is refused too. Taking the old player without a
+/// word would let two exports pass for two versions.
 fn LinkedPlayer.open(l: LinkedPlayer, home: str, p: Project, sources: Option<str> = .None) -> Result<str, EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if l.ready { return .Ok(l.folder.clone()) }
     let own = sources ?? l.kind.sources()
     let which = l.kind.label()
+    if !own.is_empty() && !l.kind.sources_unchanged(home, own) {
+        return .Err(EngineFault.new(OUTDATED_PLAYER, "The sources of the ${which} player changed after this engine was built. Build the engine again with ./scripts/build.sh, then export '${p.game.id}' once more"))
+    }
+    if l.ready { return .Ok(l.folder.clone()) }
     let .Some(packages) = l.packages else {
         return .Err(EngineFault.new("invalid_project", "The rules of '${p.game.id}' are in packages that are not here. Put their link.json into the folder of the project, or name it with PE_LINK_GAME=<link.json>"))
     }
     let script = match l.kind { .Web => "wasm.sh", .Desktop => "native.sh" }
     if !is_regular_file("${home}/scripts/${script}") {
         return .Err(EngineFault.new("missing_player", "'${p.game.id}' has code in packages, and its ${which} player is built from the sources of PsychoEngine. Export it from a checkout of them"))
-    }
-    if !own.is_empty() && !l.kind.sources_unchanged(home, own) {
-        return .Err(EngineFault.new(OUTDATED_PLAYER, "The sources of the ${which} player changed after this engine was built. Build the engine again with ./scripts/build.sh, then export '${p.game.id}'"))
     }
     let linked = std.sys.Fs.resolve(packages) catch { _ => return .Err(EngineFault.new("io_error", "cannot open '${packages}'")) }
     // wasm.sh adds the ending for threads itself
