@@ -233,16 +233,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, st
     let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "__network")
     std.sys.arg(mut cmd, worker_dir)
-    let sopts = std.sys.SpawnOptions {
-        stdin: .Null
-        stdout: .Null
-        stderr: .Null
-        own_group: true
-        reset_sigpipe: true
-        detached: true
-    }
-    let child = std.sys.spawn_io(cmd, sopts) catch {
-        _ => return .Err(engine.EngineFault.new("network_worker_failed", "failed to spawn background network worker"))
+    let .Some((pid, _)) = start_outliving_process(cmd) else {
+        return .Err(engine.EngineFault.new("network_worker_failed", "failed to spawn background network worker"))
     }
 
     let ready_path = "${worker_dir}/ready.json"
@@ -254,7 +246,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, st
             ready_raw = .Some(txt)
             break
         }
-        if (child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }) is .Some(_) {
+        if (try std.sys.Process.kill(pid, 0i32)).is_err() {
             let r_try2: Option<str> = try std.sys.Fs.read_text(ready_path)
             if r_try2 is .Some(txt) && !txt.is_empty() {
                 ready_raw = .Some(txt)
@@ -266,30 +258,23 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, st
     }
 
     let .Some(rtxt) = ready_raw else {
-        child.abort()
+        end_outliving_process(pid)
         return .Err(engine.EngineFault.new("network_worker_failed", "background network worker did not become ready within 15s"))
     }
     let ready_v = match engine.parse_json_obj(rtxt) {
         .Ok(v) => move v
         .Err(_) => {
-            child.abort()
+            end_outliving_process(pid)
             return .Err(engine.EngineFault.new("network_worker_failed", "background network worker wrote malformed ready.json"))
         }
     }
     if !engine.j_opt_bool(ready_v, "ready", false) {
         let msg = engine.j_opt_str(ready_v, "message") ?? "background network worker failed to bind"
-        child.abort()
+        end_outliving_process(pid)
         return .Err(engine.EngineFault.new("network_worker_failed", msg))
     }
 
-    match move child.detach() {
-        .Ok(_) => .Ok(cli_nw_patch_reply(reply_json, ready_v))
-        .Err(de) => {
-            let std.sys.IoDetachError { child: back, error: _ } = move de
-            back.abort()
-            .Err(engine.EngineFault.new("network_worker_failed", "failed detaching background network worker"))
-        }
-    }
+    .Ok(cli_nw_patch_reply(reply_json, ready_v))
 }
 
 const NET_POLL_LISTENER: u64 = 1u64

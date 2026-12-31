@@ -3,7 +3,7 @@
 // datagram continuity, and networked 3D spatial audio wiring.
 //
 // Run:
-//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats] [defaults] [package] [voting] [transports]
+//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats] [defaults] [package] [voting] [transports] [service]
 import assert from 'node:assert/strict'
 import {spawn, spawnSync} from 'node:child_process'
 import {createHash, randomUUID} from 'node:crypto'
@@ -25,7 +25,7 @@ const key = 'netproj/' + randomUUID()
 const only = new Set(process.argv.slice(2))
 if (only.delete('all')) only.clear()
 for (const group of only) {
-  assert.ok(['projected', 'multiroom', 'migration', 'spatial', 'gameplay', 'seats', 'defaults', 'package', 'voting', 'transports'].includes(group),
+  assert.ok(['projected', 'multiroom', 'migration', 'spatial', 'gameplay', 'seats', 'defaults', 'package', 'voting', 'transports', 'service'].includes(group),
     'unknown network test group ' + group)
 }
 const wanted = name => !only.size || only.has(name)
@@ -48,8 +48,8 @@ async function until(label, probe, timeoutMs = 25000, everyMs = 40) {
   throw Error(`Timed out waiting for ${label}`)
 }
 
-function cli(op, args = {}, failure) {
-  const proc = spawnSync(engine, [op, '-'], {
+function cli(op, args = {}, failure, flags = []) {
+  const proc = spawnSync(engine, [...flags, op, '-'], {
     input: JSON.stringify(args),
     encoding: 'utf8',
     maxBuffer: 64e6,
@@ -1204,6 +1204,51 @@ async function testTransports(ctx, sdk) {
   console.log(`   OK: ${frames.length} pushes through the relay, HTTP and TCP answers, and unusable options refused`)
 }
 
+// A room that is opened through the background service is the same server as any other, and outlives it.
+async function testRoomOfTheService(ctx) {
+  console.log('10) A room that the background service opens...')
+  const address = process.platform === 'win32' ? `\\\\.\\pipe\\pe-room-${process.pid}` : path.join(ctx.dir, 'pe.sock')
+  const service = startServer(['daemon', '--socket', address, '--root', ctx.dir])
+  servers.push(service)
+  const ended = new Promise(resolve => service.on('exit', resolve))
+  let said = ''
+  service.stdout.on('data', part => { said += part })
+  await until('the service', () => said.includes('\n'))
+  const ask = (op, args, failure) => cli(op, args, failure, ['--socket', address])
+  const {session} = ask('session.open', {project: ctx.project, requestKey: `${key}/open-service`})
+  const write = (op, args, failure) => ask(op, {session, requestKey: `${key}/${++seq}`, ...args}, failure)
+
+  const opened = write('network.open', {build: ctx.build, seats: [{axes: ['moveX'], entities: ['p0']}]})
+  const {network} = opened
+  write('network.join', {network, client: 'alice', seat: 0, handshake: opened.handshake})
+  write('network.listen', {network, clients: ['alice'], transport: 'http', bind: '0.0.0.0:0'}, /this computer only/)
+  const before = new Set(workers())
+  const host = write('network.listen', {network, clients: ['alice'], transport: 'ws', allowOrigins: ['https://game.example']})
+  const room = workers().filter(pid => !before.has(pid))
+  assert.equal(room.length, 1, 'the room has a process of its own')
+  assert.equal(await upgradeStatus(host.wsUrl, 'https://game.example'), 101)
+  assert.equal(await upgradeStatus(host.wsUrl, 'https://other.example'), 403)
+  write('network.play', {network, listener: host.listener, ticks: 3600})
+  const tick = () => ask('network.inspect', {session, network}).server.tick
+  await until('the clock', () => tick() > 10)
+
+  // A second room, closed while the service runs: nothing of it stays
+  const brief = write('network.open', {build: ctx.build, seats: [{axes: ['moveX'], entities: ['p0']}]})
+  write('network.listen', {network: brief.network, transport: 'ws', lobby: true})
+  const [gone] = workers().filter(pid => !before.has(pid) && !room.includes(pid))
+  write('network.close', {network: brief.network})
+  if (process.platform !== 'win32') {
+    await until('the closed room to be gone', () => spawnSync('ps', ['-o', 'stat=', '-p', String(gone)], {encoding: 'utf8'}).stdout.trim() === '')
+  }
+
+  service.stop()
+  await ended
+  const reached = ctx.read('network.inspect', {network}).server.tick
+  await until('the room without the service', () => ctx.read('network.inspect', {network}).server.tick > reached)
+  ctx.write('network.close', {network})
+  console.log('   OK: its own process, its own rules about origins, and it goes on without the service')
+}
+
 async function main() {
   const sdk = await loadNetworkModule()
   const ctx = createProjectedProject('main')
@@ -1217,6 +1262,7 @@ async function main() {
   if (wanted('package')) await testNetworkPackage(sdk)
   if (wanted('voting')) await testVoterAuthority()
   if (wanted('transports')) await testTransports(ctx, sdk)
+  if (wanted('service')) await testRoomOfTheService(ctx)
   console.log('ALL PROJECTED NETWORK CHECKS PASSED')
 }
 

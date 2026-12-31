@@ -1,12 +1,6 @@
 /// The process that serves a network game on its own.
 namespace pe
 
-// ---------------------------------------------------------------------------
-// Standalone Background `pe __network <dir>` Worker Process Runtime
-// (Placed inside `HostNetworkListener..NetworkListenerHost.close_all` so
-//  custom `pe` builds pruning `pe-network` strip it automatically!)
-// ---------------------------------------------------------------------------
-
 priv const NW_TOK_WS_LISTENER: u64   = 1u64
 priv const NW_TOK_CTRL_LISTENER: u64 = 2u64
 priv const NW_TOK_SIGNAL: u64        = 3u64
@@ -332,27 +326,33 @@ priv fn nw_subscribed_keys(ws_conns: [NwWsConn]) -> Vec<str> {
 }
 
 /// Answers what came in on a room's port for datagrams, and passes voice on to the other players there.
+/// Reads until nothing is left, but no more than about `most`, so that the sockets have their turn too.
 fn answer_quic_port(
     qep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, most: u64, now_sec: u64,
 ) -> u64 needs { pe.ffi.net_tls.NetTlsRaw } {
     let answered = 0u64
-    let _ = qep.poll(16u32)
-    for _ in 0u64..most {
-        let .Ok(.Some(rx)) = qep.try_recv_datagram_ex() else { break }
-        if port.loss.drops() { continue }
-        let from = "quic:${rx.conn_id}"
-        let raw = rx.data.view_of()
-        if raw.len() >= 4u64 && raw[0u64..4u64] == b"VOIP" {
-            let .Some((packet, others)) = port.voice(rt, from, raw, now_sec) else { continue }
-            for i in 0u64..others.len() {
-                if !port.loss.drops() { let _ = qep.send_datagram_wt(others[i], rx.quarter_stream_id, packet.view_of()) }
+    let heard = 0u64
+    while heard < most {
+        let before = heard
+        let _ = qep.poll(16u32)
+        while qep.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+            heard += 1u64
+            if port.loss.drops() { continue }
+            let from = "quic:${rx.conn_id}"
+            let raw = rx.data.view_of()
+            if raw.len() >= 4u64 && raw[0u64..4u64] == b"VOIP" {
+                let .Some((packet, others)) = port.voice(rt, from, raw, now_sec) else { continue }
+                for i in 0u64..others.len() {
+                    if !port.loss.drops() { let _ = qep.send_datagram_wt(others[i], rx.quarter_stream_id, packet.view_of()) }
+                }
+                answered += 1u64
+            } else if port.answer(mut rt, from, rx.conn_id, "quic-wt", raw, now_sec) is .Some(reply) {
+                let text: [u8] = reply
+                if !port.loss.drops() { let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, text) }
+                answered += 1u64
             }
-            answered += 1u64
-        } else if port.answer(mut rt, from, rx.conn_id, "quic-wt", raw, now_sec) is .Some(reply) {
-            let text: [u8] = reply
-            if !port.loss.drops() { let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, text) }
-            answered += 1u64
         }
+        if heard == before { break }
     }
     answered
 }
@@ -373,29 +373,9 @@ fn answer_udp_port(
     answered
 }
 
-/// Runs one standalone detached `pe __network <worker_dir>` multiplayer listener / standby
-/// follower process with real RFC 6455 WebSockets, `0xB1` binary deltas, 60 Hz Pure-Venom
-/// script stepping, live hot-patch broadcast/application, RFC 9221 QUIC/WebTransport + UDP `0xD1`
-/// fallback datagrams, and automatic standby failover.
-pub fn run_network_worker_process(
-    args: [str],
-    stop_sig_fd: Option<std.os.BorrowedFd>,
-    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
-) -> u8
-needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw, pe_script.ScriptDlRaw } {
-    run_network_worker_core(
-        args,
-        stop_sig_fd,
-        compile,
-        |_at: pe.ffi.net_tls.PeNetAddr| -> Option<pe.ffi.net_tls.QuicEndpoint> { .None },
-        |_qep: pe.ffi.net_tls.QuicEndpoint, mut _rt: pe_network.RoomHostRuntime, mut _port: pe_network.RoomDatagrams, _now_sec: u64| -> () {},
-        |mut _qep: pe.ffi.net_tls.QuicEndpoint| -> () {},
-    )
-}
-
-/// Live `pe __network <worker_dir>` worker entrypoint with real RFC 9221 QUIC/WebTransport
-/// (`NetTlsRaw.quic_endpoint_open`, `quic_recv_datagram_ex`, `quic_send_datagram_wt`) + VOIP relay!
-pub fn run_network_worker_process_quic(
+/// Runs `pe __network <worker_dir>`, the process that serves one room: its page, WebSockets, the port for
+/// datagrams and the game at 60 ticks a second. A standby follows its host here and takes over from it.
+fn run_network_worker_process(
     args: [str],
     stop_sig_fd: Option<std.os.BorrowedFd>,
     compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
@@ -418,7 +398,7 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
             }
         },
         |qep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, now_sec: u64| -> () {
-            let _ = answer_quic_port(qep, mut rt, mut port, 16u64, now_sec)
+            let _ = answer_quic_port(qep, mut rt, mut port, 512u64, now_sec)
         },
         |mut qep: pe.ffi.net_tls.QuicEndpoint| -> () {
             qep.close()

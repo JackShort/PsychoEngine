@@ -115,24 +115,6 @@ pub fn net_try_recv(
     }
 }
 
-/// Non-blocking read waiting up to `timeout_ms` for at least 1 byte (or returning `.None` on timeout, failing on EOF/error).
-pub fn net_recv_wait(
-    fd: std.os.Fd,
-    max_bytes: u64,
-    timeout_ms: u64,
-) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    loop {
-        if net_try_recv(fd, max_bytes)? is .Some(chunk) {
-            return .Some(move chunk)
-        }
-        if std.sys.Clock.now() >= deadline {
-            return .None
-        }
-        std.sys.Clock.sleep(std.time.millis(1i64))
-    }
-}
-
 // ============================================================================
 // 2. HTTP/1.1 Request/Response Parser & Security / CORS Policy (`rfc6455.rs` + `ws.rs`)
 // ============================================================================
@@ -294,27 +276,6 @@ pub fn parse_http_request(raw: [u8]) -> Option<(HttpRequest, u64)> fails { Netwo
     let body = Vec.with_capacity<u8>(content_len)
     push_bytes(mut body, raw[body_start..end])
     .Some((HttpRequest { method: move method, path: move path, headers: move headers, body: move body }, end))
-}
-
-/// Reads one HTTP/1.1 request from a non-blocking socket, and gives it with the bytes that came after it.
-pub fn read_http_request_fd(
-    fd: std.os.Fd,
-    timeout_ms: u64,
-) -> (HttpRequest, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
-    let raw = Vec.with_capacity<u8>(1024u64)
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    loop {
-        if parse_http_request(raw.view_of())? is .Some((request, used)) {
-            let leftover = Vec.with_capacity<u8>(raw.len() - used)
-            push_bytes(mut leftover, raw.view_of()[used..raw.len()])
-            return (move request, move leftover)
-        }
-        if std.sys.Clock.now() >= deadline { fail net_err("HTTP request read timed out") }
-        match net_try_recv(fd, 4096u64)? {
-            .Some(chunk) => push_bytes(mut raw, chunk.view_of())
-            .None => std.sys.Clock.sleep(std.time.millis(1i64))
-        }
-    }
 }
 
 pub fn http_status_text(status: u16) -> str {

@@ -195,7 +195,7 @@ SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "plugins/vfx": 1,
     "targets/author-worker": 59,
     "targets/kernel-yard": 1,
-    "targets/pe": 395,
+    "targets/pe": 381,
     "targets/player-desktop": 156,
     "targets/player-recorder": 2,
     "targets/player-web": 56,
