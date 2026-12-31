@@ -13,9 +13,11 @@ pub const PROBE_BYTES: u64 = 64u64
 /// the same number.
 pub const FAR_SIDES: u32 = 4u32
 
-/// Bright lamps that probes aim rays at, at the most. Their number and their rows lie behind the
-/// probes to update. `probes.wgsl` has the same number.
+/// Bright lamps that probes aim rays at, at the most. Their number, rows, and pre-traced spots
+/// lie behind the probes to update. `probes.wgsl` has the same numbers.
 pub const AIMS: u64 = 32u64
+priv const AIM_WORDS: u64 = 4u64
+priv const AIM_TAIL: u64 = 1u64 + AIMS * (1u64 + AIM_WORDS)
 
 /// Seconds that what surfaces read stays behind what the rays found, by half in each of its two
 /// steps, and those in which a probe comes or goes
@@ -83,7 +85,15 @@ pub struct Bounce {
     rc_resolve_group: Option<pe_gpu_abi.BindGroup> = .None
     classifier: Option<pe_gpu_abi.ComputePipeline> = .None
     classifier_group: Option<pe_gpu_abi.BindGroup> = .None
+    /// Shared probe traversal module for lazy lamp-aimed pipelines (0 GPU allocations on 0-lamp scenes)
+    probe_code: pe_gpu_abi.ShaderModule
+    aim_pipe: Option<pe_gpu_abi.ComputePipeline> = .None
+    aim_group: Option<pe_gpu_abi.BindGroup> = .None
+    aim_bindings: [u32; 2] = [0u32; 2]
     update: pe_gpu_abi.ComputePipeline
+    update_aimed: Option<pe_gpu_abi.ComputePipeline> = .None
+    update_aimed_group: Option<pe_gpu_abi.BindGroup> = .None
+    scene_entries: Vec<pe_gpu_abi.BindGroupEntry> = Vec.new<pe_gpu_abi.BindGroupEntry>()
     /// Takes the means that light everything past the wide grid
     far: pe_gpu_abi.ComputePipeline
     far_group: Option<pe_gpu_abi.BindGroup> = .None
@@ -125,13 +135,49 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
     Bounce {
         probes, next, count, rows, patches: move patches, volumes, carry, moved, glide, pace, volume_image: image
         radiance_cache, rc_cells, rc_resolve
+        probe_code: code
         classifier: if extra > 0u64 { .Some(k.dev.create_compute_pipeline(0u32, code, "classify_probe_boxes", false)?) } else { .None }
-        list: k.buffer(.Rest, "probes to update", (count.to_u64() + 1u64 + AIMS + extra) * 4u64, kept)?
+        list: k.buffer(.Rest, "probes to update", (count.to_u64() + AIM_TAIL + extra) * 4u64, kept)?
         volumes_out: k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
         update: k.dev.create_compute_pipeline(0u32, code, "update_probes", false)?
         far: k.dev.create_compute_pipeline(0u32, code, "far_light", false)?
         glide_group: k.dev.create_bind_group(glide.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, probes), whole(1u32, next), whole(3u32, pace), whole(4u32, halfway)])?
         carry_group: k.dev.create_bind_group(carry.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, probes), whole(1u32, next), whole(2u32, moved)])?
+    }
+}
+
+priv fn Bounce.build_aim_groups(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice) fails { pe_gpu_abi.AbiError } {
+    if b.scene_entries.is_empty() { return }
+    if b.aim_pipe is .Some(aim_pipe) {
+        let (rows_id, cells_id) = (0u32, 0u32)
+        for entry in b.scene_entries.view_of() {
+            if entry.binding == 28u32 { rows_id = entry.res_id }
+            else if entry.binding == 29u32 { cells_id = entry.res_id }
+        }
+        if b.aim_group is .None || b.aim_bindings != [rows_id, cells_id] {
+            if b.aim_group is .Some(old) { let _ = d.retire_resource(old.lease) }
+            let aim_entries = Vec.new<pe_gpu_abi.BindGroupEntry>()
+            for entry in b.scene_entries.view_of() {
+                if entry.binding == 0u32 || entry.binding == 28u32 || entry.binding == 29u32 || entry.binding == 58u32 || entry.binding == 59u32 {
+                    aim_entries.push(entry)
+                }
+            }
+            aim_entries.push(whole(10u32, b.list))
+            aim_entries.push(whole(13u32, b.rows))
+            b.aim_group = .Some(d.create_bind_group(aim_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, aim_entries.view_of())?)
+            b.aim_bindings = [rows_id, cells_id]
+        }
+    }
+    if b.update_aimed is .Some(update_aimed) {
+        let entries = [b.scene_entries[i] for i in 0u64..b.scene_entries.len()]
+        entries.push(whole(6u32, b.probes))
+        entries.push(whole(7u32, b.next))
+        entries.push(whole(10u32, b.list))
+        entries.push(whole(13u32, b.rows))
+        entries.push(view(32u32, b.volumes_out))
+        entries.push(whole(BIND_RADIANCE_CACHE, b.radiance_cache))
+        if b.update_aimed_group is .Some(old) { let _ = d.retire_resource(old.lease) }
+        b.update_aimed_group = .Some(d.create_bind_group(update_aimed.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries.view_of())?)
     }
 }
 
@@ -154,6 +200,9 @@ pub fn Bounce.group(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice, scene: [pe_gpu_a
             }
         }
     }
+    b.scene_entries.clear()
+    for i in 0u64..scene.len() { b.scene_entries.push(scene[i]) }
+    if b.aim_pipe is .Some(_) { b.build_aim_groups(mut d)? }
     let entries = [scene[i] for i in 0u64..scene.len()]
     entries.push(whole(6u32, b.probes))
     entries.push(whole(7u32, b.next))
@@ -175,6 +224,11 @@ pub fn Bounce.ask(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice, list: [u32]) fails
 /// The rows of the lamps whose light is worth aimed rays, `AIMS` at the most.
 pub fn Bounce.aim(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice, lamps: [u32]) fails { pe_gpu_abi.AbiError } {
     if b.aims.view_of() == lamps { return }
+    if lamps.len() > 0u64 && b.aim_pipe is .None {
+        b.aim_pipe = .Some(d.create_compute_pipeline(0u32, b.probe_code, "aim_lamps", false)?)
+        b.update_aimed = .Some(d.create_compute_pipeline(0u32, b.probe_code, "update_probes_aimed", false)?)
+        b.build_aim_groups(mut d)?
+    }
     let bytes = Vec.with_capacity<u8>((lamps.len() + 1u64) * 4u64)
     push_word(mut bytes, lamps.len().to_u32())
     for row in lamps { push_word(mut bytes, row) }
@@ -206,7 +260,16 @@ pub fn Bounce.record(mut b: Bounce, mut e: pe_gpu_abi.CommandEncoder, group: pe_
     if probes > 0u32 && b.trace_nodes > 0u64 && b.classifier is .Some(classifier) && b.classifier_group is .Some(reads) {
         run_over(mut e, "probe box interiors", classifier, reads, (b.trace_nodes.to_u32() + 63u32) / 64u32, 1u32)
     }
-    run_over(mut e, "multi-bounce DDGI", b.update, group, (probes * PROBE_LANES + texels + 63u32) / 64u32, 1u32)
+    let aimed = probes > 0u32 && !b.aims.is_empty()
+    if aimed {
+        if b.aim_pipe is .Some(aim_pipe) && b.aim_group is .Some(reads) {
+            run_over(mut e, "lamp spots", aim_pipe, reads, 1u32, 1u32)
+        }
+    }
+    let (ddgi_pipe, ddgi_group) = if aimed {
+        if b.update_aimed is .Some(ua) && b.update_aimed_group is .Some(ag) { (ua, ag) } else { (b.update, group) }
+    } else { (b.update, group) }
+    run_over(mut e, "multi-bounce DDGI", ddgi_pipe, ddgi_group, (probes * PROBE_LANES + texels + 63u32) / 64u32, 1u32)
     if (probes > 0u32 || texels > 0u32) && b.rc_resolve_group is .Some(rc_grp) {
         run_over(mut e, "radiance cache resolve", b.rc_resolve, rc_grp, (b.rc_cells + 63u32) / 64u32, 1u32)
     }

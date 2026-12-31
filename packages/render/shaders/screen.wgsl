@@ -65,13 +65,12 @@ fn z_at(uv:vec2f)->f32{
     let p=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
     return textureLoad(depth_map,p,0);
 }
-fn ssr_probe_dir(p:SSRProbe,n:vec3f)->vec3f{
-    let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
-    let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
-    let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
+fn ssr_probe_dir(pos_w:u32,sh0:vec4u,sh1_xy:vec2u,n:vec3f)->vec3f{
+    let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+    let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+    let y0=unpack2x16float(sh1_xy.x);let y1=unpack2x16float(sh1_xy.y);
     // As probe_light in light.wgsl.
-    let w=p.pos.w;
-    let balance=vec3f(bitcast<vec3i>(vec3u(w<<18u,w<<9u,w))>>vec3u(23u))*(1./255.);
+    let balance=vec3f(bitcast<vec3i>(vec3u(pos_w<<18u,pos_w<<9u,pos_w))>>vec3u(23u))*(1./255.);
     let x=vec3f(x0,x1.x);let y=vec3f(y0,y1.x);let z=vec3f(r1.y,x1.y,y1.y);
     let all=vec3f(r0,r1.x)*(1.+dot(balance,n*n));
     let s=n*abs(n);
@@ -92,18 +91,16 @@ fn ssr_probe_gather(p:vec3f,r:vec3f,level:u32)->vec4f{
     let w=fract(b);
     let lo=grid_wrap(vec3u(floor(b)),shift,dims);
     let hi=grid_wrap(vec3u(floor(b))+1u,shift,dims);
+    let first=grid_first(level);
     var acc=vec4f(0.);
-    for(var j=0u;j<4u;j++){
-        let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
-        let row=grid_first(level)+dims.x*(select(lo.z,hi.z,k.y)+select(lo.y,hi.y,k.x)*dims.z);
-        let t=select(1.-w.yz,w.yz,k);
-        let sp=t.x*t.y;
-        let pa=gi_probes[row+lo.x];
-        let ta=sp*(1.-w.x)*ssr_probe_there(pa.pos.w);
-        if ta>0.{acc+=vec4f(ssr_probe_dir(pa,r)*ta,ta);}
-        let pb=gi_probes[row+hi.x];
-        let tb=sp*w.x*ssr_probe_there(pb.pos.w);
-        if tb>0.{acc+=vec4f(ssr_probe_dir(pb,r)*tb,tb);}
+    for(var j=0u;j<8u;j++){
+        let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
+        let t=select(1.-w,w,k);
+        let slot=select(lo,hi,k);
+        let idx=first+slot.x+dims.x*(slot.z+slot.y*dims.z);
+        let pos_w=gi_probes[idx].pos.w;
+        let tap=t.x*t.y*t.z*ssr_probe_there(pos_w);
+        if tap>0.{acc+=vec4f(ssr_probe_dir(pos_w,gi_probes[idx].sh0,gi_probes[idx].sh1.xy,r)*tap,tap);}
     }
     if acc.w<.001{return vec4f(0.);}
     return vec4f(acc.xyz/acc.w,share*sat(acc.w*2.));

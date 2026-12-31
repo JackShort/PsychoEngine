@@ -651,7 +651,9 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
       c=grid_corners(biased,v);
       first=v.first;dx=v.dims.x;dz=v.dims.z;
    }
-   var sum:ProbeLight;var total=0.;
+   // Single-direction gather (probe bounces & glossy reflections): accumulate `along` and `least`
+   // directly (7 live floats instead of 16 in `ProbeLight`), algebraically identical to `probe_light`.
+   var sa=vec4f(0.);var sl=vec3f(0.);
    for(var j=0u;j<8u;j++){
       let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
       let t=select(1.-c.w,c.w,k);
@@ -665,9 +667,20 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
-      if w>0.{add_probe(&sum,pos_u.w,field[idx].sh0,sh1.xy,n,n,w);total+=w;}
+      if w>0.{
+         let sh0=field[idx].sh0;
+         let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+         let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+         let y0=unpack2x16float(sh1.x);let y1=unpack2x16float(sh1.y);
+         let bal=probe_balance(pos_u.w);
+         let en=vec3f(r0,r1.x)*(1.+dot(bal*n,n));
+         let cx=vec3f(x0,x1.x);let cy=vec3f(y0,y1.x);let cz=vec3f(r1.y,x1.y,y1.y);
+         let sn=n*abs(n);
+         sa+=vec4f((en+n.x*cx+n.y*cy+n.z*cz)*w,w);
+         sl+=(en+sn.x*cx+sn.y*cy+sn.z*cz)*w;
+      }
    }
-   return vec4f(probe_light(sum.n,sum,n)/max(.0001,total),total);
+   return vec4f(max(vec3f(0.),max(sa.xyz,PROBE_LEAST*sl))/max(.0001,sa.w),sa.w);
 }
 // Probe light about two directions from the same taps: `n` places and
 // weighs them as for diffuse light, and `r` is read from them too, such as
