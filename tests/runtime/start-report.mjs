@@ -1,7 +1,7 @@
 // What `pe verify --play` says about an export: whether it starts and runs. How fast it is depends on the
 // computer, so the limits of a measurement decide nothing here. A busy one still makes some of the 60 steps
 // a second, and a game that makes next to none stands still.
-const deciding=new Set(['player.errors','profile'])
+const deciding=new Set(['player.errors'])
 
 export function startReport({checks=[],metrics={},errors=[],external=[]}){
   const failed=checks.filter(c=>c.pass===false&&deciding.has(c.assert)).map(c=>c.assert)

@@ -88,3 +88,50 @@ export function sizes(files){
 }
 // What the names of the files end in that hold one stream, see the loader in runtime.mjs.
 export const endings=pin=>pin.piece?Array.from({length:Math.ceil(pin.bytes/pin.piece)},(_,i)=>'.'+i):['']
+
+// Files that the first picture needs, on their way before the game can ask for them. An export made with
+// `readAhead` names them in its manifest, see export_opening.blood.
+export class ReadAhead{
+  constructor(lanes,read=(href,how)=>fetch(href,how)){
+    this.lanes=lanes;this.read=read;this.waits=new Map();this.reads=new Map();this.running=0
+  }
+  // Pairs of a name and an address, in the order in which they are read.
+  add(list){
+    for(const [name,href] of list)this.waits.set(name,href)
+    clearTimeout(this.end)
+    // What nobody asked for by then makes room again. The browser's own cache still has it.
+    this.end=setTimeout(()=>{this.waits.clear();this.reads.clear()},180000)
+    this.end.unref?.()
+    this.next()
+  }
+  next(){
+    for(const [name,href] of this.waits){
+      if(this.running>=this.lanes)return
+      this.waits.delete(name)
+      this.running++
+      const read=this.read(href,{priority:'low'})
+        .then(async answer=>answer.ok?new Response(await answer.arrayBuffer(),{headers:answer.headers}):null)
+        .catch(()=>null)
+      this.reads.set(href,read)
+      read.then(()=>{this.running--;this.next()})
+    }
+  }
+  // The whole answer, handed out once. One that has not set out yet goes the usual way.
+  take(name,href){
+    this.waits.delete(name)
+    const read=this.reads.get(href)
+    this.reads.delete(href)
+    return read
+  }
+}
+// The files of one part of `manifest.opening` as pairs for `add`. What an earlier visit left in the store is
+// not sent again, and one that lies on its host in pieces goes the usual way.
+export async function openingFiles(manifest,part,base,kept){
+  const have=new Set((await kept?.old?.keys().catch(()=>[])??[]).map(({url})=>new URL(url).pathname.slice(1)))
+  const list=[]
+  for(const name of manifest.opening?.[part]??[]){
+    const file=manifest.files[name],packed=file?.brotli?.only===1,pin=packed?file.brotli:file
+    if(pin&&!pin.piece&&!have.has(pin.sha256))list.push([name,new URL(name,base).href+(packed?'.br':'')])
+  }
+  return list
+}

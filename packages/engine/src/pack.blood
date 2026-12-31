@@ -1405,6 +1405,8 @@ pub struct WebExportRequest {
     pub debug_draw: bool
     pub zip_output: Option<str>
     pub include_frontend: bool
+    /// Plays the finished export once, so that its page can read ahead what the first picture needs
+    pub read_ahead: bool = false
 }
 
 pub fn WebExportRequest.defaults(project_dir: str, output_dir: str) -> WebExportRequest {
@@ -2322,6 +2324,13 @@ priv fn export_web_files(
         .None => .None
     }
 
+    if req.read_ahead {
+        match name_opening_files(req.output_dir, home, opts.max_file_bytes) {
+            .Ok(sha) => manifest_sha256 = sha
+            .Err(f) => warnings.push("Nothing is read ahead for the first picture. ${f.message}")
+        }
+    }
+
     // 12. Optional deterministic PKZIP packaging
     let zip_bytes_len: u64 = 0u64
     let zip_sha_opt: Option<str> = .None
@@ -3165,8 +3174,12 @@ pub fn copy_web_export_dir(
 }
 
 /// Marks a finished web export so its player enables the debug draw pass (`pack.rs::mark_debug_draw`).
-/// Only the two manifest copies (and their `.gz` sidecars) change; game files and build ID stay identical.
 pub fn mark_debug_draw_dir(dir: str, max_file_bytes: Option<u64>) -> Result<WebVerifyReport, EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } { mark_export_dir(dir, "debugDraw", "true", max_file_bytes) }
+
+/// Sets one field of the manifest of a finished web export.
+/// Only the two manifest copies (and their `.gz` sidecars) change; game files and build ID stay identical.
+fn mark_export_dir(dir: str, key: str, value: str, max_file_bytes: Option<u64>) -> Result<WebVerifyReport, EngineFault>
 needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
     let m_txt = std.sys.Fs.read_text("${dir}/manifest.json") catch {
         _ => return .Err(EngineFault.new("io_error", "cannot read '${dir}/manifest.json'"))
@@ -3177,12 +3190,12 @@ needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
     }
     let build = j_req_str(mv, "build")?
     let folder = "app-${build}"
-    let mj = JsonOut.with_capacity(m_txt.len() + 32u64)
+    let mj = JsonOut.with_capacity(m_txt.len() + value.len() + 32u64)
     mj.push_byte(123u8)
     let first_k = true
     if mv is .Object { keys, values } {
         for i in 0u64..keys.len() {
-            if keys[i] == "debugDraw" { continue }
+            if keys[i] == key { continue }
             if !first_k { mj.push_byte(44u8) }
             first_k = false
             mj.push_str(keys[i])
@@ -3191,7 +3204,10 @@ needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
         }
     }
     if !first_k { mj.push_byte(44u8) }
-    mj.push_raw("\"debugDraw\":true}")
+    mj.push_str(key)
+    mj.push_byte(58u8)
+    mj.push_raw(value)
+    mj.push_byte(125u8)
     let out_manifest = std.bytes.of_str(mj.into_str())
     let out_gz = gzip_compress_bytes(out_manifest.view_of())
     check_file_size_limit("manifest.json", out_manifest.len(), max_file_bytes)?

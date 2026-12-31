@@ -1,0 +1,26 @@
+/// The files that an export needs for its first picture, named in its manifest.
+///
+/// A page learns what its picture needs only once the renderer has drawn one, and until then the connection
+/// lies idle for seconds. So the finished export is played once here, and the files it asked for go into
+/// `opening`. The player sets them out as soon as it has its world, see `ReadAhead` in web/keep.mjs.
+namespace engine
+
+/// Plays the export in `dir` and names its first files in the manifest. Gives the digest of the new manifest.
+fn name_opening_files(dir: str, engine_home: str, max_file_bytes: Option<u64>) -> Result<str, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let manifest = std.sys.Fs.read_text("${dir}/manifest.json") catch { _ => return .Err(EngineFault.new("io_error", "cannot read '${dir}/manifest.json'")) }
+    let build = j_req_str(parse_json_obj(manifest)?, "build")?
+    let folder = std.sys.Fs.resolve(dir) catch { _ => dir.clone() }
+    let home = std.sys.Fs.resolve(engine_home) catch { _ => engine_home.clone() }
+    // The game runs for some seconds after the menu, for the files that its first moves add
+    let input = parse_json_obj("{\"operation\":\"export.opening\",\"args\":{\"build\":${std.json.encode<str>(build)},\"seconds\":8}}")?
+    let work = work_folder(.None, "opening")
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let report = run_browser_harness(home, folder, "", work, input)?
+    if j_opt_str(report, "verdict") != .Some("pass") {
+        let why = j_opt_str(report, "reason") ?? "it reported ${std.json.encode<std.json.Value>(picture_field(report, "errors"))}"
+        return .Err(EngineFault.new("verify_failed", "the export did not run: ${why}"))
+    }
+    let done = mark_export_dir(dir, "opening", std.json.encode<std.json.Value>(picture_field(report, "opening")), max_file_bytes)?
+    .Ok(done.manifest_sha256.clone())
+}

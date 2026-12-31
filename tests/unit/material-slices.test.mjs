@@ -23,7 +23,7 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
     GpuPolicy,streamPolicy,
     now:()=>slow?clock+=100:clock,
     reading:[],activeLoads:0,activePages:0,loadGeneration:1,pageWorker:null,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
-    virtualPages:{reset(){}},
+    virtualPages:{reset(){}},manifest:{files:{}},
     kept:null,decoders:[],complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
     scenery:{pages:Array.from({length:pages},(_,i)=>({id:i+1,name:'page'+i}))},
     renderer:{

@@ -98,6 +98,16 @@ A browser shows a line of text and a bar until the first picture is there. To sh
 
 The page comes before everything else, so keep it small. The folder can hold 16 MiB. A failure replaces the page with its message. Desktop programs have no such page and leave the folder out.
 
+## The first picture in full detail
+
+A game shows its first picture with coarse textures and distant models and replaces them as the detail arrives. The page learns which files the picture needs only once it has drawn one, and until then the connection lies idle for seconds. `--read-ahead` closes that gap:
+
+```sh
+./pe export ./game --output dist/site --read-ahead
+```
+
+It plays the finished export once in a browser without a window and names in the manifest, under `opening`, what the menu asked for (`view`) and what the first eight seconds of play added (`later`). The page then sets these files out while it still prepares the world, twelve at a time over HTTP/2 and two over HTTP/1. Every file is checked as always, one that is stored from an earlier visit is not sent again, and a file that the list lacks loads as before. Let the menu wait for the full picture with `presentation.startup.viewTimeoutMs`. Without a browser the export is made all the same and says in `warnings` that nothing is read ahead.
+
 ## Background jobs
 
 The CLI and MCP server start workers for `script.submit`, `build.create` and film rendering. The submitting command may exit once it returns a job ID. Use `job.status` to observe progress without starting work. Use `job.wait` to wait for completion or resume an interrupted job in its original session. After a timeout, keep the same ID. Retrying the original request with its key is safe. A lease prevents a late worker from publishing over its replacement.

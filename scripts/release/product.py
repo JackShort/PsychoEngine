@@ -38,7 +38,7 @@ ACCEPTED_TRIPLES = {
 MAC_DYLIB_RE = re.compile(r"lib(?:SDL3|crypto|ssl|brotli(?:dec|enc|common))(?:\.[0-9]+)*\.dylib")
 SCHEMA = "psychoengine.distribution.v1"
 RUNTIME = (
-    "harness cinema-worker cinema-encode cinema-runtime cinema-mix measure shots profile start-report "
+    "harness cinema-worker cinema-encode cinema-runtime cinema-mix measure shots profile opening start-report "
     "forward-cost gi-cost diagnostics-view diagnostics geometry-residency gi"
 ).split()
 DOCUMENTS = """

@@ -869,6 +869,7 @@ let explicitTransfer
 const transferPolicy={"probe":[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0],"open":[3,0,3,1,3,0,6,1,3,0,3,9,3,0,6,9,3,0,3,1,3,0,6,1,3,0,3,9,3,0,6,9,2,0,2,1,2,0,5,1,2,0,2,8,2,0,5,8,3,0,3,1,3,0,6,1,3,0,3,9,3,0,6,9],"read":[null,null,["","keep",3,3,0],["","default",4,4,0],["","reload",0,0,0],[".br","keep",6,3,0],[".br","default",7,4,0],[".br","reload",0,0,0],[".br","keep",9,9,1],[".br","default",10,10,1],[".br","reload",0,0,1]],"absent":[403,404,406],"max":536870912,"room":262144,"tail":65536,"overlap":262144,"decoder":1048576}
 let brotliDecoder
 let kept=null // The store of an earlier visit, see keep.mjs.
+let ahead=null // What is read before it is asked for, see ReadAhead there.
 // Bootstrapping must work without Content-Encoding or a running player.
 // The helper always has a canonical raw route and never requests itself.
 function hasTransfer(files) {
@@ -984,7 +985,8 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
       if (stored && !stored.every(Boolean)) { leave(stored.filter(Boolean)); stored=null }
       signal?.throwIfAborted()
       if(cache==='keep' && !stored)continue
-      const answers=stored ?? (early ? [early.response] : await Promise.all(parts.map(part=>fetch(url.href+suffix+part,{cache,signal}))))
+      const near=!stored && !pin.piece ? await ahead?.take(name,url.href+suffix) : null
+      const answers=stored ?? (near ? [near] : early ? [early.response] : await Promise.all(parts.map(part=>fetch(url.href+suffix+part,{cache,signal}))))
       const bad=answers.find(answer=>!answer.ok)
       if(bad) {
         leave(answers)
@@ -994,9 +996,10 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
       const packed=suffix && answers[0].headers.get('Content-Encoding')!=='br'
       if (!packed) nearingEnd?.()
       const compiled = module && !packed && !pin.piece && WebAssembly.compileStreaming ? WebAssembly.compileStreaming(answers[0].clone()).catch(()=>null) : null
-      if (stored) nearingEnd?.()
-      let bytes = packed ? await (stored ? wholeBytes(name,answers,pin.bytes) : bodyBytes(name,answers,pin.bytes,nearingEnd)) :
-        stored ? await wholeBytes(name,answers,file.bytes,into) :
+      const whole=stored||near
+      if (whole) nearingEnd?.()
+      let bytes = packed ? await (whole ? wholeBytes(name,answers,pin.bytes) : bodyBytes(name,answers,pin.bytes,nearingEnd)) :
+        whole ? await wholeBytes(name,answers,file.bytes,into) :
         into && answers[0].body || pin.piece ? await bodyBytes(name,answers,file.bytes,undefined,into) : await answers[0].arrayBuffer()
       if (packed) {
         await checked(name+'.br',bytes,file.brotli)
@@ -1009,7 +1012,7 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
         } catch(e) { step=absent; throw e }
       }
       await checked(name,bytes,file)
-      if (keep && !stored) answers.forEach((answer,i)=>keep.add(sum+parts[i],answer.url))
+      if (keep && !stored) answers.forEach((answer,i)=>keep.add(sum+parts[i],answer.url||url.href+suffix))
       if (module) return (await compiled) || WebAssembly.compile(bytes)
       return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
     } catch(e) {
@@ -1020,6 +1023,28 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
   throw error
 }
 
+// Sets out the files that the export says the first picture needs: `view` during the start, and `later`,
+// those of the first seconds of play, once the picture is complete.
+async function readOpening(part){
+  const names=manifest.opening?.[part]
+  if(!names?.length)return
+  try{
+    const {ReadAhead,openingFiles}=await import('./keep.mjs')
+    const list=await openingFiles({files:manifest.files,opening:{[part]:names}},part,import.meta.url,kept)
+    if(!list.length)return
+    // Few connections at once, as over HTTP/1, must keep room for the start itself.
+    const own=performance.getEntriesByName(new URL('./player.js',import.meta.url).href).at(-1)
+    const lanes=/^h[23]/.test(own?.nextHopProtocol??'')?12:2
+    const pages=list.filter(([name])=>name.endsWith('.mesh'))
+    if(pages.length){
+      startReader(true)
+      try{pageReader?.postMessage({files:[],ahead:pages,lanes,decoder:hasTransfer(manifest.files)&&manifest.files['transfer.wasm'],direct:!!explicitTransfer,store:!!kept})}
+      catch{stopReader(true)}
+    }
+    ahead??=new ReadAhead(lanes)
+    ahead.add(list.filter(([name])=>!name.endsWith('.mesh')))
+  }catch(e){console.warn('Nothing is read ahead: '+message(e))}
+}
 function nextGeneration(){
   stopReader(false)
   streamAbort.abort()
@@ -1349,6 +1374,8 @@ async function start(data) {
     ...programs.map(name=>asset(name).catch(()=>null))
   ])
   const loaded = now()
+  // The start computes for seconds from here on and leaves the connection idle
+  if (!planar) readOpening('view')
   source = JSON.parse(text(world))
   scenery = planar ? {materials:[],pages:[]} : JSON.parse(text(meta))
   base = foundation
@@ -1544,6 +1571,8 @@ function readLocal({id,file,url}) {
     .finally(()=>activePages--)
 }
 function stopReader(retry){
+  // With nothing to cancel it may stay, and with it what it has read ahead
+  if(!retry&&!pageReads.size)return
   pageReader?.terminate()
   pageReader=null
   if(retry){
@@ -1552,8 +1581,8 @@ function stopReader(retry){
   }else activePages-=pageReads.size
   pageReads.clear()
 }
-function startReader(){
-  if(localReads||pageReader||!pageWorker)return
+function startReader(early){
+  if(localReads||pageReader||!pageWorker&&!early)return
   try{
     const reader=pageReader=new Worker(readerURL,{type:'module',name:'PsychoEngine page reads'})
     reader.onerror=reader.onmessageerror=event=>{
@@ -1598,7 +1627,12 @@ function returnPage(row){
   },0)
 }
 let readerStore
-async function fetchPages({files,decoder,direct,store}){
+async function fetchPages({files,decoder,direct,store,ahead:list,lanes}){
+  if(list){
+    const {ReadAhead}=await import('./keep.mjs')
+    ahead??=new ReadAhead(lanes)
+    ahead.add(list)
+  }
   // A hosted build may use the cross-build store. Read its old responses
   // here. Keep the rate-limited writer and quota accounting on one worker.
   if(store){
@@ -1627,6 +1661,10 @@ function stream(earlyOnly=false,opening=false) {
     let more
     do{more=upload();startEarly()}while(more&&now()-begin<budget)
     return
+  }
+  if(!opening&&manifest.opening?.later){
+    readOpening('later')
+    delete manifest.opening.later
   }
   // One upload a frame, and more while the next is only a copy.
   const begin=now()

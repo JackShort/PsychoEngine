@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import fs from 'node:fs'
 import test from 'node:test'
-import {openKept, sizes} from '../../web/keep.mjs'
+import {ReadAhead, openKept, openingFiles, sizes} from '../../web/keep.mjs'
 
 const sha=text=>createHash('sha256').update(text).digest('hex')
 // As much of a browser's store as the page uses.
@@ -146,5 +146,51 @@ test('a file in pieces is read as one, kept in its pieces and loaded again when 
     site.stores.clear()
     await assert.rejects(visit(true,bad))
     await assert.rejects(visit(false,bad))
+  }
+})
+
+test('files of the first picture are read ahead in order, a few at once, and handed out once',async()=>{
+  const sent=[],open=new Map()
+  const ahead=new ReadAhead(2,href=>{sent.push(href);return new Promise(done=>open.set(href,done))})
+  ahead.add(['a','b','c','d'].map(name=>[name,'/'+name]))
+  assert.deepEqual(sent,['/a','/b'])
+  // One that is asked for before it set out goes the usual way and is not sent twice
+  assert.equal(ahead.take('c','/c'),undefined)
+  const first=ahead.take('a','/a')
+  open.get('/a')(new Response('A',{headers:{'Content-Encoding':'br'}}))
+  const answer=await first
+  assert.equal(await answer.text(),'A')
+  assert.equal(answer.headers.get('Content-Encoding'),'br')
+  assert.equal(ahead.take('a','/a'),undefined)
+  assert.deepEqual(sent,['/a','/b','/d'])
+  // One that the host does not have is asked for again by the loader itself
+  open.get('/b')(new Response(null,{status:404}))
+  assert.equal(await ahead.take('b','/b'),null)
+  clearTimeout(ahead.end)
+})
+
+test('the list of the first picture leaves out what is stored, in pieces or gone',async()=>{
+  const files={
+    'a.mat':{sha256:'1'},'b.mesh':{sha256:'2',brotli:{sha256:'3',only:1}},'c.mesh':{sha256:'4',brotli:{sha256:'5',only:1}},
+    'd.mesh':{sha256:'6',brotli:{sha256:'7',only:1,piece:10}},
+  }
+  const manifest={files,opening:{view:['b.mesh','a.mat','c.mesh','d.mesh','gone.mat']}}
+  const base='https://game.test/app-1/runtime.mjs',kept={old:{keys:async()=>[{url:'https://game.test/5'}]}}
+  const list=await openingFiles(manifest,'view',base,kept)
+  assert.deepEqual(list,[['b.mesh','https://game.test/app-1/b.mesh.br'],['a.mat','https://game.test/app-1/a.mat']])
+  assert.deepEqual(await openingFiles(manifest,'later',base,null),[])
+})
+
+test('the loader takes a file that was read ahead, checks it and asks again if it is damaged',async()=>{
+  const source=fs.readFileSync('web/runtime.mjs','utf8'),url='https://game.test/app-1/runtime.mjs',plain='0123456789'
+  const part=source.slice(source.indexOf('let explicitTransfer'),source.indexOf('function nextGeneration()'))
+    .replaceAll('import.meta.url',JSON.stringify(url)).replaceAll('self.location.origin','"https://game.test"')
+  const manifest={build:'1',files:{'a.mat':{bytes:10,sha256:sha(plain)}}}
+  for(const [early,asked] of [[plain,0],['012345678x',1],['0123',1]]){
+    let sent=0,reads=0
+    const once={take:async()=>reads++?undefined:new Response(early)}
+    const asset=new Function('manifest','fetch','reads',`${part}\nahead=reads\nreturn asset`)(manifest,async()=>{sent++;return new Response(plain)},once)
+    assert.equal(new TextDecoder().decode(await asset('a.mat')),plain)
+    assert.equal(sent,asked)
   }
 })

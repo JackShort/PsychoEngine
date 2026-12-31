@@ -190,7 +190,8 @@ export function startupTransfer(manifest,files,firstBytes){
   return {wire,encoding,received,estimated,firstBytes,repeats,direct,estimates,records:files.length}
 }
 // `show(label)` takes a picture of the menu and of the running game. A picture holds the page up, so a measurement has none.
-export async function profileRelease({page,report,url,manifest,args,transfer,show}){
+// With `own` the page keeps the quality that it chooses for a visitor.
+export async function profileRelease({page,report,url,manifest,args,transfer,show,own}){
   const compact=report.profile==='compact', warm=!!args.warm
   const duration=Math.max(3,args.seconds??15)
   const link=compact?{mbps:10,rtt:80}:{mbps:20,rtt:50}
@@ -213,11 +214,13 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
   if(frameLimit!=='auto'&&(!portable||![30,40,60,90,120].includes(frameLimit)))throw Error('Fixed frameLimit requires a supported cap and portable UI')
   report.settings={warm,duration,link,scale,frameLimit,route:args.actions?'custom':workload.name||'play',
     project:manifest.project,startNode,schedule,motion:true,portable,protocol:3}
-  await page.addInitScript(({profile,scale,frameLimit})=>{
-     if(frameLimit!=='auto')localStorage.setItem('game.renderer.cadence',String(frameLimit))
-     localStorage.setItem('game.renderer.profile',profile)
-     localStorage.setItem('game.renderer.resolution',String(scale))
-     localStorage.setItem('banner-preferences',JSON.stringify({profile,scale,sound:true,volume:0}))
+  await page.addInitScript(({profile,scale,frameLimit,own})=>{
+     if(!own){
+        if(frameLimit!=='auto')localStorage.setItem('game.renderer.cadence',String(frameLimit))
+        localStorage.setItem('game.renderer.profile',profile)
+        localStorage.setItem('game.renderer.resolution',String(scale))
+        localStorage.setItem('banner-preferences',JSON.stringify({profile,scale,sound:true,volume:0}))
+     }
      const hist=window.sampled={frames:[],cpu:[],gpu:[],buffers:[],adjustments:[],capture:{},skips:[]}
      const split=(items,N,out)=>{for(let i=0;i<items.length;i+=N)out.push(Array.from(items.subarray(i,i+N)))}
      new PerformanceObserver(list=>{
@@ -234,7 +237,7 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
             }
          }
      }).observe({type:'mark',buffered:true})
-  },{profile:report.profile,scale,frameLimit})
+  },{profile:report.profile,scale,frameLimit,own})
   let cold
   const load=async()=>{
     const bytes=transfer.bytes
