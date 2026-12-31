@@ -64,6 +64,8 @@ The noise rows come from a cook whose two coarser levels still used a box filter
 | Terrain | Main ground layer | Variation layer | Trail layer | Rock on slopes, else shore |
 | Fixed surface | Its surface | Its surface | A textured decal, else its surface | Its surface |
 
+A solid [custom material](custom-materials.md) can read several surfaces with `oe_sample`, each at a place of its own. In a block of 4 × 2 pixels each one asks for a read of its own, up to eight, in the order in which the code reads them. Pixels left over ask as above. A material that the engine cannot draw from notes, such as one with holes in the ordinary path, asks for its `baseSurface` alone, and other surfaces stay at 512.
+
 Parallax moves a relief material's reads by up to the height divided by the cosine of the view angle, at most five times the height. Asking for both ends of that shift covers what the forward pass reads while the shift is shorter than a tile. Every colour tile also brings the relief tile under it, so a material's relief needs no requests of its own. A decal is found as the forward pass finds it: the topmost textured decal whose box holds the pixel and whose surface streams. Terrain layers are asked for where the blend can show them. The forward pass warps the main ground layers by up to a tenth of their repeat, which the requests leave out.
 
 **Several views.** Every view of a frame adds its requests to the same bits: the first view clears them, each view gathers its own pixels with the same rotation, and the last view starts the readback. A split screen therefore asks for what every view sees.

@@ -59,6 +59,24 @@ priv const NOT_PLAIN: str = "const PLAIN:bool=false;"
 /// Where the first two copies of `told_surface` may stop
 priv const SPOKEN: str = "/*OE_MATERIAL_HAS_SPOKEN*/"
 
+/// How a material reads a surface that lies in tiles, and where the last copy of it speaks
+priv const READS_TILES: str = "if virtual_layer(slot){return virtual_baked(slot,p,ds,dt);}"
+priv const NOTED_TOLD: str = "let t=told_surface_noted(0u,v,by);"
+
+/// A material may read several surfaces, each at a place of its own. The pixels of a block of four by two
+/// take turns to ask for the tile of one read, and those without a turn ask as for any other model.
+priv const NOTE_READS: str = r#"
+var<private> vt_listens:bool;
+var<private> vt_phase:u32;
+var<private> vt_reads:u32;
+var<private> vt_asked:u32;
+fn note_read(slot:u32,p:vec2f,ds:vec2f,dt:vec2f){
+    if !vt_listens{return;}
+    if vt_reads==vt_phase{vt_asked=virtual_tile(slot,p,ds,dt);}
+    vt_reads+=1u;
+}
+"#
+
 /// The program of one material that writes notes and fills the thin G-buffer from them. `linked` is
 /// its text without light. `tiles` says whether that asks for tiles of surfaces.
 pub fn noted_text(linked: str, tiles: bool) -> str fails { NotesError } {
@@ -74,6 +92,13 @@ pub fn noted_text(linked: str, tiles: bool) -> str fails { NotesError } {
     let copies = note_copies(src)?
     let own = std.text.replace(WGSL_NOTES, "/*OE_NOTE_FIELDS*/", if tiles { "@location(2) tiles:u32," } else { "" })
     own = std.text.replace(own, "/*OE_NOTE_OUT*/", if tiles { "out.tiles=virtual_request_grad_local(v,by.dx,by.dy,by.ds,by.dt,by.ldx,by.ldy);" } else { "" })
+    if tiles && count_marks(src, READS_TILES) == 1u64 && count_marks(own, NOTED_TOLD) == 1u64 {
+        src = std.text.replace(src, READS_TILES, "if virtual_layer(slot){note_read(slot,p,ds,dt);return virtual_baked(slot,p,ds,dt);}")
+        own = std.text.replace(own, NOTED_TOLD, "vt_phase=u32(px.x&1)|(u32(px.y&1)<<1u)|(u32(px.x&2)<<1u);vt_listens=true;\n    ${NOTED_TOLD}")
+        own = std.text.replace(own, "out.tiles=virtual_request", "if vt_asked!=0u{out.tiles=vt_asked;}else{out.tiles=virtual_request")
+        own = std.text.replace(own, "by.ldx,by.ldy);\n    return out;", "by.ldx,by.ldy);}\n    return out;")
+        copies = join_text([NOTE_READS, copies])
+    }
     join_text(["enable primitive_index;", src, own, copies])
 }
 
