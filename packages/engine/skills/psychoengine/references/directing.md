@@ -59,7 +59,7 @@ To deliver without a proof, use `--action render` with the same shot options and
 | review | 1280×720 | 3 × 2 | 4 |
 | master | 3840×2160 | 8 × 4 | 8 |
 
-Use resolution "720p", "1080p", "4k" or an even [width,height] pair. Estimate reports draw counts and memory and storage estimates. It does not predict the render time. Preview one frame to learn that.
+Use resolution "720p", "1080p", "4k" or an even [width,height] pair. Estimate reports draw counts and memory and storage estimates. With benchmark:true it also draws the first two frames and tells in estimate.timing how long all would take.
 
 ## Path trace a film
 
