@@ -147,11 +147,18 @@ pub fn Arcade.switch_level(
         phys.transfer_cell_contacts(a.physics, grid, old.active_level, target_level, carry_ids, old.pending_places)?
     }
 
-    if plan.scene_environment(target_level)? is .Some(env) {
-        a.enter_environment(env)
-    } else if a.runtime.levels is .Some(prev) && plan.scene_environment(prev.active_level)? is .Some(_) {
-        a.enter_environment(project.game.environment)
+    let weather = (a.weather, a.runtime.weather_set, a.runtime.weather_tx)
+    let keep: LevelKeep = if a.runtime.levels is .Some(old) { old.pending_keep.clone() } else { LevelKeep {} }
+    if plan.scene_environment(target_level)? is .Some(env) { a.enter_environment(env) }
+    else { a.enter_environment(project.game.environment) }
+    if keep.weather {
+        let (now, set, change) = move weather
+        a.weather = move now
+        a.runtime.weather_set = move set
+        a.runtime.weather_tx = move change
     }
+    sdk.keep_for_level(a.sdk, carry_ids, keep.timers)
+    let entry = LevelEntry { opening: project.level_state_json(target_level)?, actors: carry_ids.to_vec(), keep: move keep }
     a.physics = move phys
     a.terrain = move terrain
     a.sdk_on = setup.enabled
@@ -202,6 +209,8 @@ pub fn Arcade.switch_level(
         lv.loader.phase = .Activated
         lv.loader.pending = .None
         lv.pending_carry.clear()
+        lv.pending_keep = LevelKeep {}
+        lv.entering = .Some(move entry)
         lv.pending_camera = false
         lv.pending_rebase = false
         lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
@@ -218,7 +227,7 @@ pub fn Arcade.switch_level(
         a.runtime.levels = .Some(LevelRuntime {
             active_level: target_level.clone(), entered_tick: tick, loader: LevelLoaderMachine.new(target_level)
             pending_carry: Vec.new<str>(), grid: move next_grid_opt, stream: move next_stream_opt
-            frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions
+            frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions, entering: .Some(move entry)
         })
     }
     a.center_cells()?

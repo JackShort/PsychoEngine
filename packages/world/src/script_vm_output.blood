@@ -98,15 +98,22 @@ priv fn VenomScriptModule.invoke_prog(
 
 /// Expand nested defaults before the first frame, including UI reads at tick zero.
 pub fn Project.initial_state_json(project: Project) -> Result<str, str> {
+    let level = if project.game.play is .Some(play) && play.levels is .Some(plan) { plan.initial.clone() } else { "" }
+    project.level_state_json(level)
+}
+
+/// The state that a level opens with, before a request carries fields into it.
+pub fn Project.level_state_json(project: Project, level: str) -> Result<str, str> {
     let .Some(play) = project.game.play else { return .Ok("{}") }
     let budgets = project.budgets()
     if play.state_json != "null" { check_state_for_budgets("play.state", play.state_json, 32u64, budgets)? }
     if play.audio_json != "null" { check_audio_for_budgets(play.audio_json, budgets)? }
-    let .Some(sdk) = play.sdk_json else { return .Ok(play.state_json.clone()) }
+    let opening = level_opening(play, level)?
+    let .Some(sdk) = play.sdk_json else { return .Ok(move opening) }
     let .Ok(config) = json_parse(sdk) else { return .Err("invalid sdk JSON") }
-    let .Some(schema) = config.get_view("stateSchema") else { return .Ok(play.state_json.clone()) }
-    if schema.is_null() { return .Ok(play.state_json.clone()) }
-    let .Ok(state) = json_parse(play.state_json) else { return .Err("initial state must be JSON") }
+    let .Some(schema) = config.get_view("stateSchema") else { return .Ok(move opening) }
+    if schema.is_null() { return .Ok(move opening) }
+    let .Ok(state) = json_parse(opening) else { return .Err("initial state must be JSON") }
     match vm_check_declared(std.json.encode<std.json.Value>(schema), "state", move state) {
         .Ok(v) => .Ok(std.json.encode<std.json.Value>(v))
         .Err(e) => .Err(e.message())
