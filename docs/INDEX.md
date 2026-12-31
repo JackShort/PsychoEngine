@@ -147,7 +147,6 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [incremental-cooks.md](incremental-cooks.md) | What a preview or build keeps from the last one, so that only changed models are prepared again. |
 | [packed-geometry.md](packed-geometry.md) | How the vertices and triangles of models are packed for the graphics card, what stays exact and what it saves. |
 | [foliage.md](foliage.md) | Masked foliage prototypes, screen coverage accounting, and delayed detail page handling. |
-| [near-support.md](near-support.md) | Extra near-support geometry (`models.refinement`) to preserve close-up outlines while detail streams. |
 | [g10-interrupt.md](g10-interrupt.md) | Mid-shot delayed geometry streaming verification in Four Banners. |
 
 ## Live inspection, diagnostics, QA & profiling

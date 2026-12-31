@@ -44,7 +44,7 @@ RUNTIME = (
 DOCUMENTS = """
 animation-bindings atmosphere audio-loops audio blender-lightmaps browser-runtime camera-arm camera-collision
 cell-collision cells characters cinema-actors cinema-clipping cinema-focus
-cinema-levels cinema-lighting cinema-motion cinema cloth clustered-geometry near-support
+cinema-levels cinema-lighting cinema-motion cinema cloth clustered-geometry
 compound continuous-audio convex delivery
 dependencies district embed environment fab foliage forward-lighting gameplay-recording
 geometry grading graphics install instrumentation kits
