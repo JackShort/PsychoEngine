@@ -8,8 +8,8 @@ namespace pe_modeler
 
 /// Pixels across the whole model at which each level looks the same, unless levels are asked for.
 priv const SHARED_LADDER:[f64;8]=[5000.0,2200.0,1000.0,450.0,200.0,90.0,40.0,18.0]
-/// How often the search for the coarsest version narrows it down.
-priv const SHARED_ROUNDS:u64=4
+/// How much further off each version of a piece may be than the one before
+priv const SHARED_RUNG:f64=1.3
 priv const SHARED_POSES:u64=3
 priv const SHARED_SHAPES:u64=4
 /// A level that saves less than this share of the triangles of the one before is left out.
@@ -28,9 +28,6 @@ priv struct SharedPiece {
     own:f64
     stands:f64
 }
-
-@derive(Copy)
-priv struct SharedJob {piece:u64,error:f64,triangles:u64}
 
 priv struct SharedCut {
     indices:Vec<u32>
@@ -240,90 +237,109 @@ priv fn shared_judge(file:art.ModelFile,piece:u64,p:SharedPiece)->SharedJudge {
     SharedJudge{set:move set,ground:move ground,proof:.Some(move proof)}
 }
 
-priv fn shared_cut(file:art.ModelFile,p:SharedPiece,judge:SharedJudge,job:SharedJob,size:f64)->SharedCut {
-    let spec=art.MeshoptSimplifySpec{
-        target_index_count:(3*job.triangles).to_u32(),target_error:job.error.to_f32(),reach:job.error.to_f32()
-        options:art.MESHOPT_OPT_ERROR_ABSOLUTE|art.MESHOPT_OPT_REGULARIZE
-        vertex_stride:12u32,vertex_count:p.ids.len().to_u32(),attribute_count:p.weights.len().to_u32()
-    }
-    let (kept,result)=art.MeshoptSeam.simplify_with_attributes(art.PureQemMeshopt{},p.indices,p.positions,p.attributes,p.weights,p.locks,spec)
-    if kept.is_empty() || kept.len()>=p.indices.len() {return shared_whole(p)}
-    let judged=measure_mesh_comparison_with_ground(judge.set,judge.ground,shared_set(file,job.piece,p.ids,kept),SHARED_SAMPLES,0.0,0x5eedu64,false,judge.proof)
+/// Compares what is left of a piece with all of it.
+priv fn shared_cut(file:art.ModelFile,p:SharedPiece,judge:SharedJudge,piece:u64,kept:[u32],error:f64,size:f64)->SharedCut {
+    let judged=measure_mesh_comparison_with_ground(judge.set,judge.ground,shared_set(file,piece,p.ids,kept),SHARED_SAMPLES,0.0,0x5eedu64,false,judge.proof)
     let good=judged.good_to.to_f64()*size/kernel.max(p.stands,1.0e-12)
-    SharedCut{indices:move kept,error:result.result_error.to_f64()*p.stands/kernel.max(p.own,1.0e-12),
+    SharedCut{indices:[v for v in kept],error:error*p.stands/kernel.max(p.own,1.0e-12),
         good_to:kernel.min(good,8192.0).to_u64(),verdict:judged.verdict.clone()}
 }
 
 priv fn shared_whole(p:SharedPiece)->SharedCut {SharedCut{indices:p.indices.clone(),error:0.0,good_to:8192,verdict:""}}
 
-/// What is known of a piece: how far off it was cut, and what came out.
+priv fn shared_spec(p:SharedPiece,triangles:u64,error:f64)->art.MeshoptSimplifySpec {
+    art.MeshoptSimplifySpec{
+        target_index_count:(3*triangles).to_u32(),target_error:error.to_f32(),reach:error.to_f32()
+        options:art.MESHOPT_OPT_ERROR_ABSOLUTE|art.MESHOPT_OPT_REGULARIZE
+        vertex_stride:12u32,vertex_count:p.ids.len().to_u32(),attribute_count:p.weights.len().to_u32()
+    }
+}
+
+/// What came out of comparing some versions of a piece, from fine to coarse, with the whole of it.
 priv struct SharedTries {
-    errors:Vec<f64>
-    cuts:Vec<SharedCut>
+    rungs:Vec<art.MeshRung>
+    cuts:Vec<Option<SharedCut>>
 }
 
-/// The next error worth trying for a level that has to look the same up to this many pixels.
-priv fn SharedTries.next(t:SharedTries,first:f64,pixels:f64)->Option<f64> {
-    // The largest error known to pass, and the smallest above it known not to.
-    let good:Option<u64> = .None
-    for k in 0..t.cuts.len() {
-        if t.cuts[k].good_to.to_f64()>=pixels && (match good {.Some(g)=>t.errors[k]>t.errors[g],.None=>true}) {good=.Some(k)}
-    }
-    let from=match good {.Some(g)=>t.errors[g],.None=>0.0}
-    let bad=std.f64.INFINITY
-    for k in 0..t.cuts.len() {
-        if t.errors[k]>from && t.cuts[k].good_to.to_f64()<pixels {bad=kernel.min(bad,t.errors[k])}
-    }
-    let .Some(g)=good else {return .Some(if std.f64.is_finite(bad) {0.45*bad} else {first})}
-    // One that is good for far more pixels has triangles to spare.
-    let spare=t.cuts[g].good_to.to_f64()/pixels
-    if spare<1.25 || bad<1.3*from || t.cuts[g].indices.len()<=36 {return .None}
-    .Some(if std.f64.is_finite(bad) {std.f64.sqrt(from*bad)} else {from*kernel.max(1.4,kernel.min(0.8*spare,4.0))})
+priv fn SharedTries.passes(t:SharedTries,k:u64,pixels:f64)->Option<bool> {
+    match t.cuts[k] {.Some(c)=>.Some(c.good_to.to_f64()>=pixels),.None=>.None}
 }
 
+/// The coarsest version known to look the same up to this many pixels, by what is known so far.
 priv fn SharedTries.best(t:SharedTries,pixels:f64)->Option<u64> {
-    let best:Option<u64> = .None
-    for k in 0..t.cuts.len() {
-        if t.cuts[k].good_to.to_f64()>=pixels && (match best {.Some(b)=>t.cuts[k].indices.len()<t.cuts[b].indices.len(),.None=>true}) {best=.Some(k)}
+    let k=t.cuts.len()
+    while k>0 {
+        k-=1
+        if t.passes(k,pixels) is .Some(true) {return .Some(k)}
     }
-    best
+    .None
+}
+
+/// The version worth comparing next for a level, or nothing once the coarsest one that passes is known.
+/// `first` is how far off it is likely to be.
+priv fn SharedTries.next(t:SharedTries,first:f64,pixels:f64)->Option<u64> {
+    let count=t.cuts.len()
+    if count==0 {return .None}
+    let good=t.best(pixels)
+    let from=match good {.Some(g)=>g+1,.None=>0}
+    let to=for k in from..count {if t.passes(k,pixels) is .Some(false) {break k}} else {count}
+    if from==to {return .None}
+    if to<count {return .Some(from+(to-from-1)/2)}
+    // Nothing coarser was seen to fail. One that is good for far more pixels lets us go further at once.
+    let aim=match good {
+        .Some(g)=>t.rungs[g].limit.to_f64()*(match t.cuts[g] {.Some(c)=>kernel.min(0.8*c.good_to.to_f64()/pixels,4.0),.None=>1.0})
+        .None=>first
+    }
+    let k=from
+    while k+1<count && t.rungs[k+1].limit.to_f64()<=aim {k+=1}
+    .Some(k)
 }
 
 /// The coarsest version of every piece for each number of pixels across the whole model that looks the
-/// same. The tries of all pieces and levels run side by side, and what one tells holds for all levels.
+/// same. One run of the reducer makes all versions of a piece, and what a comparison tells holds for
+/// every level.
 priv fn shared_search(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudge],ladder:[f64],size:f64)->Vec<Vec<SharedCut>> {
-    let known=[SharedTries{errors:[],cuts:[]} for _ in 0..pieces.len()]
-    for _ in 0..SHARED_ROUNDS {
-        let jobs=Vec.new<SharedJob>()
+    let first=|i:u64,pixels:f64|->f64 {size/pixels*pieces[i].own/kernel.max(pieces[i].stands,1.0e-12)}
+    let known=kernel.check.each(pieces.len(),1,|i:u64|->SharedTries {
+        let limits=Vec.new<f32>()
+        let last=4.0*first(i,ladder[ladder.len()-1])
+        let limit=0.3*first(i,ladder[0])
+        while limit<last {
+            limits.push(limit.to_f32())
+            limit*=SHARED_RUNG
+        }
+        let p: view SharedPiece=pieces[i]
+        let rungs=art.mesh_simplify_rungs(p.indices,p.positions,p.attributes,p.weights,p.locks,shared_spec(p,1,last),limits,0.97f32)
+        let cuts:Vec<Option<SharedCut>> = [.None for _ in 0..rungs.len()]
+        SharedTries{rungs:move rungs,cuts:move cuts}
+    })
+    while true {
+        let jobs=Vec.new<(u64,u64)>()
         for i in 0..pieces.len() {
             let own=jobs.len()
             for pixels in ladder {
-                let first=size/pixels*pieces[i].own/kernel.max(pieces[i].stands,1.0e-12)
-                let .Some(error)=known[i].next(first,pixels) else {continue}
-                // Two levels that want almost the same share the try.
-                let near=for k in own..jobs.len() {if error<1.15*jobs[k].error && jobs[k].error<1.15*error {break true}} else {false}
-                if !near {jobs.push(SharedJob{piece:i,error,triangles:0})}
+                let .Some(k)=known[i].next(first(i,pixels),pixels) else {continue}
+                let there=for j in own..jobs.len() {if jobs[j].1==k {break true}} else {false}
+                if !there {jobs.push((i,k))}
             }
         }
         if jobs.is_empty() {break}
-        let made=kernel.check.each(jobs.len(),1,|k:u64|->SharedCut {
-            let j=jobs[k]
-            shared_cut(file,pieces[j.piece],judges[j.piece],j,size)
+        let made=kernel.check.each(jobs.len(),1,|j:u64|->SharedCut {
+            let (i,k)=jobs[j]
+            let rung: view art.MeshRung=known[i].rungs[k]
+            shared_cut(file,pieces[i],judges[i],i,rung.indices,rung.error.to_f64(),size)
         })
         made.reverse()
-        for j in jobs {
-            known[j.piece].errors.push(j.error)
-            known[j.piece].cuts.push(made.pop() ?? shared_whole(pieces[j.piece]))
-        }
+        for (i,k) in jobs {known[i].cuts[k]=.Some(made.pop() ?? shared_whole(pieces[i]))}
     }
     let out=Vec.with_capacity<Vec<SharedCut>>(pieces.len())
     for i in 0..pieces.len() {
         let own=Vec.with_capacity<SharedCut>(ladder.len())
         for pixels in ladder {
             own.push(match known[i].best(pixels) {
-                .Some(b)=>{
-                    let c: view SharedCut=known[i].cuts[b]
-                    SharedCut{indices:c.indices.clone(),error:c.error,good_to:c.good_to,verdict:c.verdict.clone()}
+                .Some(b)=>match known[i].cuts[b] {
+                    .Some(c)=>SharedCut{indices:c.indices.clone(),error:c.error,good_to:c.good_to,verdict:c.verdict.clone()}
+                    .None=>shared_whole(pieces[i])
                 }
                 .None=>shared_whole(pieces[i])
             })
@@ -338,10 +354,12 @@ priv fn shared_wanted(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudg
     let made=kernel.check.each(pieces.len()*wants.len(),1,|k:u64|->SharedCut {
         let (i,w)=(k/wants.len(),wants[k%wants.len()])
         let p: view SharedPiece=pieces[i]
-        let job=SharedJob{piece:i,error:std.f32.MAX.to_f64(),triangles:0}
-        if w.error is .Some(e) {job.error=e*p.own/kernel.max(p.stands,1.0e-12)}
-        if w.triangles is .Some(n) {job.triangles=std.num.max(n*(p.indices.len()/3)/total,1)}
-        shared_cut(file,p,judges[i],job,size)
+        let error=match w.error {.Some(e)=>e*p.own/kernel.max(p.stands,1.0e-12),.None=>std.f32.MAX.to_f64()}
+        let triangles=match w.triangles {.Some(n)=>std.num.max(n*(p.indices.len()/3)/total,1),.None=>0}
+        let spec=shared_spec(p,triangles,error)
+        let (kept,result)=art.MeshoptSeam.simplify_with_attributes(art.PureQemMeshopt{},p.indices,p.positions,p.attributes,p.weights,p.locks,spec)
+        if kept.is_empty() || kept.len()>=p.indices.len() {return shared_whole(p)}
+        shared_cut(file,p,judges[i],i,kept,result.result_error.to_f64(),size)
     })
     made.reverse()
     let out=Vec.with_capacity<Vec<SharedCut>>(pieces.len())

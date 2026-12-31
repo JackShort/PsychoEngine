@@ -1,0 +1,76 @@
+/// Many coarser versions of a mesh from a single run of the reducer.
+namespace art
+
+/// The mesh when nothing more could go within `limit`.
+pub struct MeshRung {
+    /// In the unit of `MeshoptSimplifySpec.target_error`
+    pub limit: f32
+    pub error: f32
+    pub indices: Vec<u32>
+}
+
+/// A pass that takes less than this share of the triangles leaves the rest to the next limit.
+priv const RUNG_LEAST_PASS: u64 = 200u64
+
+/// Notes the mesh at each of the rising `limits` on the way down, which costs little more than the
+/// coarsest version alone. Each one starts from the one before and so uses only vertices of that. A
+/// rung that is left with more than `saving` of the triangles of the one before is not noted. With a
+/// `reach` in `spec`, no removed vertex ends up further off than the limit. `spec.target_index_count`
+/// ends the run. Empty when the mesh or `spec` is not valid.
+@overflow(wrap)
+pub fn mesh_simplify_rungs(
+    idx: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: MeshoptSimplifySpec,
+    limits: [f32], saving: f32,
+) -> Vec<MeshRung> {
+    let out = Vec.new<MeshRung>()
+    let asked = spec
+    asked.options = spec.options & ~MESHOPT_OPT_PRUNE
+    let .Some(st) = q_simplify_prepare(idx, pos, attr, weights, locks, asked) else { return out }
+    if st.ids.len() <= st.target { return out }
+    let threads = std.sync.SimPool.configured_threads()
+    let candidates = Vec.with_capacity<QCollapse>(st.capacity)
+    let order = Vec.filled<u32>(st.capacity, 0u32)
+    let changes = Vec.filled<u32>(st.n, 0u32)
+    let locked = Vec.filled<bool>(st.n, false)
+    let chunks: Vec<Vec<QCollapse>> = []
+    let scale = if st.error_scale == 0.0f32 { 1.0f32 } else { st.error_scale }
+    let worst = 0.0f32
+    let geometric_error = 0.0f32
+    let noted = st.ids.len()
+    // The candidates hold until the mesh changes, also from one limit to the next.
+    let ranked = false
+    for limit in limits {
+        st.limit = limit * limit / (scale * scale)
+        if !st.reach.strayed.is_empty() { st.reach.limit = limit / scale }
+        while st.ids.len() > st.target {
+            if !ranked {
+                st.adj.rebuild(st.ids.view_of(), st.top.root.view_of())
+                q_pick_parallel(mut candidates, st.capacity, st.ids.view_of(), st.top, st.metric, mut chunks, threads)
+                if candidates.is_empty() { break }
+                q_order(mut order, candidates.view_of())
+                ranked = true
+            }
+            let goal = (st.ids.len() - st.target) / 3u64
+            if !q_commit(mut changes, mut locked, mut worst, candidates.view_of(), order.view_of(), st.top,
+                st.metric, st.adj, goal, st.limit, mut st.reach) { break }
+            ranked = false
+            st.metric.merge(st.top, changes.view_of(), mut geometric_error)
+            q_update_rim(mut st.top.forward, changes.view_of())
+            q_update_rim(mut st.top.reverse, changes.view_of())
+            let before = st.ids.len()
+            q_remove_faces(mut st.ids, changes.view_of(), st.top.root.view_of())
+            if before - st.ids.len() < before / RUNG_LEAST_PASS { break }
+        }
+        if st.ids.len().to_f32() <= noted.to_f32() * saving {
+            noted = st.ids.len()
+            out.push(MeshRung { limit, error: std.f32.sqrt(worst) * st.error_scale, indices: q_rung_ids(st) })
+        }
+        if st.ids.len() <= st.target || candidates.is_empty() { break }
+    }
+    out
+}
+
+priv fn q_rung_ids(st: QSimplifyState) -> Vec<u32> {
+    if st.source.is_empty() { return st.ids.clone() }
+    [st.source[st.ids[i].to_u64()] for i in 0u64..st.ids.len()]
+}
