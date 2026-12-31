@@ -6,7 +6,7 @@ priv const GUIDE_MODEL: str = r###"# PsychoEngine Modeler
 
 Make a model with `model.build`, then check its shape, dimensions and materials with `model.inspect`. For geometry computed by a script or fitted cloth with `anchoredCloth`, use `model.mesh` (see `pe guide "model levels"`). For existing asset files, read `pe guide models`.
 
-`model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
+`model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model scattering` for rivets, pebbles, moss and other pieces that find their own places, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
 
 ```json
 {"name": "model.build", "args": {"base": "r_…", "id": "chair", "source": "pub fn model() needs { Recipe } { part(\"seat\", box(0.45, 0.04, 0.45).shift([0.0, 0.45, 0.0])) }", "requestKey": "chair-1"}}
@@ -286,16 +286,42 @@ pub fn model() needs { Recipe } {
 
 - **Color** comes from the paint under each root, so paint the part first, with `paint` and shapes as in `model creatures`. The pieces differ a little by themselves (`vary`, 0 to 1). `color` replaces the paint, `tip` is what the ends fade to. `wear` and `dirt` show too: set both to 0 on an animal.
 - **Size**: `length` and `width` in metres, 5 to 10% of the body if you leave them out. Measure them on the photo. `cover` is how many pieces lie over one another. More hides the skin better and costs triangles.
-- **Direction**: `flow` says where tips point: `"back"`, `"down"`, `[0, -1, 0.3]`, or `"along"` for the way arms, legs and tails run, down rather than up and to the back rather than the front. Or a list: `{ at: point, way }` holds near a point, `{ along: [points] }` beside a line, and between them the directions blend. Real coats run from the nose over the back to the tail, and down the legs.
+- **Direction**: `flow` says where tips point: `[toward(BACK)]`, `[toward([0.0, -1.0, 0.3])]`, or `along_limbs: true` in its place for the way arms, legs and tails run, down rather than up and to the back rather than the front. `toward_at(point, way)` holds near a point and `flow_along([points])` beside a line. In a list of several the directions blend between them. Real coats run from the nose over the back to the tail, and down the legs.
 - **Shape**: `lift` is the angle at the root, `bend` how far the piece turns back down, both in degrees. 30 and 30 is fluffy, 8 and 8 sleek.
-- **Places**: `bare` keeps eyes, beak, nose and soles free, `on` covers only some of the part. Both take a shape around the place, a surface name, or a list. For two kinds on one body give a list of coats, and the same shape as `on` in one and `bare` in the other: short down on the face, long feathers on the body.
-- **Your own piece**: `coat: { piece: shape }` in place of `kind`. Model it lying flat, front as the tip, with few triangles.
+- **Places**: `bare` keeps eyes, beak, nose and soles free, `on` covers only some of the part. Both take a list of `patch_inside(shape)`, a shape around the place, and `patch("top")`, a surface by name. For two kinds on one body give a list of coats, and the same shape as `on` in one and `bare` in the other: short down on the face, long feathers on the body.
+- **Your own piece**: `coat_of(shape, length: 0.05)` in place of `coat(.Fur, …)`. Model it lying flat, front as the tip, with few triangles.
 - **Budget**: `triangles` is the most a coat may have, 40,000 if you do not say. Feathers, fur, down, leaves and straw take 4 to 8 for a piece, scales and shingles some 20. Too few are made wider, up to three times. Beyond that the build says what would fit.
 - A coat is only for looking at. Colliders, weight and checks read the body, so `bevel`, `cut` and `paint` go before it, on the shape. `touches` is not needed for it.
 - Without `finish(levels: levels)` a model with a coat gets two: one with fewer and wider pieces, and the painted skin alone. That is why the paint should look right by itself.
 - Look close at `look: "game"`: at the eyes, at a parting, along the outline, and with each bone bent far. A bald spot wants more `cover`, a hard comb-like edge more `lift` or `vary`.
 
 `model example guinea_pig` is an animal in fur, `model example duck` one in feathers. For a tiled roof, use `coats: [coat(.Shingles, length: 0.32, width: 0.2, flow: [toward(DOWN)])]` on the roof part."###
+
+priv const GUIDE_MODEL_SCATTERING: str = r###"Two functions lay pieces on a finished shape and find the places themselves. Use them for anything that repeats and has to follow a surface: rivets, bolts, studs, pebbles, moss, mushrooms, barnacles, rubble. Never work out such places by hand.
+
+```venom
+pub fn model() needs { Recipe } {
+    let stone = material("stone", .Stone)
+    let moss = material("moss", .Plain, color: "#4d6b2a", roughness: 1.0)
+    let boulder = rock(1.2, 0.9, 1.0, seed: 4u32).on(ground()).paint(stone)
+    let tuft = blend([sphere(0.03), sphere(0.022).shift([0.03, -0.005, 0.01])], 0.01).reduce(80).paint(moss)
+    let green = scatter_on(boulder, tuft, every: 0.045, facing: UP, angle: 50.0, patches: 0.35, cover: 0.6, vary: 0.4, sink: 0.012)
+    part("boulder", union([boulder, green]))
+    let iron = material("iron", .Iron)
+    let hatch = box(0.9, 0.05, 0.6).center_at([1.4, 0.3, 0.0]).paint(iron)
+    let rivet = sphere(0.014).slice([0.0, 0.0, 0.0], UP).paint(iron)
+    part("hatch", union([hatch, scatter_along(hatch, "top", rivet, every: 0.06, face: "top", inset: 0.03, sink: 0.001)]), parent: "boulder")
+}
+```
+
+- **Both give the pieces alone.** Join them with `union`, or make them a part of their own. Paint the pieces first. They keep their materials.
+- **How many**: `every` is the least distance between two of them in `scatter_on`, and the even step in `scatter_along`. `count` is a number instead, for each edge in `scatter_along`. One call lays at most 10,000.
+- **Where, on a surface**: `on` and `bare` take `patch("top")` or `patch_inside(shape)`. `facing: UP, angle: 40.0` keeps to level ground, and `facing: DOWN` to undersides. `above` and `below` are heights. `near: post, reach: 0.2` keeps to the foot of something. `patches: 0.35, cover: 0.6` leaves gaps, as moss does. All of them hold at once.
+- **Where, along edges**: name edges as for `bevel`. With `face` the pieces stand on that face, `inset` metres in. Without it they stand out from the edge itself. Rows keep one rhythm around corners. `margin` equal to `inset` puts one piece into each corner.
+- **How they stand**: with their own top away from the surface. `front` turns them all one way, `spin` lets them differ, `lean` tips them, `upright: 1.0` makes plants grow up on a slope, and `vary` changes sizes. Without `sink` each goes in as deep as its underside needs, so round things want a `sink` of their own, about a third of their height.
+- **Mix**: `[pebble, pebble, moss]` gives twice as many pebbles as moss.
+- **Triangles** add up: 800 pieces of 80 triangles are 64,000. `reduce` the piece first.
+- For places that you do know, such as tiles in rows, `scatter(shapes, places)` takes a list. For hair, leaves and scales that overlap all over, use a `coat`."###
 
 priv const GUIDE_MODEL_LAYERS: str = r###"`wear` and `dirt` are enough for most things. Use layers when you want to say what lies on what, such as paint over primer over steel:
 
@@ -312,17 +338,17 @@ pub fn model() needs { Recipe } {
 
 - The list goes from the bottom up, at most 6. A layer takes `preset`, `color`, `roughness`, `metallic`, `relief`, `scale`, `seed` and `wear` like a material. Without a preset it is one flat colour.
 - `on` says where it lies, `except` where it is gone. Several masks in one of them add up. With neither it covers everything.
-- `edges`, `corners` and `cavities` take a width, `mm(8)`, or `{ width, strength }`. Edges are outer ones, corners inner ones, and cavities are places that see little of the sky. `strength` is the share that is covered: 0.5 on `edges` leaves half of each edge bare.
-- `height: { below: 0.1 }` or `{ above: 0.6 }` counts from the model's lowest point, and `width` is how softly it ends. `slope: "top"` takes faces that look up, `{ way: "front", angle: 30 }` those within 30 degrees of a side. `on_near("pipe", width: cm(3.0))` follows another part.
-- `amount` thins the whole layer. `soft: 1` fades where 0 breaks off in chips, `uneven: 0` removes the noise and `thick: mm(1)` raises it.
-- On a large model such as a house, wide walls and floors repeat a sharp image of their own. A material with layers or `anisotropy` can not, and turns blurry there. Give wide faces a plain material, where `dirt` still gathers but edges do not wear, and small parts the layered one. The build says when this happens.
-- To let an under-layer show around the bare metal, give it the narrower `edges`.
+- `on_edges(mm(8.0))`, `on_corners` and `on_cavities` take a width. Edges are outer ones, corners inner ones, and cavities are places that see little of the sky. `strength` is the share that is covered: `on_edges(mm(8.0), strength: 0.5)` leaves half of each edge bare.
+- `on_below(0.1)` and `on_above(0.6)` count from the model's lowest point, and `width` is how softly they end. `on_slope(UP)` takes faces that look up, `on_slope(FRONT, angle: 30.0)` those within 30 degrees of a side. `on_near("pipe", width: cm(3.0))` follows another part.
+- `amount` thins the whole layer. `soft: 1.0` fades where 0 breaks off in chips, `uneven: 0.0` removes the noise and `thick: mm(1.0)` raises it.
+- On a large model such as a house, wide walls and floors repeat a sharp image of their own. A material with layers or `brushed` can not, and turns blurry there. Give wide faces a plain material, where `dirt` still gathers but edges do not wear, and small parts the layered one. The build says when this happens.
+- To let an under-layer show around the bare metal, give it the narrower `on_edges`.
 
 Look before you tune: `model.inspect {id, mask: "coat"}` draws in white where a layer lies, `{id, layer: "coat"}` what it looks like alone, and `{id, mask: "edges"}` a mask of the shape. A layer that shows nowhere is reported by the build.
 
-Old brick needs no layer. `material("hearth", .Brick, mortar: "#6b6258", wear: 0.7, dirt: 0.7)`: above 0.2, `wear` rounds the bricks, breaks pieces off and washes out the joints, and `dirt` darkens the joints and leaves clouds of smoke on the wall. `mortar` is the colour of the joints, for this preset only. Soot around a fire is a layer that follows a part: `{ name: "soot", color: "#120f0d", roughness: 1, amount: 0.95, uneven: 0.8, on: { near: { part: "fire", width: 0.45 } } }`.
+Old brick needs no layer. `material("hearth", .Brick, mortar: "#6b6258", wear: 0.7, dirt: 0.7)`: above 0.2, `wear` rounds the bricks, breaks pieces off and washes out the joints, and `dirt` darkens the joints and leaves clouds of smoke on the wall. `mortar` is the colour of the joints, for this preset only. Soot around a fire is a layer that follows a part: `layer("soot", color: "#120f0d", roughness: 1.0, amount: 0.95, uneven: 0.8, on: [on_near("fire", width: 0.45)])`.
 
-Brushed metal: `anisotropy: { strength: 0.7 }` stretches highlights along the grain, on every face alike. The previews do not draw it. The game does.
+Brushed metal: `brushed: 0.7` stretches highlights along the grain, on every face alike. The previews do not draw it. The game does.
 
 `finish(masks: true)` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. It costs a texture, so leave it out unless something reads it."###
 
@@ -704,21 +730,3 @@ pub fn Fence.post(_f: Fence, size: PostSize = PostSize {}) -> Shape needs { Reci
 ```
 
 An entry returns a shape or `assembly(…)` and leaves `part` and `param` to the calling model. Look with `model.parts {path, entry: "post", params}` at the smallest, the usual and the largest values. Then `kit.apply {path}` installs it, and `use("fence@1")` works in every recipe of the project. Raise `version` with every change. `kit.bundle` carries it to another project. A big recipe is best split this way too."###
-
-priv const GUIDE_MODEL_TOGETHER: str = r###"Several agents can work on one model at once. Each opens a session on its own branch with `session.open {project, from: "main"}` and builds the same `id`. Agree who does which parts. Then, from the branch that collects the work:
-
-```json
-{"name":"branch.merge","args":{"base":"r_…","from":"task-knobs","requestKey":"merge-1"}}
-```
-
-Models merge by finished part, not by line. Different parts, or different lines of one part, merge by themselves, and a changed parameter reaches the other side's parts. `details.models` lists what came from `ours`, `theirs` or both (`combined`). Look at the merged model: two good halves can still collide, so read its `report`.
-
-If both sides changed one thing in different ways, nothing is saved and `model_conflict` lists each item with what either side did. Choose:
-
-```json
-{"choose": {"cabinet": {"knob": "theirs", "param:width": "ours"}}}
-```
-
-`"ours"` is the branch you merge into. `{"cabinet": "ours"}` settles every conflict in that model. Items are part names, `param:…`, `material:…`, `clip:…`, `asset:license`, `asset:author` and `asset:distribute`. Settle a `param:` first: often the parts follow it.
-
-Usually the merged recipe makes the merged model. If two rewritten recipes cannot be joined, one stays and the other side's things are stored beside it, listed under `kept` and by `model.inspect {id, what: "recipe"}`. They survive later builds until the recipe's own version of them changes. Write them into the recipe when you next edit them."###

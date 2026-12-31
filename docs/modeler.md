@@ -24,7 +24,7 @@ pub fn model() needs { Recipe } {
 pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.venom --key cupboard-1
 ```
 
-Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
+Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
 
 ## Build
 
@@ -138,6 +138,15 @@ The pieces hang on the finished surface. They follow it from root to tip, point 
 A coat is only for looking at. Shapes are cut, bevelled and unwrapped without it, and colliders, weight, `touches` and the checks read the body alone. The same recipe always gives the same coat, and a changed colour moves no piece.
 
 A model with a coat gets two cheaper levels unless `finish(levels: levels)` says otherwise. In the first some pieces are gone and the others wider, so that the coat covers as much and keeps its colour. With less than a fifth of its pieces it would look worse than none, so the last level is the painted body alone. `guide "model coats"` has every option.
+
+Pieces that belong to the shape itself find their places with `scatter_on`, over a surface, and `scatter_along`, in rows on edges:
+
+```venom
+let moss = scatter_on(boulder, tuft, every: 0.045, facing: UP, angle: 50.0, patches: 0.35, cover: 0.6)
+let rivets = scatter_along(plate, "top", rivet, every: 0.06, face: "top", inset: 0.03)
+```
+
+Slope, height, noise, nearness to another shape and the names of surfaces say where pieces may lie. All of them are cut, joined, unwrapped, checked and exported like any other shape, up to 10,000 in one call. The same recipe gives the same places, and nothing is left to do in the game. `guide "model scattering"` has every option.
 
 ## Inspect
 

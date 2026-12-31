@@ -1,0 +1,190 @@
+/// What scattered pieces promise: where they lie, how they stand and what comes of them.
+namespace kernel.scatter
+
+/// The shapes of a document's steps, written as JSON with single quotes.
+priv fn built(steps: [str]) -> Vec<kernel.Shape> fails { kernel.Fault } {
+    let pool: Vec<kernel.Shape> = []
+    for text in steps {
+        let .Some(op) = (try std.json.decode<recipe.Op>(text.replace("'", "\""))).ok() else { fail kernel.Fault.new("test", "This step cannot be read: $text") }
+        pool.push(kernel.run(op, pool)?.shape.clone())
+    }
+    pool
+}
+/// The last of them. Fails the test with the message if there is none.
+priv fn last_shape(steps: [str]) -> kernel.Solid {
+    match try built(steps) { .Ok(pool) => pool[pool.len() - 1].solid.clone(), .Err(e) => { assert e.display() == ""; kernel.Solid.empty() } }
+}
+priv fn fault_of(steps: [str]) -> kernel.Fault { match try built(steps) { .Ok(_) => kernel.Fault.new("it worked", ""), .Err(e) => e.clone() } }
+
+priv const FLOOR: str = "{'op':'box','size':[2,0.1,2]}"
+priv const BALL: str = "{'op':'sphere','radius':0.5}"
+priv const PEG: str = "{'op':'box','size':[0.01,0.02,0.004]}"
+/// Pegs on the first step, or on `over`, whose underside lies in the surface.
+priv fn pegs(places: str) -> str { "{'op':'scatter','items':[1],'over':0,'places':$places,'stance':{'sink':0}}" }
+
+/// The middle of the underside of each peg, its way up and its way to the front.
+priv struct Peg { foot: DVec3, up: DVec3, front: DVec3 }
+priv fn pegs_in(s: kernel.Solid) -> Vec<Peg> {
+    let faces = |name: str| -> Vec<(DVec3, DVec3)> {
+        let out: Vec<(DVec3, DVec3)> = []
+        for o in 0..s.surfaces.len() {
+            if s.surfaces[o].name != name { continue }
+            let (sum, n, count) = (DVec3.ZERO, DVec3.ZERO, 0.0f64)
+            for t in 0..s.triangles.len() {
+                if s.owner[t].to_u64() != o { continue }
+                for p in s.corners(t) { sum = sum + p }
+                n = s.normal(t)
+                count += 3.0
+            }
+            out.push((kernel.over(sum, count), n))
+        }
+        out
+    }
+    let (under, front) = (faces("bottom"), faces("front"))
+    [Peg { foot: under[i].0, up: -under[i].1, front: front[i].1 } for i in 0..under.len()]
+}
+priv fn nearest_two(list: [Peg]) -> f64 {
+    let least = kernel.INFINITY
+    for i in 0..list.len() { for j in i + 1..list.len() { least = kernel.min(least, kernel.distance(list[i].foot, list[j].foot)) } }
+    least
+}
+priv fn is_right(s: kernel.Solid) -> bool { s.closure().is_closed() && s.volume() > 0.0 && (try s.validate()) is .Ok(_) }
+
+test "pieces keep their distance and fill the surface" {
+    let s = last_shape([FLOOR, PEG, pegs("{'kind':'over','every':0.1,'on':['top']}")])
+    let list = pegs_in(s)
+    assert is_right(s) && s.shells().len() == list.len()
+    assert nearest_two(list.view_of()) >= 0.1 - 1.0e-9
+    // Darts thrown until none fits cover 0.547 of a plane (Tanemura, 1979), which is 0.697 for each square of
+    // the distance. A rim lets a few more in.
+    let share = list.len().to_f64() * 0.01 / 4.0
+    assert share > 0.64 && share < 0.78
+    for p in list {
+        assert std.f64.abs(p.foot.y - 0.05) < 1.0e-9 && p.up.y > 0.999999
+        assert std.f64.abs(p.foot.x) <= 1.0 && std.f64.abs(p.foot.z) <= 1.0
+    }
+    assert std.f64.abs(s.volume() / (list.len().to_f64() * 0.01 * 0.02 * 0.004) - 1.0) < 1.0e-6
+}
+
+test "a count is met exactly and lies evenly" {
+    let list = pegs_in(last_shape([FLOOR, PEG, pegs("{'kind':'over','count':200,'on':['top']}")]))
+    assert list.len() == 200
+    // 200 on 4 square metres could stand 0.152 apart at best.
+    assert nearest_two(list.view_of()) > 0.07
+    // At most so many of those that a distance allows.
+    let both = pegs_in(last_shape([FLOOR, PEG, pegs("{'kind':'over','every':0.1,'count':50,'on':['top']}")]))
+    assert both.len() == 50 && nearest_two(both.view_of()) >= 0.1 - 1.0e-9
+}
+
+test "the same seed gives the same pieces and another one others" {
+    let one = |seed: u32| -> [u8; 32] {
+        kernel.eval.solid_digest(last_shape([BALL, PEG, "{'op':'scatter','items':[1],'over':0,'places':{'kind':'over','every':0.1},'stance':{'vary':0.3,'lean':20},'seed':$seed}"]))
+    }
+    assert one(3) == one(3) && one(3) != one(4)
+}
+
+test "limits hold pieces to a slope, a height, a region and a neighbour" {
+    let on_ball = |places: str| -> Vec<Peg> { pegs_in(last_shape([BALL, PEG, "{'op':'box','size':[0.4,2,2],'round':0}", pegs(places)])) }
+    let all = on_ball("{'kind':'over','every':0.06}")
+    let up = on_ball("{'kind':'over','every':0.06,'facing':[0,1,0],'angle':30}")
+    assert up.len() > 10 && up.len() < all.len() / 8
+    for p in up { assert p.foot.y > 0.5 * 0.86 }
+    let band = on_ball("{'kind':'over','every':0.06,'above':-0.1,'below':0.2}")
+    // Slices of a ball have the area of the cylinder around them: 0.3 of its height of 1.
+    assert std.f64.abs(band.len().to_f64() / all.len().to_f64() - 0.3) < 0.05
+    for p in band { assert p.foot.y > -0.101 && p.foot.y < 0.201 }
+    let inside = on_ball("{'kind':'over','every':0.06,'on':[2]}")
+    let outside = on_ball("{'kind':'over','every':0.06,'bare':[2]}")
+    assert !inside.is_empty() && !outside.is_empty()
+    for p in inside { assert std.f64.abs(p.foot.x) < 0.201 }
+    for p in outside { assert std.f64.abs(p.foot.x) > 0.199 }
+    let close = on_ball("{'kind':'over','every':0.06,'near':2,'reach':0.1}")
+    // The surface of the slab counts, so the middle of it is too far from both of its faces.
+    for p in close { assert std.f64.abs(std.f64.abs(p.foot.x) - 0.2) < 0.101 }
+    assert !close.is_empty()
+}
+
+test "patches cover the share that was asked for" {
+    let lay = |more: str| -> u64 { pegs_in(last_shape([FLOOR, PEG, pegs("{'kind':'over','every':0.05,'on':['top']$more}")])).len() }
+    let all = lay("").to_f64()
+    for cover in [0.2f64, 0.5, 0.8] {
+        let share = lay(",'patches':0.4,'cover':$cover").to_f64() / all
+        // The rims of the patches let some more in.
+        assert share > cover * 0.9 && share < cover * 1.25
+    }
+}
+
+test "pieces go around a corner in one rhythm" {
+    let list = pegs_in(last_shape(["{'op':'box','size':[1,0.2,0.6]}", PEG, pegs("{'kind':'along','edges':'top','every':0.1,'face':'top','inset':0.02}")]))
+    assert list.len() == 32
+    for p in list {
+        assert p.up.y > 0.999999 && std.f64.abs(p.foot.y - 0.1) < 1.0e-9
+        let in_from = kernel.min(0.5 - std.f64.abs(p.foot.x), 0.3 - std.f64.abs(p.foot.z))
+        assert std.f64.abs(in_from - 0.02) < 1.0e-9
+        // The front looks out over the edge.
+        assert DVec3.dot(p.front, DVec3.new(p.foot.x, 0.0, p.foot.z)) > 0.0 && kernel.max_element(kernel.abs3(p.front)) > 0.999999
+    }
+    // With a margin like the inset both rows have a piece in the corner, and it is one piece.
+    let shared = pegs_in(last_shape(["{'op':'box','size':[1,0.2,0.6]}", PEG, pegs("{'kind':'along','edges':'top','every':0.1,'face':'top','inset':0.05,'margin':0.05}")]))
+    assert shared.len() == (10 + 6 - 2) * 2
+    assert nearest_two(shared.view_of()) > 0.08
+}
+
+test "pieces go around a rim and stand out from a bare edge" {
+    let disc = "{'op':'cylinder','radius':0.3,'height':0.1,'segments':64}"
+    let list = pegs_in(last_shape([disc.clone(), PEG, pegs("{'kind':'along','edges':'top','count':12,'face':'side','inset':0.03}")]))
+    assert list.len() == 12
+    for p in list {
+        assert std.f64.abs(p.foot.y - 0.02) < 1.0e-6 && std.f64.abs(DVec3.new(p.foot.x, 0.0, p.foot.z).length() - 0.3) < 1.0e-3
+        assert std.f64.abs(p.up.y) < 1.0e-6 && p.front.y > 0.99
+    }
+    assert nearest_two(list.view_of()) > 0.15
+    for p in pegs_in(last_shape([disc.clone(), PEG, pegs("{'kind':'along','edges':'top','count':12}")])) { assert std.f64.abs(p.up.y - std.f64.sqrt(0.5)) < 1.0e-6 }
+}
+
+test "a piece rests on a curved surface and stands as it is told" {
+    // A plate as wide as the ball is far round: without sinking its rim would hang free.
+    let plate = "{'op':'box','size':[0.2,0.05,0.2]}"
+    let rest = "{'op':'scatter','items':[1],'over':0,'places':{'kind':'over','count':12}}"
+    let s = last_shape([BALL, plate, rest])
+    for p in pegs_in(s) {
+        // How far the rim is over the ball, at the feet that were measured.
+        let r = std.f64.sqrt(kernel.distance_squared(p.foot, DVec3.ZERO) + 0.0049)
+        assert r < 0.5 && p.foot.length() > 0.45
+    }
+    let upright = pegs_in(last_shape([BALL, PEG, "{'op':'scatter','items':[1],'over':0,'places':{'kind':'over','count':40},'stance':{'sink':0,'upright':1,'front':[1,0,0]}}"]))
+    for p in upright { assert p.up.y > 0.999 && p.front.x > 0.999 }
+    let leaning = pegs_in(last_shape([FLOOR, PEG, "{'op':'scatter','items':[1],'over':0,'places':{'kind':'over','count':200,'on':['top']},'stance':{'sink':0,'lean':25}}"]))
+    let most = 0.0f64
+    for p in leaning { most = kernel.max(most, kernel.degrees(kernel.angle_between(p.up, DVec3.Y))) }
+    assert most > 20.0 && most < 25.001
+}
+
+test "pieces that overlap become one closed solid" {
+    let s = last_shape([BALL, "{'op':'sphere','radius':0.08,'segments':12}", "{'op':'scatter','items':[1],'over':0,'places':{'kind':'over','every':0.1},'stance':{'vary':0.3}}", "{'op':'union','items':[0,2]}"])
+    assert is_right(s) && s.shells().len() == 1
+    assert s.volume() > 4.0 / 3.0 * 3.14 * 0.125
+}
+
+test "every item gets its share" {
+    let s = last_shape([FLOOR, PEG, "{'op':'cylinder','radius':0.01,'height':0.02,'segments':6}", "{'op':'scatter','items':[1,1,2],'over':0,'places':{'kind':'over','count':600,'on':['top']}}"])
+    let count = |name: str| -> u64 { let n = 0u64; for x in s.surfaces { if x.name == name { n += 1 } }; n }
+    assert count("bottom") == 600 && count("front") > 340 && count("front") < 460
+}
+
+test "a scatter that finds no place or too many says what to change" {
+    let nowhere = fault_of([FLOOR, PEG, pegs("{'kind':'over','every':0.1,'above':5}")])
+    assert nowhere.code == "scatter_nowhere"
+    let named = fault_of([FLOOR, PEG, pegs("{'kind':'over','every':0.1,'on':['topp']}")])
+    assert named.code == "unknown_surface" && named.fix == "`top`"
+    let many = fault_of([FLOOR, PEG, pegs("{'kind':'over','every':0.005,'on':['top']}")])
+    assert many.code == "copy_count" && many.fix.starts_with("every: ")
+    // The fix works.
+    let every = many.fix.replace("every: ", "")
+    let fixed = pegs_in(last_shape([FLOOR, PEG, pegs("{'kind':'over','every':$every,'on':['top']}")]))
+    assert fixed.len() > 6_000 && fixed.len() <= 10_000
+    let narrow = fault_of(["{'op':'box','size':[1,0.02,1]}", PEG, pegs("{'kind':'along','edges':'top','every':0.1,'face':'side','inset':0.05}")])
+    assert narrow.code == "unknown_surface"
+    let thin = fault_of(["{'op':'box','size':[1,0.02,1]}", PEG, pegs("{'kind':'along','edges':{'between':['top','front']},'every':0.1,'face':'front','inset':0.05}")])
+    assert thin.code == "scatter_nowhere"
+}

@@ -1,0 +1,135 @@
+/// Places all over a surface.
+namespace kernel.scatter
+
+/// Places that are tried for each square of `every`. With 30 the surface is full but for a few percent.
+priv const TRIED: f64 = 30.0
+/// Places tried for each one that a `count` keeps.
+priv const SPARE: f64 = 4.0
+/// Places that measure how much of the surface is left.
+priv const PROBES: u64 = 40_000
+priv const MOST_TRIES: f64 = 4_000_000.0
+
+/// Everything that holds pieces to a place.
+priv struct Limits {
+    on: Vec<kernel.coat.Area>
+    bare: Vec<kernel.coat.Area>
+    /// A direction, and the cosine of the most that the surface may turn from it.
+    facing: Option<(DVec3, f64)>
+    above: f64
+    below: f64
+    near: Option<(kernel.check.Body, f64)>
+}
+priv fn allows(l: Limits, ground: kernel.coat.Ground, r: kernel.coat.Root, p: DVec3) -> bool {
+    if !(p.y >= l.above && p.y <= l.below) { return false }
+    if l.facing is .Some((way, least)) { if !(DVec3.dot(ground.normal(r), way) >= least) { return false } }
+    let holds = |list: [kernel.coat.Area]| -> bool { for a in list { if kernel.coat.area_holds(a, ground.solid, r, p) { break true } } else { false } }
+    if !l.on.is_empty() && !holds(l.on.view_of()) || holds(l.bare.view_of()) { return false }
+    if l.near is .Some((body, reach)) { return body.nearest(p, reach) is .Some(_) }
+    true
+}
+priv fn areas_of(list: Vec<recipe.CoatRegion>, solid: kernel.Solid, pool: [kernel.Shape]) -> Vec<kernel.coat.Area> fails { kernel.Fault } {
+    let out: Vec<kernel.coat.Area> = []
+    for r in list {
+        out.push(match r {
+            .Inside(n) => .Inside(kernel.check.Body.new(pool[n.to_u64()].solid))
+            .Named(name) => .Surfaces([i.to_u32() for i in kernel.surfaces_named(solid, .Some(name.clone()), "scatter on")?])
+        })
+    }
+    out
+}
+
+/// Which share of the surface is in patches: the height of the noise there is over `least`.
+@derive(Copy)
+priv struct Patches {
+    size: f64
+    seed: u64
+    least: f64
+}
+priv fn height_at(p: DVec3, size: f64, seed: u64) -> f64 { kernel.organic.hills(kernel.over(p, size), seed) }
+
+priv fn spots_over(bed: Bed, places: recipe.ScatterPlaces, seed: u64, pool: [kernel.Shape]) -> Vec<Spot> fails { kernel.Fault } {
+    let .Over { every, count, on, bare, facing, angle, above, below, patches, cover, near, reach } = places else { return [] }
+    let ground = bed.ground
+    let until = kernel.coat.areas(ground.solid)
+    let limits = Limits {
+        on: areas_of(on, ground.solid, pool)?, bare: areas_of(bare, ground.solid, pool)?
+        facing: if facing is .Some(way) { .Some((kernel.unit_or_zero(DVec3.from_array(way)), kernel.cos(kernel.radians(angle ?? 45.0)) - 1.0e-9)) } else { .None }
+        above: above ?? -kernel.INFINITY, below: below ?? kernel.INFINITY
+        near: if near is .Some(n) { .Some((kernel.check.Body.new(pool[n.to_u64()].solid), reach ?? 0.0)) } else { .None }
+    }
+    let probes = kernel.coat.spots_where(ground, until, PROBES, 0, |r: kernel.coat.Root, p: DVec3| -> bool { allows(limits, ground, r, p) })
+    let all = kernel.coat.last_of(until)
+    let share = probes.len().to_f64() / PROBES.to_f64()
+    let patch: Option<Patches> = .None
+    if patches is .Some(size) {
+        // The noise has no even spread, so its own heights here say where to cut it.
+        let heights = [height_at(ground.point(r), size, seed) for r in probes]
+        heights.sort_by(|a: f64, b: f64| -> Ordering { unwrap.f64_total_cmp(a, b) })
+        let keep = cover ?? 0.5
+        if !heights.is_empty() { patch = .Some(Patches { size, seed, least: heights[std.num.min((heights.len().to_f64() * (1.0 - keep)).to_u64(), heights.len() - 1)] }) }
+        share *= keep
+    }
+    if share <= 0.0 {
+        fail kernel.Fault.new("scatter_nowhere", "The pieces find no place: nothing of the surface is within all the limits that this scatter has.")
+            .with_fix("Leave out one of on, bare, facing, above, below and near to see which one is too tight.")
+    }
+    let tries = if every is .Some(d) {
+        let fits = all * share / (d * d)
+        // A full surface has about 0.7 for each square.
+        if count is .None && fits > 1.6 * kernel.place.MAX_COPIES.to_f64() { fail too_many((fits * 0.7).to_u64(), every) }
+        all / (d * d) * TRIED
+    } else { (count ?? 1u32).to_f64() * SPARE / share }
+    let found = kernel.coat.spots_where(ground, until, kernel.coat.whole(kernel.min(std.f64.ceil(tries), MOST_TRIES)), seed + 1, |r: kernel.coat.Root, p: DVec3| -> bool {
+        if patch is .Some(n) { if !(height_at(p, n.size, n.seed) >= n.least) { return false } }
+        allows(limits, ground, r, p)
+    })
+    let spots = [Spot { point: ground.point(r), normal: ground.normal(r), back: .None } for r in found]
+    if every is .Some(d) { spots = spaced(spots, d, seed) }
+    if count is .Some(most) {
+        if most.to_u64() > kernel.place.MAX_COPIES { fail too_many(most.to_u64(), .None) }
+        let kept = kernel.coat.thin([s.point for s in spots].view_of(), [s.normal for s in spots].view_of(), all * share, most.to_u64())
+        spots = [spots[i.to_u64()].clone() for i in kept]
+    }
+    if spots.len() > kernel.place.MAX_COPIES { fail too_many(spots.len(), every) }
+    if spots.is_empty() {
+        fail kernel.Fault.new("scatter_nowhere", "The pieces find no place: what the limits of this scatter leave of the surface is too small to hit.")
+            .with_fix("Widen the limits, or give a smaller `every`.")
+    }
+    spots
+}
+
+/// Those of many places that a dart thrown in any order would keep: none is nearer than `every` to one
+/// before it (Cook, "Stochastic Sampling in Computer Graphics", 1986). Two sides of something thin do not
+/// see each other.
+priv fn spaced(spots: [Spot], every: f64, seed: u64) -> Vec<Spot> {
+    let order = [i for i in 0..spots.len()]
+    let dice = kernel.coat.dice_of(seed ^ 0x5ca7)
+    for left in 1..order.len() {
+        let i = order.len() - left
+        let j = std.num.min((kernel.coat.chance(mut dice) * (i + 1).to_f64()).to_u64(), i)
+        let last = order[i]
+        order[i] = order[j]
+        order[j] = last
+    }
+    let near = Map.new<kernel.coat.Cell, Vec<u64>>()
+    let out: Vec<Spot> = []
+    for i in order {
+        let s = spots[i]
+        if crowded(near, out, s, every) { continue }
+        let cell = kernel.coat.cell_of(s.point, every)
+        let list = near.remove(cell) ?? []
+        list.push(out.len())
+        near.insert(cell, move list)
+        out.push(s)
+    }
+    out
+}
+/// Whether one of `kept` is too near. `near` has their numbers by cubes of `every`.
+priv fn crowded(near: Map<kernel.coat.Cell, Vec<u64>>, kept: [Spot], s: Spot, every: f64) -> bool {
+    let c = kernel.coat.cell_of(s.point, every)
+    for x in -1i64..2i64 { for y in -1i64..2i64 { for z in -1i64..2i64 {
+        let .Some(list) = near.lookup(kernel.coat.Cell { x: c.x + x, y: c.y + y, z: c.z + z }) else { continue }
+        for j in list { if kernel.distance_squared(kept[j].point, s.point) < every * every && DVec3.dot(kept[j].normal, s.normal) > 0.0 { return true } }
+    } } }
+    false
+}

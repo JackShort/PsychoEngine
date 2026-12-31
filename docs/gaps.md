@@ -279,8 +279,7 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 
 ## Modeler
 
-- **Procedural pieces, more distance shapes and variants.** *Owner: Claude (Windows), branch `claude/modeler-scatter`. Large.* Three pieces that land one after another, all in the recipe language and baked into the model, so nothing runs in a game:
-  - Pieces scattered over a surface or set along edges, held to places by slope, height, noise and nearness. Touches `packages/recipe` and `packages/kernel`.
+- **More distance shapes and variants.** *Owner: Claude (Windows), branch `claude/modeler-scatter`. Large.* Scattering is on `main`. Two pieces remain, both in the recipe language and baked into the model, so nothing runs in a game:
   - Blends with shapes from formulas, a radius for each shape, rounding, lattices and warping. Touches `packages/kernel/src/organic`.
   - Seeded variants of one recipe that the placement graph in `plugins/pcg` can pick from.
 
