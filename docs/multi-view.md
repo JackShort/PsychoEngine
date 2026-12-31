@@ -60,11 +60,11 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 |---|---|
 | `strong` | Low-frequency motor, 0 to 1. Defaults to 0. |
 | `weak` | High-frequency motor, 0 to 1. Defaults to 0. |
-| `ticks` | Duration in 60 Hz ticks, 1 to 300. Required. |
+| `ticks` | Duration in 60 Hz ticks, 1 to 3,600. Required. A controller shakes for at most 300 ticks (5 seconds) for one request, so ask again for longer. |
 | `seat` | Zero-based local seat, 0 to 3. Omit it to reach every controller in use. |
 | `hand` | Optional WebXR hand target: `"left"`, `"right"`, or `"both"`. Routes to the matching WebXR controller's `gamepad.hapticActuators[0].pulse` (and falls back to connected gamepads when omitted or `"both"`). |
 
-A tick accepts up to eight requests. An unknown field, a value out of range or a ninth request rejects the tick like any other invalid step result, and nothing from that tick is committed.
+A tick accepts up to 64 requests. An unknown field, a value out of range or a 65th request rejects the tick like any other invalid step result, and nothing from that tick is committed.
 
 Each request becomes one `haptic` event with the same fields in its detail. The request is never stored in the game state, so the state digest and a recording are identical with and without it. The event stream stays deterministic: a replay, a seek and a restore reproduce the same `haptic` events at the same ticks.
 

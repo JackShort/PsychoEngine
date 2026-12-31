@@ -51,12 +51,12 @@ Plugins that read lights through `oe_source_power` see the plain cone (see Limit
 
 ## Storage and cost
 
-The profiles that a project's lights name, up to 32 sorted by asset ID, become layers of one sRGB texture array, which the shaders sample through four texel loads. The array takes binding 45 and needs no sampler. A project without profiles binds one dark texel. Each layer's multiplier is stored in the lamp tables at binding 46, the uniform that also holds the area highlight table.
+The profiles that a project's lights name, up to 256 sorted by asset ID, become layers of one sRGB texture array, which the shaders sample through four texel loads. The array takes binding 45 and needs no sampler. A project without profiles binds one dark texel. Each layer's multiplier is stored in the lamp tables at binding 46, the uniform that also holds the area highlight table.
 
 | Profile | Texels a side | Memory per profile | Most memory |
 | --- | --- | --- | --- |
-| Standard | 128 | 64 KiB | 2 MiB at 32 profiles |
-| Compact and mobile | 64 | 16 KiB | 512 KiB |
+| Standard | 128 | 64 KiB | 16 MiB at 256 profiles |
+| Compact and mobile | 64 | 16 KiB | 4 MiB |
 
 Each lit pixel pays this for each profiled spot that reaches it: one frame built from the beam, an `atan2` and an `acos` (or a divide for a projected profile), four texel loads and a bilinear blend. In the fixture, three profiled spots cover most of a 960 × 540 view. On an Apple M3 Max the forward pass took 1.97 ms with profiles and 1.99 ms without in the standard profile, and 1.29 ms against 1.34 ms in the compact one. The difference is inside the GPU clock's noise.
 
@@ -98,5 +98,5 @@ With proxy visibility the mapped spot's floor changes by 0 percent. On the gobo,
 - The cone clips the profile, and the multiplier stops at 256, about a profile narrower than 0.05 sr.
 - The map resolves 1.4° (2.8° in the compact and mobile profiles). A file with finer detail, such as a cut-off a degree wide, is smoothed.
 - The photometric map is grey. Colour comes only from a projected image.
-- A project holds at most 32 profiles. The lights of any beyond the first 32 by asset ID shine with their plain cone.
+- A project shows at most 256 profiles at once. The lights of any beyond the first 256 by asset ID shine with their plain cone.
 - A profile is project data. Gameplay cannot change or read it, and it stays out of driven state hashes.
