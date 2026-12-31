@@ -278,4 +278,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # A shell reads the answers, and keeps the other half of a Windows line end in every word
+    sys.stdout.reconfigure(newline="\n")
     raise SystemExit(main())
