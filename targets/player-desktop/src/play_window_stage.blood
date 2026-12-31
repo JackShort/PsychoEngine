@@ -1,0 +1,595 @@
+/// Desktop window copy pass, stage file streaming, level scoping, and resident level management.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Live Window Picture (Stage + UI Overlay + GPU Device-Loss Reopen)
+// ---------------------------------------------------------------------------
+
+priv const LIVE_WINDOW_COPY_WGSL: str = "@group(0) @binding(0) var picture: texture_2d<f32>;\n@group(0) @binding(1) var between: sampler;\nstruct Corner { @builtin(position) at: vec4f, @location(0) uv: vec2f }\n@vertex fn corner(@builtin(vertex_index) i: u32) -> Corner {\n    let x = f32((i << 1u) & 2u);\n    let y = f32(i & 2u);\n    return Corner(vec4f(x * 2. - 1., 1. - y * 2., 0., 1.), vec2f(x, y));\n}\n@fragment fn shown(c: Corner) -> @location(0) vec4f {\n    return vec4f(textureSampleLevel(picture, between, c.uv, 0.).rgb, 1.);\n}\n"
+
+@derive(Copy)
+struct LiveWindowCopy {
+    pipeline: pe_gpu_abi.RenderPipeline
+    group: pe_gpu_abi.BindGroup
+}
+
+fn LiveWindowCopy.new(mut d: pe_gpu_abi.GpuDevice, picture: pe_gpu_abi.ImageView) -> LiveWindowCopy fails { pe_gpu_abi.AbiError } {
+    let text = d.create_shader_module("window copy", LIVE_WINDOW_COPY_WGSL)?
+    let pipeline = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "window copy", vertex: text, vertex_entry: "corner", fragment: .Some(text), fragment_entry: "shown",
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_SWAPCHAIN }],
+    })?
+    let between = d.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
+    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: picture.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: between.id, offset: 0u32, size: 0u32 },
+    ]
+    let group = d.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?
+    LiveWindowCopy { pipeline, group }
+}
+
+fn LiveWindowCopy.record(c: LiveWindowCopy, mut k: pe_render.Keeper) -> gpu.Fence fails { pe_gpu_abi.AbiError } {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.begin_wide_pass("window", [pe_gpu_abi.PassColor { view: 0u32 }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(c.pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, c.group, [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+    k.submit(e)?
+}
+
+fn live_window_copy_of(mut k: pe_render.Keeper, scene: ShownScene) -> Result<Option<LiveWindowCopy>, str> {
+    if scene.planar { return .Ok(.None) }
+    let seen = scene.seen()
+    let made = LiveWindowCopy.new(mut k.dev, seen) catch { e => return .Err("the pass into the window could not be prepared: ${e}") }
+    .Ok(.Some(move made))
+}
+
+/// A stage owns its map reader. TextureFeed bounds the requests in flight and
+/// uploads completed maps on the drawing thread. Keep the reader if spawn fails.
+priv linear enum LiveMaps {
+    Worker { thread: std.sys.Thread<()> }
+    Inline { reader: art.PackReader }
+}
+
+linear struct LiveStageFiles {
+    files: art.PackFiles
+    maps: LiveMaps
+    tiles: art.PackReader
+    pages: art.PageReader
+    cells: art.PackReader
+}
+
+fn LiveStageFiles.open(move files: art.PackFiles) -> LiveStageFiles needs { std.sys.Fs, std.sys.Threads } {
+    let maps: LiveMaps = match move std.sys.Thread.spawn(files.reader(.Maps),
+        std.sys.Thread.Options { name: .Some("material maps") }, art.PackReader.run) {
+        .Ok(thread) => .Worker { thread: move thread }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move failed
+            .Inline { reader: move arg }
+        }
+    }
+    let tiles = files.reader(.Tiles)
+    let pages = files.page_reader()
+    let cells = files.reader(.Cells)
+    LiveStageFiles { files: move files, maps: move maps, tiles: move tiles, pages: move pages, cells: move cells }
+}
+
+fn LiveStageFiles.pump(mut sf: LiveStageFiles) needs { std.sys.Fs } {
+    let begun_cells = std.perf.now_ns()
+    for _ in 0u32..16u32 {
+        if !sf.cells.step() { break }
+        if std.perf.now_ns() - begun_cells >= 3_000_000u64 { break }
+    }
+    if sf.maps is .Inline { reader } { let _ = reader.step() }
+    let begun_pages = std.perf.now_ns()
+    for _ in 0u32..8u32 {
+        if !sf.pages.step() { break }
+        if std.perf.now_ns() - begun_pages >= 3_000_000u64 { break }
+    }
+    let begun = std.perf.now_ns()
+    for _ in 0u32..4u32 {
+        if !sf.tiles.step() { break }
+        if std.perf.now_ns() - begun >= 4_000_000u64 { break }
+    }
+}
+
+fn LiveStageFiles.close(move sf: LiveStageFiles) {
+    let LiveStageFiles { files, maps, tiles, pages, cells } = move sf
+    // Withdraw queued work and wake a blocked reader before waiting for the
+    // current map. Its reply channel stays alive until the reader exits.
+    files.finish()
+    match move maps {
+        .Worker { thread } => std.sys.Thread.join(move thread)
+        .Inline { reader } => reader.close()
+    }
+    cells.close()
+    tiles.close()
+    pages.close()
+    art.PackFiles.close(move files)
+}
+
+/// What the player's settings say about the next picture that opens.
+@derive(Eq)
+struct PictureWish {
+    profile: Option<str>
+    /// See `GraphicsSettings.wants_traces`
+    traces: bool = true
+}
+
+fn PlaySession.wish(s: PlaySession) -> PictureWish {
+    PictureWish { profile: s.settings.profile(), traces: s.settings.video.graphics.wants_traces() }
+}
+
+priv struct ResolvedDesktopPools {
+    choice: pe_render.LevelChoice
+    /// See `pe_stage.SceneOptions.traces`
+    traces: bool
+    /// Why there are none
+    untraced: Option<str>
+    asked: pe_render.RenderBudgets
+    live: pe_render.RenderBudgets
+    limits: pe_render.PoolLimits
+    card: pe_render.GpuCard
+}
+
+/// Resolves quality tier, asked/live render budgets, and pool limits honoring CLI `--profile`
+/// and `origin/main` `--script` semantics (a scripted run without `--profile` defaults to the
+/// project's own tier, or `Standard`, so scripted captures/timings do not depend on the card).
+fn resolve_desktop_pools(b: NativeGpuBackend, p: world.Project, wish: PictureWish, scripted: bool) -> ResolvedDesktopPools needs { pe.ffi.wgpu.WgpuRaw } {
+    let card = b.graphics_card()
+    let said = pe.ffi.wgpu.PeWgpuLimits {
+        max_buffer_size: 0u64, max_storage_buffer_binding_size: 0u64, max_uniform_buffer_binding_size: 0u64,
+        max_texture_dimension_2d: 0u32, max_storage_buffers_per_stage: 0u32, max_sampled_textures_per_stage: 0u32,
+        max_compute_workgroups_per_dim: 0u32, max_tlas_instance_count: 0u32, max_texture_array_layers: 0u32,
+    }
+    let _ = pe.ffi.wgpu.WgpuRaw.context_limits(b.wgpu_ctx, mut said)
+    let side = if said.max_texture_dimension_2d == 0u32 { 8192u32 } else { said.max_texture_dimension_2d }
+    let explicit_auto = match wish.profile {
+        .Some(prof) => prof == "auto"
+        .None => false
+    }
+    let named: Option<pe_render.QualityTier> = match wish.profile {
+        .Some(prof) if !prof.is_empty() && prof != "auto" => pe_render.QualityTier.parse(prof)
+        _ => .None
+    }
+    let own = pe_render.BudgetOverrides.none()
+    if p.game.budgets is .Some(b_cfg) {
+        if named is .None && !explicit_auto {
+            if b_cfg.named_tier() is .Some(t) { named = .Some(pe_render.QualityTier.of(t)) }
+        }
+        own = pe_render.BudgetOverrides.of(b_cfg.rendering)
+    }
+    if named is .None && !explicit_auto && scripted {
+        named = .Some(.Standard)
+    }
+    let choice = card.level(named, own, side)
+    let asked = pe_render.resolve_render_budgets(choice.tier, own, side)
+    let c1 = pe_render.GpuCard { kind: card.kind, total: card.total, budget: card.budget, used: card.used, source: card.source.clone() }
+    let c2 = pe_render.GpuCard { kind: card.kind, total: card.total, budget: card.budget, used: card.used, source: card.source.clone() }
+    let live = pe_render.fit_pool_budgets(asked, .Some(move c1))
+    let limits = pe_render.PoolLimits.of(asked, .Some(move c2))
+    let untraced: Option<str> = if choice.tier.is_compact() { .Some(pe_render.TRACES_COMPACT) } else if wish.traces { .None } else { .Some(pe_render.TRACES_UNASKED) }
+    ResolvedDesktopPools { choice: move choice, traces: untraced is .None, untraced, asked, live, limits, card: move card }
+}
+
+/// Resolves the currently active level ID from the live `Arcade` runtime (if any) or the project's
+/// `LevelPlan.initial` / `scene.scene`.
+pub fn desktop_active_level_id(project: world.Project, a_opt: Option<view world.Arcade>) -> str {
+    if a_opt is .Some(a) {
+        if a.runtime.levels is .Some(lv) && !lv.active_level.is_empty() {
+            return lv.active_level.clone()
+        }
+    }
+    if project.game.play is .Some(pl) {
+        if pl.levels is .Some(plan) && !plan.initial.is_empty() {
+            return plan.initial.clone()
+        }
+    }
+    project.scene.scene.clone()
+}
+
+/// Resolves the cooked folder prefix (`""` or `"levels/<20hex>/"`) for `level_id` from `levels.json`.
+pub fn desktop_level_prefix(root: str, level_id: str) -> str needs { std.sys.Fs } {
+    desktop_level_prefix_from_text(desktop_manifest_text(root,"levels.json"),level_id)
+}
+
+fn desktop_level_prefix_from_text(raw: str, level_id: str) -> str {
+    if raw.is_empty() { return "" }
+    let v = std.json.Value.parse(raw) catch { _ => return "" }
+    if v.get_view("stream") is .Some(sv) && !sv.is_null() { return "" }
+    let .Some(scenes) = v.get_view("scenes") else { return "" }
+    match scenes.get_view(level_id) {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+}
+
+/// Applies per-level `terrain` and `environment` overrides from `game.play.levels.scenes[level_id]`
+/// (accepting either raw `world.json` or `game.json`), matching `origin/main:crates/world/src/levels/layout.rs`.
+pub fn desktop_apply_level_overrides(mut proj: world.Project, raw_game_or_world_json: str, level_id: str) {
+    if raw_game_or_world_json.is_empty() || level_id.is_empty() { return }
+    let root_v = std.json.Value.parse(raw_game_or_world_json) catch { _ => return }
+    let gv = match root_v.get_view("game") {
+        .Some(g) if g.is_object() => g.to_owned()
+        _ => match root_v.get_view("files") {
+            .Some(f) if f.is_object() => match f.get_view("game.json") {
+                .Some(.Str { value }) => std.json.Value.parse(value) catch { _ => root_v }
+                .Some(g2) if g2.is_object() => g2.to_owned()
+                _ => root_v
+            }
+            _ => root_v
+        }
+    }
+    let .Some(pl) = gv.get_view("play") else { return }
+    let .Some(lv) = pl.get_view("levels") else { return }
+    let .Some(sc) = lv.get_view("scenes") else { return }
+    let .Some(lvl_v) = sc.get_view(level_id) else { return }
+    if !lvl_v.is_object() { return }
+    if lvl_v.get_view("terrain") is .Some(tv) && tv.is_object() {
+        if world.Terrain.from_text(tv.encode()) is .Ok(t_parsed) {
+            proj.game.terrain = .Some(move t_parsed)
+        }
+    }
+    if lvl_v.get_view("environment") is .Some(ev) && ev.is_object() {
+        let mini_game = "{\"schema\":1,\"id\":\"_\",\"scene\":\"_\",\"environment\":${ev.encode()}}"
+        let parsed = world.read_project_playable(world.ProjectTexts.new(mini_game))
+        proj.game.environment = move parsed.project.game.environment
+    }
+}
+
+/// Scopes `proj` strictly to `level_id` (or resident streamed cells) so `pe_stage.ScenePack` /
+/// `SceneCast.of` matches the active level's cooked `scenery.json` 1:1 and applies per-level
+/// `terrain` and `environment` overrides.
+pub fn desktop_scope_project_for_level(
+    mut proj: world.Project,
+    a_opt: Option<view world.Arcade>,
+    raw_world_or_game_json: str,
+    level_id: str,
+    clear_discrete_levels: bool,
+) {
+    if proj.game.play is .Some(play) && play.levels is .Some(plan) {
+        if plan.streamed {
+            // Streamed exports cook only shared roots into scenery.json. Cell
+            // contents live in separate packages and move with the origin.
+            if a_opt is .Some(a) && a.runtime.levels is .Some(lv) && lv.grid is .Some(grid) {
+                let none: [world.CellCoord; 0] = []
+                if proj.stream_cell_entities(plan, grid, none) is .Ok(indices) {
+                    let kept = Vec.with_capacity<world.Entity>(indices.len())
+                    for i in 0u64..indices.len() {
+                        kept.push(proj.scene.entities[indices[i]].clone_entity())
+                    }
+                    proj.scene.entities = move kept
+                }
+            }
+            proj.scene.scene = plan.initial.clone()
+            let terrain = proj.game.terrain_or_default()
+            terrain.form = .Void
+            terrain.paths.clear()
+            terrain.surfaces = .None
+            terrain.water = .Dry
+            proj.game.terrain = .Some(move terrain)
+        } else {
+            let target = if !level_id.is_empty() { level_id.clone() } else { plan.initial.clone() }
+            if proj.level_entities(plan, target) is .Ok(indices) {
+                let kept = Vec.with_capacity<world.Entity>(indices.len())
+                for i in 0u64..indices.len() {
+                    kept.push(proj.scene.entities[indices[i]].clone_entity())
+                }
+                proj.scene.entities = move kept
+                proj.scene.scene = target.clone()
+            }
+            desktop_apply_level_overrides(mut proj, raw_world_or_game_json, target)
+            if clear_discrete_levels {
+                if proj.game.play.take() is .Some(pl_in) {
+                    let pl_out = move pl_in
+                    if pl_out.levels.take() is .Some(plan_in) {
+                        let plan_out = move plan_in
+                        if !(plan_out.cells_json is .None) {
+                            plan_out.initial = target.clone()
+                            pl_out.levels = .Some(move plan_out)
+                        }
+                    }
+                    proj.game.play = .Some(move pl_out)
+                }
+            }
+        }
+    }
+}
+
+linear struct LiveWindowPicture {
+    limits: pe_render.PoolLimits
+    pools: DesktopPoolControl
+    keeper: pe_render.Keeper
+    scene: ShownScene
+    stage_files: Option<LiveStageFiles>
+    copy: Option<LiveWindowCopy>
+    size: SizeWatch
+    shown_level: str
+    parked: Option<ResidentLevel> = .None
+}
+
+/// A second, paused stage on the same device. Its map reader, GPU handles
+/// and window pass always travel together. The Keeper counts both stages.
+linear struct ResidentLevel {
+    id: str
+    scene: ShownScene
+    files: Option<LiveStageFiles>
+    copy: Option<LiveWindowCopy>
+    size: [u32; 2]
+    build: str
+    budgets: pe_render.RenderBudgets
+}
+
+fn ResidentLevel.close(move saved: ResidentLevel, mut k: pe_render.Keeper) needs { pe.ffi.wgpu.WgpuRaw } {
+    let ResidentLevel { scene, files, .. } = move saved
+    scene.close_all_videos(mut k)
+    if move files is .Some(sf) { LiveStageFiles.close(move sf) }
+}
+
+/// Graphics hot reload marks the window for a full replacement. Live
+/// script/UI swaps can also advance the build without reopening the stage.
+fn ResidentLevel.current(
+    saved: ResidentLevel, level: str, build: str, size: [u32; 2],
+    budgets: pe_render.RenderBudgets, reloading: bool,
+) -> bool {
+    !reloading && saved.id == level && saved.build == build && saved.size == size && saved.budgets == budgets
+}
+
+/// Estimate one more stage from the current footprint, then check the real
+/// allocations after opening. Reserve room for the next frame and streams.
+fn room_for_resident(k: pe_render.Keeper, budget_mib: u32, opening: bool) -> bool {
+    let cap = std.num.min(k.limits.card, std.num.min(k.limits.sum, budget_mib.to_u64() * 1048576u64))
+    let reserve = std.num.max(134217728u64, cap / 8u64)
+    let used = k.on_card()
+    if cap <= reserve || used > cap - reserve { return false }
+    let left = cap - reserve - used
+    // park_shadow_copies queues the outgoing copies for the next submit.
+    // Budget them once as in-flight resources and only duplicate live maps.
+    let incoming = if opening { k.retained_bytes() } else { [0u64; 4] }
+    for i in 0u64..4u64 {
+        let limit = k.limits.own[i]
+        if k.bytes[i] > limit || incoming[i] > limit - k.bytes[i] || incoming[i] > left { return false }
+        left -= incoming[i]
+    }
+    true
+}
+
+
+/// Build just the new stage. No second GPU device or Keeper, and no device
+/// clear. The existing stage must stay drawable until the new one opens.
+priv fn LiveWindowPicture.add_resident(
+    mut g: LiveWindowPicture, mut b: NativeGpuBackend, a: world.Arcade,
+    move pack: pe_stage.ScenePack, size: [u32; 2],
+    plugins: pe_stock.DesktopPluginSet, shared_forward: u32,
+) -> Result<(ShownScene, Option<LiveWindowCopy>), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let tier = g.pools.live.tier
+    let opts = pe_stage.SceneOptions {
+        gpu_cloth: true, drawn: size, shown: size, tier, binding: b.largest_binding(), shared_forward,
+        pages: .Some(g.pools.live.geometry_budget), notes: b.material_notes(), traces: g.scene.traces(),
+    }
+    let stage = ShownScene.open_stage(mut g.keeper, move pack, a, move opts, .Some(plugins))?
+    // can_keep_pair excludes hardware ray queries. Read the stage's real
+    // software trace instead of rebuilding its models and BVH for reporting.
+    let without: Option<str> = if tier.is_compact() { .Some(pe_render.TRACES_COMPACT) } else if g.scene.traces() { .None } else { .Some(pe_render.TRACES_UNASKED) }
+    let (enabled, scene_json, rays) = prepare_ray_queries(mut b, mut g.keeper, stage.stage[0u64].painter.traced_scene(), without)
+    stage.mesh_tracing_enabled = enabled
+    stage.mesh_tracing_scene_json = move scene_json
+    stage.ray_scene = move rays
+    stage.enable_swapchain_present(mut g.keeper)?
+    let copy = live_window_copy_of(mut g.keeper, stage)?
+    if !room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, false) {
+        return .Err("not enough room to retain the previous scene")
+    }
+    .Ok((move stage, move copy))
+}
+
+/// Only the pair of freshly launched discrete levels in one unchanged game
+/// may share a window. Loads, edits, streams and low-memory devices continue
+/// to use the ordinary full replacement path.
+priv fn LiveWindowPicture.can_keep_pair(
+    g: LiveWindowPicture, b: NativeGpuBackend, s: PlaySession, size: [u32; 2],
+) -> bool {
+    if s.scene_reload_needed || !g.scene.is_staged() || g.scene.planar || g.size.made != size ||
+       g.pools.live.tier.is_compact() || b.ray_choice.probes() || g.scene.ray_scene is .Some(_) ||
+       !g.scene.video_tracks.is_empty() || g.pools.force_poll || g.pools.pretend_mib is .Some(_) { return false }
+    let .Some(card) = g.pools.card else { return false }
+    if card.kind != .Discrete || card.available_bytes() is .None { return false }
+    let .Some(r) = s.run else { return false }
+    let .Some(project) = r.template else { return false }
+    let .Some(play) = project.game.play else { return false }
+    let .Some(plan) = play.levels else { return false }
+    !plan.streamed && plan.scenes.len() >= 2u64 && project.game.videos.is_empty()
+}
+
+fn LiveWindowPicture.inactive_group(g: LiveWindowPicture) -> u32 {
+    if g.keeper.dev.current_group()==1u32 { 2u32 } else { 1u32 }
+}
+
+/// A single or paired course already fits the resident menu slots.
+fn PlaySession.can_archive_menu(s: PlaySession) -> bool {
+    if s.live_current.sealed || s.data_dir.is_empty() || s.scene_reload_needed { return false }
+    let .Some(run)=s.run else { return false }
+    let .Some(project)=run.template else { return false }
+    let .Some(play)=project.game.play else { return false }
+    let .Some(plan)=play.levels else { return false }
+    !plan.streamed && plan.scenes.len()>2u64
+}
+
+/// The displayed stage remains interactive up to the handoff. Retire only
+/// the least recently displayed stage through the next normal submission.
+fn LiveWindowPicture.evict_parked(mut g: LiveWindowPicture) -> bool needs { pe.ffi.wgpu.WgpuRaw } {
+    let .Some(held) = move g.parked.take() else { return false }
+    ResidentLevel.close(move held, mut g.keeper)
+    let group = g.inactive_group()
+    let _ = g.keeper.release_group(group)
+    true
+}
+
+fn LiveWindowPicture.prepare_menu(
+    mut g: LiveWindowPicture, mut warm: MenuPreload, b: NativeGpuBackend, mut s: PlaySession, size: [u32; 2],
+    scripted: bool,
+) needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
+    s.keep_opening = false
+    if g.parked is .None && !s.parked_opening.is_empty() { s.parked_opening.clear() }
+    if s.mode != "menu" && !s.paused && warm.pending.is_empty() {
+        if warm.work is .Some(_) || warm.archive.writer is .Some(_) { warm.poll(s.live_current) }
+        return
+    }
+    if scripted && warm.pending.is_empty() && warm.work is .None && s.ops.is_empty() {
+        if warm.archive.writer is .Some(_) { warm.archive.poll(s.live_current) }
+        return
+    }
+    warm.poll(s.live_current)
+    let requested = warm.requested(s)
+    let next = ""
+    let demand = false
+    if g.can_keep_pair(b, s, size) && s.run is .Some(r) &&
+        r.template is .Some(project) && project.game.play is .Some(play) && play.levels is .Some(plan) &&
+        (!s.live_current.sealed || plan.scenes.len()>2u64) {
+        s.keep_opening = !requested.is_empty() && requested!=g.shown_level
+        let back = !requested.is_empty() && g.parked is .Some(held) && held.current(requested,s.live_current.picture_key(),size,g.pools.live,false) &&
+            room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, false)
+        if !requested.is_empty() && requested!=g.shown_level && !back {
+            for i in 0u64..plan.scenes.len() {
+                if plan.scenes[i].id == requested { next = requested.clone(); demand = true; break }
+            }
+        } else if !scripted && plan.scenes.len()==2u64 && g.parked is .None &&
+            room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, false) {
+            // There is only one possible destination. Larger menus never
+            // guess or queue an eager traversal of all available courses.
+            for i in 0u64..plan.scenes.len() {
+                if plan.scenes[i].id!=g.shown_level { next=plan.scenes[i].id.clone(); break }
+            }
+        }
+    }
+    if !warm.level.is_empty() && warm.level!=next { warm.discard() }
+    if !next.is_empty() && warm.level.is_empty() && warm.work is .None {
+        // Copy the live template, including editor changes, rather than
+        // guessing the simulation state from files used by the renderer.
+        // Leave room for at most one alternate pristine world.
+        let opening: Option<view world.Project> = if s.parked_opening.is_empty() &&
+            s.clean_launch() && s.run is .Some(active) && active.template is .Some(project) {
+            .Some(project)
+        } else { .None }
+        warm.start(s.root, s.live_current, next, b.texture_format(), opening, b.largest_binding())
+    }
+    let ready = demand && warm.level==requested && !warm.ready.packed.is_empty()
+    if ready && warm.archive.owns_slot && g.parked is .Some(held) && s.can_archive_menu() &&
+        held.build==s.live_current.picture_key() &&
+        held.files is .Some(sf) && sf.files.share_cooked() is .Some(files) {
+        warm.archive.store(s.data_dir,s.live_current,held.id,move files)
+    }
+    let retiring = ready && g.evict_parked()
+    if retiring {
+        // The back button remained usable throughout the asset cook. Only
+        // now is the second simulation slot free for the requested level.
+        s.parked_opening.clear()
+        if s.clean_launch() && s.run is .Some(active) && active.template is .Some(project) {
+            warm.start(s.root,s.live_current,next,b.texture_format(),.Some(project),0u64,true)
+        }
+    }
+    warm.route(mut s, demand, requested, retiring)
+    if demand && !retiring { warm.offer_opening(mut s) }
+}
+
+fn LiveWindowPicture.select_resident(
+    mut g: LiveWindowPicture, mut b: NativeGpuBackend, s: PlaySession, level: str, size: [u32; 2],
+    mut warm: MenuPreload,
+) -> bool needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
+    if !g.can_keep_pair(b, s, size) { return false }
+    let .Some(r) = s.run else { return false }
+    let .Some(project) = r.template else { return false }
+    g.scene.stage[0u64].painter.park_shadow_copies(mut g.keeper)
+    if g.parked is .Some(held) {
+        if !held.current(level, s.live_current.picture_key(), size, g.pools.live, s.scene_reload_needed) ||
+            !room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, false) { return false }
+        if move g.parked.take() is .Some(saved) {
+            g.swap_resident(move saved, r.state.play, r.state.tick)
+            return true
+        }
+        return false
+    }
+    if !room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, true) { return false }
+    let incoming = if warm.key == s.live_current.picture_key() &&
+        warm.take_level(level) is .Some(prepared) {
+        let LiveSealedScene { manifest, pack, .. } = move prepared
+        (move pack, art.PackFiles.new(move manifest))
+    } else if s.live_current.sealed {
+        match move prepare_live_sealed_scene(s.root, project, .Some(r.state.play), b.texture_format()) {
+            .Ok(prepared) => {
+                let LiveSealedScene { manifest, pack, .. } = move prepared
+                (move pack, art.PackFiles.new(move manifest))
+            }
+            .Err(_) => return false
+        }
+    } else {
+        let read = read_folder(s.root)
+        let raw = text_or("${s.root}/game.json", "")
+        desktop_scope_project_for_level(mut read.project, .Some(r.state.play), raw, level, true)
+        match move cooked_scene(s.root, move read, b.texture_format()) {
+            .Ok((pack, files, _)) => (move pack, move files)
+            .Err(_) => return false
+        }
+    }
+    let (pack, files) = move incoming
+    let group = g.inactive_group()
+    let prior = g.keeper.dev.set_allocation_group(group)
+    let opened = g.add_resident(mut b, r.state.play, move pack, size, r.plugins,
+        pe_stage.shared_level_forward(project))
+    let _ = g.keeper.dev.set_allocation_group(prior)
+    match move opened {
+        .Ok((stage, copy)) => {
+            let saved = ResidentLevel {
+                id: level.clone(), scene: move stage, copy: move copy, files: .Some(LiveStageFiles.open(move files)),
+                size, build: s.live_current.picture_key(), budgets: g.pools.live,
+            }
+            g.swap_resident(move saved, r.state.play, r.state.tick)
+            true
+        }
+        .Err(_) => {
+            let _ = g.keeper.release_group(group)
+            art.PackFiles.close(move files)
+            false
+        }
+    }
+}
+
+fn LiveWindowPicture.begin_transfer(mut picture: LiveWindowPicture, stats: pe_render.VirtualTransferStats) {
+    if !picture.scene.stage.is_empty() { picture.scene.stage[0u64].feed.begin_transfer(stats) }
+}
+
+fn LiveWindowPicture.measure_transfer(picture: LiveWindowPicture, mut session: PlaySession) {
+    if !picture.scene.stage.is_empty() { session.live_transfer = picture.scene.stage[0u64].feed.virtual_transfer() }
+}
+
+fn DesktopVideo.feedback(mut v: DesktopVideo, frame: u32, interval_ns: u64, refresh_hz: f32, gpu: Vec<f32>, timestamps: bool, shown: LiveWindowPicture) {
+    v.frame = frame
+    v.cadence.display_rate(refresh_hz.to_f64())
+    v.cadence.feedback(frame, gpu)
+    if v.scale is .Some(_) { return }
+    v.pacing.present(frame, interval_ns.to_f64() * 0.000001f64, v.cadence.refresh_ms)
+    let report = shown.scene.pool_report(shown.keeper)
+    let memory = pe_render.DisplayMemory {
+        held: report.other_used.to_f64()
+        budget: shown.pools.rest_limit(report).to_f64()
+        scalable: shown.scene.scalable_target_bytes().to_f64()
+    }
+    v.pacing.update(frame, memory, gpu, timestamps, v.cadence.selected)
+}
+
+fn LiveWindowPicture.close(move g: LiveWindowPicture) needs { pe.ffi.wgpu.WgpuRaw } {
+    let LiveWindowPicture { keeper, scene, stage_files, parked, .. } = move g
+    scene.close_all_videos(mut keeper)
+    if move parked is .Some(saved) { ResidentLevel.close(move saved, mut keeper) }
+    match move stage_files {
+        .Some(sf) => LiveStageFiles.close(move sf)
+        .None => {}
+    }
+}
+
+priv linear struct OpenedWindowPicture {
+    picture: LiveWindowPicture
+    lacks: Vec<str>
+}
+

@@ -1,0 +1,313 @@
+/// 48 kHz stereo mixer and audio probe Wasm exports.
+namespace pe_player_web
+
+@export("pe_sound_open")
+pub fn pe_sound_open(config_json: [u8]) -> u64 {
+    match move WebSoundBank.open_boxed(std.text.from_utf8_lossy(config_json)) {
+        .Ok(bb) => std.hot.box_new<std.Box<WebSoundBank>>(move bb)
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_sound_open_checked")
+pub fn pe_sound_open_checked(config_json: [u8], mut err_out: [u8]) -> u64 {
+    match move WebSoundBank.open_boxed(std.text.from_utf8_lossy(config_json)) {
+        .Ok(bb) => std.hot.box_new<std.Box<WebSoundBank>>(move bb)
+        .Err(e) => {
+            let _ = write_str_out(e, mut err_out)
+            0u64
+        }
+    }
+}
+
+@export("pe_sound_close")
+pub fn pe_sound_close(handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<WebSoundBank>>(handle)
+}
+
+@export("pe_sound_limit_samples")
+pub fn pe_sound_limit_samples(handle: u64, budgets_json: [u8]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match bl[0u64].limit_samples(std.text.from_utf8_lossy(budgets_json)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_bind_sample")
+pub fn pe_sound_bind_sample(handle: u64, id: [u8], wav: [u8]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match bl[0u64].bind_graph_sample(std.text.from_utf8_lossy(id), wav) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_bind_clip")
+pub fn pe_sound_bind_clip(handle: u64, id: [u8], pcm: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match bl[0u64].bind_clip(std.text.from_utf8_lossy(id), pcm) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_inspect")
+pub fn pe_sound_inspect(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    let s = bl[0u64].inspect_json()
+    bl[0u64].last_out = s.clone()
+    write_str_out(s, mut out)
+}
+
+@export("pe_sound_clip")
+pub fn pe_sound_clip(handle: u64, id: [u8], mut out: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].clip_pcm(std.text.from_utf8_lossy(id)) {
+        .Ok(pcm) => {
+            let n = write_f32_out(pcm.view_of(), mut out)
+            bl[0u64].last_pcm = move pcm
+            n.to_i64()
+        }
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_clip_info")
+pub fn pe_sound_clip_info(handle: u64, id: [u8], mut out: [u8]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].clip_info_json(std.text.from_utf8_lossy(id)) {
+        .Ok(s) => write_str_out(s, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_reset_stream")
+pub fn pe_sound_reset_stream(handle: u64) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    bl[0u64].reset_stream()
+    1u32
+}
+
+@export("pe_sound_stream_buses")
+pub fn pe_sound_stream_buses(handle: u64, events_json: [u8], frames: u32, mut out: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].stream_buses(std.text.from_utf8_lossy(events_json), frames.to_u64()) {
+        .Ok(pcm) => {
+            let n = write_f32_out(pcm.view_of(), mut out)
+            bl[0u64].last_pcm = move pcm
+            n.to_i64()
+        }
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_stream")
+pub fn pe_sound_stream(handle: u64, events_json: [u8], frames: u32, mut out: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].stream_stereo(std.text.from_utf8_lossy(events_json), frames.to_u64()) {
+        .Ok(pcm) => {
+            let n = write_f32_out(pcm.view_of(), mut out)
+            bl[0u64].last_pcm = move pcm
+            n.to_i64()
+        }
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_read_pcm")
+pub fn pe_sound_read_pcm(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    write_f32_out(bb.view_of()[0u64].last_pcm.view_of(), mut out)
+}
+
+@export("pe_sound_stream_inspect")
+pub fn pe_sound_stream_inspect(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    let s = bl[0u64].stream_inspect_json()
+    bl[0u64].last_out = s.clone()
+    write_str_out(s, mut out)
+}
+
+@export("pe_sound_mix")
+pub fn pe_sound_mix(handle: u64, request_json: [u8], mut out: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].mix(std.text.from_utf8_lossy(request_json)) {
+        .Ok(res) => {
+            let n = write_f32_out(res.pcm.view_of(), mut out)
+            bl[0u64].last_pcm = move res.pcm
+            n.to_i64()
+        }
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_report")
+pub fn pe_sound_report(handle: u64, mut out: [u8]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].report_json() {
+        .Ok(s) => write_str_out(s, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_impulse")
+pub fn pe_sound_impulse(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    let pcm = bl[0u64].impulse_pcm()
+    let n = write_f32_out(pcm.view_of(), mut out)
+    bl[0u64].last_pcm = move pcm
+    n
+}
+
+@export("pe_sound_read_out")
+pub fn pe_sound_read_out(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    write_str_out(bb.view_of()[0u64].last_out, mut out)
+}
+
+@export("pe_sound_last_error")
+pub fn pe_sound_last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    write_str_out(bb.view_of()[0u64].last_err, mut out)
+}
+
+@export("pe_sound_probe_open")
+pub fn pe_sound_probe_open(config_json: [u8]) -> u64 {
+    let empty = Vec.new<u8>()
+    pe_sound_probe_open_checked(config_json, mut empty.view_of_mut())
+}
+
+@export("pe_sound_probe_open_checked")
+pub fn pe_sound_probe_open_checked(config_json: [u8], mut err: [u8]) -> u64 {
+    match move WebSoundProbe.open(std.text.from_utf8_lossy(config_json)) {
+        .Ok(.Some(p)) => std.hot.box_new<std.Box<WebSoundProbe>>(move p)
+        .Ok(.None) => 0u64
+        .Err(e) => {
+            let _ = write_str_out(e, mut err)
+            0u64
+        }
+    }
+}
+
+@export("pe_sound_probe_close")
+pub fn pe_sound_probe_close(handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<WebSoundProbe>>(handle)
+}
+
+@export("pe_sound_probe_jump")
+pub fn pe_sound_probe_jump(handle: u64) -> bool {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(handle, move pb) }
+    let ps = pb.view_of_mut()
+    ps[0u64].jump()
+    true
+}
+
+@export("pe_sound_probe_measure")
+pub fn pe_sound_probe_measure(probe_handle: u64, game_handle: u64, lx: f32, ly: f32, lz: f32,
+    sounds_json: [u8], mut out: [u8]) -> u32 {
+    let n = pe_sound_probe_clocked(probe_handle, game_handle, lx, ly, lz, sounds_json, 0x100000000u64, mut out)
+    if n < 0i64 { 0u32 } else { n.to_u32() }
+}
+
+@export("pe_sound_probe_clocked")
+pub fn pe_sound_probe_clocked(probe_handle: u64, game_handle: u64, lx: f32, ly: f32, lz: f32,
+    sounds_json: [u8], clock: u64, mut out: [u8]) -> i64 {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(probe_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(probe_handle, move pb) }
+    let ps = pb.view_of_mut()
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else {
+        ps[0u64].last_err = "SoundProbe requires a live game"
+        return -1i64
+    }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let games = gb.view_of()
+    let tick = if clock > 0xffffffffu64 { games[0u64].run.state.tick } else { clock.to_u32() }
+    match move ps[0u64].measure(games[0u64].run.state.play, tick,
+        [lx, ly, lz], std.text.from_utf8_lossy(sounds_json)) {
+        .Ok(rows) => {
+            ps[0u64].last_out = move rows
+            ps[0u64].last_err = ""
+            write_str_out(ps[0u64].last_out, mut out).to_i64()
+        }
+        .Err(e) => {
+            ps[0u64].last_err = move e
+            -1i64
+        }
+    }
+}
+
+@export("pe_sound_probe_events")
+pub fn pe_sound_probe_events(probe_handle: u64, game_handle: u64,
+    sounds_json: [u8], mut out: [u8]) -> i64 {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(probe_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(probe_handle, move pb) }
+    let ps = pb.view_of_mut()
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else {
+        ps[0u64].last_err = "SoundProbe requires a live game"
+        return -1i64
+    }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let games = gb.view_of()
+    match move ps[0u64].measure_events(games[0u64].run.state.play, games[0u64].run.state.tick,
+        std.text.from_utf8_lossy(sounds_json)) {
+        .Ok(rows) => {
+            ps[0u64].last_out = move rows
+            ps[0u64].last_err = ""
+            write_str_out(ps[0u64].last_out, mut out).to_i64()
+        }
+        .Err(e) => {
+            ps[0u64].last_err = move e
+            -1i64
+        }
+    }
+}
+
+@export("pe_sound_probe_read_out")
+pub fn pe_sound_probe_read_out(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(handle, move pb) }
+    write_str_out(pb.view_of()[0u64].last_out, mut out)
+}
+
+@export("pe_sound_probe_last_error")
+pub fn pe_sound_probe_last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(handle, move pb) }
+    write_str_out(pb.view_of()[0u64].last_err, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Input Rules & Camera Arm Exports (`world.PlayerInput` + `pe_render.resolve_camera_arm`)
+// ---------------------------------------------------------------------------
+

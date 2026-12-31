@@ -77,6 +77,12 @@ Guards:
          `provide`: `card_turn.Shared`, or `card_turn.Alone` if it measures time. Without one it slows down
          the tests that measure, in this run and in others on the same computer
        - Such a test is in a `*_tests.blood` file: a custom build has no packages for tests
+ 13. Non-Regression 800-LOC File-Size Ratchet:
+       - Scans every non-test, non-generated `.blood` file under `{packages, plugins, ffi, targets}`
+         (excluding `*_tests.blood`, `*_test.blood`, `tests.blood`, `/tests/`, `*_files.blood`,
+         `*_texts.blood`, `shaders_text.blood`, and `guide_text.blood`)
+       - Hard-fails if any new/unlisted file exceeds 800 LOC or any legacy file grows past its
+         frozen `LEGACY_MAX_FILE_LOC` ceiling (pass `--strict-file-loc` to enforce <= 800 LOC everywhere)
 """
 
 from __future__ import annotations
@@ -2819,6 +2825,616 @@ def guard_card_turns(
 
 
 # ---------------------------------------------------------------------------
+# Guard 13: Non-Regression 800-LOC File-Size Ratchet
+# ---------------------------------------------------------------------------
+
+MAX_FILE_LOC = 800
+GENERATED_BLOOD_SUFFIXES: tuple[str, ...] = ("_files.blood", "_texts.blood")
+GENERATED_BLOOD_NAMES: frozenset[str] = frozenset({"shaders_text.blood", "guide_text.blood"})
+
+# Frozen per-file LOC ceilings for pre-existing >800-LOC non-test `.blood` files.
+# Every unlisted file (including ALL newly created files and all split monoliths) has a
+# hard ceiling of 800 LOC. Shrinking a legacy file is always allowed and emits
+# a tighten note; growing a legacy file by even 1 line or adding any new >800-LOC
+# file fails immediately.
+LEGACY_MAX_FILE_LOC: dict[str, int] = {
+    "packages/art-cook/src/clustered_cook.blood": 3596,
+    "packages/art-cook/src/pack_scene.blood": 807,
+    "packages/art-cook/src/scene_cook.blood": 1484,
+    "packages/art-cook/src/visual_cook.blood": 2119,
+    "packages/art/src/clustered.blood": 968,
+    "packages/art/src/etc2.blood": 868,
+    "packages/art/src/foundation.blood": 851,
+    "packages/art/src/jpeg.blood": 2577,
+    "packages/art/src/landscape.blood": 1300,
+    "packages/art/src/material_tiled.blood": 1031,
+    "packages/art/src/mesh_optimizer.blood": 1379,
+    "packages/art/src/scene.blood": 931,
+    "packages/art/src/shapes.blood": 1057,
+    "packages/art/src/trace_shapes.blood": 863,
+    "packages/art/src/visual_pack.blood": 1387,
+    "packages/art/src/visual_types.blood": 845,
+    "packages/engine/src/clip.blood": 1190,
+    "packages/engine/src/command_catalog.blood": 814,
+    "packages/engine/src/diagnostics.blood": 2918,
+    "packages/engine/src/edit_ops.blood": 2265,
+    "packages/engine/src/export_cook.blood": 4739,
+    "packages/engine/src/export_desktop.blood": 2690,
+    "packages/engine/src/game_checks.blood": 865,
+    "packages/engine/src/jobs.blood": 967,
+    "packages/engine/src/kits.blood": 1004,
+    "packages/engine/src/level_reads.blood": 1178,
+    "packages/engine/src/live.blood": 980,
+    "packages/engine/src/live_draft.blood": 1028,
+    "packages/engine/src/material_rules.blood": 860,
+    "packages/engine/src/materials.blood": 1046,
+    "packages/engine/src/mcp.blood": 825,
+    "packages/engine/src/ofpa.blood": 3562,
+    "packages/engine/src/ops.blood": 1353,
+    "packages/engine/src/pack.blood": 3707,
+    "packages/engine/src/plugin.blood": 1153,
+    "packages/engine/src/plugin_config_checks.blood": 1478,
+    "packages/engine/src/plugin_contracts.blood": 1590,
+    "packages/engine/src/preview.blood": 4320,
+    "packages/engine/src/project.blood": 1761,
+    "packages/engine/src/registry.blood": 1180,
+    "packages/engine/src/run_profile.blood": 859,
+    "packages/engine/src/run_reads.blood": 1047,
+    "packages/engine/src/run_sweep.blood": 1555,
+    "packages/engine/src/runner.blood": 4164,
+    "packages/engine/src/service.blood": 7308,
+    "packages/engine/src/sqlite_store.blood": 1704,
+    "packages/engine/src/store.blood": 1777,
+    "packages/engine/src/world_reads.blood": 1184,
+    "packages/interface/src/css.blood": 1291,
+    "packages/interface/src/draw.blood": 1786,
+    "packages/interface/src/image_decode.blood": 1010,
+    "packages/interface/src/input.blood": 1867,
+    "packages/interface/src/layout.blood": 2569,
+    "packages/interface/src/lib.blood": 1392,
+    "packages/interface/src/localization.blood": 2077,
+    "packages/interface/src/pick.blood": 2170,
+    "packages/interface/src/screen_reader.blood": 1150,
+    "packages/interface/src/text.blood": 917,
+    "packages/interface/src/text_opentype.blood": 2225,
+    "packages/interface/src/text_outline.blood": 1796,
+    "packages/interface/src/tree.blood": 2326,
+    "packages/pe-gpu-abi/src/device.blood": 1398,
+    "packages/pe-gpu-abi/src/programs.blood": 1733,
+    "packages/pe-kits/src/actions.blood": 3754,
+    "packages/pe-kits/src/dialogue.blood": 1687,
+    "packages/pe-kits/src/inventory.blood": 1120,
+    "packages/pe-kits/src/kit_registry.blood": 875,
+    "packages/pe-kits/src/quest.blood": 1235,
+    "packages/pe-kits/src/saves.blood": 1237,
+    "packages/pe-math/src/earcut.blood": 810,
+    "packages/pe-menu/src/runtime.blood": 3328,
+    "packages/pe-play/src/wishes.blood": 885,
+    "packages/pe-plugin/src/render_extensions.blood": 1117,
+    "packages/pe-script/src/dev_discover.blood": 1636,
+    "packages/pe-script/src/dev_link.blood": 1573,
+    "packages/pe-script/src/game_scripts.blood": 3395,
+    "packages/pe-script/src/sdk_invoke.blood": 1100,
+    "packages/pe-stage/src/presentation.blood": 871,
+    "packages/pe-stage/src/running.blood": 1009,
+    "packages/pe-stock/src/plugins.blood": 896,
+    "packages/pe-verify/src/mbt_cinema_render_pkg_daemon.blood": 1051,
+    "packages/pe-verify/src/mbt_store.blood": 922,
+    "packages/pe-verify/src/plugin_gauntlet.blood": 1324,
+    "packages/pe-walk/src/bake.blood": 1261,
+    "packages/pe-walk/src/drive.blood": 2009,
+    "packages/pe-walk/src/graph.blood": 941,
+    "packages/pe-walk/src/repair.blood": 1026,
+    "packages/pe-walk/src/schema.blood": 1288,
+    "packages/pe-walk/src/search.blood": 2159,
+    "packages/pe-walk/src/tiles.blood": 1786,
+    "packages/pe-walk/src/world_adapter.blood": 2561,
+    "packages/recipe/src/document.blood": 905,
+    "packages/recipe/src/stock.blood": 1042,
+    "packages/render/src/actor_light.blood": 987,
+    "packages/render/src/cascades.blood": 914,
+    "packages/render/src/cloud_text.blood": 1125,
+    "packages/render/src/cut.blood": 1421,
+    "packages/render/src/debug_draw.blood": 1043,
+    "packages/render/src/decal_rows.blood": 1070,
+    "packages/render/src/developed.blood": 824,
+    "packages/render/src/diagnostics_gpu.blood": 1879,
+    "packages/render/src/extensions.blood": 1773,
+    "packages/render/src/far_field.blood": 4449,
+    "packages/render/src/frame_graph.blood": 1364,
+    "packages/render/src/game_material_programs.blood": 942,
+    "packages/render/src/hair.blood": 1020,
+    "packages/render/src/hdr10_display.blood": 2170,
+    "packages/render/src/instance_pieces.blood": 2860,
+    "packages/render/src/lamp_cells.blood": 878,
+    "packages/render/src/lamp_plan.blood": 1922,
+    "packages/render/src/model_visibility.blood": 866,
+    "packages/render/src/page_pool.blood": 861,
+    "packages/render/src/painter.blood": 3488,
+    "packages/render/src/painter_extras.blood": 2909,
+    "packages/render/src/particle_flights.blood": 958,
+    "packages/render/src/piece_poses.blood": 1292,
+    "packages/render/src/post_process.blood": 1075,
+    "packages/render/src/probes.blood": 1212,
+    "packages/render/src/pso_cache.blood": 1579,
+    "packages/render/src/quality_tier.blood": 1328,
+    "packages/render/src/rdg_aliasing.blood": 2210,
+    "packages/render/src/sky_picture.blood": 984,
+    "packages/render/src/substrate_dag.blood": 2497,
+    "packages/render/src/sun_shadow.blood": 854,
+    "packages/render/src/surfaces.blood": 859,
+    "packages/render/src/texture_store.blood": 886,
+    "packages/render/src/virtual_tiles.blood": 1291,
+    "packages/render/src/vis_material_bin.blood": 4851,
+    "packages/render/src/visbuffer.blood": 1650,
+    "packages/render/src/visual_placed.blood": 1690,
+    "packages/sound/src/ambisonics.blood": 1571,
+    "packages/sound/src/bank_acoustics.blood": 1612,
+    "packages/sound/src/bank_codec.blood": 1281,
+    "packages/sound/src/bank_convolve.blood": 987,
+    "packages/sound/src/bank_dsp.blood": 2885,
+    "packages/sound/src/bank_mix.blood": 2668,
+    "packages/sound/src/conductor.blood": 1674,
+    "packages/sound/src/granular.blood": 881,
+    "packages/sound/src/graph_dsp.blood": 1790,
+    "packages/sound/src/mixer.blood": 1019,
+    "packages/sound/src/stream.blood": 1143,
+    "packages/unwrap/src/bend.blood": 1033,
+    "packages/unwrap/src/grow.blood": 1063,
+    "packages/world/src/actor_changes.blood": 835,
+    "packages/world/src/animation.blood": 1158,
+    "packages/world/src/arcade.blood": 5066,
+    "packages/world/src/archetype_ecs.blood": 2343,
+    "packages/world/src/audio_orders.blood": 981,
+    "packages/world/src/controls.blood": 1283,
+    "packages/world/src/data_tables.blood": 2739,
+    "packages/world/src/emitter_births.blood": 1081,
+    "packages/world/src/emitter_book.blood": 941,
+    "packages/world/src/enhanced_input.blood": 2355,
+    "packages/world/src/game_material_shader.blood": 825,
+    "packages/world/src/levels.blood": 1538,
+    "packages/world/src/locomotion.blood": 3148,
+    "packages/world/src/locomotion_modes.blood": 2322,
+    "packages/world/src/physics/animated.blood": 1344,
+    "packages/world/src/physics/ccd.blood": 2163,
+    "packages/world/src/physics/checkpoint.blood": 840,
+    "packages/world/src/physics/contact_solver.blood": 1391,
+    "packages/world/src/physics/fields.blood": 1869,
+    "packages/world/src/physics/geometry.blood": 1418,
+    "packages/world/src/physics/groups.blood": 1033,
+    "packages/world/src/physics/hull_contacts.blood": 877,
+    "packages/world/src/physics/hulls.blood": 932,
+    "packages/world/src/physics/joint_solver.blood": 2424,
+    "packages/world/src/physics/mesh.blood": 973,
+    "packages/world/src/physics/query.blood": 1530,
+    "packages/world/src/physics/ragdoll.blood": 1319,
+    "packages/world/src/physics/softbody.blood": 2631,
+    "packages/world/src/physics/solver.blood": 4739,
+    "packages/world/src/physics/support.blood": 1097,
+    "packages/world/src/physics/types.blood": 2489,
+    "packages/world/src/physics/wide.blood": 2862,
+    "packages/world/src/poses.blood": 959,
+    "packages/world/src/recording_text.blood": 805,
+    "packages/world/src/run.blood": 2044,
+    "packages/world/src/scene_pull.blood": 1319,
+    "packages/world/src/schema.blood": 1112,
+    "packages/world/src/script_commit.blood": 1238,
+    "packages/world/src/script_program.blood": 1481,
+    "packages/world/src/script_run.blood": 1290,
+    "packages/world/src/venom_script_module.blood": 4411,
+    "packages/world/src/world_audio.blood": 1160,
+    "packages/world/src/world_env.blood": 1017,
+    "packages/world/src/world_scene.blood": 1508,
+    "packages/world/src/world_tick_subsystems.blood": 1666,
+    "packages/world/src/world_visual.blood": 1027,
+    "plugins/atmosphere/src/author.blood": 1836,
+    "plugins/atmosphere/src/edit.blood": 1371,
+    "plugins/atmosphere/src/hillaire.blood": 2597,
+    "plugins/atmosphere/src/render.blood": 1809,
+    "plugins/atmosphere/src/schema.blood": 1866,
+    "plugins/atmosphere/src/sim.blood": 846,
+    "plugins/atmosphere/src/sky.blood": 1139,
+    "plugins/atmosphere/src/storm_text.blood": 1665,
+    "plugins/atmosphere/src/weather_surface.blood": 1734,
+    "plugins/audio/src/acoustics.blood": 1909,
+    "plugins/audio/src/arrange.blood": 1014,
+    "plugins/audio/src/author.blood": 819,
+    "plugins/audio/src/dsp.blood": 846,
+    "plugins/audio/src/grid_loop.blood": 840,
+    "plugins/audio/src/metasound.blood": 3478,
+    "plugins/audio/src/mixer.blood": 900,
+    "plugins/audio/src/modulation.blood": 1622,
+    "plugins/audio/src/ray_acoustics.blood": 2424,
+    "plugins/audio/src/recipe.blood": 1247,
+    "plugins/audio/src/schema.blood": 1849,
+    "plugins/audio/src/sim.blood": 2872,
+    "plugins/audio/src/sofa_hrtf.blood": 3687,
+    "plugins/audio/src/soundscape.blood": 960,
+    "plugins/audio/src/synesthesia.blood": 1686,
+    "plugins/audio/src/synth.blood": 1072,
+    "plugins/audio/src/util.blood": 1609,
+    "plugins/character-animation/src/bindings.blood": 964,
+    "plugins/character-animation/src/body.blood": 1115,
+    "plugins/character-animation/src/chooser_retarget.blood": 1123,
+    "plugins/character-animation/src/component_json.blood": 1294,
+    "plugins/character-animation/src/control_rig.blood": 2198,
+    "plugins/character-animation/src/cook.blood": 1705,
+    "plugins/character-animation/src/facial_dq.blood": 812,
+    "plugins/character-animation/src/matcher.blood": 1351,
+    "plugins/character-animation/src/math.blood": 1376,
+    "plugins/character-animation/src/ml_deformer.blood": 1060,
+    "plugins/character-animation/src/motion.blood": 846,
+    "plugins/character-animation/src/motion_warping.blood": 1333,
+    "plugins/character-animation/src/pose_search_kdtree.blood": 1295,
+    "plugins/character-animation/src/pose_warping.blood": 1713,
+    "plugins/character-animation/src/rig_logic.blood": 1212,
+    "plugins/character-animation/src/schema.blood": 2229,
+    "plugins/character-animation/src/schema_extra.blood": 804,
+    "plugins/character-animation/src/sim.blood": 3446,
+    "plugins/character-animation/src/ue6_runtime.blood": 3026,
+    "plugins/character-animation/src/world_plugin.blood": 890,
+    "plugins/cinema/src/anim_mixer.blood": 1402,
+    "plugins/cinema/src/audio_mix.blood": 1629,
+    "plugins/cinema/src/camera_rig.blood": 2295,
+    "plugins/cinema/src/clearance.blood": 1518,
+    "plugins/cinema/src/codecs.blood": 1132,
+    "plugins/cinema/src/director.blood": 2758,
+    "plugins/cinema/src/gameplay_cameras.blood": 2800,
+    "plugins/cinema/src/inspection.blood": 1018,
+    "plugins/cinema/src/livelink.blood": 1820,
+    "plugins/cinema/src/media_export.blood": 3059,
+    "plugins/cinema/src/render_graph.blood": 1796,
+    "plugins/cinema/src/schema.blood": 2394,
+    "plugins/cinema/src/sim.blood": 1413,
+    "plugins/cinema/src/smpte_timecode.blood": 1167,
+    "plugins/cinema/src/take_recorder.blood": 2223,
+    "plugins/cinema/src/timeline.blood": 1563,
+    "plugins/cinema/src/vp_protocols.blood": 2522,
+    "plugins/cloth/src/author.blood": 2791,
+    "plugins/cloth/src/controls.blood": 805,
+    "plugins/cloth/src/hair_ties.blood": 1408,
+    "plugins/cloth/src/indexed.blood": 980,
+    "plugins/cloth/src/render.blood": 822,
+    "plugins/cloth/src/schema.blood": 2582,
+    "plugins/cloth/src/shader_text.blood": 2812,
+    "plugins/cloth/src/sim.blood": 1490,
+    "plugins/cloth/src/surface.blood": 912,
+    "plugins/cloth/src/xpbd.blood": 3431,
+    "plugins/cloth/src/xpbd_surroundings.blood": 979,
+    "plugins/crowds/src/author.blood": 1670,
+    "plugins/crowds/src/math.blood": 844,
+    "plugins/crowds/src/orca.blood": 1692,
+    "plugins/crowds/src/plan.blood": 2088,
+    "plugins/crowds/src/schema.blood": 1538,
+    "plugins/crowds/src/sim.blood": 2345,
+    "plugins/crowds/src/steer.blood": 2301,
+    "plugins/crowds/src/world_plugin.blood": 1368,
+    "plugins/crowds/src/zones.blood": 1172,
+    "plugins/deformer/src/corrective.blood": 931,
+    "plugins/deformer/src/lib.blood": 1045,
+    "plugins/destruction/src/cook.blood": 1358,
+    "plugins/destruction/src/cook_solid.blood": 990,
+    "plugins/destruction/src/damage.blood": 1717,
+    "plugins/destruction/src/debris.blood": 849,
+    "plugins/destruction/src/gpu_debris.blood": 2122,
+    "plugins/destruction/src/graph.blood": 1249,
+    "plugins/destruction/src/runtime_slice.blood": 2059,
+    "plugins/destruction/src/schema.blood": 1675,
+    "plugins/destruction/src/sim.blood": 1968,
+    "plugins/destruction/src/wreck_cache.blood": 1768,
+    "plugins/destruction/src/wreck_fall.blood": 4006,
+    "plugins/destruction/src/wreck_table.blood": 1401,
+    "plugins/fluid-studio/src/author.blood": 3028,
+    "plugins/fluid-studio/src/film.blood": 978,
+    "plugins/fluid-studio/src/ground.blood": 903,
+    "plugins/fluid-studio/src/heterogeneous_gpu.blood": 1637,
+    "plugins/fluid-studio/src/mesh.blood": 1026,
+    "plugins/fluid-studio/src/multigrid.blood": 845,
+    "plugins/fluid-studio/src/order_codec.blood": 1109,
+    "plugins/fluid-studio/src/painter.blood": 2150,
+    "plugins/fluid-studio/src/recipe_eval.blood": 2375,
+    "plugins/fluid-studio/src/solver.blood": 2875,
+    "plugins/fluid-studio/src/sparse_volume.blood": 2160,
+    "plugins/fluids/src/author.blood": 1907,
+    "plugins/fluids/src/edit.blood": 980,
+    "plugins/fluids/src/heterogeneous_volume.blood": 1753,
+    "plugins/fluids/src/render.blood": 2304,
+    "plugins/fluids/src/schema.blood": 2604,
+    "plugins/fluids/src/sim.blood": 1843,
+    "plugins/fluids/src/solve.blood": 1316,
+    "plugins/fluids/src/transport.blood": 1469,
+    "plugins/hair/src/hair_groom.blood": 3494,
+    "plugins/hair/src/stage_bridge.blood": 1124,
+    "plugins/importers/src/alembic.blood": 1893,
+    "plugins/importers/src/audio_mp3.blood": 990,
+    "plugins/importers/src/audio_vorbis.blood": 1181,
+    "plugins/importers/src/author.blood": 2092,
+    "plugins/importers/src/basisu.blood": 1308,
+    "plugins/importers/src/cook.blood": 1332,
+    "plugins/importers/src/draco.blood": 2377,
+    "plugins/importers/src/fbx.blood": 1961,
+    "plugins/importers/src/gltf.blood": 2233,
+    "plugins/importers/src/hair_import.blood": 875,
+    "plugins/importers/src/locomotion.blood": 3332,
+    "plugins/importers/src/mesh_formats.blood": 1839,
+    "plugins/importers/src/model_maps.blood": 1823,
+    "plugins/importers/src/model_ops.blood": 4214,
+    "plugins/importers/src/pose_eval.blood": 1099,
+    "plugins/importers/src/rigging.blood": 1587,
+    "plugins/importers/src/scene_ir.blood": 1970,
+    "plugins/importers/src/usd.blood": 3034,
+    "plugins/importers/src/validate.blood": 882,
+    "plugins/importers/src/zstd.blood": 1128,
+    "plugins/insights/src/insights_ui.blood": 931,
+    "plugins/light-baker/src/bake.blood": 2266,
+    "plugins/light-baker/src/finish.blood": 913,
+    "plugins/light-baker/src/gpu_chunk.blood": 1194,
+    "plugins/light-baker/src/light.blood": 996,
+    "plugins/light-baker/src/radiance.blood": 1446,
+    "plugins/light-baker/src/room.blood": 1065,
+    "plugins/modeler/src/dynamic_mesh.blood": 3150,
+    "plugins/modeler/src/levels_collapse.blood": 1398,
+    "plugins/modeler/src/live_hand.blood": 1346,
+    "plugins/modeler/src/place.blood": 823,
+    "plugins/modeler/src/stock_source.blood": 1272,
+    "plugins/modeler/src/textures.blood": 1009,
+    "plugins/nanite-ext/src/nanite_assemblies.blood": 2034,
+    "plugins/nanite-ext/src/nanite_tessellation.blood": 1401,
+    "plugins/nanite-ext/src/provider.blood": 1368,
+    "plugins/navigation/src/author.blood": 1905,
+    "plugins/navigation/src/sim.blood": 1150,
+    "plugins/network/src/author_commands.blood": 2526,
+    "plugins/network/src/framing.blood": 864,
+    "plugins/network/src/http_rfc6455.blood": 917,
+    "plugins/network/src/matchmaking.blood": 1487,
+    "plugins/network/src/mesh_runtime.blood": 1441,
+    "plugins/network/src/online_identity.blood": 1859,
+    "plugins/network/src/online_services.blood": 3460,
+    "plugins/network/src/predict.blood": 1386,
+    "plugins/network/src/relevancy.blood": 1521,
+    "plugins/network/src/rewind.blood": 1204,
+    "plugins/network/src/schema.blood": 1403,
+    "plugins/network/src/simulation.blood": 2146,
+    "plugins/network/src/ws_host.blood": 3030,
+    "plugins/npc/src/author.blood": 1445,
+    "plugins/npc/src/claims.blood": 901,
+    "plugins/npc/src/facts.blood": 913,
+    "plugins/npc/src/perception.blood": 1298,
+    "plugins/npc/src/policy.blood": 1803,
+    "plugins/npc/src/schema.blood": 1226,
+    "plugins/npc/src/smart_objects.blood": 1732,
+    "plugins/npc/src/spots.blood": 3290,
+    "plugins/npc/src/statetree.blood": 2518,
+    "plugins/npc/src/world_adapter.blood": 1847,
+    "plugins/npc/src/world_plugin.blood": 2365,
+    "plugins/ocean/src/author.blood": 1373,
+    "plugins/ocean/src/hydrology.blood": 877,
+    "plugins/ocean/src/render.blood": 1653,
+    "plugins/ocean/src/schema.blood": 1279,
+    "plugins/ocean/src/sim.blood": 1645,
+    "plugins/ocean/src/waves.blood": 948,
+    "plugins/path-tracer/src/baked_eval.blood": 2591,
+    "plugins/path-tracer/src/gpu_path_tracer.blood": 2918,
+    "plugins/path-tracer/src/painter_path.blood": 1138,
+    "plugins/path-tracer/src/path_tracer.blood": 1501,
+    "plugins/path-tracer/src/path_tracer_bake.blood": 2320,
+    "plugins/path-tracer/src/path_tracer_cpu.blood": 2569,
+    "plugins/path-tracer/src/path_tracer_scene.blood": 1197,
+    "plugins/pcg/src/author.blood": 1669,
+    "plugins/pcg/src/author_ops.blood": 3476,
+    "plugins/pcg/src/biome_core.blood": 1761,
+    "plugins/pcg/src/fit.blood": 1334,
+    "plugins/pcg/src/gpu_pcg.blood": 2161,
+    "plugins/pcg/src/higen.blood": 972,
+    "plugins/pcg/src/hlod.blood": 1464,
+    "plugins/pcg/src/interior.blood": 1011,
+    "plugins/pcg/src/json_util.blood": 1119,
+    "plugins/pcg/src/pcg_graph.blood": 2139,
+    "plugins/pcg/src/poly_bool.blood": 1369,
+    "plugins/pcg/src/scatter.blood": 912,
+    "plugins/pcg/src/vegetation_growth.blood": 1388,
+    "plugins/pcg/src/world_space.blood": 1361,
+    "plugins/pcg/src/world_types.blood": 3403,
+    "plugins/photoreal/src/eye_photoreal.blood": 1348,
+    "plugins/photoreal/src/fft_bloom.blood": 1537,
+    "plugins/photoreal/src/provider.blood": 1627,
+    "plugins/photoreal/src/rvt.blood": 3220,
+    "plugins/photoreal/src/sss_profiles.blood": 1178,
+    "plugins/physics-debugger/src/cvd_codec.blood": 1385,
+    "plugins/physics-debugger/src/cvd_session.blood": 841,
+    "plugins/ray-tracing/src/area_shadow_stochastic.blood": 1019,
+    "plugins/ray-tracing/src/hwrt_tlas.blood": 1703,
+    "plugins/ray-tracing/src/neural_radiance_cache.blood": 1560,
+    "plugins/ray-tracing/src/provider.blood": 1616,
+    "plugins/ray-tracing/src/restir_di.blood": 5789,
+    "plugins/ray-tracing/src/restir_gi_pt.blood": 7131,
+    "plugins/ray-tracing/src/rt_translucency.blood": 3475,
+    "plugins/terrain/src/author.blood": 1419,
+    "plugins/terrain/src/constraints.blood": 2190,
+    "plugins/terrain/src/cook.blood": 1620,
+    "plugins/terrain/src/data_layers.blood": 1400,
+    "plugins/terrain/src/deform.blood": 2007,
+    "plugins/terrain/src/erosion.blood": 1471,
+    "plugins/terrain/src/field.blood": 1650,
+    "plugins/terrain/src/inspect.blood": 1755,
+    "plugins/terrain/src/partition.blood": 1260,
+    "plugins/terrain/src/render.blood": 2546,
+    "plugins/terrain/src/schema.blood": 2454,
+    "plugins/terrain/src/volume_extract.blood": 1922,
+    "plugins/terrain/src/volume_sdf.blood": 1408,
+    "plugins/ui/src/author.blood": 957,
+    "plugins/ui/src/common_ui.blood": 1161,
+    "plugins/ui/src/reactive_store.blood": 880,
+    "plugins/ui/src/sim.blood": 1366,
+    "plugins/ui/src/virtual_list.blood": 1001,
+    "plugins/vegetation/src/author.blood": 2301,
+    "plugins/vegetation/src/bend.blood": 861,
+    "plugins/vegetation/src/ecology.blood": 1155,
+    "plugins/vegetation/src/schema.blood": 1857,
+    "plugins/vegetation/src/sim.blood": 3250,
+    "plugins/vegetation/src/spatial_bend.blood": 1333,
+    "plugins/vehicles/src/author.blood": 2260,
+    "plugins/vehicles/src/schema.blood": 2890,
+    "plugins/vehicles/src/sim.blood": 2148,
+    "plugins/vehicles/src/world_bridge.blood": 1679,
+    "plugins/vehicles/src/world_plugin.blood": 1079,
+    "plugins/vfx/src/bake.blood": 1324,
+    "plugins/vfx/src/cook_core.blood": 3886,
+    "plugins/vfx/src/engine.blood": 1484,
+    "plugins/vfx/src/engine_math.blood": 857,
+    "plugins/vfx/src/engine_step.blood": 2754,
+    "plugins/vfx/src/gpu_niagara.blood": 2665,
+    "plugins/vfx/src/json_util.blood": 1035,
+    "plugins/vfx/src/particles_emission.blood": 1440,
+    "plugins/vfx/src/render.blood": 2413,
+    "plugins/vfx/src/schema.blood": 1063,
+    "plugins/vfx/src/sim.blood": 1404,
+    "plugins/vfx/src/vir_compiler.blood": 1536,
+    "plugins/video/src/cutscene_video.blood": 1235,
+    "plugins/vsm/src/vsm.blood": 2664,
+    "targets/author-worker/src/gpu_diagnose_host.blood": 1319,
+    "targets/author-worker/src/gpu_fluid_host.blood": 4072,
+    "targets/author-worker/src/gpu_path_tracer_host.blood": 1540,
+    "targets/author-worker/src/preview_worker_buffers.blood": 1887,
+    "targets/author-worker/src/preview_worker_session.blood": 930,
+    "targets/pe/src/cli.blood": 2817,
+    "targets/pe/src/custom_player.blood": 1725,
+    "targets/pe/src/custom_player_pe.blood": 805,
+    "targets/pe/src/custom_player_text.blood": 877,
+    "targets/pe/src/daemon.blood": 2416,
+    "targets/pe/src/errands.blood": 3662,
+    "targets/pe/src/fork.blood": 815,
+    "targets/pe/src/installation.blood": 1832,
+    "targets/pe/src/job_worker.blood": 1551,
+    "targets/pe/src/network_game.blood": 911,
+    "targets/pe/src/open_projects.blood": 822,
+    "targets/pe/src/plugins.blood": 4332,
+    "targets/pe/src/script_run.blood": 845,
+    "targets/pe/src/terrain_fast.blood": 835,
+    "targets/pe/src/world_plugins.blood": 2269,
+    "targets/player-desktop/src/desktop_effects.blood": 1431,
+    "targets/player-desktop/src/desktop_host.blood": 1523,
+    "targets/player-desktop/src/device_input.blood": 1014,
+    "targets/player-desktop/src/frame_time.blood": 850,
+    "targets/player-desktop/src/live_player.blood": 1627,
+    "targets/player-desktop/src/live_stdin.blood": 957,
+    "targets/player-desktop/src/native_backend.blood": 1381,
+    "targets/player-desktop/src/preview_worker.blood": 1198,
+    "targets/player-desktop/src/shown_scene.blood": 2005,
+    "targets/player-desktop/src/sound_output.blood": 852,
+    "targets/player-desktop/src/stock_runtime.blood": 1651,
+    "targets/player-web/src/frame_clock.blood": 1125,
+    "targets/player-web/src/game_session.blood": 2035,
+    "targets/player-web/src/scene_render.blood": 5395,
+    "targets/player-web/src/stock_runtime.blood": 1193,
+    "targets/player-web/src/ui_session.blood": 1050,
+    "targets/player-web/src/web_effects.blood": 1318,
+    "targets/player-web/src/web_live.blood": 933,
+    "targets/player-web/src/web_plugins.blood": 832,
+}
+
+
+def _is_test_blood_file(rel: str, name: str) -> bool:
+    if name.endswith("_tests.blood") or name.endswith("_test.blood") or name == "tests.blood":
+        return True
+    return "tests" in rel.split("/")
+
+
+def _is_generated_blood_file(name: str) -> bool:
+    return name in GENERATED_BLOOD_NAMES or any(name.endswith(sfx) for sfx in GENERATED_BLOOD_SUFFIXES)
+
+
+def guard_file_loc_ratchet(
+    root: Path,
+    strict_file_loc: bool = False,
+    file_cache: _BloodFileCache | None = None,
+) -> dict[str, Any]:
+    """Enforce <= 800 LOC on all new non-test `.blood` files and frozen ceilings on legacy files."""
+    violations: list[dict[str, Any]] = []
+    notes: list[str] = []
+    scanned = 0
+    legacy_present = 0
+    over_limit = 0
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
+
+    for top in SCAN_ROOTS:
+        for path, rel in cache.blood_files(top, skip_target_dir=True):
+            if _is_test_blood_file(rel, path.name) or _is_generated_blood_file(path.name):
+                continue
+            scanned += 1
+            loc = len(cache.read_text(path).splitlines())
+            if loc > MAX_FILE_LOC:
+                over_limit += 1
+
+            if strict_file_loc:
+                if loc > MAX_FILE_LOC:
+                    violations.append({
+                        "rule": "file_exceeds_max_loc",
+                        "file": rel,
+                        "loc": loc,
+                        "limit": MAX_FILE_LOC,
+                        "message": (
+                            f"`{rel}` has {loc} LOC (strict limit {MAX_FILE_LOC} LOC); "
+                            f"split into cohesive <= {MAX_FILE_LOC}-LOC sibling files in the same namespace"
+                        ),
+                    })
+                continue
+
+            if rel in LEGACY_MAX_FILE_LOC:
+                cap = LEGACY_MAX_FILE_LOC[rel]
+                if loc > MAX_FILE_LOC:
+                    legacy_present += 1
+                if loc > cap:
+                    violations.append({
+                        "rule": "legacy_file_loc_regression",
+                        "file": rel,
+                        "loc": loc,
+                        "limit": cap,
+                        "message": (
+                            f"legacy file `{rel}` grew past frozen LOC ceiling ({loc} > {cap} LOC); "
+                            f"split new logic into a <= {MAX_FILE_LOC}-LOC sibling file in the same namespace"
+                        ),
+                    })
+                elif loc <= MAX_FILE_LOC:
+                    notes.append(
+                        f"`{rel}` is now <= {MAX_FILE_LOC} LOC ({loc}/{cap}): "
+                        f"remove it from LEGACY_MAX_FILE_LOC in scripts/check-perf-guards.py"
+                    )
+                elif loc < cap:
+                    notes.append(
+                        f"`{rel}` shrunk ({loc}/{cap} LOC): "
+                        f"tighten its ceiling in LEGACY_MAX_FILE_LOC in scripts/check-perf-guards.py"
+                    )
+            elif loc > MAX_FILE_LOC:
+                violations.append({
+                    "rule": "new_file_exceeds_max_loc",
+                    "file": rel,
+                    "loc": loc,
+                    "limit": MAX_FILE_LOC,
+                    "message": (
+                        f"`{rel}` has {loc} LOC (hard ceiling {MAX_FILE_LOC} LOC for new/split files); "
+                        f"split into cohesive <= {MAX_FILE_LOC}-LOC sibling files in the same namespace"
+                    ),
+                })
+
+    return {
+        "guard": "13_file_loc_ratchet",
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "notes": notes,
+        "stats": {
+            "scanned_files": scanned,
+            "max_loc": MAX_FILE_LOC,
+            "over_limit": over_limit,
+            "legacy_present": legacy_present,
+            "legacy_cap": len(LEGACY_MAX_FILE_LOC),
+            "violations": len(violations),
+            "strict_file_loc": strict_file_loc,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Fail-First Self-Test Suite (`--self-test`)
 # ---------------------------------------------------------------------------
 
@@ -2830,7 +3446,7 @@ def _write_tree(base: Path, files: dict[str, str]) -> None:
 
 
 def _clean_synthetic_repo() -> dict[str, str]:
-    """Minimal clean synthetic workspace where all 12 guards pass 100%."""
+    """Minimal clean synthetic workspace where all 13 guards pass 100%."""
     return {
         "blood-lint.json": json.dumps({"allow": ["silent_catch", "clone_in_loop"]}, indent=2),
         "plugins/destruction/package.blood": """
@@ -2974,7 +3590,7 @@ fn main() { WgpuRaw }
 
 
 def run_self_tests(as_json: bool = False) -> int:
-    """Run synthetic fail-first tests proving all 12 guards catch injected faults."""
+    """Run synthetic fail-first tests proving all 13 guards catch injected faults."""
     cases: list[dict[str, Any]] = []
 
     def check(name: str, condition: bool, detail: str = "") -> None:
@@ -3007,6 +3623,7 @@ def run_self_tests(as_json: bool = False) -> int:
         r10_ok = guard_no_dormant_hot_scans(clean_dir)
         r11_ok = guard_test_folders(clean_dir)
         r12_ok = guard_card_turns(clean_dir)
+        r13_ok = guard_file_loc_ratchet(clean_dir)
         check("baseline_clean_g1_allows_96B_in_targets", r1_ok["ok"], str(r1_ok["violations"]))
         check("baseline_clean_g2_allows_two_step_view", r2_ok["ok"], str(r2_ok["violations"]))
         check("baseline_clean_g3_allows_direct_copy", r3_ok["ok"], str(r3_ok["violations"]))
@@ -3019,6 +3636,7 @@ def run_self_tests(as_json: bool = False) -> int:
         check("baseline_clean_g10_allows_clean_hot_scans", r10_ok["ok"], str(r10_ok["violations"]))
         check("baseline_clean_g11_allows_own_folders_and_names", r11_ok["ok"], str(r11_ok["violations"]))
         check("baseline_clean_g12_allows_turns", r12_ok["ok"] and r12_ok["stats"]["tests_with_card"] == 1, str(r12_ok))
+        check("baseline_clean_g13_allows_small_files", r13_ok["ok"], str(r13_ok["violations"]))
 
         # 1d. Guard 1 catches temp_view_clone findings emitted by venom-v14+
         lint_tvc = {
@@ -3629,6 +4247,50 @@ test "a command" {
         found = {(v["rule"], v["line"]) for v in r12_bad["violations"]}
         check("g12_catches_cards_without_turns", found == {("card_without_turn", 3), ("card_without_turn", 9), ("card_outside_tests", 3)}, str(found))
 
+        # 13a. Guard 13 catches any new non-test file > 800 LOC and allows exact 800 LOC
+        g13_new = tmp_root / "g13_new"
+        files = _clean_synthetic_repo()
+        files["packages/world/src/at_limit.blood"] = "namespace world\n" + ("// ok\n" * (MAX_FILE_LOC - 1))
+        files["packages/world/src/over_limit.blood"] = "namespace world\n" + ("// bad\n" * MAX_FILE_LOC)
+        _write_tree(g13_new, files)
+        r13_new = guard_file_loc_ratchet(g13_new)
+        check(
+            "g13_catches_new_file_over_800_loc",
+            not r13_new["ok"]
+            and len(r13_new["violations"]) == 1
+            and r13_new["violations"][0]["rule"] == "new_file_exceeds_max_loc"
+            and r13_new["violations"][0]["file"] == "packages/world/src/over_limit.blood",
+            str(r13_new["violations"]),
+        )
+
+        # 13b. Guard 13 catches a legacy file growing by +1 line past its frozen ceiling
+        if LEGACY_MAX_FILE_LOC:
+            sample_legacy, sample_cap = next(iter(LEGACY_MAX_FILE_LOC.items()))
+            g13_leg = tmp_root / "g13_legacy"
+            files = _clean_synthetic_repo()
+            files[sample_legacy] = ("// line\n" * (sample_cap + 1))
+            _write_tree(g13_leg, files)
+            r13_leg = guard_file_loc_ratchet(g13_leg)
+            check(
+                "g13_catches_legacy_file_growth",
+                not r13_leg["ok"]
+                and len(r13_leg["violations"]) == 1
+                and r13_leg["violations"][0]["rule"] == "legacy_file_loc_regression",
+                str(r13_leg["violations"]),
+            )
+
+        # 13c. Guard 13 ignores generated (*_files.blood, *_texts.blood, shaders_text.blood) and test files
+        g13_ign = tmp_root / "g13_ignored"
+        files = _clean_synthetic_repo()
+        big_body = "namespace world\n" + ("// big\n" * (MAX_FILE_LOC + 100))
+        files["packages/render/src/shader_files.blood"] = big_body
+        files["packages/world/src/from_texts.blood"] = big_body
+        files["plugins/vfx/src/shaders_text.blood"] = big_body
+        files["packages/world/src/big_tests.blood"] = big_body
+        _write_tree(g13_ign, files)
+        r13_ign = guard_file_loc_ratchet(g13_ign)
+        check("g13_ignores_generated_and_test_files", r13_ign["ok"], str(r13_ign["violations"]))
+
     passed = sum(1 for c in cases if c["ok"])
     failed = len(cases) - passed
     if as_json:
@@ -3711,6 +4373,13 @@ def _print_human_report(results: list[dict[str, Any]]) -> None:
             summary = f"scanned={stats.get('scanned_files', 0)} files, violations={stats.get('violations', 0)}"
         elif guard == "12_card_turns":
             summary = f"tests with the card={stats.get('tests_with_card', 0)}, violations={stats.get('violations', 0)}"
+        elif guard == "13_file_loc_ratchet":
+            summary = (
+                f"scanned={stats.get('scanned_files', 0)} files, "
+                f"max_loc={stats.get('max_loc', MAX_FILE_LOC)}, "
+                f"legacy={stats.get('legacy_present', 0)}/{stats.get('legacy_cap', 0)}, "
+                f"violations={stats.get('violations', 0)}"
+            )
         elif guard == "10_no_dormant_hot_scans":
             summary = (
                 f"scanned={stats.get('scanned_files', 0)} files, "
@@ -3753,6 +4422,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Guard 1: enforce 0 remove_front_in_loop and 0 large_copy_struct >= 104 B workspace-wide",
     )
     parser.add_argument(
+        "--strict-file-loc",
+        action="store_true",
+        help="Guard 13: enforce <= 800 LOC across all non-test .blood files (ignoring legacy baseline)",
+    )
+    parser.add_argument(
         "--strict-temp-view",
         action="store_true",
         help="Guard 6: enforce 0 `.view()[...].` sites across all hot packages (ignoring legacy baseline)",
@@ -3771,7 +4445,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run fail-first synthetic fault-injection tests for all 12 guards and exit",
+        help="Run fail-first synthetic fault-injection tests for all 13 guards and exit",
     )
     args = parser.parse_args(argv)
 
@@ -3823,6 +4497,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     results.append(guard_test_folders(root, file_cache=file_cache))
     results.append(guard_card_turns(root, file_cache=file_cache))
+    results.append(guard_file_loc_ratchet(root, strict_file_loc=args.strict_file_loc, file_cache=file_cache))
 
     all_ok = all(r["ok"] for r in results)
     if args.json:

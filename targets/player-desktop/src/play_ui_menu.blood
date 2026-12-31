@@ -1,0 +1,426 @@
+/// Desktop player pause/settings menu builders, event routing, and script input handling.
+namespace pe_player_desktop
+
+priv fn ui_props(id: str, role: str, label: str, class_name: str) -> std.json.Value {
+    let p = interface.j_empty_obj()
+    p = interface.j_set(p, "id", interface.j_str(id))
+    if !role.is_empty() { p = interface.j_set(p, "role", interface.j_str(role)) }
+    if !label.is_empty() { p = interface.j_set(p, "aria-label", interface.j_str(label)) }
+    if !class_name.is_empty() { p = interface.j_set(p, "class", interface.j_str(class_name)) }
+    p
+}
+
+priv fn ui_button_piece(id: str, label: str) -> interface.Piece {
+    let p = ui_props(id, "button", label, "btn")
+    p = interface.j_set(p, "onClick", interface.j_str(id))
+    p = interface.j_set(p, "tabIndex", interface.j_i64(0i64))
+    interface.Piece.element("button", p, label, Vec.new<interface.Piece>())
+}
+
+priv fn ui_build_pieces(
+    ui: PlayerUi,
+    game_name: str,
+    arcade_ui_json: str,
+    settings: PlayerSettings,
+    devices: DeviceInput,
+) -> Vec<interface.Piece> {
+    let screen_kids = Vec.new<interface.Piece>()
+    // 1. Live notice / debug HUD overlay (only when a menu or notice is active; projects without
+    //    `interface.pui` draw no raw JSON HUD over gameplay, matching `origin/main`).
+    if !ui.notice.is_empty() || (ui.is_menu_open() && !arcade_ui_json.is_empty() && arcade_ui_json != "{}") {
+        let hud_kids = Vec.new<interface.Piece>()
+        if ui.is_menu_open() && !arcade_ui_json.is_empty() && arcade_ui_json != "{}" {
+            let hp = ui_props("game-hud-state", "status", "Game HUD", "")
+            hud_kids.push(interface.Piece.element("text", hp, arcade_ui_json, Vec.new<interface.Piece>()))
+        }
+        if !ui.notice.is_empty() {
+            let np = ui_props("player-notice", "status", ui.notice, "notice")
+            np = interface.j_set(np, "live", interface.j_str("polite"))
+            hud_kids.push(interface.Piece.element("text", np, ui.notice, Vec.new<interface.Piece>()))
+        }
+        let bar_p = ui_props("hud-bar", "region", "HUD", "hud")
+        screen_kids.push(interface.Piece.element("panel", bar_p, "", move hud_kids))
+    }
+
+    // 2. Interactive Pause Menu.
+    if ui.menu == "pause" {
+        let kids = Vec.new<interface.Piece>()
+        let title = if game_name.is_empty() { "Paused" } else { "${game_name} — Paused" }
+        let tp = ui_props("pause-title", "heading", title, "title")
+        tp = interface.j_set(tp, "level", interface.j_u64(1u64))
+        kids.push(interface.Piece.element("text", tp, title, Vec.new<interface.Piece>()))
+
+        let slot_val = ui.surface.router.input.text.get_cloned("pause-slot") ?? ui.slot_name.clone()
+        let sp = ui_props("pause-slot", "textbox", "Save slot name", "slot")
+        sp = interface.j_set(sp, "value", interface.j_str(slot_val))
+        sp = interface.j_set(sp, "tabIndex", interface.j_i64(0i64))
+        kids.push(interface.Piece.element("input", sp, "", Vec.new<interface.Piece>()))
+
+        kids.push(ui_button_piece("pause-resume", "Resume"))
+        kids.push(ui_button_piece("pause-save", "Save Game"))
+        kids.push(ui_button_piece("pause-load", "Load Game"))
+        kids.push(ui_button_piece("pause-settings", "Settings"))
+        kids.push(ui_button_piece("pause-quit", "Quit"))
+
+        let dlg_p = ui_props("pause-dialog", "dialog", "Pause Menu", "dialog")
+        dlg_p = interface.j_set(dlg_p, "modal", interface.j_bool(true))
+        screen_kids.push(interface.Piece.element("panel", dlg_p, "", move kids))
+    } else if ui.menu == "settings" {
+        let kids = Vec.new<interface.Piece>()
+        let tp = ui_props("settings-title", "heading", "Settings", "title")
+        tp = interface.j_set(tp, "level", interface.j_u64(1u64))
+        kids.push(interface.Piece.element("text", tp, "Settings", Vec.new<interface.Piece>()))
+
+        let sound_label = if settings.sound.on { "Sound: On (${std.f64.round(settings.sound.volume * 100.0).to_i64()}%)" } else { "Sound: Muted" }
+        let mp = ui_props("set-mute", "checkbox", sound_label, "btn")
+        mp = interface.j_set(mp, "checked", interface.j_bool(settings.sound.on))
+        mp = interface.j_set(mp, "onClick", interface.j_str("set-mute"))
+        mp = interface.j_set(mp, "tabIndex", interface.j_i64(0i64))
+        kids.push(interface.Piece.element("button", mp, sound_label, Vec.new<interface.Piece>()))
+
+        kids.push(ui_button_piece("set-vol-down", "Volume -10%"))
+        kids.push(ui_button_piece("set-vol-up", "Volume +10%"))
+
+        let rumble_label = if settings.rumble_enabled { "Controller Rumble: On" } else { "Controller Rumble: Off" }
+        let rp = ui_props("set-rumble", "checkbox", rumble_label, "btn")
+        rp = interface.j_set(rp, "checked", interface.j_bool(settings.rumble_enabled))
+        rp = interface.j_set(rp, "onClick", interface.j_str("set-rumble"))
+        rp = interface.j_set(rp, "tabIndex", interface.j_i64(0i64))
+        kids.push(interface.Piece.element("button", rp, rumble_label, Vec.new<interface.Piece>()))
+
+        let fam_text = "Controller glyphs: ${devices.active_family().name()}"
+        let fp = ui_props("set-glyphs", "status", fam_text, "")
+        kids.push(interface.Piece.element("text", fp, fam_text, Vec.new<interface.Piece>()))
+
+        let shown_bindings = std.num.min<u64>(devices.input.plan.bindings.len(), 6u64)
+        for bi in 0u64..shown_bindings {
+            let b = devices.input.plan.bindings[bi]
+            let ref_id = b.reference()
+            let glyph = devices.binding_glyph(ref_id)
+            let awaiting = ui.rebinding == .Some(ref_id.clone())
+            let lbl = if awaiting { "${b.label}: Press a key..." } else { "${b.label}: [${glyph}]" }
+            kids.push(ui_button_piece("rebind:${ref_id}", lbl))
+        }
+        kids.push(ui_button_piece("set-reset-bindings", "Reset Controls"))
+        kids.push(ui_button_piece("set-back", "Back"))
+
+        let dlg_p = ui_props("settings-dialog", "dialog", "Settings", "dialog")
+        dlg_p = interface.j_set(dlg_p, "modal", interface.j_bool(true))
+        screen_kids.push(interface.Piece.element("panel", dlg_p, "", move kids))
+    }
+    let roots = Vec.new<interface.Piece>()
+    if !screen_kids.is_empty() {
+        let scr_p = ui_props("player-root", "", "", "")
+        roots.push(interface.Piece.element("screen", scr_p, "", move screen_kids))
+    }
+    roots
+}
+
+/// Rebuilds the `packages/interface` layout, draw atlas, and accessibility semantics snapshot.
+pub fn PlayerUi.update(
+    mut ui: PlayerUi,
+    game_name: str,
+    arcade_ui_json: str,
+    settings: PlayerSettings,
+    devices: DeviceInput,
+    width: u32,
+    height: u32,
+    scale: f32,
+    time_ms: f32,
+) -> Result<u64, str> {
+    if ui.surface.router.input.text.get_cloned("pause-slot") is .Some(val) {
+        if !val.is_empty() { ui.slot_name = val }
+    }
+    let pieces = ui_build_pieces(ui, game_name, arcade_ui_json, settings, devices)
+    let vp = interface.Viewport.default()
+    vp.size = [std.num.max<u32>(width, 64u32).to_f32(), std.num.max<u32>(height, 64u32).to_f32()]
+    vp.pixel_ratio = if scale > 0.0f32 { scale } else { 1.0f32 }
+    vp.locale = settings.locale.clone()
+    vp.theme = settings.theme.clone()
+    desktop_viewport_settings(mut vp,ui.viewport_preferences)
+    vp.screen_reader = true
+
+    let last_matrix = ui.surface.last_matrix
+    if (try ui.surface.update_pieces(move pieces, vp, time_ms, last_matrix)) is .Err(e) {
+        return .Err(e.message())
+    }
+    if (try ui.atlas.prepare(ui.surface)) is .Err(e) {
+        return .Err(e.message())
+    }
+    let elems = ui.surface.tree.elements()
+    let (_, changes) = ui.surface.tree.elements_diff(ui.last_elements.view_of())
+    ui.last_a11y_changes = changes
+    ui.last_elements = move elems
+    ui.quad_count = ui.atlas.quads.len()
+    .Ok(ui.quad_count)
+}
+
+/// Live accessibility tree semantics for screen readers / automation.
+pub fn PlayerUi.accessibility_semantics(ui: PlayerUi) -> Vec<std.json.Value> {
+    ui.surface.tree.semantics()
+}
+
+/// JSON snapshot of UI state for persistence in `PlayedSave.interface`.
+pub fn PlayerUi.snapshot_json(ui: PlayerUi) -> str {
+    std.json.encode<std.json.Value>(ui.surface.snapshot())
+}
+
+/// Restores UI state from `PlayedSave.interface`.
+pub fn PlayerUi.restore_json(mut ui: PlayerUi, text: str) -> bool {
+    ui.restore_checked(text).is_ok()
+}
+
+/// Surface.restore validates the whole snapshot before changing the active
+/// tree. Save loading can therefore try this last, before publishing the run.
+fn PlayerUi.restore_checked(mut ui: PlayerUi, text: str) -> Result<(), str> {
+    let parsed = std.json.Value.parse(text) catch { _ => return .Err("Invalid UI snapshot") }
+    ui.surface.restore(parsed) catch { err => return .Err(err.message()) }
+    if ui.script_rt.active { ui.script_rt.state = ui.surface.state.clone() }
+    if ui.surface.router.input.text.get_cloned("pause-slot") is .Some(val) && !val.is_empty() {
+        ui.slot_name = val
+    }
+    .Ok(())
+}
+
+/// Routes a window/keyboard/IME/pointer event into the UI overlay (when a menu or focused field
+/// is active), wiring `TextEntry` + `clipboard` + interactive keybinding capture.
+/// Returns high-level player actions (`"resume"`, `"save:<slot>"`, `"load:<slot>"`, `"quit"`, `"prefs_changed"`).
+pub fn PlayerUi.hear(
+    mut ui: PlayerUi,
+    ev: pe.ffi.sdl3.PeSdlEvent,
+    seen: pe.ffi.sdl3.PeSdlWindowState,
+    mut devices: DeviceInput,
+    mut settings: PlayerSettings,
+) -> (bool, Vec<str>) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let actions = Vec.new<str>()
+    let focused_ed = ui.focused_editable()
+    let _ = ui.text_entry.move_to(focused_ed)
+    if !ui.is_menu_open() && focused_ed.is_empty() {
+        return (false, move actions)
+    }
+
+    // 1. Interactive keybinding capture inside Settings.
+    if ui.rebinding is .Some(ref_key) {
+        if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN && ev.id_a == 41i64 {
+            // Escape cancels active rebind capture.
+            ui.rebinding = .None
+            ui.notice = "Rebind cancelled"
+            return (true, move actions)
+        }
+        if devices.capture_key(ev) is .Some(chord) {
+            match devices.rebind(ref_key, chord) {
+                .Ok(_) => {
+                    ui.notice = "Bound ${ref_key} to ${key_glyph(chord)}"
+                    actions.push("bindings_changed")
+                }
+                .Err(why) => { ui.notice = why }
+            }
+            ui.rebinding = .None
+            return (true, move actions)
+        }
+        if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN || ev.kind == pe.ffi.sdl3.EV_KEY_UP {
+            return (true, move actions)
+        }
+    }
+
+    // 2. IME composition & text input via `TextEntry`.
+    if ui.text_entry.hear(ev) is .Some(text_ev) {
+        let _ = try ui.surface.event(text_ev)
+        ui.drain_ui_outputs(mut settings, mut actions)
+        return (true, move actions)
+    }
+
+    // 3. Field editing keys & system clipboard Paste (`Ctrl/Cmd+V`) via `TextEntry` + `clipboard.blood`.
+    if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN {
+        match ui.text_entry.key(ev) {
+            .Paste => {
+                let clip = read_clipboard()
+                if ui.text_entry.paste(clip) is .Some(paste_ev) {
+                    let _ = try ui.surface.event(paste_ev)
+                }
+                ui.drain_ui_outputs(mut settings, mut actions)
+                return (true, move actions)
+            }
+            .Send { event } => {
+                let _ = try ui.surface.event(event)
+                ui.drain_ui_outputs(mut settings, mut actions)
+                return (true, move actions)
+            }
+            .Sign => return (true, move actions)
+            .Elsewhere => {}
+        }
+    }
+
+    // 4. Pointer & navigation events while menu is open.
+    let consumed = false
+    if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION {
+        let (x, y) = desktop_ui_point(seen, ev.x, ev.y, false)
+        let pe_ev = interface.j_empty_obj()
+        pe_ev = interface.j_set(pe_ev, "type", interface.j_str("pointermove"))
+        pe_ev = interface.j_set(pe_ev, "x", interface.j_f64(x))
+        pe_ev = interface.j_set(pe_ev, "y", interface.j_f64(y))
+        let _ = try ui.surface.event(pe_ev)
+        consumed = true
+    } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN || ev.kind == pe.ffi.sdl3.EV_MOUSE_UP {
+        let (x, y) = desktop_ui_point(seen, ev.x, ev.y, false)
+        let pe_ev = interface.j_empty_obj()
+        pe_ev = interface.j_set(pe_ev, "type", interface.j_str(if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN { "pointerdown" } else { "pointerup" }))
+        pe_ev = interface.j_set(pe_ev, "x", interface.j_f64(x))
+        pe_ev = interface.j_set(pe_ev, "y", interface.j_f64(y))
+        pe_ev = interface.j_set(pe_ev, "button", interface.j_i64(ev.id_b))
+        let _ = try ui.surface.event(pe_ev)
+        consumed = true
+    } else if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN && ev.id_b == 0i64 {
+        if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) is .Some(code) {
+            let ke = interface.j_empty_obj()
+            ke = interface.j_set(ke, "type", interface.j_str("key"))
+            ke = interface.j_set(ke, "key", interface.j_str(code))
+            ke = interface.j_set(ke, "shift", interface.j_bool(ev.mods & pe.ffi.sdl3.MOD_SHIFT != 0u32))
+            let _ = try ui.surface.event(ke)
+            consumed = true
+        }
+    }
+    ui.drain_ui_outputs(mut settings, mut actions)
+    (consumed, move actions)
+}
+
+/// Routes gamepad menu navigation keys (`Accept`, `Back`, `DPadUp`, `DPadDown`, etc.) into `Surface`.
+pub fn PlayerUi.hear_pad_keys(mut ui: PlayerUi, keys: [str], mut settings: PlayerSettings) -> Vec<str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let actions = Vec.new<str>()
+    if !ui.is_menu_open() { return actions }
+    for i in 0u64..keys.len() {
+        let ke = interface.j_empty_obj()
+        ke = interface.j_set(ke, "type", interface.j_str("key"))
+        ke = interface.j_set(ke, "key", interface.j_str(keys[i]))
+        let _ = try ui.surface.event(ke)
+    }
+    ui.drain_ui_outputs(mut settings, mut actions)
+    actions
+}
+
+/// Triggers a menu action by button ID (used by both pointer/keyboard clicks and tests).
+pub fn PlayerUi.activate_button(mut ui: PlayerUi, id: str, mut settings: PlayerSettings) -> Vec<str> {
+    let actions = Vec.new<str>()
+    ui.handle_menu_id(id, mut settings, mut actions)
+    actions
+}
+
+priv fn PlayerUi.drain_ui_outputs(mut ui: PlayerUi, mut settings: PlayerSettings, mut actions: Vec<str>) needs { pe.ffi.sdl3.Sdl3Raw } {
+    // 1. Platform commands (including clipboard copy!).
+    let cmds = ui.surface.take_commands()
+    for i in 0u64..cmds.len() {
+        if copied_text(cmds[i]) is .Some(text) {
+            let _ = write_clipboard(text)
+        }
+    }
+    // 2. Routed click / activate events on menu widgets.
+    let evs = std.mem.replace(mut ui.surface.router.events, Vec.new<std.json.Value>())
+    for i in 0u64..evs.len() {
+        let ty = interface.j_get_str(evs[i], "type") ?? ""
+        if ty == "click" || ty == "activate" || ty == "press" {
+            let node = interface.j_get_str(evs[i], "node") ?? ""
+            if !node.is_empty() { ui.handle_menu_id(node, mut settings, mut actions) }
+        }
+    }
+    if ui.surface.router.input.text.get_cloned("pause-slot") is .Some(val) {
+        if !val.is_empty() { ui.slot_name = val }
+    }
+}
+
+priv fn PlayerUi.handle_menu_id(mut ui: PlayerUi, id: str, mut settings: PlayerSettings, mut actions: Vec<str>) {
+    if id == "pause-resume" {
+        ui.close_menu()
+        actions.push("resume")
+    } else if id == "pause-save" {
+        let slot = if is_slot(ui.slot_name) { ui.slot_name.clone() } else { "local" }
+        actions.push("save:${slot}")
+    } else if id == "pause-load" {
+        let slot = if is_slot(ui.slot_name) { ui.slot_name.clone() } else { "local" }
+        actions.push("load:${slot}")
+    } else if id == "pause-settings" {
+        ui.open_settings()
+    } else if id == "pause-quit" {
+        actions.push("quit")
+    } else if id == "set-back" {
+        ui.open_pause()
+    } else if id == "set-mute" {
+        settings.sound.on = !settings.sound.on
+        actions.push("prefs_changed")
+    } else if id == "set-vol-up" {
+        settings.sound.volume = std.f64.clamp(settings.sound.volume + 0.1f64, 0.0f64, 1.0f64)
+        actions.push("prefs_changed")
+    } else if id == "set-vol-down" {
+        settings.sound.volume = std.f64.clamp(settings.sound.volume - 0.1f64, 0.0f64, 1.0f64)
+        actions.push("prefs_changed")
+    } else if id == "set-rumble" {
+        settings.rumble_enabled = !settings.rumble_enabled
+        actions.push("prefs_changed")
+    } else if id == "set-reset-bindings" {
+        actions.push("reset_bindings")
+    } else if id.starts_with("rebind:") {
+        let b: [u8] = id
+        ui.rebinding = .Some(std.text.from_utf8_lossy(b[7u64..b.len()]))
+    }
+}
+
+
+/// Normalize SDL input for the packaged interface. A bound movement key
+/// still belongs to a focused field while typing. Unlocked pointer presses
+/// over controls must not double as gameplay shots.
+fn PlayerUi.script_input(
+    mut ui: PlayerUi, ev: pe.ffi.sdl3.PeSdlEvent, seen: pe.ffi.sdl3.PeSdlWindowState,
+    game_owns: bool, locked: bool,
+) -> (bool,Option<std.json.Value>) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if ev.kind == pe.ffi.sdl3.EV_TEXT_EDIT || ev.kind == pe.ffi.sdl3.EV_TEXT_INPUT {
+        return (true,ui.text_entry.hear(ev))
+    }
+    let o = std.json.object()
+    let shift = (ev.mods & pe.ffi.sdl3.MOD_SHIFT) != 0u32
+    let ctrl = (ev.mods & pe.ffi.sdl3.MOD_CTRL) != 0u32
+    let alt = (ev.mods & pe.ffi.sdl3.MOD_ALT) != 0u32
+    let meta = (ev.mods & pe.ffi.sdl3.MOD_META) != 0u32
+    o.push("source",interface.j_str("device"))
+    o.push("shift",interface.j_bool(shift))
+    o.push("ctrl",interface.j_bool(ctrl))
+    o.push("control",interface.j_bool(ctrl || meta))
+    o.push("alt",interface.j_bool(alt))
+    o.push("meta",interface.j_bool(meta))
+    if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN {
+        match ui.text_entry.key(ev) {
+            .Paste => return (true,ui.text_entry.paste(read_clipboard()))
+            .Send { event } => return (true,.Some(move event))
+            .Sign => return (true,.None)
+            .Elsewhere => {}
+        }
+        if game_owns || ev.id_b != 0i64 { return (false,.None) }
+        let .Some(code) = pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) else { return (false,.None) }
+        o.push("type",interface.j_str("key"))
+        o.push("key",interface.j_str(code))
+        return (true,.Some(o.finish()))
+    }
+    let touch = ev.kind == pe.ffi.sdl3.EV_FINGER_DOWN || ev.kind == pe.ffi.sdl3.EV_FINGER_MOTION
+        || ev.kind == pe.ffi.sdl3.EV_FINGER_UP || ev.kind == pe.ffi.sdl3.EV_FINGER_CANCEL
+    let (x, y) = desktop_ui_point(seen, ev.x, ev.y, touch)
+    o.push("x",interface.j_f64(x))
+    o.push("y",interface.j_f64(y))
+    if ev.kind == pe.ffi.sdl3.EV_MOUSE_WHEEL {
+        o.push("type",interface.j_str("wheel"))
+        o.push("delta",interface.j_f64(ev.dy))
+        return (true,.Some(o.finish()))
+    }
+    if locked && !touch { return (false,.None) }
+    let kind = if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION || ev.kind == pe.ffi.sdl3.EV_FINGER_MOTION { "pointermove" }
+        else if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN || ev.kind == pe.ffi.sdl3.EV_FINGER_DOWN { "pointerdown" }
+        else if ev.kind == pe.ffi.sdl3.EV_MOUSE_UP || ev.kind == pe.ffi.sdl3.EV_FINGER_UP { "pointerup" }
+        else if ev.kind == pe.ffi.sdl3.EV_FINGER_CANCEL { "pointercancel" }
+        else { return (false,.None) }
+    o.push("type",interface.j_str(kind))
+    o.push("device",interface.j_str(if touch { "touch" } else { "mouse" }))
+    o.push("id",interface.j_i64(if touch { ev.id_b } else { ev.id_a }))
+    o.push("button",interface.j_i64(if touch { 0i64 } else if kind=="pointermove" { -1i64 } else { ev.id_b }))
+    if kind == "pointerdown" {
+        o.push("clicks",interface.j_u64(if touch || ev.extra==0u32 { 1u64 } else { ev.extra.to_u64() }))
+        o.push("modifiers",interface.j_u64(world.Modifiers.flags(shift,ctrl,alt,meta).bits.to_u64()))
+    }
+    (false,.Some(o.finish()))
+}

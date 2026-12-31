@@ -1,0 +1,566 @@
+/// CLI background network worker coordinator and transport-independent host/mesh helpers.
+namespace pe
+
+priv fn cli_nw_sanitize_id(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8
+        out.push_byte(if ok { c } else { 95u8 })
+    }
+    if out.len() == 0u64 { return "net" }
+    out.into_str_lossy()
+}
+
+fn cli_nw_ctrl_call(ctrl_port: u16, req_line: str, timeout_ms: u64) -> Result<str, str>
+needs { std.sys.Net, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, ctrl_port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 })) catch {
+        _ => return .Err("connect failed")
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let tx = std.bytes.Bytes.with_capacity(req_line.len() + 2u64)
+    tx.push_str(req_line)
+    if !req_line.ends_with("\n") { tx.push_byte(10u8) }
+    let off: u64 = 0u64
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while off < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, off) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("control socket closed while sending")
+                }
+                off += n
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("control send timeout")
+                }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("control send error")
+            }
+        }
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        chunk.clear()
+        match try std.sys.Net.recv_upto(fd, mut chunk, 4096u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                rx.push_bytes(chunk.view_of())
+                let v = rx.view_of()
+                let has_nl = false
+                for bi in 0u64..v.len() {
+                    if v[bi] == 10u8 { has_nl = true; break }
+                }
+                if has_nl { break }
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("control recv timeout")
+                }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+            .Err(_) => break
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let resp = rx.into_str_lossy().trim()
+    if resp.is_empty() { return .Err("empty control reply") }
+    .Ok(resp)
+}
+
+fn cli_nw_lookup_port(state_dir: str, net_id: str) -> Option<(u16, str)> needs { std.sys.Fs } {
+    let reg_path = "${state_dir}/net-workers/by-net-${cli_nw_sanitize_id(net_id)}.json"
+    let raw = std.sys.Fs.read_text(reg_path) catch { _ => return .None }
+    let rv = match engine.parse_json_obj(raw) { .Ok(v) => move v, .Err(_) => return .None }
+    let port_u64 = match engine.j_opt_u64(rv, "ctrlPort", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+    if port_u64 == 0u64 || port_u64 > 65535u64 { return .None }
+    .Some((port_u64.to_u16(), reg_path))
+}
+
+priv fn cli_nw_patch_reply(reply_json: str, ready_v: std.json.Value) -> str {
+    let rv = match engine.parse_json_obj(reply_json) {
+        .Ok(v) => move v
+        .Err(_) => return reply_json.clone()
+    }
+    if engine.j_opt_str(ready_v, "url") is .Some(u) && !u.is_empty() {
+        cli_set_member(mut rv, "url", cli_text(u))
+        if engine.j_opt_str(rv, "joinCode") is .Some(jc) && !jc.is_empty() {
+            cli_set_member(mut rv, "shareUrl", cli_text("${u}?code=${jc}"))
+        }
+    }
+    if engine.j_opt_str(ready_v, "wsUrl") is .Some(wu) && !wu.is_empty() {
+        cli_set_member(mut rv, "wsUrl", cli_text(wu))
+    }
+    if ready_v.get_view("datagram") is .Some(dgv) && !(dgv is .Null) {
+        cli_set_member(mut rv, "datagram", dgv.to_owned())
+    }
+    std.json.encode<std.json.Value>(rv)
+}
+
+fn cli_nw_spawn_worker(
+    state_dir: str,
+    op: str,
+    payload_json: str,
+    reply_json: str,
+    svc: engine.EngineService,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let pv = match engine.parse_json_obj(payload_json) { .Ok(v) => move v, .Err(_) => std.json.object().finish() }
+    let rv = match engine.parse_json_obj(reply_json) { .Ok(v) => move v, .Err(_) => std.json.object().finish() }
+
+    let net_id = engine.j_opt_str(rv, "network") ?? (engine.j_opt_str(pv, "network") ?? "net_room")
+    let lst_id = engine.j_opt_str(rv, "listener") ?? "lst_${net_id}"
+    let bind_str = engine.j_opt_str(pv, "bind") ?? "127.0.0.1:0"
+    let ttl_secs = match engine.j_opt_u64(pv, "ttlSeconds", 120u64) { .Ok(n) => n, .Err(_) => 120u64 }
+    let want_dg = engine.j_opt_bool(pv, "datagram", false)
+    let want_lobby = engine.j_opt_bool(rv, "lobby", engine.j_opt_bool(pv, "lobby", false))
+    let is_standby = op == "network.standby"
+    let following = engine.j_opt_str(rv, "following") ?? (engine.j_opt_str(pv, "host") ?? "")
+    let standby_tok = engine.j_opt_str(rv, "standbyToken") ?? (engine.j_opt_str(pv, "token") ?? "")
+    let takeover_secs = match engine.j_opt_u64(rv, "takeoverSeconds", 5u64) {
+        .Ok(n) => n
+        .Err(_) => match engine.j_opt_u64(pv, "takeoverSeconds", 5u64) { .Ok(m) => m, .Err(_) => 5u64 }
+    }
+
+    // Close any previous live worker registered for this same network ID before starting a replacement
+    if cli_nw_lookup_port(state_dir, net_id) is .Some((old_port, old_reg)) {
+        let _ = cli_nw_ctrl_call(old_port, "{\"op\":\"close\",\"args\":{}}", 2000u64)
+        let _ = try std.sys.Fs.remove(old_reg)
+    }
+
+    let branch = "main"
+    if engine.j_opt_str(pv, "session") is .Some(sid) && !sid.is_empty() {
+        let sess = svc.store.get_session(svc.actor, sid)?
+        branch = sess.branch.clone()
+    }
+    let head = svc.store.branch_head(branch)?
+    let current = svc.store.read_revision(head)?
+    let doc_json_opt: Option<str> = if is_standby { .None } else {
+        match current.record("documents/network-room-${net_id}.json") {
+            .Some(d) => .Some(d)
+            .None => current.record("documents/network-${net_id}.json")
+        }
+    }
+    let pinned = if doc_json_opt is .Some(doc) {
+        let room = engine.parse_json_obj(doc)?
+        engine.j_req_str(room, "revision")?
+    } else if is_standby { network_standby_revision(svc, following, standby_tok)? } else {
+        return .Err(engine.EngineFault.new("unknown_network", "no persisted room '${net_id}'"))
+    }
+    // Rehydrate exactly the revision the room was built from. Never use
+    // pending branch edits as code for an already opened network match.
+    let project_json = if pinned == head { current.to_json() } else { svc.store.read_revision(pinned)?.to_json() }
+
+    let workers_root = "${state_dir}/net-workers"
+    let _ = try std.sys.Fs.make_dir_all(workers_root)
+    let stamp = std.sys.Clock.now()
+    let worker_dir = "${workers_root}/${cli_nw_sanitize_id(net_id)}-${std.sys.Process.pid()}-${stamp}"
+    let _ = try std.sys.Fs.make_dir_all(worker_dir)
+
+    let jb = engine.JsonOut.with_capacity(reply_json.len() + project_json.len() + 512u64)
+    jb.push_raw("{\"kind\":")
+    jb.push_str(if is_standby { "standby" } else { "primary" })
+    jb.push_raw(",\"stateDir\":")
+    jb.push_str(state_dir)
+    let package_path = engine.j_opt_str(pv, "package") ?? ""
+    jb.push_raw(",\"mediaRoot\":")
+    jb.push_str(cli_project_root(svc))
+    jb.push_raw(",\"presentation\":")
+    jb.push_bool(engine.j_opt_bool(pv, "presentation", false))
+    jb.push_raw(",\"packagePath\":")
+    jb.push_str(package_path)
+    jb.push_raw(",\"packageSeal\":")
+    jb.push_str(network_package_seal(current, package_path)?)
+    jb.push_raw(",\"network\":")
+    jb.push_str(net_id)
+    jb.push_raw(",\"listener\":")
+    jb.push_str(lst_id)
+    jb.push_raw(",\"bind\":")
+    jb.push_str(bind_str)
+    jb.push_raw(",\"ttlSeconds\":")
+    jb.push_u64(ttl_secs)
+    jb.push_raw(",\"datagram\":")
+    jb.push_bool(want_dg)
+    jb.push_raw(",\"lobby\":")
+    jb.push_bool(want_lobby)
+    jb.push_raw(",\"following\":")
+    jb.push_str(following)
+    jb.push_raw(",\"standbyToken\":")
+    jb.push_str(standby_tok)
+    jb.push_raw(",\"takeoverSeconds\":")
+    jb.push_u64(takeover_secs)
+    jb.push_raw(",\"replyJson\":")
+    jb.push_str(reply_json)
+    if doc_json_opt is .Some(dtxt) {
+        jb.push_raw(",\"roomDocJson\":")
+        jb.push_str(dtxt)
+    }
+    jb.push_raw(",\"project\":")
+    jb.push_str(project_json)
+    jb.push_byte(125u8)
+    std.sys.Fs.write("${worker_dir}/startup.json", std.bytes.of_str(jb.into_str())) catch {
+        _ => return .Err(engine.EngineFault.new("network_worker_failed", "failed writing network worker startup manifest"))
+    }
+
+    let program = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => return .Err(engine.EngineFault.new("network_worker_failed", "cannot resolve current pe executable path"))
+    }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "__network")
+    std.sys.arg(mut cmd, worker_dir)
+    let sopts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, sopts) catch {
+        _ => return .Err(engine.EngineFault.new("network_worker_failed", "failed to spawn background network worker"))
+    }
+
+    let ready_path = "${worker_dir}/ready.json"
+    let deadline_ns = std.sys.Clock.now() + 15_000_000_000u64
+    let ready_raw: Option<str> = .None
+    loop {
+        let r_try: Option<str> = try std.sys.Fs.read_text(ready_path)
+        if r_try is .Some(txt) && !txt.is_empty() {
+            ready_raw = .Some(txt)
+            break
+        }
+        if (child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }) is .Some(_) {
+            let r_try2: Option<str> = try std.sys.Fs.read_text(ready_path)
+            if r_try2 is .Some(txt) && !txt.is_empty() {
+                ready_raw = .Some(txt)
+            }
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns { break }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+
+    let .Some(rtxt) = ready_raw else {
+        child.abort()
+        return .Err(engine.EngineFault.new("network_worker_failed", "background network worker did not become ready within 15s"))
+    }
+    let ready_v = match engine.parse_json_obj(rtxt) {
+        .Ok(v) => move v
+        .Err(_) => {
+            child.abort()
+            return .Err(engine.EngineFault.new("network_worker_failed", "background network worker wrote malformed ready.json"))
+        }
+    }
+    if !engine.j_opt_bool(ready_v, "ready", false) {
+        let msg = engine.j_opt_str(ready_v, "message") ?? "background network worker failed to bind"
+        child.abort()
+        return .Err(engine.EngineFault.new("network_worker_failed", msg))
+    }
+
+    match move child.detach() {
+        .Ok(_) => .Ok(cli_nw_patch_reply(reply_json, ready_v))
+        .Err(de) => {
+            let std.sys.IoDetachError { child: back, error: _ } = move de
+            back.abort()
+            .Err(engine.EngineFault.new("network_worker_failed", "failed detaching background network worker"))
+        }
+    }
+}
+
+const NET_POLL_LISTENER: u64 = 1u64
+const NET_POLL_SIGNAL: u64   = 2u64
+const NET_POLL_CLIENT_BASE: u64 = 100u64
+
+/// Validates audited OpenSSL/BoringSSL TLS or mTLS PEM certificate/key/CA files via `pe.ffi.net_tls.NetTlsRaw`.
+pub fn verify_net_tls_pem_files(
+    cert_path: str,
+    key_path: str,
+    ca_path: Option<str>,
+    require_client_auth: bool,
+) -> Result<u32, engine.EngineFault> needs { std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
+    let cert_pem = std.sys.Fs.read(cert_path) catch {
+        _ => return .Err(engine.EngineFault.new("tls_error", "failed to read TLS cert '${cert_path}'"))
+    }
+    let key_pem = std.sys.Fs.read(key_path) catch {
+        _ => return .Err(engine.EngineFault.new("tls_error", "failed to read TLS key '${key_path}'"))
+    }
+    let ca_pem: Vec<u8> = match ca_path {
+        .Some(cp) => std.sys.Fs.read(cp) catch {
+            _ => return .Err(engine.EngineFault.new("tls_error", "failed to read TLS CA '${cp}'"))
+        }
+        .None => Vec.new<u8>()
+    }
+    let caps = pe.ffi.net_tls.PeNetCaps {
+        tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
+        tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+    }
+    pe.ffi.net_tls.NetTlsRaw.caps(mut caps)
+    if caps.tls_backend == pe.ffi.net_tls.TLS_BACKEND_NONE {
+        return .Err(engine.EngineFault.new("tls_unavailable", "OpenSSL/BoringSSL TLS backend is unavailable"))
+    }
+    let cfg = pe.ffi.net_tls.tls_server_config(require_client_auth, pe.ffi.net_tls.TLS_VER_1_3)
+    let empty_alpn: [u8; 0] = []
+    let ctx = pe.ffi.net_tls.NetTlsRaw.tls_ctx_new_pem(
+        cfg,
+        cert_pem.view_of(),
+        key_pem.view_of(),
+        ca_pem.view_of(),
+        empty_alpn,
+    )
+    if ctx == 0u64 {
+        return .Err(engine.EngineFault.new("tls_error", "OpenSSL rejected TLS cert/key/CA PEM configuration"))
+    }
+    pe.ffi.net_tls.NetTlsRaw.tls_ctx_free(ctx)
+    .Ok(caps.tls_backend)
+}
+
+/// Every value of a flag that may be given more than once.
+fn extract_flag_values(args: [str], flag: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let eq_prefix = "--${flag}="
+    for i in 0u64..args.len() {
+        if args[i].starts_with(eq_prefix) {
+            let ab: [u8] = args[i]
+            out.push(std.text.from_utf8_lossy(ab[eq_prefix.len()..ab.len()]))
+        } else if args[i] == "--${flag}" && i + 1u64 < args.len() {
+            out.push(args[i + 1u64].clone())
+        }
+    }
+    out
+}
+
+fn net_parse_u64_flag(args: [str], name: str, default_val: u64) -> u64 {
+    match extract_flag_value(args, name) {
+        .Some(s) => std.num.parse_u64(s) catch { _ => default_val }
+        .None => default_val
+    }
+}
+
+fn net_parse_f32_flag(args: [str], name: str, default_val: f32) -> f32 {
+    match extract_flag_value(args, name) {
+        .Some(s) => (std.num.parse_f64(s) catch { _ => default_val.to_f64() }).to_f32()
+        .None => default_val
+    }
+}
+
+fn net_trim_trailing_slash(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    while n > 0u64 && b[n - 1u64] == 47u8 { n -= 1u64 }
+    std.text.from_utf8_lossy(b[0u64..n])
+}
+
+fn net_http_to_ws_url(http_base: str) -> str {
+    if http_base.starts_with("https://") {
+        let b: [u8] = http_base
+        return "wss://${std.text.from_utf8_lossy(b[8u64..b.len()])}"
+    }
+    if http_base.starts_with("http://") {
+        let b: [u8] = http_base
+        return "ws://${std.text.from_utf8_lossy(b[7u64..b.len()])}"
+    }
+    "ws://${http_base}"
+}
+
+fn net_bytes_consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    if n >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rem = buf.len() - n
+    let tail = std.bytes.Bytes.with_capacity(rem)
+    tail.push_bytes(buf.view_of()[n..buf.len()])
+    buf = move tail
+}
+
+priv fn net_update_interest(mut poller: std.sys.Poller, fd_raw: i32, token: u64, has_tx: bool, closed: bool) needs { std.sys.Poll } {
+    if closed || fd_raw < 0i32 { return }
+    let interest = if has_tx {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let _ = try std.sys.Poll.modify(mut poller, fd_raw, std.sys.Token { raw: token }, interest)
+}
+
+fn net_flush_raw_tx(
+    mut poller: std.sys.Poller,
+    mut fd_raw: i32,
+    token: u64,
+    mut tx: std.bytes.Bytes,
+    mut tx_off: u64,
+    close_after_tx: bool,
+    mut closed: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    while !closed && tx_off < tx.len() {
+        match raw_fd_send_from(fd_raw, tx, tx_off) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                tx_off += n
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => {
+                let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+                raw_fd_close_quiet(fd_raw)
+                fd_raw = -1i32
+                closed = true
+                return
+            }
+        }
+    }
+    if !closed && tx_off >= tx.len() {
+        tx.clear()
+        tx_off = 0u64
+        if close_after_tx {
+            let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+            raw_fd_close_quiet(fd_raw)
+            fd_raw = -1i32
+            closed = true
+        } else {
+            net_update_interest(mut poller, fd_raw, token, false, closed)
+        }
+    } else if !closed {
+        net_update_interest(mut poller, fd_raw, token, true, closed)
+    }
+}
+
+fn net_open_poller(listener_raw: i32, stop_sig_fd: Option<std.os.BorrowedFd>) -> Result<std.sys.Poller, engine.EngineFault> needs { std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch {
+        _ => return .Err(engine.EngineFault.new("poll_error", "failed to open poller"))
+    }
+    if (try std.sys.Poll.register(mut poller, listener_raw, std.sys.Token { raw: NET_POLL_LISTENER }, std.sys.Interest.of(.Readable))).is_err() {
+        let _ = try std.sys.Poll.close(mut poller)
+        return .Err(engine.EngineFault.new("poll_error", "failed to register listener on poller"))
+    }
+    if stop_sig_fd is .Some(sfd) {
+        let _ = try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: NET_POLL_SIGNAL }, std.sys.Interest.of(.Readable))
+    }
+    .Ok(move poller)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Live `pe host` Dedicated Single- & Multi-Room WebSocket/HTTP Server
+// ---------------------------------------------------------------------------
+
+/// The same project snapshot supplies every tick of an installed match.
+/// Socket transport never reads a client's executable or the editor's moving head.
+struct HostBuild {
+    project: engine.Project
+    id: str
+    revision: str
+    seal: str
+    controls: str
+    root: str
+    package_path: str
+    package_seal: str
+}
+
+fn host_check_slug(slug: str) -> Result<(), engine.EngineFault> {
+    let b: [u8] = slug
+    let ok = !b.is_empty() && b.len() <= 64u64 && slug != "rooms" && slug != "healthz"
+    for v in b {
+        if (v < 48u8 || v > 57u8) && (v < 65u8 || v > 90u8) && (v < 97u8 || v > 122u8) && v != 45u8 && v != 95u8 { ok = false }
+    }
+    if !ok { return .Err(engine.EngineFault.new("invalid_request", "invalid room slug '${slug}'")) }
+    .Ok(())
+}
+
+fn dedicated_data(path: str, limit: u64) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .Err(engine.EngineFault.new("invalid_request", "cannot read room file '${path}'")) }
+    if text.len() > limit { return .Err(engine.EngineFault.new("invalid_request", "room file larger than ${limit} bytes")) }
+    let data = std.json.Value.parse(text) catch { _ => return .Err(engine.EngineFault.new("invalid_request", "invalid JSON room file '${path}'")) }
+    .Ok(move data)
+}
+
+priv fn host_prepare_build(
+    mut svc: engine.EngineService, root: str, selected: Option<str>, package_path: str,
+) -> Result<HostBuild, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let id = match selected {
+        .Some(s) => s.clone()
+        .None => {
+            let revision = svc.store.branch_head("main")?
+            let (session, _) = svc.store.open_session(svc.actor, .Some("main"), "main", pe_plugin.GrantSet.all(), svc.allowed_grants)?
+            let req = "{\"session\":${std.json.encode(session.id)},\"revision\":${std.json.encode(revision)},\"requestKey\":\"host/${session.id}\"}"
+            let result = execute_sync_build_create(mut svc, req)
+            let _ = svc.store.close_session(svc.actor, session.id)?
+            let done = engine.parse_json_obj(result?)?
+            engine.j_req_str(done, "build")?
+        }
+    }
+    svc.jobs.read_sealed_build(svc.store, root, id)?
+    let .Some(snapshot) = svc.jobs.sealed_builds.get_view(id) else { return .Err(engine.EngineFault.new("unknown_build", id)) }
+    let manifest = engine.parse_json_obj(snapshot.manifest_json)?
+    let controls = "null"
+    if manifest.get_view("presentation") is .Some(p) && p.get_view("controls") is .Some(layout) {
+        controls = std.json.encode<std.json.Value>(layout)
+    }
+    let project = svc.store.read_revision(snapshot.revision)?
+    let package_seal = if package_path.is_empty() { "" } else {
+        let head = svc.store.branch_head("main")?
+        let current = svc.store.read_revision(head)?
+        network_package_seal(current, package_path)?
+    }
+    .Ok(HostBuild {
+        project: move project
+        id: id.clone()
+        revision: snapshot.revision.clone()
+        seal: snapshot.manifest_sha256.clone()
+        controls
+        root: root.clone()
+        package_path: package_path.clone()
+        package_seal
+    })
+}
+
+fn host_read_build(root: str, selected: Option<str>, package_path: str) -> Result<HostBuild, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw } {
+    if root.is_empty() { return .Err(engine.EngineFault.new("invalid_request", "choose the game with --project DIR")) }
+    let home = resolve_home_dir()
+    let svc = engine.EngineService.with_actor_and_grants("host", pe_plugin.GrantSet.all(), home, engine.Project.blank("pe-session", "PsychoEngine"))
+    svc.library.home = user_state_folder(home)
+    let db = open_project_database_waiting(root, mut svc, if selected is .Some(_) { 0u64 } else { 20000u64 })?
+    let result = if !svc.jobs.hold.ours && selected is .None {
+        Result<HostBuild, engine.EngineFault>.Err(engine.EngineFault.new("project_in_use", "the project is busy building"))
+    } else { host_prepare_build(mut svc, root, selected, package_path) }
+    let saved = if selected is .None && svc.jobs.hold.ours {
+        db.save_service(svc.store, mut svc.jobs)
+    } else { Result<(), engine.EngineFault>.Ok(()) }
+    close_project_database(db, mut svc)
+    saved?
+    move result
+}
+
+fn host_bounded(opts: std.json.Value, name: str, fallback: u64, lo: u64, hi: u64) -> Result<u64, engine.EngineFault> {
+    let n = engine.j_opt_u64(opts, name, fallback)?
+    if n < lo || n > hi { return .Err(engine.EngineFault.new("invalid_request", "room ${name} must be ${lo} to ${hi}")) }
+    .Ok(n)
+}
+
+struct MeshTcpClient {
+    token: u64
+    fd_raw: i32
+    authed: bool
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    close_after_tx: bool
+    closed: bool
+}
+
+fn mesh_check_token(expected: str, given: str) -> bool {
+    let eb: [u8] = expected
+    let gb: [u8] = given
+    std.crypto.ct_eq(eb, gb)
+}

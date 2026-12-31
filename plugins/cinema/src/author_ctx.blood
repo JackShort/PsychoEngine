@@ -1,0 +1,645 @@
+/// AuthorCtx project storage, scene, sequence, take, and plan loading helpers.
+namespace pe_cinema
+
+// ============================================================================
+// AuthorCtx Project Storage & Scene/Take Helpers
+// ============================================================================
+
+fn to_plugin_err(e: CinemaError) -> pe_plugin.PluginError {
+    pe_plugin.PluginError.ValidationFailed { reason: e.message.clone() }
+}
+
+fn seq_route_path(sid: str) -> str { "routes/film.${sid}.json" }
+fn plan_doc_path(pid: str) -> str { "documents/${pid}.json" }
+fn manifest_doc_path(pid: str) -> str { "documents/${pid}.manifest.json" }
+
+/// Loads the real project `game.json` and `scenes/<id>.scene.json` through `AuthorCtx.record`.
+/// Returns `(CinemaScene, project_seal_hex)`.
+fn load_project_scene(mut ctx: pe_plugin.AuthorCtx, level_override: Option<str>) -> (CinemaScene, str) fails { pe_plugin.PluginError } {
+    let game_txt_opt = ctx.record("game.json")?
+    let .Some(game_txt) = game_txt_opt else {
+        let blank = CinemaScene.blank()
+        return (move blank, pe_codec.digest_str("cinema.blank.v1"))
+    }
+    let game_val = parse_json_str(game_txt) catch { e => fail to_plugin_err(e) }
+    let scene_id = match level_override {
+        .Some(lv) => lv.clone()
+        .None => jread_str(game_val, "scene", "main", "game") catch { _ => "main" }
+    }
+    let scene_txt_opt = ctx.record("scenes/${scene_id}.scene.json")?
+    let scene_txt = match scene_txt_opt {
+        .Some(st) => st
+        .None => "{\"id\":\"${scene_id}\",\"entities\":[]}"
+    }
+    let scene_val = parse_json_str(scene_txt) catch { e => fail to_plugin_err(e) }
+    let scene = CinemaScene.from_project_json(game_val, scene_val) catch { e => fail to_plugin_err(e) }
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(game_txt)
+    h.update_str("\n")
+    h.update_str(scene_txt)
+    (move scene, h.finish_hex())
+}
+
+fn load_stored_sequence(mut ctx: pe_plugin.AuthorCtx, sid: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    if !pe_plugin.valid_id(sid) {
+        fail pe_plugin.PluginError.InvalidId { id: sid.clone() }
+    }
+    let route_opt = ctx.record(seq_route_path(sid))?
+    let .Some(raw) = route_opt else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "unknown sequence ${sid}" }
+    }
+    let doc = parse_json_str(raw) catch { e => fail to_plugin_err(e) }
+    match jget(doc, "timeline") {
+        .Some(tl) => move tl
+        .None => move doc
+    }
+}
+
+fn load_seq_from_args(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> (Sequence, str) fails { pe_plugin.PluginError } {
+    let seq_id: str = "inline"
+    let seq_val: std.json.Value = match jget(args, "sequence") {
+        .Some(.Str { value }) => {
+            seq_id = value.clone()
+            load_stored_sequence(mut ctx, value)?
+        }
+        .Some(v) => move v
+        .None => fail pe_plugin.PluginError.ValidationFailed { reason: "missing sequence" }
+    }
+    let seq = Sequence.from_json(seq_val) catch { e => fail to_plugin_err(e) }
+    if jhas(args, "fps") {
+        seq.fps = jread_u32_pair(args, "fps", seq.fps, "args") catch { e => fail to_plugin_err(e) }
+    }
+    (move seq, seq_id)
+}
+
+fn compute_take_state_hash(take: Take) -> str {
+    jfingerprint(jstr_list(take.hashes.view_of()))
+}
+
+priv fn has_non_null_field(v: std.json.Value, key: str) -> bool {
+    match jget(v, key) {
+        .Some(.Null) | .None => false
+        .Some(_) => true
+    }
+}
+
+priv fn build_route_take_recording(
+    route_v: std.json.Value,
+    resolved_opt: Option<std.json.Value>,
+    ticks: u32,
+    seed: u32,
+) -> std.json.Value {
+    let base = match resolved_opt {
+        .Some(rv) if rv.is_object() => jclone(rv)
+        _ => jclone(route_v)
+    }
+    let o = JObj.new()
+    o.put("seed", ju32(seed))
+    o.put("ticks", ju32(ticks))
+    if jget(base, "seat") is .Some(sv) && !sv.is_null() { o.put("seat", move sv) }
+    else if jget(route_v, "seat") is .Some(sv) && !sv.is_null() { o.put("seat", move sv) }
+    if jget(base, "inputs") is .Some(iv) && !iv.is_null() { o.put("inputs", move iv) }
+    else if jget(route_v, "commands") is .Some(cv) && !cv.is_null() { o.put("inputs", move cv) }
+    if jget(base, "events") is .Some(.List { items }) {
+        let evs = Vec.new<std.json.Value>()
+        for i in 0u64..items.len() {
+            let et = jread_u32(items[i], "tick", 0u32, "take.events") catch { _ => 0u32 }
+            if et <= ticks { evs.push(jclone(items[i])) }
+        }
+        o.put("events", jlist(move evs))
+    }
+    if jget(base, "rows") is .Some(.List { items }) {
+        let rws = Vec.new<std.json.Value>()
+        for i in 0u64..items.len() {
+            let rt = jread_u32(items[i], "tick", i.to_u32(), "take.rows") catch { _ => i.to_u32() }
+            if rt <= ticks { rws.push(jclone(items[i])) }
+        }
+        o.put("rows", jlist(move rws))
+    }
+    if jget(base, "levelChanges") is .Some(.List { items }) {
+        let lcs = Vec.new<std.json.Value>()
+        for i in 0u64..items.len() {
+            let lt = jread_u32(items[i], "tick", 0u32, "take.levelChanges") catch { _ => 0u32 }
+            if lt <= ticks { lcs.push(jclone(items[i])) }
+        }
+        o.put("levelChanges", jlist(move lcs))
+    }
+    if jget(base, "hashes") is .Some(.List { items }) {
+        let max_h = ticks.to_u64() + 1u64
+        let hs = Vec.new<std.json.Value>()
+        let cnt = if items.len() < max_h { items.len() } else { max_h }
+        for i in 0u64..cnt { hs.push(jclone(items[i])) }
+        o.put("hashes", jlist(move hs))
+    }
+    if jget(base, "integrity") is .Some(iv) && !iv.is_null() { o.put("integrity", move iv) }
+    if jget(base, "digest") is .Some(dv) && !dv.is_null() { o.put("digest", move dv) }
+    o.build()
+}
+
+priv fn seq_needs_rigs(seq: Sequence) -> bool {
+    for i in 0u64..seq.bindings.len() {
+        if seq.bindings.val_at_view(i) is .Some(b) {
+            if b.rig is .Some(_) { return true }
+        }
+    }
+    for si in 0u64..seq.shots.len() {
+        let sh = seq.shots[si]
+        for ai in 0u64..sh.actors.len() {
+            if sh.actors.val_at_view(ai) is .Some(a) {
+                if a.pose is .Some(_) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn cinema_collect_visual_assets(v: std.json.Value, mut out: pe_codec.SortedMap<bool>) {
+    if v.is_object() {
+        if jget(v, "asset") is .Some(.Str { value }) && !value.is_empty() {
+            let _ = out.insert(value.clone(), true)
+        }
+        if jget(v, "parts") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                cinema_collect_visual_assets(items[i], mut out)
+            }
+        }
+    }
+}
+
+priv fn cinema_parse_recording_commands(rec_v: std.json.Value, default_seat: u32) -> Vec<world.Command> {
+    let out = Vec.new<world.Command>()
+    let list_val: std.json.Value = match jget(rec_v, "inputs") {
+        .Some(v) if v is .List { .. } => v
+        _ => match jget(rec_v, "commands") {
+            .Some(v) if v is .List { .. } => v
+            _ => return out
+        }
+    }
+    let .List { items } = list_val else { return out }
+    for i in 0u64..items.len() {
+        let cv = items[i]
+        if !cv.is_object() { continue }
+        let cid = jread_str(cv, "id", "cmd_${i}", "recording.inputs") catch { _ => "cmd_${i}" }
+        let ctick = jread_u32(cv, "tick", 0u32, "recording.inputs") catch { _ => 0u32 }
+        let cseat = match world.named_seat(cv, default_seat) { .Ok(own) => own, .Err(_) => default_seat }
+        let cinp = match jget(cv, "input") {
+            .Some(iv) if !iv.is_null() => jencode_canonical(iv)
+            _ => "{}"
+        }
+        out.push(world.Command.input(cid, ctick, cseat, cinp))
+    }
+    out
+}
+
+/// Hydrates `world.AnimatedCatalog`, rig binding targets, and replayed per-tick `ActorPose` rows
+/// onto `take` when `seq` uses `bindings.*.rig` or `shots[].actors.*.pose` (`acting.rs` 1:1).
+priv fn hydrate_take_rigs(
+    mut ctx: pe_plugin.AuthorCtx,
+    scene: CinemaScene,
+    seq: Sequence,
+    args: std.json.Value,
+    seed: u32,
+    mut take: Take,
+) fails { pe_plugin.PluginError } {
+    if !seq_needs_rigs(seq) { return }
+    let .Some(game_txt) = ctx.record("game.json")? else { return }
+    let game_val = parse_json_str(game_txt) catch { e => fail to_plugin_err(e) }
+    let scene_id = jread_str(game_val, "scene", "main", "game") catch { _ => "main" }
+    let .Some(scene_txt) = ctx.record("scenes/${scene_id}.scene.json")? else { return }
+    let scene_val = parse_json_str(scene_txt) catch { e => fail to_plugin_err(e) }
+
+    let texts = world.ProjectTexts.new(game_txt)
+    let _ = texts.scenes.insert(scene_id.clone(), scene_txt.clone())
+    let rules_id = jread_str(game_val, "rules", "", "game") catch { _ => "" }
+    if !rules_id.is_empty() {
+        if ctx.record("scripts/${rules_id}.venom")? is .Some(stxt) {
+            let _ = texts.scripts.insert(rules_id.clone(), stxt)
+        }
+    }
+    let asset_ids = pe_codec.SortedMap.new<bool>()
+    if jget(scene_val, "entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if jget(items[i], "components") is .Some(comp) {
+                if jget(comp, "Visual") is .Some(vis) {
+                    cinema_collect_visual_assets(vis, mut asset_ids)
+                }
+            }
+        }
+    }
+    let aids = asset_ids.keys_cloned()
+    for i in 0u64..aids.len() {
+        let aid = aids[i].clone()
+        if ctx.record("assets/${aid}.asset.json")? is .Some(atxt) {
+            let _ = texts.assets.insert(aid, atxt)
+        }
+    }
+
+    let proj = world.read_project_playable(texts).project
+    let cat = world.AnimatedCatalog.from_project(proj)
+
+    // Fallback for unbound model assets: decode stored VMD1 payload directly so rig bindings work even without poseBinding.
+    for i in 0u64..proj.scene.entities.len() {
+        let e = proj.scene.entities[i]
+        let .Some(v) = e.visual else { continue }
+        let .Some(aid) = v.asset else { continue }
+        if !cat.assets.contains(aid) {
+            if proj.assets.get_view(aid) is .Some(asset) {
+                if !asset.digest.is_empty() && (asset.format == "model" || asset.format == "glb" || asset.format == "gltf") {
+                    if ctx.model_bytes(asset.digest, asset.format, asset.source, asset.settings)? is .Some(raw) {
+                        if (try art.ModelFile.read(raw.view_of())) is .Ok(mf) {
+                            let corr: Option<[f32; 16]> = match mf.model.correction {
+                                .Some(cm) => .Some(cm.to_cols_array())
+                                .None => .None
+                            }
+                            let (mid, rig_id) = art.model_mesh_ids(mf)
+                            if world.encode_pose_binding_json(
+                                asset.digest, mid, .Some(rig_id), mf.model.rig, mf.stream.keys.view_of(), mf.stream.packed.view_of(), corr,
+                            ) is .Ok(pin_j) {
+                                if (try parse_json_str(pin_j)) is .Ok(pin_v) {
+                                    if world.decode_pose_binding(pin_v) is .Ok(ba) {
+                                        let _ = cat.assets.insert(aid.clone(), move ba)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cat.assets.contains(aid) && !cat.actors.contains(e.id) {
+            let _ = cat.actors.insert(e.id.clone(), world.ActorModel {
+                asset_id: aid.clone()
+                default_clip: match v.clip { .Some(c) => .Some(c.clone()), .None => .None }
+                speed: v.speed
+                looping: v.looping
+                visual_translation: v.translation
+                visual_rotation: v.rotation
+                visual_scale: v.scale
+                visual_size: v.size
+            })
+        }
+    }
+
+    // Resolve all rig binding targets in `seq.bindings`
+    let targets = pe_codec.SortedMap.new<RigBindingTarget>()
+    for bi in 0u64..seq.bindings.len() {
+        let .Some(bk) = seq.bindings.key_at(bi) else { continue }
+        let .Some(b) = seq.bindings.val_at_view(bi) else { continue }
+        let .Some(ra) = b.rig else { continue }
+        let .Some(am) = cat.actors.get_view(b.entity) else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "binding ${bk} has no bound model on entity ${b.entity}" }
+        }
+        let .Some(ba) = cat.assets.get_view(am.asset_id) else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "binding ${bk} has no bound rig on asset ${am.asset_id}" }
+        }
+        let resolved_idx: Option<u64> = .None
+        let resolved_sock: Option<str> = .None
+        if ra.node is .Some(nm) {
+            resolved_idx = ba.resolve_node(nm)
+        } else if ra.role is .Some(rl) {
+            resolved_idx = ba.resolve_node("role:${rl}")
+        } else if ra.socket is .Some(sn) {
+            if ba.sockets.get_view(sn) is .Some(sock) {
+                resolved_idx = ba.resolve_node(sock.node)
+                resolved_sock = .Some(sn.clone())
+            }
+        }
+        let .Some(nidx) = resolved_idx else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "binding ${bk} has unknown or ambiguous rig target" }
+        }
+        let nname = if nidx < ba.rig.nodes.len() { ba.rig.nodes[nidx].name.clone() } else { "#${nidx}" }
+        let _ = targets.insert(bk.to_owned(), RigBindingTarget {
+            entity: b.entity.clone()
+            asset_id: am.asset_id.clone()
+            part: ra.part.clone()
+            node_index: nidx
+            node_name: move nname
+            socket_name: move resolved_sock
+            offset: [b.offset[0u64].to_f32(), b.offset[1u64].to_f32(), b.offset[2u64].to_f32()]
+        })
+    }
+
+    // Deterministically replay `world.Run` with `VenomScriptModule` across `0..=take.ticks` so
+    // `take.rows[t].actor_poses` holds each actor's exact live `clip`, `seconds`, `animation`, and `at`!
+    let vmod = world.VenomScriptModule.for_project(proj)
+    if world.Run.start_with(proj, "", move vmod, world.NoPlugins {}, seed) is .Ok(run) {
+        if jget(args, "recording") is .Some(rv) && rv.is_object() {
+            let seat = match world.named_seat(rv, 0u32) { .Ok(own) => own, .Err(_) => 0u32 }
+            run.state.player = seat
+            let cmds = cinema_parse_recording_commands(rv, seat)
+            for ci in 0u64..cmds.len() { let _ = run.enqueue(cmds[ci].clone_cmd()) }
+        } else if (jread_opt_str(args, "recordingText", "args") catch { _ => .None }) is .Some(rtxt) {
+            if (try parse_json_str(rtxt)) is .Ok(rv) && rv.is_object() {
+                let seat = match world.named_seat(rv, 0u32) { .Ok(own) => own, .Err(_) => 0u32 }
+                run.state.player = seat
+                let cmds = cinema_parse_recording_commands(rv, seat)
+                for ci in 0u64..cmds.len() { let _ = run.enqueue(cmds[ci].clone_cmd()) }
+            }
+        }
+        let actor_names = cat.actors.keys_cloned()
+        for t in 0u32..=take.ticks {
+            if t > 0u32 {
+                if run.step() is .Err(_) { break }
+            }
+            let ti = t.to_u64()
+            if ti < take.rows.len() {
+                for ai in 0u64..actor_names.len() {
+                    let aname = actor_names[ai].clone()
+                    if run.state.play.poses.get_view(aname) is .Some(ap) {
+                        let moment = ActorMoment { pose: ap.clone_pose(), seconds: run.state.play.poses.clock_of(aname) }
+                        let _ = take.rows[ti].actor_poses.insert(aname, move moment)
+                    }
+                }
+            }
+        }
+    }
+
+    take.catalog = move cat
+    take.rig_targets = move targets
+    take.seconds_per_frame = if seq.fps[0u64] > 0u32 { seq.fps[1u64].to_f64() / seq.fps[0u64].to_f64() } else { 1.0 / 60.0 }
+    let _ = scene
+}
+
+fn load_take_from_args(
+    mut ctx: pe_plugin.AuthorCtx,
+    scene: CinemaScene,
+    seq: Sequence,
+    args: std.json.Value,
+) -> Take fails { pe_plugin.PluginError } {
+    let has_take = has_non_null_field(args, "take")
+    let has_rec = has_non_null_field(args, "recording")
+    let has_rec_txt = has_non_null_field(args, "recordingText")
+    let src_count: u32 = (if has_take { 1u32 } else { 0u32 })
+        + (if has_rec { 1u32 } else { 0u32 })
+        + (if has_rec_txt { 1u32 } else { 0u32 })
+    if src_count > 1u32 {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "choose one of recording, recordingText or a named take" }
+    }
+    let resolved_opt: Option<std.json.Value> = match jget(args, "_resolvedTake") {
+        .Some(rv) if rv.is_object() => .Some(move rv)
+        _ => .None
+    }
+    let eff_seed = scene.seed
+    let take: Take = if has_rec {
+        let .Some(rec_v) = jget(args, "recording") else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "invalid recording" }
+        }
+        eff_seed = jread_u32(rec_v, "seed", scene.seed, "recording") catch { _ => scene.seed }
+        Take.from_recording(scene.clone_scene(), seq.clone_seq(), rec_v, scene.seed) catch { e => fail to_plugin_err(e) }
+    } else if (jread_opt_str(args, "recordingText", "args") catch { e => fail to_plugin_err(e) }) is .Some(txt) {
+        let rec_v = parse_json_str(txt) catch { e => fail to_plugin_err(e) }
+        let eff_v = match resolved_opt {
+            .Some(rv) => move rv
+            .None => move rec_v
+        }
+        eff_seed = jread_u32(eff_v, "seed", scene.seed, "recording") catch { _ => scene.seed }
+        Take.from_recording(scene.clone_scene(), seq.clone_seq(), eff_v, scene.seed) catch { e => fail to_plugin_err(e) }
+    } else if (jread_opt_str(args, "take", "args") catch { e => fail to_plugin_err(e) }) is .Some(tid) {
+        if !pe_plugin.valid_id(tid) { fail pe_plugin.PluginError.InvalidId { id: tid } }
+        let rec_txt_opt: Option<str> = match ctx.record("routes/${tid}.json")? {
+            .Some(t) => .Some(t)
+            .None => match ctx.record("routes/take.${tid}.json")? {
+                .Some(t) => .Some(t)
+                .None => ctx.record("documents/take.${tid}.json")?
+            }
+        }
+        let .Some(rtxt) = rec_txt_opt else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "unknown take ${tid}" }
+        }
+        let route_v = parse_json_str(rtxt) catch { e => fail to_plugin_err(e) }
+        let kind_opt = jread_opt_str(route_v, "kind", "take") catch { e => fail to_plugin_err(e) }
+        if kind_opt == .Some("film") {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "choose an input route for the take" }
+        }
+        if jget(route_v, "recording") is .Some(emb_rec) && !emb_rec.is_null() {
+            let eff_rec = match resolved_opt {
+                .Some(rv) => move rv
+                .None => move emb_rec
+            }
+            let seq_end = seq.take_end()
+            let rt = jread_u32(eff_rec, "ticks", seq_end, "take.recording") catch { e => fail to_plugin_err(e) }
+            if rt < seq_end || rt > scene.tick_limit {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "take does not cover the cut or exceeds the world limit" }
+            }
+            eff_seed = jread_u32(eff_rec, "seed", scene.seed, "take.recording") catch { _ => scene.seed }
+            Take.from_recording(scene.clone_scene(), seq.clone_seq(), eff_rec, scene.seed) catch { e => fail to_plugin_err(e) }
+        } else {
+            let seq_end = seq.take_end()
+            if seq_end > scene.tick_limit {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "take does not cover the cut or exceeds the world limit" }
+            }
+            if jhas(route_v, "ticks") && !(jget(route_v, "ticks") is .Some(.Null)) {
+                let rt = jread_u32(route_v, "ticks", seq_end, "take") catch { e => fail to_plugin_err(e) }
+                if rt < seq_end {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "named take ends before the sequence" }
+                }
+            }
+            let route_seed = jread_u32(route_v, "seed", scene.seed, "take") catch { e => fail to_plugin_err(e) }
+            eff_seed = route_seed
+            let route_rec = build_route_take_recording(route_v, resolved_opt, seq_end, route_seed)
+            Take.from_recording(scene.clone_scene(), seq.clone_seq(), route_rec, route_seed) catch { e => fail to_plugin_err(e) }
+        }
+    } else if resolved_opt is .Some(rv) {
+        eff_seed = jread_u32(rv, "seed", scene.seed, "recording") catch { _ => scene.seed }
+        Take.from_recording(scene.clone_scene(), seq.clone_seq(), rv, scene.seed) catch { e => fail to_plugin_err(e) }
+    } else {
+        Take.from_scene(scene.clone_scene(), seq.clone_seq(), seq.take_end(), scene.seed) catch { e => fail to_plugin_err(e) }
+    }
+    hydrate_take_rigs(mut ctx, scene, seq, args, eff_seed, mut take)?
+    move take
+}
+
+fn load_plan_record(mut ctx: pe_plugin.AuthorCtx, plan_id: str) -> PlanRecord fails { pe_plugin.PluginError } {
+    if !pe_plugin.valid_id(plan_id) {
+        fail pe_plugin.PluginError.InvalidId { id: plan_id.clone() }
+    }
+    let raw_opt = ctx.record(plan_doc_path(plan_id))?
+    let .Some(raw) = raw_opt else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "unknown plan ${plan_id}" }
+    }
+    let val = parse_json_str(raw) catch { e => fail to_plugin_err(e) }
+    PlanRecord.from_json(val) catch { e => fail to_plugin_err(e) }
+}
+
+fn load_manifest_opt(mut ctx: pe_plugin.AuthorCtx, plan_id: str) -> Option<std.json.Value> fails { pe_plugin.PluginError } {
+    let raw_opt = ctx.record(manifest_doc_path(plan_id))?
+    let .Some(raw) = raw_opt else { return .None }
+    let val = parse_json_str(raw) catch { e => fail to_plugin_err(e) }
+    .Some(move val)
+}
+
+fn extract_frame_receipts(manifest: std.json.Value) -> pe_codec.SortedMap<std.json.Value> {
+    let out = pe_codec.SortedMap.new<std.json.Value>()
+    if jget(manifest, "frameReceipts") is .Some(.Object { keys, values }) {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let _ = out.insert(keys[i].clone(), jclone(values[i]))
+        }
+    }
+    out
+}
+
+priv fn pose_same(a: Pose, b: Pose) -> bool {
+    a.at.x == b.at.x && a.at.y == b.at.y && a.at.z == b.at.z
+        && a.q.x == b.q.x && a.q.y == b.q.y && a.q.z == b.q.z && a.q.w == b.q.w
+        && a.scale.x == b.scale.x && a.scale.y == b.scale.y && a.scale.z == b.scale.z
+}
+
+priv fn lens_to_json(gl: GameLens) -> std.json.Value {
+    let o = JObj.new()
+    o.put("eye", jvec3_f32(gl.eye))
+    o.put("target", jvec3_f32(gl.target))
+    o.put("fov", jf64(gl.fov.to_f64()))
+    o.put("roll", jf64(gl.roll.to_f64()))
+    o.put("up", match gl.up { .Some(u) => jvec3_f32(u), .None => jnull() })
+    o.put("grade", match gl.grade { .Some(g) => g.to_json(), .None => jnull() })
+    if gl.optics is .Some(lens) {
+        let optics = JObj.new()
+        optics.put("focusMeters", jf64(lens.focus_meters.to_f64()))
+        optics.put("aperture", jf64(lens.aperture.to_f64()))
+        optics.put("sensorHeightMm", jf64(lens.sensor_height_mm.to_f64()))
+        optics.put("maxRadiusPx", jf64(lens.max_radius_px.to_f64()))
+        optics.put("blades", ju32(lens.blades))
+        optics.put("shutterAngle", jf64(lens.shutter_angle.to_f64()))
+        o.put("optics", optics.build())
+    } else { o.put("optics", jnull()) }
+    o.build()
+}
+
+/// Encodes only ticks where `lens`, `tension`, `poses`, `frame`, or `jumps` changed relative
+/// to the baseline `Take.from_scene`, keeping static plans `"[]"` while preserving 100% of
+/// dynamic simulation data across `film.plan` -> `film.render` / `film.resume` / `film.replay`.
+fn encode_take_rows_compact(scene: CinemaScene, seq: Sequence, take: Take) -> str {
+    let base_opt = try Take.from_scene(scene.clone_scene(), seq.clone_seq(), 0u32, scene.seed)
+    let prev_lens: Option<GameLens> = match base_opt {
+        .Ok(b) => if !b.rows.is_empty() { match b.rows[0u64].lens { .Some(gl) => .Some(gl.clone_lens()), .None => .None } } else { .None }
+        .Err(_) => .None
+    }
+    let prev_poses = match base_opt {
+        .Ok(b) => if !b.rows.is_empty() {
+            let m = pe_codec.SortedMap.with_capacity<Pose>(b.rows[0u64].poses.len())
+            for pi in 0u64..b.rows[0u64].poses.len() {
+                if b.rows[0u64].poses.key_at(pi) is .Some(pk) && b.rows[0u64].poses.val_at_view(pi) is .Some(pv) {
+                    let _ = m.insert(pk.to_owned(), Pose { at: pv.at, q: pv.q, scale: pv.scale })
+                }
+            }
+            move m
+        } else { pe_codec.SortedMap.new<Pose>() }
+        .Err(_) => pe_codec.SortedMap.new<Pose>()
+    }
+    let prev_tension: f64 = 0.0
+    let prev_frame: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let prev_jumps: u32 = 0u32
+    let compact = Vec.new<std.json.Value>()
+
+    for t in 0u64..take.rows.len() {
+        let row = take.rows[t]
+        let changed = false
+        let ro = JObj.new()
+        ro.put("tick", ju64(t))
+
+        if row.lens != prev_lens {
+            if row.lens is .Some(gl) {
+                ro.put("camera", lens_to_json(gl))
+                prev_lens = .Some(gl.clone_lens())
+                changed = true
+            }
+        }
+        if row.tension != prev_tension {
+            ro.put("tension", jf64(row.tension))
+            prev_tension = row.tension
+            changed = true
+        }
+        if t < take.frames.len() && take.frames[t] != prev_frame {
+            ro.put("frame", jvec3_f32(take.frames[t]))
+            prev_frame = take.frames[t]
+            changed = true
+        }
+        if t < take.jumps.len() && take.jumps[t] != prev_jumps {
+            ro.put("cut", jbool(true))
+            prev_jumps = take.jumps[t]
+            changed = true
+        }
+        let actors_o = JObj.new()
+        let any_actor = false
+        let use_static_row = take.static_only_poses && row.poses.is_empty() && t > 0u64
+        if !use_static_row {
+            for pi in 0u64..row.poses.len() {
+                if row.poses.key_at(pi) is .Some(pk) && row.poses.val_at_view(pi) is .Some(pv) {
+                    let p_cur = Pose { at: pv.at, q: pv.q, scale: pv.scale }
+                    let diff = match prev_poses.get_view(pk) {
+                        .Some(pp) => !pose_same(Pose { at: pp.at, q: pp.q, scale: pp.scale }, p_cur)
+                        .None => true
+                    }
+                    if diff {
+                        let ao = JObj.new()
+                        ao.put("translation", jvec3_f64(p_cur.at.to_array()))
+                        ao.put("rotation", jvec4_f64(p_cur.q.to_array()))
+                        ao.put("scale", jvec3_f64(p_cur.scale.to_array()))
+                        actors_o.put(pk.to_owned(), ao.build())
+                        let _ = prev_poses.insert(pk.to_owned(), p_cur)
+                        any_actor = true
+                    }
+                }
+            }
+        }
+        if any_actor {
+            ro.put("actors", actors_o.build())
+            changed = true
+        }
+        if changed {
+            compact.push(ro.build())
+        }
+    }
+    if compact.is_empty() { return "[]" }
+    jencode_canonical(jlist(move compact))
+}
+
+fn build_take_for_plan(mut ctx: pe_plugin.AuthorCtx, scene: CinemaScene, plan: PlanRecord) -> Take fails { pe_plugin.PluginError } {
+    let ticks = if plan.take_ticks > plan.sequence.take_end() { plan.take_ticks } else { plan.sequence.take_end() }
+    let rec = JObj.new()
+    rec.put("seed", ju32(scene.seed))
+    rec.put("ticks", ju32(ticks))
+    if !plan.take_integrity.is_empty() { rec.put("integrity", jstr(plan.take_integrity)) }
+    let evs = Vec.with_capacity<std.json.Value>(plan.take_events.len())
+    for i in 0u64..plan.take_events.len() {
+        let eo = JObj.new()
+        eo.put("tick", ju32(plan.take_events[i].tick))
+        eo.put("id", jstr(plan.take_events[i].id))
+        eo.put("data", parse_json_str(plan.take_events[i].data_json) catch { _ => jnull() })
+        evs.push(eo.build())
+    }
+    rec.put("events", jlist(move evs))
+    if !plan.take_rows_json.is_empty() && plan.take_rows_json != "[]" {
+        let rv = parse_json_str(plan.take_rows_json) catch { _ => jlist(Vec.new<std.json.Value>()) }
+        rec.put("rows", move rv)
+    }
+    if !plan.take_level_changes.is_empty() {
+        let lcs = Vec.with_capacity<std.json.Value>(plan.take_level_changes.len())
+        for i in 0u64..plan.take_level_changes.len() {
+            let lco = JObj.new()
+            lco.put("level", jstr(plan.take_level_changes[i].level))
+            lco.put("tick", ju32(plan.take_level_changes[i].tick))
+            lcs.push(lco.build())
+        }
+        rec.put("levelChanges", jlist(move lcs))
+    }
+    if !plan.take_hashes.is_empty() {
+        rec.put("hashes", jstr_list(plan.take_hashes.view_of()))
+    }
+    let take = Take.from_recording(scene, plan.sequence, rec.build(), scene.seed) catch { e => fail to_plugin_err(e) }
+    if !plan.take_integrity.is_empty() { take.integrity = plan.take_integrity.clone() }
+    if !plan.event_hash.is_empty() { take.event_hash = plan.event_hash.clone() }
+    if seq_needs_rigs(plan.sequence) {
+        let source = JObj.new()
+        let seed = scene.seed
+        if !plan.recording_source_json.is_empty() {
+            let recording = parse_json_str(plan.recording_source_json) catch { e => fail to_plugin_err(e) }
+            seed = jread_u32(recording, "seed", scene.seed, "recording") catch { _ => scene.seed }
+            source.put("recording", move recording)
+        }
+        hydrate_take_rigs(mut ctx, scene, plan.sequence, source.build(), seed, mut take)?
+    }
+    take
+}
+

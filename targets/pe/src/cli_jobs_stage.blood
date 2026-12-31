@@ -1,0 +1,572 @@
+/// CLI synchronous build creation, detached job reconciliation, and background job staging.
+namespace pe
+
+/// Executes `build.create` synchronously in standalone CLI/MCP mode (when no daemon job worker
+/// is running), matching `job_worker.blood::build_revision` + `MadeBuild.publish` + `JobQueue`
+/// completion + idempotency receipt persistence 1:1.
+fn execute_sync_build_create(
+    mut svc: engine.EngineService,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let _ = engine.check_id(svc.actor)?
+    let args = engine.parse_json_obj(args_json)?
+    if engine.j_opt_str(args, "target") is .Some(t) && t != "webgpu" && t != "web" {
+        return .Err(engine.EngineFault.new("invalid_request", "target must be webgpu"))
+    }
+    let sid = engine.j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    sess.require_grant(.Execute)?
+
+    let key = engine.extract_request_key(args)?
+    let rhash = engine.request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, "build.create", key, rhash)? is .Some(prev) {
+        return .Ok(prev)
+    }
+
+    let head_rev = svc.store.branch_head(sess.branch)?
+    let selected_rev = match engine.j_opt_str(args, "revision") { .Some(r) => r, .None => head_rev }
+    let project = svc.store.read_revision(selected_rev)?
+    let opts = engine.ExportOptions.from_args(args)?
+    let debug_draw = engine.debug_draw_requested(args)?
+
+    let project_root = match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+    if project_root.is_empty() {
+        return .Err(engine.EngineFault.new("no_folder", "This service has no project folder attached."))
+    }
+    let home = engine.discover_engine_home(engine.j_opt_str(args, "engineHome"))
+    let include_frontend = match args.get_view("includeFrontend") {
+        .Some(.Bool { value }) => value
+        _ => engine.has_linked_rules(project) || worker_has_web_frontend(home)
+    }
+    let prev_dir: Option<str> = match engine.j_opt_str(args, "previous") {
+        .Some(pr) if !pr.is_empty() => {
+            let candidate = if pr.starts_with("/") { pr } else { "${project_root}/${pr}" }
+            if (std.sys.Fs.exists("${candidate}/manifest.json") catch { _ => false }) {
+                .Some(candidate)
+            } else {
+                .None
+            }
+        }
+        _ => match svc.jobs.latest_previous_build(project_root) {
+            .Some((_, dir)) => .Some(dir)
+            .None => match engine.find_latest_build_dir_on_disk(project_root) {
+                .Some((_, dir)) => .Some(dir)
+                .None => .None
+            }
+        }
+    }
+
+    let job = svc.jobs.enqueue(svc.actor, sid, selected_rev, "build.create", args_json)?
+    let job_id = job.id.clone()
+    let _ = svc.jobs.begin_job(job_id)?
+
+    let job_folder = "${project_root}/.engine/work/${job_id}"
+    let out_dir = "${job_folder}/${engine.BUILD_OUT}"
+    let req = engine.WebExportRequest {
+        project_dir: project_root.clone()
+        output_dir: out_dir.clone()
+        engine_home: .Some(home)
+        options: opts
+        previous_dir: move prev_dir
+        reuse_mode: .DevImmutable
+        debug_draw
+        zip_output: .None
+        include_frontend
+    }
+    let rep = match engine.export_web_project(project, req, svc.plugins.model_reader) {
+        .Ok(r) => move r
+        .Err(f) => {
+            let _ = try std.sys.Fs.remove_tree(job_folder)
+            let _ = svc.jobs.fail_job(job_id, f, engine.job_default_recovery("build.create"))
+            return .Err(f)
+        }
+    }
+
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"build\":"); jb.push_str(rep.build_id)
+    jb.push_raw(",\"revision\":"); jb.push_str(selected_rev)
+    jb.push_raw(",\"manifestSha256\":"); jb.push_str(rep.manifest_sha256)
+    jb.push_raw(",\"files\":"); jb.push_u64(rep.file_count)
+    jb.push_raw(",\"initialGzipBytes\":"); jb.push_u64(rep.initial_gzip_bytes)
+    jb.push_raw(",\"deferredGzipBytes\":"); jb.push_u64(rep.deferred_gzip_bytes)
+    jb.push_raw(",\"initialTransferBytes\":"); jb.push_u64(rep.initial_transfer_bytes)
+    jb.push_raw(",\"cooked\":{\"models\":"); jb.push_u64(rep.cooked_models)
+    jb.push_raw(",\"materials\":"); jb.push_u64(rep.cooked_materials)
+    jb.push_raw(",\"audio\":"); jb.push_u64(rep.cooked_audio)
+    jb.push_raw(",\"scripts\":"); jb.push_u64(rep.cooked_scripts)
+    jb.push_raw(",\"interface\":"); jb.push_bool(rep.has_interface)
+    jb.push_raw(",\"playerWasm\":"); jb.push_bool(rep.has_player_wasm)
+    jb.push_raw("},\"reuse\":"); jb.push_raw(rep.reuse_summary_json)
+    if rep.cache_continuity_json is .Some(cc) {
+        jb.push_raw(",\"browserCache\":"); jb.push_raw(cc)
+    }
+    if !rep.warnings.is_empty() {
+        jb.push_raw(",\"warnings\":"); jb.push_raw(rep.warnings_json())
+    }
+    jb.push_byte(125u8)
+    let result_json = jb.into_str()
+
+    let made = match engine.MadeBuild.read(job_folder, selected_rev, result_json) {
+        .Ok(m) => move m
+        .Err(f) => {
+            let _ = try std.sys.Fs.remove_tree(job_folder)
+            let _ = svc.jobs.fail_job(job_id, f, engine.job_default_recovery("build.create"))
+            return .Err(f)
+        }
+    }
+    let published = match made.publish(project_root, mut svc.jobs) {
+        .Ok(ok) => ok
+        .Err(f) => {
+            let _ = try std.sys.Fs.remove_tree(job_folder)
+            let _ = svc.jobs.fail_job(job_id, f, engine.job_default_recovery("build.create"))
+            return .Err(f)
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(job_folder)
+    if !published {
+        let held = engine.EngineFault.new("build_held", "The finished build could not be moved into .engine/builds. Some program holds a file of it open, or may not write there")
+        let _ = svc.jobs.fail_job(job_id, held, engine.job_default_recovery("build.create"))
+        return .Err(held)
+    }
+
+    let done_job = svc.jobs.complete_job(job_id, result_json)?
+    let out = done_job.to_json()
+    out = svc.store.commit_receipt(svc.actor, "build.create", key, rhash, out)?
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Direct-CLI Detached Background Jobs (`scene.bake`, `job.*`, etc.)
+// ---------------------------------------------------------------------------
+
+/// Replaces or inserts `"revision": "<rev>"` in a JSON object result returned by a mutating job.
+priv fn cli_with_committed_revision_json(result_json: str, rev_id: str) -> str {
+    let .Ok(.Object { keys, values }) = engine.parse_json_obj(result_json) else {
+        return result_json.clone()
+    }
+    let jb = engine.JsonOut.with_capacity(result_json.len() + 64u64)
+    jb.push_byte(123u8)
+    let saw_rev = false
+    for i in 0u64..keys.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(keys[i])
+        jb.push_byte(58u8)
+        if keys[i] == "revision" {
+            jb.push_str(rev_id)
+            saw_rev = true
+        } else {
+            jb.push_raw(std.json.encode<std.json.Value>(values[i]))
+        }
+    }
+    if !saw_rev {
+        if keys.len() > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("\"revision\":")
+        jb.push_str(rev_id)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+fn cli_project_root(svc: engine.EngineService) -> str {
+    match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+}
+
+/// Commits any `project_next.json` staged by a finished detached background job (matching
+/// `service_jobs.blood::publish_non_build_job` 1:1) and returns the final result JSON with the
+/// newly committed `"revision"`.
+priv fn cli_publish_detached_job_result(
+    project_root: str,
+    mut svc: engine.EngineService,
+    job: engine.JobRecord,
+    result_json: str,
+    work_dir: str,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if job.operation == "run.sweep" {
+        return publish_sweep_job(mut svc, work_dir, job.id, job.actor, job.session_id, job.revision, result_json)
+    }
+    if job.operation == "script.submit" {
+        return publish_script_job(project_root, mut svc, work_dir, job.id, job.actor, job.session_id, job.revision, result_json)
+    }
+    if job.operation == "build.create" {
+        let made = engine.MadeBuild.read(work_dir, job.revision, result_json)?
+        let published = made.publish(project_root, mut svc.jobs)?
+        if !published {
+            return .Err(engine.EngineFault.new(
+                "build_held",
+                "The finished build could not be moved into .engine/builds. Some program holds a file of it open, or may not write there",
+            ))
+        }
+        return .Ok(result_json.clone())
+    }
+    let next_path = "${work_dir}/project_next.json"
+    if !(std.sys.Fs.exists(next_path) catch { _ => false }) {
+        return .Ok(result_json.clone())
+    }
+    let next_text = std.sys.Fs.read_text(next_path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot read '${next_path}'"))
+    }
+    let next_proj = engine.Project.from_json(next_text)?
+    let old_proj = svc.store.read_revision(job.revision)?
+    let diff = engine.diff_projects(old_proj, next_proj)?
+    if diff.is_empty() {
+        return .Ok(result_json.clone())
+    }
+    let sess = svc.store.get_session(job.actor, job.session_id)?
+    let committed = svc.store.commit_tree(sess, job.revision, .None, next_proj.clone_project(), job.operation)?
+    if !project_root.is_empty() {
+        for i in 0u64..next_proj.assets.len() {
+            if next_proj.assets.val_at_view(i) is .Some(asset) {
+                let _ = engine.place_stored(project_root, asset.digest, asset.format)
+            }
+        }
+    }
+    .Ok(cli_with_committed_revision_json(result_json, committed.id))
+}
+
+// A trap in a native Venom thread ends its worker process. Preserve the
+// bounded, sanitized cause across retries. A silent stop has no bearing on
+// the film, and therefore must not consume one of its crash attempts.
+fn detached_film_crash(folder: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs, std.sys.Env } {
+    let fd = std.sys.Fs.open("${folder}/worker.stderr", std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        _ => return .Ok(())
+    }
+    let length = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let bytes = std.bytes.Bytes.with_capacity(32768u64)
+    let from = if length > 32768u64 { length - 32768u64 } else { 0u64 }
+    let _ = try std.sys.Fs.read_at(fd, from, length - from, mut bytes)
+    std.sys.Fs.close_quiet(move fd)
+    let (_, reason) = engine.parse_worker_crash_log(bytes.into_str_lossy())
+    let .Some(note) = reason else { return .Ok(()) }
+    let previous = "${folder}/crash"
+    if std.sys.Fs.exists(previous) catch { _ => false } {
+        let hidden = engine.worker_hidden()
+        let cause = hidden.clean(note)
+        return .Err(engine.EngineFault.new("worker_crashed", "the worker of this job crashed twice: ${cause}"))
+    }
+    if (try std.sys.Fs.write(previous, std.bytes.of_str("1"))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot save the film worker crash count"))
+    }
+    .Ok(())
+}
+
+// On a detached film job a killed producer has no service waiting on
+// its process. A present PID plus an uncontended lease means it exited
+// before publication. Recheck completion under the lease and retire the
+// marker before respawning, so concurrent status calls cannot duplicate it.
+priv fn restart_detached_film(
+    root: str, folder: str, job: engine.JobRecord,
+) -> Result<(), engine.EngineFault> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if job.operation != "film.render" && job.operation != "film.resume" { return .Ok(()) }
+    if !(std.sys.Fs.exists("${folder}/worker.lock") catch { _ => false }) { return .Ok(()) }
+    let lease = detached_worker_lease(folder)
+    if lease < 0i32 { return .Ok(()) }
+    let retry = !(std.sys.Fs.exists("${folder}/done.json") catch { _ => true })
+        && !(std.sys.Fs.exists("${folder}/cancel") catch { _ => true })
+        && (try std.sys.Fs.rename("${folder}/running", "${folder}/abandoned")).is_ok()
+    std.sys.Fs.close_quiet(std.os.from_raw(lease))
+    if !retry { return .Ok(()) }
+    detached_film_crash(folder)?
+    spawn_detached_job_worker(root, job.id)
+}
+
+/// Reconciles detached standalone-CLI background jobs in `.engine/work/<job_id>/` against
+/// `svc.jobs` and SQLite:
+/// - Completed jobs (`done.json`) commit `project_next.json`, transition to `succeeded`/`failed`/`cancelled`,
+///   persist to SQLite + workspace, and clean up `.engine/work/<job_id>/`.
+/// - Active jobs (`running` / `progress.json`) populate live in-memory `state = .Running` and
+///   `progress_json` without writing `running` to SQLite (so `JobQueue.restore_job` never falsely
+///   marks a live detached worker as crashed across repeated CLI polls).
+fn reconcile_detached_cli_jobs(
+    mut svc: engine.EngineService,
+    direct_db: Option<engine.SqliteProjectStore>,
+) needs { std.sys.Env, std.sys.Process, engine.Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let project_root = cli_project_root(svc)
+    if project_root.is_empty() { return }
+    for i in 0u64..svc.jobs.order.len() {
+        let jid = svc.jobs.order[i].clone()
+        let work_dir = "${project_root}/.engine/work/${jid}"
+        if !(std.sys.Fs.exists("${work_dir}/detached") catch { _ => false }) { continue }
+        let .Some(jv) = svc.jobs.jobs.get_view(jid) else { continue }
+        let j = jv.clone_job()
+        let done_path = "${work_dir}/done.json"
+        let has_done = std.sys.Fs.exists(done_path) catch { _ => false }
+        if j.has_ended() {
+            if has_done {
+                let _ = try std.sys.Fs.remove_tree(work_dir)
+            }
+            continue
+        }
+        let has_cancel = std.sys.Fs.exists("${work_dir}/cancel") catch { _ => false }
+        if has_done {
+            if !svc.jobs.hold.ours { continue }
+            let done_raw = std.sys.Fs.read_text(done_path) catch { _ => "" }
+            if engine.parse_json_obj(done_raw) is .Ok(dv) {
+                let was_cancelled = has_cancel || engine.j_opt_bool(dv, "cancelled", false)
+                if was_cancelled {
+                    let _ = svc.jobs.cancel_job(j.session_id, jid)
+                    if save_changes(direct_db, mut svc) is .None {
+                        let _ = try std.sys.Fs.remove_tree(work_dir)
+                    }
+                } else if engine.j_opt_bool(dv, "ok", false) {
+                    let res_json = engine.j_field_json(dv, "result") ?? "{}"
+                    if j.state is .Queued { let _ = svc.jobs.begin_job(jid) }
+                    match cli_publish_detached_job_result(project_root, mut svc, j, res_json, work_dir) {
+                        .Ok(final_res) => {
+                            let _ = svc.jobs.complete_job(jid, final_res)
+                        }
+                        .Err(pf) => {
+                            let _ = svc.jobs.fail_job(jid, pf, engine.job_default_recovery(j.operation))
+                        }
+                    }
+                    if save_changes(direct_db, mut svc) is .None {
+                        let _ = svc.flush_workspace_on_commit()
+                        let _ = save_changes(direct_db, mut svc)
+                        let _ = try std.sys.Fs.remove_tree(work_dir)
+                    }
+                } else {
+                    if j.state is .Queued { let _ = svc.jobs.begin_job(jid) }
+                    let code = engine.j_opt_str(dv, "code") ?? "job_failed"
+                    let msg = engine.j_opt_str(dv, "message") ?? "background job failed"
+                    let det = engine.j_field_json(dv, "detail") ?? "{}"
+                    let rec = engine.j_opt_str(dv, "recovery") ?? engine.job_default_recovery(j.operation)
+                    let _ = svc.jobs.fail_job(jid, engine.EngineFault.with_detail(code, msg, det), rec)
+                    if save_changes(direct_db, mut svc) is .None {
+                        let _ = try std.sys.Fs.remove_tree(work_dir)
+                    }
+                }
+            }
+            continue
+        }
+        if has_cancel {
+            let _ = svc.jobs.cancel_job(j.session_id, jid)
+            let _ = save_changes(direct_db, mut svc)
+            continue
+        }
+        let has_running = std.sys.Fs.exists("${work_dir}/running") catch { _ => false }
+        if has_running && svc.jobs.hold.ours {
+            if restart_detached_film(project_root, work_dir, j) is .Err(fault) {
+                if j.state is .Queued { let _ = svc.jobs.begin_job(jid) }
+                let _ = svc.jobs.fail_job(jid, fault, engine.job_default_recovery(j.operation))
+                if save_changes(direct_db, mut svc) is .None {
+                    let _ = try std.sys.Fs.remove_tree(work_dir)
+                }
+                continue
+            }
+        }
+        let prog_opt: Option<str> = if (std.sys.Fs.exists("${work_dir}/progress.json") catch { _ => false }) {
+            let raw_p = std.sys.Fs.read_text("${work_dir}/progress.json") catch { _ => "" }
+            if !raw_p.is_empty() && (engine.parse_json_obj(raw_p) is .Ok(_)) { .Some(raw_p) } else { .None }
+        } else {
+            .None
+        }
+        if has_running || prog_opt is .Some(_) {
+            let live = j.clone_job()
+            live.state = .Running
+            if live.attempts == 0u32 { live.attempts = 1u32 }
+            if prog_opt is .Some(pt) { live.progress_json = .Some(pt) }
+            let _ = svc.jobs.jobs.insert(jid.clone(), move live)
+        }
+    }
+}
+
+/// Closes `direct_db` (releasing `.engine/jobs.lock`) before blocking waits, detached
+/// worker spawns, or live-host IPC so concurrent `tools/live/host.mjs` and agent CLI
+/// commands never deadlock or fail with `project_in_use`.
+fn release_direct_db(
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    mut svc: engine.EngineService,
+) needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let taken = std.mem.replace(mut direct_db, Option<engine.SqliteProjectStore>.None)
+    if move taken is .Some(db) {
+        close_project_database(db, mut svc)
+    }
+}
+
+/// Re-opens the project database after an unlocked wait/IPC window, waiting cleanly up
+/// to 20s for any concurrent short-lived writer to finish committing.
+fn reacquire_direct_db(
+    pdir: str,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    mut svc: engine.EngineService,
+) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    if pdir.is_empty() || direct_db is .Some(_) { return .Ok(()) }
+    let db = open_project_database_waiting(pdir, mut svc, 20_000u64)?
+    tell_time(mut svc)
+    direct_db = .Some(move db)
+    .Ok(())
+}
+
+/// Validates, enqueues, persists to SQLite, and stages `.engine/work/<job_id>/` for a standalone
+/// direct-CLI background job (`build.create`, `background: true`, or `waitMs`), returning
+/// `(reply_json, Some((root, job_id)))` or `(cached_reply_json, None)` on an idempotent `requestKey` hit.
+/// When `save_receipt_now` is `false` (used by `waitMs`), the caller saves the receipt only once
+/// the job either succeeds or exceeds `waitMs` (never caching a synchronous failure).
+fn enqueue_and_stage_direct_bg_job_inner(
+    mut svc: engine.EngineService,
+    direct_db: Option<engine.SqliteProjectStore>,
+    home: str,
+    op: str,
+    payload_json: str,
+    save_receipt_now: bool,
+) -> Result<(str, Option<(str, str)>), engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
+    let _ = engine.check_id(svc.actor)?
+    let args = engine.parse_json_obj(payload_json)?
+    if op == "build.create" {
+        if engine.j_opt_str(args, "target") is .Some(t) && t != "webgpu" && t != "web" {
+            return .Err(engine.EngineFault.new("invalid_request", "target must be webgpu"))
+        }
+        let _ = engine.ExportOptions.from_args(args)?
+        let _ = engine.debug_draw_requested(args)?
+    }
+    let sid = engine.j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    if !sess.active {
+        return .Err(engine.EngineFault.new("session_closed", "Session is already closed"))
+    }
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    let is_read_op = false
+    if svc.plugins.commands.get_view(op) is .Some(def) {
+        if def.grant is .Some(g) { sess.require_grant(g)? }
+        is_read_op = def.effect is .Read
+    } else if engine.find_core_command(op) is .Some(spec) {
+        if spec.grant is .Some(g) { sess.require_grant(g)? }
+        is_read_op = spec.effect == "read"
+    } else {
+        return .Err(engine.EngineFault.new("unknown_operation", "unknown operation '${op}'"))
+    }
+
+    let has_key = args.get_view("requestKey") is .Some(_) || args.get_view("key") is .Some(_)
+    let use_receipt = !is_read_op || has_key
+    let key = if use_receipt { engine.extract_request_key(args)? } else { "" }
+    let rhash = if use_receipt { engine.request_hash(payload_json) } else { "" }
+    if use_receipt {
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) {
+            return .Ok((prev, .None))
+        }
+    }
+
+    if op == "script.submit" { engine.validate_script_submission(args)? }
+    let project_root = cli_project_root(svc)
+    if project_root.is_empty() {
+        return .Err(engine.EngineFault.new("no_folder", "This service has no project folder attached."))
+    }
+
+    let head_rev = svc.store.branch_head(sess.branch)?
+    let selected_rev = match engine.j_opt_str(args, "base") {
+        .Some(b) if !b.is_empty() => b
+        _ => match engine.j_opt_str(args, "revision") {
+            .Some(r) if !r.is_empty() => r
+            _ => head_rev
+        }
+    }
+    let proj_text = svc.store.revision_text(selected_rev)?
+
+    let job = svc.jobs.enqueue(svc.actor, sid, selected_rev, op, payload_json)?
+    let job_id = job.id.clone()
+    let base_out = job.to_json()
+    let out = if op.starts_with("fluid.") && base_out.ends_with("}") {
+        "${base_out[0u64..(base_out.len() - 1u64)]},\"job\":\"${job_id}\"}"
+    } else {
+        base_out
+    }
+    if save_receipt_now && use_receipt {
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+    }
+    if save_changes(direct_db, mut svc) is .Some(sf) {
+        return .Err(sf)
+    }
+
+    let work_dir = "${project_root}/.engine/work/${job_id}"
+    let _ = try std.sys.Fs.remove_tree(work_dir)
+    if (try std.sys.Fs.make_dir_all(work_dir)).is_err() {
+        let _ = svc.jobs.begin_job(job_id)
+        let f = engine.EngineFault.new("io_error", "cannot create '${work_dir}'")
+        let _ = svc.jobs.fail_job(job_id, f, engine.job_default_recovery(op))
+        let _ = save_changes(direct_db, mut svc)
+        return .Err(f)
+    }
+
+    let input = engine.JsonOut.with_capacity(proj_text.len() + payload_json.len() + 384u64)
+    input.push_raw("{\"job\":")
+    input.push_str(job_id)
+    input.push_raw(",\"operation\":")
+    input.push_str(op)
+    input.push_raw(",\"revision\":")
+    input.push_str(selected_rev)
+    input.push_raw(",\"session\":")
+    input.push_str(sid)
+    input.push_raw(",\"actor\":")
+    input.push_str(svc.actor)
+    input.push_raw(",\"projectRoot\":")
+    input.push_str(project_root)
+    if !home.is_empty() {
+        input.push_raw(",\"engineHome\":")
+        input.push_str(home)
+    }
+    input.push_raw(",\"detached\":true")
+    input.push_raw(",\"branch\":")
+    input.push_str(sess.branch)
+    write_worker_scope(mut input, svc, sess.grants)
+    if op == "build.create" || op == "export.web" {
+        let prev_opt: Option<str> = match engine.j_opt_str(args, "previous") {
+            .Some(pr) if !pr.is_empty() => {
+                let candidate = if pr.starts_with("/") { pr } else { "${project_root}/${pr}" }
+                if (std.sys.Fs.exists("${candidate}/manifest.json") catch { _ => false }) {
+                    .Some(candidate)
+                } else {
+                    .None
+                }
+            }
+            _ => match svc.jobs.latest_previous_build(project_root) {
+                .Some((_, prev_dir)) => .Some(prev_dir)
+                .None => match engine.find_latest_build_dir_on_disk(project_root) {
+                    .Some((_, prev_dir)) => .Some(prev_dir)
+                    .None => .None
+                }
+            }
+        }
+        if prev_opt is .Some(prev_dir) {
+            input.push_raw(",\"previousBuild\":")
+            input.push_str(prev_dir)
+        }
+    }
+    input.push_raw(",\"request\":")
+    input.push_raw(payload_json)
+    input.push_raw(",\"project\":")
+    input.push_str(proj_text)
+    input.push_byte(125u8)
+
+    if (try std.sys.Fs.write("${work_dir}/input.json", std.bytes.of_str(input.into_str()))).is_err()
+        || (try std.sys.Fs.write("${work_dir}/detached", std.bytes.of_str("1"))).is_err()
+    {
+        let _ = try std.sys.Fs.remove_tree(work_dir)
+        let _ = svc.jobs.begin_job(job_id)
+        let f = engine.EngineFault.new("io_error", "cannot stage '${work_dir}/input.json'")
+        let _ = svc.jobs.fail_job(job_id, f, engine.job_default_recovery(op))
+        let _ = save_changes(direct_db, mut svc)
+        return .Err(f)
+    }
+
+    .Ok((out, .Some((project_root, job_id))))
+}
+
+fn enqueue_and_stage_direct_bg_job(
+    mut svc: engine.EngineService,
+    direct_db: Option<engine.SqliteProjectStore>,
+    home: str,
+    op: str,
+    payload_json: str,
+) -> Result<(str, Option<(str, str)>), engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
+    enqueue_and_stage_direct_bg_job_inner(mut svc, direct_db, home, op, payload_json, true)
+}

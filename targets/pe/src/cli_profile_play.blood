@@ -1,0 +1,671 @@
+/// CLI GPU profiling helpers, MCP host runtime hooks, and `pe play` discovery/execution.
+namespace pe
+
+priv fn discover_profile_gpu_player_bin(home: str, project_dir: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if engine.discover_native_player_bin(home) is .Some(p) { return .Some(p) }
+    if engine.discover_native_player_bin("") is .Some(p) { return .Some(p) }
+    if project_dir is .Some(dir) {
+        if engine.discover_native_player_bin(dir) is .Some(p) { return .Some(p) }
+    }
+    for cand in [
+        "target/native/authoring/psychoengine-player",
+        "target/native/psychoengine-player",
+        "target/venom/release/psychoengine-player",
+        "target/venom/debug/psychoengine-player",
+        "target/release/psychoengine-player",
+        "target/debug/psychoengine-player",
+    ] {
+        let ok = std.sys.Fs.exists(cand) catch { _ => false }
+        if ok { return .Some(cand.clone()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv struct CliProfileGpuOverrides {
+    lamps: Option<bool> = .None
+    traces: Option<bool> = .None
+    soft_shadows: Option<bool> = .None
+    ddgi: Option<bool> = .None
+    clouds: Option<bool> = .None
+    fog: Option<bool> = .None
+    serialize_passes: Option<bool> = .None
+    vsm: Option<bool> = .None
+    mega_lights: Option<bool> = .None
+    svgf_realtime: Option<bool> = .None
+    vis_binned: Option<bool> = .None
+    hwrt_tlas: Option<bool> = .None
+    hair_groom: Option<bool> = .None
+    rt_translucency: Option<bool> = .None
+    restir_gi_pt: Option<bool> = .None
+    hdr10_display: Option<bool> = .None
+    cross_vendor_upscale: Option<bool> = .None
+}
+
+priv fn push_opt_toggle(mut jb: engine.JsonOut, name: str, ov: Option<bool>, val: bool, default_val: bool) {
+    let emit: Option<bool> = match ov {
+        .Some(v) => .Some(v)
+        .None => if val != default_val { .Some(val) } else { .None }
+    }
+    if emit is .Some(v) {
+        jb.push_raw(",\"${name}\":")
+        jb.push_bool(v)
+    }
+}
+
+priv fn profile_gpu_worker_req_json(
+    opts: engine.ProfileGpuOptions,
+    project_dir: Option<str>,
+    scene_name: Option<str>,
+    ov: CliProfileGpuOverrides = CliProfileGpuOverrides {},
+) -> str {
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"op\":\"profile.gpu\",\"dissect\":")
+    jb.push_bool(opts.dissect)
+    jb.push_raw(",\"gpu\":true,\"width\":")
+    jb.push_u64(opts.width.to_u64())
+    jb.push_raw(",\"height\":")
+    jb.push_u64(opts.height.to_u64())
+    jb.push_raw(",\"frames\":")
+    jb.push_u64(opts.frames.to_u64())
+    // Only emit explicit / non-default toggle overrides so the host preserves `game.json`
+    // `environment.renderToggles` baselines unless explicitly overridden by CLI/MCP flags.
+    push_opt_toggle(mut jb, "lamps", ov.lamps, opts.toggles.lamps, true)
+    push_opt_toggle(mut jb, "traces", ov.traces, opts.toggles.traces, true)
+    push_opt_toggle(mut jb, "softShadows", ov.soft_shadows, opts.toggles.soft_shadows, true)
+    push_opt_toggle(mut jb, "ddgi", ov.ddgi, opts.toggles.ddgi, true)
+    push_opt_toggle(mut jb, "clouds", ov.clouds, opts.toggles.clouds, true)
+    push_opt_toggle(mut jb, "fog", ov.fog, opts.toggles.fog, true)
+    push_opt_toggle(mut jb, "serializePasses", ov.serialize_passes, opts.toggles.serialize_passes, false)
+    push_opt_toggle(mut jb, "vsm", ov.vsm, opts.toggles.vsm, false)
+    push_opt_toggle(mut jb, "megaLights", ov.mega_lights, opts.toggles.mega_lights, false)
+    push_opt_toggle(mut jb, "svgfRealtime", ov.svgf_realtime, opts.toggles.svgf_realtime, false)
+    push_opt_toggle(mut jb, "visBinned", ov.vis_binned, opts.toggles.vis_binned, false)
+    push_opt_toggle(mut jb, "hwrtTlas", ov.hwrt_tlas, opts.toggles.hwrt_tlas, false)
+    push_opt_toggle(mut jb, "hairGroom", ov.hair_groom, opts.toggles.hair_groom, false)
+    push_opt_toggle(mut jb, "rtTranslucency", ov.rt_translucency, opts.toggles.rt_translucency, false)
+    push_opt_toggle(mut jb, "restirGiPt", ov.restir_gi_pt, opts.toggles.restir_gi_pt, false)
+    push_opt_toggle(mut jb, "hdr10Display", ov.hdr10_display, opts.toggles.hdr10_display, false)
+    push_opt_toggle(mut jb, "crossVendorUpscale", ov.cross_vendor_upscale, opts.toggles.cross_vendor_upscale, false)
+    if project_dir is .Some(dir) && !dir.is_empty() {
+        jb.push_raw(",\"project\":")
+        jb.push_str(dir)
+    }
+    if scene_name is .Some(sn) && !sn.is_empty() {
+        jb.push_raw(",\"scene\":")
+        jb.push_str(sn)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Executes `pe profile.gpu` on real Dawn/Metal/Vulkan/D3D12 hardware via the native
+/// `psychoengine-player --preview-worker` GPU host (`NativeGpuBackend.profile_gpu_dissect`,
+/// hardware GPU timestamps, optional `serializePasses`, and optional `--project DIR --scene NAME`).
+priv fn run_native_profile_gpu(
+    home: str,
+    opts: engine.ProfileGpuOptions,
+    project_dir: Option<str>,
+    scene_name: Option<str>,
+    require_gpu: bool,
+    ov: CliProfileGpuOverrides = CliProfileGpuOverrides {},
+) -> Result<str, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let player_opt = discover_profile_gpu_player_bin(home, project_dir)
+    let .Some(player_bin) = player_opt else {
+        if require_gpu {
+            return .Err(engine.EngineFault.new(
+                "gpu_unavailable",
+                "profile.gpu --gpu requires the native psychoengine-player binary (build with `./scripts/with-env venom build targets/player-desktop` or set PSYCHOENGINE_PLAYER_BIN)",
+            ))
+        }
+        return engine.run_profile_gpu_project_json(
+            opts, project_dir, scene_name, 0u32,
+            |_ser: bool| -> () {},
+            |mut d: pe_gpu_abi.GpuDevice| -> Result<engine.ProfileGpuSubmitResult, str> {
+                d.begin_frame()
+                .Ok(engine.ProfileGpuSubmitResult {})
+            },
+        )
+    }
+    let stamp = std.perf.now_ns()
+    let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let work_dir = "${tmp_base}/pe-profile-gpu-${stamp}"
+    let worker = CinemaWarmNativeWorker.spawn(player_bin, work_dir, opts.width, opts.height)?
+    let workers = Vec.with_capacity<CinemaWarmNativeWorker>(1u64)
+    workers.push(move worker)
+    let req_json = profile_gpu_worker_req_json(opts, project_dir, scene_name, ov)
+    let res = cinema_worker_request(mut workers, req_json, 300_000_000_000u64)
+    cinema_drop_workers(move workers)
+    let reply = res?
+    .Ok(std.json.encode<std.json.Value>(reply))
+}
+
+/// Intercepts MCP `tools/call` for `profile.gpu` / `profile_gpu` so native `pe mcp` executes real
+/// Dawn/Metal/Vulkan/D3D12 hardware profiling (and supports `project` + `scene` + `gpu`).
+fn try_mcp_profile_gpu_call(
+    mcp: engine.McpServer,
+    svc: engine.EngineService,
+    home: str,
+    trimmed: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
+    if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
+    if (engine.j_opt_str(req, "method") ?? "") != "tools/call" { return .None }
+    let .Some(id_json) = engine.j_field_json(req, "id") else { return .None }
+    let .Some(params) = req.get_view("params") else { return .None }
+    let .Some(tname) = engine.j_opt_str(params, "name") else { return .None }
+    let args_str = match engine.j_field_json(params, "arguments") { .Some(s) => s, .None => "{}" }
+    let .Ok(args_val) = engine.parse_json_obj(args_str) else { return .None }
+
+    let inner_json: Option<str> = if tname == "call" {
+        if engine.j_opt_str(args_val, "name") != .Some("profile.gpu") { return .None }
+        match args_val.get_view("args") {
+            .Some(av) if av.is_object() => .Some(std.json.encode<std.json.Value>(av))
+            .None => .Some("{}")
+            _ => return .Some(mcp_stdio_tool_reply(id_json, engine.EngineFault.new("invalid_request", "pass args as an object").to_envelope_json(tname), true))
+        }
+    } else if tname == "profile_gpu" && mcp.is_direct_op(svc, "profile.gpu") {
+        .Some(args_str)
+    } else {
+        .None
+    }
+    let .Some(payload) = inner_json else { return .None }
+    let (opts, proj_opt, scene_opt) = match engine.parse_profile_gpu_args_json(payload) {
+        .Ok(parsed) => move parsed
+        .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+    }
+    let ov = CliProfileGpuOverrides {}
+    if engine.parse_json_obj(payload) is .Ok(pv) {
+        if pv.get_view("vsm") is .Some(v) && v.as_bool() is .Some(b) { opts.toggles.vsm = b; ov.vsm = .Some(b) }
+        if pv.get_view("megaLights") is .Some(v) && v.as_bool() is .Some(b) { opts.toggles.mega_lights = b; ov.mega_lights = .Some(b) }
+        if pv.get_view("svgfRealtime") is .Some(v) && v.as_bool() is .Some(b) { opts.toggles.svgf_realtime = b; ov.svgf_realtime = .Some(b) }
+        if pv.get_view("lamps") is .Some(v) && v.as_bool() is .Some(b) { ov.lamps = .Some(b) }
+        if pv.get_view("traces") is .Some(v) && v.as_bool() is .Some(b) { ov.traces = .Some(b) }
+        if pv.get_view("softShadows") is .Some(v) && v.as_bool() is .Some(b) { ov.soft_shadows = .Some(b) }
+        if pv.get_view("ddgi") is .Some(v) && v.as_bool() is .Some(b) { ov.ddgi = .Some(b) }
+        if pv.get_view("clouds") is .Some(v) && v.as_bool() is .Some(b) { ov.clouds = .Some(b) }
+        if pv.get_view("fog") is .Some(v) && v.as_bool() is .Some(b) { ov.fog = .Some(b) }
+        if pv.get_view("serializePasses") is .Some(v) && v.as_bool() is .Some(b) { ov.serialize_passes = .Some(b) }
+        if pv.get_view("visBinned") is .Some(v) && v.as_bool() is .Some(b) { ov.vis_binned = .Some(b) }
+        if pv.get_view("hwrtTlas") is .Some(v) && v.as_bool() is .Some(b) { ov.hwrt_tlas = .Some(b) }
+        if pv.get_view("hairGroom") is .Some(v) && v.as_bool() is .Some(b) { ov.hair_groom = .Some(b) }
+        if pv.get_view("rtTranslucency") is .Some(v) && v.as_bool() is .Some(b) { ov.rt_translucency = .Some(b) }
+        if pv.get_view("restirGiPt") is .Some(v) && v.as_bool() is .Some(b) { ov.restir_gi_pt = .Some(b) }
+        if pv.get_view("hdr10Display") is .Some(v) && v.as_bool() is .Some(b) { ov.hdr10_display = .Some(b) }
+        if pv.get_view("crossVendorUpscale") is .Some(v) && v.as_bool() is .Some(b) { ov.cross_vendor_upscale = .Some(b) }
+    }
+    if proj_opt is .None {
+        if svc.folder is .Some(folder) {
+            proj_opt = .Some(folder.root.clone())
+        }
+    }
+    let res = run_native_profile_gpu(home, opts, proj_opt, scene_opt, opts.gpu, ov)
+    match res {
+        .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
+        .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+    }
+}
+
+fn try_mcp_host_runtime_call(
+    mcp: engine.McpServer,
+    mut svc: engine.EngineService,
+    home: str,
+    trimmed: str,
+) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+    if svc.folder is .None { return .None }
+    let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
+    if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
+    if (engine.j_opt_str(req, "method") ?? "") != "tools/call" { return .None }
+    let .Some(id_json) = engine.j_field_json(req, "id") else { return .None }
+    let .Some(params) = req.get_view("params") else { return .None }
+    let .Some(tname) = engine.j_opt_str(params, "name") else { return .None }
+    let args_str = match engine.j_field_json(params, "arguments") { .Some(s) => s, .None => "{}" }
+    let .Ok(args_val) = engine.parse_json_obj(args_str) else { return .None }
+
+    let (op_name, eff_args) = if tname == "call" {
+        let cand = engine.j_opt_str(args_val, "name") ?? ""
+        if cand != "kit.generate" && !host_live_operation(svc, cand) { return .None }
+        match svc.plugins.prepare_mcp_call(args_val) {
+            .Ok(pair) => move pair
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+        }
+    } else {
+        let dotted = tname.replace("_", ".")
+        if (dotted != "kit.generate" && !host_live_operation(svc, dotted)) || !mcp.is_direct_op(svc, dotted) { return .None }
+        let checked = match mcp.direct_arguments(mut svc.plugins, dotted, args_val, args_str) {
+            .Ok(v) => move v
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+        }
+        (move dotted, move checked)
+    }
+    if op_name == "kit.generate" {
+        return match svc.kit_generate(eff_args) {
+            .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
+            .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+        }
+    }
+
+    if !browser_game_operation(svc, op_name, eff_args) { return .None }
+    match execute_host_runtime_op(mut svc, home, op_name, eff_args) {
+        .Ok(val) => .Some(mcp_stdio_tool_reply_with_thumbs(svc, id_json, val, false))
+        .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+    }
+}
+
+priv struct PePlayPlan {
+    use_desktop: bool
+    root: str
+    editable: bool
+    visible: bool
+    player_bin: Option<str>
+    player_args: Vec<str>
+    explicit_dev_game: Option<str>
+    origin: str
+    state_mode: str
+    level: bool
+    game_package: str
+    game_ns: str
+    menu_entry: Option<str>
+    game_digest: str
+    menu_digest: str
+    watched_count: u64
+}
+
+fn pe_play_strip_extra_flags(args: [str]) -> (Vec<str>, Option<str>, bool, bool) {
+    let filtered = Vec.with_capacity<str>(args.len())
+    let dev_game: Option<str> = .None
+    let force_desktop = false
+    let force_browser = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--desktop" {
+            force_desktop = true
+            i += 1u64
+            continue
+        }
+        if a == "--browser" {
+            force_browser = true
+            i += 1u64
+            continue
+        }
+        if a == "--dev-game" && i + 1u64 < args.len() {
+            dev_game = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--dev-game=") {
+            let b: [u8] = a
+            let val = std.text.from_utf8_lossy(b[11u64..b.len()])
+            if !val.trim().is_empty() { dev_game = .Some(move val) }
+            i += 1u64
+            continue
+        }
+        filtered.push(a.clone())
+        i += 1u64
+    }
+    (move filtered, move dev_game, force_desktop, force_browser)
+}
+
+priv fn pe_play_discover_player_bin(home: str, root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if engine.discover_native_player_bin(home) is .Some(found) { return .Some(found) }
+    if engine.discover_native_player_bin("") is .Some(found) { return .Some(found) }
+    engine.discover_native_player_bin(root)
+}
+
+/// Plans `pe play [project] [--edit]` execution using unified 4-tier Venom auto-discovery
+/// (explicit `--dev-game`/`PE_DEV_GAME` -> project `link.json` -> convention `package.blood`
+/// -> single/multi-file `scripts/`), requiring zero env vars or manifests for ordinary projects.
+fn pe_play_discover_plan(
+    root: str,
+    home: str,
+    explicit_flag: Option<str>,
+    editable: bool,
+    visible: bool,
+    width: Option<u64>,
+    height: Option<u64>,
+    profile: Option<str>,
+    force_desktop: bool,
+    force_browser: bool,
+) -> Result<PePlayPlan, engine.EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    let env_dev: Option<str> = match std.sys.Env.var("PE_DEV_GAME") {
+        .Some(v) if !v.trim().is_empty() => .Some(v)
+        _ => .None
+    }
+    let explicit_dev: Option<str> = match explicit_flag {
+        .Some(v) if !v.trim().is_empty() => .Some(v.clone())
+        _ => env_dev
+    }
+    let discovered = match pe_script.DevLink.discover(root, explicit_dev) {
+        .Ok(.Some(link)) => Option<pe_script.DevLink>.Some(move link)
+        .Ok(.None) => match pe_script.DevLink.discover_menu(root, explicit_dev, true) {
+            .Ok(ml) => move ml
+            .Err(why) => return .Err(engine.EngineFault.new("invalid_script", why))
+        }
+        .Err(why) => return .Err(engine.EngineFault.new("invalid_script", why))
+    }
+    let player_bin = pe_play_discover_player_bin(home, root)
+    let use_desktop = if force_browser {
+        false
+    } else if force_desktop {
+        true
+    } else if visible {
+        match discovered {
+            .Some(link) => {
+                if player_bin is .Some(_) { true }
+                else {
+                    link.origin != .ScriptsAuto || link.state_mode == .Recorded || (link.menu is .Some(_))
+                }
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+
+    let player_args = Vec.new<str>()
+    player_args.push(root.clone())
+    if width is .Some(w) && height is .Some(h) {
+        player_args.push("--size")
+        player_args.push("${w}x${h}")
+    }
+    if profile is .Some(pr) && !pr.is_empty() {
+        player_args.push("--profile")
+        player_args.push(pr.clone())
+    }
+    // Only pass `--dev-game` when the caller supplied an explicit override; auto-discovered
+    // projects (single file, multi-file scripts/, convention packages, project link.json)
+    // pass zero `--dev-game` flags and require zero `PE_DEV_GAME` env vars!
+    if explicit_flag is .Some(ov) && !ov.trim().is_empty() {
+        player_args.push("--dev-game")
+        player_args.push(ov.clone())
+    }
+
+    let origin = ""
+    let state_mode = ""
+    let level = false
+    let game_package = ""
+    let game_ns = ""
+    let menu_entry: Option<str> = .None
+    let game_digest = ""
+    let menu_digest = ""
+    let watched_count = 0u64
+    if discovered is .Some(link) {
+        origin = link.origin.label()
+        state_mode = link.state_mode.label()
+        level = link.level
+        game_package = link.package.clone()
+        game_ns = link.ns.clone()
+        menu_entry = link.menu_entry()
+        game_digest = link.game_digest.clone()
+        menu_digest = link.menu_digest.clone()
+        watched_count = link.watched_paths.len()
+    }
+    .Ok(PePlayPlan {
+        use_desktop
+        root: root.clone()
+        editable
+        visible
+        player_bin: move player_bin
+        player_args: move player_args
+        explicit_dev_game: move explicit_dev
+        origin: move origin
+        state_mode: move state_mode
+        level
+        game_package: move game_package
+        game_ns: move game_ns
+        menu_entry: move menu_entry
+        game_digest: move game_digest
+        menu_digest: move menu_digest
+        watched_count
+    })
+}
+
+fn pe_play_plan_json(plan: PePlayPlan, pid: u64) -> str {
+    let out = cli_empty_obj()
+    cli_set_member(mut out, "runner", cli_text(if plan.use_desktop { "desktop" } else { "browser" }))
+    cli_set_member(mut out, "project", cli_text(plan.root))
+    cli_set_member(mut out, "editable", std.json.Value.Bool { value: plan.editable })
+    cli_set_member(mut out, "visible", std.json.Value.Bool { value: plan.visible })
+    if plan.player_bin is .Some(bin) {
+        cli_set_member(mut out, "player", cli_text(bin))
+    }
+    if pid > 0u64 {
+        cli_set_member(mut out, "pid", interface.j_u64(pid))
+    }
+    if !plan.origin.is_empty() {
+        let disc = cli_empty_obj()
+        cli_set_member(mut disc, "origin", cli_text(plan.origin))
+        cli_set_member(mut disc, "stateMode", cli_text(plan.state_mode))
+        cli_set_member(mut disc, "level", std.json.Value.Bool { value: plan.level })
+        cli_set_member(mut disc, "package", cli_text(plan.game_package))
+        cli_set_member(mut disc, "namespace", cli_text(plan.game_ns))
+        if plan.menu_entry is .Some(me) {
+            cli_set_member(mut disc, "menuEntry", cli_text(me))
+        }
+        cli_set_member(mut disc, "watchedFiles", interface.j_u64(plan.watched_count))
+        cli_set_member(mut disc, "gameDigest", cli_text(plan.game_digest))
+        if !plan.menu_digest.is_empty() {
+            cli_set_member(mut disc, "menuDigest", cli_text(plan.menu_digest))
+        }
+        cli_set_member(mut out, "discovery", move disc)
+    }
+    std.json.encode<std.json.Value>(out)
+}
+
+/// Implements `pe play [project] [--edit] [--headless] [--width W] [--height H] [--profile P] [--dev-game PATH] [--desktop|--browser]`
+/// with unified 4-tier Venom auto-discovery for zero-manifest live hot-reload.
+fn execute_pe_play_cli(
+    mut svc: engine.EngineService,
+    home: str,
+    args: [str],
+) -> Result<str, engine.EngineFault>
+needs {
+    engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net,
+    std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw,
+} {
+    if !svc.allowed_grants.has(.Execute) {
+        return .Err(engine.EngineFault.new("capability_denied", "playing a project needs execute"))
+    }
+    let (filtered_args, explicit_dev_flag, force_desktop, force_browser) = pe_play_strip_extra_flags(args)
+    let parsed_json = build_direct_args_json_io(svc.plugins, "play", filtered_args.view_of())?
+    let pv = engine.parse_json_obj(parsed_json)?
+    let raw_proj = engine.j_opt_str(pv, "project") ?? "."
+    let root = match engine.Errands.whole_path(raw_proj) { .Ok(p) => p, .Err(_) => raw_proj }
+    svc.check_scope(root)?
+    if !(std.sys.Fs.exists("${root}/game.json") catch { _ => false }) {
+        return .Err(engine.EngineFault.new("not_a_project", "choose a project directory containing game.json"))
+    }
+    let editable = engine.j_opt_bool(pv, "edit", false) || has_flag(args, "--edit")
+    let visible = !(engine.j_opt_bool(pv, "headless", false) || has_flag(args, "--headless"))
+    let width_opt: Option<u64> = match pv.get_view("width") { .Some(v) => v.as_u64(), .None => .None }
+    let height_opt: Option<u64> = match pv.get_view("height") { .Some(v) => v.as_u64(), .None => .None }
+    let profile_opt = engine.j_opt_str(pv, "profile")
+
+    let plan = pe_play_discover_plan(
+        root,
+        home,
+        explicit_dev_flag,
+        editable,
+        visible,
+        width_opt,
+        height_opt,
+        profile_opt,
+        force_desktop,
+        force_browser,
+    )?
+    if plan.use_desktop {
+        let .Some(player_bin) = plan.player_bin else {
+            return .Err(engine.EngineFault.new(
+                "player_unavailable",
+                "Cannot locate psychoengine-player for Venom project '${root}'. Build it with ./scripts/native.sh or set PSYCHOENGINE_PLAYER_BIN.",
+            ))
+        }
+        if engine.unheard_player(player_bin) is .Some(fault) { return .Err(fault) }
+        let cmd = std.sys.command(player_bin)
+        for a in plan.player_args { std.sys.arg(mut cmd, a) }
+        let out = std.sys.Process.run_status(cmd) catch {
+            _ => return .Err(engine.EngineFault.new("play_failed", "failed to start desktop player '${player_bin}'"))
+        }
+        if !(out.status is .Code { code } && code == 0) {
+            let err_txt = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+            return .Err(engine.EngineFault.new("play_failed", "desktop player exited with error: ${err_txt}"))
+        }
+        return .Ok(pe_play_plan_json(plan, 0u64))
+    }
+
+    let db = open_project_database(root, mut svc)?
+    let db_opt: Option<engine.SqliteProjectStore> = .Some(move db)
+    svc.jobs.seed = match new_random_hex() { .Ok(s) => s, .Err(_) => "0000000000000000" }
+    tell_time(mut svc)
+
+    let rnd = match new_random_hex() { .Ok(h) => h, .Err(_) => "play0000" }
+    let key_base = "play-${rnd}"
+
+    let play_res: Result<str, engine.EngineFault> = {
+        let sess_out = svc.run("session.open", "{\"project\":${encode_str_json(root)},\"branch\":\"main\",\"requestKey\":${encode_str_json("${key_base}-sess")}}")
+        match sess_out {
+            .Err(f) => .Err(f)
+            .Ok(sj) => match engine.parse_json_obj(sj) {
+                .Err(f) => .Err(f)
+                .Ok(sv) => {
+                    let sid = engine.j_opt_str(sv, "session") ?? ""
+                    let rev = engine.j_opt_str(sv, "revision") ?? ""
+                    let b_res = execute_sync_build_create(mut svc, "{\"session\":${encode_str_json(sid)},\"revision\":${encode_str_json(rev)},\"requestKey\":${encode_str_json("${key_base}-build")}}")
+                    match b_res {
+                        .Err(f) => .Err(f)
+                        .Ok(bj) => match engine.parse_json_obj(bj) {
+                            .Err(f) => .Err(f)
+                            .Ok(bv) => {
+                                let build_id = engine.j_opt_str(bv, "build") ?? ""
+                                let open_obj = cli_empty_obj()
+                                cli_set_member(mut open_obj, "session", cli_text(sid))
+                                cli_set_member(mut open_obj, "build", cli_text(build_id))
+                                cli_set_member(mut open_obj, "visible", std.json.Value.Bool { value: visible })
+                                cli_set_member(mut open_obj, "controls", std.json.Value.Bool { value: true })
+                                cli_set_member(mut open_obj, "editable", std.json.Value.Bool { value: editable })
+                                cli_set_member(mut open_obj, "requestKey", cli_text("${key_base}-open"))
+                                if pv.get_view("width") is .Some(w) { cli_set_member(mut open_obj, "width", w.to_owned()) }
+                                if pv.get_view("height") is .Some(h) { cli_set_member(mut open_obj, "height", h.to_owned()) }
+                                if pv.get_view("profile") is .Some(pr) { cli_set_member(mut open_obj, "profile", pr.to_owned()) }
+                                let open_s = std.json.encode<std.json.Value>(open_obj)
+                                match execute_host_runtime_op(mut svc, home, "runtime.open", open_s) {
+                                    .Err(f) => .Err(f)
+                                    .Ok(oj) => match engine.parse_json_obj(oj) {
+                                        .Err(f) => .Err(f)
+                                        .Ok(ov) => {
+                                            let inst = engine.j_opt_str(ov, "instance") ?? ""
+                                            let att_s = "{\"session\":${encode_str_json(sid)},\"instance\":${encode_str_json(inst)},\"access\":\"control\",\"requestKey\":${encode_str_json("${key_base}-attach")}}"
+                                            match execute_host_runtime_op(mut svc, home, "runtime.attach", att_s) {
+                                                .Err(f) => .Err(f)
+                                                .Ok(aj) => match engine.parse_json_obj(aj) {
+                                                    .Err(f) => .Err(f)
+                                                    .Ok(av) => {
+                                                        let out = cli_empty_obj()
+                                                        cli_set_member(mut out, "project", cli_text(root))
+                                                        cli_set_member(mut out, "session", cli_text(sid))
+                                                        cli_set_member(mut out, "revision", cli_text(rev))
+                                                        cli_set_member(mut out, "build", cli_text(build_id))
+                                                        cli_set_member(mut out, "instance", cli_text(inst))
+                                                        if av.get_view("attachment") is .Some(attv) { cli_set_member(mut out, "attachment", attv.to_owned()) }
+                                                        cli_set_member(mut out, "visible", std.json.Value.Bool { value: visible })
+                                                        cli_set_member(mut out, "editable", std.json.Value.Bool { value: editable })
+                                                        if av.get_view("status") is .Some(stv) { cli_set_member(mut out, "status", stv.to_owned()) }
+                                                        .Ok(std.json.encode<std.json.Value>(out))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if play_res is .Ok(_) {
+        let _ = save_changes(db_opt, mut svc)
+    }
+    if db_opt is .Some(d) {
+        close_project_database(d, mut svc)
+    }
+    play_res
+}
+
+fn cli_handle_profile_gpu(args: [str], home: str, pretty: bool) -> CliOutcome
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let opts = engine.ProfileGpuOptions {}
+    let ov = CliProfileGpuOverrides {}
+    let want_gpu = has_flag(args, "--gpu")
+    let force_cpu = has_flag(args, "--no-gpu")
+    opts.gpu = want_gpu
+    if has_flag(args, "--dissect") { opts.dissect = true }
+    if has_flag(args, "--no-lamps") { opts.toggles.lamps = false; ov.lamps = .Some(false) }
+    if has_flag(args, "--no-traces") { opts.toggles.traces = false; ov.traces = .Some(false) }
+    if has_flag(args, "--no-soft-shadows") { opts.toggles.soft_shadows = false; ov.soft_shadows = .Some(false) }
+    if has_flag(args, "--no-ddgi") { opts.toggles.ddgi = false; ov.ddgi = .Some(false) }
+    if has_flag(args, "--no-clouds") { opts.toggles.clouds = false; ov.clouds = .Some(false) }
+    if has_flag(args, "--no-fog") { opts.toggles.fog = false; ov.fog = .Some(false) }
+    if has_flag(args, "--serialize-passes") { opts.toggles.serialize_passes = true; ov.serialize_passes = .Some(true) }
+    if has_flag(args, "--vsm") { opts.toggles.vsm = true; ov.vsm = .Some(true) }
+    if has_flag(args, "--no-vsm") { opts.toggles.vsm = false; ov.vsm = .Some(false) }
+    if has_flag(args, "--mega-lights") { opts.toggles.mega_lights = true; ov.mega_lights = .Some(true) }
+    if has_flag(args, "--no-mega-lights") { opts.toggles.mega_lights = false; ov.mega_lights = .Some(false) }
+    if has_flag(args, "--svgf-realtime") { opts.toggles.svgf_realtime = true; ov.svgf_realtime = .Some(true) }
+    if has_flag(args, "--no-svgf-realtime") { opts.toggles.svgf_realtime = false; ov.svgf_realtime = .Some(false) }
+    if has_flag(args, "--vis-binned") { opts.toggles.vis_binned = true; ov.vis_binned = .Some(true) }
+    if has_flag(args, "--hwrt-tlas") { opts.toggles.hwrt_tlas = true; ov.hwrt_tlas = .Some(true) }
+    if has_flag(args, "--hair-groom") { opts.toggles.hair_groom = true; ov.hair_groom = .Some(true) }
+    if has_flag(args, "--rt-translucency") { opts.toggles.rt_translucency = true; ov.rt_translucency = .Some(true) }
+    if has_flag(args, "--restir-gi-pt") { opts.toggles.restir_gi_pt = true; ov.restir_gi_pt = .Some(true) }
+    if has_flag(args, "--hdr10-display") { opts.toggles.hdr10_display = true; ov.hdr10_display = .Some(true) }
+    if has_flag(args, "--cross-vendor-upscale") { opts.toggles.cross_vendor_upscale = true; ov.cross_vendor_upscale = .Some(true) }
+    if has_flag(args, "--w10-all") {
+        opts.toggles.vis_binned = true; ov.vis_binned = .Some(true)
+        opts.toggles.hwrt_tlas = true; ov.hwrt_tlas = .Some(true)
+        opts.toggles.hair_groom = true; ov.hair_groom = .Some(true)
+        opts.toggles.rt_translucency = true; ov.rt_translucency = .Some(true)
+        opts.toggles.restir_gi_pt = true; ov.restir_gi_pt = .Some(true)
+        opts.toggles.hdr10_display = true; ov.hdr10_display = .Some(true)
+        opts.toggles.cross_vendor_upscale = true; ov.cross_vendor_upscale = .Some(true)
+    }
+    if want_gpu {
+        opts.width = 640u32
+        opts.height = 360u32
+        opts.frames = 3u32
+    }
+    if extract_flag_value(args, "width") is .Some(ws) {
+        let parsed = std.text.parse_u64(ws) ?? 0u64
+        if parsed > 0u64 { opts.width = parsed.to_u32() }
+    }
+    if extract_flag_value(args, "height") is .Some(hs) {
+        let parsed = std.text.parse_u64(hs) ?? 0u64
+        if parsed > 0u64 { opts.height = parsed.to_u32() }
+    }
+    if extract_flag_value(args, "frames") is .Some(fs) {
+        let parsed = std.text.parse_u64(fs) ?? 0u64
+        if parsed > 0u64 { opts.frames = parsed.to_u32() }
+    }
+    let project_dir = extract_flag_value(args, "project")
+    let scene_name = extract_flag_value(args, "scene")
+    let out = if force_cpu {
+        engine.run_profile_gpu_project_json(
+            opts, project_dir, scene_name, 0u32,
+            |_ser: bool| -> () {},
+            |mut d: pe_gpu_abi.GpuDevice| -> Result<engine.ProfileGpuSubmitResult, str> {
+                d.begin_frame()
+                .Ok(engine.ProfileGpuSubmitResult {})
+            },
+        )
+    } else {
+        run_native_profile_gpu(home, opts, project_dir, scene_name, want_gpu, ov)
+    }
+    match out {
+        .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("profile.gpu")), output_text: .None, pretty }
+    }
+}

@@ -1,7 +1,8 @@
-"""The guards on lint findings (scripts/check-perf-guards.py) fail when there was no lint."""
+"""Unit tests for CI performance & structural guards (scripts/check-perf-guards.py)."""
 import importlib.util
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -28,6 +29,68 @@ class LintReport(unittest.TestCase):
             os.environ.pop("VENOM_DB", None)
             stores = {guards.resolve_venom_toolchain(ROOT, f"/toolchains/{name}/venom", None)[2] for name in ("venom-v16", "venom-v17")}
         self.assertEqual(len(stores), 2)
+
+
+class FileLocRatchet(unittest.TestCase):
+    def test_new_file_over_800_loc_fails_and_exact_800_passes(self):
+        with tempfile.TemporaryDirectory(prefix="pe-loc-guard-") as tmp:
+            root = Path(tmp)
+            ok_file = root / "packages/world/src/at_800.blood"
+            ok_file.parent.mkdir(parents=True, exist_ok=True)
+            ok_file.write_text("namespace world\n" + ("// line\n" * 799), encoding="utf-8")
+            res_ok = guards.guard_file_loc_ratchet(root)
+            self.assertTrue(res_ok["ok"], res_ok["violations"])
+
+            bad_file = root / "packages/world/src/over_800.blood"
+            bad_file.write_text("namespace world\n" + ("// line\n" * 800), encoding="utf-8")
+            res_bad = guards.guard_file_loc_ratchet(root)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(len(res_bad["violations"]), 1)
+            self.assertEqual(res_bad["violations"][0]["rule"], "new_file_exceeds_max_loc")
+            self.assertEqual(res_bad["violations"][0]["loc"], 801)
+
+    def test_legacy_file_at_ceiling_passes_and_plus_one_fails(self):
+        sample_rel, sample_cap = next(iter(guards.LEGACY_MAX_FILE_LOC.items()))
+        with tempfile.TemporaryDirectory(prefix="pe-loc-legacy-") as tmp:
+            root = Path(tmp)
+            p = root / sample_rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("// line\n" * sample_cap, encoding="utf-8")
+            res_ok = guards.guard_file_loc_ratchet(root)
+            self.assertTrue(res_ok["ok"], res_ok["violations"])
+
+            p.write_text("// line\n" * (sample_cap + 1), encoding="utf-8")
+            res_bad = guards.guard_file_loc_ratchet(root)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["violations"][0]["rule"], "legacy_file_loc_regression")
+            self.assertEqual(res_bad["violations"][0]["loc"], sample_cap + 1)
+
+    def test_generated_and_test_files_are_excluded(self):
+        with tempfile.TemporaryDirectory(prefix="pe-loc-skip-") as tmp:
+            root = Path(tmp)
+            big = "namespace world\n" + ("// line\n" * 1000)
+            for rel in (
+                "packages/render/src/shader_files.blood",
+                "packages/world/src/from_texts.blood",
+                "plugins/vfx/src/shaders_text.blood",
+                "packages/world/src/huge_tests.blood",
+                "targets/pe/tests/helper.blood",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(big, encoding="utf-8")
+            res = guards.guard_file_loc_ratchet(root)
+            self.assertTrue(res["ok"], res["violations"])
+            self.assertEqual(res["stats"]["scanned_files"], 0)
+
+    def test_split_monoliths_are_locked_under_800_loc(self):
+        for rel in (
+            "targets/player-web/src/lib.blood",
+            "targets/player-desktop/src/play_project.blood",
+            "targets/author-worker/src/preview_worker_dispatch.blood",
+            "plugins/cinema/src/author.blood",
+        ):
+            self.assertNotIn(rel, guards.LEGACY_MAX_FILE_LOC)
 
 
 if __name__ == "__main__":

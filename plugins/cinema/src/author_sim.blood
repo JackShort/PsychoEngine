@@ -1,0 +1,483 @@
+/// Live `world.WorldPlugin` adapter for `CinemaSimPlugin`.
+namespace pe_cinema
+
+pub fn cinema_world_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "status", command: false
+            about: r##"Inspect live cinema sequencer and procedural CameraRig runtime status."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"active":{"type":"boolean"},"tick":{"type":"integer"},"playing":{"type":"boolean"},"playheadFrame":{"type":"number"},"rigCount":{"type":"integer"},"firedEvents":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "cameraPose", command: false
+            about: r##"Read the latest evaluated world-space pose, optics, and shake state of a live cinema.CameraRig or active sequence camera."##
+            args_json: r##"{"type":"object","properties":{"entity":{"type":"string"}}}"##
+            result_json: r##"{"type":"object","properties":{"found":{"type":"boolean"},"eye":{"type":"array"},"target":{"type":"array"},"rotation":{"type":"array"},"focusMeters":{"type":"number"},"focalMm":{"type":"number"},"fovYDeg":{"type":"number"},"trauma":{"type":"number"}}}"##
+        },
+        world.PluginMethod {
+            name: "rigs", command: false
+            about: r##"List all live procedural cinema.CameraRig instances and their latest telemetry."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"count":{"type":"integer"},"rigs":{"type":"array"}}}"##
+        },
+        world.PluginMethod {
+            name: "addTrauma", command: true
+            about: r##"Inject a deterministic Perlin-Trauma shake impulse into a live cinema.CameraRig (or all active rigs)."##
+            args_json: r##"{"type":"object","properties":{"entity":{"type":"string"},"amount":{"type":"number","minimum":0,"maximum":1}}}"##
+            result_json: r##"{"type":"object","properties":{"updated":{"type":"integer"},"trauma":{"type":"number"}}}"##
+        },
+        world.PluginMethod {
+            name: "setFocusTarget", command: true
+            about: r##"Set or clear the live focus-puller target entity or explicit focus distance on a cinema.CameraRig."##
+            args_json: r##"{"type":"object","properties":{"entity":{"type":"string"},"target":{"type":"string"},"distance":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"updated":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "seek", command: true
+            about: r##"Deterministically seek the live cinema sequencer playhead to a target fractional frame."##
+            args_json: r##"{"type":"object","properties":{"frame":{"type":"number","minimum":0}}}"##
+            result_json: r##"{"type":"object","properties":{"ok":{"type":"boolean"},"frame":{"type":"number"}}}"##
+        },
+        world.PluginMethod {
+            name: "play", command: true
+            about: r##"Start, pause, or configure looping on the live cinema sequencer runtime."##
+            args_json: r##"{"type":"object","properties":{"playing":{"type":"boolean"},"looping":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"playing":{"type":"boolean"},"looping":{"type":"boolean"}}}"##
+        },
+    ]
+}
+
+pub fn cinema_world_components() -> Vec<world.PluginComponent> {
+    [
+        world.PluginComponent {
+            name: "cinema.CameraRig"
+            about: r##"Procedural cinema camera rig (DollyRail, CraneRig, spring-damper FocusPuller, and Perlin-Trauma camera shake) ticked live during simulation."##
+            schema_json: r##"{"type":"object","properties":{"kind":{"type":"string"},"name":{"type":"string"},"origin":{"type":"array"},"lookTarget":{"type":"array"},"followTarget":{"type":"string"},"focusTarget":{"type":"string"},"focusDistance":{"type":"number"},"durationSec":{"type":"number"},"rail":{"type":"object"},"crane":{"type":"object"},"focusPuller":{"type":"object"},"trauma":{"type":"object"},"active":{"type":"boolean"}}}"##
+        },
+    ]
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for CinemaSimPlugin {
+    fn id(_p: CinemaSimPlugin) -> str { "cinema" }
+
+    fn is_active(_p: CinemaSimPlugin, project: world.Project) -> bool {
+        if project.game.plugin_configs.get_view("cinema") is .Some(raw) {
+            let trimmed = raw.trim()
+            if trimmed == "false" || trimmed == "null" { return false }
+            if !trimmed.is_empty() {
+                let parsed = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => return true }
+                if parsed is .Bool { value } { return value }
+                if parsed is .Null { return false }
+                if parsed.is_object() {
+                    if parsed.get_view("enabled") is .Some(.Bool { value }) {
+                        return value
+                    }
+                }
+                return true
+            }
+        }
+        cinema_project_has_rig_component(project)
+    }
+
+    fn validate_project(_p: CinemaSimPlugin, project: world.Project) -> Vec<world.Issue> {
+        let issues = Vec.new<world.Issue>()
+        if project.game.plugin_configs.get_view("cinema") is .Some(raw) {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() && trimmed != "false" && trimmed != "null" {
+                match try std.json.Value.parse(trimmed) {
+                    .Err(std.json.Bad { .. }) => {
+                        issues.push(world.Issue { path: "game.pluginConfigs.cinema", message: "invalid JSON" })
+                    }
+                    .Ok(v) => {
+                        if !(v is .Bool { .. }) && !v.is_object() {
+                            issues.push(world.Issue { path: "game.pluginConfigs.cinema", message: "expected an object or boolean" })
+                        }
+                    }
+                }
+            }
+        }
+        let ents = project.scene.entities
+        for ei in 0u64..ents.len() {
+            let ent = ents[ei]
+            if cinema_entity_rig_raw(ent) is .Some(raw) {
+                match try parse_json_str(raw) {
+                    .Err(CinemaError { message }) => {
+                        issues.push(world.Issue { path: "entities.${ent.id}.cinema.CameraRig", message: move message })
+                    }
+                    .Ok(rv) => {
+                        let def_o: [f64; 3] = [
+                            ent.transform.translation[0u64].to_f64(),
+                            ent.transform.translation[1u64].to_f64(),
+                            ent.transform.translation[2u64].to_f64(),
+                        ]
+                        if (try cinema_build_rig_entry(ent.id, def_o, rv, 1u32)) is .Err(CinemaError { message }) {
+                            issues.push(world.Issue { path: "entities.${ent.id}.cinema.CameraRig", message: move message })
+                        }
+                    }
+                }
+            }
+        }
+        issues
+    }
+
+    fn components(_p: CinemaSimPlugin) -> Vec<world.PluginComponent> {
+        cinema_world_components()
+    }
+
+    fn methods(_p: CinemaSimPlugin) -> Vec<world.PluginMethod> {
+        cinema_world_methods()
+    }
+
+    fn start(
+        _p: CinemaSimPlugin,
+        project: world.Project,
+        config_json: str,
+        seed: u32,
+        _terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let cfg_raw = if !config_json.trim().is_empty() {
+            config_json.clone()
+        } else {
+            match project.game.plugin_configs.get_view("cinema") {
+                .Some(raw) => raw.to_owned()
+                .None => "{}"
+            }
+        }
+        let inner = pe_plugin.SimPlugin.init(CinemaSimPlugin {}, seed, cfg_raw)?
+
+        let rigs = Vec.new<std.Cow<LiveCameraRigEntry>>()
+        let ents = project.scene.entities
+        for ei in 0u64..ents.len() {
+            let ent = ents[ei]
+            if cinema_entity_rig_raw(ent) is .Some(raw) {
+                let parsed = parse_json_str(raw) catch {
+                    CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let def_o: [f64; 3] = [
+                    ent.transform.translation[0u64].to_f64(),
+                    ent.transform.translation[1u64].to_f64(),
+                    ent.transform.translation[2u64].to_f64(),
+                ]
+                let entry = cinema_build_rig_entry(ent.id, def_o, parsed, seed) catch {
+                    CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                rigs.push(std.Cow.new(move entry))
+            }
+        }
+        // Also accept optional declarative rigs array inside `pluginConfigs.cinema.rigs`
+        if (try parse_json_str(cfg_raw)) is .Ok(cv) {
+            if jget(cv, "rigs") is .Some(.List { items }) {
+                for ri in 0u64..items.len() {
+                    let rv = items[ri]
+                    let eid = jread_str(rv, "entity", "cinema_rig_${ri}", "cinema.rigs") catch { _ => "cinema_rig_${ri}" }
+                    let entry = cinema_build_rig_entry(eid, [0.0, 0.0, 0.0], rv, seed) catch {
+                        CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                    rigs.push(std.Cow.new(move entry))
+                }
+            }
+        }
+
+        let is_on = inner.active || !rigs.is_empty() || project.game.plugin_configs.contains("cinema")
+        SimState {
+            active: is_on
+            tick: 0u32
+            seed
+            sim: std.Cow.new(move inner)
+            rigs: std.Cow.new(move rigs)
+        }
+    }
+
+    fn post_physics(
+        _p: CinemaSimPlugin,
+        mut state: SimState,
+        ctx: world.PluginTick,
+        _terrain: world.Terrain,
+        _other: O,
+        mut _physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let has_ext = state.sim.view().has_w15_runtime() || state.sim.view().has_vp()
+        if !state.active && !has_ext { return }
+        state.tick = ctx.tick
+        if state.sim.view().active && state.sim.view().playing {
+            let sm_box = state.sim.edit()
+            sm_box[0u64].step(ctx.tick, ctx.dt) catch {
+                CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        let n_rigs = state.rigs.view().len()
+        if n_rigs > 0u64 {
+            let any_active = false
+            let rigs_ro = state.rigs.view()
+            for i in 0u64..n_rigs {
+                let rv = rigs_ro[i].view()
+                if rv.active { any_active = true; break }
+            }
+            if any_active {
+                let dt_f64 = pe_math.f64_max(ctx.dt.to_f64(), 0.0)
+                let rigs_box = state.rigs.edit()
+                for i in 0u64..rigs_box[0u64].len() {
+                    if !rigs_box[0u64][i].view().active { continue }
+                    let e_box = rigs_box[0u64][i].edit()
+                    let target_override: Option<pe_math.DVec3> = match e_box[0u64].follow_target {
+                        .Some(tid) => match poses.get_view(tid) {
+                            .Some(p) => .Some(pe_math.DVec3 {
+                                x: p.at.translation[0u64].to_f64(),
+                                y: p.at.translation[1u64].to_f64(),
+                                z: p.at.translation[2u64].to_f64(),
+                            })
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    let focus_pt_override: Option<pe_math.DVec3> = match e_box[0u64].focus_target {
+                        .Some(fid) => match poses.get_view(fid) {
+                            .Some(p) => .Some(pe_math.DVec3 {
+                                x: p.at.translation[0u64].to_f64(),
+                                y: p.at.translation[1u64].to_f64(),
+                                z: p.at.translation[2u64].to_f64(),
+                            })
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    let sample = e_box[0u64].rig.evaluate_step_with_focus(
+                        dt_f64, target_override, e_box[0u64].focus_distance, focus_pt_override,
+                    )
+                    e_box[0u64].last_eye = [sample.eye.x, sample.eye.y, sample.eye.z]
+                    e_box[0u64].last_target = [sample.target.x, sample.target.y, sample.target.z]
+                    e_box[0u64].last_rotation = [sample.rotation.x, sample.rotation.y, sample.rotation.z, sample.rotation.w]
+                    e_box[0u64].last_focus_m = sample.optics.focus_distance_m
+                    e_box[0u64].last_focal_mm = sample.optics.effective_focal_mm
+                    e_box[0u64].last_fov_y_deg = sample.optics.effective_fov_y_deg
+                    e_box[0u64].last_trauma = sample.shake.trauma
+                    e_box[0u64].last_rail_s = sample.rail_normalized_s
+                    e_box[0u64].step_count += 1u64
+                    let who_opt: Option<world.ActorId> = match e_box[0u64].actor_id {
+                        .Some(w) => .Some(w)
+                        .None => {
+                            let found = poses.ref_of(e_box[0u64].entity_id)
+                            e_box[0u64].actor_id = found
+                            found
+                        }
+                    }
+                    if who_opt is .Some(who) {
+                        let _ = poses.place(
+                            who,
+                            [sample.eye.x.to_f32(), sample.eye.y.to_f32(), sample.eye.z.to_f32()],
+                            [sample.rotation.x.to_f32(), sample.rotation.y.to_f32(), sample.rotation.z.to_f32(), sample.rotation.w.to_f32()],
+                        )
+                    }
+                }
+            }
+        }
+        // Tick opt-in W15 subsystems (`gameplay_cameras`, `anim_mixer`, `take_recorder`) and
+        // Wave W16-3 Virtual Production (`vp`) ONLY when live; O(1) 0-alloc skip when `.None` or dormant!
+        if has_ext && (state.sim.view().has_w15_live_work() || state.sim.view().has_vp_live_work()) {
+            let sm_box = state.sim.edit()
+            sm_box[0u64].step_w15_tick_with_poses(ctx.tick, ctx.dt, poses)
+        }
+    }
+
+    fn shift_frame(
+        _p: CinemaSimPlugin,
+        mut state: SimState,
+        delta: [f32; 3],
+    ) fails { pe_plugin.PluginError } {
+        let has_ext = state.sim.view().has_w15_runtime() || state.sim.view().has_vp()
+        if !state.active && !has_ext { return }
+        let dvec = pe_math.Vec3.from_array(delta)
+        if state.sim.view().active || has_ext {
+            let sm_box = state.sim.edit()
+            sm_box[0u64].shift_origin(dvec)
+        }
+        if !state.rigs.view().is_empty() {
+            let d64 = dvec.as_dvec3()
+            let rigs_box = state.rigs.edit()
+            for i in 0u64..rigs_box[0u64].len() {
+                let e_box = rigs_box[0u64][i].edit()
+                e_box[0u64].rig.shift_frame(d64)
+                e_box[0u64].spec.shift_world_in_place(d64)
+                e_box[0u64].last_eye = [e_box[0u64].last_eye[0u64] + d64.x, e_box[0u64].last_eye[1u64] + d64.y, e_box[0u64].last_eye[2u64] + d64.z]
+                e_box[0u64].last_target = [e_box[0u64].last_target[0u64] + d64.x, e_box[0u64].last_target[1u64] + d64.y, e_box[0u64].last_target[2u64] + d64.z]
+            }
+        }
+    }
+
+    fn query(
+        _p: CinemaSimPlugin,
+        state: SimState,
+        method: str,
+        args_json: str,
+        _ctx: world.PluginTick,
+        _terrain: world.Terrain,
+        _other: O,
+        _physics: world.Physics,
+        _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        if method == "status" {
+            let sv = state.sim.view()
+            let o = JObj.new()
+            o.put("active", jbool(state.active))
+            o.put("tick", ju32(state.tick))
+            o.put("playing", jbool(sv.playing))
+            o.put("playheadFrame", jf64(sv.playhead_frame))
+            o.put("rigCount", ju64(state.rigs.view().len()))
+            o.put("firedEvents", ju64(sv.fired_events.len()))
+            return jencode_canonical(o.build())
+        }
+        if method == "cameraPose" {
+            let want_ent = jread_opt_str(args, "entity", "cinema.cameraPose") catch { _ => .None }
+            let rigs_v = state.rigs.view()
+            if want_ent is .Some(eid) {
+                for i in 0u64..rigs_v.len() {
+                    let rv = rigs_v[i].view()
+                    if rv.entity_id == eid {
+                        return jencode_canonical(cinema_rig_entry_to_json(rv))
+                    }
+                }
+            } else if !rigs_v.is_empty() {
+                let rv0 = rigs_v[0u64].view()
+                return jencode_canonical(cinema_rig_entry_to_json(rv0))
+            }
+            let sv = state.sim.view()
+            let lp = sv.last_pose
+            let o = JObj.new()
+            o.put("found", jbool(lp.ok))
+            o.put("eye", jvec3_f64([lp.eye.x, lp.eye.y, lp.eye.z]))
+            o.put("target", jvec3_f64([lp.target.x, lp.target.y, lp.target.z]))
+            o.put("rotation", jvec4_f64([0.0, 0.0, 0.0, 1.0]))
+            o.put("focusMeters", jf64(lp.focus))
+            o.put("focalMm", jf64(lp.focal))
+            o.put("fovYDeg", jf64(lp.fov))
+            o.put("trauma", jf64(0.0))
+            return jencode_canonical(o.build())
+        }
+        if method == "rigs" {
+            let rigs_v = state.rigs.view()
+            let arr = Vec.with_capacity<std.json.Value>(rigs_v.len())
+            for i in 0u64..rigs_v.len() {
+                let rv = rigs_v[i].view()
+                arr.push(cinema_rig_entry_to_json(rv))
+            }
+            let o = JObj.new()
+            o.put("count", ju64(rigs_v.len()))
+            o.put("rigs", jlist(move arr))
+            return jencode_canonical(o.build())
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "cinema", method: method.clone() }
+    }
+
+    fn command(
+        _p: CinemaSimPlugin,
+        mut state: SimState,
+        method: str,
+        args_json: str,
+        _ctx: world.PluginTick,
+        _terrain: world.Terrain,
+        _other: O,
+        mut _physics: world.Physics,
+        mut _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        if method == "addTrauma" {
+            let want_ent = jread_opt_str(args, "entity", "cinema.addTrauma") catch { _ => .None }
+            let amount = jread_f64(args, "amount", 0.5, "cinema.addTrauma") catch {
+                CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let updated: u64 = 0u64
+            let last_tr = 0.0
+            if !state.rigs.view().is_empty() {
+                let rigs_box = state.rigs.edit()
+                for i in 0u64..rigs_box[0u64].len() {
+                    let matched = match want_ent {
+                        .Some(eid) => {
+                            let rv = rigs_box[0u64][i].view()
+                            rv.entity_id == eid
+                        }
+                        .None => true
+                    }
+                    if matched {
+                        let e_box = rigs_box[0u64][i].edit()
+                        e_box[0u64].rig.shake.add_trauma(amount)
+                        e_box[0u64].last_trauma = e_box[0u64].rig.shake.trauma
+                        last_tr = e_box[0u64].last_trauma
+                        updated += 1u64
+                    }
+                }
+            }
+            let o = JObj.new()
+            o.put("updated", ju64(updated))
+            o.put("trauma", jf64(last_tr))
+            return jencode_canonical(o.build())
+        }
+        if method == "setFocusTarget" {
+            let want_ent = jread_opt_str(args, "entity", "cinema.setFocusTarget") catch { _ => .None }
+            let has_target = jhas(args, "target")
+            let target_opt = jread_opt_str(args, "target", "cinema.setFocusTarget") catch { _ => .None }
+            let has_dist = jhas(args, "distance")
+            let dist_opt = jread_opt_f64(args, "distance", "cinema.setFocusTarget") catch { _ => .None }
+            let updated: u64 = 0u64
+            if !state.rigs.view().is_empty() {
+                let rigs_box = state.rigs.edit()
+                for i in 0u64..rigs_box[0u64].len() {
+                    let matched = match want_ent {
+                        .Some(eid) => {
+                            let rv = rigs_box[0u64][i].view()
+                            rv.entity_id == eid
+                        }
+                        .None => true
+                    }
+                    if matched {
+                        let e_box = rigs_box[0u64][i].edit()
+                        if has_target { e_box[0u64].focus_target = match target_opt { .Some(t) => .Some(t.clone()), .None => .None } }
+                        if has_dist { e_box[0u64].focus_distance = dist_opt }
+                        updated += 1u64
+                    }
+                }
+            }
+            let o = JObj.new()
+            o.put("updated", ju64(updated))
+            return jencode_canonical(o.build())
+        }
+        if method == "seek" {
+            let frame = jread_f64(args, "frame", 0.0, "cinema.seek") catch {
+                CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let ok = false
+            if state.sim.view().active {
+                let sm_box = state.sim.edit()
+                let pose = sm_box[0u64].seek_frame(frame) catch {
+                    CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                ok = pose.ok
+            }
+            let o = JObj.new()
+            o.put("ok", jbool(ok))
+            o.put("frame", jf64(frame))
+            return jencode_canonical(o.build())
+        }
+        if method == "play" {
+            let playing = jread_bool(args, "playing", true, "cinema.play") catch { _ => true }
+            let looping_opt: Option<bool> = match jget(args, "looping") {
+                .Some(.Bool { value }) => .Some(value)
+                _ => .None
+            }
+            let sm_box = state.sim.edit()
+            sm_box[0u64].playing = playing
+            if looping_opt is .Some(lp) { sm_box[0u64].config.looping = lp }
+            let o = JObj.new()
+            o.put("playing", jbool(sm_box[0u64].playing))
+            o.put("looping", jbool(sm_box[0u64].config.looping))
+            return jencode_canonical(o.build())
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "cinema", method: method.clone() }
+    }
+}

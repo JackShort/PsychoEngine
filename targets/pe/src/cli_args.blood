@@ -1,0 +1,599 @@
+/// CLI flag parsing, MCP stdio helpers, version/api/grant helpers, and outcome emission.
+namespace pe
+
+/// Protocol handlers use the native compiler supplied by the CLI. Keeping the
+/// callback here also lets pure protocol tests run without compiler access.
+fn program_request(op: str) -> bool {
+    engine.is_compiled_run_op(op) || op == "script.run" || op == "scene.lint" || op == "sdk.invoke" || op.starts_with("network.")
+        || op == "build.verify" || op == "export.web" || op == "export.native" || op == "export.zip"
+}
+
+/// These commands use the native authoring host for workspace caches,
+/// staged edits and GPU evidence. A generic plugin call has no worker.
+fn authoring_workspace_op(svc: engine.EngineService, op: str) -> bool {
+    (op.starts_with("model.") || op.starts_with("fluid.") || network_game_op(op)) && svc.plugins.commands.contains(op)
+}
+
+fn handle_program_tools(
+    mut mcp: engine.McpServer, mut svc: engine.EngineService, bundle: StockPluginBundle, message: str,
+    program: |mut engine.EngineService, str, str| -> Result<str, engine.EngineFault>,
+) -> Option<str> needs { engine.Errands } {
+    mcp.handle_raw_hosted<StockPluginBundle>(mut svc, .Some(bundle), message,
+        |mut s: engine.EngineService, op: str, payload: str, active: Option<str>| -> Option<Result<str,engine.EngineFault>> {
+            if !program_request(op) && !authoring_workspace_op(s, op) && !browser_game_operation(s, op, payload) { return .None }
+            .Some(program(mut s, op, inject_session_into_json(payload, active)))
+        })
+}
+
+fn mcp_hosted_op(op: str) -> bool {
+    program_request(op) || op == "script.submit" || op == "fluid.build" || op == "fluid.inspect" || op == "fluid.bake" ||
+        op == "job.status" || op == "job.list" || op == "job.wait" || op == "job.cancel"
+}
+
+fn mcp_stdio_tool_reply(id_json: str, value_json: str, is_error: bool) -> str {
+    let jb = engine.JsonOut.with_capacity(value_json.len() + 192u64)
+    jb.push_raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    jb.push_raw(id_json)
+    jb.push_raw(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    jb.push_str(value_json)
+    jb.push_raw("}],\"isError\":")
+    jb.push_bool(is_error)
+    if !is_error {
+        jb.push_raw(",\"structuredContent\":")
+        jb.push_raw(value_json)
+    }
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+/// Handles a single MCP `tools/call` for `build.create` (direct `build_create` or generic `call`)
+/// synchronously when running standalone `pe mcp` without a background daemon worker.
+fn try_mcp_sync_build_create(
+    mcp: engine.McpServer,
+    mut svc: engine.EngineService,
+    trimmed: str,
+) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    if svc.jobs.has_worker || svc.folder is .None { return .None }
+    let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
+    if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
+    if (engine.j_opt_str(req, "method") ?? "") != "tools/call" { return .None }
+    let .Some(id_json) = engine.j_field_json(req, "id") else { return .None }
+    let .Some(params) = req.get_view("params") else { return .None }
+    let .Some(tname) = engine.j_opt_str(params, "name") else { return .None }
+    let args_str = match engine.j_field_json(params, "arguments") { .Some(s) => s, .None => "{}" }
+    let .Ok(args_val) = engine.parse_json_obj(args_str) else { return .None }
+
+    let eff_args = if tname == "build_create" {
+        if !mcp.is_direct_op(svc, "build.create") { return .None }
+        match mcp.direct_arguments(mut svc.plugins, "build.create", args_val, args_str) {
+            .Ok(v) => move v
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+        }
+    } else if tname == "call" {
+        if (engine.j_opt_str(args_val, "name") ?? "") != "build.create" { return .None }
+        match svc.plugins.prepare_mcp_call(args_val) {
+            .Ok((_, v)) => move v
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+        }
+    } else {
+        return .None
+    }
+
+    match execute_sync_build_create(mut svc, eff_args) {
+        .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
+        .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+    }
+}
+
+fn mcp_stdio_project_dir(
+    trimmed: str,
+    svc: engine.EngineService,
+    active_session: Option<str>,
+) -> Result<(Option<str>, bool), engine.EngineFault> needs { engine.Errands, std.sys.Fs } {
+    let effective_latest: Option<str> = match active_session { .Some(s) => .Some(s.clone()), .None => .None }
+    if engine.parse_json_obj(trimmed) is .Ok(req_v) {
+        let meth = engine.j_opt_str(req_v, "method") ?? ""
+        if meth == "tools/list" || meth == "resources/list" {
+            if req_v.get_view("params") is .Some(pv) {
+                if pv.get_view("_meta") is .Some(mv) {
+                    if engine.j_opt_str(mv, "engine/session") is .Some(esid) && !esid.is_empty() {
+                        effective_latest = .Some(esid)
+                    }
+                }
+            }
+        }
+    }
+    let wanted = wanted_by(trimmed, effective_latest)?
+    match wanted {
+        .Any | .Page { .. } => .Ok((.None, true))
+        .Folder { path } => {
+            if path.is_empty() { return .Ok((.None, true)) }
+            let full = match engine.Errands.whole_path(path) { .Ok(p) => p, .Err(_) => path }
+            let has_proj = engine.has_history(full) || (std.sys.Fs.exists("${full}/game.json") catch { std.sys.IoError { .. } => false })
+            if has_proj { .Ok((.Some(full), false)) } else { .Ok((.None, false)) }
+        }
+        .Session { id } => {
+            if id.is_empty() { return .Ok((.None, false)) }
+            match engine.read_session_note(svc.library.home, id) {
+                .Ok(.Some(note)) => {
+                    if note.actor == svc.actor {
+                        let has_proj = engine.has_history(note.project) || (std.sys.Fs.exists("${note.project}/game.json") catch { std.sys.IoError { .. } => false })
+                        if has_proj { return .Ok((.Some(note.project), false)) }
+                    }
+                    .Ok((.None, false))
+                }
+                _ => .Ok((.None, false))
+            }
+        }
+        .Latest { id } => {
+            if id.is_empty() { return .Ok((.None, true)) }
+            match engine.read_session_note(svc.library.home, id) {
+                .Ok(.Some(note)) => {
+                    if note.actor == svc.actor {
+                        let has_proj = engine.has_history(note.project) || (std.sys.Fs.exists("${note.project}/game.json") catch { std.sys.IoError { .. } => false })
+                        if has_proj { return .Ok((.Some(note.project), true)) }
+                    }
+                    .Ok((.None, true))
+                }
+                _ => .Ok((.None, true))
+            }
+        }
+    }
+}
+
+fn mcp_stdio_service_for(
+    base: engine.EngineService,
+    bundle: StockPluginBundle,
+    project_dir: str,
+) -> Result<engine.EngineService, engine.EngineFault> needs { std.sys.Random } {
+    let req_svc = engine.EngineService.with_actor_and_grants(
+        base.actor,
+        base.allowed_grants,
+        project_dir,
+        engine.Project.blank("pe-session", "PsychoEngine"),
+    )
+    req_svc.library.home = base.library.home.clone()
+    req_svc.scope = base.scope.clone()
+    req_svc.jobs.seed = match new_random_hex() { .Ok(s) => s, .Err(_) => "0000000000000000" }
+    let _ = register_stock_plugins(mut req_svc.plugins, bundle.filter)?
+    .Ok(move req_svc)
+}
+
+pub struct CliOutcome {
+    pub exit_code: u8
+    pub output_json: Option<str>
+    pub output_text: Option<str>
+    pub pretty: bool
+}
+
+fn parse_global_plugins_flag(args: [str]) -> Result<(Option<str>, Vec<str>), engine.EngineFault> {
+    let plugins_csv: Option<str> = .None
+    let rest = Vec.with_capacity<str>(args.len())
+    let i: u64 = 0u64
+    let is_build_custom = is_custom_build_invocation(args)
+    while i < args.len() {
+        let a = args[i]
+        if !is_build_custom && a.starts_with("--plugins=") {
+            let ab: [u8] = a
+            plugins_csv = .Some(std.text.from_utf8_lossy(ab[10u64..ab.len()]))
+            i += 1u64
+            continue
+        }
+        if !is_build_custom && a == "--plugins" && i + 1u64 < args.len() {
+            plugins_csv = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        rest.push(a.clone())
+        i += 1u64
+    }
+    .Ok((plugins_csv, move rest))
+}
+
+fn extract_flag_value(args: [str], flag: str) -> Option<str> {
+    let eq_prefix = "--${flag}="
+    let exact = "--${flag}"
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with(eq_prefix) {
+            let ab: [u8] = a
+            return .Some(std.text.from_utf8_lossy(ab[eq_prefix.len()..ab.len()]))
+        }
+        if a == exact && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+/// The project of `pe build --custom PROJECT`: the first word that is no flag and no flag's value.
+fn custom_build_folder(args: [str]) -> Option<str> {
+    let i = 1u64
+    while i < args.len() {
+        let word = args[i]
+        if !word.starts_with("-") { return .Some(word.clone()) }
+        let takes_value = word == "--target" || word == "--output" || word == "--project" || word == "--plugins" || word == "--add-plugin"
+        i += if takes_value { 2u64 } else { 1u64 }
+    }
+    .None
+}
+
+fn resolve_home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ENGINE_HOME") is .Some(h) {
+        if h.len() > 0u64 { return h }
+    }
+    if std.sys.Env.var("PWD") is .Some(cwd) {
+        if cwd.len() > 0u64 { return cwd }
+    }
+    "."
+}
+
+/// Where the engine keeps what belongs to the user and to no project, such as the library of assets.
+/// Empty if the system names no folder for that.
+fn user_state_folder(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    engine.user_state_folder(home)
+}
+
+/// Both transports expose the registered plugin catalog, declarations and help topics.
+fn cli_api_json(mut svc: engine.EngineService, reg_summary: PluginRegistrationSummary) -> str {
+    svc.plugins.prepare_catalog()
+    let bcmds = engine.all_core_commands()
+    let pnames = svc.plugins.commands_names()
+    let jb = engine.JsonOut.with_capacity(2048u64)
+    jb.push_raw("{\"schema\":")
+    jb.push_str(svc.plugins.catalog_digest())
+    jb.push_raw(",\"engine\":")
+    jb.push_str(engine.ENGINE_VERSION)
+    jb.push_raw(",\"commands\":")
+    jb.push_raw(engine.public_commands_json(svc.plugins))
+    jb.push_raw(",\"declarations\":")
+    jb.push_str(engine.command_declarations(svc.plugins))
+    jb.push_raw(",\"topics\":")
+    jb.push_str_list(engine.guide_sections(svc.plugins))
+    jb.push_raw(",\"builtinCount\":")
+    jb.push_u64(bcmds.len())
+    jb.push_raw(",\"pluginCount\":")
+    jb.push_u64(reg_summary.total_plugins)
+    jb.push_raw(",\"pluginCommandCount\":")
+    jb.push_u64(pnames.len())
+    jb.push_raw(",\"pluginSchemaCount\":")
+    jb.push_u64(reg_summary.total_schemas)
+    jb.push_raw(",\"playerCache\":")
+    jb.push_str(engine.WIRE_FORMAT)
+    jb.push_raw(",\"pluginCommands\":")
+    jb.push_str_list(pnames.view_of())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// A fixed input and destination shared by direct and resident invocations.
+fn cache_warm(argv: [str], home: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let warm = false
+    for i in 1u64..argv.len() {
+        let arg = argv[i]
+        if arg == "--pretty" || arg == "--json" { continue }
+        if warm || arg != "warm" { return .Err(engine.EngineFault.new("invalid_request", "use pe cache warm")) }
+        warm = true
+    }
+    if !warm { return .Err(engine.EngineFault.new("invalid_request", "use pe cache warm")) }
+    let state = user_state_folder(home)
+    engine.warm_web_player_transfer(home, state)
+}
+
+priv fn format_json_output(raw: str, pretty: bool) -> str {
+    if !pretty { return raw.clone() }
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw.clone() }
+}
+
+priv struct LeadingCliFlags {
+    socket: Option<str>
+    actor: Option<str>
+    session: Option<str>
+    grants: Option<str>
+    direct: bool
+    no_output_schema: bool
+    rest: Vec<str>
+}
+
+fn strip_leading_cli_flags(args: [str]) -> LeadingCliFlags {
+    let sock: Option<str> = .None
+    let actor: Option<str> = .None
+    let session: Option<str> = .None
+    let grants: Option<str> = .None
+    let direct = false
+    let no_output_schema = false
+    let rest = Vec.with_capacity<str>(args.len())
+    let i: u64 = 0u64
+    let saw_op = false
+    while i < args.len() {
+        let a = args[i]
+        if !saw_op {
+            if a == "--json" || a == "--pretty" || a == "--direct" || a == "--no-output-schema" {
+                if a == "--direct" { direct = true }
+                if a == "--no-output-schema" { no_output_schema = true }
+                i += 1u64
+                continue
+            }
+            if (sock is .None) && a.starts_with("--socket=") {
+                let ab: [u8] = a
+                sock = .Some(std.text.from_utf8_lossy(ab[9u64..ab.len()]))
+                i += 1u64
+                continue
+            }
+            if (sock is .None) && a == "--socket" && i + 1u64 < args.len() {
+                sock = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if (actor is .None) && a.starts_with("--actor=") {
+                let ab: [u8] = a
+                actor = .Some(std.text.from_utf8_lossy(ab[8u64..ab.len()]))
+                i += 1u64
+                continue
+            }
+            if (actor is .None) && a == "--actor" && i + 1u64 < args.len() {
+                actor = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if (session is .None) && a.starts_with("--session=") {
+                let ab: [u8] = a
+                session = .Some(std.text.from_utf8_lossy(ab[10u64..ab.len()]))
+                i += 1u64
+                continue
+            }
+            if (session is .None) && a == "--session" && i + 1u64 < args.len() {
+                session = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if (grants is .None) && a.starts_with("--grants=") {
+                let ab: [u8] = a
+                grants = .Some(std.text.from_utf8_lossy(ab[9u64..ab.len()]))
+                i += 1u64
+                continue
+            }
+            if (grants is .None) && a == "--grants" && i + 1u64 < args.len() {
+                grants = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            saw_op = true
+        }
+        rest.push(a.clone())
+        i += 1u64
+    }
+    LeadingCliFlags { socket: sock, actor, session, grants, direct, no_output_schema, rest: move rest }
+}
+
+fn inject_session_into_json(payload: str, session_opt: Option<str>) -> str {
+    let .Some(sid) = session_opt else { return payload.clone() }
+    let trimmed = payload.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") || trimmed.contains("\"session\"") {
+        return payload.clone()
+    }
+    let inner_b: [u8] = trimmed
+    let inner = std.text.from_utf8_lossy(inner_b[1u64..(inner_b.len() - 1u64)]).trim()
+    let jb = engine.JsonOut.with_capacity(trimmed.len() + sid.len() + 24u64)
+    jb.push_raw("{\"session\":")
+    jb.push_str(sid)
+    if inner.len() > 0u64 {
+        jb.push_byte(44u8)
+        jb.push_raw(inner)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+fn preserve_leading_session_in_argv(args: [str], lead_session: Option<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(args.len() + 2u64)
+    let already_has_session = false
+    for i in 0u64..args.len() {
+        let a = args[i]
+        if a == "--session" || a.starts_with("--session=") || (a.starts_with("{") && a.contains("\"session\"")) {
+            already_has_session = true
+        }
+        out.push(a.clone())
+    }
+    if !already_has_session && lead_session is .Some(sid) && !sid.is_empty() {
+        out.push("--session")
+        out.push(sid.clone())
+    }
+    out
+}
+
+fn build_direct_args_json_checked(op: str, args: [str]) -> Result<str, engine.EngineFault> {
+    match engine.parse_cli(args) {
+        .Ok(.Run(run)) => {
+            if op == "guide" && run.data_json == "{}" {
+                return .Ok("{\"topic\":\"start\"}")
+            }
+            .Ok(run.data_json)
+        }
+        .Ok(.Help) | .Ok(.Version) => .Ok("{}")
+        .Err(f) => .Err(f)
+    }
+}
+
+fn build_direct_args_json(op: str, args: [str]) -> str {
+    match build_direct_args_json_checked(op, args) {
+        .Ok(j) => j
+        .Err(_) => {
+            for i in 1u64..args.len() {
+                if args[i].starts_with("{") { return args[i].clone() }
+            }
+            "{}"
+        }
+    }
+}
+
+fn build_direct_args_json_io(host: engine.EnginePluginHost, op: str, args: [str]) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
+    match host.parse_cli_io(op, args) {
+        .Ok(.Run(run)) => {
+            if op == "guide" && run.data_json == "{}" {
+                return .Ok("{\"topic\":\"start\"}")
+            }
+            .Ok(run.data_json)
+        }
+        .Ok(.Help) | .Ok(.Version) => .Ok("{}")
+        .Err(f) => .Err(f)
+    }
+}
+
+fn emit_cli_outcome(outcome: CliOutcome) -> u8 needs { std.sys.Stdio } {
+    if outcome.output_text is .Some(txt) {
+        std.sys.Stdio.write_out(txt) catch { std.sys.IoError { .. } => return 1u8 }
+    } else if outcome.output_json is .Some(raw_j) {
+        let formatted = format_json_output(raw_j, outcome.pretty)
+        std.sys.Stdio.write_out("${formatted}\n") catch { std.sys.IoError { .. } => return 1u8 }
+    }
+    outcome.exit_code
+}
+
+/// Returns whether `raw_args` invokes a signal-polling subcommand whose reactor consumes
+/// `stop_sig_fd` (`host`, `__network`, `relay`, `mesh`, `proxy`, `__resident`).
+/// Other commands (such as `mcp`, which blocks on stdin, and short-lived CLI calls) must leave
+/// OS-default `SIGTERM`/`SIGINT` delivery intact so signals terminate them cleanly.
+fn cli_uses_stop_signal_fd(raw_args: [str]) -> bool {
+    let (_, after_plugins) = match parse_global_plugins_flag(raw_args) {
+        .Ok(x) => move x
+        .Err(_) => return false
+    }
+    let lead = strip_leading_cli_flags(after_plugins.view_of())
+    if lead.rest.len() == 0u64 { return false }
+    let op = lead.rest[0u64]
+    op == "host" || op == "__network" || op == "relay" || op == "mesh" || op == "proxy" || op == "__resident"
+}
+
+fn cli_handle_version(svc: engine.EngineService, reg_summary: PluginRegistrationSummary, pretty: bool) -> CliOutcome {
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"name\":\"PsychoEngine\",\"version\":")
+    jb.push_str(engine.ENGINE_VERSION)
+    jb.push_raw(",\"engine\":")
+    jb.push_str(engine.ENGINE_VERSION)
+    jb.push_raw(",\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"dispatcherProtocol\":")
+    jb.push_u64(DISPATCHER_PROTOCOL.to_u64())
+    jb.push_raw(",\"schema\":")
+    jb.push_str(svc.plugins.catalog_digest())
+    jb.push_raw(",\"compiledPlugins\":")
+    jb.push_u64(COMPILED_PLUGIN_COUNT)
+    jb.push_raw(",\"activePlugins\":")
+    jb.push_u64(reg_summary.total_plugins)
+    jb.push_raw(",\"pluginCommands\":")
+    jb.push_u64(reg_summary.total_commands)
+    jb.push_raw(",\"pluginSchemas\":")
+    jb.push_u64(reg_summary.total_schemas)
+    jb.push_raw(",\"builtinCommands\":")
+    jb.push_u64(engine.all_core_commands().len())
+    jb.push_raw(",\"language\":\"Venom\"}")
+    CliOutcome { exit_code: 0u8, output_json: .Some(jb.into_str()), output_text: .None, pretty }
+}
+
+fn parse_mcp_cli_domains(args: [str], lead_direct: bool) -> Vec<str> {
+    let domains = Vec.new<str>()
+    if lead_direct || has_flag(args, "--direct") || has_flag(args, "--all-tools") {
+        domains.push("*")
+    }
+    let ti: u64 = 1u64
+    while ti < args.len() {
+        let a = args[ti]
+        let csv_opt: Option<str> = if a.starts_with("--tools=") {
+            let ab: [u8] = a
+            ti += 1u64
+            .Some(std.text.from_utf8_lossy(ab[8u64..ab.len()]))
+        } else if a == "--tools" && ti + 1u64 < args.len() {
+            let v = args[ti + 1u64].clone()
+            ti += 2u64
+            .Some(v)
+        } else {
+            ti += 1u64
+            .None
+        }
+        if csv_opt is .Some(tcsv) {
+            let parts = tcsv.split(",")
+            for pi in 0u64..parts.len() {
+                let d = parts[pi].trim()
+                if d.len() > 0u64 { domains.push(d) }
+            }
+        }
+    }
+    move domains
+}
+
+fn parse_script_run_cli_args(args: [str], lead_session: Option<str>) -> ScriptRunArgs needs { std.sys.Env } {
+    let sargs = ScriptRunArgs.defaults()
+    if extract_flag_value(args, "input") is .Some(v) { sargs.input_json = v }
+    if extract_flag_value(args, "state") is .Some(v) { sargs.initial_state = v }
+    if extract_flag_value(args, "eval") is .Some(v) { sargs.eval_source = .Some(v) }
+    if extract_flag_value(args, "module-id") is .Some(v) { sargs.module_id = v }
+    if extract_flag_value(args, "state-schema") is .Some(v) { sargs.state_schema = v }
+    if extract_flag_value(args, "state-type") is .Some(v) { sargs.state_type = .Some(v) }
+    if extract_flag_value(args, "cache-dir") is .Some(v) { sargs.cache_dir = v }
+    if extract_flag_value(args, "venom-bin") is .Some(v) { sargs.compiler_bin = v }
+    if extract_flag_value(args, "std-store") is .Some(v) { sargs.std_store = v }
+    if extract_flag_value(args, "project") is .Some(v) { sargs.project_dir = .Some(v) }
+    sargs.session_id = match extract_flag_value(args, "session") {
+        .Some(s) => .Some(s)
+        .None => lead_session
+    }
+    sargs.verify_cache_hit = has_flag(args, "--verify-cache-hit")
+    sargs.sync_workspace = has_flag(args, "--sync")
+    sargs.continue_on_error = has_flag(args, "--continue-on-error")
+    if extract_flag_value(args, "max-steps") is .Some(ms) {
+        let parsed_opt: Option<u64> = try std.num.parse_u64(ms)
+        if parsed_opt is .Some(n) { sargs.max_steps = n }
+    }
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let tok = args[idx]
+        if tok.starts_with("--") {
+            if !tok.contains("=")
+                && tok != "--pretty"
+                && tok != "--json"
+                && tok != "--verify-cache-hit"
+                && tok != "--sync"
+                && tok != "--continue-on-error"
+            {
+                idx += 2u64
+            } else {
+                idx += 1u64
+            }
+            continue
+        }
+        sargs.script_path = .Some(tok.clone())
+        break
+    }
+    move sargs
+}
+
+fn cli_parse_grants(lead_grants: Option<str>, args: [str]) -> Result<pe_plugin.GrantSet, engine.EngineFault> {
+    let grants_csv_opt: Option<str> = match lead_grants {
+        .Some(g) => .Some(g.clone())
+        .None => extract_flag_value(args, "grants")
+    }
+    match grants_csv_opt {
+        .Some(gcsv) => {
+            let parts = gcsv.split(",")
+            let cleaned = Vec.new<str>()
+            for i in 0u64..parts.len() {
+                let t = parts[i].trim()
+                if t.len() > 0u64 { cleaned.push(t) }
+            }
+            engine.parse_grant_set(cleaned.view_of())
+        }
+        .None => .Ok(pe_plugin.GrantSet.all())
+    }
+}

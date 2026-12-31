@@ -1,0 +1,747 @@
+/// Authoring preview worker scene preparation, view resolution, and geometry page streaming.
+namespace pe_player_desktop
+
+fn pwe_prepare_scene(
+    root: str,
+    req: std.json.Value,
+    backend: NativeGpuBackend,
+    mut lead: PweFluidLead,
+    width: u32,
+    height: u32,
+    tick_override: Option<u32>,
+    cam_override: Option<std.json.Value>,
+    commands_opt: Option<std.json.Value>,
+    load_full_picture: bool,
+) -> Result<PwePreparedScene, str> needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let (read, raw_texts) = pwe_read_project_with_texts(root, pe_script.named_packages(.None))
+    if read.project.scene.entities.is_empty() && !read.issues.is_empty() {
+        return .Err("project '${root}' has no scene entities to render")
+    }
+    let stream_root = pwe_j_str(req, "streamRoot")
+    let proj_raw = read.project.clone_project()
+    let proj = move read.project
+    let pools = pwe_resolve_stage_pools(backend, proj, req)?
+    let resolved_materials: Option<world.MaterialLibrary> = .Some(move read.library)
+    let tick = tick_override ?? pwe_j_u32(req, "tick", 0u32)
+    let eff_cam: Option<std.json.Value> = match cam_override {
+        .Some(c) => .Some(c.clone())
+        .None => pwe_j_get(req, "camera")
+    }
+    let alpha = if eff_cam is .Some(c) { pe_math.f32_clamp(pwe_j_f32(c, "alpha", 1.0f32), 0.0f32, 1.0f32) } else { 1.0f32 }
+    let tick_time = pe_math.f32_max(tick.to_f32() - (1.0f32 - alpha), 0.0f32) / world.HZ.to_f32()
+    let seconds = if eff_cam is .Some(c) { pwe_j_f32(c, "seconds", tick_time) } else { tick_time }
+    let rec_seed_opt: Option<u32> = match pwe_j_get(req, "recording") {
+        .Some(rv) if rv.is_object() => .Some(pwe_j_u32(rv, "seed", proj.game.seed))
+        _ => .None
+    }
+    let seed = rec_seed_opt ?? pwe_j_u32(req, "seed", proj.game.seed)
+
+    let has_emitters = false
+    for ei in 0u64..proj.scene.entities.len() {
+        if proj.scene.entities[ei].has_emitter || (proj.scene.entities[ei].emitter is .Some(_)) {
+            has_emitters = true
+            break
+        }
+    }
+
+    let script_src = proj.scripts.get_cloned(proj.game.rules) ?? ""
+    let v1_seqs_opt = pwe_find_v1_sequences(raw_texts.game)
+    let has_v1_seqs = !(v1_seqs_opt is .None)
+
+    // The replay drives the dynamic arcade separately. Only share cooked
+    // files while proj_stage itself still comes from the project texts.
+    if has_v1_seqs { raw_texts.cook_key = "" }
+    if proj.game.play is .Some(play) && play.levels is .Some(_) { raw_texts.cook_key = "" }
+    let digest = ""
+    let script_debug = PwDebugDraw.empty()
+    let camera: Option<pe_render.OpeningCamera> = .None
+    let proj_stage = proj_raw.clone_project()
+    let sim_state_opt: Option<world.SimState> = .None
+    let fluids: Option<pe_fluids.FluidsState> = .None
+    let pieces = pe_render.PieceSamples {}
+    let ocean: Vec<pe_ocean.OceanState> = []
+    let weather: Vec<pe_atmosphere.AtmosphereState> = []
+    let debris = pe_destruction.DebrisFrame {}
+    lead.close()
+    match PweRun.open(proj, seed, req, commands_opt, if has_v1_seqs { 0u32 } else { tick }, root) {
+        .Ok(run) => {
+            defer { run.close() }
+            let trig_seq_id: Option<str> = .None
+            let trig_start_tick: u32 = 0u32
+            let saved_game_cam = run.state().play.camera
+            if run.state().tick < tick {
+                if has_v1_seqs {
+                    for st in 0u32..tick {
+                        let _ = run.step()?
+                        if st % TICKS_IN_A_STEP == 0u32 { note_work(.Replay) }
+                        let st_v = run.state()
+                        let is_playing = !(st_v.play.runtime.sequences.playing_id is .None)
+                        if !is_playing && st_v.play.camera.is_valid() {
+                            saved_game_cam = st_v.play.camera
+                        }
+                        if trig_seq_id is .None {
+                            if st_v.play.runtime.sequences.playing_id is .Some(pid) {
+                                trig_seq_id = .Some(pid.clone())
+                                trig_start_tick = st_v.play.runtime.sequences.began_tick
+                            }
+                        }
+                    }
+                } else {
+                    let _ = run.play(tick)?
+                }
+            }
+            note_work(.Load)
+            if run.state().tick != tick { return .Err("The run ended before the requested tick ${tick}") }
+            digest = run.digest()
+            let active_lvl_stage = desktop_active_level_id(proj_stage, .Some(run.state().play))
+            desktop_scope_project_for_level(mut proj_stage, .Some(run.state().play), raw_texts.game, active_lvl_stage, true)
+            let cl_stage = run.state().play.camera.interpolated(run.state().play.previous_camera, alpha)
+            if cl_stage.is_valid() { camera = .Some(pe_render.OpeningCamera { lens: cl_stage }) }
+            if !has_v1_seqs {
+                let st_v = run.state()
+                if st_v.play.runtime.sequences.is_active() {
+                    for ci in 0u64..st_v.play.runtime.sequences.active_shot_lights.len() {
+                        let cue = st_v.play.runtime.sequences.active_shot_lights[ci]
+                        if cue.lumens <= 0.0f32 { continue }
+                        let le = pwe_shot_light(proj_stage, cue.id, cue.position)
+                        le.light = .Some(world.LightSpec {
+                            color: cue.color.clone()
+                            lumens: cue.lumens
+                            radius: cue.radius
+                            ..world.LightSpec.default()
+                        })
+                        raw_texts.cook_key = ""
+                        proj_stage.scene.entities.push(move le)
+                    }
+                }
+            }
+            pwe_apply_run_state_to_project(mut proj, run, !has_v1_seqs, alpha)
+            if stream_root is .Some(_) {
+                desktop_scope_project_for_level(mut proj, .Some(run.state().play), raw_texts.game, active_lvl_stage, true)
+            }
+            {
+                let st_v = run.state()
+                if st_v.play.runtime.levels is .Some(lv) {
+                    if proj.game.play is .Some(pl) && pl.levels is .Some(plan) && !plan.streamed {
+                        pwe_apply_level_scene_overrides(mut proj, raw_texts.game, lv.active_level)
+                    }
+                }
+            }
+            let applied_v1_cutscene = false
+            if v1_seqs_opt is .Some(seqs_v) {
+                if trig_seq_id is .Some(sid) {
+                    let (blend_in, blend_out, skip_ctrl) = pwe_extract_script_seq_meta(script_src)
+                    let skipped = match pwe_commands_skip_at(commands_opt.clone(), skip_ctrl, tick) {
+                        .Some(sk_t) => sk_t >= trig_start_tick
+                        .None => false
+                    }
+                    let g_eye = if saved_game_cam.is_valid() { pe_math.Vec3.from_array(saved_game_cam.eye) } else { pe_math.Vec3.new(0.0f32, 5.0f32, 14.0f32) }
+                    let g_tgt = if saved_game_cam.is_valid() { pe_math.Vec3.from_array(saved_game_cam.target) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+                    let g_fov = if saved_game_cam.is_valid() { saved_game_cam.fov } else { 45.0f32 }
+                    let game_lens = if saved_game_cam.is_valid() { saved_game_cam }
+                        else { world.Lens.opening(g_eye.to_array(), g_tgt.to_array(), g_fov) }
+                    camera = .Some(pe_render.OpeningCamera { lens: game_lens })
+                    if !skipped {
+                        let shot = pwe_apply_v1_cutscene(
+                            mut proj, seqs_v, sid, trig_start_tick, tick, blend_in, blend_out,
+                            g_eye, g_tgt, g_fov, width, height,
+                        )
+                        if shot is .Some(view) {
+                            let _ = pwe_apply_v1_cutscene(
+                                mut proj_stage, seqs_v, sid, trig_start_tick, tick, blend_in, blend_out,
+                                g_eye, g_tgt, g_fov, width, height,
+                            )
+                            camera = .Some(view)
+                            applied_v1_cutscene = true
+                        }
+                    }
+                }
+            }
+            fluids = run.fluid_frame()
+            pieces = run.fractures(proj_stage, alpha)
+            if run.water_ref() is .Some(water) { ocean.push(water.to_owned()) }
+            if run.weather_ref() is .Some(air) { weather.push(air.to_owned()) }
+            debris = run.debris_frame()
+            if !applied_v1_cutscene {
+                sim_state_opt = .Some(run.state().to_owned())
+            }
+            {
+                let st_v = run.state()
+                let parsed_raw_debug = false
+                if st_v.play.runtime.debug_draw.raw_json is .Some(raw_dbg) {
+                    if (try std.json.Value.parse(raw_dbg)) is .Ok(dbg_v) {
+                        script_debug = parse_debug_draw_json(dbg_v)
+                        parsed_raw_debug = true
+                    }
+                }
+                if !parsed_raw_debug {
+                    for di in 0u64..st_v.play.runtime.debug_draw.prims.len() {
+                        match st_v.play.runtime.debug_draw.prims[di] {
+                            .Line { a, b, rgb } => {
+                                let col = [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 255u8]
+                                script_debug.lines.push(PwDebugLine {
+                                    from: pe_math.Vec3.from_array(a), to: pe_math.Vec3.from_array(b),
+                                    color: col, width: 3.0f32, xray: true,
+                                })
+                            }
+                            .Sphere { center, radius, rgb } => {
+                                let col = [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 255u8]
+                                script_debug.spheres.push(PwDebugSphere {
+                                    center: pe_math.Vec3.from_array(center), radius,
+                                    color: col, width: 3.0f32, xray: true,
+                                })
+                            }
+                            .Box { min, max, rgb } => {
+                                let col = [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 255u8]
+                                let ctr = pe_math.Vec3.new((min[0u64] + max[0u64]) * 0.5f32, (min[1u64] + max[1u64]) * 0.5f32, (min[2u64] + max[2u64]) * 0.5f32)
+                                let sz = pe_math.Vec3.new(pe_math.f32_max(max[0u64] - min[0u64], 0.01f32), pe_math.f32_max(max[1u64] - min[1u64], 0.01f32), pe_math.f32_max(max[2u64] - min[2u64], 0.01f32))
+                                script_debug.boxes.push(PwDebugBox {
+                                    center: ctr, size: sz, rotation: pe_math.Quat.identity(),
+                                    color: col, width: 3.0f32, xray: true,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            if fluids is .Some(flow) && flow.has_detail_active {
+                lead.keep(mut run, pwe_j_u32(req, "tick", tick), pwe_j_str(req, "cancelFile"))
+            }
+        }
+        .Err(why) => return .Err("Could not start preview: ${why}")
+    }
+
+    let film: Option<pe_render.FilmCamera> = .None
+    if pwe_is_film(req) {
+        if eff_cam is .Some(c) { film = pe_render.FilmCamera.read(c, true)? }
+        else { film = .Some(pe_render.FilmCamera {}) }
+    }
+    let base_camera = camera
+    camera = pwe_camera_override(proj, eff_cam, camera)?
+    let _ = pwe_apply_environment(mut proj, eff_cam)
+    if pwe_apply_environment(mut proj_stage, eff_cam) { raw_texts.cook_key = "" }
+
+    // A traced sample owns this copy of the game. Apply the layer to both
+    // pose tables before the vertices and lamps are gathered, never to the run.
+    if load_full_picture && film is .Some(_) && eff_cam is .Some(data) {
+        let layer = pe_render.SceneDirectives.read(data, true)?
+        if layer.actors is .Some(changes) {
+            let .Some(state) = sim_state_opt.take() else { return .Err("missing state for a film layer") }
+            state.play.direct_film(changes, alpha)?
+            sim_state_opt = .Some(move state)
+        }
+    }
+    let want_full = load_full_picture || pwe_has_baked_light_asset(proj_raw)
+    let picture: pe_render.Picture = if want_full {
+        let (pic, _old_lim, _lacks) = opening_picture(root, proj, backend, pools.tier, width, height, camera, resolved_materials,
+            match sim_state_opt { .Some(st) => .Some(st.play), .None => .None }, alpha, seconds, pieces)
+        move pic
+    } else {
+        let ov = pe_render.OpeningView.of(proj, width, height, camera)
+        pe_render.Picture {
+            lens: ov.lens
+            sky: pe_render.SkyLight {
+                sun: pe_math.Vec4.zero(), direct: pe_math.Vec4.zero(), solar: pe_math.Vec4.zero(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+                ambient_gain: 1.0f32, ambient: pe_math.Vec3.zero(), diffuse: [pe_math.Vec4.zero(); 9], table: [], table_size: [0u32, 0u32]
+            }
+            now: ov.now
+            scenery: art.Geometry.new()
+            terrain: proj.game.terrain_or_default()
+            models: pe_render.Models.none()
+            lamps: []
+            volumes: []
+            air: pe_render.PictureAir.of(proj.game.environment)
+            absent: pe_render.FWD_ABSENT_ALL
+            painted: false
+            tiles: .None
+        }
+    }
+    picture.tier = pools.tier
+    picture.lens.seconds = seconds
+    if load_full_picture && film is .Some(f) { f.apply(mut picture.lens)? }
+    if stream_root is .Some(_) && sim_state_opt is .Some(st) {
+        picture.terrain = st.play.terrain.clone_terrain()
+    }
+    let air = if want_full { pe_render.FirstAir.of(proj, backend.largest_binding(), pools.tier.is_compact()) } else { pe_render.FirstAir.none() }
+    let env = proj.game.environment
+    let pw_cam = PwCamera.from_lens(
+        picture.lens,
+        pe_math.Vec3.from_array(env.sun),
+        env.sun_strength,
+        picture.now.exposure,
+        picture.now.fog,
+    )
+    let .Some(library) = move resolved_materials else { return .Err("missing project materials") }
+    .Ok(PwePreparedScene {
+        alpha
+        base_camera
+        camera
+        film
+        film_data: move eff_cam
+        pieces: move pieces
+        film_rays: pwe_j_u32(req, "rays", 16u32)
+        film_shadows: pwe_j_u32(req, "shadows", 2048u32)
+        scenery_root: pwe_j_str(req, "sceneryRoot")
+        stream_root: move stream_root
+        picture: move picture
+        limits: pools.limits
+        geometry_budget: pools.geometry_budget
+        air: move air
+        pw_cam: move pw_cam
+        digest
+        tick
+        has_emitters
+        project_root: root.clone()
+        script_debug: move script_debug
+        proj_raw: move proj_raw
+        proj_eff: move proj
+        proj_stage: move proj_stage
+        sim_state_opt: move sim_state_opt
+        fluids: move fluids
+        ocean: move ocean
+        weather: move weather
+        debris: move debris
+        library: move library
+        raw_texts: move raw_texts
+    })
+}
+
+/// Whether a capture view is completely static across settle and warmup iterations
+/// (no particles, gas, living/cloth actors, render targets, split views, or post-grade overrides),
+/// allowing frames 2..N of the same view to reuse the sampled picture & lamp state directly.
+fn pwe_static_still_ok(rs: pe_stage.RunningScene, a: world.Arcade) -> bool {
+    rs.painter.particles.is_empty()
+        && rs.painter.gas.is_empty()
+        && rs.picture.targets.is_empty()
+        && rs.directives.actors is .None
+        && a.runtime.view_count() == 0u32
+        && a.camera.grade is .None
+        && a.camera.optics is .None
+        && a.runtime.post_grade is .None
+        && (rs.painter.scene.is_empty() || rs.painter.scene[0u64].living.is_empty())
+}
+
+fn pwe_sent_and_heard(ctx: u64, mut k: pe_render.Keeper, mut rs: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let report = send_and_wait(ctx, mut k)?
+    for (request, size) in rs.awaits() {
+        let bytes = Vec.filled<u8>(size, 0u8)
+        let got = -3i64
+        while got == -3i64 {
+            got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request, mut bytes.items.slice_mut(0u64, size))
+            if got == -3i64 { let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32) }
+        }
+        if got == size.to_i64() { rs.hear(request, bytes) } else { rs.hear(request, []) }
+    }
+    .Ok(report)
+}
+
+/// Sends the picture and drains any already-completed async feedback readbacks without
+/// stalling the GPU pipeline, matching desktop `GamePicture.pass_answers` and Rust `Renderer::pump`.
+fn pwe_sent_and_poll(ctx: u64, mut k: pe_render.Keeper, mut rs: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let report = send_and_wait(ctx, mut k)?
+    for (request, size) in rs.awaits() {
+        let bytes = Vec.filled<u8>(size, 0u8)
+        let got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 { continue }
+        if got == size.to_i64() { rs.hear(request, bytes) } else { rs.hear(request, []) }
+    }
+    .Ok(report)
+}
+
+/// Composites 1..N equal-sized RGBA8 view tiles into a tight `ceil(sqrt(N))`-column grid
+/// with no footer (`origin/main:crates/desktop/src/preview_worker/image_io.rs::compose_grid`).
+fn pwe_compose_grid_rgba8(tiles: [Vec<u8>], tw: u32, th: u32) -> Result<(u32, u32, Vec<u8>), str> {
+    let n = tiles.len()
+    if n == 0u64 { return .Err("No tiles to compose") }
+    if n == 1u64 {
+        let expected = tw.to_u64() * th.to_u64() * 4u64
+        if tiles[0u64].len() != expected {
+            return .Err("Invalid tile RGBA length ${tiles[0u64].len()} for ${tw}x${th}")
+        }
+        return .Ok((tw, th, tiles[0u64].clone()))
+    }
+    let cols = 1u64
+    while cols * cols < n { cols += 1u64 }
+    let rows = (n + cols - 1u64) / cols
+    let out_w = (cols * tw.to_u64()).to_u32()
+    let out_h = (rows * th.to_u64()).to_u32()
+    let total_px = out_w.to_u64() * out_h.to_u64()
+    let out = Vec.filled<u8>(total_px * 4u64, 0u8)
+    for p in 0u64..total_px {
+        out[p * 4u64 + 3u64] = 255u8
+    }
+    let row_bytes = tw.to_u64() * 4u64
+    for i in 0u64..n {
+        let tile = tiles[i].view_of()
+        if tile.len() != th.to_u64() * row_bytes {
+            return .Err("Invalid tile ${i} RGBA length ${tile.len()} for ${tw}x${th}")
+        }
+        let ox = (i % cols) * tw.to_u64()
+        let oy = (i / cols) * th.to_u64()
+        for y in 0u64..th.to_u64() {
+            let src = y * row_bytes
+            let dst = ((oy + y) * out_w.to_u64() + ox) * 4u64
+            for b in 0u64..row_bytes {
+                out[dst + b] = tile[src + b]
+            }
+        }
+    }
+    .Ok((out_w, out_h, move out))
+}
+
+/// Keep an explicit clip distance distinct from the default one. A streamed
+/// world can use the horizon range for real geometry when no limit was asked.
+fn PwePreparedScene.far_meters(prep: PwePreparedScene) -> Option<f32> {
+    if prep.picture.lens.far != pe_render.FAR_METERS { return .Some(prep.picture.lens.far) }
+    for e in prep.proj_eff.scene.entities {
+        if e.camera is .Some(camera) { return camera.far_meters }
+    }
+    .None
+}
+
+/// Resolves one view specification (`{eye, target, fov, roll, ...}`, `"$game"`, `null`, or camera
+/// entity id) into a validated `PweViewLens`, matching `origin/main` `resolve_lens`.
+fn pwe_resolve_view_spec(prep: PwePreparedScene, spec: std.json.Value) -> Result<PweViewLens, str> {
+    let default_lens = PweViewLens {
+        eye: prep.picture.lens.eye.to_array()
+        target: prep.picture.lens.target.to_array()
+        fov: prep.picture.lens.fov
+        reference_aspect: prep.picture.lens.reference_aspect
+        roll_radians: prep.picture.lens.roll
+        near: .Some(prep.picture.lens.near)
+        far: prep.far_meters()
+    }
+    match spec {
+        .Null => .Ok(default_lens)
+        .Str { value } => {
+            if value == "$$game" {
+                return .Ok(default_lens)
+            }
+            let avail = Vec.new<str>()
+            for ei in 0u64..prep.proj_stage.scene.entities.len() {
+                if prep.proj_stage.scene.entities[ei].camera is .Some(cm) {
+                    avail.push(prep.proj_stage.scene.entities[ei].id.clone())
+                    if prep.proj_stage.scene.entities[ei].id == value {
+                        return .Ok(PweViewLens {
+                            eye: prep.proj_stage.position(prep.proj_stage.scene.entities[ei])
+                            target: cm.target
+                            fov: cm.fov
+                            reference_aspect: cm.reference_aspect
+                            roll_radians: 0.0f32
+                            near: cm.near_meters
+                            far: cm.far_meters
+                        })
+                    }
+                }
+            }
+            .Err("Unknown camera ${value}. Available cameras: ${std.text.join(avail, ", ")}")
+        }
+        .Object { .. } => {
+            let eye_v = match pwe_j_vec3_opt(spec, "eye") {
+                .Some(v) => v
+                .None => return .Err("Use distinct eye and target vectors with three numbers and a field of view in degrees")
+            }
+            let tgt_v = match pwe_j_vec3_opt(spec, "target") {
+                .Some(v) => v
+                .None => return .Err("Use distinct eye and target vectors with three numbers and a field of view in degrees")
+            }
+            let fov = pwe_j_f32(spec, "fov", 48.0f32)
+            let roll = pwe_j_f32(spec, "roll", 0.0f32)
+            let dist = eye_v.distance(tgt_v)
+            if !std.f32.is_finite(dist) || dist < 0.001f32
+                || !std.f32.is_finite(fov) || fov < 1.0f32 || fov >= 179.0f32
+                || !std.f32.is_finite(roll) {
+                return .Err("Use distinct eye and target vectors with three numbers and a field of view in degrees")
+            }
+            let near_opt: Option<f32> = match pwe_j_get(spec, "nearMeters") {
+                .Some(v) => match v.as_f64() { .Some(n) if n > 0.0 => .Some(n.to_f32()), _ => .None }
+                .None => match pwe_j_get(spec, "near") {
+                    .Some(v) => match v.as_f64() { .Some(n) if n > 0.0 => .Some(n.to_f32()), _ => .None }
+                    .None => .None
+                }
+            }
+            let far_opt: Option<f32> = match pwe_j_get(spec, "farMeters") {
+                .Some(v) => match v.as_f64() { .Some(n) if n > 0.0 => .Some(n.to_f32()), _ => .None }
+                .None => match pwe_j_get(spec, "far") {
+                    .Some(v) => match v.as_f64() { .Some(n) if n > 0.0 => .Some(n.to_f32()), _ => .None }
+                    .None => .None
+                }
+            }
+            .Ok(PweViewLens {
+                eye: eye_v.to_array()
+                target: tgt_v.to_array()
+                fov
+                roll_radians: roll
+                reference_aspect: pwe_reference_aspect(spec)?
+                near: near_opt
+                far: far_opt
+            })
+        }
+        _ => .Err("Use distinct eye and target vectors with three numbers and a field of view in degrees")
+    }
+}
+
+fn pwe_resolve_capture_views(req: std.json.Value, prep: PwePreparedScene) -> Result<Vec<PweViewLens>, str> {
+    let out = Vec.new<PweViewLens>()
+    if pwe_j_get(req, "views") is .Some(.List { items }) && items.len() > 0u64 {
+        for i in 0u64..items.len() {
+            out.push(pwe_resolve_view_spec(prep, items[i])?)
+        }
+        return .Ok(move out)
+    }
+    out.push(PweViewLens {
+        eye: prep.picture.lens.eye.to_array()
+        target: prep.picture.lens.target.to_array()
+        fov: prep.picture.lens.fov
+        reference_aspect: prep.picture.lens.reference_aspect
+        roll_radians: prep.picture.lens.roll
+        near: .Some(prep.picture.lens.near)
+        far: prep.far_meters()
+    })
+    .Ok(move out)
+}
+
+priv fn pwe_has_model_pages(rs: pe_stage.RunningScene) -> bool {
+    !rs.painter.scene.is_empty() && !rs.painter.scene[0u64].pages.is_empty()
+}
+
+fn pwe_has_cuts(rs: pe_stage.RunningScene) -> bool {
+    !rs.painter.scene.is_empty() && !rs.painter.scene[0u64].cuts.is_empty()
+}
+
+fn pwe_cut_afresh(mut rs: pe_stage.RunningScene) {
+    if pwe_has_cuts(rs) {
+        rs.painter.scene[0u64].cuts[0u64].cut.afresh()
+    }
+}
+
+fn pwe_cut_error_scale(rs: pe_stage.RunningScene) -> f32 {
+    if pwe_has_cuts(rs) {
+        rs.painter.scene[0u64].cuts[0u64].cut.scale()
+    } else {
+        1.0f32
+    }
+}
+
+priv fn pwe_pages_waiting(rs: pe_stage.RunningScene) -> u64 {
+    if pwe_has_model_pages(rs) {
+        rs.painter.scene[0u64].pages[0u64].pages.waiting()
+    } else {
+        0u64
+    }
+}
+
+priv fn pwe_take_released(mut rs: pe_stage.RunningScene) -> Vec<u32> {
+    if pwe_has_model_pages(rs) {
+        rs.painter.scene[0u64].pages[0u64].pages.take_released()
+    } else {
+        Vec.new<u32>()
+    }
+}
+
+fn pwe_resident_page_count(rs: pe_stage.RunningScene) -> (u64, u64) {
+    if !pwe_has_model_pages(rs) { return (0u64, 0u64) }
+    let sp: view pe_render.ScenePages = rs.painter.scene[0u64].pages[0u64]
+    let total = sp.catalogue.scene.pages.len()
+    let resident = 0u64
+    for i in 0u64..total {
+        if sp.pages.has(sp.catalogue.scene.pages[i].id) {
+            resident += 1u64
+        }
+    }
+    (resident, total)
+}
+
+priv fn pwe_resident_flags(rs: pe_stage.RunningScene) -> Vec<bool> {
+    if !pwe_has_model_pages(rs) { return Vec.new<bool>() }
+    let sp: view pe_render.ScenePages = rs.painter.scene[0u64].pages[0u64]
+    let max_id = 0u64
+    for i in 0u64..sp.catalogue.scene.pages.len() {
+        let id = sp.catalogue.scene.pages[i].id.to_u64()
+        if id > max_id { max_id = id }
+    }
+    let out = Vec.filled<bool>(max_id + 1u64, false)
+    for i in 0u64..sp.catalogue.scene.pages.len() {
+        let id = sp.catalogue.scene.pages[i].id
+        if sp.pages.has(id) {
+            out[id.to_u64()] = true
+        }
+    }
+    out
+}
+
+fn pwe_missing_wanted_count(mut rs: pe_stage.RunningScene) -> u64 {
+    if !pwe_has_model_pages(rs) { return 0u64 }
+    let own = rs.painter.scene[0u64].pages.pop() catch { _ => return 0u64 }
+    let sp = move own
+    defer { rs.painter.scene[0u64].pages.push(move sp) }
+    let wanted = Vec.new<u32>()
+    if !rs.painter.scene[0u64].cuts.is_empty() {
+        sp.pages.wanted_with(rs.painter.scene[0u64].cuts[0u64].cut, mut wanted)
+    } else {
+        sp.pages.wanted(.None, mut wanted)
+    }
+    let missing = 0u64
+    for i in 0u64..wanted.len() {
+        if !sp.pages.has(wanted[i]) {
+            missing += 1u64
+        }
+    }
+    missing
+}
+
+/// Pre-uploads mesh pages up to pool capacity (plus all non-pooled whole pages) and finishes
+/// fine detail textures & sky refinement before drawing views, matching `origin/main`
+/// `upload_mesh_pages` + `upload_fine_materials`.
+fn pwe_upload_mesh_pages(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    mut rs: pe_stage.RunningScene,
+    mut pack_files: art.PackFiles,
+    mut pages_reader: art.PageReader,
+    mut maps_reader: art.PackReader,
+    prefix: str,
+) -> Result<(), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if pwe_has_model_pages(rs) {
+        // 1. Identify non-pooled `whole` pages (`id < 32`, `light.page`, non-cell `detail.page`).
+        let whole_ids = Vec.new<u32>()
+        let page_count = 0u64
+        {
+            let sp: view pe_render.ScenePages = rs.painter.scene[0u64].pages[0u64]
+            page_count = sp.catalogue.scene.pages.len()
+            for mi in 0u64..sp.catalogue.models.len() {
+                let m: view art.Model = sp.catalogue.models[mi]
+                if m.page is .None {
+                    if m.detail is .Some(d) {
+                        whole_ids.push(d.page)
+                    }
+                }
+            }
+            if sp.catalogue.light is .Some(l) {
+                whole_ids.push(l.page)
+            }
+            for pi in 0u64..page_count {
+                let id = sp.catalogue.scene.pages[pi].id
+                if id > 0u32 && id < art.CLUSTER_FIRST_PAGE {
+                    whole_ids.push(id)
+                }
+            }
+        }
+        let is_whole = |pid: u32| -> bool {
+            for wi in 0u64..whole_ids.len() {
+                if whole_ids[wi] == pid { return true }
+            }
+            false
+        }
+
+        // 2. Upload in batches of 32 pages until pool fills (continuing only for `whole` pages).
+        let full = false
+        let cursor = 0u64
+        let batch_size = 32u64
+        while cursor < page_count {
+            let end_i = std.num.min(cursor + batch_size, page_count)
+            let asked = Vec.new<(u32, bool)>()
+            {
+                let own = rs.painter.scene[0u64].pages.pop() catch { _ => break }
+                let sp = move own
+                defer { rs.painter.scene[0u64].pages.push(move sp) }
+                let has_cuts = !rs.painter.scene[0u64].cuts.is_empty()
+                for pi in cursor..end_i {
+                    let pg = sp.catalogue.scene.pages[pi]
+                    let id = pg.id
+                    if id == 0u32 || sp.pages.has(id) { continue }
+                    let w_flag = is_whole(id)
+                    if full && !w_flag { continue }
+                    let wish = if has_cuts {
+                        sp.pages.wish_with(sp.catalogue, rs.painter.scene[0u64].cuts[0u64].cut, id)
+                    } else {
+                        sp.pages.wish(sp.catalogue, .None, id)
+                    }
+                    let _ = pack_files.ask_page(pg, prefix, move wish)
+                    asked.push((id, w_flag))
+                }
+            }
+            cursor = end_i
+            if asked.is_empty() { continue }
+            let _ = pwe_take_released(mut rs)
+            while pages_reader.step() {}
+            rs.stream(mut k, mut pack_files)?
+            while pwe_pages_waiting(rs) > 0u64 {
+                rs.stream(mut k, mut pack_files)?
+            }
+            let released = pwe_take_released(mut rs)
+            if !released.is_empty() { full = true }
+            if !full {
+                let sp: view pe_render.ScenePages = rs.painter.scene[0u64].pages[0u64]
+                for ai in 0u64..asked.len() {
+                    let (pid, w_flag) = asked[ai]
+                    if !w_flag && !sp.pages.has(pid) {
+                        full = true
+                        break
+                    }
+                }
+            }
+            let _ = send_and_wait(ctx, mut k)?
+        }
+    }
+
+    // 3. Finish fine material textures and sky refinement before the first view draws.
+    for _ in 0u32..256u32 {
+        rs.stream(mut k, mut pack_files)?
+        let stepped = false
+        while maps_reader.step() { stepped = true }
+        if !stepped && !rs.is_loading(pack_files) { break }
+    }
+    let _ = send_and_wait(ctx, mut k)?
+    .Ok(())
+}
+
+/// Loads missing pages requested by the last GPU cut feedback up to pool room.
+/// Returns how many new pages were admitted (`origin/main` `serve_pages`).
+fn pwe_serve_pages(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    mut rs: pe_stage.RunningScene,
+    mut pack_files: art.PackFiles,
+    mut pages_reader: art.PageReader,
+) -> Result<u64, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let served = 0u64
+    for _wave in 0u32..128u32 {
+        let was_res = pwe_resident_flags(rs)
+        let _ = pwe_take_released(mut rs)
+        rs.stream(mut k, mut pack_files)?
+        while pwe_pages_waiting(rs) > 0u64 {
+            rs.stream(mut k, mut pack_files)?
+        }
+        let stepped = false
+        while pages_reader.step() { stepped = true }
+        if stepped || pack_files.pages_waiting() > 0u64 || pwe_pages_waiting(rs) > 0u64 {
+            rs.stream(mut k, mut pack_files)?
+            while pwe_pages_waiting(rs) > 0u64 {
+                rs.stream(mut k, mut pack_files)?
+            }
+        }
+        let now_res = pwe_resident_flags(rs)
+        let admitted = 0u64
+        for i in 0u64..now_res.len() {
+            let before = i < was_res.len() && was_res[i]
+            if !before && now_res[i] { admitted += 1u64 }
+        }
+        let released = pwe_take_released(mut rs)
+        let refused = false
+        for ri in 0u64..released.len() {
+            let pid = released[ri].to_u64()
+            let before = pid < was_res.len() && was_res[pid]
+            if !before { refused = true }
+        }
+        if admitted > 0u64 {
+            served += admitted
+            let _ = send_and_wait(ctx, mut k)?
+        }
+        if admitted == 0u64 || refused {
+            break
+        }
+    }
+    .Ok(served)
+}
+

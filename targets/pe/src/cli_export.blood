@@ -1,0 +1,388 @@
+/// CLI JSON helpers, web/native export handlers, zip packaging, and custom build dispatch.
+namespace pe
+
+fn cli_empty_obj() -> std.json.Value { std.json.object().finish() }
+fn cli_text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+fn cli_list_value(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    std.json.Value.List { items: move out }
+}
+
+fn cli_set_member(mut obj: std.json.Value, key: str, move val: std.json.Value) {
+    let all = std.mem.replace(mut obj, std.json.Value.Null)
+    match move all {
+        .Object { keys, values } => {
+            let at = keys.len()
+            for i in 0u64..keys.len() {
+                if keys[i] == key { at = i }
+            }
+            if at < keys.len() {
+                values[at] = move val
+            } else {
+                keys.push(key.clone())
+                values.push(move val)
+            }
+            obj = std.json.Value.Object { keys: move keys, values: move values }
+        }
+        other => { obj = move other }
+    }
+}
+
+fn cli_remove_member(mut obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let all = std.mem.replace(mut obj, std.json.Value.Null)
+    match move all {
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_vals = std.buf.new<std.json.Value>()
+            let removed: Option<std.json.Value> = .None
+            for i in 0u64..keys.len() {
+                if keys[i] == key && removed is .None {
+                    removed = .Some(values[i].clone())
+                } else {
+                    out_keys.push(keys[i].clone())
+                    out_vals.push(values[i].clone())
+                }
+            }
+            obj = std.json.Value.Object { keys: move out_keys, values: move out_vals }
+            removed
+        }
+        other => {
+            obj = move other
+            .None
+        }
+    }
+}
+
+fn is_rpc_export_args(lead_session: Option<str>, args: [str]) -> bool {
+    if lead_session is .Some(_) { return true }
+    for i in 1u64..args.len() {
+        let a = args[i]
+        if a == "-" || a.starts_with("{")
+            || a == "--args" || a.starts_with("--args=")
+            || a == "--session" || a.starts_with("--session=")
+            || a == "--build" || a.starts_with("--build=")
+            || a == "--requestKey" || a.starts_with("--requestKey=")
+            || a == "--request-key" || a.starts_with("--request-key=")
+        {
+            return true
+        }
+    }
+    false
+}
+
+@cold
+fn execute_host_export_web(
+    mut svc: engine.EngineService,
+    home: str,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let args = engine.parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let project_root = match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+    if project_root.is_empty() {
+        return .Err(engine.EngineFault.new("no_folder", "This service has no project folder attached."))
+    }
+    let has_key = args.get_view("requestKey") is .Some(_) || args.get_view("key") is .Some(_)
+    let key = if has_key { engine.extract_request_key(args)? } else { "" }
+    let rhash = if has_key { engine.request_hash(args_json) } else { "" }
+    if has_key {
+        if svc.store.check_receipt(svc.actor, "export.web", key, rhash)? is .Some(prev) {
+            return .Ok(prev)
+        }
+    }
+
+    let head_rev = svc.store.branch_head(sess.branch)?
+    let selected_rev = match engine.j_opt_str(args, "revision") { .Some(r) => r, .None => head_rev }
+    let p = svc.store.read_revision(selected_rev)?
+    let reading = pe_project.game_project(p.files)
+    if reading.project.budgets().target == .Native {
+        return .Err(engine.EngineFault.new("invalid_request", "project targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\""))
+    }
+
+    let out = if engine.j_opt_str(args, "build") is .Some(build_id) && !build_id.is_empty() {
+        if !engine.is_valid_build_id(build_id) {
+            return .Err(engine.EngineFault.new("invalid_request", "invalid build id '${build_id}'"))
+        }
+        let src_dir = engine.build_place(project_root, build_id)
+        let _ = engine.verify_web_export_dir(src_dir, .None, true, .None)?
+        let layers = engine.sealed_layers_warning(src_dir)?
+        let rel_out = engine.sanitize_rel_path(engine.j_opt_str(args, "path") ?? engine.j_opt_str(args, "output") ?? "dist/web")?
+        if !rel_out.starts_with("dist/") && rel_out != "dist" {
+            return .Err(engine.EngineFault.new("invalid_request", "export.web output path '${rel_out}' must stay inside dist/"))
+        }
+        let dest = engine.resolve_project_path(project_root, rel_out)?
+        let opts = engine.ExportOptions.from_args(args)?
+        let debug_draw = engine.debug_draw_requested(args)?
+        let (proof, comp_only) = engine.copy_web_export_dir(src_dir, dest, opts)?
+        let final_proof = if debug_draw {
+            engine.mark_debug_draw_dir(dest, opts.max_file_bytes)?
+        } else {
+            move proof
+        }
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"path\":"); jb.push_str(dest)
+        jb.push_raw(",\"build\":"); jb.push_str(build_id)
+        jb.push_raw(",\"revision\":"); jb.push_str(selected_rev)
+        jb.push_raw(",\"manifestSha256\":"); jb.push_str(final_proof.manifest_sha256)
+        jb.push_raw(",\"verified\":"); jb.push_u64(final_proof.verified)
+        if debug_draw { jb.push_raw(",\"debugDraw\":true") }
+        if opts.active() { jb.push_raw(",\"compressedOnlyFiles\":"); jb.push_u64(comp_only) }
+        if layers is .Some(warning) { jb.push_raw(",\"warnings\":["); jb.push_raw(warning); jb.push_byte(93u8) }
+        jb.push_byte(125u8)
+        jb.into_str()
+    } else {
+        let include_frontend = match args.get_view("includeFrontend") {
+            .Some(.Bool { value }) => value
+            _ => engine.has_linked_rules(p) || worker_has_web_frontend(home)
+        }
+        let req_obj = args.clone()
+        cli_set_member(mut req_obj, "engineHome", cli_text(home))
+        cli_set_member(mut req_obj, "includeFrontend", std.json.Value.Bool { value: include_frontend })
+        engine.handle_export_web_op(project_root, p, req_obj, exchange_reader())?
+    }
+    if has_key {
+        out = svc.store.commit_receipt(svc.actor, "export.web", key, rhash, out)?
+    }
+    .Ok(out)
+}
+
+@cold
+fn execute_host_export_native(
+    mut svc: engine.EngineService,
+    home: str,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let args = engine.parse_json_obj(args_json)?
+    let req_obj = args.clone()
+    if req_obj.get_view("engineHome") is .None {
+        cli_set_member(mut req_obj, "engineHome", cli_text(home))
+    }
+    svc.export_native_with_host(std.json.encode<std.json.Value>(req_obj))
+}
+
+@cold
+fn execute_host_build_verify(
+    svc: engine.EngineService,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let args = engine.parse_json_obj(args_json)?
+    let _ = svc.session_with(args, .Execute)?
+    let build_id = engine.j_req_str(args, "build")?
+    if !engine.is_valid_build_id(build_id) {
+        return .Err(engine.EngineFault.new("invalid_request", "invalid build id '${build_id}'"))
+    }
+    let project_root = match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+    let dir = engine.build_place(project_root, build_id)
+    let rep = engine.verify_web_export_dir(dir, .None, true, .None)?
+    .Ok(rep.to_json())
+}
+
+// ---------------------------------------------------------------------------
+// Persistent `tools/live/host.mjs` Browser Host & Unix-Socket IPC (`live.rs` 1:1)
+// ---------------------------------------------------------------------------
+
+fn cli_handle_export(op: str, args: [str], home: str, pretty: bool) -> CliOutcome
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, pe.ffi.codecs.CodecsRaw } {
+    let target_raw = match extract_flag_value(args, "target") {
+        .Some(t) => engine.ascii_lower(t)
+        .None => if op == "export.native" { "native" } else { "web" }
+    }
+    let proj_dir = match extract_flag_value(args, "project") {
+        .Some(p) => p
+        .None => {
+            let found = "."
+            let idx: u64 = 1u64
+            while idx < args.len() {
+                let tok = args[idx]
+                if tok.starts_with("--") {
+                    if !tok.contains("=")
+                        && tok != "--compressed-only"
+                        && tok != "--debug-draw"
+                        && tok != "--read-ahead"
+                        && tok != "--app"
+                        && tok != "--blank"
+                        && tok != "--pretty"
+                        && tok != "--json"
+                    {
+                        idx += 2u64
+                    } else {
+                        idx += 1u64
+                    }
+                    continue
+                }
+                found = tok.clone()
+                break
+            }
+            found
+        }
+    }
+    let proj = if has_flag(args, "--blank") {
+        engine.Project.blank("pe-export", "PsychoEngine Export")
+    } else {
+        match engine.read_project_dir(proj_dir) {
+            .Ok(p) => move p
+            .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+        }
+    }
+    let zip_out = extract_flag_value(args, "zip")
+    if op == "export.web" || target_raw == "web" {
+        let raw_out = match extract_flag_value(args, "output") { .Some(o) => o, .None => "dist/web" }
+        let out_dir = if !std.path.is_abs_in(std.path.host_flavor(), raw_out) && proj_dir != "." {
+            "${proj_dir}/${raw_out}"
+        } else {
+            raw_out
+        }
+        let profile = match extract_flag_value(args, "profile") { .Some(p) => p, .None => "portable" }
+        let comp_only = has_flag(args, "--compressed-only")
+        let max_bytes: Option<u64> = match extract_flag_value(args, "max-file-bytes") {
+            .Some(s) => try std.num.parse_u64(s)
+            .None => .None
+        }
+        let opts = match engine.ExportOptions.from_profile(profile, comp_only, max_bytes) {
+            .Ok(o) => o
+            .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+        }
+        let req = engine.WebExportRequest.defaults(proj_dir, out_dir)
+        req.engine_home = .Some(home.clone())
+        req.options = opts
+        req.debug_draw = has_flag(args, "--debug-draw")
+        req.read_ahead = has_flag(args, "--read-ahead")
+        req.zip_output = zip_out
+        req.previous_dir = extract_flag_value(args, "previous")
+        tell_linked_build(.Web, home, proj_dir, proj)
+        match engine.export_web_project(proj, req, exchange_reader()) {
+            .Ok(rep) => CliOutcome { exit_code: 0u8, output_json: .Some(rep.to_json()), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+        }
+    } else {
+        let raw_out = match extract_flag_value(args, "output") { .Some(o) => o, .None => "dist/native" }
+        let out_dir = if !std.path.is_abs_in(std.path.host_flavor(), raw_out) && proj_dir != "." {
+            "${proj_dir}/${raw_out}"
+        } else {
+            raw_out
+        }
+        let dt = match engine.DesktopTarget.parse(target_raw) {
+            .Ok(t) => t
+            .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+        }
+        let nopts = engine.NativeExportOptions.defaults(proj_dir, out_dir)
+        nopts.target = .Some(dt)
+        nopts.engine_home = .Some(home.clone())
+        nopts.player_override = extract_flag_value(args, "player")
+        nopts.icon_rel = extract_flag_value(args, "icon")
+        nopts.app_bundle = has_flag(args, "--app")
+        nopts.zip_output = zip_out
+        if nopts.player_override is .None { tell_linked_build(.Desktop, home, proj_dir, proj) }
+        match engine.export_native_project(proj, nopts, exchange_reader()) {
+            .Ok(rep) => CliOutcome { exit_code: 0u8, output_json: .Some(rep.to_json()), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+        }
+    }
+}
+
+fn cli_handle_zip(op: str, args: [str], pretty: bool) -> CliOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let folder = match extract_flag_value(args, "path") {
+        .Some(p) => p
+        .None => {
+            let found = ""
+            let idx: u64 = 1u64
+            while idx < args.len() {
+                let tok = args[idx]
+                if tok.starts_with("--") {
+                    if !tok.contains("=") && tok != "--pretty" && tok != "--json" { idx += 2u64 } else { idx += 1u64 }
+                    continue
+                }
+                found = tok.clone()
+                break
+            }
+            found
+        }
+    }
+    if folder.is_empty() {
+        let f = engine.EngineFault.new("invalid_request", "usage: pe zip <folder> [--output FILE.zip]")
+        return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+    }
+    let out_zip = extract_flag_value(args, "output")
+    match engine.export_native_zip(folder, out_zip) {
+        .Ok(rep) => CliOutcome { exit_code: 0u8, output_json: .Some(rep.to_json()), output_text: .None, pretty }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+    }
+}
+
+fn cli_handle_custom_build(args: [str], home: str, pretty: bool) -> CliOutcome
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CUSTOM_BUILD_HELP), pretty: false }
+    }
+    let target_raw = match extract_flag_value(args, "target") { .Some(t) => t, .None => "pe" }
+    let target = match BuildTarget.parse(target_raw) {
+        .Ok(t) => t
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
+    }
+    let out_dir = match extract_flag_value(args, "output") { .Some(o) => o, .None => "" }
+    let proj_dir = match extract_flag_value(args, "project") {
+        .Some(dir) => Option<str>.Some(dir)
+        .None => custom_build_folder(args)
+    }
+    let sel: PluginSelection = if has_flag(args, "--no-plugins") {
+        .None
+    } else if has_flag(args, "--all-plugins") {
+        .All
+    } else if extract_flag_value(args, "plugins") is .Some(csv) {
+        let parts = csv.split(",")
+        let ids = Vec.new<str>()
+        for i in 0u64..parts.len() {
+            let t = parts[i].trim()
+            if t.len() > 0u64 { ids.push(t) }
+        }
+        .Explicit { ids: move ids }
+    } else {
+        .Auto
+    }
+    let third_party = Vec.new<ThirdPartyPlugin>()
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.starts_with("--add-plugin=") {
+            let ab: [u8] = a
+            let spec = std.text.from_utf8_lossy(ab[13u64..ab.len()])
+            match parse_third_party_plugin(spec) {
+                .Ok(tp) => third_party.push(move tp)
+                .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
+            }
+        } else if a == "--add-plugin" && idx + 1u64 < args.len() {
+            match parse_third_party_plugin(args[idx + 1u64]) {
+                .Ok(tp) => third_party.push(move tp)
+                .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
+            }
+            idx += 1u64
+        }
+        idx += 1u64
+    }
+    let req = CustomBuildRequest {
+        target
+        output_dir: out_dir
+        project_dir: proj_dir
+        selection: move sel
+        third_party: move third_party
+        compile: has_flag(args, "--compile")
+        release: has_flag(args, "--release")
+        force: has_flag(args, "--force")
+        engine_root: home.clone()
+    }
+    match run_custom_build(req) {
+        .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
+    }
+}

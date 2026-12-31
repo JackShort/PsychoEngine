@@ -1,0 +1,414 @@
+/// Desktop compiled game bridge, dynamic guest helpers, view value, and multiplayer target discovery.
+namespace pe_player_desktop
+
+/// Live compiled native `pe.Frame` `GameLibrary` bridge beside a run. A legacy
+/// `step(state: str, input: str)` script has none and runs in `world.VenomScriptModule`.
+pub struct DesktopCompiledBridge {
+    pub simulation: str
+    pub module: world.CompiledProgramModule<DesktopProgram>
+    pub initial_save: str
+    pub last_save: str
+    // A published worker checkpoint may be newer than this thread’s guest.
+    pub refresh_before_step: bool = false
+}
+
+pub fn DesktopCompiledBridge.open(
+    proj: world.Project,
+    seed: u32,
+    plugins: pe_stock.DesktopPluginSet,
+    _play: world.Arcade,
+    dev_game: Option<str> = .None,
+    root: str = "",
+    sealed: bool = false,
+) -> Result<DesktopCompiledBridge, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let dev_link = desktop_uses_dev_game(root, proj, dev_game, sealed)?
+    let lib = desktop_library(proj, dev_game, root, sealed)?
+    let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(plugins)
+    let module = world.CompiledProgramModule.start<DesktopProgram>(proj, move lib, move methods, seed)?
+    let initial_save = module.saved_state()
+    .Ok(DesktopCompiledBridge {
+        module: move module
+        simulation: pe_script.program_simulation(proj, dev_link)
+        initial_save: initial_save.clone()
+        last_save: initial_save
+    })
+}
+
+pub fn DesktopCompiledBridge.close(mut cb: DesktopCompiledBridge) {
+    cb.module.close()
+}
+
+priv const DESKTOP_COMPILED_OWNER: str = "__pe_world_plugin__"
+priv const DESKTOP_COMPILED_KEY: str = "compiled_save"
+
+priv fn put_desktop_compiled_save(mut play: world.Arcade, save_json: str) {
+    if save_json.is_empty() { return }
+    let jb = world.JsonBuf.with_capacity(save_json.len() + 8u64)
+    jb.push_str(save_json)
+    let encoded = jb.into_str()
+    for i in 0u64..play.plugin_answers.len() {
+        if play.plugin_answers[i].owner == DESKTOP_COMPILED_OWNER && play.plugin_answers[i].key == DESKTOP_COMPILED_KEY {
+            play.plugin_answers[i].value_json = encoded
+            return
+        }
+    }
+    play.plugin_answers.push(world.PluginAnswer {
+        owner: DESKTOP_COMPILED_OWNER.clone()
+        key: DESKTOP_COMPILED_KEY.clone()
+        value_json: encoded
+    })
+}
+
+/// The accepted program and plugin state advance together. Retain the old
+/// tables and pose buffer until both guest and post-script phases succeed.
+fn step_desktop_compiled_tick(
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut cb: DesktopCompiledBridge,
+) -> Result<(), str> {
+    if run.state.result is .Some(_) { return .Err("match_finished") }
+    if run.simulation != cb.simulation { return .Err("The loaded program does not match the active recording") }
+    if cb.module.recording_only() {
+        return run.step_recorded(mut cb.module)
+    }
+    let level = run.begin_guest_level()?
+    let result = step_desktop_dynamic_guest(mut run, mut cb)
+    run.finish_guest_level(move level, move result)
+}
+
+priv fn step_desktop_dynamic_guest(
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut cb: DesktopCompiledBridge,
+) -> Result<(), str> {
+    let next = run.state.tick + 1u32
+    let commands = run.inputs.at_tick(next)
+    let checkpoint = desktop_guest_save(run.state.play)
+    if checkpoint.is_empty() { checkpoint=run.guest_opening(cb.initial_save)? }
+    if !checkpoint.is_empty() && (cb.refresh_before_step || checkpoint!=cb.last_save) {
+        if cb.module.restore_state_json(checkpoint) is .Err(err) { return .Err(err.message()) }
+        cb.last_save=checkpoint
+        cb.refresh_before_step=false
+    }
+    match prepare_desktop_guest_tick(mut run.state, mut run.module, mut run.plugins, mut run.walk,
+        commands.view_of(), mut cb) {
+        .Ok(step) => run.publish_guest_tick(commands.view_of(), move step)
+        .Err(why) => { run.paused_error = .Some(why.clone()); .Err(move why) }
+    }
+}
+
+struct DesktopGuestBegin {
+    tick: world.GuestTick
+    end: Option<world.MatchEnd>
+    ran: bool
+}
+
+fn remove_desktop_compiled_save(mut state: world.SimState) {
+    // Keep the recording checkpoint out of plugin replies visible to code.
+    for i in 0u64..state.play.plugin_answers.len() {
+        let answer = state.play.plugin_answers[i]
+        if answer.owner==DESKTOP_COMPILED_OWNER && answer.key==DESKTOP_COMPILED_KEY {
+            let _ = try state.play.plugin_answers.remove(i)
+            break
+        }
+    }
+}
+
+fn begin_desktop_guest<S: pe.Program + world.ProgramFork>(
+    mut state: world.SimState, mut script: world.VenomScriptModule,
+    mut plugins: pe_stock.DesktopPluginSet, commands: [world.Command],
+    mut module: world.CompiledProgramModule<S>,
+) -> Result<DesktopGuestBegin,str> {
+    let next = state.tick + 1u32
+    remove_desktop_compiled_save(mut state)
+    let frame = state.begin_linked_guest_tick(mut plugins, commands)?
+    let finish: Option<world.MatchEnd> = .None
+    let ran = !state.play.runtime.frozen("scripts")
+    if ran {
+        module.step_with_plugins<S,pe_stock.DesktopPluginSet>(
+            mut state.play,mut plugins,next,state.player,state.seed,mut frame.events,mut finish)?
+        match module.saved_world_state() {
+            .Err(why) => { module.rollback_compiled_program(); return .Err(move why) }
+            .Ok(state) => {
+                if script.restore_state_json(state) is .Err(err) {
+                    module.rollback_compiled_program()
+                    return .Err(err.message())
+                }
+            }
+        }
+    }
+    .Ok(DesktopGuestBegin { tick: move frame, end: move finish, ran })
+}
+
+/// The guest and the plugin transaction are identical on both simulation
+/// paths. Only the main thread publishes accepted ticks and records events.
+fn prepare_desktop_guest_tick(
+    mut state: world.SimState, mut script: world.VenomScriptModule,
+    mut plugins: pe_stock.DesktopPluginSet, mut walk: world.WalkGround,
+    commands: [world.Command], mut cb: DesktopCompiledBridge,
+) -> Result<world.SimStep,str> {
+    let kept = state.play.before_tick()
+    let kept_plugins = world.PluginSet.duplicate(plugins)
+    let old_state = script.snapshot_state_json()
+    world.PluginSet.swap_walk(mut plugins,mut walk)
+    let finish: Option<world.MatchEnd> = .None
+    let ran = false
+    let stepped: Result<world.SimStep,str> = match begin_desktop_guest(mut state, mut script, mut plugins, commands, mut cb.module) {
+        .Err(why) => .Err(move why)
+        .Ok(frame) => {
+            ran = frame.ran
+            finish = move frame.end
+            state.finish_guest_tick(mut plugins,move frame.tick)
+        }
+    }
+    world.PluginSet.swap_walk(mut plugins,mut walk)
+    match move stepped {
+        .Err(why) => {
+            if ran { cb.module.rollback_compiled_program() }
+            let _ = script.restore_state_json(old_state)
+            state.play = move kept
+            plugins = move kept_plugins
+            .Err(move why)
+        }
+        .Ok(step) => {
+            if ran {
+                cb.module.commit_compiled_program()
+                cb.last_save=cb.module.saved_state()
+            }
+            put_desktop_compiled_save(mut state.play,cb.last_save)
+            if finish is .Some(ended) { state.result=.Some(move ended) }
+            .Ok(move step)
+        }
+    }
+}
+
+/// Loads rules script source from either the project's script map or a sealed build's `orders.venom`
+/// (including compressed-only `orders.venom.br` and remapped paths via `desktop_sealed_bytes`, ER-244).
+fn session_load_script_source(root: str, build: str, proj: world.Project) -> str needs { std.sys.Fs } {
+    if proj.scripts.get_cloned(proj.game.rules) is .Some(src) && !src.trim().is_empty() {
+        return src
+    }
+    let mtxt = text_or("${root}/manifest.json", "")
+    if !mtxt.is_empty() {
+        if (try std.json.Value.parse(mtxt)) is .Ok(mv) {
+            if mv.get_view("files") is .Some(fv) && fv.get_view("orders.venom") is .Some(item) {
+                if opt_str_field(item, "sha256") is .Some(_) || desktop_transfer(mv, "orders.venom") is .Some(_) {
+                    if desktop_sealed_bytes(root, mv, "orders.venom") is .Ok(data) {
+                        if (try std.text.from_utf8(data)) is .Ok(from_man) && !from_man.is_empty() {
+                            return from_man
+                        }
+                    }
+                    return ""
+                }
+                if opt_str_field(item, "path") is .Some(rel) && !rel.is_empty() {
+                    let from_man = text_or("${root}/${rel}", "")
+                    if !from_man.is_empty() { return from_man }
+                }
+            }
+        }
+    }
+    if !build.is_empty() {
+        let from_app = text_or("${root}/app-${build}/orders.venom", "")
+        if !from_app.is_empty() { return from_app }
+    }
+    let direct = text_or("${root}/orders.venom", "")
+    if !direct.is_empty() { return direct }
+    ""
+}
+
+/// Detects whether `root` carries a game-specific icon (`manifest.json` `"icon"` or `desktop/icon.png`).
+pub fn detect_content_icon(root: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("${root}/desktop/icon.png") catch { _ => false } {
+        return "game"
+    }
+    let mtxt = text_or("${root}/manifest.json", "")
+    if !mtxt.is_empty() {
+        if (try std.json.Value.parse(mtxt)) is .Ok(mv) {
+            if opt_str_field(mv, "icon") is .Some(ic) && !ic.is_empty() {
+                return "game"
+            }
+            if mv.get_view("files") is .Some(fv) && (fv.get_view("desktop/icon.png") is .Some(_)) {
+                return "game"
+            }
+        }
+    }
+    "default"
+}
+
+fn persistence_json_none() -> std.json.Value {
+    let o = std.json.object()
+    o.push("mode", interface.j_str("none"))
+    o.finish()
+}
+
+fn persistence_json_kept(slot: str, tick: u64, place: Option<pe_stage.SavePlace>, recovered: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("mode", interface.j_str(if place is .Some(_) { "persistent" } else { "memory" }))
+    o.push("slot", interface.j_str(slot))
+    o.push("tick", interface.j_u64(tick))
+    if place is .Some(p) {
+        o.push("generation", interface.j_u64(p.generation))
+        o.push("index", interface.j_u64(p.index))
+    } else { o.push("reason", interface.j_str(HELD_SAVE)) }
+    if recovered {
+        o.push("recovered", interface.j_bool(true))
+    }
+    o.finish()
+}
+
+/// Read wire-only values once per change. A rollback or a replacement at the
+/// same tick can supply a new value, so compare the complete source.
+struct DesktopViewValue {
+    ready: bool = false
+    source: str = ""
+    value: std.json.Value = .Null
+}
+
+fn refresh_view_value(mut slot: DesktopViewValue, source: str) {
+    if slot.ready && source == slot.source { return }
+    slot.value = std.json.Value.parse(source) catch { _ => interface.j_empty_obj() }
+    slot.source = source.clone()
+    slot.ready = true
+}
+
+fn heard_from_view(mut slot: DesktopViewValue, a: world.Arcade) -> sound.SoundScene {
+    if a.hud_value() is .Some(hud) { return heard_with_hud(a, hud) }
+    refresh_view_value(mut slot,a.ui_json)
+    heard_with_hud(a, slot.value)
+}
+
+// #if pe-network
+/// Parses `"127.0.0.1:4433"`, `"localhost:4433"`, or `"https://127.0.0.1:4433/room"` into `(PeNetAddr, sni)`.
+pub fn parse_desktop_net_host(raw: str) -> Option<(pe.ffi.net_tls.PeNetAddr, str)> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let schemes: [str; 5] = ["https://", "http://", "quic://", "wss://", "ws://"]
+    for si in 0u64..5u64 {
+        let sc = schemes[si]
+        if s.starts_with(sc) {
+            let bs: [u8] = s
+            s = std.text.from_utf8_lossy(bs[sc.len()..bs.len()])
+            break
+        }
+    }
+    let bs2: [u8] = s
+    let slash_pos = bs2.len()
+    for i in 0u64..bs2.len() {
+        if bs2[i] == 47u8 || bs2[i] == 63u8 { slash_pos = i; break }
+    }
+    let authority = std.text.from_utf8_lossy(bs2[0u64..slash_pos])
+    let ab: [u8] = authority
+    let colon_pos: Option<u64> = .None
+    for i in 0u64..ab.len() {
+        if ab[i] == 58u8 { colon_pos = .Some(i) }
+    }
+    let (host, port): (str, u16) = match colon_pos {
+        .Some(ci) => {
+            let h = std.text.from_utf8_lossy(ab[0u64..ci])
+            let ps = std.text.from_utf8_lossy(ab[(ci + 1u64)..ab.len()])
+            let p_u64 = parse_u64_ascii(ps) ?? 0u64
+            if p_u64 == 0u64 || p_u64 > 65535u64 { return .None }
+            (h, p_u64.to_u16())
+        }
+        .None => (authority.clone(), 4433u16)
+    }
+    if host.is_empty() { return .None }
+    let sni = host.clone()
+    let ip_str = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+    let parts = ip_str.split(".")
+    if parts.len() != 4u64 { return .None }
+    let ip: [u8; 16] = [0u8; 16]
+    for i in 0u64..4u64 {
+        let .Some(oct) = parse_u64_ascii(parts[i]) else { return .None }
+        if oct > 255u64 { return .None }
+        ip[i] = oct.to_u8()
+    }
+    .Some((
+        pe.ffi.net_tls.PeNetAddr {
+            ip
+            port
+            family: pe.ffi.net_tls.NET_FAMILY_IPV4
+            scope_id: 0u32
+        },
+        move sni,
+    ))
+}
+
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    let bs: [u8] = s.trim()
+    if bs.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+/// Resolves an opt-in desktop multiplayer host target from `PE_NET_HOST` (plus `PE_NET_SEAT`,
+/// `PE_NET_ENTITY`) or `project.game.play.network` JSON (`host`/`url`/`addr`/`server`, `seat`, `entity`, `rollback`).
+pub fn desktop_multiplayer_target(project: world.Project) -> Option<(str, u16, str, pe_network.WorldRollbackConfig)> needs { std.sys.Env } {
+    let cfg = pe_network.WorldRollbackConfig.default()
+    let host = ""
+    let seat: u16 = 0u16
+    let entity = ""
+    if project.game.play is .Some(play) && play.network_json is .Some(nj) {
+        if (try std.json.Value.parse(nj)) is .Ok(v) && v.is_object() {
+            cfg = pe_network.WorldRollbackConfig.from_json(v)
+            let keys: [str; 4] = ["host", "url", "addr", "server"]
+            for ki in 0u64..4u64 {
+                if v.get_view(keys[ki]) is .Some(.Str { value }) && !value.trim().is_empty() {
+                    host = value.trim()
+                    break
+                }
+            }
+            if v.get_view("seat") is .Some(sv) && sv.as_u64() is .Some(sn) {
+                seat = std.num.min<u64>(sn, 65534u64).to_u16()
+            }
+            if v.get_view("entity") is .Some(.Str { value }) && !value.is_empty() {
+                entity = value.clone()
+            }
+        }
+    }
+    if std.sys.Env.var("PE_NET_HOST") is .Some(eh) && !eh.trim().is_empty() {
+        host = eh.trim()
+    }
+    if std.sys.Env.var("PE_NET_SEAT") is .Some(es) {
+        if parse_u64_ascii(es) is .Some(sn) {
+            seat = std.num.min<u64>(sn, 65534u64).to_u16()
+        }
+    }
+    if std.sys.Env.var("PE_NET_ENTITY") is .Some(ee) && !ee.trim().is_empty() {
+        entity = ee.trim()
+    }
+    if host.is_empty() { return .None }
+    .Some((move host, seat, move entity, cfg))
+}
+
+/// Returns true when live SDL3 microphone capture should be opened for multiplayer VOIP
+/// (`PE_VOIP_MIC=1` env var or `play.network.voip: true` / `voipMic: true`).
+pub fn desktop_voip_mic_wanted(project: world.Project) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("PE_VOIP_MIC") is .Some(ev) {
+        let low = ev.trim()
+        if low == "0" || low == "false" || low == "off" || low == "FALSE" || low == "OFF" {
+            return false
+        }
+        if low == "1" || low == "true" || low == "on" || low == "TRUE" || low == "ON" {
+            return true
+        }
+    }
+    if project.game.play is .Some(play) && play.network_json is .Some(nj) {
+        if (try std.json.Value.parse(nj)) is .Ok(v) && v.is_object() {
+            if v.get_view("voip") is .Some(.Bool { value }) { return value }
+            if v.get_view("voip") is .Some(vo) && vo.is_object() {
+                if vo.get_view("enabled") is .Some(.Bool { value }) { return value }
+                if vo.get_view("mic") is .Some(.Bool { value }) { return value }
+            }
+            if v.get_view("voipMic") is .Some(.Bool { value }) { return value }
+        }
+    }
+    false
+}
+
+
+// #endif pe-network

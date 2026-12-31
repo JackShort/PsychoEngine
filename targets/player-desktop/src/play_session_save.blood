@@ -1,0 +1,542 @@
+/// Desktop `PlaySession` background stepping, save/load slots, restart/launch, and shutdown.
+namespace pe_player_desktop
+
+fn PlaySession.step_with_worker(
+    mut s: PlaySession,
+    passed_ns: u64,
+    mut devices: DeviceInput,
+    locked: bool,
+    mut speaker: SoundOutput,
+    now_ns: u64,
+    worker: Option<view DesktopTickWorker>,
+) -> u32 needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    if !s.ticks.active && worker is .Some(pipe) { pipe.cancel() }
+    devices.advance_rumble(passed_ns.to_f64() / 1_000_000.0f64)
+    let moving = s.is_playing() && s.speed > 0.0f64
+    // The state shown by pause, save and record includes every input
+    // already accepted, even when a frame ended between two ticks.
+    if !moving && s.ticks.active && worker is .Some(pipe) {
+        s.settle_ticks(pipe, mut speaker)
+    }
+    let duration = std.num.min<u64>(passed_ns, PLAY_MOST_PASSED_NS)
+    let elapsed = if moving {
+        let raw = duration * PLAY_TICKS_PER_SEC
+        if s.speed == 1.0f64 { raw } else { std.f64.round(raw.to_f64() * s.speed).to_u64() }
+    } else { 0u64 }
+    s.carry += elapsed.to_i64()
+    s.ticks.here = 0u32
+    s.ticks.beside = 0u32
+    let first_tick: Option<u32> = .None
+
+    let offer = if s.is_playing() && s.mode!="replay" {
+        devices.offer(true, s.ui.is_menu_open(), locked, false)
+    } else {
+        world.InputOffer { held: pe_codec.SortedMap.new<f64>(), once: pe_codec.SortedMap.new<f64>() }
+    }
+    let multi_seat = devices.input.plan.players > 1u32
+    let voters = if multi_seat { devices.input.hub.taken_seats() } else { Vec.new<u32>() }
+
+    let played: u32 = 0u32
+    let .Some(run) = s.run.take() else { return 0u32 }
+    let events_before = run.events.len()
+    let levels = run.state.play.runtime.levels is .Some(_)
+    let mp_active = false
+    // #if pe-network
+    mp_active = s.multiplayer is .Some(_) && s.mode == "playing"
+    // #endif pe-network
+    let room = s.ticks.most(duration.to_f64() * 0.000001f64)
+    let most = if levels { std.f64.clamp(30.0f64 * s.speed, 30.0f64, 240.0f64).to_u32() } else { room }
+    let due = if moving && s.carry > 0i64 { (s.carry / PLAY_SECOND_NS.to_i64()).to_u32() } else { 0u32 }
+    let last = if s.mode == "replay" { std.num.min(run.state.limit, s.replay_until) } else { run.state.limit }
+    let began = std.perf.now_ns()
+    while played < due && s.fault.is_empty() && run.state.result is .None && run.state.tick < last {
+        let before = run.state.tick
+        let is_first = first_tick is .None
+        if devices.enhanced is .Some(_) && s.mode != "replay" {
+            let _ = devices.step_enhanced_from_offer(offer, before + 1u32, is_first)
+        }
+        let accepted = false
+        if !mp_active && worker is .Some(pipe) && !s.ticks.pending.is_empty() {
+            match s.ticks.take(pipe, mut run, played == 0u32, mut s.compiled) {
+                .Ok(done) => accepted = done
+                .Err(why) => { s.fault = why; s.ticks.forget(mut s.compiled); break }
+            }
+            if accepted && !s.compiled.is_empty() && !s.compiled[0].module.recording_only() {
+                s.compiled[0u64].last_save = desktop_guest_save(run.state.play)
+                s.compiled[0u64].refresh_before_step = true
+            }
+        }
+        if !accepted {
+            // Once the picture has a committed tick, leave unfinished work
+            // beside the next picture. A late input starts a new batch.
+            if s.ticks.beside > 0u32 || played >= most { break }
+            if s.ticks.active { s.ticks.forget(mut s.compiled) }
+            let handled_mp = false
+            // #if pe-network
+            if mp_active {
+                handled_mp = true
+                let pulse = is_first && devices.menu.pending()
+                let stamps = if is_first && devices.focused && !s.ui.is_menu_open() {
+                    devices.input.queue.subticks()
+                } else { pe_codec.SortedMap.new<f64>() }
+                let levels_json = session_input_json_with_voters(offer, is_first, voters.view_of(), multi_seat, stamps)
+                let inp_json = if pulse { devices.menu.with_levels(levels_json, offer.once) } else { move levels_json }
+                if first_tick is .None { first_tick = .Some(before + 1u32) }
+                let start = std.perf.now_ns()
+                if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+                    let seq = mp.next_seq
+                    mp.next_seq += 1u64
+                    let cmds = Vec.with_capacity<world.Command>(1u64)
+                    cmds.push(world.Command.input("mp_${seq}", before + 1u32, mp.seat_id.to_u32(), inp_json))
+                    match mp.rollback.predict_tick(mut run, seq, move cmds) {
+                        .Ok(pred_tick) => {
+                            if mp.connected {
+                                mp.pending_outbound.push(desktop_encode_mp_input_wire(seq, pred_tick, mp.seat_id, inp_json))
+                            }
+                        }
+                        .Err(why) => { s.fault = why }
+                    }
+                    s.multiplayer = .Some(move mp)
+                }
+                if run.state.tick > before {
+                    s.ticks.here += 1u32
+                    s.ticks.measure(std.perf.now_ns() - start)
+                }
+            }
+            // #endif pe-network
+            if !handled_mp {
+                s.offer_tick(mut run, devices, offer, voters.view_of(), multi_seat, before, is_first)
+                if first_tick is .None { first_tick = .Some(before + 1u32) }
+                let start = std.perf.now_ns()
+                if s.fault.is_empty() {
+                    if !s.compiled.is_empty() {
+                        if step_desktop_compiled_tick(mut run,mut s.compiled[0u64]) is .Err(why) { s.fault=why.clone() }
+                        else if run.simulation!=s.compiled[0u64].simulation {
+                            match replay_guest(s.compiled.view_of(),s.old_guests.view_of(),run) {
+                                .Ok(next) => { s.archive_guest(); s.compiled.push(move next) }
+                                .Err(why) => s.fault=why
+                            }
+                        }
+                    } else {
+                        if run.step() is .Err(why) { s.fault = why.clone() }
+                    }
+                }
+                if run.state.tick > before {
+                    s.ticks.here += 1u32
+                    s.ticks.measure(std.perf.now_ns() - start)
+                }
+            }
+        }
+        if run.state.tick > before { s.carry -= PLAY_SECOND_NS.to_i64() }
+        if run.state.tick <= before { break }
+        played += 1u32
+        s.hear_committed(run, mut speaker)
+    }
+    if moving {
+        s.ticks.waited_ms = (std.perf.now_ns() - began).to_f64() * 0.000001f64
+        if !levels { s.carry = std.num.min(s.carry, (elapsed + 3u64 * PLAY_SECOND_NS).to_i64()) }
+        if !mp_active && !levels && worker is .Some(pipe) && s.fault.is_empty() && run.state.result is .None {
+            let wanted = wanted_ticks(std.num.max(0i64, s.carry + elapsed.to_i64()).to_u64(), 0u64, room).to_u64()
+            while s.ticks.pending.len() < wanted {
+                if !s.ticks.guests.is_empty() && !s.ticks.pending.is_empty() { break }
+                let begun = s.ticks.begun(run.state.tick)
+                if begun >= last { break }
+                if s.ticks.active && !run.can_queue_tick(begun + 1u32) {
+                    if !s.ticks.pending.is_empty() { break }
+                    s.ticks.forget(mut s.compiled)
+                }
+                if !s.ticks.active && !s.ticks.start(pipe, mut run, s.compiled.view_of()) { break }
+                s.offer_tick(mut run, devices, offer, voters.view_of(), multi_seat, begun, first_tick is .None)
+                if !s.fault.is_empty() { break }
+                // A control can introduce a voter or progress change. It has
+                // already been recorded for this tick even if it must run here.
+                if first_tick is .None { first_tick = .Some(begun + 1u32) }
+                if !s.ticks.submit(pipe, run, begun + 1u32, mut s.compiled) { break }
+            }
+        }
+    }
+    let now_ms = now_ns / 1_000_000u64
+    if s.mode!="replay" { let _ = s.progress.sync_run(s.saving, mut run, now_ms) }
+    if played > 0u32 {
+        let live=s.mode=="playing" && s.fault.is_empty() && !s.paused && devices.focused && !s.ui.is_menu_open()
+        let start=std.num.min(events_before,run.events.len())
+        devices.accept_haptics(run.events.view_of()[start..run.events.len()],run.state.tick,live,false)
+        if s.mode!="replay" && s.journal.is_due(run.state.tick,now_ns) {
+            let _ = s.journal.keep_run(s.saving, run, s.next_input_id, s.selected_camera.encode(), s.resumed_from, now_ns, false)
+        }
+    }
+    if s.mode=="replay" && run.state.tick>=s.replay_until {
+        s.mode="paused"
+        s.paused=true
+        s.carry=0i64
+    }
+    s.run = .Some(move run)
+    let correction:Option<world.LookPreview> = if locked && devices.focused && s.mode=="playing" && s.is_playing() && !s.ui.is_menu_open() {
+        devices.input.plan.look_preview
+    } else { .None }
+    let committed = s.tick()
+    s.ticks.preview(mut s.look, correction, offer, first_tick, committed)
+    if first_tick is .Some(_) {
+        devices.input.commit()
+        devices.menu.clear()
+    }
+    if !s.fault.is_empty() || !s.is_running() { s.ticks.forget(mut s.compiled) }
+    if !s.ticks.active && worker is .Some(pipe) { pipe.cancel() }
+    // #if pe-network
+    s.smooth_multiplayer(duration.to_f32() * 1.0e-9f32)
+    // #endif pe-network
+    s.tell_phase(mut speaker)
+    played
+}
+
+priv fn run_camera_json<M: world.GameplayModule, P: world.PluginSet>(run: world.Run<M, P>) -> str {
+    let cam = run.state.play.camera
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_raw("{\"eye\":")
+    jb.push_f32_3(cam.eye)
+    jb.push_raw(",\"target\":")
+    jb.push_f32_3(cam.target)
+    jb.push_raw(",\"fov\":")
+    jb.push_f32(cam.fov)
+    jb.push_raw(",\"roll\":")
+    jb.push_f32(cam.roll)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Asks for a save of the live run in `slot`: the recording, the state beside it and the interface, all
+/// as they are now. It is written while the game goes on, and `saved` tells the player what became of it.
+pub fn PlaySession.ask_save(mut s: PlaySession, slot: str) -> Result<(), str> needs { std.sys.Fs } {
+    s.hand_save(slot)?
+    s.saved()
+    .Ok(())
+}
+
+priv fn PlaySession.hand_save(mut s: PlaySession, slot: str) -> Result<(), str> needs { std.sys.Fs } {
+    if s.run is .None { return .Err("No active game to save") }
+    if is_slot(slot) {
+        s.ui.slot_name = slot.clone()
+        let _ = s.ui.surface.router.input.text.insert("pause-slot", slot.clone())
+    }
+    let interface_state = s.ui.snapshot_json()
+    let .Some(run) = s.run else { return .Ok(()) }
+    s.saving.save(SaveAsk {
+        slot: slot.clone(), run: run.keep(), camera: s.selected_camera.encode(), selection: "null"
+        next_id: .Some(s.next_input_id), interface: .Some(move interface_state)
+    })
+    .Ok(())
+}
+
+/// Tells the player of every save that was written since the last call. Comes once in every turn.
+fn PlaySession.saved(mut s: PlaySession) {
+    let news = s.saving.written()
+    for save in move news { s.hear_save(save) }
+}
+
+/// Waits for the saves that were asked for, and tells of them.
+fn PlaySession.finish_saves(mut s: PlaySession) {
+    s.saving.saves({ mut _v => () })
+    s.saved()
+}
+
+/// Saves in `slot` and waits until it is done, for a caller that needs the save at once.
+pub fn PlaySession.save_slot(mut s: PlaySession, slot: str) -> Result<KeptSave, str> needs { std.sys.Fs } {
+    s.finish_saves()
+    s.hand_save(slot)?
+    s.saving.saves({ mut _v => () })
+    let news = s.saving.written()
+    let out = Result<KeptSave, str>.Err("The save was not written")
+    for save in move news {
+        s.hear_save(save)
+        out = move save.result
+    }
+    out
+}
+
+/// A save that the disk did not take is held in memory until the game ends. The player hears of that too.
+const HELD_SAVE: str = "Save available in this session only"
+
+priv fn PlaySession.hear_save(mut s: PlaySession, save: WrittenSave) {
+    match save.result {
+        .Ok(kept) => {
+            s.persistence = persistence_json_kept(save.slot, kept.tick, kept.place, false)
+            if kept.place is .None { s.persistence_error(HELD_SAVE) }
+            else { s.ui.notice = "Saved '${save.slot}' at tick ${kept.tick}" }
+            if save.slot == "local" {
+                s.slot_available = true
+                s.last_saved_tick = .Some(kept.tick)
+                s.pending_recovery = match save.recovery { .Some(r) => .Some(r.clone()), .None => .None }
+            }
+        }
+        .Err(why) => s.persistence_error(why)
+    }
+}
+
+/// Loads `slot` from disk into the live run (replaying its recording across restarts or compatible
+/// versions, restoring UI state, syncing audio and progress store).
+pub fn PlaySession.load_slot(
+    mut s: PlaySession,
+    slot: str,
+    mut speaker: SoundOutput,
+    now_ns: u64,
+) -> Result<LoadedSlot, str> needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    s.begin_opening(slot,slot,false,.None)?
+    let .Some(loaded)=s.finish_opening(mut speaker,now_ns,18_446_744_073_709_551_615u64)? else {
+        return .Err("The recording did not finish loading")
+    }
+    .Ok(move loaded)
+}
+
+/// Loads all audio files referenced by `speaker.conductor.plan` from either a sealed export's
+/// `audio/<id>.{wav,adpcm,stream}` directory or a source project's verified assets, populating
+/// the conductor inventory and `session.audio_errors`.
+pub fn load_session_audio_files(
+    mut speaker: SoundOutput,
+    root: str,
+    project: world.Project,
+    mut session: PlaySession,
+) needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    if project.game.play is .Some(play) && !play.audio_json.is_empty() {
+        let _ = speaker.apply_audio_config(play.audio_json)
+    }
+    let wanted = Vec.new<str>()
+    for i in 0u64..speaker.conductor.plan.files.len() {
+        let name = speaker.conductor.plan.files[i]
+        if !wanted.contains(name) { wanted.push(name.clone()) }
+    }
+    for i in 0u64..speaker.conductor.plan.sample_files.len() {
+        let name = speaker.conductor.plan.sample_files[i]
+        if !wanted.contains(name) { wanted.push(name.clone()) }
+    }
+    for i in 0u64..wanted.len() {
+        let name = wanted[i]
+        let loaded: Result<Vec<u8>, str> = .Err("sound asset '${name}' was not found")
+        let sealed_candidates: [str; 4] = [
+            "${root}/audio/${name}.wav",
+            "${root}/audio/${name}.adpcm",
+            "${root}/audio/${name}.stream",
+            "${root}/audio/${name}",
+        ]
+        for ci in 0u64..4u64 {
+            if (try std.sys.Fs.read(sealed_candidates[ci])) is .Ok(raw) {
+                loaded = .Ok(move raw)
+                break
+            }
+        }
+        if loaded is .Err(_) {
+            if project.assets.get_view(name) is .Some(asset) {
+                if asset_bytes(root, asset) is .Ok(raw) {
+                    loaded = .Ok(move raw)
+                }
+            }
+        }
+        if loaded is .Err(_) {
+            let fallbacks: [str; 3] = ["${root}/${name}", "${root}/assets/${name}", "${root}/assets/${name}.wav"]
+            for fi in 0u64..3u64 {
+                if (try std.sys.Fs.read(fallbacks[fi])) is .Ok(raw) {
+                    loaded = .Ok(move raw)
+                    break
+                }
+            }
+        }
+        match move loaded {
+            .Ok(bytes) => {
+                match speaker.load_file(name, bytes.view_of()) {
+                    .Ok(_) => {}
+                    .Err(why) => session.audio_errors.push("audio/${name}: ${why}")
+                }
+            }
+            .Err(why) => session.audio_errors.push("audio/${name}: ${why}")
+        }
+    }
+}
+
+/// Loads the crash recovery save if one is pending, recording `recovery_taken` & `resumed_from`.
+pub fn PlaySession.load_recovery(
+    mut s: PlaySession,
+    mut speaker: SoundOutput,
+    now_ns: u64,
+) -> Result<LoadedSlot, str> needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    let .Some(rec) = s.saving.saves({ mut v => v.recovery() }) else { return .Err("No recovery save available") }
+    let tick = rec.item.played.tick
+    let loaded = s.load_slot("recovery", mut speaker, now_ns)?
+    s.resumed_from = .Some(tick)
+    .Ok(move loaded)
+}
+
+/// Restarts the live run (including all 14 `pe_stock.DesktopPluginSet` plugins and any compiled `pe.Frame`
+/// `GameLibrary`) from tick 0 cleanly.
+pub fn PlaySession.restart_run(mut s: PlaySession, initial: world.Project, now_ns: u64) needs { std.sys.Fs } {
+    let seed = initial.game.seed
+    if s.run is .Some(r) && r.template is .Some(project) { seed = project.game.seed }
+    if s.restart_with(initial,seed,0u32,now_ns) is .Err(why) { s.ui.notice=why }
+}
+
+/// The live template includes editor changes since opening this window.
+/// Renderers can borrow it. Run.template() would clone the entire project.
+fn PlaySession.launch_template(s: PlaySession, initial: world.Project) -> view world.Project {
+    if s.run is .Some(live) && live.template is .Some(latest) { return latest }
+    initial
+}
+
+/// Reuse only the original rollback snapshot of an unchanged discrete level.
+/// The active rider, input stream, scripts, plugins and progress exchange
+/// never become the opening of the next attempt.
+fn PlaySession.clean_launch(s: PlaySession) -> bool {
+    let alone = true
+    // #if pe-network
+    alone = s.multiplayer is .None
+    // #endif pe-network
+    alone && s.mode!="replay" && s.replay_until==0u32 && s.resumed_from is .None &&
+        s.opening.is_empty() && s.old_guests.is_empty() && !s.scene_reload_needed && s.fault.is_empty()
+}
+
+fn PlaySession.same_opening(s: PlaySession, seed: u32, seat: u32, level: str) -> bool {
+    if level.is_empty() || !s.clean_launch() { return false }
+    let .Some(r) = s.run else { return false }
+    if r.initial.seed!=seed || r.initial.player!=seat || !r.interventions.is_empty() ||
+       !r.program_epochs.is_empty() || r.paused_error is .Some(_) { return false }
+    let .Some(project) = r.template else { return false }
+    let .Some(play) = project.game.play else { return false }
+    let .Some(plan) = play.levels else { return false }
+    if plan.streamed || plan.initial != level { return false }
+    r.initial.play.runtime.levels is .Some(opening) && opening.active_level==level &&
+        r.state.play.runtime.levels is .Some(active) && active.active_level==level
+}
+
+fn PlaySession.prepare_launch(s: PlaySession, initial: world.Project, seed: u32, seat: u32, level: str)
+    -> Result<world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>,str> needs { std.sys.Fs } {
+    if s.same_opening(seed,seat,level) && s.run is .Some(existing) {
+        if existing.fork_empty() is .Ok(clean) { return .Ok(move clean) }
+    }
+    // One private copy keeps the old run intact until the launch succeeds.
+    prepare_source_launch(s.root, s.build, s.launch_template(initial).clone_project(), seed, seat, level)
+}
+
+/// This is the same pure opening for an immediate launch and a prepared
+/// menu launch. There is no game tick, guest binding, audio or save write.
+fn prepare_source_launch(root: str, build: str, move project: world.Project, seed: u32, seat: u32, level: str)
+    -> Result<world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>,str> needs { std.sys.Fs } {
+    if !level.is_empty() { project.select_opening_level(level)? }
+    let script_src = session_load_script_source(root, build, project)
+    let mod_new = world.VenomScriptModule.for_script(script_src, project.game.rules)
+    let fresh = match move world.Run.start_with_owned(move project,script_src,move mod_new,pe_stock.DesktopPluginSet.new(),seed) {
+        .Ok(r) => move r
+        .Err(issues) => return .Err(std.text.join(issue_lines(issues),"; "))
+    }
+    let tiles = match fresh.template {
+        .Some(current) => desktop_navigation(root, current)?
+        .None => return .Err("The new run has no project")
+    }
+    if !tiles.is_empty() { let _ = fresh.install_navigation(tiles.view_of()) }
+    fresh.state.player = seat
+    fresh.initial.player = seat
+    .Ok(move fresh)
+}
+
+/// Preserve only a pristine, replay-free opening. Never park an active
+/// guest, its tape, a mutable save exchange or the rider's current pose.
+priv fn PlaySession.park_opening(mut s: PlaySession, next: str) {
+    if !s.keep_opening { return }
+    s.keep_opening = false
+    let .Some(r) = s.run else { return }
+    let .Some(opening) = r.initial.play.runtime.levels else { return }
+    if opening.active_level==next || next.is_empty() { return }
+    s.parked_opening.clear()
+    if !s.same_opening(r.initial.seed,r.initial.player,opening.active_level) { return }
+    if r.fork_empty() is .Ok(clean) {
+        s.parked_key = s.live_current.picture_key()
+        s.parked_opening.push(move clean)
+    }
+}
+
+fn PlaySession.take_parked_opening(mut s: PlaySession, seed: u32, seat: u32, level: str)
+    -> Option<world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>> {
+    if !s.keep_opening || s.parked_opening.is_empty() || !s.clean_launch() ||
+        s.parked_key != s.live_current.picture_key() { return .None }
+    let held = s.parked_opening[0u64]
+    if held.initial.seed!=seed || held.initial.player!=seat ||
+        !(held.initial.play.runtime.levels is .Some(opening) && opening.active_level==level) { return .None }
+    let .Ok(clean) = try s.parked_opening.pop() else { return .None }
+    .Some(move clean)
+}
+
+fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u32, seat: u32, now_ns: u64, level: str = "") -> Result<(),str> needs { std.sys.Fs } {
+    let fresh = match move s.take_parked_opening(seed,seat,level) {
+        .Some(ready) => move ready
+        .None => s.prepare_launch(initial,seed,seat,level)?
+    }
+    if !s.compiled.is_empty() {
+        let .Some(current) = fresh.template else { return .Err("The new run has no project") }
+        let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(fresh.plugins)
+        let program = s.compiled[0u64].module.run.program.worker_program()?
+        let module = world.CompiledProgramModule.start<DesktopProgram>(current,move program,move methods,seed)?
+        if pe_linked.publish_opening(mut fresh,module) is .Err(why) { module.close(); return .Err(why) }
+        let save = module.saved_state()
+        fresh.simulation = s.compiled[0u64].simulation.clone()
+        s.close_compiled_bridge()
+        s.compiled.push(DesktopCompiledBridge {
+            module: move module, initial_save: save.clone(), last_save: move save, simulation: fresh.simulation.clone()
+        })
+    }
+    s.park_opening(level)
+    s.leave_opening()
+    close_desktop_guests(mut s.old_guests)
+    s.replay_until=0u32
+    let _ = s.progress.attach_run(s.saving,mut fresh,false,false,now_ns/1_000_000u64)
+    s.ticks.forget(mut s.compiled)
+    s.run = .Some(move fresh)
+    s.stage_replaced = true
+    .Ok(())
+}
+
+/// The fresh run already owns its opening poses. Publish them before play
+/// resumes, even in a menu where the simulation stays at tick zero.
+fn PlaySession.sync_replacement(mut s: PlaySession, mut scene: ShownScene, same_level: bool) {
+    if !s.stage_replaced { return }
+    s.stage_replaced = false
+    if same_level && s.run is .Some(r) { scene.relocate(r.state.play, r.state.tick) }
+}
+
+fn PlaySession.close_compiled_bridge(mut s: PlaySession) {
+    s.ticks.forget(mut s.compiled)
+    if !s.compiled.is_empty() {
+        s.compiled[0u64].close()
+        s.compiled.clear()
+    }
+}
+
+/// Clean shutdown: flushes pending progress, saves settings and custom keybindings, clears crash
+/// journal, marks recovery seen when played, silences rumble motors, and waits for the last save.
+pub fn PlaySession.close(mut s: PlaySession, mut devices: DeviceInput, now_ns: u64) needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    // #if pe-network
+    s.close_voip_mic()
+    // #endif pe-network
+    s.leave_opening()
+    close_desktop_guests(mut s.old_guests)
+    s.close_compiled_bridge()
+    s.ui.close_dev_menus()
+    let now_ms = now_ns / 1_000_000u64
+    if s.run.take() is .Some(r) {
+        s.progress.finish_run(s.saving, mut r, now_ms)
+        s.run = .Some(move r)
+    } else {
+        s.progress.flush(s.saving, now_ms)
+    }
+    let folder = SaveFolder.new(s.data_dir)
+    let _ = s.settings.save(folder, s.game_id)
+    let _ = devices.save_bindings(folder, s.game_id)
+    s.journal.end(s.saving, .None, now_ns)
+    let (played, returned) = (s.played_any, s.returned_on_load)
+    s.saving.saves({ mut v => v.closed(played, returned) })
+    s.saving.settle()
+    devices.stop_rumble()
+}
+
+/// Lets go of the session. What it asked to save is written before this returns, and the thread that
+/// writes it has ended.
+pub fn PlaySession.release(move s: PlaySession) {
+    let PlaySession { saving, .. } = move s
+    Saving.close(move saving)
+}
+

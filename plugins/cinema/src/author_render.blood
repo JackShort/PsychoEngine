@@ -1,0 +1,729 @@
+/// Cinema GPU render pipeline (`execute_render_in_ctx`) decomposed into focused
+/// stage functions for small CFGs and fast LLVM optimization.
+namespace pe_cinema
+
+priv struct RenderAudioOut {
+    receipt: std.json.Value
+    mix_ledger: std.json.Value
+    reused: bool
+}
+
+priv fn render_plan_audio(
+    mut ctx: pe_plugin.AuthorCtx,
+    plan: PlanRecord,
+    scene: CinemaScene,
+    mut d: Director,
+    cfg: PlanSettings,
+    resume_mode: bool,
+    existing_manifest: Option<std.json.Value>,
+    existing_files: std.json.Value,
+    resume_blobs: pe_codec.SortedMap<Vec<u8>>,
+    mut manifest_files: JObj,
+) -> RenderAudioOut fails { pe_plugin.PluginError } {
+    if !cfg.has("wav") {
+        return RenderAudioOut { receipt: jnull(), mix_ledger: jnull(), reused: false }
+    }
+    let sched = d.audio_full(cfg) catch { e => fail to_plugin_err(e) }
+    let expected_in = jfingerprint(sched)
+    if resume_mode {
+        if existing_manifest is .Some(em) {
+            if jget(em, "audio") is .Some(arec) && arec.is_object() {
+                let ok_a = try verify_committed_audio(arec, plan.id, cfg, .Some(expected_in), |fname: str, meta: std.json.Value| -> Result<(), CinemaError> {
+                    let .Some(b) = resume_blobs.get_view(fname) else { return .Err(cin_err("missing ${fname}")) }
+                    let exp_sha = jread_str(meta, "sha256", "", fname) catch { e => return .Err(e) }
+                    if pe_codec.sha256(b.view_of()) != exp_sha { return .Err(cin_err("sha mismatch ${fname}")) }
+                    .Ok(())
+                })
+                if ok_a is .Ok(_) {
+                    let mix_ledger = match jget(em, "mixLedger") { .Some(ml) => move ml, .None => jnull() }
+                    let sfiles = cfg.sound()
+                    for si in 0u64..sfiles.len() {
+                        if jget(existing_files, sfiles[si]) is .Some(ef) { manifest_files.put(sfiles[si].clone(), move ef) }
+                    }
+                    if jget(existing_files, "mix.json") is .Some(ef) { manifest_files.put("mix.json", move ef) }
+                    return RenderAudioOut { receipt: jclone(arec), mix_ledger: move mix_ledger, reused: true }
+                }
+            }
+        }
+    }
+    let synth = synthesize_film_audio(plan.id, scene, sched, cfg.stems.view_of()) catch { e => fail to_plugin_err(e) }
+    let wav_copy = Vec.with_capacity<u8>(synth.master_wav.len())
+    for k in 0u64..synth.master_wav.len() { wav_copy.push(synth.master_wav[k]) }
+    let wav_dig = ctx.keep("wav", move wav_copy)
+    manifest_files.put("mix.wav", blob_meta_entry("mix.wav", wav_dig, "wav", synth.master_wav.view_of()))
+    for si in 0u64..cfg.stems.len() {
+        let st = cfg.stems[si]
+        if synth.stem_wavs.get_view(st) is .Some(sw) {
+            let sc = Vec.with_capacity<u8>(sw.len())
+            for k in 0u64..sw.len() { sc.push(sw[k]) }
+            let sdig = ctx.keep("wav", move sc)
+            let sp = "stems/${st}.wav"
+            manifest_files.put(sp.clone(), blob_meta_entry(sp, sdig, "wav", sw.view_of()))
+        }
+    }
+    let mix_str = jencode_canonical(synth.mix_json)
+    let mix_bytes = jstr_to_vec(mix_str)
+    let mb_copy = Vec.with_capacity<u8>(mix_bytes.len())
+    for k in 0u64..mix_bytes.len() { mb_copy.push(mix_bytes[k]) }
+    let mix_dig = ctx.keep("json", move mb_copy)
+    manifest_files.put("mix.json", blob_meta_entry("mix.json", mix_dig, "json", mix_bytes.view_of()))
+    RenderAudioOut { receipt: move synth.receipt_json, mix_ledger: move synth.mix_json, reused: false }
+}
+
+priv fn try_reuse_committed_frame(
+    plan: PlanRecord,
+    mut d: Director,
+    cfg: PlanSettings,
+    planes: [str],
+    frame: u32,
+    fk: str,
+    f6: str,
+    tc: str,
+    need_contact_rgb: bool,
+    mrg_has_aov: bool,
+    existing_receipts: pe_codec.SortedMap<std.json.Value>,
+    existing_files: std.json.Value,
+    resume_blobs: pe_codec.SortedMap<Vec<u8>>,
+    mut summary_acc: InspectionSummary,
+    mut manifest_files: JObj,
+    mut mrg_exr_entries: pe_codec.SortedMap<std.json.Value>,
+    mut frame_rgbs: pe_codec.SortedMap<Vec<u8>>,
+    mut frame_receipts_obj: JObj,
+    mut frame_receipts_map: pe_codec.SortedMap<std.json.Value>,
+) -> bool fails { pe_plugin.PluginError } {
+    let .Some(prev_rec) = existing_receipts.get_view(fk) else { return false }
+    let r_files = match jget(prev_rec, "files") { .Some(v) => move v, .None => jobj_empty() }
+    let r_sched = match jget(prev_rec, "schedule") { .Some(v) => move v, .None => jobj_empty() }
+    let r_samp = match jget(prev_rec, "sample") { .Some(v) => move v, .None => jobj_empty() }
+    let r_tc = jread_str(prev_rec, "timecode", "", "receipt") catch { _ => "" }
+    let r_seal = jread_str(prev_rec, "seal", "", "receipt") catch { _ => "" }
+    let exp_seal = seal_frame_receipt(ReceiptSealInput {
+        plan_id: plan.id.clone(), frame,
+        files_json: jencode_canonical(r_files),
+        schedule_json: jencode_canonical(r_sched),
+        sample_json: jencode_canonical(r_samp),
+        timecode: r_tc.clone()
+    })
+    if r_tc != tc || r_seal != exp_seal { return false }
+    for pi in 0u64..planes.len() {
+        let cmd = d.plane(frame, planes[pi], cfg) catch { e => fail to_plugin_err(e) }
+        let exp_sd = jfingerprint(cmd)
+        let got_sd = jread_str(r_sched, planes[pi], "", "sched") catch { _ => "" }
+        if got_sd != exp_sd { return false }
+        let imgs = cfg.images(frame, planes[pi])
+        for ii in 0u64..imgs.len() {
+            let ip = imgs[ii]
+            let .Some(b) = resume_blobs.get_view(ip) else { return false }
+            let exp_sha = match jget(r_files, ip) {
+                .Some(m) => jread_str(m, "sha256", "", ip) catch { _ => "" }
+                .None => ""
+            }
+            if exp_sha.is_empty() || pe_codec.sha256(b.view_of()) != exp_sha { return false }
+        }
+    }
+    summary_acc.accept(frame, r_samp, cfg.review)
+    for pi in 0u64..planes.len() {
+        let imgs = cfg.images(frame, planes[pi])
+        for ii in 0u64..imgs.len() {
+            let ip = imgs[ii]
+            if jget(existing_files, ip) is .Some(ef) { manifest_files.put(ip.clone(), move ef) }
+        }
+    }
+    if mrg_has_aov {
+        let mp = "mrg/${f6}.exr"
+        if jget(existing_files, mp) is .Some(ef) {
+            manifest_files.put(mp.clone(), jclone(ef))
+            let _ = mrg_exr_entries.insert(fk.clone(), move ef)
+        }
+    }
+    if cfg.has("png") && need_contact_rgb {
+        let pp = "png/${f6}.png"
+        if resume_blobs.get_view(pp) is .Some(pb) {
+            if (try decode_png_rgb8(pb.view_of())) is .Ok((_, _, rgb)) {
+                let _ = frame_rgbs.insert(fk.clone(), move rgb)
+            }
+        }
+    }
+    frame_receipts_obj.put(fk.clone(), jclone(prev_rec))
+    let _ = frame_receipts_map.insert(fk.clone(), jclone(prev_rec))
+    true
+}
+
+priv fn prefetch_gpu_batch_blobs(
+    mut ctx: pe_plugin.AuthorCtx,
+    cfg: PlanSettings,
+    planes: [str],
+    frames_to_render: [u32],
+    gpu_frames: std.json.Value,
+    contact_set: pe_codec.SortedMap<u8>,
+    mrg_burn_tmpl: Option<str>,
+    mrg_has_aov: bool,
+    iface_mode: str,
+) -> pe_codec.SortedMap<Vec<u8>> fails { pe_plugin.PluginError } {
+    let fetched = pe_codec.SortedMap.new<Vec<u8>>()
+    for idx in 0u64..frames_to_render.len() {
+        let frame = frames_to_render[idx]
+        let fk = "${frame}"
+        let .Some(fresp) = jget(gpu_frames, fk) else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "cinema.gpu_render omitted frame ${frame}" }
+        }
+        let need_contact = contact_set.contains(fk)
+        let worker_has_ml_exr = jget(fresp, "multilayerExr") is .Some(.Object { .. })
+        let worker_stamped_burn = jread_bool(fresp, "burnInStamped", false, "gpu") catch { _ => false }
+        let need_mrg_burn_png = (mrg_burn_tmpl is .Some(_)) && cfg.has("png") && !worker_stamped_burn
+        let need_mrg_exr_build = mrg_has_aov && !worker_has_ml_exr
+        if cfg.has("png") && (need_contact || need_mrg_burn_png) {
+            if jget(fresp, "png") is .Some(pm) {
+                let pdig = jread_str(pm, "digest", "", "gpu.png") catch { _ => "" }
+                if !pdig.is_empty() && !fetched.contains(pdig) {
+                    if ctx.stored(pdig, "png")? is .Some(bs) { let _ = fetched.insert(pdig, move bs) }
+                }
+            }
+        }
+        if need_mrg_exr_build {
+            if jget(fresp, "exr") is .Some(em) {
+                let edig = jread_str(em, "digest", "", "gpu.exr") catch { _ => "" }
+                if !edig.is_empty() && !fetched.contains(edig) {
+                    if ctx.stored(edig, "exr")? is .Some(bs) { let _ = fetched.insert(edig, move bs) }
+                }
+            }
+            if jget(fresp, "subframes") is .Some(.List { items: sfs }) {
+                for sfi in 0u64..sfs.len() {
+                    let sdig = jread_str(sfs[sfi], "digest", "", "gpu.subframe") catch { _ => "" }
+                    let sfmt = jread_str(sfs[sfi], "format", "f32rgba", "gpu.subframe") catch { _ => "f32rgba" }
+                    if !sdig.is_empty() && !fetched.contains(sdig) {
+                        if ctx.stored(sdig, sfmt)? is .Some(bs) { let _ = fetched.insert(sdig, move bs) }
+                    }
+                }
+            }
+        }
+        let need_beauty_linear = (cfg.has("exr") && !(jget(fresp, "exr") is .Some(.Object { .. })))
+            || (cfg.has("png") && !(jget(fresp, "png") is .Some(.Object { .. })))
+            || need_mrg_exr_build
+        if need_beauty_linear {
+            if jget(fresp, "beautyLinear") is .Some(bm) {
+                let bdig = jread_str(bm, "digest", "", "gpu.beautyLinear") catch { _ => "" }
+                let bfmt = jread_str(bm, "format", "f32rgba", "gpu.beautyLinear") catch { _ => "f32rgba" }
+                if !bdig.is_empty() && !fetched.contains(bdig) {
+                    if ctx.stored(bdig, bfmt)? is .Some(bs) { let _ = fetched.insert(bdig, move bs) }
+                }
+            }
+        }
+        if iface_mode != "off" {
+            let need_iface_rgba = ((iface_mode == "separate" || iface_mode == "both") && !(jget(fresp, "interfacePng") is .Some(.Object { .. })))
+                || ((iface_mode == "composite" || iface_mode == "both") && !(jget(fresp, "png") is .Some(.Object { .. })))
+            if need_iface_rgba {
+                if jget(fresp, "interfaceRgba") is .Some(im) {
+                    let idig = jread_str(im, "digest", "", "gpu.interfaceRgba") catch { _ => "" }
+                    let ifmt = jread_str(im, "format", "rgba8", "gpu.interfaceRgba") catch { _ => "rgba8" }
+                    if !idig.is_empty() && !fetched.contains(idig) {
+                        if ctx.stored(idig, ifmt)? is .Some(bs) { let _ = fetched.insert(idig, move bs) }
+                    }
+                }
+            }
+        }
+        if jget(fresp, "passes") is .Some(passes_obj) {
+            for pi in 0u64..planes.len() {
+                let pname = planes[pi]
+                if pname == "beauty" { continue }
+                if jget(passes_obj, pname) is .Some(pm) {
+                    let pfmt = jread_str(pm, "format", "f32rgba", pname) catch { _ => "f32rgba" }
+                    if pfmt != "exr" || need_mrg_exr_build {
+                        let pdig = jread_str(pm, "digest", "", pname) catch { _ => "" }
+                        if !pdig.is_empty() && !fetched.contains(pdig) {
+                            if ctx.stored(pdig, pfmt)? is .Some(bs) { let _ = fetched.insert(pdig, move bs) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fetched
+}
+
+priv struct GpuFramePlanesResult {
+    decoded_planes: pe_codec.SortedMap<Vec<[f32; 4]>>
+    beauty_rgb_opt: Option<Vec<u8>>
+    beauty_png_digest_str: str
+    reused_passes: u64
+    rendered_passes: u64
+}
+
+priv fn seal_gpu_frame_planes(
+    mut ctx: pe_plugin.AuthorCtx,
+    plan: PlanRecord,
+    cfg: PlanSettings,
+    planes: [str],
+    frame: u32,
+    fk: str,
+    f6: str,
+    has_pt: bool,
+    need_contact_rgb: bool,
+    iface_mode: str,
+    mrg_has_aov: bool,
+    has_burn_tmpl: bool,
+    sample: std.json.Value,
+    fresp: std.json.Value,
+    pcmds: pe_codec.SortedMap<std.json.Value>,
+    fetched: pe_codec.SortedMap<Vec<u8>>,
+    mut f_files: JObj,
+    mut f_sched: JObj,
+    mut reports_o: JObj,
+    mut manifest_files: JObj,
+    mut frame_rgbs: pe_codec.SortedMap<Vec<u8>>,
+) -> GpuFramePlanesResult fails { pe_plugin.PluginError } {
+    let decoded_planes = pe_codec.SortedMap.new<Vec<[f32; 4]>>()
+    let beauty_rgb_opt: Option<Vec<u8>> = .None
+    let beauty_png_digest_str = ""
+    let reused_passes: u64 = 0u64
+    let rendered_passes: u64 = 0u64
+
+    let iface_rgba_opt: Option<Vec<u8>> = if iface_mode != "off" {
+        match jget(fresp, "interfaceRgba") {
+            .Some(im) => {
+                let idig = jread_str(im, "digest", "", "gpu.interfaceRgba") catch { _ => "" }
+                match fetched.get_view(idig) {
+                    .Some(raw) => {
+                        let cp = Vec.with_capacity<u8>(raw.len())
+                        for k in 0u64..raw.len() { cp.push(raw[k]) }
+                        .Some(move cp)
+                    }
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+    } else { .None }
+
+    for pi in 0u64..planes.len() {
+        let pname = planes[pi]
+        if pcmds.get_view(pname) is .Some(pcmd) {
+            f_sched.put(pname.clone(), jstr(jfingerprint(pcmd)))
+        }
+        if pname == "beauty" {
+            let linear_opt: Option<Vec<[f32; 4]>> = match jget(fresp, "beautyLinear") {
+                .Some(bm) => {
+                    let bdig = jread_str(bm, "digest", "", "gpu.beautyLinear") catch { _ => "" }
+                    match fetched.get_view(bdig) {
+                        .Some(raw) => .Some(decode_rgba32f_le(raw.view_of(), cfg.width, cfg.height) catch { e => fail to_plugin_err(e) })
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+            if jget(fresp, "beautyReport") is .Some(brep) && brep.is_object() {
+                reports_o.put("beauty", move brep)
+            } else if linear_opt is .Some(lin) {
+                reports_o.put("beauty", compute_linear_beauty_report(lin.view_of(), cfg.width, cfg.height, cfg.temporal * cfg.spatial))
+            } else {
+                let zero_rep = JObj.new()
+                zero_rep.put("samples", ju32(cfg.temporal * cfg.spatial))
+                zero_rep.put("gpuBytes", ju64(cfg.width.to_u64() * cfg.height.to_u64() * 16u64))
+                zero_rep.put("wasmBytes", ju64(0u64))
+                reports_o.put("beauty", zero_rep.build())
+            }
+
+            if cfg.has("exr") {
+                let ep = "exr/${f6}.exr"
+                if jget(fresp, "exr") is .Some(em) && em.is_object() {
+                    let ent = gpu_meta_entry(ep.clone(), "exr", em)?
+                    f_files.put(ep.clone(), jclone(ent))
+                    manifest_files.put(ep, move ent)
+                } else if linear_opt is .Some(lin) {
+                    let exr = encode_exr_plane("beauty", frame, cfg.width, cfg.height, plan.sequence.fps, has_pt, lin.view_of(), sample) catch { e => fail to_plugin_err(e) }
+                    let ec = Vec.with_capacity<u8>(exr.len())
+                    for k in 0u64..exr.len() { ec.push(exr[k]) }
+                    let edig = ctx.keep("exr", move ec)
+                    let ent = blob_meta_entry(ep.clone(), edig, "exr", exr.view_of())
+                    f_files.put(ep.clone(), jclone(ent))
+                    manifest_files.put(ep, move ent)
+                } else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "GPU render worker omitted beauty EXR/linear buffer for frame ${frame}" }
+                }
+            }
+
+            if cfg.has("png") {
+                let pp = "png/${f6}.png"
+                if jget(fresp, "png") is .Some(pm) && pm.is_object() {
+                    let ent = gpu_meta_entry(pp.clone(), "png", pm)?
+                    let pdig = jread_str(pm, "digest", "", "gpu.png") catch { _ => "" }
+                    beauty_png_digest_str = pdig.clone()
+                    f_files.put(pp.clone(), jclone(ent))
+                    manifest_files.put(pp, move ent)
+                    if need_contact_rgb {
+                        if fetched.get_view(pdig) is .Some(pb) {
+                            let (_, _, rgb) = decode_png_rgb8(pb.view_of()) catch { e => fail to_plugin_err(e) }
+                            let _ = frame_rgbs.insert(fk.clone(), move rgb)
+                        }
+                    }
+                } else if linear_opt is .Some(lin) {
+                    let look = display_look_from_sample(sample) catch { e => fail to_plugin_err(e) }
+                    let rgb = match iface_rgba_opt {
+                        .Some(ref_if) => if iface_mode == "composite" || iface_mode == "both" {
+                            display_transform_rgb8_with_interface(cfg.width, cfg.height, lin.view_of(), look, .Some(ref_if.view_of())) catch { e => fail to_plugin_err(e) }
+                        } else {
+                            display_transform_rgb8(cfg.width, cfg.height, lin.view_of(), look) catch { e => fail to_plugin_err(e) }
+                        }
+                        .None => display_transform_rgb8(cfg.width, cfg.height, lin.view_of(), look) catch { e => fail to_plugin_err(e) }
+                    }
+                    let png = encode_rgb8_png(cfg.width, cfg.height, rgb.view_of()) catch { e => fail to_plugin_err(e) }
+                    let pc = Vec.with_capacity<u8>(png.len())
+                    for k in 0u64..png.len() { pc.push(png[k]) }
+                    let pdig = ctx.keep("png", move pc)
+                    let ent = blob_meta_entry(pp.clone(), pdig, "png", png.view_of())
+                    f_files.put(pp.clone(), jclone(ent))
+                    manifest_files.put(pp, move ent)
+                    if has_burn_tmpl {
+                        let rgb_cp = Vec.with_capacity<u8>(rgb.len())
+                        for k in 0u64..rgb.len() { rgb_cp.push(rgb[k]) }
+                        beauty_rgb_opt = .Some(move rgb_cp)
+                    }
+                    if need_contact_rgb {
+                        let _ = frame_rgbs.insert(fk.clone(), move rgb)
+                    }
+                } else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "GPU render worker omitted beauty PNG for frame ${frame}" }
+                }
+            }
+            if mrg_has_aov {
+                if linear_opt is .Some(lin) {
+                    let _ = decoded_planes.insert("beauty", move lin)
+                } else if jget(fresp, "exr") is .Some(em) {
+                    let edig = jread_str(em, "digest", "", "gpu.exr") catch { _ => "" }
+                    if fetched.get_view(edig) is .Some(eb) {
+                        if (try decode_exr_plane(eb.view_of())) is .Ok(dexr) {
+                            let _ = decoded_planes.insert("beauty", move dexr.rgba)
+                        }
+                    }
+                }
+            }
+        } else {
+            let pp = "passes/${pname}/${f6}.exr"
+            let passes_obj = match jget(fresp, "passes") { .Some(po) => move po, .None => jobj_empty() }
+            let .Some(pm) = jget(passes_obj, pname) else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "GPU render worker omitted pass '${pname}' for frame ${frame}" }
+            }
+            let kept = JObj.new()
+            kept.put("draws", ju32(0u32))
+            kept.put("source", jstr("beauty"))
+            reports_o.put(pname.clone(), kept.build())
+            let pfmt = jread_str(pm, "format", "f32rgba", pname) catch { _ => "f32rgba" }
+            if pfmt == "exr" {
+                let ent = gpu_meta_entry(pp.clone(), "exr", pm)?
+                f_files.put(pp.clone(), jclone(ent))
+                manifest_files.put(pp, move ent)
+                if mrg_has_aov {
+                    let pdig = jread_str(pm, "digest", "", pname) catch { _ => "" }
+                    if fetched.get_view(pdig) is .Some(pb) {
+                        if (try decode_exr_plane(pb.view_of())) is .Ok(dexr) {
+                            let _ = decoded_planes.insert(pname.clone(), move dexr.rgba)
+                        }
+                    }
+                }
+            } else {
+                let pdig = jread_str(pm, "digest", "", pname) catch { _ => "" }
+                let .Some(raw) = fetched.get_view(pdig) else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "missing GPU pass buffer '${pname}' for frame ${frame}" }
+                }
+                let linear = decode_rgba32f_le(raw.view_of(), cfg.width, cfg.height) catch { e => fail to_plugin_err(e) }
+                let exr = encode_exr_plane(pname, frame, cfg.width, cfg.height, plan.sequence.fps, has_pt, linear.view_of(), sample) catch { e => fail to_plugin_err(e) }
+                let ec = Vec.with_capacity<u8>(exr.len())
+                for k in 0u64..exr.len() { ec.push(exr[k]) }
+                let edig = ctx.keep("exr", move ec)
+                let ent = blob_meta_entry(pp.clone(), edig, "exr", exr.view_of())
+                f_files.put(pp.clone(), jclone(ent))
+                manifest_files.put(pp, move ent)
+                if mrg_has_aov {
+                    let _ = decoded_planes.insert(pname.clone(), move linear)
+                }
+            }
+        }
+        if jget(fresp, "cached") is .Some(.Bool { value: true }) { reused_passes += 1u64 }
+        else { rendered_passes += 1u64 }
+    }
+
+    if iface_mode == "separate" || iface_mode == "both" {
+        let ip = "interface/${f6}.png"
+        if jget(fresp, "interfacePng") is .Some(im) && im.is_object() {
+            let ent = gpu_meta_entry(ip.clone(), "png", im)?
+            f_files.put(ip.clone(), jclone(ent))
+            manifest_files.put(ip, move ent)
+        } else if iface_rgba_opt is .Some(ref_if) {
+            let ipng = encode_rgba8_png(cfg.width, cfg.height, ref_if.view_of()) catch { e => fail to_plugin_err(e) }
+            let ic = Vec.with_capacity<u8>(ipng.len())
+            for k in 0u64..ipng.len() { ic.push(ipng[k]) }
+            let idig = ctx.keep("png", move ic)
+            let ent = blob_meta_entry(ip.clone(), idig, "png", ipng.view_of())
+            f_files.put(ip.clone(), jclone(ent))
+            manifest_files.put(ip, move ent)
+        } else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "GPU render worker omitted interface layer for frame ${frame}" }
+        }
+    }
+
+    GpuFramePlanesResult {
+        decoded_planes: move decoded_planes
+        beauty_rgb_opt: move beauty_rgb_opt
+        beauty_png_digest_str
+        reused_passes
+        rendered_passes
+    }
+}
+
+/// preview worker via `AuthorCtx.script("cinema.gpu_render", "batch", ...)` (ZERO CPU box fallback),
+/// verifying/sealing every frame receipt, and committing `documents/<plan_id>.manifest.json`.
+fn execute_render_in_ctx(
+    mut ctx: pe_plugin.AuthorCtx,
+    scene: CinemaScene,
+    plan: PlanRecord,
+    render_args: std.json.Value,
+    resume_mode: bool,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let existing_manifest: Option<std.json.Value> = if resume_mode { load_manifest_opt(mut ctx, plan.id)? } else { .None }
+    let existing_receipts = match existing_manifest {
+        .Some(em) => extract_frame_receipts(em)
+        .None => pe_codec.SortedMap.new<std.json.Value>()
+    }
+    let existing_files = match existing_manifest {
+        .Some(em) => match jget(em, "files") { .Some(f) => move f, .None => jobj_empty() }
+        .None => jobj_empty()
+    }
+    let resume_blobs = pe_codec.SortedMap.new<Vec<u8>>()
+    if resume_mode {
+        if existing_manifest is .Some(em) {
+            let paths = collect_all_manifest_paths(plan, em)
+            resume_blobs = prefetch_manifest_blobs(mut ctx, em, paths.view_of())?
+        }
+    }
+
+    let take = build_take_for_plan(mut ctx, scene.clone_scene(), plan)?
+    let d = Director {
+        scene: scene.clone_scene()
+        seq: plan.sequence.clone_seq()
+        take: move take
+        width: plan.settings.width
+        height: plan.settings.height
+    }
+    let inspector = Inspector.new(mut d, plan.settings.review) catch { e => fail to_plugin_err(e) }
+    let summary_acc = InspectionSummary.new()
+    let cfg = plan.settings
+    let planes = cfg.planes()
+    let has_pt = cfg.path_trace_json is .Some(_)
+    let mrg_opt: Option<MovieRenderGraph> = match cfg.render_graph_json {
+        .Some(rgj) => match (try parse_json_str(rgj)) {
+            .Ok(rgv) => match (try MovieRenderGraph.from_json(rgv)) { .Ok(g) => .Some(move g), .Err(_) => .None }
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+    let mrg_sched_opt: Option<MrgSchedule> = match mrg_opt {
+        .Some(g) => match (try g.compile_schedule()) { .Ok(sc) => .Some(move sc), .Err(_) => .None }
+        .None => .None
+    }
+    let (mrg_cg_on, mrg_cg_exp, mrg_cg_con, mrg_cg_sat, _): (bool, f64, f64, f64, str) = match mrg_opt {
+        .Some(g) => mrg_color_grade_params(g)
+        .None => (false, 0.0f64, 1.0f64, 1.0f64, "")
+    }
+    let mrg_cfg = MrgExecConfig {
+        seed: match cfg.sampling_seed { .Some(sv) => sv, .None => scene.seed }
+        burn_tmpl: match mrg_opt { .Some(g) => g.burn_in_template(), .None => .None }
+        cg_on: mrg_cg_on, cg_exp: mrg_cg_exp, cg_con: mrg_cg_con, cg_sat: mrg_cg_sat
+        has_aov: match mrg_opt { .Some(g) => g.has_aov_export(), .None => false }
+    }
+    let mrg_state = MrgExecState.new(plan.id)
+    let iface_mode: str = match cfg.interface_json {
+        .Some(ij) => match (try parse_json_str(ij)) {
+            .Ok(iv) => jread_str(iv, "mode", "off", "interface") catch { _ => "off" }
+            .Err(_) => "off"
+        }
+        .None => "off"
+    }
+
+    let manifest_files = JObj.new()
+    let audio_out = render_plan_audio(
+        mut ctx, plan, scene, mut d, cfg, resume_mode,
+        existing_manifest, existing_files, resume_blobs, mut manifest_files,
+    )?
+
+    let frame_rgbs = pe_codec.SortedMap.new<Vec<u8>>()
+    let contact_set = pe_codec.SortedMap.new<u8>()
+    if cfg.has("png") {
+        if (try select_contact_tiles(plan.sequence, cfg.sheet, cfg.frames.view_of(), cfg.selection.view_of())) is .Ok(ctiles) {
+            for ci in 0u64..ctiles.len() { let _ = contact_set.insert("${ctiles[ci]}", 1u8) }
+        }
+    }
+    let frame_receipts_map = pe_codec.SortedMap.new<std.json.Value>()
+    let frame_receipts_obj = JObj.new()
+    let stats = RenderGpuStats {
+        readback_bytes: 0u64, browser_batches: 0u64, player_restarts: 0u64,
+        gpu_peak: 0u64, wasm_peak: 0u64, seconds: 0.0,
+        backend: "", adapter: "", tier: "",
+        rendered_frames: 0u64, reused_frames: 0u64, rendered_passes: 0u64, reused_passes: 0u64,
+    }
+
+    let frames_to_render = Vec.new<u32>()
+    let frame_samples = Vec.new<std.json.Value>()
+    let frame_plane_cmds = Vec.new<pe_codec.SortedMap<std.json.Value>>()
+    for fi in 0u64..cfg.frames.len() {
+        let frame = cfg.frames[fi]
+        let f6 = pad_u32(frame, 6u64)
+        let fk = "${frame}"
+        let tc = timecode(frame, plan.sequence.fps)
+        let need_contact_rgb = contact_set.contains(fk)
+        if resume_mode && try_reuse_committed_frame(
+            plan, mut d, cfg, planes.view_of(), frame, fk, f6, tc, need_contact_rgb, mrg_cfg.has_aov,
+            existing_receipts, existing_files, resume_blobs, mut summary_acc, mut manifest_files,
+            mut mrg_state.exr_entries, mut frame_rgbs, mut frame_receipts_obj, mut frame_receipts_map,
+        )? {
+            stats.reused_frames += 1u64
+            stats.reused_passes += planes.len()
+            continue
+        }
+        let sample = inspector.sample(mut d, frame) catch { e => fail to_plugin_err(e) }
+        let pmap = pe_codec.SortedMap.new<std.json.Value>()
+        for pi in 0u64..planes.len() {
+            let pname = planes[pi]
+            let pcmd = d.plane(frame, pname, cfg) catch { e => fail to_plugin_err(e) }
+            let _ = pmap.insert(pname.clone(), move pcmd)
+        }
+        frames_to_render.push(frame)
+        frame_samples.push(move sample)
+        frame_plane_cmds.push(move pmap)
+    }
+
+    if !frames_to_render.is_empty() {
+        let batch_req_json = build_cinema_gpu_batch_request(
+            ctx.revision, scene, plan, mut d, render_args,
+            frames_to_render.view_of(), frame_samples.view_of(), frame_plane_cmds.view_of(),
+            planes.view_of(), iface_mode, contact_set,
+        )?
+        let gpu_text = ctx.script("cinema.gpu_render", "batch", batch_req_json)?
+        if gpu_text.is_empty() {
+            fail pe_plugin.refused(
+                "gpu_renderer_unavailable",
+                "Cinema rendering requires the real GPU preview worker (psychoengine-player --preview-worker or browser tools/preview.mjs); CPU fallback is disabled.",
+                "{}",
+            )
+        }
+        let gpu_resp = parse_json_str(gpu_text) catch { e => fail to_plugin_err(e) }
+        if !(jread_bool(gpu_resp, "ok", false, "cinema.gpu_render") catch { _ => false }) {
+            let rcode = jread_str(gpu_resp, "code", "gpu_render_failed", "cinema.gpu_render") catch { _ => "gpu_render_failed" }
+            let rmsg = jread_str(gpu_resp, "message", "GPU film render failed", "cinema.gpu_render") catch { _ => "GPU film render failed" }
+            let rdet = match jget(gpu_resp, "details") {
+                .Some(.Str { value }) => value
+                .Some(v) => jencode_canonical(v)
+                .None => "{}"
+            }
+            fail pe_plugin.refused(rcode, rmsg, rdet)
+        }
+        stats.backend = jread_str(gpu_resp, "backend", "", "cinema.gpu_render") catch { _ => "" }
+        stats.adapter = jread_str(gpu_resp, "adapter", "", "cinema.gpu_render") catch { _ => "" }
+        stats.tier = jread_str(gpu_resp, "tier", "", "cinema.gpu_render") catch { _ => "" }
+        if jget(gpu_resp, "profile") is .Some(gp) {
+            stats.readback_bytes = jread_u64(gp, "readbackBytes", 0u64, "gpu.profile") catch { _ => 0u64 }
+            stats.browser_batches = jread_u64(gp, "browserBatches", 1u64, "gpu.profile") catch { _ => 1u64 }
+            stats.wasm_peak = jread_u64(gp, "peakWasmBytes", 0u64, "gpu.profile") catch { _ => 0u64 }
+            stats.gpu_peak = jread_u64(gp, "peakGpuBytesEstimate", 0u64, "gpu.profile") catch { _ => 0u64 }
+            stats.player_restarts = jread_u64(gp, "playerRestarts", 0u64, "gpu.profile") catch { _ => 0u64 }
+            stats.seconds = jread_f64(gp, "seconds", 0.0, "gpu.profile") catch { _ => 0.0 }
+        }
+        let gpu_frames = match jget(gpu_resp, "frames") {
+            .Some(fv) => if fv.is_object() { move fv } else { fail pe_plugin.PluginError.ValidationFailed { reason: "cinema.gpu_render missing frames object" } }
+            .None => fail pe_plugin.PluginError.ValidationFailed { reason: "cinema.gpu_render missing frames object" }
+        }
+        let fetched = prefetch_gpu_batch_blobs(
+            mut ctx, cfg, planes.view_of(), frames_to_render.view_of(), gpu_frames,
+            contact_set, mrg_cfg.burn_tmpl, mrg_cfg.has_aov, iface_mode,
+        )?
+        for idx in 0u64..frames_to_render.len() {
+            let frame = frames_to_render[idx]
+            let f6 = pad_u32(frame, 6u64)
+            let fk = "${frame}"
+            let tc = timecode(frame, plan.sequence.fps)
+            let need_contact_rgb = contact_set.contains(fk)
+            let sample = jclone(frame_samples[idx])
+            summary_acc.accept(frame, sample, cfg.review)
+            let .Some(fresp) = jget(gpu_frames, fk) else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "cinema.gpu_render omitted frame ${frame}" }
+            }
+            let f_files = JObj.new()
+            let f_sched = JObj.new()
+            let reports_o = JObj.new()
+            let p_res = seal_gpu_frame_planes(
+                mut ctx, plan, cfg, planes.view_of(), frame, fk, f6, has_pt, need_contact_rgb,
+                iface_mode, mrg_cfg.has_aov, mrg_cfg.burn_tmpl is .Some(_), sample, fresp,
+                frame_plane_cmds[idx], fetched, mut f_files, mut f_sched, mut reports_o, mut manifest_files, mut frame_rgbs,
+            )?
+            stats.reused_passes += p_res.reused_passes
+            stats.rendered_passes += p_res.rendered_passes
+
+            if mrg_opt is .Some(mrg) && mrg_sched_opt is .Some(mrg_sched) {
+                process_frame_mrg_outputs(
+                    mut ctx, mrg, mrg_sched, mrg_cfg, plan, mut d, cfg, frame, fk, f6, need_contact_rgb,
+                    sample, fresp, fetched, mut p_res.decoded_planes, move p_res.beauty_rgb_opt,
+                    p_res.beauty_png_digest_str, mut f_files, mut manifest_files, mut frame_rgbs, mut mrg_state,
+                )?
+            }
+
+            let f_files_v = f_files.build()
+            let f_sched_v = f_sched.build()
+            let seal = seal_frame_receipt(ReceiptSealInput {
+                plan_id: plan.id.clone(), frame,
+                files_json: jencode_canonical(f_files_v),
+                schedule_json: jencode_canonical(f_sched_v),
+                sample_json: jencode_canonical(sample),
+                timecode: tc.clone()
+            })
+            let rec = JObj.new()
+            rec.put("plan", jstr(plan.id))
+            rec.put("frame", ju32(frame))
+            rec.put("timecode", jstr(tc))
+            rec.put("files", move f_files_v)
+            rec.put("schedule", move f_sched_v)
+            rec.put("sample", move sample)
+            rec.put("reports", reports_o.build())
+            rec.put("seal", jstr(seal))
+            let rec_v = rec.build()
+            frame_receipts_obj.put(fk.clone(), jclone(rec_v))
+            let _ = frame_receipts_map.insert(fk, move rec_v)
+            if jget(fresp, "cached") is .Some(.Bool { value: true }) { stats.reused_frames += 1u64 }
+            else { stats.rendered_frames += 1u64 }
+        }
+    }
+
+    let contact_digest: Option<str> = .None
+    let contact_map = jnull()
+    if cfg.has("png") && !frame_rgbs.is_empty() {
+        let (sheet_png, map_v) = render_contact_sheet(plan.sequence, cfg, frame_rgbs, frame_receipts_map) catch { e => fail to_plugin_err(e) }
+        let sc = Vec.with_capacity<u8>(sheet_png.len())
+        for k in 0u64..sheet_png.len() { sc.push(sheet_png[k]) }
+        let sdig = ctx.keep("png", move sc)
+        manifest_files.put("contact.png", blob_meta_entry("contact.png", sdig, "png", sheet_png.view_of()))
+        contact_digest = .Some(sdig)
+        contact_map = move map_v
+    }
+
+    let trace_summary = WriterDone.new()
+    for i in 0u64..cfg.frames.len() {
+        let frame = cfg.frames[i]
+        let .Some(receipt) = frame_receipts_map.get_view("${frame}") else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "missing receipt for frame ${frame}" }
+        }
+        let path = "frames/${pad_u32(frame, 6u64)}.json"
+        let bytes = std.bytes.of_str(jencode_canonical(receipt))
+        let digest = ctx.keep("json", bytes.clone())
+        manifest_files.put(path.clone(), blob_meta_entry(path, digest, "json", bytes.view_of()))
+        if has_pt {
+            if jget(receipt, "reports") is .Some(reports) && jget(reports, "beauty") is .Some(beauty) {
+                trace_summary.add(frame, jnull(), beauty)
+            }
+        }
+    }
+    let inspection = summary_acc.finish(plan.sequence, cfg.review, cfg.range, cfg.frames.len())
+    let mrg_report_opt = build_mrg_final_report(mrg_opt, mrg_sched_opt, mrg_cfg, plan, mut d, cfg, mut mrg_state)
+    build_render_manifest_and_response(
+        mut ctx, plan, cfg, planes.view_of(), stats, audio_out.reused, audio_out.receipt, audio_out.mix_ledger,
+        move manifest_files.build(), move frame_receipts_obj.build(), contact_digest, move contact_map,
+        move inspection, mrg_report_opt, trace_summary,
+    )?
+}

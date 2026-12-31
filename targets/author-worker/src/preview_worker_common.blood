@@ -1,0 +1,519 @@
+/// Authoring preview worker core helpers, JSON readers, text hashing, and scene state types.
+namespace pe_player_desktop
+
+/// Authoring-only preview worker entrypoint (`target/native/authoring/psychoengine-player`).
+/// Holds the full GPU Path Tracer, Light Baker, diagnostics, sweep, clip, and debug-draw worker loop.
+/// Never linked into the shipping game player (`pe_player_desktop.main`).
+pub fn run_authoring_vertical_slice(cli: DesktopCli) -> Result<DesktopRunSummary, str>
+needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Threads,
+    std.sys.Net,
+    std.sys.Poll,
+    pe.ffi.sdl3.Sdl3Raw,
+    pe.ffi.wgpu.WgpuRaw,
+    pe.ffi.wgpu.MetalVramObjc,
+    objc.ObjcArc,
+    pe.ffi.crash.CrashRaw,
+    pe.ffi.net_tls.NetTlsRaw,
+} {
+    let sdl = pe.ffi.sdl3.SdlSession.headless()
+    if !sdl.is_headless() || pe.ffi.sdl3.Sdl3Raw.was_initialized() != 0u32 {
+        return .Err("SDL_Init was unexpectedly called during zero-window headless mode")
+    }
+    if cli.preview_worker_dir is .Some(dir) {
+        if find_preview_request_file(dir) is .Some((_, req_text)) {
+            let _ = try std.sys.Stdio.write_out(ready_line())
+            let beat = Heartbeat.start(.Output)
+            let sess = PreviewWorkerSession.open(dir, cli.width, cli.height, cli.graphics_memory_mib)
+            let vram_mib: u64 = match sess.backend.card_memory { .Some(m) => m.total_bytes >> 20u64, .None => 0u64 }
+            let used_mib: u64 = match sess.backend.card_memory { .Some(m) => m.used_bytes >> 20u64, .None => 0u64 }
+            let (reply, _) = pwe_dispatch_request(mut sess, req_text)
+            let _ = beat.stop()
+            let _ = try std.sys.Fs.make_dir_all(dir)
+            let _ = try std.sys.Fs.write("${dir}/preview_response.json", std.bytes.of_str("${reply}\n"))
+            let draws = std.num.max(sess.last_draws, 1u32)
+            let losses = sess.broken_off_losses
+            sess.close()
+            let rep = move sess.last_report
+            if reply.contains("\"ok\":false") {
+                return .Err("preview worker request failed: ${reply}")
+            }
+            return .Ok(build_worker_mode_summary(
+                "preview-worker", vram_mib, used_mib, true, cli.frames, draws, 1u32, losses, move rep,
+            ))
+        }
+        if !cli.self_test {
+            let sess = PreviewWorkerSession.open(dir, cli.width, cli.height, cli.graphics_memory_mib)
+            let vram_mib: u64 = match sess.backend.card_memory { .Some(m) => m.total_bytes >> 20u64, .None => 0u64 }
+            let used_mib: u64 = match sess.backend.card_memory { .Some(m) => m.used_bytes >> 20u64, .None => 0u64 }
+            let loop_res = pwe_run_stdio_loop(mut sess)
+            let draws = sess.last_draws
+            let reqs = sess.requests_handled
+            let losses = sess.broken_off_losses
+            sess.close()
+            let rep = move sess.last_report
+            if loop_res is .Err(e) { return .Err(e) }
+            return .Ok(build_worker_mode_summary(
+                "preview-worker", vram_mib, used_mib, true, std.num.max(reqs, 1u32), draws, 1u32, losses, move rep,
+            ))
+        }
+    }
+    run_headless_vertical_slice(cli)
+}
+
+// ---------------------------------------------------------------------------
+// Enhanced 1:1 `origin/main` Preview Worker Dispatch (Diagnostics, PathTrace+Passes,
+// Multi-Series Sweep, Multi-Frame Clips, Cutscenes, Debug-Draw & Interface Layers)
+// ---------------------------------------------------------------------------
+
+fn pwe_j_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(inner) => .Some(inner.to_owned())
+        .None => .None
+    }
+}
+
+fn pwe_j_str(obj: std.json.Value, key: str) -> Option<str> {
+    match pwe_j_get(obj, key) {
+        .Some(v) => match v.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
+        .None => .None
+    }
+}
+
+fn pwe_j_u64(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    match pwe_j_get(obj, key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => if f >= 0.0 { f.to_u64() } else { fallback }
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+fn pwe_j_u32(obj: std.json.Value, key: str, fallback: u32) -> u32 {
+    match pwe_j_get(obj, key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => if f >= 0.0 && f <= 4294967295.0 { f.to_u32() } else { fallback }
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+fn pwe_j_f32(obj: std.json.Value, key: str, fallback: f32) -> f32 {
+    match pwe_j_get(obj, key) {
+        .Some(v) => match v.as_f64() { .Some(f) => f.to_f32(), .None => fallback }
+        .None => fallback
+    }
+}
+
+fn pwe_j_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match pwe_j_get(obj, key) {
+        .Some(v) => v.as_bool() ?? fallback
+        .None => fallback
+    }
+}
+
+fn pwe_j_vec3_opt(obj: std.json.Value, key: str) -> Option<pe_math.Vec3> {
+    match pwe_j_get(obj, key) {
+        .Some(.List { items }) => {
+            if items.len() >= 3u64 {
+                let x = (items[0u64].as_f64() ?? 0.0).to_f32()
+                let y = (items[1u64].as_f64() ?? 0.0).to_f32()
+                let z = (items[2u64].as_f64() ?? 0.0).to_f32()
+                return .Some(pe_math.Vec3.new(x, y, z))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn pwe_j_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if pwe_j_get(obj, key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+fn pwe_parse_resolution(req: std.json.Value, def_w: u32, def_h: u32) -> (u32, u32) {
+    let w = pwe_j_u32(req, "width", def_w)
+    let h = pwe_j_u32(req, "height", def_h)
+    if pwe_j_get(req, "resolution") is .Some(.List { items }) {
+        if items.len() >= 2u64 {
+            let rw = (items[0u64].as_f64() ?? w.to_f64()).to_u32()
+            let rh = (items[1u64].as_f64() ?? h.to_f64()).to_u32()
+            if rw >= 8u32 && rh >= 8u32 { w = rw; h = rh }
+        }
+    }
+    (std.num.max(w, 8u32), std.num.max(h, 8u32))
+}
+
+fn pwe_err_json(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+priv fn pwe_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+fn pwe_push_f32_le(mut out: Vec<u8>, v: f32) {
+    pwe_push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+fn pwe_frame_filename(index: u32) -> str {
+    let s = "${index}"
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    if b.len() < 6u64 {
+        for _ in 0u64..(6u64 - b.len()) { out.push_byte(48u8) }
+    }
+    out.push_str(s)
+    out.push_str(".png")
+    out.into_str_lossy()
+}
+
+fn pwe_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => fallback.clone() }
+}
+
+priv fn pwe_texts_in(folder: str, ending: str) -> pe_codec.SortedMap<str> needs { std.sys.Fs } {
+    let out = pe_codec.SortedMap.new<str>()
+    let found = std.sys.Fs.list(folder) catch { _ => return out }
+    for i in 0u64..found.len() {
+        let name: [u8] = found[i].name
+        if !found[i].name.ends_with(ending) { continue }
+        let id = std.text.from_utf8_lossy(name[0u64..(name.len() - ending.len())])
+        let _ = out.insert(id, pwe_text_or("${folder}/${found[i].name}", ""))
+    }
+    out
+}
+
+// The current worker owns at most one successful in-memory cook. Each render
+// still gets a fresh manifest, its own readers, and the newly replayed game.
+
+priv fn pwe_cook_text(mut h: pe_codec.Blake3Hasher, text: str) {
+    h.update_u64_le(text.len())
+    h.update_str(text)
+}
+
+priv fn pwe_cook_table(mut h: pe_codec.Blake3Hasher, table: pe_codec.SortedMap<str>) {
+    h.update_u64_le(table.len())
+    let keys = table.keys_view()
+    let values = table.vals_view()
+    for i in 0u64..keys.len() {
+        pwe_cook_text(mut h, keys[i])
+        pwe_cook_text(mut h, values[i])
+    }
+}
+
+// Capture the exact inputs to the project reader, including the records
+// pinning the source bytes. Project paths and caller-provided revision tags
+// alone cannot identify an unsealed authoring scene.
+priv fn pwe_cook_source(texts: world.ProjectTexts) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    pwe_cook_text(mut h, texts.game)
+    pwe_cook_table(mut h, texts.scenes)
+    pwe_cook_table(mut h, texts.scripts)
+    pwe_cook_table(mut h, texts.assets)
+    pwe_cook_table(mut h, texts.material_functions)
+    pwe_cook_table(mut h, texts.materials)
+    pwe_cook_table(mut h, texts.material_instances)
+    pwe_cook_text(mut h, texts.ui)
+    h.finish_hex()
+}
+
+priv struct PweRawTexts {
+    cook_key: str
+    game: str
+    scene: str
+    materials: pe_codec.SortedMap<str>
+    instances: pe_codec.SortedMap<str>
+    functions: pe_codec.SortedMap<str>
+    assets: pe_codec.SortedMap<str>
+}
+
+fn pwe_read_project_with_texts(root: str, dev_game: Option<str> = .None) -> (world.Reading, PweRawTexts) needs { std.sys.Fs } {
+    let game = pwe_text_or("${root}/game.json", "")
+    let scenes = pwe_texts_in("${root}/scenes", ".scene.json")
+    let scripts = pwe_texts_in("${root}/scripts", ".venom")
+    let assets = pwe_texts_in("${root}/assets", ".asset.json")
+    let material_functions = pwe_texts_in("${root}/material-functions", ".json")
+    let materials = pwe_texts_in("${root}/materials", ".json")
+    let material_instances = pwe_texts_in("${root}/material-instances", ".json")
+    let ui = pwe_text_or("${root}/ui/config.json", "")
+    let scene_name = "main"
+    if (try std.json.Value.parse(game)) is .Ok(gv) {
+        if pwe_j_str(gv, "scene") is .Some(sn) && !sn.is_empty() { scene_name = sn }
+    }
+    let scene_txt = scenes.get_cloned(scene_name) ?? ""
+    let texts = world.ProjectTexts {
+        game, scenes, scripts, assets, material_functions, materials, material_instances, ui
+    }
+    let raw = PweRawTexts {
+        cook_key: pwe_cook_source(texts)
+        game: texts.game.clone()
+        scene: scene_txt
+        materials: texts.materials.clone_map()
+        instances: texts.material_instances.clone_map()
+        functions: texts.material_functions.clone_map()
+        assets: texts.assets.clone_map()
+    }
+    let reading = if pwe_sealed(root) { world.read_project_playable(texts) }
+        else { desktop_read_source_project(root, move texts, dev_game) }
+    (move reading, move raw)
+}
+
+priv fn pwe_sealed(root: str) -> bool needs { std.sys.Fs } {
+    !root.is_empty() && (std.sys.Fs.exists("${root}/manifest.json") catch { _ => true })
+}
+
+struct PweFilmPrevious {
+    pieces: pe_render.PieceSamples = pe_render.PieceSamples {}
+    data: Option<std.json.Value> = .None
+    film: Option<pe_render.FilmCamera>
+    play: world.Arcade
+    tick: u32
+    alpha: f32
+    lens: world.Lens
+}
+
+priv fn pwe_film_previous(
+    proj_root: str, req: std.json.Value, backend: NativeGpuBackend, width: u32, height: u32,
+) -> Result<Option<std.Box<PweFilmPrevious>>, str> needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let .Some(previous) = pwe_j_get(req, "previous") else { return .Ok(.None) }
+    if previous is .Null { return .Ok(.None) }
+    let .Some(camera) = pwe_j_get(previous, "camera") else { return .Err("missing previous film camera") }
+    let tick = pwe_j_u32(previous, "tick", 0u32)
+    let prior_lead = PweFluidLead {}
+    defer { prior_lead.close() }
+    let prior = pwe_prepare_scene(proj_root, req, backend, mut prior_lead, width, height, .Some(tick), .Some(camera), .None, false)?
+    let .Some(shot) = prior.camera else { return .Err("no previous film lens") }
+    let lens = shot.lens
+    lens.cut = false
+    let play = match prior.sim_state_opt {
+        .Some(st) => st.clone().play
+        .None => world.Arcade.at_rest(prior.proj_stage)?
+    }
+    .Ok(.Some(std.Box.new(PweFilmPrevious { play: move play, tick, alpha: prior.alpha, lens, film: prior.film, data: move prior.film_data, pieces: move prior.pieces })))
+}
+
+/// The renderer keeps the previous GPU model and camera data until the next
+/// visible draw. Settle the current shot first, then show the pair back to
+/// back with no jitter, extra warm-up draw, or stale image between them.
+fn pwe_film_motion(
+    mut s: PreviewWorkerSession, mut prep: PwePreparedScene, req: std.json.Value, out_dir: str,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let width = prep.picture.lens.width
+    let height = prep.picture.lens.height
+    prep.motion = true
+    prep.prior = pwe_film_previous(prep.project_root, req, s.backend, width, height)?
+    let views = pwe_resolve_capture_views(req, prep)?
+    if views.len() != 1u64 { return .Err("film motion requires one view") }
+    let seen = pwe_render_stage_views_with_retry(mut s, prep, views.view_of(), StillOptions { warmup: 0u32, jitter: false }, [])?
+    let .Some(idx) = pwe_view_index(seen.gpu_views.view_of(), "velocity") else { return .Err("missing film motion") }
+    let pixels = seen.gpu_views[idx].1.view_of()
+    if pixels.len() != width.to_u64() * height.to_u64() * 16u64 { return .Err("incomplete film motion") }
+    let hash = pwe_write_buffer(out_dir, "velocity.bin", pixels)?
+    s.last_draws = seen.draws
+    s.requests_handled += 1u32
+    .Ok("{\"ok\":true,\"op\":\"capture\",\"velocity\":\"${hash}\"}")
+}
+
+struct PwePreparedScene {
+    // Only supplied while comparing a not-yet-published bake. The blob
+    // stays inside the worker's scratch directory until the job commits.
+    candidate: Option<(str,str)> = .None
+    alpha: f32
+    motion: bool = false
+    film: Option<pe_render.FilmCamera> = .None
+    film_data: Option<std.json.Value> = .None
+    pieces: pe_render.PieceSamples = pe_render.PieceSamples {}
+    film_rays: u32 = 16u32
+    film_shadows: u32 = 2048u32
+    prior: Option<std.Box<PweFilmPrevious>> = .None
+    base_camera: Option<pe_render.OpeningCamera> = .None
+    camera: Option<pe_render.OpeningCamera>
+    scenery_root: Option<str>
+    stream_root: Option<str>
+    picture: pe_render.Picture
+    limits: pe_render.PoolLimits
+    geometry_budget: u64
+    air: pe_render.FirstAir
+    pw_cam: PwCamera
+    digest: str
+    tick: u32
+    has_emitters: bool
+    project_root: str
+    script_debug: PwDebugDraw
+    proj_raw: world.Project
+    proj_eff: world.Project
+    proj_stage: world.Project
+    sim_state_opt: Option<world.SimState>
+    fluids: Option<pe_fluids.FluidsState> = .None
+    ocean: Vec<pe_ocean.OceanState> = []
+    weather: Vec<pe_atmosphere.AtmosphereState> = []
+    debris: pe_destruction.DebrisFrame = pe_destruction.DebrisFrame {}
+    library: world.MaterialLibrary
+    raw_texts: PweRawTexts
+}
+
+/// Most draws that load mesh pages for a view (`crates/desktop/src/preview_worker/session.rs`).
+const PAGE_SETTLE_LIMIT: u32 = 2048u32
+/// Draws without a new page or another error scale after which a view has settled.
+/// Covers `PAGE_HOLD = 8`, the 3-frame readback ring, and `CUT_LASTING = 2 * PAGE_HOLD * CUT_CALM`.
+const PAGE_SETTLE_CALM: u32 = 18u32
+
+@derive(Copy, Eq, Show)
+struct PweViewLens {
+    eye: [f32; 3]
+    target: [f32; 3]
+    fov: f32
+    roll_radians: f32
+    reference_aspect: Option<f32> = .None
+    near: Option<f32> = .None
+    far: Option<f32> = .None
+}
+
+@derive(Copy, Eq, Show)
+struct PweGeometryPagesRow {
+    frames: u32
+    pages: u64
+    resident_pages: u64
+    missing_pages: u64
+    error_scale: f32
+    settled: bool
+}
+
+struct PweStageRenderOut {
+    separate: Vec<Vec<u8>> = []
+    frame: Option<PweGpuFrame> = .None
+    missing_cells: Vec<u64> = []
+    gpu_views: Vec<(str, Vec<u8>)> = []
+    width: u32
+    height: u32
+    rgba: Vec<u8>
+    adapter: str
+    draws: u32
+    card_bytes: u64
+    geometry_pages: Vec<PweGeometryPagesRow>
+    virtual_tiles: Vec<StillTiles> = []
+    lenses: Vec<PweViewLens>
+}
+
+struct PweStagePools {
+    tier: pe_render.QualityTier
+    geometry_budget: u64
+    limits: pe_render.PoolLimits
+}
+
+fn pwe_read_blob_bytes(root: str, digest: str, source: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !digest.is_empty() {
+        if (try std.sys.Fs.read("${root}/.engine/blobs/${digest}")) is .Ok(b) {
+            return .Some(move b)
+        }
+    }
+    if !source.is_empty() {
+        if (try std.sys.Fs.read("${root}/${source}")) is .Ok(b) {
+            return .Some(move b)
+        }
+    }
+    .None
+}
+
+priv fn pwe_load_stage_assets(
+    root: str,
+    proj: world.Project,
+    asset_texts: pe_codec.SortedMap<str>,
+) -> (pe_codec.SortedMap<art.ModelFile>, pe_codec.SortedMap<pe_path_tracer.StageNormalMap>, pe_codec.SortedMap<pe_path_tracer.StageColorMap>, Option<[pe_math.Vec4; 9]>) needs { std.sys.Fs } {
+    let models = pe_codec.SortedMap.new<art.ModelFile>()
+    let normals = pe_codec.SortedMap.new<pe_path_tracer.StageNormalMap>()
+    let colors = pe_codec.SortedMap.new<pe_path_tracer.StageColorMap>()
+    let sky_sh: Option<[pe_math.Vec4; 9]> = .None
+
+    for i in 0u64..proj.assets.len() {
+        let .Some(aid) = proj.assets.key_at(i) else { continue }
+        let .Some(a) = proj.assets.val_at_view(i) else { continue }
+        if a.format == "model" || pe_plugin.model_exchange_format(a.format) {
+            if asset_bytes(root, a) is .Ok(bytes) {
+                if (try art.ModelFile.read(bytes.view_of())) is .Ok(mf) {
+                    // 1. Check embedded MAT1 response & color tiles
+                    let found_nm: Option<pe_path_tracer.StageNormalMap> = .None
+                    let found_cm: Option<pe_path_tracer.StageColorMap> = .None
+                    for mi in 0u64..mf.maps.len() {
+                        if found_nm is .None {
+                            if pe_path_tracer.decode_normal_map_from_mat1(mf.maps[mi].view_of()) is .Some(nm) {
+                                found_nm = .Some(move nm)
+                            }
+                        }
+                        if found_cm is .None {
+                            if pe_path_tracer.decode_color_map_from_mat1(mf.maps[mi].view_of()) is .Some(cm) {
+                                found_cm = .Some(move cm)
+                            }
+                        }
+                    }
+                    // 2. Fallback to raw source GLB via settings.sourceDigest in .engine/blobs/
+                    if found_nm is .None || found_cm is .None {
+                        if asset_texts.get_view(aid) is .Some(atxt) {
+                            if (try std.json.Value.parse(atxt)) is .Ok(av) {
+                                if pwe_j_get(av, "settings") is .Some(sv) {
+                                    if pwe_j_str(sv, "sourceDigest") is .Some(sdig) && !sdig.is_empty() {
+                                        if (try std.sys.Fs.read("${root}/.engine/blobs/${sdig}")) is .Ok(gb) {
+                                            if found_nm is .None { found_nm = pe_path_tracer.decode_normal_map_from_glb(gb.view_of()) }
+                                            if found_cm is .None { found_cm = pe_path_tracer.decode_color_map_from_glb(gb.view_of()) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 3. Fallback to staged source file `assets/<id>.glb`
+                    if found_nm is .None || found_cm is .None {
+                        if (try std.sys.Fs.read("${root}/assets/${aid}.glb")) is .Ok(gb) {
+                            if found_nm is .None { found_nm = pe_path_tracer.decode_normal_map_from_glb(gb.view_of()) }
+                            if found_cm is .None { found_cm = pe_path_tracer.decode_color_map_from_glb(gb.view_of()) }
+                        }
+                    }
+                    if found_nm is .Some(nm) {
+                        let _ = normals.insert(aid.to_owned(), move nm)
+                    }
+                    if found_cm is .Some(cm) {
+                        let _ = colors.insert(aid.to_owned(), move cm)
+                    }
+                    let _ = models.insert(aid.to_owned(), move mf)
+                }
+            }
+        }
+    }
+
+    if proj.game.environment.sky is .Some(sk) {
+        if sk.asset is .Some(sid) {
+            if proj.assets.get_view(sid) is .Some(sa) {
+                if pwe_read_blob_bytes(root, sa.digest, sa.source) is .Some(sb) {
+                    if (try art.read_sky(sb.view_of())) is .Ok(sp) {
+                        sky_sh = .Some(sp.bands)
+                    }
+                }
+            }
+        }
+    }
+    (move models, move normals, move colors, sky_sh)
+}
+
+// ---------------------------------------------------------------------------
+// Script `debugDraw` Object Extractor (`tests/e2e/debug_draw.py`)
+// ---------------------------------------------------------------------------
+

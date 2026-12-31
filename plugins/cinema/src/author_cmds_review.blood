@@ -1,0 +1,324 @@
+/// AuthorPlugin command handlers for film.{inspect,audio,metrics,replay,verify,encode} and view.arm.
+namespace pe_cinema
+
+fn cmd_film_inspect(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let plan_id = jread_req_str(args, "plan", cmd) catch { e => fail to_plugin_err(e) }
+    let plan = load_plan_record(mut ctx, plan_id)?
+    let .Some(man) = load_manifest_opt(mut ctx, plan_id)? else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "no committed manifest for ${plan_id}" }
+    }
+    let selected = requested_frames_for_plan(plan.sequence, plan.settings, args) catch { e => fail to_plugin_err(e) }
+    if selected.is_empty() || selected.len() > 64u64 {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "choose 1–64 frames to inspect" }
+    }
+    let avail = plan_channel_list(plan)
+    let channels: Vec<str> = match jread_str_vec(args, "channels", cmd) catch { e => fail to_plugin_err(e) } {
+        .Some(cs) => {
+            let seen_c = pe_codec.SortedMap.new<u8>()
+            for ci in 0u64..cs.len() {
+                if !str_vec_contains(avail.view_of(), cs[ci]) || seen_c.contains(cs[ci]) {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "choose distinct output planes from plan channels" }
+                }
+                let _ = seen_c.insert(cs[ci].clone(), 1u8)
+            }
+            move cs
+        }
+        .None => {
+            let d = Vec.new<str>()
+            for i in 0u64..avail.len() { if avail[i] != "masks" { d.push(avail[i].clone()) } }
+            move d
+        }
+    }
+    if channels.is_empty() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "choose distinct output planes from plan channels" }
+    }
+    if jhas(args, "tileWidth") && !(jget(args, "tileWidth") is .Some(.Null)) {
+        let tw = jread_u32(args, "tileWidth", 0u32, cmd) catch { e => fail to_plugin_err(e) }
+        if tw < 64u32 || tw > plan.settings.width {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "tile width must fit the frame and be at least 64 pixels" }
+        }
+    }
+    let need = Vec.new<str>()
+    for fi in 0u64..selected.len() {
+        for ci in 0u64..channels.len() {
+            let fp = image_file_for_channel(selected[fi], channels[ci]) catch { e => fail to_plugin_err(e) }
+            need.push(fp)
+        }
+    }
+    let blobs = prefetch_manifest_blobs(mut ctx, man, need.view_of())?
+    let recs = extract_frame_receipts(man)
+    let rows = Vec.with_capacity<std.json.Value>(selected.len())
+    let tiles = Vec.new<Vec<u8>>()
+    let labels = Vec.new<str>()
+
+    for fi in 0u64..selected.len() {
+        let frame = selected[fi]
+        let fk = "${frame}"
+        let .Some(rec) = recs.get_view(fk) else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "missing committed receipt for frame ${frame}" }
+        }
+        let ch_stats = JObj.new()
+        for ci in 0u64..channels.len() {
+            let cname = channels[ci]
+            let fp = image_file_for_channel(frame, cname) catch { e => fail to_plugin_err(e) }
+            let .Some(raw) = blobs.get_view(fp) else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "missing media blob ${fp}" }
+            }
+            let file_sha = pe_codec.sha256(raw.view_of())
+            let file_path = ".engine/films/${plan.id}/${fp}"
+            if cname == "png" {
+                let (w, h, rgb) = decode_png_rgb8(raw.view_of()) catch { e => fail to_plugin_err(e) }
+                if w != plan.settings.width || h != plan.settings.height {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "invalid PNG extent" }
+                }
+                let st = inspect_rgb8_stats(rgb.view_of())
+                jset(mut st, "path", jstr(file_path))
+                jset(mut st, "sha256", jstr(file_sha))
+                ch_stats.put("png", move st)
+                tiles.push(move rgb)
+                labels.push("F${pad_u32(frame, 6u64)} PNG")
+            } else {
+                let exr = decode_exr_plane(raw.view_of()) catch { e => fail to_plugin_err(e) }
+                let st = inspect_exr_stats(exr, cname)
+                jset(mut st, "path", jstr(file_path))
+                jset(mut st, "sha256", jstr(file_sha))
+                ch_stats.put(cname.clone(), move st)
+            }
+        }
+        let ro = JObj.new()
+        ro.put("frame", ju32(frame))
+        ro.put("timecode", match jget(rec, "timecode") { .Some(t) => move t, .None => jstr("") })
+        ro.put("channels", ch_stats.build())
+        ro.put("sample", match jget(rec, "sample") { .Some(s) => move s, .None => jnull() })
+        rows.push(ro.build())
+    }
+    let out = JObj.new()
+    out.put("plan", jstr(plan.id))
+    out.put("build", jstr(plan.build))
+    out.put("take", jstr(plan.take_integrity))
+    out.put("revision", jstr(plan.revision))
+    out.put("stateHash", jstr(plan.state_hash))
+    out.put("source", jstr("verified, decoded committed images"))
+    out.put("channels", jstr_list(channels.view_of()))
+    out.put("rows", jlist(move rows))
+    if !tiles.is_empty() {
+        let sheet_png = render_inspection_sheet(tiles.view_of(), plan.settings.width, plan.settings.height, labels.view_of(), 4u32) catch { e => fail to_plugin_err(e) }
+        let sheet_len = sheet_png.len()
+        let sheet_sha = pe_codec.sha256(sheet_png.view_of())
+        let sheet_dig = ctx.keep("png", move sheet_png)
+        out.put("artifact", jstr(sheet_dig))
+        out.put("sheetBytes", ju64(sheet_len))
+        out.put("sheetSha256", jstr(sheet_sha))
+        out.put("path", jstr(".engine/films/${plan.id}/inspect.png"))
+    } else {
+        out.put("path", jstr(".engine/films/${plan.id}/inspect.png"))
+    }
+    return jencode_canonical(out.build())
+}
+
+fn cmd_film_audio(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let plan_id = jread_req_str(args, "plan", cmd) catch { e => fail to_plugin_err(e) }
+    let plan = load_plan_record(mut ctx, plan_id)?
+    let .Some(man) = load_manifest_opt(mut ctx, plan_id)? else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "complete and verify the mix before audio inspection" }
+    }
+    let .Some(arec) = jget(man, "audio") else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "complete and verify the mix before audio inspection" }
+    }
+    let .Some(ledger) = jget(man, "mixLedger") else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "missing audio ledger" }
+    }
+    let stem = jread_str(args, "stem", "master", cmd) catch { e => fail to_plugin_err(e) }
+    let waves = if stem == "master" { "mix.wav" } else { "stems/${stem}.wav" }
+    let need: [str; 1] = [waves.clone()]
+    let blobs = prefetch_manifest_blobs(mut ctx, man, need)?
+    let .Some(pcm) = blobs.get_view(waves) else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "missing WAV blob ${waves}" }
+    }
+    let res = inspect_film_audio(
+        plan.id, plan.build, plan.take_integrity, plan.sequence, plan.settings,
+        arec, ledger, pcm.view_of(), args
+    ) catch { e => fail to_plugin_err(e) }
+    return jencode_canonical(res)
+}
+
+fn cmd_film_metrics(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let plan_id = jread_req_str(args, "plan", cmd) catch { e => fail to_plugin_err(e) }
+    let plan = load_plan_record(mut ctx, plan_id)?
+    let receipts = match load_manifest_opt(mut ctx, plan_id)? {
+        .Some(m) => extract_frame_receipts(m)
+        .None => pe_codec.SortedMap.new<std.json.Value>()
+    }
+    let res = read_film_metrics(plan, receipts, args) catch { e => fail to_plugin_err(e) }
+    return jencode_canonical(res)
+}
+
+fn cmd_film_replay(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let plan_id = jread_req_str(args, "plan", cmd) catch { e => fail to_plugin_err(e) }
+    let plan = load_plan_record(mut ctx, plan_id)?
+    let offset = jread_u64(args, "offset", 0u64, cmd) catch { e => fail to_plugin_err(e) }
+    let limit = jread_u64(args, "limit", 32u64, cmd) catch { e => fail to_plugin_err(e) }
+    if limit > 128u64 { fail pe_plugin.PluginError.ValidationFailed { reason: "limit must be <= 128" } }
+    let (scene, scene_seal) = load_project_scene(mut ctx, .None)?
+    let fresh = build_take_for_plan(mut ctx, scene, plan)?
+    let fresh_state_hash = compute_take_state_hash(fresh)
+    let matches_plan = fresh_state_hash == plan.state_hash && (plan.seal.is_empty() || plan.seal == scene_seal)
+    let level_diff = level_difference(fresh.level_changes.view_of(), plan.take_level_changes.view_of())
+    let matches_levels = level_diff is .None
+    let total = fresh.hashes.len()
+    let end = if offset + limit < total { offset + limit } else { total }
+    let rows = Vec.new<std.json.Value>()
+    if offset < total {
+        for t in offset..end {
+            let ro = JObj.new()
+            ro.put("tick", ju64(t))
+            ro.put("state", jstr(fresh.hashes[t]))
+            rows.push(ro.build())
+        }
+    }
+    let out = JObj.new()
+    out.put("plan", jstr(plan.id))
+    out.put("build", jstr(plan.build))
+    out.put("valid", jbool(matches_plan && matches_levels))
+    out.put("states", ju64(total))
+    out.put("compared", ju64(total))
+    out.put("matchesPlan", jbool(matches_plan))
+    out.put("matchesLedger", jbool(matches_plan))
+    out.put("firstMismatch", if matches_plan { jnull() } else { ju32(plan.take_ticks) })
+    out.put("levelVisits", ju64(fresh.level_changes.len()))
+    out.put("matchesLevels", jbool(matches_levels))
+    out.put("firstLevelMismatch", match level_diff { .Some(v) => move v, .None => jnull() })
+    out.put("rows", jlist(move rows))
+    return jencode_canonical(out.build())
+}
+
+fn cmd_film_verify(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let plan_id = jread_req_str(args, "plan", cmd) catch { e => fail to_plugin_err(e) }
+    let plan = load_plan_record(mut ctx, plan_id)?
+    let man_opt = load_manifest_opt(mut ctx, plan_id)?
+    let res = run_verify_plan_in_ctx(mut ctx, plan, man_opt)?
+    return jencode_canonical(res)
+}
+
+fn cmd_film_encode(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let plan_id = jread_req_str(args, "plan", cmd) catch { e => fail to_plugin_err(e) }
+    let fmt = jread_req_str(args, "format", cmd) catch { e => fail to_plugin_err(e) }
+    let adapter_opt = jread_opt_str(args, "adapter", cmd) catch { e => fail to_plugin_err(e) }
+    if adapter_opt is .Some(ad) {
+        if ad != "ffmpeg" && ad != "avfoundation" && ad != "webcodecs" {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "unknown encoder adapter ${ad}; choose ffmpeg, avfoundation or webcodecs" }
+        }
+    }
+    let has_w = jhas(args, "width") && !(jget(args, "width") is .Some(.Null))
+    let has_h = jhas(args, "height") && !(jget(args, "height") is .Some(.Null))
+    if has_w != has_h {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "set both width and height for a smaller viewing copy" }
+    }
+    let plan = load_plan_record(mut ctx, plan_id)?
+    let man_opt = load_manifest_opt(mut ctx, plan_id)?
+    let verified = run_verify_plan_in_ctx(mut ctx, plan, man_opt)?
+    let is_valid = match jget(verified, "valid") { .Some(.Bool { value }) => value, _ => false }
+    if !is_valid {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "complete and verify the master before encoding" }
+    }
+    if !plan.settings.has("png") {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "movie delivery requires PNG beauty frames" }
+    }
+    if fmt != "png" {
+        let expected_contig = (plan.settings.range[1u64] - plan.settings.range[0u64]).to_u64()
+        if plan.settings.frames.len() != expected_contig {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "movie delivery requires a contiguous frame range" }
+        }
+    }
+    let width = jread_u32(args, "width", plan.settings.width, cmd) catch { e => fail to_plugin_err(e) }
+    let height = jread_u32(args, "height", plan.settings.height, cmd) catch { e => fail to_plugin_err(e) }
+    let audio_samples: Option<u64> = if plan.settings.has("wav") {
+        .Some(plan.sequence.sample(plan.settings.range[1u64]) - plan.sequence.sample(plan.settings.range[0u64]))
+    } else { .None }
+    let spec = DeliverySpec {
+        plan_id: plan.id.clone()
+        format: fmt.clone()
+        width, height
+        source_width: plan.settings.width
+        source_height: plan.settings.height
+        start_frame: plan.settings.range[0u64]
+        frame_count: plan.settings.frames.len().to_u32()
+        fps: plan.sequence.fps
+        audio_samples
+    }
+    spec.validate() catch { e => fail to_plugin_err(e) }
+    if fmt == "png" {
+        let out = JObj.new()
+        out.put("plan", jstr(plan.id))
+        out.put("format", jstr("png"))
+        out.put("path", jstr(".engine/films/${plan.id}/png"))
+        out.put("width", ju32(width))
+        out.put("height", ju32(height))
+        out.put("decoded", ju32(spec.frame_count))
+        out.put("verified", jbool(true))
+        return jencode_canonical(out.build())
+    }
+    let stem = delivery_output_stem(spec)
+    let details = JObj.new()
+    details.put("plan", jstr(plan.id))
+    details.put("build", jstr(plan.build))
+    details.put("format", jstr(fmt))
+    if adapter_opt is .Some(ad) { details.put("adapter", jstr(ad)) }
+    details.put("outputFile", jstr("${stem}.${fmt}"))
+    details.put("width", ju32(width))
+    details.put("height", ju32(height))
+    details.put("startFrame", ju32(spec.start_frame))
+    details.put("frameCount", ju32(spec.frame_count))
+    details.put("fps", ju32_pair(spec.fps[0u64], spec.fps[1u64]))
+    details.put("audioSamples", match audio_samples { .Some(n) => ju64(n), .None => jnull() })
+    details.put("mastersVerified", jbool(true))
+    details.put("fix", jstr("Invoke host encoder pe_cinema.encode_delivery_ffmpeg with verified master frames and mix.wav"))
+    fail pe_plugin.refused(
+        "host_encoder_required",
+        "FFmpeg movie encoding requires host process execution (pe_cinema.encode_delivery_ffmpeg); master files are verified intact.",
+        jencode_canonical(details.build()),
+    )
+}
+
+fn cmd_view_arm(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let level_opt = jread_opt_str(args, "level", cmd) catch { e => fail to_plugin_err(e) }
+    let (scene, scene_seal) = load_project_scene(mut ctx, level_opt)?
+    let radius = jread_f64(args, "radius", 0.45, cmd) catch { e => fail to_plugin_err(e) }
+    let padding = jread_f64(args, "padding", 0.08, cmd) catch { e => fail to_plugin_err(e) }
+    let minimum = jread_f64(args, "minimum", 1.0, cmd) catch { e => fail to_plugin_err(e) }
+    let rate = jread_f64(args, "rate", 5.0, cmd) catch { e => fail to_plugin_err(e) }
+    let ignore = jread_opt_str(args, "ignore", cmd) catch { e => fail to_plugin_err(e) }
+    if ignore is .Some(ig) {
+        if !pe_plugin.valid_id(ig) { fail pe_plugin.PluginError.InvalidId { id: ig.clone() } }
+    }
+    let .Some(sv) = jget(args, "samples") else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "expected samples array" }
+    }
+    let samples = Vec.new<ArmSample>()
+    match sv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let sec = jread_f64(it, "seconds", -1.0, "arm.sample") catch { e => fail to_plugin_err(e) }
+                let eye = jread_vec3_f64(it, "eye", [0.0, 0.0, 0.0], "arm.sample") catch { e => fail to_plugin_err(e) }
+                let tgt = jread_vec3_f64(it, "target", [0.0, 0.0, 0.0], "arm.sample") catch { e => fail to_plugin_err(e) }
+                let cut = jread_bool(it, "cut", false, "arm.sample") catch { e => fail to_plugin_err(e) }
+                samples.push(ArmSample { seconds: sec, eye, target: tgt, cut })
+            }
+        }
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "expected samples array" }
+    }
+    let boxes = static_boxes_from_scene(scene)
+    let res = plan_camera_arm(samples.view_of(), boxes.view_of(), scene.terrain, MeshSurvey.empty(), radius, padding, minimum, rate, ignore) catch {
+        e => fail to_plugin_err(e)
+    }
+    let build_id = jread_str(args, "build", "workspace", cmd) catch { _ => "workspace" }
+    jset(mut res, "build", jstr(build_id))
+    jset(mut res, "manifestSha256", jstr(scene_seal))
+    let mesh_o = JObj.new()
+    mesh_o.put("staticBoxes", ju64(boxes.len()))
+    mesh_o.put("triangles", ju64(0u64))
+    jset(mut res, "mesh", mesh_o.build())
+    return jencode_canonical(res)
+}
+

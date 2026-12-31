@@ -1,0 +1,487 @@
+/// Authoring preview worker JS/JSX parser, debug-draw extraction, and interface rendering.
+namespace pe_player_desktop
+
+priv fn pwe_is_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+priv fn pwe_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+fn pwe_is_ident_char(b: u8) -> bool {
+    pwe_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn pwe_skip_ws_comments(src: [u8], pos_in: u64) -> u64 {
+    let i = pos_in
+    let n = src.len()
+    while i < n {
+        if pwe_is_ws(src[i]) {
+            i += 1u64
+        } else if i + 1u64 < n && src[i] == 47u8 && src[i + 1u64] == 47u8 {
+            i += 2u64
+            while i < n && src[i] != 10u8 { i += 1u64 }
+        } else if i + 1u64 < n && src[i] == 47u8 && src[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(src[i] == 42u8 && src[i + 1u64] == 47u8) { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Converts a JS object literal (`{ lines:[{from:[-2,1,0],...}], ... }`) into strict JSON.
+priv fn pwe_js_obj_to_json(raw: [u8]) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let i: u64 = 0u64
+    let expect_key = false
+    while i < n {
+        let next_i = pwe_skip_ws_comments(raw, i)
+        if next_i > i {
+            i = next_i
+            if i >= n { break }
+        }
+        let c = raw[i]
+        if c == 34u8 || c == 39u8 {
+            // Double- or single-quoted string -> JSON double-quoted string
+            let quote = c
+            out.push_byte(34u8)
+            i += 1u64
+            while i < n && raw[i] != quote {
+                let ch = raw[i]
+                if ch == 92u8 && i + 1u64 < n {
+                    let esc = raw[i + 1u64]
+                    if quote == 39u8 && esc == 39u8 {
+                        out.push_byte(39u8)
+                    } else {
+                        out.push_byte(92u8)
+                        out.push_byte(esc)
+                    }
+                    i += 2u64
+                } else {
+                    if quote == 39u8 && ch == 34u8 { out.push_byte(92u8) }
+                    out.push_byte(ch)
+                    i += 1u64
+                }
+            }
+            if i < n { i += 1u64 }
+            out.push_byte(34u8)
+            expect_key = false
+            continue
+        }
+        if c == 123u8 { // '{'
+            out.push_byte(c)
+            i += 1u64
+            expect_key = true
+            continue
+        }
+        if c == 44u8 { // ',' -> skip trailing comma before '}' or ']'
+            let after = pwe_skip_ws_comments(raw, i + 1u64)
+            if after < n && (raw[after] == 125u8 || raw[after] == 93u8) {
+                i = after
+                continue
+            }
+            out.push_byte(c)
+            i += 1u64
+            expect_key = true
+            continue
+        }
+        if c == 91u8 || c == 58u8 || c == 93u8 || c == 125u8 {
+            out.push_byte(c)
+            i += 1u64
+            expect_key = false
+            continue
+        }
+        if expect_key && pwe_is_ident_start(c) {
+            let start = i
+            while i < n && pwe_is_ident_char(raw[i]) { i += 1u64 }
+            let after = pwe_skip_ws_comments(raw, i)
+            if after < n && raw[after] == 58u8 {
+                out.push_byte(34u8)
+                for k in start..i { out.push_byte(raw[k]) }
+                out.push_byte(34u8)
+                expect_key = false
+                continue
+            } else {
+                for k in start..i { out.push_byte(raw[k]) }
+                expect_key = false
+                continue
+            }
+        }
+        // Normalize leading-dot decimals (`.5` -> `0.5`)
+        if c == 46u8 && i + 1u64 < n && raw[i + 1u64] >= 48u8 && raw[i + 1u64] <= 57u8 {
+            let prev_digit = if out.len() > 0u64 {
+                let lb = out.view_of()[out.len() - 1u64]
+                lb >= 48u8 && lb <= 57u8
+            } else {
+                false
+            }
+            if !prev_digit { out.push_byte(48u8) }
+        }
+        out.push_byte(c)
+        i += 1u64
+        if c != 45u8 { expect_key = false }
+    }
+    out.into_str_lossy()
+}
+
+/// Extracts and parses a `debug: { ... }` object literal from a project gameplay script (`scripts/game.venom`).
+pub fn pwe_parse_script_debug_draw(src: str) -> PwDebugDraw {
+    let raw: [u8] = src
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let next_i = pwe_skip_ws_comments(raw, i)
+        if next_i > i { i = next_i; if i >= n { break } }
+        let c = raw[i]
+        if c == 34u8 || c == 39u8 || c == 96u8 {
+            let q = c; i += 1u64
+            while i < n && raw[i] != q {
+                if raw[i] == 92u8 { i += 2u64 } else { i += 1u64 }
+            }
+            if i < n { i += 1u64 }
+            continue
+        }
+        // Match identifier `debug` followed by `:` and `{`
+        if c == 100u8 && i + 5u64 <= n
+            && raw[i + 1u64] == 101u8 && raw[i + 2u64] == 98u8 && raw[i + 3u64] == 117u8 && raw[i + 4u64] == 103u8
+        {
+            let before_ok = i == 0u64 || !pwe_is_ident_char(raw[i - 1u64])
+            let after_ok = i + 5u64 >= n || !pwe_is_ident_char(raw[i + 5u64])
+            if before_ok && after_ok {
+                let p = pwe_skip_ws_comments(raw, i + 5u64)
+                if p < n && raw[p] == 58u8 {
+                    let bstart = pwe_skip_ws_comments(raw, p + 1u64)
+                    if bstart < n && raw[bstart] == 123u8 {
+                        let depth: u32 = 0u32
+                        let j = bstart
+                        while j < n {
+                            let j2 = pwe_skip_ws_comments(raw, j)
+                            if j2 > j { j = j2; if j >= n { break } }
+                            let ch = raw[j]
+                            if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+                                let q = ch; j += 1u64
+                                while j < n && raw[j] != q {
+                                    if raw[j] == 92u8 { j += 2u64 } else { j += 1u64 }
+                                }
+                                if j < n { j += 1u64 }
+                                continue
+                            }
+                            if ch == 123u8 { depth += 1u32 }
+                            else if ch == 125u8 {
+                                depth -= 1u32
+                                if depth == 0u32 {
+                                    let json_txt = pwe_js_obj_to_json(raw[bstart..(j + 1u64)])
+                                    if (try std.json.Value.parse(json_txt)) is .Ok(dv) {
+                                        let parsed = parse_debug_draw_json(dv)
+                                        if !parsed.is_empty() { return parsed }
+                                    }
+                                    break
+                                }
+                            }
+                            j += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    PwDebugDraw.empty()
+}
+
+fn pwe_extract_script_debug_draw(root: str, rules_id: str) -> PwDebugDraw needs { std.sys.Fs } {
+    let tried = Vec.new<str>()
+    if !rules_id.is_empty() {
+        tried.push("${root}/scripts/${rules_id}.venom")
+        tried.push("${root}/scripts/${rules_id}.js")
+    }
+    tried.push("${root}/scripts/game.venom")
+    tried.push("${root}/scripts/game.js")
+    for i in 0u64..tried.len() {
+        let src = pwe_text_or(tried[i], "")
+        if !src.is_empty() {
+            let dd = pwe_parse_script_debug_draw(src)
+            if !dd.is_empty() { return dd }
+        }
+    }
+    if (try std.sys.Fs.list("${root}/scripts")) is .Ok(entries) {
+        for i in 0u64..entries.len() {
+            let nm = entries[i].name
+            if nm.ends_with(".venom") || nm.ends_with(".js") {
+                let src = pwe_text_or("${root}/scripts/${nm}", "")
+                if !src.is_empty() {
+                    let dd = pwe_parse_script_debug_draw(src)
+                    if !dd.is_empty() { return dd }
+                }
+            }
+        }
+    }
+    PwDebugDraw.empty()
+}
+
+// ---------------------------------------------------------------------------
+// Project JSX + CSS Transition Interface Renderer (`tests/e2e/debug_draw.py`)
+// ---------------------------------------------------------------------------
+
+priv fn pwe_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    let b: [u8] = t
+    if b.len() >= 2u64 && ((b[0u64] == 34u8 && b[b.len() - 1u64] == 34u8) || (b[0u64] == 39u8 && b[b.len() - 1u64] == 39u8)) {
+        return std.text.from_utf8_lossy(b[1u64..(b.len() - 1u64)])
+    }
+    t
+}
+
+priv fn pwe_parse_i64_simple(s: str) -> Option<i64> {
+    let t = s.trim()
+    let b: [u8] = t
+    if b.is_empty() { return .None }
+    let neg = false
+    let i: u64 = 0u64
+    if b[0u64] == 45u8 { neg = true; i = 1u64 }
+    if i >= b.len() { return .None }
+    let acc: i64 = 0i64
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return .None }
+        acc = acc * 10i64 + (ch - 48u8).to_i64()
+        i += 1u64
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn pwe_eval_jsx_expr(expr_in: str, tick: u32) -> str {
+    let expr = expr_in.trim()
+    let eb: [u8] = expr
+    // 1. Ternary `<cond> ? <a_val> : <b_val>`
+    let q_pos: Option<u64> = .None
+    let col_pos: Option<u64> = .None
+    let in_q: u8 = 0u8
+    for i in 0u64..eb.len() {
+        let ch = eb[i]
+        if in_q != 0u8 {
+            if ch == in_q { in_q = 0u8 }
+            continue
+        }
+        if ch == 34u8 || ch == 39u8 { in_q = ch; continue }
+        if ch == 63u8 && q_pos is .None { q_pos = .Some(i) }
+        else if ch == 58u8 && !(q_pos is .None) && col_pos is .None { col_pos = .Some(i) }
+    }
+    if q_pos is .Some(qp) && col_pos is .Some(cp) && cp > qp {
+        let cond = std.text.from_utf8_lossy(eb[0u64..qp]).trim()
+        let t_val = std.text.from_utf8_lossy(eb[(qp + 1u64)..cp]).trim()
+        let f_val = std.text.from_utf8_lossy(eb[(cp + 1u64)..eb.len()]).trim()
+        let n_i = tick.to_i64()
+        let truth = false
+        if cond.contains(">=") {
+            let parts = cond.split(">=")
+            if parts.len() == 2u64 { truth = n_i >= (pwe_parse_i64_simple(parts[1u64]) ?? 0i64) }
+        } else if cond.contains("<=") {
+            let parts = cond.split("<=")
+            if parts.len() == 2u64 { truth = n_i <= (pwe_parse_i64_simple(parts[1u64]) ?? 0i64) }
+        } else if cond.contains("!==") {
+            let parts = cond.split("!==")
+            if parts.len() == 2u64 { truth = n_i != (pwe_parse_i64_simple(parts[1u64]) ?? 0i64) }
+        } else if cond.contains("!=") {
+            let parts = cond.split("!=")
+            if parts.len() == 2u64 { truth = n_i != (pwe_parse_i64_simple(parts[1u64]) ?? 0i64) }
+        } else if cond.contains("===") {
+            let parts = cond.split("===")
+            if parts.len() == 2u64 { truth = n_i == (pwe_parse_i64_simple(parts[1u64]) ?? 0i64) }
+        } else if cond.contains("==") {
+            let parts = cond.split("==")
+            if parts.len() == 2u64 { truth = n_i == (pwe_parse_i64_simple(parts[1u64]) ?? 0i64) }
+        } else if cond.contains(">") {
+            let parts = cond.split(">")
+            if parts.len() == 2u64 { truth = n_i > (pwe_parse_i64_simple(parts[1u64]) ?? 0i64) }
+        } else if cond.contains("<") {
+            let parts = cond.split("<")
+            if parts.len() == 2u64 { truth = n_i < (pwe_parse_i64_simple(parts[1u64]) ?? 0i64) }
+        } else {
+            truth = tick > 0u32
+        }
+        return pwe_eval_jsx_expr(if truth { t_val } else { f_val }, tick)
+    }
+
+    // 2. String concatenation with `+`
+    let has_plus = false
+    let parts_out = std.bytes.Bytes.with_capacity(64u64)
+    let seg_start: u64 = 0u64
+    in_q = 0u8
+    for i in 0u64..eb.len() {
+        let ch = eb[i]
+        if in_q != 0u8 { if ch == in_q { in_q = 0u8 }; continue }
+        if ch == 34u8 || ch == 39u8 { in_q = ch; continue }
+        if ch == 43u8 { // '+'
+            has_plus = true
+            let seg = std.text.from_utf8_lossy(eb[seg_start..i]).trim()
+            parts_out.push_str(pwe_eval_jsx_expr(seg, tick))
+            seg_start = i + 1u64
+        }
+    }
+    if has_plus {
+        let seg = std.text.from_utf8_lossy(eb[seg_start..eb.len()]).trim()
+        parts_out.push_str(pwe_eval_jsx_expr(seg, tick))
+        return parts_out.into_str_lossy()
+    }
+
+    // 3. Literal string or tick variable (`n`, `u.game.state.n`, `u.tick`)
+    if expr == "n" || expr.ends_with(".n") || expr.ends_with(".tick") {
+        return "${tick}"
+    }
+    pwe_strip_quotes(expr)
+}
+
+priv fn pwe_parse_jsx_node(raw: [u8], pos_in: u64, tick: u32) -> Option<(interface.Piece, u64)> {
+    let n = raw.len()
+    let i = pos_in
+    while i < n && pwe_is_ws(raw[i]) { i += 1u64 }
+    if i >= n || raw[i] != 60u8 { return .None } // '<'
+    i += 1u64
+    if i < n && raw[i] == 47u8 { return .None } // closing tag '</'
+    let tag_start = i
+    while i < n && (pwe_is_ident_char(raw[i]) || raw[i] == 45u8) { i += 1u64 }
+    if i == tag_start { return .None }
+    let tag = std.text.from_utf8_lossy(raw[tag_start..i])
+
+    let props = interface.j_empty_obj()
+    let self_close = false
+    while i < n {
+        while i < n && pwe_is_ws(raw[i]) { i += 1u64 }
+        if i >= n { break }
+        if raw[i] == 62u8 { i += 1u64; break } // '>'
+        if raw[i] == 47u8 && i + 1u64 < n && raw[i + 1u64] == 62u8 {
+            self_close = true
+            i += 2u64
+            break
+        }
+        let kstart = i
+        while i < n && (pwe_is_ident_char(raw[i]) || raw[i] == 45u8) { i += 1u64 }
+        if i == kstart { i += 1u64; continue }
+        let key = std.text.from_utf8_lossy(raw[kstart..i])
+        while i < n && pwe_is_ws(raw[i]) { i += 1u64 }
+        let val_str = "true"
+        if i < n && raw[i] == 61u8 {
+            i += 1u64
+            while i < n && pwe_is_ws(raw[i]) { i += 1u64 }
+            if i < n && (raw[i] == 34u8 || raw[i] == 39u8) {
+                let q = raw[i]; i += 1u64
+                let vs = i
+                while i < n && raw[i] != q { i += 1u64 }
+                val_str = std.text.from_utf8_lossy(raw[vs..i])
+                if i < n { i += 1u64 }
+            } else if i < n && raw[i] == 123u8 {
+                let depth: u32 = 1u32
+                i += 1u64
+                let vs = i
+                while i < n && depth > 0u32 {
+                    if raw[i] == 123u8 { depth += 1u32 }
+                    else if raw[i] == 125u8 { depth -= 1u32; if depth == 0u32 { break } }
+                    i += 1u64
+                }
+                let expr = std.text.from_utf8_lossy(raw[vs..i])
+                if i < n { i += 1u64 }
+                val_str = pwe_eval_jsx_expr(expr, tick)
+            }
+        }
+        let prop_key = if key == "className" { "class" } else { key }
+        props = interface.j_set(props, prop_key, interface.j_str(val_str))
+    }
+
+    let text_acc = std.bytes.Bytes.with_capacity(32u64)
+    let children = Vec.new<interface.Piece>()
+    if !self_close {
+        while i < n {
+            if raw[i] == 60u8 {
+                if i + 1u64 < n && raw[i + 1u64] == 47u8 {
+                    // Consume closing `</tag>`
+                    while i < n && raw[i] != 62u8 { i += 1u64 }
+                    if i < n { i += 1u64 }
+                    break
+                }
+                if pwe_parse_jsx_node(raw, i, tick) is .Some((child, next_p)) {
+                    children.push(move child)
+                    i = next_p
+                    continue
+                }
+                i += 1u64
+            } else if raw[i] == 123u8 {
+                let depth: u32 = 1u32
+                i += 1u64
+                let vs = i
+                while i < n && depth > 0u32 {
+                    if raw[i] == 123u8 { depth += 1u32 }
+                    else if raw[i] == 125u8 { depth -= 1u32; if depth == 0u32 { break } }
+                    i += 1u64
+                }
+                let expr = std.text.from_utf8_lossy(raw[vs..i])
+                if i < n { i += 1u64 }
+                text_acc.push_str(pwe_eval_jsx_expr(expr, tick))
+            } else {
+                text_acc.push_byte(raw[i])
+                i += 1u64
+            }
+        }
+    }
+    let text_str = text_acc.into_str_lossy().trim()
+    .Some((interface.Piece.element(tag, props, text_str, move children), i))
+}
+
+/// Evaluates a project's `ui/game.jsx` + `ui/game.css` with real tick-by-tick CSS transition stepping
+/// (matching `tests/e2e/debug_draw.py:31-39, 151-169`) and rasterizes to a straight-alpha RGBA8 layer.
+pub fn pwe_render_project_interface_rgba8(
+    project_root: str,
+    tick: u32,
+    viewport: interface.Viewport,
+    home: Option<str> = .None,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let jsx_src = pwe_text_or("${project_root}/ui/game.jsx", "")
+    if jsx_src.is_empty() {
+        jsx_src = pwe_text_or("${project_root}/game.jsx", "")
+    }
+    if jsx_src.is_empty() {
+        let (_, _, layer) = run_project_interface_slice(project_root, "Tick ${tick}", viewport, home)?
+        return .Ok(move layer)
+    }
+    let raw_jsx: [u8] = jsx_src
+    let scr_pos: Option<u64> = .None
+    if raw_jsx.len() >= 7u64 {
+        for i in 0u64..(raw_jsx.len() - 6u64) {
+            if raw_jsx[i] == 60u8 && raw_jsx[i + 1u64] == 115u8 && raw_jsx[i + 2u64] == 99u8
+                && raw_jsx[i + 3u64] == 114u8 && raw_jsx[i + 4u64] == 101u8 && raw_jsx[i + 5u64] == 101u8 && raw_jsx[i + 6u64] == 110u8
+            {
+                scr_pos = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(start_i) = scr_pos else {
+        let (_, _, layer) = run_project_interface_slice(project_root, "Tick ${tick}", viewport, home)?
+        return .Ok(move layer)
+    }
+
+    let (pkg, css_src, _) = load_project_ui_package(project_root, home)?
+    let eff_css = if !css_src.contains("screen") {
+        "screen { width: 100%; height: 100%; }\n${css_src}"
+    } else {
+        css_src
+    }
+    let encoded = pkg.encode_pui(eff_css) catch { e => return .Err(e.message()) }
+    let reopened = interface.Package.open_pui(encoded.view_of()) catch { e => return .Err(e.message()) }
+    let surf = interface.Surface.new(move reopened)
+
+    // Step tick-by-tick from 0..=tick at 60 Hz so CSS transitions trigger on class changes (e.g. tick 0 -> 1 -> 12)
+    let step_end = std.num.min(tick, 600u32)
+    for t in 0u32..(step_end + 1u32) {
+        if pwe_parse_jsx_node(raw_jsx, start_i, t) is .Some((root_piece, _)) {
+            let t_ms = t.to_f32() * (1000.0f32 / 60.0f32)
+            surf.update_pieces([move root_piece], viewport.clone_vp(), t_ms, .None) catch { e => return .Err(e.message()) }
+        }
+    }
+
+    let atlas = interface.Atlas.from_package(surf.package) catch { e => return .Err(e.message()) }
+    atlas.prepare_tree(surf.package, surf.tree, .None, .All) catch { e => return .Err(e.message()) }
+    .Ok(rasterize_ui_atlas_rgba8(atlas, viewport.size[0u64].to_u32(), viewport.size[1u64].to_u32()))
+}
+

@@ -1,0 +1,697 @@
+/// Authoring preview worker GPU stage view rendering, effects, and clip draw execution.
+namespace pe_player_desktop
+
+/// Renders one or more views of `prep.proj_stage` through a single cooked `pe_stage.ScenePack` +
+/// `pe_stage.RunningScene` session, honoring `geometryPoolMiB` / `graphicsMemoryMiB`, settling
+/// clustered geometry pages per view (`PAGE_SETTLE_LIMIT`, `PAGE_SETTLE_CALM`), compositing
+/// multi-view captures into a `ceil(sqrt(N))` grid, and reporting `"geometryPages"` when the
+/// scene exceeds its geometry pool (`origin/main` 1:1 parity).
+/// Read the exact draw lists and posed mesh attributes of the rendered frame, before
+/// destroying its buffers. The observation uses its own depth and never changes the shot.
+/// A film integrates the finished scene-linear picture. The diagnostic
+/// colour shader only redraws opaque surfaces, so would omit the sky,
+/// transparent layers, lens shift and every plugin composition pass.
+priv fn pwe_read_film_light(ctx: u64, mut k: pe_render.Keeper, mut painter: pe_render.Painter, size: [u32; 2]) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    painter.film_sample(mut k, 1.0f32, true, false)?
+    let out = Vec.with_capacity<u8>(size[0u64].to_u64() * size[1u64].to_u64() * 16u64)
+    let row = 0u32
+    while row < size[1u64] {
+        let lines = std.num.min(256u32, size[1u64] - row)
+        let count = painter.film_pixels(mut k, row, lines, true)?
+        let report = send_and_wait(ctx, mut k)?
+        if report.validation_errors > 0u32 { return .Err("GPU film colour failed: ${last_words(ctx)}") }
+        let stripe = gd_take_readback(ctx, pe_render.HDR_REGION_READBACK_ID, count.to_u64())?
+        painter.release_hdr_region_readback(mut k)
+        out.append_copy(stripe)
+        row += lines
+    }
+    .Ok(move out)
+}
+
+priv fn pwe_draw_with_effects(
+    mut skin: StillSkin,
+    mut scene: pe_stage.RunningScene, mut k: pe_render.Keeper, a: world.Arcade,
+    prep: PwePreparedScene, mut fluids: pe_fluids.FluidsPresentation, mut lead: PweFluidLead,
+    mut water: pe_ocean.OceanPresentation,
+    mut weather: pe_atmosphere.AtmospherePresentation,
+    mut debris: pe_destruction.DestructionPresentation,
+) -> Result<gpu.Fence, str> {
+    if prep.fluids is .Some(sim) {
+        let before = lead.before(k)
+        fluids.prepare(mut k, scene.painter, scene.picture, sim, prep.alpha)?
+        lead.include(k, before)
+    }
+    if !prep.ocean.is_empty() {
+        water.prepare(mut k, scene.painter, scene.picture, prep.ocean[0u64], prep.alpha)?
+    }
+    let restart_weather = !weather.active
+    weather.clear_frame_flags()
+    if !prep.weather.is_empty() {
+        weather.prepare(mut k, scene.painter, scene.picture, prep.weather[0u64], prep.alpha, restart_weather)?
+    }
+    scene.painter.set_plugin_needs_mapped_lamp_shadows(weather.uses_storm())
+    debris.prepare(mut k, scene.painter, scene.picture, prep.debris.tick, prep.debris.packets.view_of(), prep.alpha, scene.options.binding)?
+    let wet = prep.fluids is .Some(_)
+    if !wet && !debris.active && !water.active && !weather.active { return skin.draw(mut k, mut scene, a, prep.alpha) }
+    let sent = skin.draw_staged(mut k, mut scene, a, prep.alpha,
+        { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            if wet { fluids.encode(stage, ctx, mut e) }
+            weather.encode(stage, ctx, mut e, mut d)
+            water.encode(stage, ctx, mut e, mut d)
+            debris.encode(stage, ctx, mut e, mut d)
+        })?
+    if wet { fluids.check()? }
+    if weather.active { weather.check()? }
+    water.check()?
+    debris.check()?
+    .Ok(sent)
+}
+
+/// One camera's resident stage. Unlike a still, the next picture supplies
+/// a fresh arcade, camera, skinned edits and piece set. No run, tape,
+/// file handle or caller-supplied key is retained by this stage.
+struct PweClipDraw {
+    keeper: pe_render.Keeper
+    rs: pe_stage.RunningScene
+    skin: StillSkin
+    // #if pe-sdf
+    sculpts: pe_sdf.SculptSurfaces
+    // #endif pe-sdf
+    pack_prefix: str
+}
+
+struct PweClip {
+    more: bool = false
+    ctx: u64 = 0u64
+    source: str = ""
+    files: Option<PweSceneCook> = .None
+    resident: Vec<PweClipDraw> = []
+}
+
+fn PweClip.clear(mut clip: PweClip, ctx: u64) needs { pe.ffi.wgpu.WgpuRaw } {
+    if !clip.resident.is_empty() && clip.ctx == ctx && ctx != 0u64 {
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    }
+    clip.resident.clear()
+    clip.files = .None
+    clip.source = ""
+    clip.ctx = 0u64
+}
+
+/// Build the first picture, or advance the already resident stage with
+/// the new frame's poses. The pack and its linear readers are local to
+/// each frame. Pending work always drains before a residency handoff.
+priv fn pwe_stage_for_picture(
+    b: NativeGpuBackend, mut lead: PweFluidLead, prep: PwePreparedScene,
+    mut proj: world.Project, size: [u32; 2], first_cam: world.Lens, still: StillOptions,
+    mut held: Option<PweSceneCook>, mut clip: PweClip, retain: bool,
+) -> Result<(PweClipDraw, art.PackManifest, world.Arcade, pe_fluids.FluidsPresentation), str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if (try clip.resident.pop()) is .Ok(draw) {
+        let .Some(files) = clip.files else { return .Err("Missing capture scene files") }
+        let .Some(st) = prep.sim_state_opt else { return .Err("Missing capture frame") }
+        let a = st.clone().play
+        a.camera = first_cam
+        a.previous_camera = first_cam
+        let manifest = art.PackManifest.of_files(files.files.clone_map())
+        return .Ok((move draw, move manifest, move a, pe_fluids.FluidsPresentation {}))
+    }
+    let candidate_path: Option<str> = .None
+    if prep.candidate is .Some((path,settings)) {
+        art.select_baked_light(mut proj,.None,"")
+        let name = "compare-light"
+        while proj.assets.contains(name) { name = "${name}-candidate" }
+        let _ = proj.assets.insert(move name,world.Asset {
+            digest: "", format: "light", source: path.clone(), license: "", author: "", distribute: false,
+            bytes: 0u64, settings: settings.clone(), surface: .None
+        })
+        candidate_path = .Some(path.clone())
+    } else if art.has_light_record(proj) {
+        let game = std.json.Value.parse(prep.raw_texts.game) catch { _ => .Null }
+        let raw = std.json.Value.parse(prep.raw_texts.scene) catch { _ => .Null }
+        let level: Option<str> = .None
+        if prep.proj_raw.game.play is .Some(play) && play.levels is .Some(_) {
+            level = .Some(desktop_active_level_id(prep.proj_raw,match prep.sim_state_opt { .Some(st) => .Some(st.play), .None => .None }))
+        }
+        let original = if level is .None { prep.proj_raw.clone_project() } else { proj.clone_project() }
+        let around = art.compute_around(original,game,raw,prep.raw_texts.materials,prep.raw_texts.instances,prep.raw_texts.functions,prep.raw_texts.assets)
+        art.select_baked_light(mut proj,level,art.fingerprint_around(around))
+    }
+    let lib_issues = Vec.new<world.Issue>()
+    let lib = world.MaterialLibrary.from_texts(prep.raw_texts.functions, prep.raw_texts.materials, prep.raw_texts.instances, mut lib_issues)
+    let manifest = match prep.scenery_root {
+        .Some(root) => {
+            held = .None
+            let raw = std.sys.Fs.read("${root}/manifest.json") catch { _ => return .Err("Could not open the scene manifest") }
+            let m = art.PackManifest.read(root, raw.view_of()) catch { e => return .Err("Invalid scene manifest: ${e}") }
+            if !m.has("scenery.json") || !m.has("world.json") { return .Err("Missing scene catalogue or world data") }
+            move m
+        }
+        .None if retain => pwe_cook_manifest(prep.project_root, proj, prep.stream_root, lib, candidate_path, prep.raw_texts.cook_key, mut clip.files, true)?
+        .None => pwe_cook_manifest(prep.project_root, proj, prep.stream_root, lib, candidate_path, prep.raw_texts.cook_key, mut held)?
+    }
+    let read = world.Reading { project: proj.clone_project(), issues: Vec.new<world.Issue>(), library: move lib }
+    let pack = pe_stage.ScenePack.of(move read, manifest, "", b.texture_format())?
+    if prep.candidate is .Some(_) {
+        let .Some(light) = pack.catalogue.light else { return .Err("the candidate bake has no eligible surfaces") }
+        let matches = false
+        for place in light.places { if place != 0u32 { matches = true; break } }
+        if !matches {
+            return .Err("no part of the candidate bake matches this scene")
+        }
+    }
+    let pack_prefix = pack.prefix.clone()
+    let a: world.Arcade = match prep.sim_state_opt {
+        .Some(st) => st.clone().play
+        .None => world.Arcade.at_rest(pack.project)?
+    }
+    a.camera = first_cam
+    a.previous_camera = first_cam
+    let keeper = pe_render.Keeper.within(size[0u64], size[1u64], prep.limits)
+    let detailed = if prep.fluids is .Some(sim) { sim.has_detail_active } else { false }
+    let fluids = lead.start_picture(b.wgpu_ctx, mut keeper, detailed)
+    let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
+    pack.terrain_in_water(prep.picture.tier.is_compact(), move shoreline)
+    // #if pe-sdf
+    let mesh_patches = pack.project.plugin_enabled("sdf")
+    // #endif pe-sdf
+    // #if pe-vegetation
+    pe_vegetation.install_contacts(mut keeper, pack.project)
+    // #endif pe-vegetation
+    let skin = StillSkin {}
+    let discover_skin_streams = false
+    // #if pe-deformer
+    discover_skin_streams = pack.project.plugin_enabled("deformer")
+    // #endif pe-deformer
+    let rs = pe_stage.RunningScene.open(mut keeper, move pack, a, pe_stage.SceneOptions {
+        discover_skin_streams
+        // #if pe-sdf
+        mesh_patches
+        // #endif pe-sdf
+        drawn: size
+        shown: size
+        tier: prep.picture.tier
+        binding: b.largest_binding()
+        notes: b.material_notes()
+        pages: .Some(prep.geometry_budget)
+        jitter: still.jitter
+    })?
+    note_work(.Frames)
+    rs.options.pages = .None
+    let draw = PweClipDraw {
+        keeper: move keeper, rs: move rs, skin: move skin, pack_prefix: move pack_prefix,
+        // #if pe-sdf
+        sculpts: pe_sdf.SculptSurfaces {}
+        // #endif pe-sdf
+    }
+    .Ok((move draw, move manifest, move a, move fluids))
+}
+
+fn pwe_render_stage_views_once(
+    mut b: NativeGpuBackend,
+    mut lead: PweFluidLead,
+    prep: PwePreparedScene,
+    views: [PweViewLens],
+    still: StillOptions,
+    passes: [str],
+    warm_key: Option<str>,
+    mut warm_out: Vec<PweWarmStage>,
+    mut clip: PweClip,
+    mut held: Option<PweSceneCook>,
+) -> Result<PweStageRenderOut, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return .Err("there is no graphics card to draw with") }
+    if views.is_empty() { return .Err("capture requires at least one view") }
+    let proj = prep.proj_stage.clone_project()
+    let ctx = b.wgpu_ctx
+    let size: [u32; 2] = [prep.picture.lens.width, prep.picture.lens.height]
+    let first_v = views[0u64]
+    let first_cam = world.Lens.opening(first_v.eye, first_v.target, first_v.fov)
+    first_cam.roll = first_v.roll_radians
+    first_cam.reference_aspect = first_v.reference_aspect
+    first_cam.cut = false
+    // Only successive pictures in this request, inside one view. The
+    // reader clears cook_key for level changes and dynamic shot lighting.
+    let eligible = (clip.more || !clip.resident.is_empty()) && !prep.raw_texts.cook_key.is_empty()
+        && prep.sim_state_opt is .Some(_) && prep.candidate is .None && prep.scenery_root is .None
+        && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty() && prep.weather.is_empty()
+        && prep.debris.packets.is_empty() && lead.saved.is_empty() && passes.is_empty()
+        && !prep.motion && prep.film is .None && views.len() == 1u64
+    if !clip.resident.is_empty() && (!eligible || clip.ctx != ctx || clip.source != prep.raw_texts.cook_key) {
+        clip.clear(ctx)
+    }
+    let continuing = !clip.resident.is_empty()
+    let retain = eligible && clip.more
+    let keep_warm_gpu = false
+    defer { if !keep_warm_gpu && lead.saved.is_empty() { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) } }
+    let (draw, manifest, a, fluids) = pwe_stage_for_picture(
+        b, mut lead, prep, mut proj, size, first_cam, still, mut held, mut clip, retain,
+    )?
+    let PweClipDraw {
+        rs, keeper, skin, pack_prefix,
+        // #if pe-sdf
+        sculpts,
+        // #endif pe-sdf
+    } = move draw
+    let water = pe_ocean.OceanPresentation {}
+    let weather = pe_atmosphere.AtmospherePresentation {}
+    let debris = pe_destruction.DestructionPresentation {}
+    let pack_files = art.PackFiles.new(move manifest)
+    defer { art.PackFiles.close(move pack_files) }
+    // #if pe-sdf
+    sculpts.present(mut rs.painter, mut keeper, a.poses)?
+    // #endif pe-sdf
+    rs.sync_tick(a, prep.tick, !continuing)
+    rs.painter.replace_pieces(prep.pieces.rows.view_of(), prep.pieces.names.view_of())
+    rs.picture.lens.near = first_v.near ?? prep.picture.lens.near
+    rs.picture.lens.far = first_v.far ?? prep.picture.lens.far
+    rs.picture.now.optics = prep.picture.now.optics
+    rs.picture.now.authored_optics = prep.picture.now.authored_optics
+    rs.picture.now.streaks = prep.picture.now.streaks
+    if prep.film is .Some(_) {
+        let limits = pe.ffi.wgpu.PeWgpuLimits {
+            max_buffer_size: 0u64, max_storage_buffer_binding_size: 0u64, max_uniform_buffer_binding_size: 0u64,
+            max_texture_dimension_2d: 0u32, max_storage_buffers_per_stage: 0u32, max_sampled_textures_per_stage: 0u32,
+            max_compute_workgroups_per_dim: 0u32, max_tlas_instance_count: 0u32, max_texture_array_layers: 0u32,
+        }
+        let _ = pe.ffi.wgpu.WgpuRaw.context_limits(ctx, mut limits)
+        rs.painter.start_film(mut keeper, prep.film_shadows, b.largest_binding(),
+            limits.max_texture_dimension_2d, prep.picture.tier.is_compact())?
+        rs.picture.lens.film = prep.film
+        if prep.film_data is .Some(data) { rs.direct(pe_render.SceneDirectives.read(data, true)?) }
+        rs.picture.lens.rays = prep.film_rays
+        rs.picture.cluster_depth = false
+        rs.picture.cluster_error = .Some(0.0f32)
+        rs.options.jitter = false
+    }
+
+    let (maps_reader, tiles_reader, pages_reader) = (pack_files.reader(.Maps), pack_files.reader(.Tiles), pack_files.page_reader())
+    defer { maps_reader.close(); tiles_reader.close(); pages_reader.close() }
+    if !continuing {
+        pwe_upload_mesh_pages(ctx, mut keeper, mut rs, mut pack_files, mut pages_reader, mut maps_reader, pack_prefix)?
+    }
+
+    let (init_res, init_total) = pwe_resident_page_count(rs)
+    let paged = init_total > 0u64 && init_res < init_total
+
+    let view_images = Vec.with_capacity<Vec<u8>>(views.len())
+    let geometry_pages = Vec.new<PweGeometryPagesRow>()
+    let virtual_tiles = Vec.new<StillTiles>()
+    let rendered_lenses = Vec.with_capacity<PweViewLens>(views.len())
+    let total_draws = 0u32
+    let cells = StreamedCellFeed {}
+    let missing_cells = Vec.new<u64>()
+    let frame_meta: Option<PweGpuFrame> = .None
+    let gpu_views = Vec.new<(str, Vec<u8>)>()
+    let before = lead.before(keeper)
+    lead.advance(ctx, mut keeper, rs.painter, rs.picture, mut fluids)?
+    lead.include(keeper, before)
+
+    for vi in 0u64..views.len() {
+        let vw = views[vi]
+        rendered_lenses.push(vw)
+        let lens_cam = world.Lens.opening(vw.eye, vw.target, vw.fov)
+        lens_cam.roll = vw.roll_radians
+        lens_cam.reference_aspect = vw.reference_aspect
+        // RunningScene samples the simulation lens during settling and drawing.
+        // Carry the full override through that sample, including authored clips.
+        lens_cam.near_meters = .Some(vw.near ?? prep.picture.lens.near)
+        lens_cam.far_meters = match vw.far { .Some(limit) => .Some(limit), .None => prep.far_meters() }
+        lens_cam.probe_target = match prep.picture.lens.probe_target { .Some(point) => .Some(point.to_array()), .None => .None }
+        lens_cam.up = match prep.picture.lens.up { .Some(up) => .Some(up.to_array()), .None => .None }
+        lens_cam.cut = false
+        a.camera = lens_cam
+        a.previous_camera = lens_cam
+        rs.picture.lens.eye = pe_math.Vec3.from_array(vw.eye)
+        rs.picture.lens.target = pe_math.Vec3.from_array(vw.target)
+        rs.picture.lens.fov = vw.fov
+        rs.picture.lens.reference_aspect = vw.reference_aspect
+        rs.picture.lens.roll = vw.roll_radians
+        rs.picture.lens.near = vw.near ?? prep.picture.lens.near
+        rs.picture.lens.far = vw.far ?? prep.picture.lens.far
+        // OpeningView compiled the base lens. A camera in the grid can use a
+        // different focal length even when its eye and resolution are unchanged.
+        if prep.film is .None && rs.picture.now.authored_optics is .Some(optics) {
+            rs.picture.now.optics = optics.compile(rs.picture.lens.projected_fov(), 1.0f32)?
+        }
+        if prep.stream_root is .Some(_) {
+            let _ = rs.want_cell_models(prep.proj_raw, a)
+            missing_cells.push(cells.finish(mut pack_files, mut rs.painter, a, vw.eye))
+            refresh_cell_models(mut rs, mut keeper, a, pe_math.Vec3.from_array(vw.eye), 1.0f32)?
+        }
+
+        if vi > 0u64 {
+            // Reset TSR, GI, and Hi-Z history for the new view (even when `eye` did not move).
+            if paged { rs.stream(mut keeper, mut pack_files)? }
+            let _ = rs.painter.next(mut keeper, rs.picture, pe_render.Onset {
+                cut: true
+                relight: true
+                jitter: rs.options.jitter
+                read: false
+                unseen: true
+            })?
+            let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+        }
+
+        // Start every view at errorScale = 1.0 (`origin/main` `fresh_view()`).
+        pwe_cut_afresh(mut rs)
+
+        if paged {
+            let frames_drawn = 0u32
+            let pages_served = 0u64
+            let quiet = 0u32
+            let scale = pwe_cut_error_scale(rs)
+            while frames_drawn < PAGE_SETTLE_LIMIT && quiet < PAGE_SETTLE_CALM {
+                rs.stream(mut keeper, mut pack_files)?
+                let _ = skin.draw(mut keeper, mut rs, a, 1.0f32, true)?
+                let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+                frames_drawn += 1u32
+                let served = pwe_serve_pages(ctx, mut keeper, mut rs, mut pack_files, mut pages_reader)?
+                pages_served += served
+                if served > 0u64 && prep.stream_root is .Some(_) {
+                    refresh_cell_models(mut rs, mut keeper, a, pe_math.Vec3.from_array(vw.eye), 1.0f32)?
+                }
+                let next_scale = pwe_cut_error_scale(rs)
+                quiet = if served > 0u64 || next_scale != scale { 0u32 } else { quiet + 1u32 }
+                scale = next_scale
+            }
+            let (res_now, _) = pwe_resident_page_count(rs)
+            let missing = pwe_missing_wanted_count(mut rs)
+            geometry_pages.push(PweGeometryPagesRow {
+                frames: frames_drawn
+                pages: pages_served
+                resident_pages: res_now
+                missing_pages: missing
+                error_scale: scale
+                settled: quiet >= PAGE_SETTLE_CALM && missing == 0u64
+            })
+        }
+
+        if settle_tiles(ctx, mut skin, mut keeper, mut rs, a, prep.alpha, mut pack_files, maps_reader, tiles_reader)? is .Some(row) { virtual_tiles.push(row) }
+
+        // Let bounced light (and any remaining textures/sky) settle before visible draws.
+        let need_light = rs.is_loading(pack_files) || still.warmup >= LIGHT_WARMUP
+        let static_ok = !paged && prep.stream_root is .None && prep.fluids is .None
+            && prep.ocean.is_empty() && prep.weather.is_empty() && prep.debris.packets.is_empty()
+            && pwe_static_still_ok(rs, a)
+        let sampled_view = false
+        if need_light {
+            for shown in 1u32..LIGHT_PICTURES + 1u32 {
+                let loading = rs.is_loading(pack_files)
+                if !paged && loading {
+                    rs.stream(mut keeper, mut pack_files)?
+                }
+                if static_ok && !loading && sampled_view {
+                    rs.painter.extras.lamps.sampled_this_frame = true
+                    let _ = rs.painter.next(mut keeper, rs.picture, pe_render.Onset {
+                        cut: false
+                        jitter: rs.options.jitter
+                        read: false
+                        unseen: true
+                        draws_overlay: false
+                    })?
+                } else {
+                    let _ = skin.draw(mut keeper, mut rs, a, 1.0f32, true)?
+                    if !loading { sampled_view = true }
+                }
+                if !paged && !loading {
+                    let _ = pwe_sent_and_poll(ctx, mut keeper, mut rs)?
+                } else {
+                    let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+                }
+                let map = maps_reader.step()
+                let _ = read_wanted(tiles_reader)
+                if map || rs.is_loading(pack_files) { continue }
+                if still.warmup < LIGHT_WARMUP || !rs.painter.light_settling() { break }
+            }
+        }
+
+        if (paged || need_light) && prep.stream_root is .Some(_) {
+            refresh_cell_models(mut rs, mut keeper, a, pe_math.Vec3.from_array(vw.eye), 1.0f32)?
+        }
+        if prep.motion {
+            if prep.prior is .Some(boxed) {
+                // In two steps: an element taken straight from the call would be copied with its whole world.
+                let held = boxed.view_of()
+                let previous: view PweFilmPrevious = held[0u64]
+                // #if pe-sdf
+                sculpts.present(mut rs.painter, mut keeper, previous.play.poses)?
+                // #endif pe-sdf
+                rs.sync_tick(previous.play, previous.tick, true)
+                rs.painter.replace_pieces(previous.pieces.rows.view_of(), previous.pieces.names.view_of())
+                rs.picture.lens.film = previous.film
+                if previous.data is .Some(data) { rs.direct(pe_render.SceneDirectives.read(data, true)?) }
+                else { rs.direct(pe_render.SceneDirectives {}) }
+                let _ = skin.draw(mut keeper, mut rs, previous.play, previous.alpha, false, .Some(previous.lens))?
+                let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+                // #if pe-sdf
+                sculpts.present(mut rs.painter, mut keeper, a.poses)?
+                // #endif pe-sdf
+            }
+            rs.sync_tick(a, prep.tick, true)
+            rs.painter.replace_pieces(prep.pieces.rows.view_of(), prep.pieces.names.view_of())
+            rs.picture.lens.film = prep.film
+            if prep.film_data is .Some(data) { rs.direct(pe_render.SceneDirectives.read(data, true)?) }
+            else { rs.direct(pe_render.SceneDirectives {}) }
+            let _ = skin.draw(mut keeper, mut rs, a, prep.alpha, false, .Some(lens_cam))?
+            let report = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+            let batch = rs.painter.encode_film_motion(mut keeper)?
+            let answer = send_and_wait(ctx, mut keeper)?
+            if answer.validation_errors > 0u32 { return .Err("GPU film motion failed: ${last_words(ctx)}") }
+            let slot = batch.slots[0u64]
+            let pixels = gd_take_readback(ctx, slot.id, slot.byte_len)?
+            batch.release(mut keeper)
+            gpu_views.push(("velocity", move pixels))
+            return .Ok(PweStageRenderOut {
+                frame: .None, gpu_views: move gpu_views, missing_cells: move missing_cells,
+                width: size[0u64], height: size[1u64], rgba: [], adapter: b.gpu_adapter.clone(),
+                draws: report.draw_calls, card_bytes: keeper.total(),
+                geometry_pages: move geometry_pages, virtual_tiles: move virtual_tiles, lenses: move rendered_lenses,
+            })
+        }
+        let warm = StillWarmup {}
+        let has_cuts = pwe_has_cuts(rs)
+        while warm.more(still.warmup) {
+            if static_ok && sampled_view {
+                rs.painter.extras.lamps.sampled_this_frame = true
+                let _ = rs.painter.next(mut keeper, rs.picture, pe_render.Onset {
+                    cut: warm.count == 0u32
+                    jitter: rs.options.jitter
+                    read: false
+                    unseen: false
+                    draws_overlay: true
+                })?
+            } else {
+                let _ = pwe_draw_with_effects(mut skin, mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut weather, mut debris)?
+                sampled_view = true
+            }
+            if has_cuts {
+                let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+            } else {
+                let _ = pwe_sent_and_poll(ctx, mut keeper, mut rs)?
+            }
+            warm.heard(rs.painter.detail_settling())
+        }
+        if static_ok && sampled_view {
+            rs.painter.extras.lamps.sampled_this_frame = true
+            let _ = rs.painter.next(mut keeper, rs.picture, pe_render.Onset {
+                cut: still.warmup == 0u32
+                jitter: rs.options.jitter
+                read: true
+                unseen: false
+                draws_overlay: true
+            })?
+        } else {
+            rs.options.read = true
+            let _ = pwe_draw_with_effects(mut skin, mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut weather, mut debris)?
+            rs.options.read = false
+        }
+        let report = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+        let rgba = picture_rows(ctx, size)?
+        if views.len() == 1u64 && !passes.is_empty() {
+            frame_meta = .Some(pwe_frame_camera(rs.painter))
+            if prep.film is .Some(_) {
+                let surfaces = Vec.new<str>()
+                let beauty = false
+                for pass in passes {
+                    if pass == "color" { beauty = true }
+                    else { surfaces.push(pass.clone()) }
+                }
+                if beauty && surfaces.is_empty() { surfaces.push("sight") }
+                gpu_views = pwe_observe_frame(ctx, mut keeper, rs.painter, rs.picture.scenery.mesh.indices.view_of(), surfaces.view_of())?
+                if beauty {
+                    let raw = pwe_read_film_light(ctx, mut keeper, mut rs.painter, size)?
+                    gpu_views.push(("color", move raw))
+                }
+            } else {
+                gpu_views = pwe_observe_frame(ctx, mut keeper, rs.painter, rs.picture.scenery.mesh.indices.view_of(), passes)?
+            }
+        }
+        total_draws += report.draw_calls
+        view_images.push(move rgba)
+    }
+
+    let separate = prep.candidate is .Some(_)
+    let (out_w, out_h, out_rgba) = if separate {
+        (size[0u64],size[1u64],Vec.new<u8>())
+    } else if view_images.len() == 1u64 {
+        let single_img = view_images.pop() catch { _ => Vec.new<u8>() }
+        (size[0u64], size[1u64], move single_img)
+    } else { pwe_compose_grid_rgba8(view_images.view_of(), size[0u64], size[1u64])? }
+    let card_bytes = keeper.total()
+    // A scene that stays has no files, and another view of it would want other tiles.
+    let can_cache_warm = !paged && !rs.is_loading(pack_files) && !rs.painter.wear.has_tiles() && !separate && !prep.motion && prep.film is .None
+        && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty() && prep.weather.is_empty()
+        && prep.debris.packets.is_empty() && lead.saved.is_empty() && passes.is_empty()
+    if retain && clip.files is .Some(_) && !paged && !rs.is_loading(pack_files)
+        && pack_files.waiting(.Maps) == 0u64 && pack_files.waiting(.Tiles) == 0u64 {
+        keep_warm_gpu = true
+        clip.ctx = ctx
+        clip.source = prep.raw_texts.cook_key.clone()
+        clip.resident.push(PweClipDraw {
+            keeper: move keeper, rs: move rs, skin: move skin, pack_prefix: move pack_prefix,
+            // #if pe-sdf
+            sculpts: move sculpts
+            // #endif pe-sdf
+        })
+    } else if can_cache_warm && warm_key is .Some(wkey) {
+        keep_warm_gpu = true
+        warm_out.push(PweWarmStage {
+            cache_key: wkey.clone()
+            wgpu_ctx: ctx
+            size
+            rs: move rs
+            skin: move skin
+            // #if pe-sdf
+            sculpts: move sculpts
+            // #endif pe-sdf
+            keeper: move keeper
+            arcade: move a
+            proj_stage: move proj
+            base_camera: prep.base_camera
+            digest: prep.digest.clone()
+            tick: prep.tick
+            alpha: prep.alpha
+        })
+    } else {
+        lead.end_picture(ctx, move keeper, move fluids)?
+    }
+    .Ok(PweStageRenderOut {
+        separate: if separate { move view_images } else { [] }
+        frame: frame_meta
+        gpu_views: move gpu_views
+        missing_cells: move missing_cells
+        width: out_w
+        height: out_h
+        rgba: move out_rgba
+        adapter: b.gpu_adapter.clone()
+        draws: total_draws
+        card_bytes
+        geometry_pages: move geometry_pages
+        virtual_tiles: move virtual_tiles
+        lenses: move rendered_lenses
+    })
+}
+
+fn pwe_render_stage_views_with_retry(
+    mut s: PreviewWorkerSession,
+    prep: PwePreparedScene,
+    views: [PweViewLens],
+    still: StillOptions,
+    passes: [str],
+    warm_key: Option<str> = .None,
+) -> Result<PweStageRenderOut, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let wr = WholeRetry.new(pe.ffi.wgpu.WgpuRaw.broken_off_total())
+    let pretend = pwe_backend_pretend_mib(s.backend)
+    for _attempt in 0u32..BROKEN_OFF_TRIES {
+        if wr.prepare_attempt(pe.ffi.wgpu.WgpuRaw.broken_off_total()) {
+            s.clear_warm_stage()
+            s.clip.clear(s.backend.wgpu_ctx)
+            s.backend.close()
+            s.backend = NativeGpuBackend.open_headless(prep.picture.lens.width, prep.picture.lens.height, pretend)
+        }
+        let warm_slot = Vec.new<PweWarmStage>()
+        let res = pwe_render_stage_views_once(mut s.backend, mut s.fluid_lead, prep, views, still, passes, warm_key.clone(), mut warm_slot, mut s.clip, mut s.held_cook)
+        let losses_now = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+        if wr.completed_whole(losses_now, false) {
+            if !warm_slot.is_empty() {
+                s.clear_warm_stage()
+                if (try warm_slot.pop()) is .Ok(st) { s.warm_stage.push(move st) }
+            }
+            while !warm_slot.is_empty() {
+                if (try warm_slot.pop()) is .Ok(st) { st.release(s.backend.wgpu_ctx) } else { break }
+            }
+            // A failed stage is a failed capture. Retrying a different scene
+            // can appear successful while silently losing its live assets.
+            return res
+        }
+        while !warm_slot.is_empty() {
+            if (try warm_slot.pop()) is .Ok(st) { st.release(s.backend.wgpu_ctx) } else { break }
+        }
+        s.broken_off_losses += 1u32
+    }
+    .Err(wr.exhausted_error())
+}
+
+fn pwe_write_lenses_json(mut jb: sound.SoundJson, lenses: [PweViewLens]) {
+    jb.byte(91u8)
+    for i in 0u64..lenses.len() {
+        if i > 0u64 { jb.byte(44u8) }
+        let l = lenses[i]
+        jb.raw("{\"eye\":[")
+        jb.f32_val(l.eye[0u64]); jb.byte(44u8); jb.f32_val(l.eye[1u64]); jb.byte(44u8); jb.f32_val(l.eye[2u64])
+        jb.raw("],\"target\":[")
+        jb.f32_val(l.target[0u64]); jb.byte(44u8); jb.f32_val(l.target[1u64]); jb.byte(44u8); jb.f32_val(l.target[2u64])
+        jb.raw("],\"fov\":"); jb.f32_val(l.fov)
+        if l.reference_aspect is .Some(r) { jb.raw(",\"referenceAspect\":"); jb.f32_val(r) }
+        jb.raw(",\"roll\":"); jb.f32_val(l.roll_radians)
+        jb.byte(125u8)
+    }
+    jb.byte(93u8)
+}
+
+fn pwe_write_geometry_pages_json(mut jb: sound.SoundJson, rows: [PweGeometryPagesRow]) {
+    jb.byte(91u8)
+    for i in 0u64..rows.len() {
+        if i > 0u64 { jb.byte(44u8) }
+        let r = rows[i]
+        jb.raw("{\"frames\":"); jb.u32_val(r.frames)
+        jb.raw(",\"pages\":"); jb.u64_val(r.pages)
+        jb.raw(",\"residentPages\":"); jb.u64_val(r.resident_pages)
+        jb.raw(",\"missingPages\":"); jb.u64_val(r.missing_pages)
+        jb.raw(",\"errorScale\":"); jb.f32_val(r.error_scale)
+        jb.raw(",\"settled\":"); jb.bool_val(r.settled)
+        jb.byte(125u8)
+    }
+    jb.byte(93u8)
+}
+
+fn pwe_render_stage_with_retry(
+    mut s: PreviewWorkerSession,
+    prep: PwePreparedScene,
+    still: StillOptions,
+) -> Result<PweStageRenderOut, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let single: [PweViewLens; 1] = [PweViewLens {
+        eye: prep.picture.lens.eye.to_array()
+        target: prep.picture.lens.target.to_array()
+        fov: prep.picture.lens.fov
+        reference_aspect: prep.picture.lens.reference_aspect
+        roll_radians: prep.picture.lens.roll
+        near: .Some(prep.picture.lens.near)
+        far: prep.far_meters()
+    }]
+    pwe_render_stage_views_with_retry(mut s, prep, single, still, [])
+}
+
+fn pwe_streamed_cells_json(missing: [u64]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for count in missing {
+        w.begin_object()
+        w.field_u64("missing", count)
+        w.field_bool("settled", count == 0u64)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+

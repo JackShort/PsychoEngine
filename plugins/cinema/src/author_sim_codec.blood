@@ -1,0 +1,383 @@
+/// Live runtime `pe_cinema.SimState` / `LiveCameraRigEntry` storage and binary `PluginState` codec.
+namespace pe_cinema
+
+// ============================================================================
+// Live World Runtime Adapter (`pe_cinema.SimState` + `WorldPlugin` for `CinemaSimPlugin`)
+// Mounts `pe_cinema.CinemaSimPlugin` across DesktopPluginSet, WebPluginSet & PeWorldPluginSet
+// with O(1) `std.Cow` state cloning, live `cinema.CameraRig` ticking, and script dispatch.
+// ============================================================================
+
+pub const PECS_MAGIC: [u8; 4] = [80u8, 69u8, 67u8, 83u8] // "PECS"
+pub const PECS_VERSION: u32 = 1u32
+
+/// One live runtime `cinema.CameraRig` component bound to a world entity (non-Copy).
+pub struct LiveCameraRigEntry {
+    pub entity_id: str
+    pub actor_id: Option<world.ActorId>
+    pub kind: ShotRigKind
+    pub spec: ShotRigSpec
+    pub rig: CameraRig
+    pub follow_target: Option<str>
+    pub focus_target: Option<str>
+    pub focus_distance: Option<f64>
+    pub active: bool
+    pub last_eye: [f64; 3]
+    pub last_target: [f64; 3]
+    pub last_rotation: [f64; 4]
+    pub last_focus_m: f64
+    pub last_focal_mm: f64
+    pub last_fov_y_deg: f64
+    pub last_trauma: f64
+    pub last_rail_s: f64
+    pub step_count: u64
+}
+
+/// Zero-copy (`std.Cow`-backed) live world runtime state for `CinemaSimPlugin`.
+pub struct SimState {
+    pub active: bool
+    pub tick: u32
+    pub seed: u32
+    pub sim: std.Cow<CinemaSimState>
+    pub rigs: std.Cow<Vec<std.Cow<LiveCameraRigEntry>>>
+}
+
+pub fn SimState.dormant(seed: u32) -> SimState {
+    SimState {
+        active: false
+        tick: 0u32
+        seed
+        sim: std.Cow.new(CinemaSimState.dormant(seed))
+        rigs: std.Cow.new(Vec.new<std.Cow<LiveCameraRigEntry>>())
+    }
+}
+
+fn cinema_entity_rig_raw(e: world.Entity) -> Option<str> {
+    if e.plugin_data.get_view("cinema.CameraRig") is .Some(raw) {
+        return .Some(raw.to_owned())
+    }
+    if e.custom_json.get_view("cinema.CameraRig") is .Some(raw) {
+        return .Some(raw.to_owned())
+    }
+    if e.plugin_data.get_view("cinema.rig") is .Some(raw) {
+        return .Some(raw.to_owned())
+    }
+    if e.custom_json.get_view("cinema.rig") is .Some(raw) {
+        return .Some(raw.to_owned())
+    }
+    .None
+}
+
+fn cinema_project_has_rig_component(project: world.Project) -> bool {
+    let ents = project.scene.entities
+    for ei in 0u64..ents.len() {
+        if cinema_entity_rig_raw(ents[ei]) is .Some(_) { return true }
+    }
+    false
+}
+
+fn cinema_build_rig_entry(
+    entity_id: str,
+    default_origin: [f64; 3],
+    v: std.json.Value,
+    seed: u32,
+) -> LiveCameraRigEntry fails { CinemaError } {
+    if !v.is_object() { fail cin_err("cinema.CameraRig must be a JSON object") }
+    let follow_target = jread_opt_str(v, "followTarget", "cinema.CameraRig")?
+    let focus_target = jread_opt_str(v, "focusTarget", "cinema.CameraRig")?
+    let focus_distance = jread_opt_f64(v, "focusDistance", "cinema.CameraRig")?
+    let active = jread_bool(v, "active", true, "cinema.CameraRig")?
+    let duration_sec = jread_f64(v, "durationSec", 10.0, "cinema.CameraRig")?
+
+    let spec_obj = JObj.new()
+    let allowed: [str; 14] = [
+        "kind", "name", "seed", "origin", "lookTarget", "focalMm", "aperture",
+        "rail", "dollyRail", "crane", "craneRig", "focusPuller", "trauma", "shake",
+    ]
+    for ki in 0u64..allowed.len() {
+        let k = allowed[ki]
+        if jget(v, k) is .Some(kv) {
+            spec_obj.put(k, move kv)
+        }
+    }
+    if !jhas(v, "name") { spec_obj.put("name", jstr(entity_id)) }
+    if !jhas(v, "origin") { spec_obj.put("origin", jvec3_f64(default_origin)) }
+    if !jhas(v, "seed") && seed != 0u32 { spec_obj.put("seed", ju32(seed)) }
+    let spec = ShotRigSpec.from_json(spec_obj.build())?
+    let rig = spec.build_camera_rig(
+        entity_id, pe_math.f64_max(duration_sec, 0.01),
+        35.0, 2.8, 36.0, 20.25, pe_math.DVec3.zero(),
+    )
+    let sample0 = rig.evaluate_step_with_focus(0.0, .None, focus_distance, .None)
+    LiveCameraRigEntry {
+        entity_id: entity_id.clone()
+        actor_id: .None
+        kind: spec.kind
+        spec: move spec
+        rig: move rig
+        follow_target: move follow_target
+        focus_target: move focus_target
+        focus_distance
+        active
+        last_eye: [sample0.eye.x, sample0.eye.y, sample0.eye.z]
+        last_target: [sample0.target.x, sample0.target.y, sample0.target.z]
+        last_rotation: [sample0.rotation.x, sample0.rotation.y, sample0.rotation.z, sample0.rotation.w]
+        last_focus_m: sample0.optics.focus_distance_m
+        last_focal_mm: sample0.optics.effective_focal_mm
+        last_fov_y_deg: sample0.optics.effective_fov_y_deg
+        last_trauma: sample0.shake.trauma
+        last_rail_s: sample0.rail_normalized_s
+        step_count: 0u64
+    }
+}
+
+fn cinema_rig_entry_to_json(e: LiveCameraRigEntry) -> std.json.Value {
+    let o = JObj.new()
+    o.put("found", jbool(true))
+    o.put("entity", jstr(e.entity_id))
+    o.put("kind", jstr(e.kind.name()))
+    o.put("active", jbool(e.active))
+    o.put("eye", jvec3_f64(e.last_eye))
+    o.put("target", jvec3_f64(e.last_target))
+    o.put("rotation", jvec4_f64(e.last_rotation))
+    o.put("focusMeters", jf64(e.last_focus_m))
+    o.put("focalMm", jf64(e.last_focal_mm))
+    o.put("fovYDeg", jf64(e.last_fov_y_deg))
+    o.put("trauma", jf64(e.last_trauma))
+    o.put("railNormalizedS", jf64(e.last_rail_s))
+    o.put("stepCount", ju64(e.step_count))
+    if e.follow_target is .Some(ft) { o.put("followTarget", jstr(ft)) }
+    if e.focus_target is .Some(ft) { o.put("focusTarget", jstr(ft)) }
+    o.build()
+}
+
+priv fn cinema_push_u32_bin(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn cinema_push_u64_bin(mut out: Vec<u8>, v: u64) {
+    for k in 0u64..8u64 { out.push(((v >> (k * 8u64)) & 0xffu64).to_u8()) }
+}
+
+priv fn cinema_push_f64_bin(mut out: Vec<u8>, v: f64) {
+    cinema_push_u64_bin(mut out, std.f64.to_bits(v))
+}
+
+priv fn cinema_push_str_bin(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    cinema_push_u32_bin(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv fn cinema_push_opt_str_bin(mut out: Vec<u8>, opt: Option<str>) {
+    match opt {
+        .Some(s) => { out.push(1u8); cinema_push_str_bin(mut out, s) }
+        .None => { out.push(0u8) }
+    }
+}
+
+priv fn cinema_take_u8_bin(bs: [u8], mut off: u64) -> u8 fails { pe_plugin.PluginError } {
+    if off >= bs.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECS u8" } }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+priv fn cinema_take_u32_bin(bs: [u8], mut off: u64) -> u32 fails { pe_plugin.PluginError } {
+    if off + 4u64 > bs.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECS u32" } }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn cinema_take_u64_bin(bs: [u8], mut off: u64) -> u64 fails { pe_plugin.PluginError } {
+    let lo = cinema_take_u32_bin(bs, mut off)?.to_u64()
+    let hi = cinema_take_u32_bin(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn cinema_take_f64_bin(bs: [u8], mut off: u64) -> f64 fails { pe_plugin.PluginError } {
+    std.f64.from_bits(cinema_take_u64_bin(bs, mut off)?)
+}
+
+priv fn cinema_take_str_bin(bs: [u8], mut off: u64) -> str fails { pe_plugin.PluginError } {
+    let len = cinema_take_u32_bin(bs, mut off)?.to_u64()
+    if off + len > bs.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECS str" } }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+priv fn cinema_take_opt_str_bin(bs: [u8], mut off: u64) -> Option<str> fails { pe_plugin.PluginError } {
+    let tag = cinema_take_u8_bin(bs, mut off)?
+    if tag == 0u8 { return .None }
+    .Some(cinema_take_str_bin(bs, mut off)?)
+}
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(256u64)
+        for i in 0u64..4u64 { out.push(PECS_MAGIC[i]) }
+        cinema_push_u32_bin(mut out, PECS_VERSION)
+        out.push(if s.active { 1u8 } else { 0u8 })
+        cinema_push_u32_bin(mut out, s.tick)
+        cinema_push_u32_bin(mut out, s.seed)
+        let sim_bytes = pe_plugin.PluginState.snapshot(s.sim.view())
+        cinema_push_u32_bin(mut out, sim_bytes.len().to_u32())
+        for i in 0u64..sim_bytes.len() { out.push(sim_bytes[i]) }
+        let rigs_v = s.rigs.view()
+        cinema_push_u32_bin(mut out, rigs_v.len().to_u32())
+        for i in 0u64..rigs_v.len() {
+            let e = rigs_v[i].view()
+            cinema_push_str_bin(mut out, e.entity_id)
+            cinema_push_str_bin(mut out, jencode_canonical(e.spec.to_json()))
+            cinema_push_opt_str_bin(mut out, e.follow_target)
+            cinema_push_opt_str_bin(mut out, e.focus_target)
+            match e.focus_distance {
+                .Some(d) => { out.push(1u8); cinema_push_f64_bin(mut out, d) }
+                .None => { out.push(0u8) }
+            }
+            out.push(if e.active { 1u8 } else { 0u8 })
+            cinema_push_f64_bin(mut out, e.rig.rail_elapsed_sec)
+            cinema_push_f64_bin(mut out, e.rig.rail_duration_sec)
+            cinema_push_f64_bin(mut out, e.rig.world_origin.x)
+            cinema_push_f64_bin(mut out, e.rig.world_origin.y)
+            cinema_push_f64_bin(mut out, e.rig.world_origin.z)
+            cinema_push_f64_bin(mut out, e.rig.focus_puller.current_focus_m)
+            cinema_push_f64_bin(mut out, e.rig.focus_puller.focus_velocity_mps)
+            cinema_push_f64_bin(mut out, e.rig.focus_puller.target_distance_m)
+            cinema_push_f64_bin(mut out, e.rig.shake.trauma)
+            cinema_push_f64_bin(mut out, e.rig.shake.time_sec)
+            for k in 0u64..3u64 { cinema_push_f64_bin(mut out, e.last_eye[k]) }
+            for k in 0u64..3u64 { cinema_push_f64_bin(mut out, e.last_target[k]) }
+            for k in 0u64..4u64 { cinema_push_f64_bin(mut out, e.last_rotation[k]) }
+            cinema_push_f64_bin(mut out, e.last_focus_m)
+            cinema_push_f64_bin(mut out, e.last_focal_mm)
+            cinema_push_f64_bin(mut out, e.last_fov_y_deg)
+            cinema_push_f64_bin(mut out, e.last_trauma)
+            cinema_push_f64_bin(mut out, e.last_rail_s)
+            cinema_push_u64_bin(mut out, e.step_count)
+        }
+        out
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() >= 4u64 && bytes[0u64] == PECN_MAGIC[0u64] && bytes[1u64] == PECN_MAGIC[1u64]
+            && bytes[2u64] == PECN_MAGIC[2u64] && bytes[3u64] == PECN_MAGIC[3u64] {
+            let inner = CinemaSimState.dormant(s.seed)
+            pe_plugin.PluginState.restore(mut inner, bytes)?
+            s.active = inner.active
+            s.tick = inner.tick
+            s.seed = inner.seed
+            s.sim = std.Cow.new(move inner)
+            s.rigs = std.Cow.new(Vec.new<std.Cow<LiveCameraRigEntry>>())
+            return
+        }
+        if bytes.len() < 16u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "PECS buffer too short" }
+        }
+        for i in 0u64..4u64 {
+            if bytes[i] != PECS_MAGIC[i] {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "invalid PECS magic" }
+            }
+        }
+        let off: u64 = 4u64
+        let ver = cinema_take_u32_bin(bytes, mut off)?
+        if ver != PECS_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported PECS version" }
+        }
+        let active = cinema_take_u8_bin(bytes, mut off)? != 0u8
+        let tick = cinema_take_u32_bin(bytes, mut off)?
+        let seed = cinema_take_u32_bin(bytes, mut off)?
+        let sim_len = cinema_take_u32_bin(bytes, mut off)?.to_u64()
+        if off + sim_len > bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECS inner PECN block" }
+        }
+        let inner = CinemaSimState.dormant(seed)
+        pe_plugin.PluginState.restore(mut inner, bytes[off..(off + sim_len)])?
+        off += sim_len
+        let rig_count = cinema_take_u32_bin(bytes, mut off)?.to_u64()
+        let rigs = Vec.with_capacity<std.Cow<LiveCameraRigEntry>>(rig_count)
+        for _ in 0u64..rig_count {
+            let entity_id = cinema_take_str_bin(bytes, mut off)?
+            let spec_str = cinema_take_str_bin(bytes, mut off)?
+            let spec_v = parse_json_str(spec_str) catch {
+                CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+            }
+            let spec = ShotRigSpec.from_json(spec_v) catch {
+                CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+            }
+            let follow_target = cinema_take_opt_str_bin(bytes, mut off)?
+            let focus_target = cinema_take_opt_str_bin(bytes, mut off)?
+            let has_fd = cinema_take_u8_bin(bytes, mut off)? != 0u8
+            let focus_distance: Option<f64> = if has_fd { .Some(cinema_take_f64_bin(bytes, mut off)?) } else { .None }
+            let r_active = cinema_take_u8_bin(bytes, mut off)? != 0u8
+            let rail_elapsed = cinema_take_f64_bin(bytes, mut off)?
+            let rail_dur = cinema_take_f64_bin(bytes, mut off)?
+            let ox = cinema_take_f64_bin(bytes, mut off)?
+            let oy = cinema_take_f64_bin(bytes, mut off)?
+            let oz = cinema_take_f64_bin(bytes, mut off)?
+            let fp_cur = cinema_take_f64_bin(bytes, mut off)?
+            let fp_vel = cinema_take_f64_bin(bytes, mut off)?
+            let fp_tgt = cinema_take_f64_bin(bytes, mut off)?
+            let sh_trauma = cinema_take_f64_bin(bytes, mut off)?
+            let sh_time = cinema_take_f64_bin(bytes, mut off)?
+            let e0 = cinema_take_f64_bin(bytes, mut off)?; let e1 = cinema_take_f64_bin(bytes, mut off)?; let e2 = cinema_take_f64_bin(bytes, mut off)?
+            let t0 = cinema_take_f64_bin(bytes, mut off)?; let t1 = cinema_take_f64_bin(bytes, mut off)?; let t2 = cinema_take_f64_bin(bytes, mut off)?
+            let r0 = cinema_take_f64_bin(bytes, mut off)?; let r1 = cinema_take_f64_bin(bytes, mut off)?; let r2 = cinema_take_f64_bin(bytes, mut off)?; let r3 = cinema_take_f64_bin(bytes, mut off)?
+            let l_foc = cinema_take_f64_bin(bytes, mut off)?
+            let l_flen = cinema_take_f64_bin(bytes, mut off)?
+            let l_fov = cinema_take_f64_bin(bytes, mut off)?
+            let l_tr = cinema_take_f64_bin(bytes, mut off)?
+            let l_rs = cinema_take_f64_bin(bytes, mut off)?
+            let step_count = cinema_take_u64_bin(bytes, mut off)?
+
+            let rig = spec.build_camera_rig(entity_id, pe_math.f64_max(rail_dur, 0.01), 35.0, 2.8, 36.0, 20.25, pe_math.DVec3.zero())
+            rig.rail_elapsed_sec = rail_elapsed
+            rig.rail_duration_sec = rail_dur
+            rig.world_origin = pe_math.DVec3 { x: ox, y: oy, z: oz }
+            rig.focus_puller.current_focus_m = fp_cur
+            rig.focus_puller.focus_velocity_mps = fp_vel
+            rig.focus_puller.target_distance_m = fp_tgt
+            rig.shake.trauma = sh_trauma
+            rig.shake.time_sec = sh_time
+
+            rigs.push(std.Cow.new(LiveCameraRigEntry {
+                entity_id: move entity_id
+                actor_id: .None
+                kind: spec.kind
+                spec: move spec
+                rig: move rig
+                follow_target: move follow_target
+                focus_target: move focus_target
+                focus_distance
+                active: r_active
+                last_eye: [e0, e1, e2]
+                last_target: [t0, t1, t2]
+                last_rotation: [r0, r1, r2, r3]
+                last_focus_m: l_foc
+                last_focal_mm: l_flen
+                last_fov_y_deg: l_fov
+                last_trauma: l_tr
+                last_rail_s: l_rs
+                step_count
+            }))
+        }
+        if off != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PECS snapshot" }
+        }
+        s.active = active
+        s.tick = tick
+        s.seed = seed
+        s.sim = std.Cow.new(move inner)
+        s.rigs = std.Cow.new(move rigs)
+    }
+}
+
+impl world.PluginServices for SimState {}
+

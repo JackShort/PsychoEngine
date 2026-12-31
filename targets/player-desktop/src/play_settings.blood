@@ -1,0 +1,560 @@
+/// Desktop player clock, controls, sound scene mapping, GPU recovery, and persistent settings.
+namespace pe_player_desktop
+
+/// How many ticks a second the simulation runs at (matches `origin/main` and `LiveGame`).
+const PLAY_TICKS_PER_SEC: u64 = 60u64
+const PLAY_SECOND_NS: u64 = 1_000_000_000u64
+
+/// Writing a PNG synchronously can cost several tick intervals. With
+/// fixedStep, charge just one 60 Hz interval per picture to simulation.
+/// The previous fractional tick is retained when the mode switches.
+fn capture_step_ns(fixed: bool, elapsed: u64, carry: i64) -> u64 {
+    if !fixed { return elapsed }
+    let phase = std.num.max(0i64, carry).to_u64() % PLAY_TICKS_PER_SEC
+    (PLAY_SECOND_NS + PLAY_TICKS_PER_SEC - 1u64 - phase) / PLAY_TICKS_PER_SEC
+}
+const PLAY_MOST_PASSED_NS: u64 = 240_000_000u64
+const PLAYER_BUILD_ID: str = "venom-desktop-1"
+
+/// Keep shader time on the same two committed ticks as the camera and poses (`play.rs`, ER-109).
+/// The backlog can include several ticks, and shrinks abruptly after a slow frame.
+pub fn presentation_clock(tick: u32, carry: f64, moving: bool) -> (f64, f64) {
+    let alpha = if moving { std.f64.clamp(carry, 0.0f64, 1.0f64) } else { 1.0f64 }
+    (alpha, world.trail_seconds(tick, alpha.to_f32()))
+}
+
+/// What a window is called, with the first reason why its game stands still.
+fn play_title(name: str, stops: [str]) -> str {
+    let own = if name.is_empty() { "PsychoEngine" } else { name.clone() }
+    if stops.len() == 0u64 { return own }
+    let more = if stops.len() == 1u64 { "" } else { ", and ${stops.len() - 1u64} more" }
+    "${own} - not playable: ${stops[0u64]}${more}"
+}
+
+/// The controls that the project asks for (including standalone `game.inputContexts` physical sources).
+fn controls_of(p: world.Project) -> world.ControlPlan {
+    let base = match p.game.play { .Some(play) => play.controls.clone_plan(), .None => world.ControlPlan.none() }
+    if !p.game.input_contexts.is_empty() {
+        return base.with_input_context_sources(p.game.input_contexts.view_of())
+    }
+    move base
+}
+
+/// Resolves the desktop `ControlPlan` from `layout` (`presentation.controls` / `play.controls`) and
+/// augments it with standalone `project.game.input_contexts` physical key/mouse/gamepad sources.
+pub fn resolve_desktop_control_plan(layout: str, project: world.Project) -> world.ControlPlan {
+    if layout == "null" || layout.is_empty() {
+        return match world.resolve_project_controls(project, "{}") {
+            .Ok(valid) => move valid
+            .Err(_) => controls_of(project)
+        }
+    }
+    match world.ControlPlan.resolve(layout, "{}") {
+        .Ok(valid) => {
+            if !project.game.input_contexts.is_empty() {
+                valid.with_input_context_sources(project.game.input_contexts.view_of())
+            } else {
+                move valid
+            }
+        }
+        .Err(_) => controls_of(project)
+    }
+}
+
+/// Opens desktop `DeviceInput` for `project`, resolving `play.controls` + standalone `inputContexts`,
+/// loading persisted bindings, and mounting `EnhancedInputSeats` when authored.
+pub fn open_desktop_device_input(
+    root: str,
+    project: world.Project,
+    data_dir: str,
+    game_id: str,
+    initial_focused: bool,
+) -> DeviceInput needs { std.sys.Fs } {
+    let layout = desktop_control_layout(root, desktop_presentation(root, project))
+    let plan = resolve_desktop_control_plan(layout, project)
+    let devices = DeviceInput.new(move plan, initial_focused)
+    devices.layout = layout
+    let _ = devices.load_bindings(SaveFolder.new(data_dir), game_id)
+    if !project.game.input_contexts.is_empty() {
+        devices.bind_enhanced_contexts(project.game.input_contexts.view_of())
+    }
+    move devices
+}
+
+/// Re-synchronizes desktop `DeviceInput` controls & standalone `inputContexts` after a live reload
+/// when the authored control layout, base bindings, or `inputContexts` changed.
+pub fn sync_desktop_device_controls(
+    mut devices: DeviceInput,
+    root: str,
+    project: world.Project,
+) needs { std.sys.Fs } {
+    let layout = desktop_control_layout(root, desktop_presentation(root, project))
+    let plan = resolve_desktop_control_plan(layout, project)
+    let changed = layout != devices.layout || plan != devices.base_plan
+    if changed {
+        devices.layout = layout
+        devices.base_plan = plan.clone_plan()
+        if devices.remap.is_object() {
+            let req = interface.j_set(interface.j_empty_obj(), "remap", devices.remap)
+            if devices.change_controls(req) is .Err(_) {
+                devices.input.bind(move plan)
+            }
+        } else {
+            devices.input.bind(move plan)
+        }
+    }
+    if changed || (!project.game.input_contexts.is_empty() && devices.enhanced is .None) {
+        if !project.game.input_contexts.is_empty() {
+            devices.bind_enhanced_contexts(project.game.input_contexts.view_of())
+        } else {
+            devices.enhanced = .None
+            devices.enhanced_tick = 0u32
+        }
+    }
+}
+
+/// What the project sounds like. Without `play.audio` nothing is heard.
+fn sounds_of_game(p: world.Project) -> sound.SoundPlan {
+    let .Some(play) = p.game.play else { return sound.SoundPlan.new() }
+    match move sound.SoundPlan.read_with_provider(play.audio_json, desktop_dsp_library_provider()) { .Ok(plan) => move plan, .Err(_) => sound.SoundPlan.new() }
+}
+
+/// Extracts listener ear, music `tension` (`0..1`), and cutscene bus `gains` (`[music, ambient,
+/// effects, dialogue, ui, master]`, clamped `0..4`) directly from a live `world.Arcade`.
+pub fn heard_from_arcade(a: world.Arcade) -> sound.SoundScene {
+    if a.hud_value() is .Some(hud) { return heard_with_hud(a, hud) }
+    if a.ui_json.is_empty() || a.ui_json == "{}" { return heard_with_hud(a, .Null) }
+    let hud = std.json.Value.parse(a.ui_json) catch { _ => std.json.Value.Null }
+    heard_with_hud(a, hud)
+}
+
+priv fn hud_bus_gains(hud: std.json.Value) -> Option<view std.json.Value> {
+    if hud.get_view("camera") is .Some(cam) && cam.get_view("gains") is .Some(gains) {
+        return .Some(gains)
+    }
+    hud.get_view("gains")
+}
+
+fn heard_with_hud(a: world.Arcade, hud: std.json.Value) -> sound.SoundScene {
+    let ear = listener_ear(a.camera, sound_origin(a))
+    let scene = sound.SoundScene.new()
+    scene.ear = .Some(ear)
+
+    // 1. Music tension: sound runtime parameter -> gameplay ParamStore -> UI HUD JSON (`play.tension` / `tension`).
+    let tension: Option<f64> = match a.runtime.sound_rt.parameters.get_cloned("tension") {
+        .Some(v) => .Some(v.to_f64())
+        .None => match a.params.get("tension") {
+            .Some(.Number { v }) => .Some(v.to_f64())
+            _ => .None
+        }
+    }
+    if tension is .None {
+        if hud.get_view("play") is .Some(pv) && pv.get_view("tension") is .Some(tv) {
+            tension = tv.as_f64()
+        }
+        if tension is .None && hud.get_view("tension") is .Some(tv) { tension = tv.as_f64() }
+    }
+    if tension is .Some(t) && std.f64.is_finite(t) {
+        scene.tension = std.f64.clamp(t, 0.0f64, 1.0f64)
+    }
+
+    // 2. Cutscene bus gains (`[music, ambient, effects, dialogue, ui, master]`).
+    let bus_names: [str; 6] = ["music", "ambient", "effects", "dialogue", "ui", "master"]
+    let explicit_gain = false
+    if hud_bus_gains(hud) is .Some(gv) {
+        for i in 0u64..6u64 {
+            if gv.get_view(bus_names[i]) is .Some(v) && v.as_f64() is .Some(g) && std.f64.is_finite(g) {
+                scene.gains[i] = std.f64.clamp(g, 0.0f64, 4.0f64)
+                explicit_gain = true
+            }
+        }
+    }
+    for i in 0u64..6u64 {
+        if a.runtime.sound_rt.parameters.get_cloned("gain.${bus_names[i]}") is .Some(g) && std.f32.is_finite(g) {
+            scene.gains[i] = std.f64.clamp(g.to_f64(), 0.0f64, 4.0f64)
+            explicit_gain = true
+        }
+    }
+    // Active cutscene sequence ducks ambient bed gently when no explicit mix override is provided.
+    if !explicit_gain && a.runtime.sequences.is_active() {
+        scene.gains[1u64] = 0.65f64
+    }
+    scene
+}
+
+/// Where the camera of the game listens, with live music `tension` and cutscene `gains`.
+fn heard_from(g: pe_project.LiveGame) -> sound.SoundScene {
+    let .Some(a) = g.arcade() else { return sound.SoundScene.new() }
+    heard_from_arcade(a)
+}
+
+/// What the log of the game has that was not told yet
+struct LogReader {
+    /// Entries that were told
+    told: u64
+}
+
+fn LogReader.news(mut r: LogReader, events: [world.SimEvent]) -> Vec<sound.SoundNews> {
+    let out = Vec.new<sound.SoundNews>()
+    let (first, end) = world.frame_event_range(r.told, events.len(), false)
+    for i in first..end {
+        out.push(sound.SoundNews { tick: events[i].tick.to_i64(), kind: events[i].kind.clone(), detail: events[i].detail.clone() })
+    }
+    r.told = end
+    out
+}
+
+/// A game with its sound (kept compatible with `play_pause.blood` and existing tests).
+struct PlayedGame {
+    name: str
+    game: pe_project.LiveGame
+    log: LogReader
+    /// What the sound was told last
+    phase: sound.SoundPhase
+    /// It waits until somebody goes on with it.
+    paused: bool
+}
+
+/// What the sound has to know of it
+fn PlayedGame.phase_now(p: PlayedGame) -> sound.SoundPhase {
+    if !p.game.has_started() { return .Menu }
+    if p.is_playing() { return .Playing }
+    if p.paused { return .Paused }
+    if p.game.why_stopped().is_empty() { .Over } else { .Paused }
+}
+
+/// Lets the sound know that a game begins here.
+fn PlayedGame.begin(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !p.game.has_started() { return }
+    // What the log has already is not heard.
+    let _ = p.log.news(p.game.events())
+    p.sound_tick(mut speaker, [], true)
+    p.tell_phase(mut speaker)
+}
+
+/// Lets the last tick be heard. The sounds that the game has started by name come first: those that are
+/// not told before a tick end with it.
+priv fn PlayedGame.sound_tick(p: PlayedGame, mut speaker: SoundOutput, news: [sound.SoundNews], jumped: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if p.game.arcade() is .Some(a) { speaker.set_named(listener_cursors(a)) }
+    let scene = heard_from(p.game)
+    if p.game.arcade() is .Some(a) { scene.listener_cut = a.listener_jumps(p.game.tick()) }
+    if !jumped && p.game.arcade() is .Some(game) {
+        speaker.tick_world(p.game.tick(), scene, news, game)
+    } else {
+        speaker.tick(p.game.tick(), scene, news, jumped)
+    }
+}
+
+fn PlayedGame.tell_phase(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let now = p.phase_now()
+    if now == p.phase { return }
+    p.phase = now
+    speaker.phase(now, p.game.tick())
+}
+
+/// The ticks of one turn of the loop, and what the player does in them
+struct PlayedTurn {
+    offer: world.InputOffer
+    due: u32
+    played: u32
+}
+
+/// Notes that `passed_ns` have gone by. The ticks that are due are played with [[PlayedGame.play_tick]].
+/// `locked` is whether the game has the mouse.
+fn PlayedGame.begin_turn(mut p: PlayedGame, passed_ns: u64, mut devices: DeviceInput, locked: bool) -> PlayedTurn {
+    let due = if p.is_playing() { p.game.pass(passed_ns) } else { 0u32 }
+    let offer = if due > 0u32 {
+        devices.offer(true, false, locked)
+    } else {
+        world.InputOffer { held: pe_codec.SortedMap.new<f64>(), once: pe_codec.SortedMap.new<f64>() }
+    }
+    PlayedTurn { offer: move offer, due, played: 0u32 }
+}
+
+/// Plays the next tick of a turn and lets it be heard. False if none is left.
+fn PlayedGame.play_tick(mut p: PlayedGame, mut t: PlayedTurn, mut speaker: SoundOutput) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    if t.played == t.due || !p.game.step_with(t.offer, t.played == 0u32) { return false }
+    t.played += 1u32
+    let news = p.log.news(p.game.events())
+    p.sound_tick(mut speaker, news.view_of(), false)
+    true
+}
+
+/// Ends a turn. Without a tick the presses wait for the next one.
+fn PlayedGame.end_turn(mut p: PlayedGame, t: PlayedTurn, mut devices: DeviceInput, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if t.played > 0u32 { devices.input.commit() }
+    p.tell_phase(mut speaker)
+}
+
+/// How long a frame may take on this screen, in milliseconds
+fn frame_target_ms(refresh_hz: f32) -> f64 {
+    if refresh_hz >= 10.0f32 && refresh_hz <= 1000.0f32 { 1000.0f64 / refresh_hz.to_f64() } else { 1000.0f64 / 60.0f64 }
+}
+
+/// Whether the system or the player wants the window gone
+fn closes_player(ev: pe.ffi.sdl3.PeSdlEvent) -> bool {
+    ev.kind == pe.ffi.sdl3.EV_QUIT || ev.kind == pe.ffi.sdl3.EV_TERMINATING || ev.kind == pe.ffi.sdl3.EV_WIN_CLOSE
+}
+
+// ---------------------------------------------------------------------------
+// GPU Device-Loss Recovery (`origin/main:crates/desktop/src/{runtime,platform}.rs::recover`)
+// ---------------------------------------------------------------------------
+
+/// Rolling 60-second window for counting repeated GPU device losses.
+pub const GPU_LOSS_WINDOW_NS: u64 = 60_000_000_000u64
+/// Number of recoveries permitted within `GPU_LOSS_WINDOW_NS` before the 3rd loss gives up cleanly.
+pub const GPU_MAX_RECOVERIES: u32 = 2u32
+priv const GPU_RECOVERY_LOG_CAP: u64 = 8u64
+
+pub struct GpuRecoveryEvent {
+    pub kind: str
+    pub tick: u32
+    pub frame: u32
+    pub reason: str
+}
+
+/// Tracks GPU device losses and enforces the 3-losses-within-60-seconds circuit breaker.
+/// Losses 60+ seconds apart (e.g. laptop sleep/wake) reset the counter and never add up.
+pub struct GpuRecovery {
+    pub recoveries: u32
+    pub total_recoveries: u32
+    pub last_loss_ns: Option<u64>
+    pub events: Vec<GpuRecoveryEvent>
+}
+
+pub fn GpuRecovery.new() -> GpuRecovery {
+    GpuRecovery {
+        recoveries: 0u32
+        total_recoveries: 0u32
+        last_loss_ns: .None
+        events: Vec.new<GpuRecoveryEvent>()
+    }
+}
+
+/// Whether `reason` indicates a recoverable GPU device or swapchain surface loss.
+pub fn is_gpu_loss_reason(reason: str) -> bool {
+    reason.contains("device_lost")
+        || reason.contains("Device was lost")
+        || reason.contains("the graphics card was lost")
+        || reason.contains("cannot draw into the window")
+}
+
+/// Strips redundant driver prefixes so the player and error log see the driver reason directly.
+pub fn clean_gpu_loss_reason(reason: str) -> str {
+    let out = reason.clone()
+    let prefixes: [str; 4] = [
+        "the graphics card was lost: ",
+        "device_lost: ",
+        "Unknown ",
+        "Destroyed ",
+    ]
+    for i in 0u64..4u64 {
+        let p = prefixes[i]
+        if out.starts_with(p) {
+            let b: [u8] = out
+            out = std.text.from_utf8_lossy(b[p.len()..b.len()])
+        }
+    }
+    out
+}
+
+priv fn GpuRecovery.push_event(mut r: GpuRecovery, move ev: GpuRecoveryEvent) {
+    if r.events.len() >= GPU_RECOVERY_LOG_CAP {
+        let _ = try r.events.remove(0u64)
+    }
+    r.events.push(move ev)
+}
+
+/// Decides whether to recover from `reason` at `(tick, frame, now_ns)`.
+/// Returns `.Ok(driver_reason)` when recovery should proceed, or `.Err(fatal_message)` when
+/// the error is not a device loss or 3 losses occurred within 60 seconds.
+pub fn GpuRecovery.check_loss(mut r: GpuRecovery, reason: str, tick: u32, frame: u32, now_ns: u64) -> Result<str, str> {
+    if !is_gpu_loss_reason(reason) {
+        return .Err(reason.clone())
+    }
+    let settled = match r.last_loss_ns {
+        .None => true
+        .Some(at) => now_ns >= at + GPU_LOSS_WINDOW_NS
+    }
+    if settled {
+        r.recoveries = 0u32
+    }
+    let said = clean_gpu_loss_reason(reason)
+    r.push_event(GpuRecoveryEvent { kind: "lost", tick, frame, reason: said.clone() })
+    if r.recoveries >= GPU_MAX_RECOVERIES {
+        return .Err("The game lost the graphics device three times in a short while.\n${said}")
+    }
+    r.recoveries += 1u32
+    r.last_loss_ns = .Some(now_ns)
+    .Ok(move said)
+}
+
+/// Records that the GPU device/surface was reopened cleanly and resumed at `(tick, frame)`.
+pub fn GpuRecovery.note_recovered(mut r: GpuRecovery, tick: u32, frame: u32) {
+    r.total_recoveries += 1u32
+    r.push_event(GpuRecoveryEvent { kind: "recovered", tick, frame, reason: "" })
+}
+
+pub fn GpuRecovery.failed_reopen(said: str, reopen_err: str) -> str {
+    "The game lost the graphics device and could not open it again.\n${said}\n${reopen_err}"
+}
+
+// ---------------------------------------------------------------------------
+// Persisted Player Settings (`game.<id>.settings-v1`)
+// ---------------------------------------------------------------------------
+
+pub struct PlayerSettings {
+    pub sound: sound.SoundPrefs
+    captions: bool = true
+    audio_extras: std.json.Value = .Null
+    cursor_preference: Option<world.CursorMode> = .None
+    pub rumble_enabled: bool
+    pub rumble_scale: f32
+    pub invert_y: bool
+    pub sensitivity: f64
+    pub window_mode: WindowMode
+    pub quality: str
+    /// This launch's explicit selection. A flag alone must never rewrite a saved preference.
+    profile_override: Option<str> = .None
+    pub video: DesktopVideo = DesktopVideo {}
+    pub locale: str
+    pub theme: str
+}
+
+/// Both the menu and every new picture must see the same selection. A script
+/// without a named preference uses project defaults. An explicit "auto" asks
+/// for card detection, even when the launch flag named a different tier.
+fn PlayerSettings.profile(s: PlayerSettings) -> Option<str> {
+    if s.profile_override is .Some(mode) { return .Some(mode.clone()) }
+    if s.quality == "auto" { return .None }
+    .Some(s.quality.clone())
+}
+
+pub fn PlayerSettings.default() -> PlayerSettings {
+    let mix=sound.SoundPrefs.new()
+    mix.levels=[0.55f64,0.78f64,0.94f64,1.0f64,0.7f64]
+    PlayerSettings {
+        sound: mix
+        rumble_enabled: true
+        rumble_scale: 1.0f32
+        invert_y: false
+        sensitivity: 1.0f64
+        window_mode: .Windowed
+        quality: "auto"
+        locale: "en"
+        theme: "default"
+    }
+}
+
+pub fn PlayerSettings.to_json(s: PlayerSettings) -> str {
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"format\":1,\"soundOn\":")
+    jb.push_bool(s.sound.on)
+    jb.push_raw(",\"volume\":")
+    jb.push_f64(s.sound.volume)
+    jb.push_raw(",\"levels\":[")
+    for i in 0u64..5u64 {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_f64(s.sound.levels[i])
+    }
+    jb.push_raw("],\"captions\":")
+    jb.push_bool(s.captions)
+    if s.cursor_preference is .Some(mode) {
+        jb.push_raw(",\"cursor\":")
+        jb.push_str(desktop_cursor_name(mode))
+    }
+    jb.push_raw(",\"rumbleEnabled\":")
+    jb.push_bool(s.rumble_enabled)
+    jb.push_raw(",\"rumbleScale\":")
+    jb.push_f32(s.rumble_scale)
+    jb.push_raw(",\"invertY\":")
+    jb.push_bool(s.invert_y)
+    jb.push_raw(",\"sensitivity\":")
+    jb.push_f64(s.sensitivity)
+    jb.push_raw(",\"windowMode\":")
+    jb.push_str(s.window_mode.name())
+    jb.push_raw(",\"quality\":")
+    jb.push_str(s.quality)
+    jb.push_raw(",\"video\":")
+    jb.push_raw(std.json.Value.encode(s.video.saved()))
+    jb.push_raw(",\"locale\":")
+    jb.push_str(s.locale)
+    jb.push_raw(",\"theme\":")
+    jb.push_str(s.theme)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn PlayerSettings.from_json(text: str) -> PlayerSettings {
+    let s = PlayerSettings.default()
+    s.restore(text)
+    s
+}
+
+/// What the game opens with (`presentation.display`), until its player chooses otherwise.
+fn PlayerSettings.open_with(mut s: PlayerSettings, display: std.json.Value) {
+    if !display.is_object() { return }
+    if interface.j_get_str(display, "quality") is .Some(mode) { s.quality = mode.clone() }
+    let video = interface.j_set(display, "graphics", display)
+    if interface.j_get_str(display, "resolution") == .Some("auto") { video = interface.j_set(video, "dynamicResolution", interface.j_bool(true)) }
+    s.video.restore(video)
+}
+
+/// What the player had chosen, over what is there.
+fn PlayerSettings.restore(mut s: PlayerSettings, text: str) {
+    let parsed = std.json.Value.parse(text) catch { _ => return }
+    if parsed.get_view("soundOn") is .Some(.Bool { value }) { s.sound.on = value }
+    if parsed.get_view("volume") is .Some(v) {
+        if v.as_f64() is .Some(vol) && std.f64.is_finite(vol) { s.sound.volume = std.f64.clamp(vol, 0.0f64, 1.0f64) }
+    }
+    if parsed.get_view("levels") is .Some(.List { items }) && items.len() == 5u64 {
+        for i in 0u64..5u64 {
+            if items[i].as_f64() is .Some(lv) && std.f64.is_finite(lv) {
+                s.sound.levels[i] = std.f64.clamp(lv, 0.0f64, 1.0f64)
+            }
+        }
+    }
+    s.captions=interface.j_get_bool(parsed,"captions") ?? true
+    if interface.j_get_str(parsed,"cursor") is .Some(mode) && mode!="default" {
+        s.cursor_preference=parse_cursor_mode_name(mode,.Visible)
+    }
+    if parsed.get_view("rumbleEnabled") is .Some(.Bool { value }) { s.rumble_enabled = value }
+    if parsed.get_view("rumbleScale") is .Some(v) {
+        if v.as_f64() is .Some(sc) && std.f64.is_finite(sc) { s.rumble_scale = std.f64.clamp(sc, 0.0f64, 1.0f64).to_f32() }
+    }
+    if parsed.get_view("invertY") is .Some(.Bool { value }) { s.invert_y = value }
+    if parsed.get_view("sensitivity") is .Some(v) {
+        if v.as_f64() is .Some(sn) && std.f64.is_finite(sn) { s.sensitivity = std.f64.clamp(sn, 0.05f64, 8.0f64) }
+    }
+    if parsed.get_view("windowMode") is .Some(.Str { value }) {
+        if WindowMode.parse(value) is .Some(m) { s.window_mode = m }
+    }
+    if parsed.get_view("quality") is .Some(.Str { value }) { s.quality = value.clone() }
+    if parsed.get_view("video") is .Some(video) { s.video.restore(video) }
+    if parsed.get_view("locale") is .Some(.Str { value }) { s.locale = value.clone() }
+    if parsed.get_view("theme") is .Some(.Str { value }) { s.theme = value.clone() }
+}
+
+pub fn PlayerSettings.load(folder: SaveFolder, game: str, display: std.json.Value) -> PlayerSettings needs { std.sys.Fs } {
+    let s = PlayerSettings.default()
+    s.open_with(display)
+    if folder.get("game.${game}.settings-v1") is .Some(text) { s.restore(text) }
+    s
+}
+
+pub fn PlayerSettings.save(s: PlayerSettings, folder: SaveFolder, game: str) -> bool needs { std.sys.Fs } {
+    folder.set("game.${game}.settings-v1", s.to_json())
+}
+
+pub fn PlayerSettings.apply_to(s: PlayerSettings, mut devices: DeviceInput, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    devices.rumble_enabled = s.rumble_enabled
+    devices.haptics.enabled = s.rumble_enabled
+    devices.rumble_scale = s.rumble_scale
+    // Until a local look preference changes, the authored plan wins.
+    if s.invert_y || s.sensitivity!=1.0f64 {
+        devices.input.plan.invert_y = s.invert_y
+        devices.input.plan.sensitivity = s.sensitivity
+    }
+    speaker.set_prefs(s.sound)
+}
+

@@ -1,0 +1,551 @@
+/// Authoring preview worker capture, path-trace, and multi-frame clip request handler.
+namespace pe_player_desktop
+
+/// One trace contributes exactly one status row. The output buffers here
+/// remain scene-linear until point sampling and any requested layer exports
+/// have both completed, regardless of how many frames or cameras follow.
+priv fn pwe_trace_picture(
+    mut s: PreviewWorkerSession, req: std.json.Value, proj_root: str, out_dir: str,
+    move prep: PwePreparedScene, width: u32, height: u32, passes: Vec<str>,
+    pt_req: pe_path_tracer.PathTraceRequest, cancel_opt: Option<str>, still: StillOptions,
+) -> Result<(Vec<u8>, str, u64), str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    note_work(.Trace)
+    let mat_opt: Option<world.MaterialLibrary> = if !prep.library.masters.is_empty() { .Some(prep.library) } else { .None }
+    let progress: Option<FilmTraceProgress> = match pwe_j_get(req, "filmProgress") {
+        .Some(job) => match pwe_j_str(job, "file") {
+            .Some(file) => .Some(FilmTraceProgress {
+                file
+                frame: pwe_j_u32(job, "frame", 0u32)
+                completed: pwe_j_u32(job, "completed", 0u32)
+                total: pwe_j_u32(job, "total", 1u32)
+                view_index: pwe_j_u32(job, "viewIndex", 0u32)
+                views: pwe_j_u32(job, "views", 1u32)
+            })
+            .None => .None
+        }
+        .None => .None
+    }
+    // A film integrates the filtered scene-linear values across its shutter.
+    // Ordinary still captures keep the raw radiance and separate point sums.
+    let trace_reads = passes.clone()
+    if pwe_j_bool(req, "filmLinear", false) && pt_req.core.denoise {
+        trace_reads.push("filmColor")
+    }
+    let tr = match gpu_path_trace_scene_with_retry(
+        mut s, mut prep.picture, proj_root, prep.proj_eff, mat_opt, prep.limits,
+        move prep.air, pt_req, trace_reads.view_of(), cancel_opt,
+        prep.stream_root, match prep.sim_state_opt { .Some(st) => .Some(st), .None => .None }, progress,
+        if pwe_j_bool(req, "filmLinear", false) { .None } else { .Some(still) },
+        match prep.fluids { .Some(f) => .Some(f), .None => .None },
+        match prep.film_data { .Some(data) => .Some(data), .None => .None }, prep.alpha,
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let gaps = pe_path_tracer.path_collect_gaps(pe_path_tracer.PathGapInputs {
+        clouds_active: tr.clouds_active
+        particles_airborne: prep.has_emitters
+        level_materials: tr.level_materials.clone()
+        unshown_plugins: move tr.unshown_plugins
+        volume_left_out: move tr.volume_left_out
+        broken_triangles: tr.broken_tris
+        ..pe_path_tracer.PathGapInputs {}
+    })
+    let rgba = move tr.rgba
+    if !passes.is_empty() {
+        match pwe_export_exact_passes(
+            .Some(tr.frame), prep.pw_cam, rgba.view_of(), passes.view_of(), prep.tick, prep.digest, out_dir,
+            tr.sums.view_of(), tr.direct.view_of(), tr.indirect.view_of(), tr.emission.view_of(), tr.samples, tr.gpu_views.view_of(),
+        ) {
+            .Ok((_, fj)) => {
+                s.last_export_dir = .Some(out_dir.clone())
+                s.last_frame_json = .Some(fj)
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let pts = pe_path_tracer.sample_path_points(
+        tr.sums.view_of(), [width, height], std.num.max(tr.samples, 1u32), pt_req.points.view_of(),
+    )
+    let pt_base = pe_path_tracer.format_path_status_json(
+        [width, height], tr.samples, pt_req, height, tr.denoised, tr.noise, tr.trace_ms, .Some(tr.done), gaps.view_of(), pts.view_of(),
+    )
+    let head = pt_base[0u64..(pt_base.len() - 1u64)]
+    let denoise = if tr.denoised { ",\"denoiseMs\":${tr.denoise_ms}" } else { "" }
+    let pt_status = "${head},\"triangles\":${tr.triangles},\"groundTriangles\":${tr.field_tris},\"pluginTriangles\":${tr.plugin_tris},\"models\":${tr.models},\"nodes\":${tr.nodes},\"solidGlass\":${tr.solid_glass},\"paneTriangles\":${tr.pane_faces},\"captureMs\":${tr.capture_ms},\"hierarchyMs\":${tr.hierarchy_ms}${denoise}}"
+    .Ok((move rgba, move pt_status, tr.missing_cells))
+}
+
+fn pwe_handle_capture(mut s: PreviewWorkerSession, req: std.json.Value, op: str) -> str
+needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let proj_opt: Option<str> = match pwe_j_str(req, "project") { .Some(p) => .Some(p), .None => pwe_j_str(req, "projectDir") }
+    let .Some(proj_root) = proj_opt else {
+        return s.handle_request_json(req.encode()).0
+    }
+
+    let (width, height) = pwe_parse_resolution(req, s.backend.width, s.backend.height)
+    let tick = pwe_j_u32(req, "tick", 0u32)
+    let jitter = pwe_j_bool(req, "jitter", true)
+    let warmup = pwe_j_u32(req, "warmup", 16u32)
+    if warmup > 600u32 { return pwe_err_json("warmup must be in 0..600") }
+    let frames = pwe_j_u32(req, "frames", 1u32)
+    let fps = std.num.max(pwe_j_u32(req, "fps", 24u32), 1u32)
+    let debug_draw = pwe_j_bool(req, "debugDraw", op == "debug-draw")
+    let iface_mode = pwe_j_str(req, "interface") ?? ""
+    let passes = pwe_j_str_list(req, "passes")
+    if (op == "diagnose" || op == "frame") && passes.is_empty() {
+        passes.push("beauty")
+        passes.push("depth")
+        passes.push("ids")
+        passes.push("normals")
+        passes.push("albedo")
+    }
+    let out_dir = pwe_j_str(req, "outDir") ?? (pwe_j_str(req, "exportDir") ?? s.worker_dir.clone())
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let out_png_path = match pwe_j_str(req, "outputPng") {
+        .Some(p) => p
+        .None => match pwe_j_str(req, "out") { .Some(p) => p, .None => "${out_dir}/image.png" }
+    }
+
+    // 1. Path-traced capture (supports BOTH single beauty AND `passes` + `noise`/`timeLimit` early stop + `notTraced` gaps!)
+    let has_pt = pwe_is_traced(req)
+    if has_pt || frames > 1u32 {
+        s.clear_warm_stage()
+        if frames == 0u32 { return pwe_err_json("A capture needs at least one frame") }
+        let cancel_opt = pwe_j_str(req, "cancelFile")
+        let pt: Option<pe_path_tracer.PathTraceRequest> = if has_pt {
+            let pt_str = match pwe_j_get(req, "pathTrace") {
+                .Some(.Bool { value: true }) => "{}"
+                .Some(.Object { keys, values }) => {
+                    let ob = std.json.object()
+                    for ei in 0u64..keys.len() {
+                        let k = keys[ei]
+                        let v = values[ei]
+                        if k == "cancelFile" {
+                            if cancel_opt is .None {
+                                if v is .Str { value } { cancel_opt = .Some(value.clone()) }
+                            }
+                        } else {
+                            ob.push(k, v.clone())
+                        }
+                    }
+                    ob.finish().encode()
+                }
+                .Some(v) => v.encode()
+                .None => "{}"
+            }
+            let options = match pe_path_tracer.PathTraceRequest.from_json(pt_str) {
+                .Ok(r) => move r
+                .Err(e) => return pwe_err_json(e)
+            }
+            if options.core.samples == 0u32 || options.core.samples > 65536u32 {
+                return pwe_err_json("pathTrace samples must be between 1 and 65536")
+            }
+            .Some(move options)
+        } else { .None }
+        let frames_dir = pwe_j_str(req, "framesDir") ?? "${out_dir}/png"
+        if frames > 1u32 && (try std.sys.Fs.make_dir_all(frames_dir)).is_err() {
+            return pwe_err_json("failed creating frame directory '${frames_dir}'")
+        }
+        let views = Vec.new<std.json.Value>()
+        if pwe_j_get(req, "views") is .Some(.List { items }) {
+            for i in 0u64..items.len() { views.push(items[i].clone()) }
+        }
+        if views.is_empty() { views.push(.Null) }
+        let clip_cells = Vec.new<u64>()
+        let traces = Vec.new<str>()
+        let first_views = Vec.new<Vec<u8>>()
+        let lenses = Vec.new<PweViewLens>()
+        let first_digest = ""
+        let last_draws = 1u32
+        let none = Vec.new<str>()
+        defer { s.fluid_lead.finish_clip(s.backend.wgpu_ctx) }
+        if !has_pt { s.held_cook = .None }
+        for vi in 0u64..views.len() {
+            defer {
+                s.clip.clear(s.backend.wgpu_ctx)
+                s.clip.more = false
+            }
+            for fi in 0u32..frames {
+                if gpu_pt_is_cancelled(cancel_opt) { return pwe_err_json("Capture cancelled") }
+                let at = tick.to_u64() + ((fi.to_u64() * 60u64 + (fps.to_u64() / 2u64)) / fps.to_u64())
+                if at > std.u32.MAX.to_u64() { return pwe_err_json("Capture extends beyond the tick range") }
+                let camera: Option<std.json.Value> = match views[vi] {
+                    .Object { .. } => .Some(views[vi].clone())
+                    _ => .None
+                }
+                let prep = match pwe_prepare_scene(proj_root, req, s.backend, mut s.fluid_lead, width, height, .Some(at.to_u32()), camera, .None, has_pt) {
+                    .Ok(p) => move p
+                    .Err(e) => return pwe_err_json(e)
+                }
+                s.last_profile = prep.picture.tier.name()
+                let lens = match pwe_resolve_view_spec(prep, views[vi]) {
+                    .Ok(l) => l
+                    .Err(e) => return pwe_err_json(e)
+                }
+                if views[vi] is .Str { .. } {
+                    prep.picture.lens.eye = pe_math.Vec3.from_array(lens.eye)
+                    prep.picture.lens.target = pe_math.Vec3.from_array(lens.target)
+                    prep.picture.lens.fov = lens.fov
+                    prep.picture.lens.reference_aspect = lens.reference_aspect
+                    prep.picture.lens.roll = lens.roll_radians
+                    if lens.near is .Some(n) { prep.picture.lens.near = n }
+                    if lens.far is .Some(f) { prep.picture.lens.far = f }
+                }
+                if fi == 0u32 { lenses.push(lens) }
+                s.fluid_lead.more = fi + 1u32 < frames && (if prep.fluids is .Some(sim) { sim.has_detail_active } else { false })
+                let first = fi == 0u32 && vi == 0u64
+                if first { first_digest = prep.digest.clone() }
+                let still = StillOptions { warmup: if fi == 0u32 { warmup } else { 0u32 }, jitter }
+                let rgba = if pt is .Some(options) {
+                    let streamed = prep.stream_root is .Some(_)
+                    let read = if first { passes.clone() } else { none.clone() }
+                    let (pixels, status, missing) = match pwe_trace_picture(
+                        mut s, req, proj_root, out_dir, move prep, width, height, read, options, cancel_opt, still,
+                    ) {
+                        .Ok(v) => move v
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                    traces.push(move status)
+                    if streamed { clip_cells.push(missing) }
+                    move pixels
+                } else {
+                    s.clip.more = fi + 1u32 < frames
+                    let seen = match pwe_render_stage_views_with_retry(mut s, prep, [lens], still, none.view_of()) {
+                        .Ok(sv) => move sv
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                    for mi in 0u64..seen.missing_cells.len() { clip_cells.push(seen.missing_cells[mi]) }
+                    if first { last_draws = seen.draws }
+                    move seen.rgba
+                }
+                if frames > 1u32 {
+                    let png = match encode_rgba8_png(width, height, rgba.view_of()) {
+                        .Ok(b) => move b
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                    let fpath = "${frames_dir}/${pwe_frame_filename(fi)}"
+                    if (try std.sys.Fs.write(fpath, png)).is_err() {
+                        return pwe_err_json("failed writing clip frame '${fpath}'")
+                    }
+                }
+                if fi == 0u32 { first_views.push(move rgba) }
+            }
+        }
+        let (sheet_w, sheet_h, image) = match pwe_compose_grid_rgba8(first_views.view_of(), width, height) {
+            .Ok(p) => move p
+            .Err(e) => return pwe_err_json(e)
+        }
+        let png = match encode_rgba8_png(sheet_w, sheet_h, image.view_of()) {
+            .Ok(b) => move b
+            .Err(e) => return pwe_err_json(e)
+        }
+        if (try std.sys.Fs.write(out_png_path, png)).is_err() {
+            return pwe_err_json("failed writing '${out_png_path}'")
+        }
+        let rep = analyze_rgba8_report(s.backend.gpu_backend, s.backend.gpu_adapter, sheet_w, sheet_h, move image, if has_pt { 4u32 } else { 3u32 }, true)
+        let first_b3 = rep.blake3_hex.clone()
+        s.last_report = move rep
+        let want_audio = frames > 1u32 && pwe_j_bool(req, "audio", false)
+        let clip_audio_opt: Option<PweClipAudioOut> = if want_audio {
+            match pwe_render_clip_audio(proj_root, req, tick, frames, fps, out_dir, s.worker_dir) {
+                .Ok(ca) => .Some(move ca)
+                .Err(e) => return pwe_err_json("audio mix failed: ${e}")
+            }
+        } else {
+            .None
+        }
+        s.last_digest = first_digest.clone()
+        s.last_tick = tick
+        s.last_draws = last_draws
+        s.requests_handled += 1u32
+        let jb = sound.SoundJson.with_capacity(1024u64)
+        jb.raw("{\"ok\":true,\"op\":"); jb.str_val(op)
+        jb.raw(",\"profile\":"); jb.str_val(s.last_profile)
+        jb.raw(",\"backend\":"); jb.str_val(s.backend.gpu_backend)
+        jb.raw(",\"adapter\":"); jb.str_val(s.backend.gpu_adapter)
+        jb.raw(",\"image\":"); jb.str_val(out_png_path)
+        if frames > 1u32 { jb.raw(",\"framesDir\":"); jb.str_val(frames_dir) }
+        jb.raw(",\"lenses\":"); pwe_write_lenses_json(mut jb, lenses.view_of())
+        if !traces.is_empty() {
+            jb.raw(",\"pathTrace\":[")
+            for i in 0u64..traces.len() {
+                if i > 0u64 { jb.byte(44u8) }
+                jb.raw(traces[i])
+            }
+            jb.byte(93u8)
+            if !passes.is_empty() {
+                jb.raw(",\"frameJson\":"); jb.str_val("${out_dir}/frame.json")
+                jb.raw(",\"manifest\":"); jb.str_val(out_dir)
+            }
+        }
+        jb.raw(",\"frames\":"); jb.u64_val(frames.to_u64())
+        jb.raw(",\"fps\":"); jb.u64_val(fps.to_u64())
+        jb.raw(",\"width\":"); jb.u64_val(sheet_w.to_u64())
+        jb.raw(",\"height\":"); jb.u64_val(sheet_h.to_u64())
+        jb.raw(",\"tick\":"); jb.u64_val(tick.to_u64())
+        jb.raw(",\"digest\":"); jb.str_val(first_digest)
+        jb.raw(",\"blake3\":"); jb.str_val(first_b3)
+        if !clip_cells.is_empty() {
+            jb.raw(",\"streamedCells\":")
+            jb.raw(pwe_streamed_cells_json(clip_cells.view_of()))
+        }
+        if clip_audio_opt is .Some(ca) {
+            jb.raw(",\"audio\":"); jb.str_val(ca.wav_path)
+            jb.raw(",\"audioReport\":"); jb.raw(ca.report_json)
+        }
+        jb.byte(125u8)
+        return jb.into_str()
+    }
+
+    // 2. Warm GPU stage fast path: reuse resident RunningScene + compiled WGSL pipelines + cooked assets
+    let fast_report = pwe_j_bool(req, "fastReport", false)
+    let warm_key_opt = pwe_warm_cache_key(req, s.backend.wgpu_ctx, width, height, jitter, frames, debug_draw, iface_mode, passes.view_of())
+    if warm_key_opt is .Some(wkey) {
+        if !s.warm_stage.is_empty() && s.warm_stage[0u64].cache_key == wkey && s.warm_stage[0u64].wgpu_ctx == s.backend.wgpu_ctx {
+            if (try s.warm_stage.pop()) is .Ok(stage) {
+                let losses_before = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+                let warm_res = pwe_render_warm_stage(s.backend, mut stage, req, StillOptions { warmup, jitter })
+                let losses_after = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+                if losses_after == losses_before {
+                    let stage_digest = stage.digest.clone()
+                    let stage_tick = stage.tick
+                    s.last_profile = stage.rs.options.tier.name()
+                    s.warm_stage.push(move stage)
+                    match move warm_res {
+                        .Ok(seen) => {
+                            let png = match encode_rgba8_png(seen.width, seen.height, seen.rgba.view_of()) {
+                                .Ok(b) => move b
+                                .Err(e) => return pwe_err_json(e)
+                            }
+                            if (try std.sys.Fs.write_atomic(out_png_path, png.view_of())).is_err() {
+                                return pwe_err_json("failed writing '${out_png_path}'")
+                            }
+                            let b3 = ""
+                            let non_black = 0u32
+                            let uniq = 0u32
+                            if !fast_report {
+                                let rep = analyze_rgba8_report(s.backend.gpu_backend, s.backend.gpu_adapter, seen.width, seen.height, move seen.rgba, 3u32, true)
+                                b3 = rep.blake3_hex.clone()
+                                non_black = rep.non_black_pixels
+                                uniq = rep.unique_colors
+                                s.last_report = move rep
+                            }
+                            s.last_digest = stage_digest.clone()
+                            s.last_tick = stage_tick
+                            s.last_draws = seen.draws
+                            s.requests_handled += 1u32
+
+                            let jb = sound.SoundJson.with_capacity(512u64)
+                            jb.raw("{\"ok\":true,\"op\":"); jb.str_val(op)
+                            jb.raw(",\"profile\":"); jb.str_val(s.last_profile)
+                            jb.raw(",\"reloaded\":\"none\"")
+                            jb.raw(",\"backend\":"); jb.str_val(s.backend.gpu_backend)
+                            jb.raw(",\"adapter\":"); jb.str_val(s.backend.gpu_adapter)
+                            jb.raw(",\"image\":"); jb.str_val(out_png_path)
+                            jb.raw(",\"width\":"); jb.u64_val(seen.width.to_u64())
+                            jb.raw(",\"height\":"); jb.u64_val(seen.height.to_u64())
+                            jb.raw(",\"tick\":"); jb.u64_val(stage_tick.to_u64())
+                            jb.raw(",\"draws\":"); jb.u64_val(seen.draws.to_u64())
+                            jb.raw(",\"nonBlackPixels\":"); jb.u64_val(non_black.to_u64())
+                            jb.raw(",\"uniqueColors\":"); jb.u64_val(uniq.to_u64())
+                            jb.raw(",\"digest\":"); jb.str_val(stage_digest)
+                            jb.raw(",\"blake3\":"); jb.str_val(b3)
+                            if !seen.lenses.is_empty() {
+                                jb.raw(",\"lenses\":")
+                                pwe_write_lenses_json(mut jb, seen.lenses.view_of())
+                            }
+                            jb.byte(125u8)
+                            return jb.into_str()
+                        }
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                } else {
+                    stage.release(s.backend.wgpu_ctx)
+                    let pretend = pwe_backend_pretend_mib(s.backend)
+                    s.backend.close()
+                    s.backend = NativeGpuBackend.open_headless(width, height, pretend)
+                    s.broken_off_losses += 1u32
+                    warm_key_opt = pwe_warm_cache_key(req, s.backend.wgpu_ctx, width, height, jitter, frames, debug_draw, iface_mode, passes.view_of())
+                }
+            }
+        }
+    }
+    s.clear_warm_stage()
+
+    // 3. Single-frame real-time GPU capture (supports multi-view `views` grid, `"geometryPages"`,
+    //    optional exact diagnostic passes, debug-draw & interface)
+    let prep = match pwe_prepare_scene(proj_root, req, s.backend, mut s.fluid_lead, width, height, .None, .None, .None, false) {
+        .Ok(p) => move p
+        .Err(e) => return pwe_err_json(e)
+    }
+    s.last_profile = prep.picture.tier.name()
+    if pwe_j_bool(req, "filmMotion", false) {
+        return match pwe_film_motion(mut s, mut prep, req, out_dir) {
+            .Ok(body) => move body
+            .Err(why) => pwe_err_json(why)
+        }
+    }
+    let capture_views = match pwe_resolve_capture_views(req, prep) {
+        .Ok(vs) => move vs
+        .Err(e) => return pwe_err_json(e)
+    }
+    let multi_view = capture_views.len() > 1u64
+    let read_passes = passes.clone()
+    if debug_draw && !multi_view && read_passes.is_empty() { read_passes.push("sight") }
+
+    let out_w = width
+    let out_h = height
+    let virtual_tiles = Vec.new<StillTiles>()
+    let geometry_pages = Vec.new<PweGeometryPagesRow>()
+    let out_lenses = Vec.new<PweViewLens>()
+    let out_cells = Vec.new<u64>()
+    let frame_meta: Option<PweGpuFrame> = .None
+    let gpu_views = Vec.new<(str, Vec<u8>)>()
+    let seen = match pwe_render_stage_views_with_retry(mut s, prep, capture_views.view_of(), StillOptions { warmup, jitter }, read_passes.view_of(), warm_key_opt) {
+        .Ok(sv) => move sv
+        .Err(e) => return pwe_err_json(e)
+    }
+    out_w = seen.width
+    out_h = seen.height
+    geometry_pages = move seen.geometry_pages
+    virtual_tiles = move seen.virtual_tiles
+    out_lenses = move seen.lenses
+    out_cells = move seen.missing_cells
+    frame_meta = seen.frame
+    gpu_views = move seen.gpu_views
+    let (rgba, seen_draws) = (move seen.rgba, seen.draws)
+
+    if debug_draw && !multi_view {
+        let dd = match pwe_j_get(req, "debug") {
+            .Some(dv) => parse_debug_draw_json(dv)
+            .None => PwDebugDraw.empty()
+        }
+        if !prep.script_debug.is_empty() {
+            for i in 0u64..prep.script_debug.lines.len() { dd.lines.push(prep.script_debug.lines[i]) }
+            for i in 0u64..prep.script_debug.boxes.len() { dd.boxes.push(prep.script_debug.boxes[i]) }
+            for i in 0u64..prep.script_debug.spheres.len() { dd.spheres.push(prep.script_debug.spheres[i]) }
+            for i in 0u64..prep.script_debug.points.len() { dd.points.push(prep.script_debug.points[i]) }
+            for i in 0u64..prep.script_debug.labels.len() {
+                let lb = prep.script_debug.labels[i]
+                dd.labels.push(PwDebugLabel { at: lb.at, text: lb.text.clone(), size: lb.size, color: lb.color, xray: lb.xray })
+            }
+        }
+        // Fallback: extract static `debug: { ... }` from `scripts/<rules>.venom` ONLY when live script_debug is empty
+        if prep.script_debug.is_empty() {
+            let file_dd = pwe_extract_script_debug_draw(proj_root, prep.proj_raw.game.rules)
+            if !file_dd.is_empty() {
+                for i in 0u64..file_dd.lines.len() { dd.lines.push(file_dd.lines[i]) }
+                for i in 0u64..file_dd.boxes.len() { dd.boxes.push(file_dd.boxes[i]) }
+                for i in 0u64..file_dd.spheres.len() { dd.spheres.push(file_dd.spheres[i]) }
+                for i in 0u64..file_dd.points.len() { dd.points.push(file_dd.points[i]) }
+                for i in 0u64..file_dd.labels.len() {
+                    let lb = file_dd.labels[i]
+                    dd.labels.push(PwDebugLabel { at: lb.at, text: lb.text.clone(), size: lb.size, color: lb.color, xray: lb.xray })
+                }
+            }
+        }
+        if !dd.is_empty() {
+            let depth_buf = match pwe_gpu_depth(gpu_views.view_of(), width.to_u64() * height.to_u64()) {
+                .Ok(z) => move z
+                .Err(e) => return pwe_err_json(e)
+            }
+            render_debug_draw_onto_rgba8(mut rgba, depth_buf.view_of(), prep.pw_cam, dd)
+        }
+    }
+
+    let iface_layer_path = ""
+    if !multi_view && (iface_mode == "layer" || iface_mode == "composite") {
+        let vp = interface.Viewport.default()
+        vp.size = [width.to_f32(), height.to_f32()]
+        vp.pixel_ratio = 1.0f32
+        match pwe_render_project_interface_rgba8(proj_root, prep.tick, vp, std.sys.Env.var("ENGINE_HOME")) {
+            .Ok(layer_rgba) => {
+                if iface_mode == "layer" {
+                    iface_layer_path = "${out_dir}/interface_layer.png"
+                    if encode_rgba8_png(width, height, layer_rgba.view_of()) is .Ok(lpng) {
+                        let _ = try std.sys.Fs.write(iface_layer_path, lpng)
+                    }
+                } else {
+                    composite_rgba8_over(mut rgba, layer_rgba.view_of())
+                }
+            }
+            .Err(e) => return pwe_err_json("interface render failed: ${e}")
+        }
+    }
+
+    let png = match encode_rgba8_png(out_w, out_h, rgba.view_of()) {
+        .Ok(b) => move b
+        .Err(e) => return pwe_err_json(e)
+    }
+    if (try std.sys.Fs.write_atomic(out_png_path, png.view_of())).is_err() {
+        return pwe_err_json("failed writing '${out_png_path}'")
+    }
+
+    let frame_json_path = ""
+    if !multi_view && !passes.is_empty() {
+        let empty_pt: [[f32; 4]; 0] = []
+        match pwe_export_exact_passes(frame_meta, prep.pw_cam, rgba.view_of(), passes.view_of(), prep.tick, prep.digest, out_dir, empty_pt, empty_pt, empty_pt, empty_pt, 0u32, gpu_views.view_of()) {
+            .Ok((_, fj)) => {
+                frame_json_path = "${out_dir}/frame.json"
+                s.last_export_dir = .Some(out_dir.clone())
+                s.last_frame_json = .Some(fj)
+            }
+            .Err(e) => return pwe_err_json(e)
+        }
+    }
+
+    let b3 = ""
+    let non_black = 0u32
+    let uniq = 0u32
+    if !fast_report {
+        let rep = analyze_rgba8_report(s.backend.gpu_backend, s.backend.gpu_adapter, out_w, out_h, move rgba, 3u32, true)
+        b3 = rep.blake3_hex.clone()
+        non_black = rep.non_black_pixels
+        uniq = rep.unique_colors
+        s.last_report = move rep
+    }
+    s.last_digest = prep.digest.clone()
+    s.last_tick = prep.tick
+    s.last_draws = seen_draws
+    s.requests_handled += 1u32
+
+    let jb = sound.SoundJson.with_capacity(512u64)
+    jb.raw("{\"ok\":true,\"op\":"); jb.str_val(op)
+    jb.raw(",\"profile\":"); jb.str_val(s.last_profile)
+    jb.raw(",\"reloaded\":\"full\"")
+    jb.raw(",\"backend\":"); jb.str_val(s.backend.gpu_backend)
+    jb.raw(",\"adapter\":"); jb.str_val(s.backend.gpu_adapter)
+    jb.raw(",\"image\":"); jb.str_val(out_png_path)
+    jb.raw(",\"width\":"); jb.u64_val(out_w.to_u64())
+    jb.raw(",\"height\":"); jb.u64_val(out_h.to_u64())
+    jb.raw(",\"tick\":"); jb.u64_val(prep.tick.to_u64())
+    jb.raw(",\"draws\":"); jb.u64_val(seen_draws.to_u64())
+    jb.raw(",\"nonBlackPixels\":"); jb.u64_val(non_black.to_u64())
+    jb.raw(",\"uniqueColors\":"); jb.u64_val(uniq.to_u64())
+    jb.raw(",\"digest\":"); jb.str_val(prep.digest)
+    jb.raw(",\"blake3\":"); jb.str_val(b3)
+    if !out_lenses.is_empty() {
+        jb.raw(",\"lenses\":")
+        pwe_write_lenses_json(mut jb, out_lenses.view_of())
+    }
+    if !geometry_pages.is_empty() {
+        jb.raw(",\"geometryPages\":")
+        pwe_write_geometry_pages_json(mut jb, geometry_pages.view_of())
+    }
+    if !virtual_tiles.is_empty() { jb.raw(",\"virtualTiles\":"); jb.raw(still_tiles_json(virtual_tiles.view_of())) }
+    if !out_cells.is_empty() {
+        jb.raw(",\"streamedCells\":")
+        jb.raw(pwe_streamed_cells_json(out_cells.view_of()))
+    }
+    if debug_draw { jb.raw(",\"debugDraw\":true") }
+    if !iface_layer_path.is_empty() { jb.raw(",\"interfaceLayer\":"); jb.str_val(iface_layer_path) }
+    if !frame_json_path.is_empty() {
+        jb.raw(",\"frameJson\":"); jb.str_val(frame_json_path)
+        jb.raw(",\"manifest\":"); jb.str_val(out_dir)
+    }
+    jb.byte(125u8)
+    jb.into_str()
+}
+

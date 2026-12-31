@@ -1,0 +1,629 @@
+/// CLI help text, echo verification suite, MCP self-test, and bundle verifier.
+namespace pe
+
+pub const CLI_HELP: str = "PsychoEngine · pure-Venom agent-first game engine CLI & MCP host\n\n  pe --version                         Report Venom engine, API, schema & plugin summary\n  pe doctor                            Verify Venom toolchain, plugins, checkout freshness & skill\n  pe plugins list [--plugins=IDS]      List active compiled plugins, commands & schemas\n  pe mcp [--self-test] [--plugins=IDS] Run JSON-RPC 2.0 MCP server over stdio (or live self-test)\n  pe run <script.venom> [--project DIR] [--input JSON]\n                                       Compile & run confined .venom script (+ execute authoring calls)\n  pe verify --echo                     Run all 4 deterministic G12 EchoGame routes\n  pe verify [--hosted] <dir>           Verify a packed web bundle manifest & sidecars\n  pe verify --play <dir> [--seconds N] [--start ID] [--pictures DIR]\n                                       Also start the game in a browser and let it run, with pictures of it\n  pe export [project] [--target web|native] [--output <dir>] [--profile <delivery>] [--read-ahead]\n                                       Make the game that players get. Builds the player of a game in packages\n  pe pack [project] --output <dir>     Pack deterministic BLAKE3-deduped web bundle (+ optional --zip)\n  pe build --custom --target <web|desktop|pe> --output <dir> [--plugins=IDS]\n                                       Emit minimal plugin-pruned Venom target manifest\n  pe fork <init|status|verify|pin|rollback|remap> --path <dir>\n                                       Manage project-local engine fork snapshots & pins\n  pe serve [dir] [--socket <path>] [--http <port>|--port 4178] [--project <dir>] [--root <dir>]\n                                       Run resident Unix-socket daemon & local HTTP/1.1 preview server\n                                       It opens every project that `session.open` names, with --root only those in <dir>\n                                       Its first line holds the token for commands over HTTP\n  pe daemon --socket <path> [--root <dir>]\n                                       The same service without HTTP, for commands with this --socket\n  pe host [--project DIR] [--rooms N] [--mode projected|lockstep] [--bind ADDR]\n                                       Run live dedicated WebSocket/HTTP single- or multi-room game host\n  pe relay [--bind ADDR] [--token SECRET] [--max-rooms N]\n                                       Run zero-trust WebSocket room relay server\n  pe mesh <coordinator|shard|proxy>    Run Layer 2 multi-server mesh coordinator, shard, or proxy\n  pe proxy [--bind ADDR] [--coordinator ADDR]\n                                       Alias for `pe mesh proxy` edge replication proxy\n  pe install <version> | update | versions | pin <ver> | unpin | rollback\n                                       Manage installed PsychoEngine releases & project version pins\n  pe cache warm                        Verify or prepare the shared WebAssembly transfer\n  pe browser [status|verify|install]   Inspect or verify managed browser runtime cache\n  pe --socket <path> <cmd>             Forward CLI/MCP/status/shutdown command to live resident daemon\n  pe api                               Export full built-in + plugin command & component schemas\n  pe profile.gpu [--dissect] [--project DIR] [--scene NAME] [--gpu] [--no-lamps] [--no-traces] [--no-soft-shadows] [--no-ddgi] [--no-clouds] [--no-fog] [--serialize-passes]\n                                       Dissect live 10-slot FrameGraph passes & RenderToggles ablations on real GPU hardware\n  pe guide [topic]                     Return authoring workflow guide\n  pe guide model --text                Print the text of a guide instead of JSON\n  pe search <query>                    Search built-in and plugin commands\n  pe describe <name>                   Inspect JSON schema for a command or patch op\n\nGlobal flags: --socket <path>, --session <id>, --pretty, --json, --plugins=<id1,id2,...>, --actor NAME, --grants read,stage,...\n"
+
+// ---------------------------------------------------------------------------
+// Hex64 Formatter & G12 EchoGame Verification Suite (`pe verify --echo`)
+// ---------------------------------------------------------------------------
+
+pub fn hex_u64(v: u64) -> str {
+    let digits: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    let shift: i32 = 60i32
+    while shift >= 0i32 {
+        let nib = ((v >> shift.to_u64()) & 15u64)
+        buf.push_byte(digits[nib])
+        shift -= 4i32
+    }
+    buf.into_str_lossy()
+}
+
+pub struct EchoVerifySummary {
+    pub verdict: str
+    pub routes_passed: u64
+    pub total_routes: u64
+    pub switches_digest64: str
+    pub switches_blake3: str
+    pub golden_matched: bool
+    pub end_tick: u32
+    pub won: bool
+    pub spawns: u64
+    pub cancels: u64
+    pub snapshot_seek_fork_ok: bool
+    pub budget_rollback_ok: bool
+    pub hot_reload_ok: bool
+}
+
+pub fn EchoVerifySummary.to_json(s: EchoVerifySummary) -> str {
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"verdict\":")
+    jb.push_str(s.verdict)
+    jb.push_raw(",\"routesPassed\":")
+    jb.push_u64(s.routes_passed)
+    jb.push_raw(",\"totalRoutes\":")
+    jb.push_u64(s.total_routes)
+    jb.push_raw(",\"switchesDigest64\":")
+    jb.push_str(s.switches_digest64)
+    jb.push_raw(",\"switchesBlake3\":")
+    jb.push_str(s.switches_blake3)
+    jb.push_raw(",\"goldenExpected\":")
+    jb.push_str(world.ECHO_SWITCHES_DIGEST64)
+    jb.push_raw(",\"goldenMatched\":")
+    jb.push_bool(s.golden_matched)
+    jb.push_raw(",\"endTick\":")
+    jb.push_u64(s.end_tick.to_u64())
+    jb.push_raw(",\"won\":")
+    jb.push_bool(s.won)
+    jb.push_raw(",\"spawns\":")
+    jb.push_u64(s.spawns)
+    jb.push_raw(",\"cancels\":")
+    jb.push_u64(s.cancels)
+    jb.push_raw(",\"snapshotSeekForkOk\":")
+    jb.push_bool(s.snapshot_seek_fork_ok)
+    jb.push_raw(",\"budgetRollbackOk\":")
+    jb.push_bool(s.budget_rollback_ok)
+    jb.push_raw(",\"hotReloadOk\":")
+    jb.push_bool(s.hot_reload_ok)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Runs all 4 deterministic G12 `world.EchoGame` routes (`switches`, `release-early`,
+/// `same-switch`, `reuse`) plus snapshot/restore/seek/fork, `StepBudget` atomic rollback,
+/// and `Run.hot_reload`, and compares the digest with `world.ECHO_SWITCHES_DIGEST64`.
+pub fn run_echo_verify_suite() -> Result<EchoVerifySummary, engine.EngineFault> {
+    let routes_ok: u64 = 0u64
+
+    // Route 1: switches + tick-88 snapshot/restore/seek/fork + StepBudget rollback + hot_reload
+    let arc1 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let run1 = match world.Run.new(world.SimState.new(move arc1, 1u32, 3600u32, 0u32), world.EchoGame.new(), "echo-switches") {
+        .Ok(r) => move r, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e))
+    }
+    let _ = match run1.input(world.Command.input("m1", 1u32, 0u32, "{\"moveX\":1,\"record\":1}")) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = match run1.input(world.Command.input("m61", 61u32, 0u32, "{}")) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = match run1.step_n(88u32) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let mid_digest = run1.digest()
+    let snap = run1.save_snapshot()
+
+    // Cooperative StepBudget exhaustion atomic rollback at tick 88
+    run1.step_budget = 5u64
+    let budget_failed = run1.step() is .Err(_)
+    let budget_rollback_ok = budget_failed && run1.state.tick == 88u32 && run1.digest() == mid_digest
+    run1.step_budget = world.DEFAULT_GAMEPLAY_MAX_STEPS
+
+    // ScriptAbiTag hot_reload at tick 88
+    let v2_ok = run1.hot_reload(world.EchoGame.with_revision(2u32, run1.module.layout_schema)) is .Ok(())
+    let bad_rejected = run1.hot_reload(world.EchoGame.with_revision(3u32, "incompatible.schema")) is .Err(_)
+    let hot_reload_ok = v2_ok && bad_rejected && run1.digest() == mid_digest
+
+    // Counterfactual fork at tick 60 diverging from main timeline
+    let forked = match run1.fork(60u32) { .Ok(f) => move f, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = forked.input(world.Command.input("div", 61u32, 0u32, "{\"moveX\":-1}"))
+    let _ = forked.step_n(72u32)
+    let fork_diverged = forked.state.result is .None
+
+    // Complete Route 1 on main timeline
+    let _ = match run1.step_n(72u32) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let won = match run1.state.result { .Some(me) => me.winner == .Some(0u32), .None => false }
+    let end_tick = run1.state.tick
+    let d64 = hex_u64(run1.digest_u64())
+    let b3 = run1.digest()
+    let spawns = run1.count_events("entity.spawn")
+    let cancels = run1.count_events("timer.cancelled")
+    if won && end_tick < 160u32 && run1.module.state.open && spawns == 1u64 && cancels == 1u64 {
+        routes_ok += 1u64
+    }
+
+    // Verify restore_snapshot + seek(34) + step_n(54) reproduces tick-88 mid_digest bit-exact
+    let restore_d = match run1.restore_snapshot(snap) { .Ok(d) => d, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = match run1.seek(34u32) { .Ok(d) => d, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = match run1.step_n(54u32) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let snapshot_seek_fork_ok = fork_diverged && restore_d == mid_digest && run1.digest() == mid_digest
+
+    // Route 2: release-early
+    let arc2 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let run2 = match world.Run.new(world.SimState.new(move arc2, 1u32, 3600u32, 0u32), world.EchoGame.new(), "echo-release-early") {
+        .Ok(r) => move r, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e))
+    }
+    let _ = run2.input(world.Command.input("m1", 1u32, 0u32, "{\"moveX\":1,\"record\":1}"))
+    let _ = run2.input(world.Command.input("m22", 22u32, 0u32, "{}"))
+    let _ = run2.step_n(145u32)
+    if (run2.state.result is .None) && !run2.module.state.open && run2.count_events("entity.destroy") == 1u64 {
+        routes_ok += 1u64
+    }
+
+    // Route 3: same-switch
+    let arc3 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let run3 = match world.Run.new(world.SimState.new(move arc3, 1u32, 3600u32, 0u32), world.EchoGame.new(), "echo-same-switch") {
+        .Ok(r) => move r, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e))
+    }
+    let _ = run3.input(world.Command.input("m1", 1u32, 0u32, "{\"record\":1}"))
+    let _ = run3.input(world.Command.input("m28", 28u32, 0u32, "{}"))
+    let _ = run3.step_n(106u32)
+    if (run3.state.result is .None) && run3.count_events("game.dissolve") == 1u64 {
+        routes_ok += 1u64
+    }
+
+    // Route 4: reuse
+    let arc4 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let run4 = match world.Run.new(world.SimState.new(move arc4, 1u32, 3600u32, 0u32), world.EchoGame.new(), "echo-reuse") {
+        .Ok(r) => move r, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e))
+    }
+    let _ = run4.input(world.Command.input("m1", 1u32, 0u32, "{\"record\":1}"))
+    let _ = run4.input(world.Command.input("m28", 28u32, 0u32, "{}"))
+    let _ = run4.input(world.Command.input("m115", 115u32, 0u32, "{\"moveX\":1,\"record\":1}"))
+    let _ = run4.input(world.Command.input("m175", 175u32, 0u32, "{}"))
+    let _ = run4.step_n(220u32)
+    if run4.count_events("entity.spawn") == 2u64 && run4.module.state.stale {
+        routes_ok += 1u64
+    }
+
+    let golden_matched = d64 == world.ECHO_SWITCHES_DIGEST64
+    let all_ok = routes_ok == 4u64 && golden_matched && snapshot_seek_fork_ok && budget_rollback_ok && hot_reload_ok
+    .Ok(EchoVerifySummary {
+        verdict: if all_ok { "pass" } else { "fail" }
+        routes_passed: routes_ok
+        total_routes: 4u64
+        switches_digest64: d64
+        switches_blake3: b3
+        golden_matched
+        end_tick
+        won
+        spawns
+        cancels
+        snapshot_seek_fork_ok
+        budget_rollback_ok
+        hot_reload_ok
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live MCP Self-Test & Stdio JSON-RPC 2.0 Loop (`pe mcp`)
+// ---------------------------------------------------------------------------
+
+fn extract_session_from_mcp_reply(reply_json: str) -> Option<str> {
+    let v = match engine.parse_json_obj(reply_json) { .Ok(x) => move x, .Err(_) => return .None }
+    match v.get_view("result") {
+        .Some(rv) => match rv.get_view("structuredContent") {
+            .Some(sc) => engine.j_opt_str(sc, "session")
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn count_mcp_tools(reply_json: str) -> (u64, Vec<str>) {
+    let names = Vec.new<str>()
+    let v = match engine.parse_json_obj(reply_json) { .Ok(x) => move x, .Err(_) => return (0u64, move names) }
+    if v.get_view("result") is .Some(rv) {
+        if rv.get_view("tools") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if engine.j_opt_str(items[i], "name") is .Some(n) {
+                    names.push(n)
+                }
+            }
+        }
+    }
+    (names.len(), move names)
+}
+
+/// Runs a complete live JSON-RPC 2.0 MCP self-test exercising `initialize`, `tools/list`
+/// (verifying every registered plugin command is surfaced!), `tools/call` dispatching into real
+/// compiled plugins, `Grant` denial & authorization, and `resources/read`.
+@cold
+pub fn run_mcp_self_test(
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    domains: [str],
+) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    let mcp = engine.McpServer.new(domains, .None)
+
+    // 1. initialize
+    let init_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}",
+    ) {
+        .Some(r) => r
+        .None => return .Err(engine.EngineFault.new("mcp_error", "initialize returned no response"))
+    }
+    let init_ok = init_resp.contains("\"protocolVersion\":\"2025-11-25\"") && init_resp.contains("\"psychoengine\"")
+
+    // 2. tools/list — verify EVERY registered plugin command is exposed!
+    let list_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+    ) {
+        .Some(r) => r
+        .None => return .Err(engine.EngineFault.new("mcp_error", "tools/list returned no response"))
+    }
+    let (mcp_tools_count, tool_names) = count_mcp_tools(list_resp)
+    let tool_set = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..tool_names.len() {
+        let _ = tool_set.insert(tool_names[i].clone(), true)
+    }
+    let missing_cmds: u64 = 0u64
+    let reg_cmds = svc.plugins.commands_names()
+    for i in 0u64..reg_cmds.len() {
+        let expected_mcp = reg_cmds[i].replace(".", "_")
+        if !tool_set.contains(expected_mcp) {
+            missing_cmds += 1u64
+        }
+    }
+    let all_exposed = missing_cmds == 0u64 && reg_cmds.len() == reg_summary.total_commands
+
+    // 3. Open READ-ONLY session + FULL session via tools/call
+    let ro_resp = match mcp.handle_raw_hosted<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"project\":\".\",\"requestKey\":\"mcp-open-read\",\"branch\":\"main\",\"capabilities\":[\"read\"]}}}",
+        // This fixture serves the in-memory project without opening a disk folder.
+        |mut s: engine.EngineService, op: str, payload: str, _active: Option<str>| -> Option<Result<str, engine.EngineFault>> {
+            if op == "session.open" { .Some(s.call(op, payload)) } else { .None }
+        },
+    ) {
+        .Some(r) => r
+        .None => return .Err(engine.EngineFault.new("mcp_error", "session_open(read) returned no response"))
+    }
+    let .Some(ro_sid) = extract_session_from_mcp_reply(ro_resp) else {
+        return .Err(engine.EngineFault.new("mcp_error", "failed to extract read-only session id"))
+    }
+
+    let full_resp = match mcp.handle_raw_hosted<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"project\":\".\",\"requestKey\":\"mcp-open-full\",\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}",
+        // This fixture serves the in-memory project without opening a disk folder.
+        |mut s: engine.EngineService, op: str, payload: str, _active: Option<str>| -> Option<Result<str, engine.EngineFault>> {
+            if op == "session.open" { .Some(s.call(op, payload)) } else { .None }
+        },
+    ) {
+        .Some(r) => r
+        .None => return .Err(engine.EngineFault.new("mcp_error", "session_open(full) returned no response"))
+    }
+    let .Some(full_sid) = extract_session_from_mcp_reply(full_resp) else {
+        return .Err(engine.EngineFault.new("mcp_error", "failed to extract full session id"))
+    }
+
+    // 4. Live tools/call dispatch into real enabled compiled plugins!
+    let dispatched = Vec.new<str>()
+    let dispatches_ok = true
+    let next_id: u64 = 10u64
+
+    if bundle.filter.has(IDX_OCEAN) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"ocean_describe\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        if !r.contains("\"isError\":false") { dispatches_ok = false }
+        dispatched.push("ocean.describe")
+    }
+    if bundle.filter.has(IDX_ATMOSPHERE) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"atmosphere_describe\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        if !r.contains("\"isError\":false") { dispatches_ok = false }
+        dispatched.push("atmosphere.describe")
+    }
+    if bundle.filter.has(IDX_NAVIGATION) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_inspect\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        if !r.contains("\"isError\":false") { dispatches_ok = false }
+        dispatched.push("navigation.inspect")
+    }
+    if bundle.filter.has(IDX_VFX) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"vfx_describe\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        if !r.contains("\"isError\":false") { dispatches_ok = false }
+        dispatched.push("vfx.describe")
+    }
+    if bundle.filter.has(IDX_MODELER) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"model_inspect\",\"arguments\":{\"id\":\"trial\",\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        // The modeler plugin handles `model.inspect` directly (returning a real response or parameter fault, never UnknownMethod).
+        if r.is_empty() || r.contains("UnknownMethod") || r.contains("unknown_command") { dispatches_ok = false }
+        dispatched.push("model.inspect")
+    }
+
+    // 5. Grant enforcement verification: Stage-gated plugin command MUST fail on read-only session!
+    let grant_denied_ok = true
+    let grant_allowed_ok = true
+    if bundle.filter.has(IDX_NAVIGATION) {
+        let denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"base\":\"read-only\",\"requestKey\":\"no-stage\",\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        grant_denied_ok = denied.contains("\"isError\":true") && denied.contains("capability_denied")
+
+        let mcp_base = svc.store.branch_head("main")?
+        let allowed = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"base\":\"${mcp_base}\",\"session\":\"${full_sid}\",\"requestKey\":\"mcp-nav-clear\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        grant_allowed_ok = allowed.contains("\"isError\":false")
+    } else if bundle.filter.has(IDX_OCEAN) {
+        let denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"base\":\"read-only\",\"requestKey\":\"no-stage\",\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        grant_denied_ok = denied.contains("\"isError\":true") && denied.contains("capability_denied")
+
+        // Clearing an absent ocean configuration correctly fails. Stage a real
+        // spectrum first, then clear the resulting revision in the same project.
+        let initial_base = svc.store.branch_head("main")?
+        let configured = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"water_configure\",\"arguments\":{\"base\":\"${initial_base}\",\"session\":\"${full_sid}\",\"requestKey\":\"mcp-water-create\",\"value\":{\"spectral\":{\"level\":0.25,\"wind\":[-8,0],\"fetch\":80000}}}}}",
+        ) { .Some(x) => x, .None => "" }
+        let mcp_base = svc.store.branch_head("main")?
+        let allowed = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"base\":\"${mcp_base}\",\"session\":\"${full_sid}\",\"requestKey\":\"mcp-water-clear\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        grant_allowed_ok = configured.contains("\"isError\":false") && mcp_base != initial_base
+            && allowed.contains("\"isError\":false")
+    }
+
+    // 6. resources/read
+    let res_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"resources/read\",\"params\":{\"uri\":\"psychoengine://guide/scripts\"}}",
+    ) { .Some(x) => x, .None => "" }
+    let resources_ok = res_resp.contains("Psychoscript is retired")
+
+    let all_pass = init_ok && all_exposed && dispatches_ok && grant_denied_ok && grant_allowed_ok && resources_ok
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"ok\":")
+    jb.push_bool(all_pass)
+    jb.push_raw(",\"protocol\":")
+    jb.push_str(mcp.protocol)
+    jb.push_raw(",\"pluginsRegistered\":")
+    jb.push_u64(reg_summary.total_plugins)
+    jb.push_raw(",\"pluginCommandsRegistered\":")
+    jb.push_u64(reg_summary.total_commands)
+    jb.push_raw(",\"pluginSchemasRegistered\":")
+    jb.push_u64(reg_summary.total_schemas)
+    jb.push_raw(",\"mcpToolsCount\":")
+    jb.push_u64(mcp_tools_count)
+    jb.push_raw(",\"allPluginCommandsExposed\":")
+    jb.push_bool(all_exposed)
+    jb.push_raw(",\"missingCommands\":")
+    jb.push_u64(missing_cmds)
+    jb.push_raw(",\"dispatched\":")
+    jb.push_str_list(dispatched.view_of())
+    jb.push_raw(",\"dispatchesOk\":")
+    jb.push_bool(dispatches_ok)
+    jb.push_raw(",\"grantDeniedOnReadOnly\":")
+    jb.push_bool(grant_denied_ok)
+    jb.push_raw(",\"grantAllowedOnStage\":")
+    jb.push_bool(grant_allowed_ok)
+    jb.push_raw(",\"resourcesOk\":")
+    jb.push_bool(resources_ok)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// `pe verify --play [dir] [--seconds N] [--start ID] [--pictures DIR]`: the files first, then the game itself.
+priv fn verify_by_playing(args: [str], home: str) -> Result<(str, bool), engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let folder = "dist/web"
+    let i: u64 = 1u64
+    while i < args.len() {
+        if !args[i].starts_with("--") { folder = args[i].clone(); break }
+        i += if args[i].contains("=") || args[i] == "--play" || args[i] == "--pretty" || args[i] == "--json" { 1u64 } else { 2u64 }
+    }
+    let seconds = match extract_flag_value(args, "seconds") {
+        .Some(text) => std.num.parse_u64(text) catch { _ => return .Err(engine.EngineFault.new("invalid_request", "expected a number of seconds, not '${text}'")) }
+        .None => 5u64
+    }
+    let _ = execute_verify_json("{\"path\":${encode_str_json(folder)}}", .None)?
+    let play = engine.ExportPlay { folder, seconds, start: extract_flag_value(args, "start"), pictures: extract_flag_value(args, "pictures") }
+    play.run(home)
+}
+
+/// Verifies a sealed web export directory from parsed JSON arguments (`path`, `hosted`,
+/// `deliveryProfile` / `profile`, `maxFileBytes`), matching `origin/main:crates/pe/src/lib.rs` 1:1.
+fn execute_verify_json(data_json: str, scope_opt: Option<str>) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let data = engine.parse_json_obj(data_json)?
+    let target_dir = match data.get_view("path") {
+        .None | .Some(.Null) => if (std.sys.Fs.exists("dist/web") catch { _ => false }) {
+            "dist/web"
+        } else if (std.sys.Fs.exists("target/play") catch { _ => false }) {
+            "target/play"
+        } else {
+            "dist/web"
+        }
+        .Some(v) => match v.as_str() {
+            .Some(s) if !s.is_empty() => s
+            .Some(_) => return .Err(engine.EngineFault.new("invalid_request", "path must not be empty"))
+            .None => return .Err(engine.EngineFault.new("invalid_request", "expected string path"))
+        }
+    }
+    if scope_opt is .Some(scope) && !scope.is_empty() {
+        let resolved_dir = std.sys.Fs.resolve(target_dir) catch {
+            _ => return .Err(engine.EngineFault.new("verify_failed", "missing manifest.json in '${target_dir}'"))
+        }
+        let within = resolved_dir == scope || resolved_dir.starts_with("${scope}/")
+        if !within {
+            return .Err(engine.EngineFault.new("outside_root", "game outside service root"))
+        }
+    }
+    let hosted = match data.get_view("hosted") {
+        .None | .Some(.Null) => false
+        .Some(.Bool { value }) => value
+        .Some(_) => return .Err(engine.EngineFault.new("invalid_request", "expected boolean hosted"))
+    }
+    let explicit_profile: Option<str> = match data.get_view("deliveryProfile") {
+        .None | .Some(.Null) => match data.get_view("profile") {
+            .None | .Some(.Null) => .None
+            .Some(v) => match v.as_str() {
+                .Some(s) => .Some(s)
+                .None => return .Err(engine.EngineFault.new("invalid_request", "expected string profile"))
+            }
+        }
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s)
+            .None => return .Err(engine.EngineFault.new("invalid_request", "expected string deliveryProfile"))
+        }
+    }
+    let max_bytes: Option<u64> = match data.get_view("maxFileBytes") {
+        .None | .Some(.Null) => .None
+        .Some(v) => match v.as_u64() {
+            .Some(n) => .Some(n)
+            .None => return .Err(engine.EngineFault.new("invalid_request", "expected non-negative integer maxFileBytes"))
+        }
+    }
+    if !hosted && ((explicit_profile is .Some(_)) || (max_bytes is .Some(_))) {
+        return .Err(engine.EngineFault.new("invalid_request", "use verify --hosted when checking file size constraints"))
+    }
+    let hosted_opts: Option<engine.ExportOptions> = if hosted {
+        let profile = explicit_profile ?? "portable"
+        .Some(engine.ExportOptions.from_profile(profile, false, max_bytes)?)
+    } else {
+        .None
+    }
+    let rep = engine.verify_web_export_dir(target_dir, hosted_opts, true, .None)?
+    let out = rep.to_json()
+    if hosted {
+        if explicit_profile is .Some(prof) {
+            if engine.parse_json_obj(out) is .Ok(ov) {
+                let patched = move ov
+                cli_set_member(mut patched, "deliveryProfile", cli_text(prof))
+                return .Ok(std.json.encode<std.json.Value>(patched))
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Verifies a packed web bundle directory on disk (`manifest.json`, `index.html`, all file
+/// SHA-256 + BLAKE3 digests, sidecars, and optional `--hosted` profile/size limits).
+pub fn verify_bundle_dir_on_disk(
+    dir: str,
+    hosted: bool,
+    profile: str,
+    max_file_bytes: Option<u64>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let opts = if hosted {
+        engine.ExportOptions.from_profile(profile, false, max_file_bytes)?
+    } else {
+        engine.ExportOptions.default()
+    }
+    let manifest_raw = std.sys.Fs.read_text("${dir}/manifest.json") catch {
+        _ => return .Err(engine.EngineFault.new("verify_failed", "missing manifest.json in '${dir}'"))
+    }
+    let manifest_bytes = std.bytes.of_str(manifest_raw)
+    let manifest_sha = pe_codec.sha256(manifest_bytes.view_of())
+    let mv = engine.parse_json_obj(manifest_raw)?
+    let build_id = engine.j_req_str(mv, "build")?
+    let index_txt = std.sys.Fs.read_text("${dir}/index.html") catch {
+        _ => return .Err(engine.EngineFault.new("verify_failed", "missing index.html in '${dir}'"))
+    }
+    let expected_link = "<link rel=\"license\" href=\"app-${build_id}/${engine.NOTICES_FILENAME}\">"
+    if !index_txt.contains(expected_link) {
+        return .Err(engine.EngineFault.new("verify_failed", "index.html missing THIRD-PARTY-NOTICES license link"))
+    }
+    let verified_files: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    if mv.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let fv = values[i]
+            let rel_path = engine.j_req_str(fv, "path")?
+            let expected_sha = engine.j_req_str(fv, "sha256")?
+            let expected_b3 = engine.j_req_str(fv, "blake3")?
+            let expected_len = engine.j_opt_u64(fv, "bytes", 0u64)?
+            let full = "${dir}/${rel_path}"
+            let raw = std.sys.Fs.read(full) catch {
+                _ => return .Err(engine.EngineFault.new("verify_failed", "missing bundle file '${rel_path}'"))
+            }
+            if raw.len() != expected_len {
+                return .Err(engine.EngineFault.new("verify_failed", "byte length mismatch for '${rel_path}'"))
+            }
+            if opts.max_file_bytes is .Some(lim) {
+                if raw.len() > lim {
+                    return .Err(engine.EngineFault.new("size_limit", "file '${rel_path}' (${raw.len()} B) exceeds limit (${lim} B)"))
+                }
+            }
+            if pe_codec.sha256(raw.view_of()) != expected_sha || pe_codec.digest(raw.view_of()) != expected_b3 {
+                return .Err(engine.EngineFault.new("verify_failed", "digest mismatch for '${rel_path}'"))
+            }
+            verified_files += 1u64
+            total_bytes += raw.len()
+        }
+    }
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"verified\":true,\"dir\":")
+    jb.push_str(dir)
+    jb.push_raw(",\"build\":")
+    jb.push_str(build_id)
+    jb.push_raw(",\"manifestSha256\":")
+    jb.push_str(manifest_sha)
+    jb.push_raw(",\"files\":")
+    jb.push_u64(verified_files)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(total_bytes)
+    jb.push_raw(",\"hosted\":")
+    jb.push_bool(hosted)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+fn cli_handle_verify(args: [str], home: str, pretty: bool) -> CliOutcome
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, pe.ffi.codecs.CodecsRaw } {
+    if has_flag(args, "--echo") {
+        return match run_echo_verify_suite() {
+            .Ok(rep) => {
+                let code: u8 = if rep.verdict == "pass" { 0u8 } else { 1u8 }
+                CliOutcome { exit_code: code, output_json: .Some(rep.to_json()), output_text: .None, pretty }
+            }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("verify")), output_text: .None, pretty }
+        }
+    }
+    if has_flag(args, "--play") {
+        return match verify_by_playing(args, home) {
+            .Ok((out, runs)) => CliOutcome { exit_code: if runs { 0u8 } else { 1u8 }, output_json: .Some(out), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("verify")), output_text: .None, pretty }
+        }
+    }
+    let parsed_verify = match engine.parse_cli_io(args) {
+        .Ok(.Run(run)) => move run
+        .Ok(.Help) => return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CLI_HELP), pretty: false }
+        .Ok(.Version) => return CliOutcome { exit_code: 0u8, output_json: .Some("{\"version\":\"${engine.ENGINE_VERSION}\"}"), output_text: .None, pretty }
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("verify")), output_text: .None, pretty }
+    }
+    let eff_pretty = pretty || parsed_verify.pretty
+    match execute_verify_json(parsed_verify.data_json, parsed_verify.scope) {
+        .Ok(out) => CliOutcome { exit_code: 0u8, output_json: .Some(out), output_text: .None, pretty: eff_pretty }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("verify")), output_text: .None, pretty: eff_pretty }
+    }
+}

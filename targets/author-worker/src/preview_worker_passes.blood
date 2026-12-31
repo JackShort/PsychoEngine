@@ -1,0 +1,447 @@
+/// Authoring preview worker exact render-pass export and sweep sheet generation.
+namespace pe_player_desktop
+
+/// Source matrices come from the same frame block the GPU consumed. This
+/// keeps unprojection valid for roll, off-centre and jittered cameras.
+pub struct PweGpuFrame {
+    pub clip: [f32; 16]
+    pub inverse: [f32; 16]
+    pub exposure: f32
+}
+
+fn pwe_frame_camera(painter: pe_render.Painter) -> PweGpuFrame {
+    let (_, _, clip, inverse, exposure) = painter.diag_frame_meta()
+    PweGpuFrame { clip, inverse, exposure }
+}
+
+fn pwe_gpu_depth(views: [(str, Vec<u8>)], count: u64) -> Result<Vec<f32>, str> {
+    for item in views {
+        if item.0 != "sight" { continue }
+        let raw = item.1.view_of()
+        if raw.len() != count * 16u64 { return .Err("Incomplete GPU sight buffer") }
+        let depth = Vec.filled<f32>(count, std.f32.MAX)
+        for i in 0u64..count {
+            let off = i * 16u64
+            if pwe_pixel_word(raw, off + 4u64) != 0u32 {
+                depth[i] = std.f32.from_bits(pwe_pixel_word(raw, off + 8u64))
+            }
+        }
+        return .Ok(move depth)
+    }
+    .Err("Missing GPU sight buffer for the debug overlay")
+}
+
+priv fn pwe_light_pass(sums: [[f32; 4]], samples: u32, count: u64) -> Result<Vec<u8>, str> {
+    if sums.len() != count || samples == 0u32 { return .Err("Incomplete GPU light accumulation") }
+    let inv = 1.0f32 / samples.to_f32()
+    let raw = Vec.with_capacity<u8>(count * 16u64)
+    for sum in sums {
+        for c in 0u64..3u64 { pwe_push_f32_le(mut raw, sum[c] * inv) }
+        pwe_push_f32_le(mut raw, 1.0f32)
+    }
+    .Ok(move raw)
+}
+
+priv fn pwe_is_surface(view: str) -> bool {
+    let key = pwe_buffer_key(view)
+    key == "wireframe" || !(pe_path_tracer.path_view_code(key) is .None)
+}
+
+fn pwe_write_buffer(out_dir: str, file: str, raw: [u8]) -> Result<str, str> needs { std.sys.Fs } {
+    let encoded = std.compress.deflate.deflate_zlib_level(raw, 3u8)
+    let digest = pe_codec.sha256(encoded.view_of())
+    std.sys.Fs.write("${out_dir}/${file}", encoded) catch { _ => return .Err("failed writing ${file}") }
+    .Ok(digest)
+}
+
+/// Export the camera's GPU observations with their native pixel types. The path tracer
+/// reports floating-point sums for the light channels and one ray per surface sample.
+pub fn pwe_export_exact_passes(
+    frame: Option<PweGpuFrame>,
+    cam: PwCamera,
+    beauty_rgba: [u8],
+    passes: [str],
+    tick: u32,
+    digest: str,
+    out_dir: str,
+    pt_sums: [[f32; 4]],
+    pt_direct: [[f32; 4]],
+    pt_indirect: [[f32; 4]],
+    pt_emission: [[f32; 4]],
+    pt_samples: u32,
+    gpu_views: [(str, Vec<u8>)],
+) -> Result<(Vec<PwExportedFile>, str), str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(out_dir) catch { _ => return .Err("failed creating diagnostic output dir '${out_dir}'") }
+
+    let w = cam.width
+    let h = cam.height
+    let n_px = w.to_u64() * h.to_u64()
+    if w == 0u32 || h == 0u32 || beauty_rgba.len() != n_px * 4u64 {
+        return .Err("Incomplete GPU beauty image")
+    }
+    let .Some(meta) = frame else { return .Err("Missing GPU frame metadata") }
+    let .Some(sight_at) = pwe_view_index(gpu_views, "sight") else { return .Err("Missing GPU sight buffer") }
+    let sight = gpu_views[sight_at].1.view_of()
+    if sight.len() != n_px * 16u64 { return .Err("Incomplete GPU sight buffer") }
+
+    let near = std.f32.MAX
+    let far = 0.0f32
+    for i in 0u64..n_px {
+        let at = i * 16u64
+        if pwe_pixel_word(sight, at + 4u64) == 0u32 { continue }
+        let z = std.f32.from_bits(pwe_pixel_word(sight, at + 8u64))
+        near = pe_math.f32_min(near, z)
+        far = pe_math.f32_max(far, z)
+    }
+    if far > near { near *= 0.98f32; far *= 1.02f32 } else { near = 0.07f32; far = 490.0f32 }
+
+    let exported = Vec.with_capacity<PwExportedFile>(passes.len() + 1u64)
+    let beauty = encode_rgba8_png(w, h, beauty_rgba)?
+    let beauty_sha = pe_codec.sha256(beauty.view_of())
+    std.sys.Fs.write("${out_dir}/beauty.png", beauty) catch { _ => return .Err("failed writing beauty.png") }
+    exported.push(PwExportedFile {
+        view_name: "beauty", preview_file: "beauty.png", preview_sha256: beauty_sha
+        buffer_file: .None, buffer_sha256: .None, pixel_format: "", stride: 0u32
+    })
+    let written = pe_codec.SortedMap.new<str>()
+    let sight_sha = pwe_write_buffer(out_dir, "sight.bin", sight)?
+    let _ = written.insert("sight", sight_sha.clone())
+    for ch in passes {
+        if ch == "beauty" { continue }
+        let key = pwe_buffer_key(ch)
+        let view_name = if ch == "objectIds" || ch == "sight" { "ids" } else if ch == "shadows" { "shadow" } else { ch }
+        let native = pwe_view_index(gpu_views, key)
+        let averaged = if native is .Some(_) {
+            Vec.new<u8>()
+        } else if pt_samples > 0u32 {
+            match key {
+                "color" => pwe_light_pass(pt_sums, pt_samples, n_px)?
+                "direct" => pwe_light_pass(pt_direct, pt_samples, n_px)?
+                "indirect" => pwe_light_pass(pt_indirect, pt_samples, n_px)?
+                "emission" => pwe_light_pass(pt_emission, pt_samples, n_px)?
+                _ => return .Err("The path tracer did not produce a ${key} buffer")
+            }
+        } else { return .Err("The GPU did not produce a ${key} buffer") }
+        let raw = match native {
+            .Some(idx) => gpu_views[idx].1.view_of()
+            .None => averaged.view_of()
+        }
+        let stride = if key == "wireframe" { 4u64 }
+            else if pt_samples > 0u32 || key == "cost" || key == "sight" || raw.len() == n_px * 16u64 { 16u64 }
+            else { 8u64 }
+        if raw.len() != n_px * stride { return .Err("Incomplete ${key} buffer") }
+        let format = if key == "sight" { "u32,u32,f32,f32" }
+            else if key == "cost" { "4xu32" }
+            else if stride == 4u64 { "rgba8" }
+            else if stride == 8u64 { "4xf16" }
+            else { "4xf32" }
+        let bfile = "${key}.bin"
+        let bsha = match written.get_cloned(key) {
+            .Some(hash) => hash
+            .None => {
+                let hash = pwe_write_buffer(out_dir, bfile, raw)?
+                let _ = written.insert(key.clone(), hash.clone())
+                hash
+            }
+        }
+        let preview = pe_render.diag_render_preview_rgba(view_name, raw, stride, w, meta.exposure, near, far,
+            if pt_samples > 0u32 { .None } else { .Some(beauty_rgba) })
+        if preview.len() != n_px * 4u64 { return .Err("Invalid ${key} preview dimensions") }
+        if pt_samples > 0u32 {
+            let surface = pwe_is_surface(view_name)
+            for i in 0u64..n_px {
+                let o = i * 4u64
+                if preview[o + 3u64] == 0u8 || (surface && pwe_pixel_word(sight, i * 16u64 + 4u64) == 0u32) {
+                    preview[o] = 24u8; preview[o + 1u64] = 26u8
+                    preview[o + 2u64] = 31u8; preview[o + 3u64] = 255u8
+                }
+            }
+        }
+        let pfile = "${ch}.png"
+        let png = encode_rgba8_png(w, h, preview.view_of())?
+        let psha = pe_codec.sha256(png.view_of())
+        std.sys.Fs.write("${out_dir}/${pfile}", png) catch { _ => return .Err("failed writing ${pfile}") }
+        exported.push(PwExportedFile {
+            view_name: ch.clone(), preview_file: pfile, preview_sha256: psha
+            buffer_file: .Some(bfile), buffer_sha256: .Some(bsha)
+            pixel_format: format, stride: stride.to_u32()
+        })
+    }
+
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.key("frameStamp")
+    jw.begin_object()
+    jw.field_u64("tick", tick.to_u64())
+    jw.field_str("digest", digest)
+    jw.key("viewport"); jw.begin_object(); jw.field_u64("width", w.to_u64()); jw.field_u64("height", h.to_u64()); jw.end_object()
+    jw.end_object()
+    jw.key("matrix"); jw.begin_array(); for x in meta.clip { jw.f64(x.to_f64()) }; jw.end_array()
+    jw.key("inverse"); jw.begin_array(); for x in meta.inverse { jw.f64(x.to_f64()) }; jw.end_array()
+    jw.field_f64("exposure", meta.exposure.to_f64())
+    jw.key("depthRange"); jw.begin_array(); jw.f64(near.to_f64()); jw.f64(far.to_f64()); jw.end_array()
+    jw.key("files")
+    jw.begin_object()
+    let explicit_sight = for name in passes { if name == "sight" { break true } } else { false }
+    if !explicit_sight {
+        jw.key("sight"); jw.begin_object(); jw.key("buffers"); jw.begin_object()
+        jw.field_str("file", "sight.bin"); jw.field_str("sha256", sight_sha)
+        jw.key("metadata"); jw.begin_object()
+        jw.field_u64("width", w.to_u64()); jw.field_u64("height", h.to_u64())
+        jw.field_str("pixelFormat", "u32,u32,f32,f32"); jw.field_u64("stride", 16u64)
+        jw.key("frameStamp"); jw.begin_object(); jw.field_u64("tick", tick.to_u64()); jw.field_str("digest", digest)
+        jw.key("viewport"); jw.begin_object(); jw.field_u64("width", w.to_u64()); jw.field_u64("height", h.to_u64()); jw.end_object()
+        jw.end_object()
+        jw.end_object(); jw.end_object(); jw.end_object()
+    }
+    for i in 0u64..exported.len() {
+        let ef = exported[i]
+        jw.key(ef.view_name)
+        jw.begin_object()
+        jw.key("preview")
+        jw.begin_object()
+        jw.field_str("file", ef.preview_file)
+        jw.field_str("sha256", ef.preview_sha256)
+        jw.key("metadata")
+        jw.begin_object()
+        jw.field_u64("width", w.to_u64())
+        jw.field_u64("height", h.to_u64())
+        jw.key("frameStamp"); jw.begin_object(); jw.field_u64("tick", tick.to_u64()); jw.field_str("digest", digest)
+        jw.key("viewport"); jw.begin_object(); jw.field_u64("width", w.to_u64()); jw.field_u64("height", h.to_u64()); jw.end_object()
+        jw.end_object()
+        jw.end_object()
+        jw.end_object()
+        if ef.buffer_file is .Some(bf) && ef.buffer_sha256 is .Some(bs) {
+            jw.key("buffers")
+            jw.begin_object()
+            jw.field_str("file", bf)
+            jw.field_str("sha256", bs)
+            jw.key("metadata")
+            jw.begin_object()
+            jw.field_u64("width", w.to_u64())
+            jw.field_u64("height", h.to_u64())
+            jw.field_str("pixelFormat", ef.pixel_format)
+            jw.field_u64("stride", ef.stride.to_u64())
+            jw.key("frameStamp"); jw.begin_object(); jw.field_u64("tick", tick.to_u64()); jw.field_str("digest", digest)
+            jw.key("viewport"); jw.begin_object(); jw.field_u64("width", w.to_u64()); jw.field_u64("height", h.to_u64()); jw.end_object()
+            jw.end_object()
+            jw.end_object()
+            jw.end_object()
+        }
+        jw.end_object()
+    }
+    jw.end_object()
+    jw.end_object()
+    let frame_json = jw.finish()
+    std.sys.Fs.write("${out_dir}/frame.json", std.bytes.of_str(frame_json)) catch { _ => return .Err("failed writing frame.json") }
+    .Ok((move exported, frame_json))
+}
+
+priv fn pwe_compose_sweep_sheet_cols(tiles: [Vec<u8>], labels: [str], tw: u32, th: u32, req_cols: u32) -> (u32, u32, Vec<u8>) {
+    let n = tiles.len()
+    if n == 0u64 || tw == 0u32 || th == 0u32 { return (0u32, 0u32, Vec.new<u8>()) }
+    let footer: u32 = 32u32
+    let cell_h = th + footer
+    let auto_cols = std.f64.ceil(std.f64.sqrt(n.to_f64())).to_u64()
+    let cols = if req_cols > 0u32 { std.num.min(req_cols.to_u64(), n) } else { auto_cols }
+    let rows = (n + cols - 1u64) / cols
+    let out_w = (cols * tw.to_u64()).to_u32()
+    let out_h = (rows * cell_h.to_u64()).to_u32()
+    let out = Vec.filled<u8>(out_w.to_u64() * out_h.to_u64() * 4u64, 0u8)
+    let no_depth: [f32; 0] = []
+    for i in 0u64..n {
+        let c = i % cols
+        let r = i / cols
+        let tile = tiles[i].view_of()
+        for y in 0u64..th.to_u64() {
+            let src_row = y * tw.to_u64() * 4u64
+            let dst_row = ((r * cell_h.to_u64() + y) * out_w.to_u64() + c * tw.to_u64()) * 4u64
+            for x in 0u64..(tw.to_u64() * 4u64) {
+                if src_row + x < tile.len() { out[dst_row + x] = tile[src_row + x] }
+            }
+        }
+        for y in th.to_u64()..cell_h.to_u64() {
+            let row_base = (r * cell_h.to_u64() + y) * out_w.to_u64() + c * tw.to_u64()
+            for x in 0u64..tw.to_u64() {
+                let off = (row_base + x) * 4u64
+                out[off] = 0x10u8; out[off + 1u64] = 0x1bu8; out[off + 2u64] = 0x22u8; out[off + 3u64] = 255u8
+            }
+        }
+        if i < labels.len() {
+            let lx = (c * tw.to_u64() + 8u64).to_i32()
+            let ly = (r * cell_h.to_u64() + th.to_u64() + 9u64).to_i32()
+            pw_draw_text_5x7(mut out, no_depth, out_w, out_h, lx, ly, 2i32, labels[i], 0.0f32, [0xd3u8, 0xeeu8, 0xebu8, 255u8], true)
+        }
+    }
+    (out_w, out_h, move out)
+}
+
+fn pwe_handle_sweep(mut s: PreviewWorkerSession, req: std.json.Value) -> str
+needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let (tw, th) = pwe_parse_resolution(req, 320u32, 180u32)
+    let req_cols = pwe_j_u32(req, "columns", 0u32)
+    let warmup = pwe_j_u32(req, "warmup", 1u32)
+    let out_dir = pwe_j_str(req, "outDir") ?? s.worker_dir.clone()
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let out_png = pwe_j_str(req, "outputPng") ?? "${out_dir}/sweep.png"
+    let proj_opt: Option<str> = match pwe_j_str(req, "project") { .Some(p) => .Some(p), .None => pwe_j_str(req, "projectDir") }
+
+    let tiles = Vec.new<Vec<u8>>()
+    let labels = Vec.new<str>()
+    let tile_ticks = Vec.new<u32>()
+    let tile_shas = Vec.new<str>()
+    let tile_files = Vec.new<str>()
+    let waits = Vec.new<Vec<StillTiles>>()
+
+    let has_series = false
+    if pwe_j_get(req, "series") is .Some(.List { items: series_items }) {
+        if series_items.len() > 0u64 {
+            has_series = true
+            let .Some(proj_root) = proj_opt else {
+                return pwe_err_json("sweep with series requires 'project'")
+            }
+            for si in 0u64..series_items.len() {
+                let entry = series_items[si]
+                let cmds_opt = pwe_j_get(entry, "commands")
+                let samples_list = match pwe_j_get(entry, "samples") {
+                    .Some(.List { items }) => items
+                    _ => std.buf.new<std.json.Value>()
+                }
+                for ki in 0u64..samples_list.len() {
+                    let smp = samples_list[ki]
+                    let st = pwe_j_u32(smp, "tick", 0u32)
+                    let sl = pwe_j_str(smp, "label") ?? "tick ${st}"
+                    let sc = pwe_j_get(smp, "camera")
+                    let prep = match pwe_prepare_scene(proj_root, req, s.backend, mut s.fluid_lead, tw, th, .Some(st), sc, cmds_opt.clone(), false) {
+                        .Ok(p) => move p
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                    s.last_profile = prep.picture.tier.name()
+                    let seen = match pwe_render_stage_with_retry(mut s, prep, StillOptions { warmup, jitter: false }) {
+                        .Ok(sv) => move sv
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                    let tidx = tiles.len()
+                    let tfile = "tile-${tidx}.png"
+                    let tpng = match encode_rgba8_png(tw, th, seen.rgba.view_of()) {
+                        .Ok(b) => move b
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                    let tsha = pe_codec.sha256(tpng.view_of())
+                    if (try std.sys.Fs.write("${out_dir}/${tfile}", tpng)).is_err() {
+                        return pwe_err_json("failed writing sweep tile '${tfile}'")
+                    }
+                    waits.push(move seen.virtual_tiles)
+                    tiles.push(move seen.rgba)
+                    labels.push(sl)
+                    tile_ticks.push(st)
+                    tile_shas.push(tsha)
+                    tile_files.push(tfile)
+                }
+            }
+        }
+    }
+
+    if !has_series {
+        // Default 4-angle orbit sweep
+        let angles: [(str, [f32; 3]); 4] = [
+            ("FRONT", [0.0f32, 2.5f32, 8.0f32]),
+            ("RIGHT", [8.0f32, 2.5f32, 0.0f32]),
+            ("BACK",  [0.0f32, 2.5f32, -8.0f32]),
+            ("LEFT",  [-8.0f32, 2.5f32, 0.0f32]),
+        ]
+        for i in 0u64..4u64 {
+            let (lbl, eye) = angles[i]
+            let rgba = match proj_opt {
+                .Some(proj_root) => {
+                    let sub_cam = std.json.Value.parse("{\"eye\":[${eye[0u64]},${eye[1u64]},${eye[2u64]}],\"target\":[0,1,0],\"fov\":50}") catch {
+                        std.json.Bad { .. } => return pwe_err_json("internal sweep view error")
+                    }
+                    let prep = match pwe_prepare_scene(proj_root, req, s.backend, mut s.fluid_lead, tw, th, .None, .Some(sub_cam), .None, false) {
+                        .Ok(p) => move p
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                    s.last_profile = prep.picture.tier.name()
+                    let seen = match pwe_render_stage_with_retry(mut s, prep, StillOptions { warmup, jitter: false }) {
+                        .Ok(sv) => move sv
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                    waits.push(move seen.virtual_tiles)
+                    move seen.rgba
+                }
+                .None => {
+                    let mr = match s.backend.render_camera_scene(tw, th, eye, [0.0f32, 1.4f32, -3.4f32], 60.0f32, 0.38f32, 1.15f32, 1.65f32) {
+                        .Ok(r) => move r
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                    move mr.rgba_pixels
+                }
+            }
+            let tidx = tiles.len()
+            let tfile = "tile-${tidx}.png"
+            let tpng = match encode_rgba8_png(tw, th, rgba.view_of()) {
+                .Ok(b) => move b
+                .Err(e) => return pwe_err_json(e)
+            }
+            let tsha = pe_codec.sha256(tpng.view_of())
+            let _ = try std.sys.Fs.write("${out_dir}/${tfile}", tpng)
+            tiles.push(move rgba)
+            labels.push(lbl.clone())
+            tile_ticks.push(0u32)
+            tile_shas.push(tsha)
+            tile_files.push(tfile)
+        }
+    }
+
+    if tiles.is_empty() {
+        return pwe_err_json("sweep series produced zero samples")
+    }
+    let (sw, sh, sheet_rgba) = pwe_compose_sweep_sheet_cols(tiles.view_of(), labels.view_of(), tw, th, req_cols)
+    let png = match encode_rgba8_png(sw, sh, sheet_rgba.view_of()) {
+        .Ok(b) => move b
+        .Err(e) => return pwe_err_json(e)
+    }
+    if (try std.sys.Fs.write(out_png, png)).is_err() {
+        return pwe_err_json("failed writing sweep sheet '${out_png}'")
+    }
+    let rep = analyze_rgba8_report(s.backend.gpu_backend, s.backend.gpu_adapter, sw, sh, move sheet_rgba, 1u32, true)
+    let b3 = rep.blake3_hex.clone()
+    s.last_report = move rep
+    s.last_draws = std.num.max(tiles.len().to_u32(), 1u32)
+    s.requests_handled += 1u32
+
+    let eff_cols = if req_cols > 0u32 { std.num.min(req_cols.to_u64(), tiles.len()) } else { std.f64.ceil(std.f64.sqrt(tiles.len().to_f64())).to_u64() }
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_bool("ok", true)
+    jw.field_str("op", "sweep")
+    jw.field_str("profile", s.last_profile)
+    jw.field_str("image", out_png)
+    jw.field_u64("width", sw.to_u64())
+    jw.field_u64("height", sh.to_u64())
+    jw.field_u64("tileWidth", tw.to_u64())
+    jw.field_u64("tileHeight", th.to_u64())
+    jw.field_u64("columns", eff_cols)
+    jw.field_u64("viewCount", tiles.len())
+    jw.field_str("blake3", b3)
+    jw.key("tiles")
+    jw.begin_array()
+    for i in 0u64..tiles.len() {
+        jw.begin_object()
+        jw.field_u64("index", i)
+        jw.field_str("label", labels[i])
+        jw.field_u64("tick", tile_ticks[i].to_u64())
+        jw.field_str("file", tile_files[i])
+        if i < waits.len() { for row in waits[i] { jw.key("virtualTiles"); row.write(mut jw) } }
+        jw.field_str("sha256", tile_shas[i])
+        jw.end_object()
+    }
+    jw.end_array()
+    jw.end_object()
+    jw.finish()
+}
+
+// ---------------------------------------------------------------------------
+// 1:1 Deterministic Offline 48 kHz Stereo Clip Audio Mixdown (`audio_mix.rs` + `probe.rs`)
+// ---------------------------------------------------------------------------
+

@@ -1,0 +1,535 @@
+/// Desktop player UI state, `.pui` package installation, scripted UI evaluation, and IME.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Live Desktop UI Overlay, Pause Menu, Settings, TextEntry, Clipboard & Accessibility
+// ---------------------------------------------------------------------------
+
+/// Live `packages/interface` overlay driving the game HUD, interactive pause menu, settings screen,
+/// editable save-slot text field (`TextEntry` + `clipboard`), and accessibility tree semantics.
+pub struct PlayerUi {
+    pub plane: Option<interface.PlaneBatch> = .None
+    viewport_preferences: std.json.Value = .Null
+    pub surface: interface.Surface
+    pub atlas: interface.Atlas
+    pub text_entry: TextEntry
+    /// `"none"`, `"pause"`, or `"settings"`
+    pub menu: str
+    /// Active control reference awaiting a key press during interactive rebinding.
+    pub rebinding: Option<str>
+    /// Current save slot text in the pause menu's editable text field.
+    pub slot_name: str
+    /// Transient user-facing status banner (save/load/recovery feedback).
+    pub notice: str
+    /// Previous accessibility element list for incremental screen-reader diffing.
+    pub last_elements: Vec<interface.Element>
+    pub last_a11y_changes: u64
+    pub quad_count: u64
+    /// Shared menu runtime for compiled Venom and portable packages.
+    pub script_rt: pe_menu.UiScriptRuntime
+    /// Dynamically loaded `PE_DEV_GAME` compiled `venom:<pkg>` menu library (plus rollback slot).
+    dev_menu: Vec<pe_script.MenuLibrary> = []
+    prev_dev_menu: Vec<pe_script.MenuLibrary> = []
+    /// Portable UI ownership observed at the last device handoff.
+    device_mode: world.UiInput = world.UiInput {}
+    /// Authored presentation settings from `interface.pui` `config.presentation`.
+    pub presentation: std.json.Value
+}
+
+priv const PLAYER_UI_CSS: str = "
+screen { width: 100%; height: 100%; }
+panel.hud { position: absolute; left: 16px; top: 16px; padding: 8px 12px; background: #101620; border-radius: 6px; flex-direction: column; gap: 4px; }
+panel.dialog { position: absolute; left: 60px; top: 40px; width: 320px; padding: 16px; background: #111827; border-radius: 10px; flex-direction: column; gap: 8px; }
+text { color: #f3f6fb; font-size: 14px; }
+text.title { color: #ffffff; font-size: 20px; }
+text.notice { color: #fde68a; font-size: 14px; }
+input.slot { width: 260px; height: 32px; padding: 6px 10px; background: #1f2937; color: #f9fafb; border-radius: 4px; }
+button.btn { width: 260px; height: 32px; padding: 6px 12px; background: #273244; color: #f3f6fb; border-radius: 6px; }
+"
+
+pub fn PlayerUi.new(project: world.Project) -> PlayerUi {
+    let pkg = interface.Package.empty()
+    let css_src = PLAYER_UI_CSS.clone()
+    if !project.ui.is_empty() {
+        if (try std.json.Value.parse(project.ui)) is .Ok(uiv) {
+            if uiv.get_view("css") is .Some(.Str { value }) && !value.is_empty() {
+                css_src = "${css_src}\n${value}"
+            }
+            if uiv.get_view("locale") is .Some(.Str { value }) && !value.is_empty() { pkg.config.locale = value.clone() }
+            if uiv.get_view("theme") is .Some(.Str { value }) && !value.is_empty() { pkg.config.theme = value.clone() }
+        }
+    }
+    if (try interface.Sheet.parse(css_src)) is .Ok(sh) {
+        pkg.sheet = std.Cow.new(move sh)
+    } else if (try interface.Sheet.parse(PLAYER_UI_CSS)) is .Ok(sh) {
+        pkg.sheet = std.Cow.new(move sh)
+    }
+    pkg.refresh_digest()
+    let atlas = match try interface.Atlas.from_package(pkg) {
+        .Ok(a) => move a
+        .Err(_) => interface.Atlas.empty()
+    }
+    let surface = interface.Surface.new(move pkg)
+    let _ = surface.router.input.text.insert("pause-slot", "local")
+    PlayerUi {
+        surface: move surface
+        atlas: move atlas
+        text_entry: TextEntry.none()
+        menu: "none"
+        rebinding: .None
+        slot_name: "local"
+        notice: ""
+        last_elements: Vec.new<interface.Element>()
+        last_a11y_changes: 0u64
+        quad_count: 0u64
+        script_rt: pe_menu.UiScriptRuntime.none()
+        presentation: interface.j_empty_obj()
+    }
+}
+
+pub fn PlayerUi.is_menu_open(ui: PlayerUi) -> bool {
+    ui.menu != "none" || (ui.script_rt.active &&
+        (ui.device_mode.modal || ui.device_mode.editing || ui.rebinding is .Some(_)))
+}
+
+fn PlayerUi.input_mode(ui: PlayerUi) -> world.UiInput {
+    world.UiInput { modal: ui.surface.tree.modal is .Some(_), editing: !ui.focused_editable().is_empty() }
+}
+
+/// A modal or text editor takes the devices without pausing the simulation.
+/// Release capture as soon as its tree is committed, before the next event.
+fn PlayerUi.sync_input(
+    mut ui: PlayerUi, mut devices: DeviceInput, mut hold: MouseHold, window: u64,
+) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let mode = if ui.script_rt.active { ui.input_mode() } else { world.UiInput {} }
+    if mode.entered_modal(ui.device_mode) { devices.stop_rumble() }
+    if mode.reset_needed(ui.device_mode) {
+        devices.let_go()
+        let _ = hold.sync(window, false)
+    }
+    ui.device_mode = mode
+}
+
+pub fn PlayerUi.open_pause(mut ui: PlayerUi) {
+    ui.menu = "pause"
+    ui.rebinding = .None
+}
+
+pub fn PlayerUi.open_settings(mut ui: PlayerUi) {
+    ui.menu = "settings"
+    ui.rebinding = .None
+}
+
+pub fn PlayerUi.close_menu(mut ui: PlayerUi) {
+    ui.menu = "none"
+    ui.rebinding = .None
+}
+
+fn close_dev_menus(mut menus: Vec<pe_script.MenuLibrary>) {
+    for i in 0u64..menus.len() { menus[i].close() }
+    menus.clear()
+}
+
+priv fn move_dev_menus(mut dst: Vec<pe_script.MenuLibrary>, mut src: Vec<pe_script.MenuLibrary>) {
+    close_dev_menus(mut dst)
+    while (try src.pop()) is .Ok(m) { dst.push(move m) }
+}
+
+pub fn PlayerUi.close_dev_menus(mut ui: PlayerUi) {
+    close_dev_menus(mut ui.dev_menu)
+    close_dev_menus(mut ui.prev_dev_menu)
+}
+
+/// Replaces the portable UI package from verified `interface.pui` bytes during a live swap (ER-112).
+pub fn PlayerUi.swap_pui_bytes(mut ui: PlayerUi, bytes: [u8]) -> Result<(), str> {
+    ui.install_pui(bytes,false)
+}
+
+fn PlayerUi.install_pui(mut ui: PlayerUi, bytes: [u8], opening: bool) -> Result<(), str> {
+    ui.install_pui_with_menu(bytes, opening, Vec.new<pe_script.MenuLibrary>())
+}
+
+pub fn PlayerUi.install_pui_with_menu(
+    mut ui: PlayerUi,
+    bytes: [u8],
+    opening: bool,
+    move menu_libs: Vec<pe_script.MenuLibrary>,
+) -> Result<(), str> {
+    if bytes.len() > interface.NATIVE_MAX_PACKAGE_BYTES {
+        close_dev_menus(mut menu_libs)
+        return .Err("UI package exceeds ${interface.NATIVE_MAX_PACKAGE_BYTES >> 20u64} MiB")
+    }
+    let pkg = interface.Package.open_pui(bytes) catch {
+        e => {
+            close_dev_menus(mut menu_libs)
+            return .Err("Invalid interface.pui: ${e.message()}")
+        }
+    }
+    ui.replace_package_with_menu(move pkg, opening, move menu_libs)
+}
+
+priv fn desktop_ui_presentation(pkg: interface.Package) -> std.json.Value {
+    if pkg.config.presentation is .Null { interface.j_empty_obj() } else { pkg.config.presentation.clone() }
+}
+
+priv fn PlayerUi.replace_package(mut ui: PlayerUi, move pkg: interface.Package, opening: bool) -> Result<(), str> {
+    ui.replace_package_with_menu(move pkg, opening, Vec.new<pe_script.MenuLibrary>())
+}
+
+priv fn PlayerUi.replace_package_with_menu(
+    mut ui: PlayerUi,
+    move pkg: interface.Package,
+    opening: bool,
+    move menu_libs: Vec<pe_script.MenuLibrary>,
+) -> Result<(), str> {
+    let dyn_entry: Option<str> = if !menu_libs.is_empty() {
+        .Some(menu_libs[0u64].entry.clone())
+    } else {
+        .None
+    }
+    let script_rt = pe_menu.UiScriptRuntime.from_package_with_menu(pkg, dyn_entry)
+    if !script_rt.error.is_empty() {
+        close_dev_menus(mut menu_libs)
+        return .Err(script_rt.error.clone())
+    }
+    if !pkg.code.is_empty() && !script_rt.active {
+        close_dev_menus(mut menu_libs)
+        return .Err("The UI program has no view function")
+    }
+    let presentation = desktop_ui_presentation(pkg)
+    let atlas = if opening {
+        // This is the actual first package. There is no previous UI or
+        // renderer to constrain the initial plane or to restore on failure.
+        let atlas = interface.Atlas.from_package(pkg) catch {
+            e => { close_dev_menus(mut menu_libs); return .Err(e.message()) }
+        }
+        ui.surface = interface.Surface.new(move pkg)
+        let _ = ui.surface.router.input.text.insert("pause-slot",ui.slot_name.clone())
+        move atlas
+    } else {
+        let mounted: Option<Vec<interface.Piece>> = .None
+        if ui.script_rt.active {
+            ui.surface.state = ui.script_rt.state.clone()
+            if script_rt.active { script_rt.state = ui.script_rt.state.clone() }
+        }
+        if script_rt.active {
+            script_rt.frame = ui.surface.script_context(pkg,ui.surface.view,ui.surface.last_ms)
+            script_rt.local = ui.surface.local.clone()
+            let host: Option<view pe_script.MenuLibrary> = if !menu_libs.is_empty() {
+                .Some(menu_libs[0u64])
+            } else {
+                .None
+            }
+            let (roots,commands) = script_rt.eval_view_with(ui.surface.model, host)
+            if !script_rt.error.is_empty() {
+                close_dev_menus(mut menu_libs)
+                return .Err(script_rt.error.clone())
+            }
+            if !commands.is_empty() {
+                close_dev_menus(mut menu_libs)
+                return .Err("UI replacements cannot emit commands during mounting")
+            }
+            if (try interface.validate_windows(script_rt.windows)) is .Err(e) {
+                close_dev_menus(mut menu_libs)
+                return .Err(e.message())
+            }
+            // Before the first frame no viewport or model has been supplied.
+            // Preserve pending input until the player supplies its real size.
+            mounted = if ui.surface.roots.is_empty() {
+                .Some(Vec.new<interface.Piece>())
+            } else { .Some(move roots) }
+        }
+        ui.surface.replace_mounted(move pkg,move mounted) catch {
+            e => { close_dev_menus(mut menu_libs); return .Err(e.message()) }
+        }
+    }
+    if opening {
+        close_dev_menus(mut ui.prev_dev_menu)
+        close_dev_menus(mut ui.dev_menu)
+        ui.dev_menu = move menu_libs
+    } else {
+        move_dev_menus(mut ui.prev_dev_menu, mut ui.dev_menu)
+        ui.dev_menu = move menu_libs
+    }
+    ui.surface.state = script_rt.state.clone()
+    if script_rt.local.is_object() { ui.surface.local = script_rt.local.clone() }
+    if script_rt.windows.is_object() { ui.surface.windows = script_rt.windows.clone() }
+    ui.atlas = move atlas
+    ui.script_rt = move script_rt
+    ui.presentation = move presentation
+    .Ok(())
+}
+
+/// A replacement can still fail when later gameplay first reveals a new
+/// branch. Restore the exact prior program, input, view, state and GPU pages
+/// at the current gameplay tick, without reprocessing the rejected input.
+fn PlayerUi.rollback_scripted(mut ui: PlayerUi, why: str) -> Result<bool,str> {
+    if !ui.surface.rollback(why) { return .Ok(false) }
+    move_dev_menus(mut ui.dev_menu, mut ui.prev_dev_menu)
+    let dyn_entry: Option<str> = if !ui.dev_menu.is_empty() {
+        .Some(ui.dev_menu[0u64].entry.clone())
+    } else {
+        .None
+    }
+    let script_rt = pe_menu.UiScriptRuntime.from_package_with_menu(ui.surface.package, dyn_entry)
+    script_rt.state = ui.surface.state.clone()
+    let atlas = interface.Atlas.from_package(ui.surface.package) catch { e => return .Err(e.message()) }
+    atlas.prepare(ui.surface) catch { e => return .Err(e.message()) }
+    ui.script_rt = move script_rt
+    ui.atlas = move atlas
+    ui.presentation = desktop_ui_presentation(ui.surface.package)
+    ui.notice = "Restored previous UI: ${why}"
+    .Ok(true)
+}
+
+/// SDL's display scale includes desktop content scaling. At 125% on
+/// Windows a window unit can still be exactly one drawable pixel. Rasterize
+/// and snap glyphs at the backing density so exact glyph loads stay 1:1.
+/// The interface applies the user's own layout and text scales separately.
+fn desktop_ui_pixel_ratio(seen: pe.ffi.sdl3.PeSdlWindowState) -> f32 {
+    if seen.logical_w > 0u32 && seen.pixel_w > 0u32 {
+        return seen.pixel_w.to_f32() / seen.logical_w.to_f32()
+    }
+    if seen.logical_h > 0u32 && seen.pixel_h > 0u32 {
+        return seen.pixel_h.to_f32() / seen.logical_h.to_f32()
+    }
+    1.0f32
+}
+
+/// Both UI layouts use SDL window units. Mouse and wheel positions already
+/// use those units. Fingers use fractions of the window. Drawable density
+/// belongs to rasterization and page_scale to gameplay look sensitivity.
+fn desktop_ui_point(seen: pe.ffi.sdl3.PeSdlWindowState, x: f64, y: f64, touch: bool) -> (f64, f64) {
+    if !touch { return (x, y) }
+    let w = if seen.logical_w > 0u32 { seen.logical_w } else { seen.pixel_w }
+    let h = if seen.logical_h > 0u32 { seen.logical_h } else { seen.pixel_h }
+    (x * w.to_f64(), y * h.to_f64())
+}
+
+/// Evaluates the packaged `interface.pui` `view(u)` in logical points and returns commands emitted by `view(u)`.
+priv fn PlayerUi.scripted_viewport(
+    ui: PlayerUi, settings: PlayerSettings, logical_w: u32, logical_h: u32, pixel_ratio: f32,
+) -> interface.Viewport {
+    let vp = interface.Viewport.default()
+    vp.size = [std.num.max<u32>(logical_w, 64u32).to_f32(), std.num.max<u32>(logical_h, 48u32).to_f32()]
+    vp.scale = 1.0f32
+    vp.pixel_ratio = if pixel_ratio > 0.0f32 { pixel_ratio } else { 1.0f32 }
+    vp.locale = settings.locale.clone()
+    vp.theme = settings.theme.clone()
+    vp.screen_reader = true
+    desktop_viewport_settings(mut vp,ui.viewport_preferences)
+
+    vp
+}
+
+// Projection, picking and draw order must use one interpolated simulation
+// sample. The display never advances the run to produce a sprite frame.
+fn PlaySession.prepare_plane(
+    mut s: PlaySession, width: u32, height: u32, density: f32,
+) -> Result<(),str> {
+    s.ui.plane=.None
+    if s.ui.surface.package.config.plane is .None { return .Ok(()) }
+    let alpha=s.alpha()
+    let vp=s.ui.scripted_viewport(s.settings,width,height,density)
+    let display=s.ui.surface.resolve_viewport(vp) catch { e => return .Err(e.message()) }
+    let .Some(r)=s.run else { return .Err("a plane requires a running game") }
+    let .Some(project)=r.template() else { return .Err("missing plane project") }
+    let batch=pe_menu.sample_plane(s.ui.surface.package,project,r.state,alpha,display)?
+    if batch is .Some(plan) {
+        pe_menu.project_interface(mut s.ui.surface,plan.clip,false)?
+        s.ui.plane=.Some(move plan)
+    }
+    .Ok(())
+}
+
+pub fn PlayerUi.update_scripted(
+    mut ui: PlayerUi,
+    move game_model: std.json.Value,
+    settings: PlayerSettings,
+    logical_w: u32,
+    logical_h: u32,
+    pixel_ratio: f32,
+    time_ms: f32,
+) -> Result<Vec<std.json.Value>, str> {
+    let vp=ui.scripted_viewport(settings,logical_w,logical_h,pixel_ratio)
+    let view_cmds = match ui.draw_scripted(game_model,vp,time_ms) {
+        .Ok(cmds) => move cmds
+        .Err(why) => {
+            if !ui.rollback_scripted(why)? { return .Err(why) }
+            if !ui.script_rt.active { return .Ok(Vec.new<std.json.Value>()) }
+            ui.draw_scripted(game_model,vp,time_ms)?
+        }
+    }
+    ui.surface.model = move game_model
+    ui.surface.state = ui.script_rt.state.clone()
+    let elems = ui.surface.tree.elements()
+    let (_, changes) = ui.surface.tree.elements_diff(ui.last_elements.view_of())
+    ui.last_a11y_changes = changes
+    ui.last_elements = move elems
+    ui.quad_count = ui.atlas.quads.len()
+    .Ok(move view_cmds)
+}
+
+pub fn PlayerUi.eval_view(
+    mut ui: PlayerUi, game_model: std.json.Value,
+) -> (Vec<interface.Piece>, Vec<std.json.Value>) {
+    let host: Option<view pe_script.MenuLibrary> = if !ui.dev_menu.is_empty() {
+        .Some(ui.dev_menu[0u64])
+    } else {
+        .None
+    }
+    ui.script_rt.eval_view_with(game_model, host)
+}
+
+pub fn PlayerUi.eval_handle(
+    mut ui: PlayerUi, event: std.json.Value, game_model: std.json.Value,
+) -> Vec<std.json.Value> {
+    let host: Option<view pe_script.MenuLibrary> = if !ui.dev_menu.is_empty() {
+        .Some(ui.dev_menu[0u64])
+    } else {
+        .None
+    }
+    ui.script_rt.eval_handle_with(event, game_model, host)
+}
+
+priv fn PlayerUi.draw_scripted(
+    mut ui: PlayerUi, model: std.json.Value, vp: interface.Viewport, time_ms: f32,
+) -> Result<Vec<std.json.Value>,str> {
+    let display = ui.surface.resolve_viewport(vp) catch { e => return .Err(e.message()) }
+    ui.script_rt.frame = ui.surface.script_context(ui.surface.package,display,time_ms)
+    let host: Option<view pe_script.MenuLibrary> = if !ui.dev_menu.is_empty() {
+        .Some(ui.dev_menu[0u64])
+    } else {
+        .None
+    }
+    let cmds = ui.script_rt.draw_frame_with(mut ui.surface,model,vp,display,time_ms,host)?
+    ui.atlas.prepare(ui.surface) catch { e => return .Err(e.message()) }
+    if ui.plane is .Some(sample) { ui.atlas.composite_plane(sample) catch { e => return .Err(e.message()) } }
+    if ui.atlas.dropped>0u64 && ui.surface.can_rollback() {
+        return .Err("replacement exceeds the UI atlas or draw budget")
+    }
+    .Ok(move cmds)
+}
+
+/// Routes a normalized UI event (`pointermove`, `pointerdown`, `pointerup`, `key`, `activate`, ...)
+/// through `interface.Surface` and executes `handle(e, s, u)` on every emitted router event.
+pub fn PlayerUi.route_event(
+    mut ui: PlayerUi,
+    ev: std.json.Value,
+    game_model: std.json.Value,
+) -> Vec<std.json.Value> {
+    let result = try ui.surface.event(ev)
+    ui.finish_event(game_model, result)
+}
+
+fn PlaySession.route_ui(mut session: PlaySession, ev: std.json.Value, game_model: std.json.Value) -> Vec<std.json.Value> {
+    let (_, commands) = session.route_ui_input(ev, game_model)
+    move commands
+}
+
+/// Keep the router's actual answer, including modal backdrops, popup dismissal,
+/// world-space hit testing and occlusion. Accessibility bounds need not match.
+fn PlaySession.route_ui_input(mut session: PlaySession, ev: std.json.Value, game_model: std.json.Value) -> (bool, Vec<std.json.Value>) {
+    if ev.get_view("x") is .Some(_) || ev.get_view("xrRay") is .Some(_) {
+        if session.run is .Some(r) {
+            let result = try pe_menu.route_game_event(mut session.ui.surface, ev, r.state.play)
+            return session.ui.reply_to_input(ev, game_model, result)
+        }
+    }
+    let result = try session.ui.surface.event(ev)
+    session.ui.reply_to_input(ev, game_model, result)
+}
+
+fn PlayerUi.reply_to_input(
+    mut ui: PlayerUi, ev: std.json.Value, game_model: std.json.Value, result: Result<bool, interface.UiError>,
+) -> (bool, Vec<std.json.Value>) {
+    let consumed = !(result is .Ok(false))
+    let cmds = ui.finish_event(game_model, result)
+    // Never swallow a release for a press that reached gameplay.
+    if interface.j_get_str(ev, "type") != .Some("pointerdown") { return (false, move cmds) }
+    let mode = ui.input_mode()
+    let device = interface.j_get_str(ev, "device") ?? ""
+    let blocked = mode.button(true, true, "pointerdown", device, consumed) is .None
+    (blocked, move cmds)
+}
+
+priv fn PlayerUi.finish_event(mut ui: PlayerUi, game_model: std.json.Value, result: Result<bool, interface.UiError>) -> Vec<std.json.Value> {
+    if result is .Err(error) {
+        let why = error.message()
+        if ui.rollback_scripted(why) is .Ok(false) { ui.notice = why }
+        return Vec.new<std.json.Value>()
+    }
+    let out = ui.surface.take_commands()
+    ui.script_rt.frame = ui.surface.script_context(ui.surface.package,ui.surface.view,ui.surface.last_ms)
+    ui.script_rt.local = ui.surface.local.clone()
+    let evs = std.mem.replace(mut ui.surface.router.events, Vec.new<std.json.Value>())
+    for i in 0u64..evs.len() {
+        let host: Option<view pe_script.MenuLibrary> = if !ui.dev_menu.is_empty() {
+            .Some(ui.dev_menu[0u64])
+        } else {
+            .None
+        }
+        let cmds = ui.script_rt.eval_handle_with(evs[i], game_model, host)
+        if !ui.script_rt.error.is_empty() {
+            let why = ui.script_rt.error.clone()
+            ui.surface.router.events = move evs
+            if ui.rollback_scripted(why) is .Ok(false) {
+                ui.surface.router.events.clear()
+                ui.script_rt.state = ui.surface.state.clone()
+                ui.notice = why
+            }
+            return Vec.new<std.json.Value>()
+        }
+        for j in 0u64..cmds.len() {
+            if interface.j_get_str(cmds[j],"name")==.Some("cancelLoad") &&
+                interface.opening_is_slip(ui.surface.opens_since,evs.view_of(),ui.surface.last_ms) { continue }
+            out.push(cmds[j].clone())
+        }
+    }
+    if ui.script_rt.active && (!evs.is_empty() || ui.surface.needs_view) {
+        let prior = ui.surface.local.clone()
+        ui.surface.local = ui.script_rt.local.clone()
+        let view = ui.surface.requested_view.clone_vp()
+        let time = ui.surface.last_ms
+        match ui.draw_scripted(game_model,view,time) {
+            .Ok(commands) => {
+                ui.surface.model = game_model.clone()
+                ui.surface.state = ui.script_rt.state.clone()
+                for cmd in commands { out.push(cmd.clone()) }
+            }
+            .Err(why) => {
+                ui.surface.router.events = move evs
+                if ui.rollback_scripted(why) is .Ok(false) {
+                    ui.surface.router.events.clear()
+                    ui.script_rt.state = ui.surface.state.clone()
+                    ui.surface.local = move prior
+                    ui.notice = why
+                }
+                return Vec.new<std.json.Value>()
+            }
+        }
+    }
+    out
+}
+
+/// Reapplies project `ui` configuration (CSS / locale / theme) during an unsealed live swap.
+pub fn PlayerUi.apply_project_ui(mut ui: PlayerUi, project: world.Project) -> Result<(), str> {
+    let next = PlayerUi.new(project)
+    ui.replace_package(move next.surface.package,false)
+}
+
+/// Returns the focused editable field ID (for `TextEntry.sync`), or empty string if none.
+pub fn PlayerUi.focused_editable(ui: PlayerUi) -> str {
+    let focus = ui.surface.router.input.focus
+    if focus.is_empty() { return "" }
+    if ui.surface.tree.find_index(focus) is .Some(ni) {
+        if ui.surface.tree.nodes[ni].editable() { return focus.clone() }
+    }
+    ""
+}
+
+/// Syncs SDL3 IME state with whichever editable field currently has focus.
+pub fn PlayerUi.sync_ime(mut ui: PlayerUi, window_id: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
+    ui.text_entry.sync(window_id, ui.focused_editable())
+}
+

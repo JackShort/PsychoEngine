@@ -1,0 +1,388 @@
+/// Authoring preview worker acoustic occlusion configuration, ray-path tracing, and audio lens.
+namespace pe_player_desktop
+
+const PWE_AUDIO_RATE: u32 = 48000u32
+const PWE_AUDIO_MASTER_VOL: f32 = 0.82f32
+
+@derive(Copy)
+priv struct PweAcousticMat {
+    transmission: f32
+    lowpass: f32
+}
+
+priv struct PweLayerMat {
+    mask: u32
+    material: str
+}
+
+priv struct PweOcclusionCfg {
+    enabled: bool
+    default_mat: PweAcousticMat
+    terrain_mat: PweAcousticMat
+    materials: pe_codec.SortedMap<PweAcousticMat>
+    surfaces: pe_codec.SortedMap<str>
+    layers: Vec<PweLayerMat>
+    ignore: Vec<str>
+    rays: u32
+    radius: f32
+    clearance: f32
+    layer: u32
+    mask: u32
+}
+
+priv fn pwe_parse_acoustic_mat(v: std.json.Value, def_t: f32, def_lp: f32) -> PweAcousticMat {
+    let t = pe_math.f32_clamp(pwe_j_f32(v, "transmission", def_t), 0.0f32, 1.0f32)
+    let lp = pe_math.f32_clamp(pwe_j_f32(v, "lowpass", def_lp), 20.0f32, 20000.0f32)
+    PweAcousticMat { transmission: t, lowpass: lp }
+}
+
+fn pwe_parse_occlusion_cfg(audio_val: std.json.Value) -> PweOcclusionCfg {
+    let cfg = PweOcclusionCfg {
+        enabled: false
+        default_mat: PweAcousticMat { transmission: 0.12f32, lowpass: 900.0f32 }
+        terrain_mat: PweAcousticMat { transmission: 0.03f32, lowpass: 500.0f32 }
+        materials: pe_codec.SortedMap.new<PweAcousticMat>()
+        surfaces: pe_codec.SortedMap.new<str>()
+        layers: Vec.new<PweLayerMat>()
+        ignore: Vec.new<str>()
+        rays: 5u32
+        radius: 0.35f32
+        clearance: 0.5f32
+        layer: 0xffffffffu32
+        mask: 0xffffffffu32
+    }
+    let .Some(gm) = pwe_j_get(audio_val, "graphMix") else { return cfg }
+    if !gm.is_object() { return cfg }
+    let .Some(sp) = pwe_j_get(gm, "spatial") else { return cfg }
+    if !sp.is_object() { return cfg }
+    cfg.enabled = true
+    let .Some(oc) = pwe_j_get(sp, "occlusion") else { return cfg }
+    if !oc.is_object() {
+        if oc is .Bool { value } { cfg.enabled = value }
+        return cfg
+    }
+    cfg.enabled = pwe_j_bool(oc, "enabled", true)
+    if pwe_j_get(oc, "default") is .Some(dv) && dv.is_object() {
+        cfg.default_mat = pwe_parse_acoustic_mat(dv, 0.12f32, 900.0f32)
+    }
+    if pwe_j_get(oc, "terrain") is .Some(tv) && tv.is_object() {
+        cfg.terrain_mat = pwe_parse_acoustic_mat(tv, 0.03f32, 500.0f32)
+    }
+    if pwe_j_get(oc, "materials") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].is_object() {
+                let _ = cfg.materials.insert(keys[i].clone(), pwe_parse_acoustic_mat(values[i], 0.12f32, 900.0f32))
+            }
+        }
+    }
+    if pwe_j_get(oc, "surfaces") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].as_str() is .Some(mname) {
+                let _ = cfg.surfaces.insert(keys[i].clone(), mname)
+            }
+        }
+    }
+    if pwe_j_get(oc, "layers") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let lmask = pwe_j_u32(items[i], "mask", 0u32)
+            if pwe_j_str(items[i], "material") is .Some(mn) {
+                cfg.layers.push(PweLayerMat { mask: lmask, material: mn })
+            }
+        }
+    }
+    if pwe_j_get(oc, "ignore") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(ig) { cfg.ignore.push(ig) }
+        }
+    }
+    let rays = pwe_j_u32(oc, "rays", 5u32)
+    cfg.rays = if rays < 1u32 { 1u32 } else if rays > 64u32 { 64u32 } else { rays }
+    cfg.radius = pe_math.f32_clamp(pwe_j_f32(oc, "radius", 0.35f32), 0.0f32, 10.0f32)
+    cfg.clearance = pe_math.f32_clamp(pwe_j_f32(oc, "clearance", 0.5f32), 0.0f32, 10.0f32)
+    cfg.layer = pwe_j_u32(oc, "layer", 0xffffffffu32)
+    cfg.mask = pwe_j_u32(oc, "mask", 0xffffffffu32)
+    cfg
+}
+
+priv fn pwe_occ_material(cfg: PweOcclusionCfg, id: str, phys: world.Physics) -> PweAcousticMat {
+    if id == world.GROUND_ID { return cfg.terrain_mat }
+    if cfg.surfaces.get_view(id) is .Some(mname) {
+        if cfg.materials.get_cloned(mname) is .Some(m) { return m }
+    }
+    let (found, bidx) = phys.find_body(id)
+    if found {
+        let blayer = phys.entries[bidx].view().body.view().layer
+        for i in 0u64..cfg.layers.len() {
+            if (cfg.layers[i].mask & blayer) != 0u32 {
+                if cfg.materials.get_cloned(cfg.layers[i].material) is .Some(m) { return m }
+            }
+        }
+    }
+    cfg.default_mat
+}
+
+priv fn pwe_occ_ignored(cfg: PweOcclusionCfg, id: str) -> bool {
+    for i in 0u64..cfg.ignore.len() {
+        if cfg.ignore[i] == id { return true }
+    }
+    false
+}
+
+priv fn pwe_disc_offset(j: u32, extra_total: u32) -> [f32; 2] {
+    let disc: [[f32; 2]; 8] = [
+        [1.0f32, 0.0f32], [-1.0f32, 0.0f32], [0.0f32, 1.0f32], [0.0f32, -1.0f32],
+        [0.70710677f32, 0.70710677f32], [-0.70710677f32, -0.70710677f32],
+        [0.70710677f32, -0.70710677f32], [-0.70710677f32, 0.70710677f32],
+    ]
+    if j < 8u32 { return disc[j.to_u64()] }
+    let idx = (j - 8u32).to_f32() + 0.5f32
+    let cnt = if extra_total > 8u32 { (extra_total - 8u32).to_f32() } else { 1.0f32 }
+    let r = pe_math.f32_min(std.f32.sqrt(idx / cnt), 1.0f32)
+    let ang = idx * 2.3999632f32
+    [pe_math.libm_cos_f32(ang) * r, pe_math.libm_sin_f32(ang) * r]
+}
+
+fn pwe_measure_ray_path(
+    cfg: PweOcclusionCfg,
+    phys: world.Physics,
+    terr: world.Terrain,
+    listener_local: pe_math.Vec3,
+    source_local: pe_math.Vec3,
+) -> PweAcousticMat {
+    let line = source_local.sub(listener_local)
+    let dist = line.length()
+    if dist < 0.002f32 {
+        return PweAcousticMat { transmission: 1.0f32, lowpass: 20000.0f32 }
+    }
+    let dir = line.scale(1.0f32 / dist)
+    let pole = if std.f32.abs(dir.y) > 0.9f32 { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+    let u0 = dir.cross(pole)
+    let ulen = u0.length()
+    let u = if ulen > 1e-6f32 { u0.scale(1.0f32 / ulen) } else { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    let v = dir.cross(u)
+    let near_c = pe_math.f32_min(cfg.clearance, 0.5f32 * dist)
+    let far_c = cfg.clearance
+    let rays = cfg.rays
+    let extra = if rays > 1u32 { rays - 1u32 } else { 0u32 }
+    let pass_sum = 0.0f32
+    let hz_sum = 0.0f32
+    for ri in 0u32..rays {
+        let to = if ri == 0u32 {
+            source_local
+        } else {
+            let off = pwe_disc_offset(ri - 1u32, extra)
+            source_local.add(u.scale(off[0u64] * cfg.radius).add(v.scale(off[1u64] * cfg.radius)))
+        }
+        let a_pt = listener_local
+        let b_pt = to
+        if terr.form != .Void {
+            if terr.ground(a_pt.x, a_pt.z) is .Some(ha) {
+                let da = a_pt.y - ha
+                if da < 0.05f32 && da > -0.5f32 { a_pt = pe_math.Vec3.new(a_pt.x, ha + 0.05f32, a_pt.z) }
+            }
+            if terr.ground(b_pt.x, b_pt.z) is .Some(hb) {
+                let db = b_pt.y - hb
+                if db < 0.05f32 && db > -0.5f32 { b_pt = pe_math.Vec3.new(b_pt.x, hb + 0.05f32, b_pt.z) }
+            }
+        }
+        let seg = b_pt.sub(a_pt)
+        let seg_len = seg.length()
+        let one_t = 1.0f32
+        let one_lp = 20000.0f32
+        if seg_len >= 0.002f32 {
+            let sdir = seg.scale(1.0f32 / seg_len)
+            let flt = world.QueryFilter {
+                layer: cfg.layer, mask: cfg.mask, ignore: .None, sensors: false, terrain: true
+                limit: 8u64, hit_regions: false, subtick: .None
+            }
+            let qry = world.PhysicsQuery.Ray {
+                origin: a_pt.to_array()
+                direction: sdir.to_array()
+                distance: seg_len - 0.001f32
+                filter: move flt
+            }
+            if phys.query(terr, qry) is .Ok(hits) {
+                let seen = Vec.new<str>()
+                for hi in 0u64..hits.len() {
+                    let h = hits[hi]
+                    if h.distance < near_c || h.distance > seg_len - far_c { continue }
+                    if pwe_occ_ignored(cfg, h.id) { continue }
+                    let dup = false
+                    for si in 0u64..seen.len() { if seen[si] == h.id { dup = true; break } }
+                    if dup { continue }
+                    seen.push(h.id.clone())
+                    let m = pwe_occ_material(cfg, h.id, phys)
+                    one_t *= m.transmission
+                    if m.lowpass < one_lp { one_lp = m.lowpass }
+                }
+            }
+        }
+        pass_sum += one_t
+        hz_sum += one_lp
+    }
+    PweAcousticMat {
+        transmission: pass_sum / rays.to_f32()
+        lowpass: hz_sum / rays.to_f32()
+    }
+}
+
+struct PweTrackedAudioVoice {
+    name: str
+    voice: str
+    is_continuous: bool
+    replaced: bool
+    stopped: bool
+    start: u64
+    end: u64
+    at: [f32; 3]
+    velocity: [f32; 3]
+    epoch: u64
+}
+
+struct PweClipAudioOut {
+    wav_path: str
+    report_json: str
+}
+
+fn pwe_extract_play_audio_json(game_json: str) -> str {
+    let gv = std.json.Value.parse(game_json) catch { _ => return "{}" }
+    let .Some(play) = pwe_j_get(gv, "play") else { return "{}" }
+    let .Some(aud) = pwe_j_get(play, "audio") else { return "{}" }
+    if aud.is_object() { aud.encode() } else { "{}" }
+}
+
+fn pwe_resolve_audio_lens(
+    proj: world.Project,
+    run: PweRun,
+    cam_spec: Option<std.json.Value>,
+) -> ([f64; 3], [f64; 3], f64, bool, Option<[f64;3]>) {
+    let use_game = match cam_spec {
+        .None | .Some(.Null) => true
+        .Some(.Str { value }) => value == "$$game"
+        _ => false
+    }
+    if use_game {
+        let cl = run.state().play.camera
+        if cl.is_valid() {
+            return (
+                [cl.eye[0u64].to_f64(), cl.eye[1u64].to_f64(), cl.eye[2u64].to_f64()],
+                [cl.target[0u64].to_f64(), cl.target[1u64].to_f64(), cl.target[2u64].to_f64()],
+                cl.roll.to_f64(),
+                run.state().play.listener_jumps(run.state().tick),
+                match cl.up { .Some(axis) => .Some(listener_position(axis,[0.0f64;3])), .None => .None },
+            )
+        }
+    } else if cam_spec is .Some(cv) {
+        if cv.is_object() {
+            let eye_v = pwe_j_vec3_opt(cv, "eye") ?? pe_math.Vec3.new(0.0f32, 3.0f32, 9.0f32)
+            let tgt_v = pwe_j_vec3_opt(cv, "target") ?? pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+            let roll = pwe_j_f32(cv, "roll", 0.0f32).to_f64()
+            return (
+                [eye_v.x.to_f64(), eye_v.y.to_f64(), eye_v.z.to_f64()],
+                [tgt_v.x.to_f64(), tgt_v.y.to_f64(), tgt_v.z.to_f64()],
+                roll,
+                pwe_j_bool(cv, "cut", false),
+                match pwe_j_vec3_opt(cv,"up") { .Some(axis) => .Some(listener_position(axis.to_array(),[0.0f64;3])), .None => .None },
+            )
+        } else if cv is .Str { value: cname } {
+            for ei in 0u64..proj.scene.entities.len() {
+                let ent = proj.scene.entities[ei]
+                if ent.id == cname && ent.camera is .Some(cs) {
+                    let p = ent.transform.translation
+                    return (
+                        [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()],
+                        [cs.target[0u64].to_f64(), cs.target[1u64].to_f64(), cs.target[2u64].to_f64()],
+                        0.0,
+                        false,
+                        .None,
+                    )
+                }
+            }
+        }
+    }
+    for ei in 0u64..proj.scene.entities.len() {
+        let ent = proj.scene.entities[ei]
+        if ent.camera is .Some(cs) {
+            let p = ent.transform.translation
+            return (
+                [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()],
+                [cs.target[0u64].to_f64(), cs.target[1u64].to_f64(), cs.target[2u64].to_f64()],
+                0.0,
+                false,
+                .None,
+            )
+        }
+    }
+    ([0.0, 3.0, 9.0], [0.0, 1.0, 0.0], 0.0, false, .None)
+}
+
+fn pwe_find_entity_world_pose(
+    proj: world.Project,
+    run: PweRun,
+    entity_id: str,
+    shift: [f64; 3],
+) -> Option<([f32; 3], [f32; 4])> {
+    if run.state().play.poses.get_view(entity_id) is .Some(ap) {
+        let t = ap.at.translation
+        return .Some((
+            [(t[0u64].to_f64() + shift[0u64]).to_f32(), (t[1u64].to_f64() + shift[1u64]).to_f32(), (t[2u64].to_f64() + shift[2u64]).to_f32()],
+            ap.at.rotation,
+        ))
+    }
+    let (found, bidx) = run.state().play.physics.find_body(entity_id)
+    if found {
+        let t = run.state().play.physics.entries[bidx].view().pose.translation
+        let r = run.state().play.physics.entries[bidx].view().pose.rotation
+        return .Some((
+            [(t[0u64].to_f64() + shift[0u64]).to_f32(), (t[1u64].to_f64() + shift[1u64]).to_f32(), (t[2u64].to_f64() + shift[2u64]).to_f32()],
+            r,
+        ))
+    }
+    for ei in 0u64..proj.scene.entities.len() {
+        if proj.scene.entities[ei].id == entity_id {
+            let t = proj.scene.entities[ei].transform.translation
+            let r = proj.scene.entities[ei].transform.rotation
+            return .Some((
+                [(t[0u64].to_f64() + shift[0u64]).to_f32(), (t[1u64].to_f64() + shift[1u64]).to_f32(), (t[2u64].to_f64() + shift[2u64]).to_f32()],
+                r,
+            ))
+        }
+    }
+    .None
+}
+
+fn pwe_read_ui_tension(ui_json: str) -> f64 {
+    if ui_json.is_empty() || ui_json == "{}" { return 0.0 }
+    let uv = std.json.Value.parse(ui_json) catch { _ => return 0.0 }
+    let raw = match pwe_j_get(uv, "tension") {
+        .Some(tv) => tv.as_f64() ?? 0.0
+        .None => 0.0
+    }
+    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+fn pwe_push_f64_3(mut jb: sound.SoundJson, v: [f64; 3]) {
+    jb.byte(91u8)
+    jb.f64_val(v[0u64]); jb.byte(44u8)
+    jb.f64_val(v[1u64]); jb.byte(44u8)
+    jb.f64_val(v[2u64])
+    jb.byte(93u8)
+}
+
+fn pwe_push_f32_3(mut jb: sound.SoundJson, v: [f32; 3]) {
+    jb.byte(91u8)
+    jb.f32_val(v[0u64]); jb.byte(44u8)
+    jb.f32_val(v[1u64]); jb.byte(44u8)
+    jb.f32_val(v[2u64])
+    jb.byte(93u8)
+}
+
+fn pwe_push_f32_4(mut jb: sound.SoundJson, v: [f32; 4]) {
+    jb.byte(91u8)
+    jb.f32_val(v[0u64]); jb.byte(44u8)
+    jb.f32_val(v[1u64]); jb.byte(44u8)
+    jb.f32_val(v[2u64]); jb.byte(44u8)
+    jb.f32_val(v[3u64])
+    jb.byte(93u8)
+}
+

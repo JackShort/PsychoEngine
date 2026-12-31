@@ -1,0 +1,702 @@
+/// Game session lifecycle, stepping, telemetry, acoustics, terrain, and replay Wasm exports.
+namespace pe_player_web
+
+/// Opening has no session to hold a diagnostic yet. Keep the result in
+/// a short-lived ticket so simultaneous opens can report their own errors
+/// without running project startup twice or imposing a fixed string limit.
+struct GameOpening {
+    game: u64
+    reason: str
+}
+
+priv fn begin_game(world_json: [u8], code_bytes: [u8]) -> GameOpening {
+    let text = std.text.from_utf8_lossy(world_json)
+    match move WebGameSession.open_boxed_owned(move text, code_bytes) {
+        .Ok(gb) => GameOpening { game: std.hot.box_new<std.Box<WebGameSession>>(move gb), reason: "" }
+        .Err(why) => GameOpening { game: 0u64, reason: move why }
+    }
+}
+
+@export("pe_game_begin_open")
+pub fn pe_game_begin_open(world_json: [u8], code_bytes: [u8]) -> u64 {
+    std.hot.box_new<GameOpening>(begin_game(world_json, code_bytes))
+}
+
+@export("pe_game_open_error")
+pub fn pe_game_open_error(ticket: u64, mut out: [u8]) -> u32 {
+    let .Some(result) = std.hot.try_box_take<GameOpening>(ticket) else { return 0u32 }
+    let n = write_str_out(result.reason, mut out)
+    std.hot.box_put<GameOpening>(ticket, move result)
+    n
+}
+
+@export("pe_game_finish_open")
+pub fn pe_game_finish_open(ticket: u64) -> u64 {
+    // Finishing consumes this ticket on both success and failure. Taking
+    // alone would leave its slot leased after the game has been closed.
+    let .Some(result) = std.hot.try_box_into_inner<GameOpening>(ticket) else { return 0u64 }
+    result.game
+}
+
+@export("pe_game_open")
+pub fn pe_game_open(world_json: [u8], code_bytes: [u8]) -> u64 {
+    begin_game(world_json, code_bytes).game
+}
+
+/// A miss leaves navigation on the normal on-demand baking path. Never
+/// keep a pointer to the JavaScript upload buffer after returning.
+@export("pe_game_install_navigation")
+pub fn pe_game_install_navigation(handle: u64, tiles: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    gl[0u64].run.install_navigation(tiles).to_u32()
+}
+
+/// Diagnostics only. Low word is the number of cached cells loaded, high
+/// word is the number that were computed during the run.
+@export("pe_game_navigation_counts")
+pub fn pe_game_navigation_counts(handle: u64) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let (loaded, baked) = gb.view_of()[0u64].run.navigation_counts()
+    (baked << 32u64) | (loaded & 0xffff_ffffu64)
+}
+
+@export("pe_game_close")
+pub fn pe_game_close(handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<WebGameSession>>(handle)
+}
+
+@export("pe_game_read_out")
+pub fn pe_game_read_out(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of()
+    if gl[0u64].last_out.is_empty() && gl[0u64].last_out_is_save {
+        return write_bytes_out(gl[0u64].last_save_bytes.view_of(), mut out)
+    }
+    write_str_out(gl[0u64].last_out, mut out)
+}
+
+@export("pe_game_last_error")
+pub fn pe_game_last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    write_str_out(gb.view_of()[0u64].last_err, mut out)
+}
+
+@export("pe_game_tick")
+pub fn pe_game_tick(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    gb.view_of()[0u64].run.state.tick
+}
+
+@export("pe_game_ended")
+pub fn pe_game_ended(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gv = gb.view_of()
+    if gv[0u64].run.state.result is .None { 0u32 } else { 1u32 }
+}
+
+@export("pe_game_seat")
+pub fn pe_game_seat(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    world.shown_seat(gb.view_of()[0u64].run.state.player)
+}
+
+@export("pe_game_horizon")
+pub fn pe_game_horizon(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    gb.view_of()[0u64].run.horizon
+}
+
+@export("pe_game_nearest")
+pub fn pe_game_nearest(handle: u64, tick: u32) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    gb.view_of()[0u64].nearest(tick)
+}
+
+@export("pe_game_edition")
+pub fn pe_game_edition(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    write_str_out(gb.view_of()[0u64].edition, mut out)
+}
+
+@export("pe_game_advance")
+pub fn pe_game_advance(handle: u64, ticks: u32) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].advance(ticks) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_controls")
+pub fn pe_game_controls(handle: u64, json: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].controls(std.text.from_utf8_lossy(json)) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_command")
+pub fn pe_game_command(handle: u64, json: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].command(std.text.from_utf8_lossy(json)) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_digest")
+pub fn pe_game_digest(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].digest(), mut out)
+}
+
+@export("pe_game_status")
+pub fn pe_game_status(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].status_json(), mut out)
+}
+
+@export("pe_game_ui_model")
+pub fn pe_game_ui_model(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].ui_model_json(), mut out)
+}
+
+@export("pe_game_hud")
+pub fn pe_game_hud(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].hud_json(), mut out)
+}
+
+@export("pe_game_frame_hud")
+pub fn pe_game_frame_hud(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].frame_hud_json(), mut out)
+}
+
+@export("pe_game_events")
+pub fn pe_game_events(handle: u64, from: u32, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].events_json(from.to_u64()), mut out)
+}
+
+@export("pe_game_receipts")
+pub fn pe_game_receipts(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].receipts_json(), mut out)
+}
+
+@export("pe_game_ledger")
+pub fn pe_game_ledger(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].ledger_json(), mut out)
+}
+
+@export("pe_game_play_state")
+pub fn pe_game_play_state(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].play_state_json(), mut out)
+}
+
+/// Read-only performance data. The clock is enabled only for an observed run.
+/// The native runner and browser use the same committed phase boundaries.
+@export("pe_game_profile")
+pub fn pe_game_profile(handle: u64, flags: u32) -> bool {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let game = gb.view_of_mut()
+    game[0u64].run.profile.timing = (flags & 2u32) != 0u32
+    game[0u64].run.profile.streaming = true
+    game[0u64].run.instrument((flags & 1u32) != 0u32)
+    true
+}
+
+@export("pe_game_take_tick_spans")
+pub fn pe_game_take_tick_spans(handle: u64, mut out: [f64]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let game = gb.view_of_mut()
+    let rows = game[0u64].run.profile.ticks.view_of()
+    let len = rows.len()*8u64
+    if len > out.len() { return len.to_u32() }
+    for i in 0u64..rows.len() {
+        out[i*8u64] = rows[i].tick.to_f64()
+        let times = rows[i].times()
+        for j in 0u64..7u64 { out[i*8u64+j+1u64] = times[j] }
+    }
+    game[0u64].run.profile.ticks.clear()
+    len.to_u32()
+}
+
+@export("pe_game_metric_samples")
+pub fn pe_game_metric_samples(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let game = gb.view_of_mut()
+    let json = game[0u64].run.profile.drain()
+    let n = write_str_out(json,mut out)
+    if n.to_u64() > out.len() { game[0u64].last_out = move json }
+    n
+}
+
+@export("pe_game_budget_telemetry")
+pub fn pe_game_budget_telemetry(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].budget_telemetry_json(), mut out)
+}
+
+fn web_blend_grade(a: world.Grade, b: world.Grade, t: f32) -> world.Grade {
+    world.Grade.blend(a, b, t)
+}
+
+fn web_blend_optics(a: world.CameraOptics, b: world.CameraOptics, t: f32) -> world.CameraOptics {
+    world.CameraOptics {
+        focus_meters: a.focus_meters + (b.focus_meters - a.focus_meters) * t
+        aperture: a.aperture + (b.aperture - a.aperture) * t
+        sensor_height_mm: a.sensor_height_mm + (b.sensor_height_mm - a.sensor_height_mm) * t
+        max_radius_px: a.max_radius_px + (b.max_radius_px - a.max_radius_px) * t
+        blades: if t < 0.5f32 { a.blades } else { b.blades }
+        shutter_angle: a.shutter_angle + (b.shutter_angle - a.shutter_angle) * t
+    }
+}
+
+priv fn web_find_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len() + 1u64
+    let i = start
+    while i < limit {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn web_replace_all(src: str, needle: str, repl: str) -> (str, bool) {
+    let hb: [u8] = src
+    let nb: [u8] = needle
+    let rb: [u8] = repl
+    if nb.is_empty() || hb.len() < nb.len() { return (src.clone(), false) }
+    let out = std.bytes.Bytes.with_capacity(hb.len() + 32u64)
+    let pos: u64 = 0u64
+    let changed = false
+    while pos < hb.len() {
+        match web_find_bytes(hb, nb, pos) {
+            .Some(at) => {
+                if at > pos { out.push_bytes(hb[pos..at]) }
+                out.push_bytes(rb)
+                pos = at + nb.len()
+                changed = true
+            }
+            .None => {
+                out.push_bytes(hb[pos..hb.len()])
+                break
+            }
+        }
+    }
+    if !changed { return (src.clone(), false) }
+    (out.into_str_lossy(), true)
+}
+
+priv fn web_step_input_param_name(script: str) -> str {
+    let hb: [u8] = script
+    let sig: [u8] = "pub fn step("
+    let .Some(at) = web_find_bytes(hb, sig, 0u64) else { return "input" }
+    let i = at + sig.len()
+    let comma: Option<u64> = .None
+    let close: Option<u64> = .None
+    while i < hb.len() {
+        if hb[i] == 44u8 && comma is .None { comma = .Some(i) }
+        if hb[i] == 41u8 { close = .Some(i); break }
+        i += 1u64
+    }
+    let (.Some(c), .Some(end)) = (comma, close) else { return "input" }
+    let p_start = c + 1u64
+    while p_start < end && (hb[p_start] == 32u8 || hb[p_start] == 9u8 || hb[p_start] == 10u8 || hb[p_start] == 13u8) {
+        p_start += 1u64
+    }
+    let p_end = p_start
+    while p_end < end && hb[p_end] != 58u8 && hb[p_end] != 32u8 && hb[p_end] != 9u8 {
+        p_end += 1u64
+    }
+    if p_end <= p_start { return "input" }
+    let out = std.bytes.Bytes.with_capacity(p_end - p_start)
+    out.push_bytes(hb[p_start..p_end])
+    out.into_str_lossy()
+}
+
+fn web_rewrite_step_as_migrate(script: str) -> Option<str> {
+    let (s1, found) = web_replace_all(script, "pub fn step(", "pub fn migrate(")
+    if !found { return .None }
+    let pname = web_step_input_param_name(script)
+    let needle = "std.json.Cursor.new(${pname})"
+    let repl_b = std.bytes.Bytes.with_capacity(64u64)
+    repl_b.push_str("std.json.Cursor.new(\"{\\\"tick\\\":")
+    repl_b.push_byte(36u8) // '$' for runtime interpolation inside venom_script_module
+    repl_b.push_byte(123u8) // '{'
+    repl_b.push_str(pname)
+    repl_b.push_str("}}\")")
+    let (s2, _) = web_replace_all(s1, needle, repl_b.into_str_lossy())
+    .Some(s2)
+}
+
+fn web_eval_script_camera_at(
+    migrated_src: str,
+    state_json: str,
+    tick: u32,
+) -> (Option<world.Grade>, Option<world.CameraOptics>) {
+    let .Some(.Ok(res_json)) = world.eval_migrate_fn(migrated_src, state_json, tick) else { return (.None, .None) }
+    let root = std.json.Value.parse(res_json) catch { _ => return (.None, .None) }
+    let .Some(cam) = root.get_view("camera") else { return (.None, .None) }
+    let g_opt: Option<world.Grade> = match cam.get_view("grade") {
+        .Some(gv) if !gv.is_null() => match parse_web_grade_value(gv.to_owned()) { .Ok(g) => .Some(g), .Err(_) => .None }
+        _ => .None
+    }
+    let o_opt: Option<world.CameraOptics> = match cam.get_view("optics") {
+        .Some(ov) if !ov.is_null() => match parse_web_optics_value(ov.to_owned()) { .Ok(o) => .Some(o), .Err(_) => .None }
+        _ => .None
+    }
+    (g_opt, o_opt)
+}
+
+fn web_opening_camera_look(project: world.Project) -> (Option<world.Grade>, Option<world.CameraOptics>) {
+    for i in 0u64..project.scene.entities.len() {
+        if project.scene.entities[i].camera is .Some(c) {
+            return (c.grade, c.optics)
+        }
+    }
+    (.None, .None)
+}
+
+fn web_merge_camera_look(
+    base_json: str,
+    grade_opt: Option<world.Grade>,
+    optics_opt: Option<world.CameraOptics>,
+) -> str {
+    if grade_opt is .None && optics_opt is .None { return base_json.clone() }
+    let trimmed = base_json.trim()
+    let tb: [u8] = trimmed
+    if tb.is_empty() || tb[tb.len() - 1u64] != 125u8 { return base_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(tb.len() + 256u64)
+    out.push_bytes(tb[0u64..(tb.len() - 1u64)])
+    if grade_opt is .Some(g) {
+        let jw = std.json.Writer.new()
+        write_web_grade_json(mut jw, g)
+        out.push_str(",\"grade\":")
+        out.push_str(jw.finish())
+    }
+    if optics_opt is .Some(o) {
+        let jw = std.json.Writer.new()
+        write_web_optics_json(mut jw, .Some(o))
+        out.push_str(",\"optics\":")
+        out.push_str(jw.finish())
+    }
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+
+priv fn write_json_f32_3(mut jw: std.json.Writer, v: [f32; 3]) {
+    jw.begin_array()
+    jw.f64(v[0u64].to_f64())
+    jw.f64(v[1u64].to_f64())
+    jw.f64(v[2u64].to_f64())
+    jw.end_array()
+}
+
+/// Serializes the current live `pe_audio.RayAcousticsProbeState` from `WebGameSession` as compact
+/// JSON for cross-worker delivery to `Speaker` (`pe_speaker_apply_acoustics_json`).
+/// Returns `0` immediately (0 allocs) when `RayAcoustics` is inactive; caches overflow in
+/// `pe_game_read_out` when the returned length exceeds `out.len()`.
+@export("pe_game_acoustics_snapshot_json")
+pub fn pe_game_acoustics_snapshot_json(game_handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let written = 0u32
+    let _ = out
+    // #if pe-audio
+    let json = {
+        let gv = gb.view_of()
+        if gv[0u64].run.plugins.slots.is_empty() { return 0u32 }
+        let .Some(acow) = gv[0u64].run.plugins.slots[0u64].audio else { return 0u32 }
+        let av: view pe_audio.SimState = acow.view()
+        let .Some(ra_cow) = av.audio.ray_acoustics else { return 0u32 }
+        let rv: view pe_audio.RayAcousticsProbeState = ra_cow.view()
+        let jw = std.json.Writer.new()
+        jw.begin_object()
+        jw.field_u64("lastProbeTick", rv.last_probe_tick.to_u64())
+        jw.field_u64("probeCount", rv.probe_count)
+        jw.field_u64("geomHash", rv.geom_hash)
+        jw.field_u64("activeTriangles", rv.active_triangles)
+        jw.key("sourceAt")
+        write_json_f32_3(mut jw, rv.source_at)
+        jw.key("listenerAt")
+        write_json_f32_3(mut jw, rv.listener_at)
+        jw.field_bool("directVisible", rv.direct_visible)
+        jw.field_f64("directDistance", rv.direct_distance.to_f64())
+        jw.field_f64("directDelayS", rv.direct_delay_s.to_f64())
+        jw.key("directDir")
+        write_json_f32_3(mut jw, rv.direct_dir)
+        jw.key("directGain")
+        write_json_f32_3(mut jw, rv.direct_gain)
+        jw.key("rt60")
+        jw.begin_object()
+        jw.field_f64("low", rv.rt60.low.to_f64())
+        jw.field_f64("mid", rv.rt60.mid.to_f64())
+        jw.field_f64("high", rv.rt60.high.to_f64())
+        jw.field_f64("earlyToLateRatio", rv.rt60.early_to_late_ratio.to_f64())
+        jw.field_f64("wetGain", rv.rt60.wet_gain.to_f64())
+        jw.field_f64("meanFreePath", rv.rt60.mean_free_path.to_f64())
+        jw.field_f64("escapeFraction", rv.rt60.escape_fraction.to_f64())
+        jw.end_object()
+        jw.field_u64("raysTraced", rv.rays_traced.to_u64())
+        jw.field_u64("totalBounces", rv.total_bounces)
+        jw.key("earlyTaps")
+        jw.begin_array()
+        let tap_n = rv.early_taps.len()
+        for ti in 0u64..tap_n {
+            let tap = rv.early_taps[ti]
+            jw.begin_object()
+            jw.field_f64("delayS", tap.delay_s.to_f64())
+            jw.field_f64("distance", tap.distance.to_f64())
+            jw.key("dir")
+            write_json_f32_3(mut jw, tap.dir)
+            jw.field_f64("gainLow", tap.gain_low.to_f64())
+            jw.field_f64("gainMid", tap.gain_mid.to_f64())
+            jw.field_f64("gainHigh", tap.gain_high.to_f64())
+            jw.field_u64("order", tap.order.to_u64())
+            jw.field_u64("groupId", tap.group_id.to_u64())
+            jw.end_object()
+        }
+        jw.end_array()
+        jw.end_object()
+        jw.finish()
+    }
+    let gl = gb.view_of_mut()
+    gl[0u64].last_out = json.clone()
+    gl[0u64].last_out_is_save = false
+    written = write_str_out(json, mut out)
+    // #endif pe-audio
+    written
+}
+
+
+@export("pe_game_terrain")
+pub fn pe_game_terrain(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    let _ = gl[0u64].build_terrain_grid()
+    write_f32_out(gl[0u64].last_terrain.view_of(), mut out)
+}
+
+@export("pe_game_terrain_read")
+pub fn pe_game_terrain_read(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    write_f32_out(gb.view_of()[0u64].last_terrain.view_of(), mut out)
+}
+
+@export("pe_game_motion_sample")
+pub fn pe_game_motion_sample(handle: u64, ids_json: [u8], alpha: f32, mut out: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].motion_sample_json(std.text.from_utf8_lossy(ids_json), alpha) {
+        .Ok(s) => write_str_out(s, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_bindings")
+pub fn pe_game_bindings(handle: u64, layout_json: [u8], remap_json: [u8], mut out: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].bindings_json(std.text.from_utf8_lossy(layout_json), std.text.from_utf8_lossy(remap_json)) {
+        .Ok(s) => write_str_out(s, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_reset")
+pub fn pe_game_reset(handle: u64, has_seed: u32, seed: u32, has_seat: u32, seat: u32) -> i64 {
+    reset_session(handle, has_seed, seed, has_seat, seat, .None)
+}
+
+@export("pe_game_reset_level")
+pub fn pe_game_reset_level(handle: u64, has_seed: u32, seed: u32, has_seat: u32, seat: u32, level: [u8]) -> i64 {
+    reset_session(handle, has_seed, seed, has_seat, seat, .Some(std.text.from_utf8_lossy(level)))
+}
+
+priv fn reset_session(handle: u64, has_seed: u32, seed: u32, has_seat: u32, seat: u32, level: Option<str>) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let s_opt: Option<u32> = if has_seed != 0u32 { .Some(seed) } else { .None }
+    let p_opt: Option<u32> = if has_seat != 0u32 { .Some(world.seat_of_number(seat.to_u64()) ?? seat) } else { .None }
+    let gl = gb.view_of_mut()
+    match gl[0u64].reset(s_opt, p_opt, level) {
+        .Ok(()) => { gl[0u64].last_err = ""; 1i64 }
+        .Err(why) => { gl[0u64].last_err = move why; -1i64 }
+    }
+}
+
+@export("pe_game_seek")
+pub fn pe_game_seek(handle: u64, tick: u32) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].seek(tick) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_save")
+pub fn pe_game_save(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    let save_buf = std.mem.replace(mut gl[0u64].last_save_bytes, std.bytes.Bytes.new())
+    let (total, direct) = gl[0u64].run.recording_bytes_direct_or_buf(mut out, mut save_buf)
+    gl[0u64].last_save_bytes = move save_buf
+    if !direct {
+        gl[0u64].last_out = ""
+        gl[0u64].last_out_is_save = true
+    }
+    total.to_u32()
+}
+
+@export("pe_game_restore")
+pub fn pe_game_restore(handle: u64, text: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].restore_json(std.text.from_utf8_lossy(text)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_restore_parts")
+pub fn pe_game_restore_parts(handle: u64, parts_json: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].restore_parts_json(std.text.from_utf8_lossy(parts_json)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_replay_open")
+pub fn pe_game_replay_open(handle: u64, rec_text: [u8]) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    let res = {
+        let gl = gb.view_of_mut()
+        gl[0u64].replay_text_boxed(std.text.from_utf8_lossy(rec_text))
+    }
+    std.hot.box_put<std.Box<WebGameSession>>(handle, move gb)
+    match move res {
+        .Ok(rsb) => std.hot.box_new<std.Box<WebReplaySession>>(move rsb)
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_game_replay_open_parts")
+pub fn pe_game_replay_open_parts(handle: u64, parts_json: [u8]) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    let res = {
+        let gl = gb.view_of_mut()
+        gl[0u64].replay_parts_boxed(std.text.from_utf8_lossy(parts_json))
+    }
+    std.hot.box_put<std.Box<WebGameSession>>(handle, move gb)
+    match move res {
+        .Ok(rsb) => std.hot.box_new<std.Box<WebReplaySession>>(move rsb)
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_game_replay_advance")
+pub fn pe_game_replay_advance(replay_handle: u64, max_ticks: u32) -> i64 {
+    let .Some(rsb) = std.hot.try_box_take<std.Box<WebReplaySession>>(replay_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebReplaySession>>(replay_handle, move rsb) }
+    let rl = rsb.view_of_mut()
+    match rl[0u64].advance(max_ticks) {
+        .Ok(done) => if done { 1i64 } else { 0i64 }
+        .Err(why) => { rl[0u64].last_err = why; -1i64 }
+    }
+}
+
+@export("pe_game_replay_progress")
+pub fn pe_game_replay_progress(replay_handle: u64, mut out: [u32]) -> u32 {
+    if out.len() < 2u64 { return 2u32 }
+    let .Some(rsb) = std.hot.try_box_take<std.Box<WebReplaySession>>(replay_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebReplaySession>>(replay_handle, move rsb) }
+    let prog = rsb.view_of()[0u64].replay.progress()
+    out[0u64] = prog[0u64]
+    out[1u64] = prog[1u64]
+    2u32
+}
+
+@export("pe_game_replay_finish")
+pub fn pe_game_replay_finish(game_handle: u64, replay_handle: u64) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let gl = gb.view_of_mut()
+    let .Some(rsb) = std.hot.try_box_into_inner<std.Box<WebReplaySession>>(replay_handle) else {
+        gl[0u64].last_err = "invalid replay handle"
+        return -1i64
+    }
+    match gl[0u64].finish_replay_boxed(move rsb) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_replay_close")
+pub fn pe_game_replay_close(replay_handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<WebReplaySession>>(replay_handle)
+}
+

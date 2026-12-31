@@ -1,0 +1,422 @@
+/// CLI detached job worker execution, waitMs/cancel/wait handlers, and sync job persistence.
+namespace pe
+
+/// Resolve once, before changing directories, even for relative project roots.
+fn spawn_detached_job_worker(project_root: str, job_id: str) -> Result<(), engine.EngineFault>
+needs { std.sys.Process, std.sys.Fs } {
+    let program = std.sys.Process.self_path() catch {
+        _ => return .Err(engine.EngineFault.new("worker_start", "cannot resolve current pe executable path"))
+    }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "__job")
+    let absolute = std.sys.Fs.resolve("${project_root}/.engine/work/${job_id}") catch {
+        _ => return .Err(engine.EngineFault.new("worker_start", "cannot resolve detached job folder"))
+    }
+    std.sys.arg(mut cmd, absolute)
+    std.sys.in_dir(mut cmd, project_root)
+    let sopts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .File { path: "${absolute}/worker.stderr" }
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, sopts) catch {
+        _ => return .Err(engine.EngineFault.new("worker_start", "The process for this job cannot be started: ${program}"))
+    }
+    match move child.detach() {
+        .Ok(_) => .Ok(())
+        .Err(de) => {
+            let std.sys.IoDetachError { child: back, error: _ } = move de
+            back.abort()
+            .Err(engine.EngineFault.new("worker_start", "failed detaching background job worker"))
+        }
+    }
+}
+
+/// A sweep may turn into a job only after the compiled parent and full plan
+/// have been validated. Replayed receipts and small inline runs need no worker.
+fn submit_checked_sweep(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>, home: str,
+    move result: Result<str, engine.EngineFault>,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let out = result?
+    if db is .None { return .Ok(out) }
+    let reply = engine.parse_json_obj(out)?
+    if engine.j_opt_str(reply, "mode") != .Some("job") { return .Ok(out) }
+    let id = engine.j_req_str(reply, "id")?
+    if !svc.jobs.unsaved_jobs.contains(id) { return .Ok(out) }
+    let .Some(found) = svc.jobs.jobs.get_view(id) else { return .Err(engine.EngineFault.new("unknown_job", "sweep job not found")) }
+    if !(found.state is .Queued) { return .Ok(out) }
+    let job = found.clone_job()
+    let staged = stage_checked_sweep(pdir, svc, home, job)
+    if move staged is .Err(f) {
+        let _ = svc.jobs.begin_job(id)
+        let _ = svc.jobs.fail_job(id, f, engine.job_default_recovery("run.sweep"))
+        let _ = save_changes(db, mut svc)
+        return .Err(f)
+    }
+    if save_changes(db, mut svc) is .Some(f) { return .Err(f) }
+    release_direct_db(mut db, mut svc)
+    if spawn_detached_job_worker(pdir, id) is .Err(f) {
+        if reacquire_direct_db(pdir, mut db, mut svc) is .Ok(()) {
+            let _ = svc.jobs.begin_job(id)
+            let _ = svc.jobs.fail_job(id, f, engine.job_default_recovery("run.sweep"))
+            let _ = save_changes(db, mut svc)
+        }
+        return .Err(f)
+    }
+    .Ok(out)
+}
+
+fn stage_checked_sweep(pdir: str, svc: engine.EngineService, home: str, job: engine.JobRecord) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    let session = svc.store.get_session(job.actor, job.session_id)?
+    let input = engine.JsonOut.with_capacity(job.args_json.len() + 1024u64)
+    input.push_raw("{\"operation\":\"run.sweep\",\"detached\":true,\"job\":")
+    input.push_str(job.id)
+    input.push_raw(",\"session\":"); input.push_str(job.session_id)
+    input.push_raw(",\"actor\":"); input.push_str(job.actor)
+    input.push_raw(",\"branch\":"); input.push_str(session.branch)
+    input.push_raw(",\"revision\":"); input.push_str(job.revision)
+    input.push_raw(",\"projectRoot\":"); input.push_str(pdir)
+    input.push_raw(",\"engineHome\":"); input.push_str(home)
+    write_worker_scope(mut input, svc, session.grants)
+    write_sweep_source(mut input, svc, job.session_id, job.args_json)?
+    input.push_raw(",\"request\":"); input.push_raw(job.args_json)
+    input.push_raw(",\"project\":"); input.push_str(svc.store.revision_text(job.revision)?)
+    input.push_byte(125u8)
+    let folder = "${pdir}/.engine/work/${job.id}"
+    if (try std.sys.Fs.make_dir_all(folder)).is_err()
+        || (try std.sys.Fs.write("${folder}/input.json", std.bytes.of_str(input.into_str()))).is_err()
+        || (try std.sys.Fs.write("${folder}/detached", std.bytes.of_str("1"))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot stage sweep in '${folder}'"))
+    }
+    .Ok(())
+}
+
+fn execute_direct_cli_background_job_unlocked(
+    pdir: str,
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    home: str,
+    op: str,
+    payload_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let (out, spawn_opt) = enqueue_and_stage_direct_bg_job(mut svc, direct_db, home, op, payload_json)?
+    if spawn_opt is .Some((project_root, job_id)) {
+        // Release `.engine/jobs.lock` BEFORE spawning detached worker so neither the worker
+        // nor concurrent callers ever contend on the lock!
+        release_direct_db(mut direct_db, mut svc)
+        if spawn_detached_job_worker(project_root, job_id) is .Err(f) {
+            let _ = try std.sys.Fs.remove_tree("${project_root}/.engine/work/${job_id}")
+            if reacquire_direct_db(pdir, mut direct_db, mut svc) is .Ok(()) {
+                let _ = svc.jobs.begin_job(job_id)
+                let _ = svc.jobs.fail_job(job_id, f, engine.job_default_recovery(op))
+                let _ = save_changes(direct_db, mut svc)
+            }
+            return .Err(f)
+        }
+    }
+    .Ok(out)
+}
+
+/// Resolves a detached `waitMs` job after waiting up to `wait_ms` (matching `origin/main`
+/// `plugins/fluid-studio/src/author/mod.rs::wait_for` 1:1):
+/// - `.Succeeded` -> persists `requestKey` receipt with direct result JSON and returns `.Ok(result_json)`.
+/// - `.Failed` -> returns `.Err(fault)` directly WITHOUT caching a failed receipt.
+/// - `.Cancelled` -> returns `.Err("cancelled")`.
+/// - Still `.Queued`/`.Running` -> saves receipt with `{"id", "job", "state":"running", "progress", "next"}`
+///   so `fluid_studio.py:378-386` and `whole_film.py:425-441` can poll `job.wait` and `job.cancel`.
+fn finalize_direct_cli_waitms_job(
+    mut svc: engine.EngineService,
+    direct_db: Option<engine.SqliteProjectStore>,
+    op: str,
+    payload_json: str,
+    job_id: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Process, engine.Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    reconcile_detached_cli_jobs(mut svc, direct_db)
+    let args = engine.parse_json_obj(payload_json)?
+    let is_read_op = match svc.plugins.commands.get_view(op) {
+        .Some(def) => def.effect is .Read
+        .None => match engine.find_core_command(op) { .Some(spec) => spec.effect == "read", .None => false }
+    }
+    let has_key = args.get_view("requestKey") is .Some(_) || args.get_view("key") is .Some(_)
+    let use_receipt = !is_read_op || has_key
+    let key = if use_receipt { engine.extract_request_key(args)? } else { "" }
+    let rhash = if use_receipt { engine.request_hash(payload_json) } else { "" }
+
+    let .Some(jv) = svc.jobs.jobs.get_view(job_id) else {
+        return .Err(engine.EngineFault.new("unknown_job", "unknown job '${job_id}'"))
+    }
+    let j = jv.clone_job()
+    if j.state is .Succeeded {
+        let res = match j.result_json { .Some(r) => r, .None => "{}" }
+        if use_receipt {
+            res = svc.store.commit_receipt(svc.actor, op, key, rhash, res)?
+        }
+        let _ = save_changes(direct_db, mut svc)
+        return .Ok(res)
+    }
+    if j.state is .Failed {
+        let err_raw = match j.error_json { .Some(e) => e, .None => "{}" }
+        if engine.parse_json_obj(err_raw) is .Ok(ev) {
+            let code = engine.j_opt_str(ev, "code") ?? "job_failed"
+            let msg = engine.j_opt_str(ev, "message") ?? "background job failed"
+            let det = engine.j_field_json(ev, "detail") ?? "{}"
+            return .Err(engine.EngineFault.with_detail(code, msg, det))
+        }
+        return .Err(engine.EngineFault.new("job_failed", "background job failed"))
+    }
+    if j.state is .Cancelled {
+        return .Err(engine.EngineFault.new("cancelled", "The simulation was stopped."))
+    }
+
+    let req_id = match engine.j_opt_str(args, "id") {
+        .Some(v) if !v.is_empty() => v
+        _ => job_id.clone()
+    }
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"id\":"); jb.push_str(req_id)
+    jb.push_raw(",\"job\":"); jb.push_str(job_id)
+    jb.push_raw(",\"state\":\"running\",\"progress\":")
+    match j.progress_json {
+        .Some(p) => jb.push_raw(p)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"next\":\"job.wait returns the answer when it is done. job.cancel stops the simulation.\"}")
+    let out = jb.into_str()
+    if use_receipt {
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+    }
+    let _ = save_changes(direct_db, mut svc)
+    .Ok(out)
+}
+
+fn execute_direct_cli_waitms_job_unlocked(
+    pdir: str,
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    home: str,
+    op: str,
+    payload_json: str,
+) -> Result<str, engine.EngineFault>
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let args = engine.parse_json_obj(payload_json)?
+    let wait_ms = fluid_wait_time(args)?
+    let (cached_or_q, spawn_opt) = enqueue_and_stage_direct_bg_job_inner(mut svc, direct_db, home, op, payload_json, false)?
+    let .Some((project_root, job_id)) = spawn_opt else {
+        return .Ok(cached_or_q)
+    }
+    // Release `.engine/jobs.lock` BEFORE spawning and sleeping!
+    release_direct_db(mut direct_db, mut svc)
+    if spawn_detached_job_worker(project_root, job_id) is .Err(f) {
+        let _ = try std.sys.Fs.remove_tree("${project_root}/.engine/work/${job_id}")
+        if reacquire_direct_db(pdir, mut direct_db, mut svc) is .Ok(()) {
+            let _ = svc.jobs.begin_job(job_id)
+            let _ = svc.jobs.fail_job(job_id, f, engine.job_default_recovery(op))
+            let _ = save_changes(direct_db, mut svc)
+        }
+        return .Err(f)
+    }
+    if wait_ms > 0u64 {
+        let work_dir = "${project_root}/.engine/work/${job_id}"
+        let cap_ms = if wait_ms > 86_400_000u64 { 86_400_000u64 } else { wait_ms }
+        let deadline_ns = std.sys.Clock.now() + cap_ms * 1_000_000u64
+        let step_ms: i64 = 15i64
+        loop {
+            if (std.sys.Fs.exists("${work_dir}/done.json") catch { _ => false })
+                || (std.sys.Fs.exists("${work_dir}/cancel") catch { _ => false })
+            {
+                break
+            }
+            if std.sys.Clock.now() >= deadline_ns { break }
+            std.sys.Clock.sleep(std.time.millis(step_ms))
+            if step_ms < 60i64 { step_ms += 10i64 }
+        }
+    }
+    reacquire_direct_db(pdir, mut direct_db, mut svc)?
+    finalize_direct_cli_waitms_job(mut svc, direct_db, op, payload_json, job_id)
+}
+priv fn cli_read_detached_worker_pid(work_dir: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let raw = std.sys.Fs.read_text("${work_dir}/running") catch { _ => return .None }
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 10u64 { return .None }
+    let bs: [u8] = s
+    let val: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let c = bs[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        val = val * 10u64 + (c - 48u8).to_u64()
+    }
+    if val <= 1u64 || val == std.sys.Process.pid() { return .None }
+    .Some(val)
+}
+
+/// Sends `SIGTERM` or `SIGKILL` to the detached worker's process group (`own_group: true`).
+priv fn cli_signal_detached_worker_group(pid: u64, hard: bool) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/kill")
+    std.sys.arg(mut cmd, if hard { "-KILL" } else { "-TERM" })
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-${pid}")
+    let _ = std.sys.Process.run(cmd) catch { _ => return }
+}
+
+fn execute_direct_cli_job_cancel_unlocked(
+    _pdir: str,
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    payload_json: str,
+) -> Result<str, engine.EngineFault>
+needs { engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let out = svc.run("job.cancel", payload_json)?
+    let project_root = cli_project_root(svc)
+    if !project_root.is_empty() && engine.parse_json_obj(out) is .Ok(ov) {
+        let jid = engine.j_opt_str(ov, "id") ?? ""
+        let st = engine.j_opt_str(ov, "state") ?? ""
+        let job_op = engine.j_opt_str(ov, "operation") ?? ""
+        if !jid.is_empty() && st == "cancelled" {
+            let work_dir = "${project_root}/.engine/work/${jid}"
+            if std.sys.Fs.exists("${work_dir}/detached") catch { _ => false } {
+                let _ = try std.sys.Fs.write("${work_dir}/cancel", std.bytes.of_str("1"))
+                let _ = save_changes(direct_db, mut svc)
+                // Release `.engine/jobs.lock` BEFORE waiting on worker shutdown!
+                release_direct_db(mut direct_db, mut svc)
+                // Let cooperative workers finish their current chunk or stop the encoder and
+                // release their temporary files. For non-cooperative jobs (e.g. render.capture)
+                // wait briefly then stop the detached process group promptly so follow-up work runs immediately.
+                let began_ns = std.sys.Clock.now()
+                // Film workers may be joining their writer and closing two
+                // browser processes at once. Give the children their own
+                // three-second shutdown period before stopping the parent.
+                let allowance = if job_op == "film.render" || job_op == "film.resume"
+                        || job_op == "film.direct" || job_op == "film.encode" {
+                    8_000_000_000u64
+                } else if job_op == "run.sweep" || job_op == "scene.bake" {
+                    3_000_000_000u64
+                } else { 150_000_000u64 }
+                let saw_running = std.sys.Fs.exists("${work_dir}/running") catch { _ => false }
+                let grace_ns: u64 = if !saw_running { 250_000_000u64 } else { allowance }
+                let deadline_ns = began_ns + grace_ns
+                let exited = false
+                loop {
+                    if std.sys.Fs.exists("${work_dir}/done.json") catch { _ => false } {
+                        exited = true
+                        break
+                    }
+                    if !saw_running && (std.sys.Fs.exists("${work_dir}/running") catch { _ => false }) {
+                        saw_running = true
+                        deadline_ns = began_ns + allowance
+                    }
+                    if std.sys.Clock.now() >= deadline_ns { break }
+                    std.sys.Clock.sleep(std.time.millis(25i64))
+                }
+                if !exited {
+                    if cli_read_detached_worker_pid(work_dir) is .Some(pid) {
+                        cli_signal_detached_worker_group(pid, false)
+                        let kill_deadline = std.sys.Clock.now() + 400_000_000u64
+                        while std.sys.Clock.now() < kill_deadline {
+                            if std.sys.Fs.exists("${work_dir}/done.json") catch { _ => false } {
+                                exited = true
+                                break
+                            }
+                            std.sys.Clock.sleep(std.time.millis(25i64))
+                        }
+                        if !exited {
+                            cli_signal_detached_worker_group(pid, true)
+                        }
+                        let _ = try std.sys.Fs.remove_tree(work_dir)
+                    }
+                } else {
+                    let _ = try std.sys.Fs.remove_tree(work_dir)
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+fn execute_direct_cli_job_wait_unlocked(
+    pdir: str,
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    payload_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Process, engine.Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let args = engine.parse_json_obj(payload_json)?
+    let timeout_ms = engine.j_opt_u64(args, "timeoutMs", 30_000u64)?
+    let project_root = cli_project_root(svc)
+    if !project_root.is_empty() && timeout_ms > 0u64 {
+        let sid = engine.j_opt_str(args, "session") ?? ""
+        let jid = engine.j_opt_str(args, "job") ?? ""
+        if !sid.is_empty() && !jid.is_empty() {
+            if svc.jobs.job_of_session(sid, jid) is .Ok(j) && !j.has_ended() {
+                let work_dir = "${project_root}/.engine/work/${jid}"
+                if std.sys.Fs.exists("${work_dir}/detached") catch { _ => false } {
+                    // Release `.engine/jobs.lock` BEFORE polling so concurrent `scene.patch`,
+                    // `runtime.draft`, and `build.create` calls run freely while we wait!
+                    release_direct_db(mut direct_db, mut svc)
+                    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+                    let step_ms: i64 = 15i64
+                    loop {
+                        if (std.sys.Fs.exists("${work_dir}/done.json") catch { _ => false })
+                            || (std.sys.Fs.exists("${work_dir}/cancel") catch { _ => false })
+                        {
+                            break
+                        }
+                        if std.sys.Clock.now() >= deadline_ns { break }
+                        std.sys.Clock.sleep(std.time.millis(step_ms))
+                        if step_ms < 60i64 { step_ms += 10i64 }
+                    }
+                    reacquire_direct_db(pdir, mut direct_db, mut svc)?
+                    reconcile_detached_cli_jobs(mut svc, direct_db)
+                }
+            }
+        }
+    }
+    svc.run("job.wait", payload_json)
+}
+// ---------------------------------------------------------------------------
+
+/// When a job-producing plugin op (e.g. `film.render`, `film.resume`, `film.direct`,
+/// `scene.bake`, `fluid.build`, `fluid.bake`, `model.build`) runs synchronously in direct CLI
+/// mode and returns a `"job_..."` identifier, persist a completed `JobRecord` in `svc.jobs`
+/// so a subsequent `job.wait` or `job.status` call finds it in SQLite and returns `succeeded`.
+fn persist_sync_plugin_job_if_needed(
+    mut svc: engine.EngineService,
+    op: str,
+    payload_json: str,
+    out_json: str,
+) {
+    if engine.JobKind.of_operation(op) is .None { return }
+    let .Ok(out_v) = engine.parse_json_obj(out_json) else { return }
+    let jid = match engine.j_opt_str(out_v, "id") {
+        .Some(id) if id.starts_with("job_") => id
+        _ => match engine.j_opt_str(out_v, "job") {
+            .Some(id) if id.starts_with("job_") => id
+            _ => return
+        }
+    }
+    let .Ok(req_v) = engine.parse_json_obj(payload_json) else { return }
+    let .Some(sid) = engine.j_opt_str(req_v, "session") else { return }
+    let .Ok(sess) = svc.store.get_session(svc.actor, sid) else { return }
+    let rev: str = match engine.j_opt_str(out_v, "revision") {
+        .Some(r) if svc.store.revisions.contains(r) => r
+        _ => match engine.j_opt_str(req_v, "revision") {
+            .Some(r) if svc.store.revisions.contains(r) => r
+            _ => match svc.store.branch_head(sess.branch) {
+                .Ok(h) => h
+                .Err(_) => return
+            }
+        }
+    }
+    let res_json = match engine.j_field_json(out_v, "result") {
+        .Some(inner) => inner
+        .None => out_json.clone()
+    }
+    let _ = svc.jobs.record_completed_job(jid, svc.actor, sid, rev, op, payload_json, res_json)
+}

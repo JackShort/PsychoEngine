@@ -1,0 +1,540 @@
+/// CLI live runtime disk records, transport requests, runtime open, and browser launch.
+namespace pe
+
+struct LiveGameDiskRecord {
+    instance: str
+    actor: str
+    owner: str
+    build: str
+    revision: str
+    socket: str
+    channel: str
+    controls: bool
+    editable: bool
+    state: str
+    checked: Vec<str>
+    created: u64
+}
+
+struct LiveLinkDiskRecord {
+    attachment: str
+    game: str
+    client: str
+    access: str
+    watching: bool
+}
+
+fn live_games_dir(project_root: str) -> str { "${project_root}/.engine/live/games" }
+fn live_links_dir(project_root: str) -> str { "${project_root}/.engine/live/links" }
+
+fn write_live_game_record(project_root: str, rec: LiveGameDiskRecord) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let dir = live_games_dir(project_root)
+    std.sys.Fs.make_dir_all(dir) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot create '${dir}'"))
+    }
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"instance\":"); jb.push_str(rec.instance)
+    jb.push_raw(",\"actor\":"); jb.push_str(rec.actor)
+    jb.push_raw(",\"owner\":"); jb.push_str(rec.owner)
+    jb.push_raw(",\"build\":"); jb.push_str(rec.build)
+    jb.push_raw(",\"revision\":"); jb.push_str(rec.revision)
+    jb.push_raw(",\"socket\":"); jb.push_str(rec.socket)
+    jb.push_raw(",\"channel\":"); jb.push_str(rec.channel)
+    jb.push_raw(",\"controls\":"); jb.push_bool(rec.controls)
+    jb.push_raw(",\"editable\":"); jb.push_bool(rec.editable)
+    jb.push_raw(",\"state\":"); jb.push_str(rec.state)
+    jb.push_raw(",\"checked\":"); jb.push_str_list(rec.checked.view_of())
+    jb.push_raw(",\"created\":"); jb.push_u64(rec.created)
+    jb.push_byte(125u8)
+    let path = "${dir}/${rec.instance}.json"
+    write_file_atomic(path,std.bytes.of_str(jb.into_str()))
+}
+
+fn read_live_game_record(project_root: str, actor: str, instance: str) -> Result<LiveGameDiskRecord, engine.EngineFault> needs { std.sys.Fs } {
+    let _ = engine.check_id(instance)?
+    let path = "${live_games_dir(project_root)}/${instance}.json"
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => return .Err(engine.EngineFault.new("runtime_unknown", "Discover your development games with runtime.list"))
+    }
+    let v = engine.parse_json_obj(raw)?
+    let rec_actor = engine.j_req_str(v, "actor")?
+    if rec_actor != actor || engine.j_opt_str(v, "instance") != .Some(instance.clone()) {
+        return .Err(engine.EngineFault.new("runtime_unknown", "Discover your development games with runtime.list"))
+    }
+    .Ok(LiveGameDiskRecord {
+        instance: engine.j_req_str(v, "instance")?
+        actor: rec_actor
+        owner: engine.j_req_str(v, "owner")?
+        build: engine.j_req_str(v, "build")?
+        revision: engine.j_req_str(v, "revision")?
+        socket: engine.j_req_str(v, "socket")?
+        channel: engine.j_req_str(v, "channel")?
+        controls: engine.j_opt_bool(v, "controls", false)
+        editable: engine.j_opt_bool(v, "editable", false)
+        state: engine.j_opt_str(v, "state") ?? "running"
+        checked: engine.j_opt_str_list(v, "checked")
+        created: engine.j_opt_u64(v, "created", 0u64)?
+    })
+}
+
+fn write_live_link_record(project_root: str, rec: LiveLinkDiskRecord) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let dir = live_links_dir(project_root)
+    std.sys.Fs.make_dir_all(dir) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot create '${dir}'"))
+    }
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"attachment\":"); jb.push_str(rec.attachment)
+    jb.push_raw(",\"game\":"); jb.push_str(rec.game)
+    jb.push_raw(",\"client\":"); jb.push_str(rec.client)
+    jb.push_raw(",\"access\":"); jb.push_str(rec.access)
+    jb.push_raw(",\"watching\":"); jb.push_bool(rec.watching)
+    jb.push_byte(125u8)
+    let path = "${dir}/${rec.attachment}.json"
+    write_file_atomic(path,std.bytes.of_str(jb.into_str()))
+}
+
+fn read_live_link_record(project_root: str, sid: str, att_id: str) -> Result<LiveLinkDiskRecord, engine.EngineFault> needs { std.sys.Fs } {
+    let _ = engine.check_id(att_id)?
+    let path = "${live_links_dir(project_root)}/${att_id}.json"
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => return .Err(engine.EngineFault.new("attachment_unknown", "Attach to a continuing game through runtime.attach"))
+    }
+    let v = engine.parse_json_obj(raw)?
+    let client = engine.j_req_str(v, "client")?
+    if client != sid || engine.j_opt_str(v, "attachment") != .Some(att_id.clone()) {
+        return .Err(engine.EngineFault.new("attachment_unknown", "Attach to a continuing game through runtime.attach"))
+    }
+    .Ok(LiveLinkDiskRecord {
+        attachment: engine.j_req_str(v, "attachment")?
+        game: engine.j_req_str(v, "game")?
+        client
+        access: engine.j_req_str(v, "access")?
+        watching: engine.j_opt_bool(v, "watching", false)
+    })
+}
+
+fn live_game_info_obj(rec: LiveGameDiskRecord) -> std.json.Value {
+    let o = cli_empty_obj()
+    cli_set_member(mut o, "instance", cli_text(rec.instance))
+    cli_set_member(mut o, "build", cli_text(rec.build))
+    cli_set_member(mut o, "revision", cli_text(rec.revision))
+    cli_set_member(mut o, "controls", std.json.Value.Bool { value: rec.controls })
+    cli_set_member(mut o, "editable", std.json.Value.Bool { value: rec.editable })
+    cli_set_member(mut o, "state", cli_text(rec.state))
+    cli_set_member(mut o, "development", std.json.Value.Bool { value: true })
+    move o
+}
+
+priv fn discover_live_node_bin() -> Result<str, engine.EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PSYCHOENGINE_NODE") is .Some(n) && !n.is_empty() {
+        if (std.sys.Fs.exists(n) catch { _ => false }) { return .Ok(n) }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let windows = std.os.target() is .Windows
+        let dirs = path_env.split(if windows { ";" } else { ":" })
+        let exe = if windows { "node.exe" } else { "node" }
+        for i in 0u64..dirs.len() {
+            let d = dirs[i].trim()
+            if d.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), d) { continue }
+            let cand = "${d}/${exe}"
+            if (std.sys.Fs.exists(cand) catch { _ => false }) { return .Ok(cand) }
+        }
+    }
+    let fallbacks: [str; 3] = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+    for i in 0u64..3u64 {
+        if (std.sys.Fs.exists(fallbacks[i]) catch { _ => false }) { return .Ok(fallbacks[i].clone()) }
+    }
+    .Err(engine.EngineFault.new("browser_unavailable", "Node.js executable not found for live WebGPU host. Set PSYCHOENGINE_NODE or add node to PATH."))
+}
+
+fn live_request(
+    rec: LiveGameDiskRecord,
+    op: str,
+    args_json: str,
+    timeout_ms: u64,
+) -> Result<std.json.Value, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock } {
+    let jb = engine.JsonOut.with_capacity(args_json.len() + 128u64)
+    jb.push_raw("{\"op\":"); jb.push_str(op)
+    jb.push_raw(",\"args\":"); jb.push_raw(args_json)
+    jb.push_raw(",\"token\":"); jb.push_str(rec.channel)
+    jb.push_raw("}\n")
+    let payload = jb.into_str()
+    if payload.len() > 16777216u64 {
+        return .Err(engine.EngineFault.new("invalid_request", "development request exceeds 16 MiB"))
+    }
+    let max_bytes = match op {
+        "capture" | "selection" => 134217728u64
+        "audioCapture" => 335544320u64
+        _ => 67108864u64
+    }
+    if std.os.target() is .Windows {
+        let line = live_pipe_request(rec.socket, payload, timeout_ms, max_bytes)?
+        return live_decode_response(rec, line)
+    }
+    let fd = std.sys.Unix.connect(rec.socket) catch {
+        _ => return .Err(engine.EngineFault.new("runtime_unavailable", "Development host is unavailable. Check runtime.list"))
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(engine.EngineFault.new("runtime_io", "Failed to configure development host channel"))
+    }
+    let tx = std.bytes.Bytes.with_capacity(payload.len())
+    tx.push_str(payload)
+    let sent = 0u64
+    let send_deadline = std.sys.Clock.now() + 4000000000u64
+    while sent < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) if n > 0u64 => sent += n
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                if std.sys.Clock.now() >= send_deadline {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err(engine.EngineFault.new("runtime_timeout", "Timed out sending to development host"))
+                }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+            _ => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(engine.EngineFault.new("runtime_io", "Failed sending '${op}' to development host"))
+            }
+        }
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
+    let line_opt: Option<str> = .None
+    let examined = 0u64
+    loop {
+        let view = rx.view_of()
+        let nl_idx: Option<u64> = .None
+        for i in examined..view.len() {
+            if view[i] == 10u8 { nl_idx = .Some(i); break }
+        }
+        examined = view.len()
+        if examined > max_bytes {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(engine.EngineFault.new("runtime_io", "observation exceeds buffer, narrow parts or use pagination"))
+        }
+        if nl_idx is .Some(nl) {
+            line_opt = .Some(std.text.from_utf8_lossy(view[0u64..nl]))
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            std.sys.Net.close_quiet(move fd)
+            let detail = std.json.object()
+            detail.push("instance", cli_text(rec.instance))
+            detail.push("request", cli_text(op))
+            return .Err(engine.EngineFault.with_detail("runtime_timeout", "Development host did not respond within the observation window. Check runtime.list or retry with the same request key.", live_encoded(detail.finish())))
+        }
+        let chunk = std.bytes.Bytes.with_capacity(65536u64)
+        match try std.sys.Net.recv_upto(fd, mut chunk, 65536u64) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    if rx.len() > 0u64 {
+                        line_opt = .Some(std.text.from_utf8_lossy(rx.view_of()).trim())
+                    }
+                    break
+                }
+                rx.push_bytes(chunk.view_of())
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+            }
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(engine.EngineFault.new("runtime_io", "Failed reading reply from development host"))
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let .Some(line) = line_opt else {
+        return .Err(engine.EngineFault.new("runtime_unavailable", "Development host closed connection before replying"))
+    }
+    live_decode_response(rec, line)
+}
+
+priv fn live_decode_response(rec: LiveGameDiskRecord, line: str) -> Result<std.json.Value, engine.EngineFault> {
+    let resp = engine.parse_json_obj(line)?
+    if !engine.j_opt_bool(resp, "ok", false) {
+        let emsg = engine.j_opt_str(resp, "error") ?? "Game observation failed"
+        return .Err(engine.EngineFault.with_detail("runtime_observation", emsg, "{\"instance\":${encode_str_json(rec.instance)}}"))
+    }
+    if engine.j_opt_str(resp, "instance") != .Some(rec.instance.clone()) || engine.j_opt_str(resp, "build") != .Some(rec.build.clone()) {
+        return .Err(engine.EngineFault.new("runtime_observation", "live instance identity mismatch"))
+    }
+    let result = live_field(resp, "result")
+    if !(result is .Object { .. }) { return .Err(engine.EngineFault.new("runtime_observation", "Incomplete development observation")) }
+    cli_set_member(mut result, "instance", cli_text(rec.instance))
+    cli_set_member(mut result, "build", cli_text(rec.build))
+    cli_set_member(mut result, "revision", cli_text(rec.revision))
+    .Ok(move result)
+}
+
+fn live_host_runtime_open(
+    pdir: str,
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    home: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+    let sess = svc.session_with(args, .Execute)?
+    let key = engine.extract_request_key(args)?
+    let rhash = engine.request_hash(args_json)
+    let project_root = live_build_root(svc)
+    if svc.store.check_receipt(svc.actor, "runtime.open", key, rhash)? is .Some(prev) {
+        let out = engine.parse_json_obj(prev)?
+        let rec = read_live_game_record(project_root, svc.actor, engine.j_req_str(out, "instance")?)?
+        let status = if rec.state == "running" {
+            live_send_unlocked(pdir, mut svc, mut direct_db, rec, "status", "{}", 3000u64)?
+        } else {
+            let state = std.json.object()
+            state.push("state", cli_text(rec.state))
+            state.finish()
+        }
+        cli_set_member(mut out, "status", move status)
+        cli_set_member(mut out, "state", cli_text(rec.state))
+        return .Ok(live_encoded(out))
+    }
+    if project_root.is_empty() {
+        return .Err(engine.EngineFault.new("no_folder", "This service has no project folder attached."))
+    }
+    let profile_opt = engine.j_opt_str(args, "profile")
+    if args.get_view("profile") is .Some(_) && profile_opt is .None {
+        return .Err(engine.EngineFault.new("invalid_request", "expected auto, mobile, compact, standard, high or ultra profile"))
+    }
+    if profile_opt is .Some(pf) {
+        if pf != "auto" && pf != "mobile" && pf != "compact" && pf != "standard" && pf != "high" && pf != "ultra" {
+            return .Err(engine.EngineFault.new("invalid_request", "expected auto, mobile, compact, standard, high or ultra profile"))
+        }
+    }
+    let head_rev = svc.store.branch_head(sess.branch)?
+    if args.get_view("build") is .Some(v) {
+        if (v.as_str() ?? "").is_empty() { return .Err(live_bad("expected a sealed build id")) }
+        if args.get_view("revision") is .Some(_) { return .Err(live_bad("Name a build or a revision, not both")) }
+    }
+    if args.get_view("seed") is .Some(_) {
+        return .Err(live_bad("A game in the browser starts with the seed of its project. Leave out 'seed'"))
+    }
+    let build_id = match engine.j_opt_str(args, "build") {
+        .Some(b) if !b.is_empty() => b
+        _ => {
+            let rev_req = engine.j_opt_str(args, "revision") ?? head_rev.clone()
+            let found_b: Option<str> = .None
+            for si in 0u64..svc.jobs.seal_order.len() {
+                let bid = svc.jobs.seal_order[svc.jobs.seal_order.len() - 1u64 - si]
+                if svc.jobs.seals.get_view(bid) is .Some(seal) && seal.revision == rev_req
+                    && engine.outdated_build(engine.build_place(project_root, bid)) is .None {
+                    found_b = .Some(bid.clone())
+                    break
+                }
+            }
+            match found_b {
+                .Some(b) => b
+                .None => {
+                    let b_json = execute_sync_build_create(mut svc, "{\"session\":${encode_str_json(sess.id)},\"revision\":${encode_str_json(rev_req)},\"requestKey\":${encode_str_json("${key}-autobuild")}}")?
+                    engine.j_req_str(engine.parse_json_obj(b_json)?, "build")?
+                }
+            }
+        }
+    }
+    if !engine.is_valid_build_id(build_id) {
+        return .Err(engine.EngineFault.new("invalid_request", "invalid build id '${build_id}'"))
+    }
+    let snapshot = live_sealed_snapshot(svc, project_root, build_id)?
+    if snapshot.draft { return .Err(engine.EngineFault.new("unknown_build", "A draft cannot start a game")) }
+    let build_root = snapshot.root.clone()
+    if engine.outdated_build(build_root) is .Some(fault) { return .Err(fault) }
+    let rev = snapshot.revision.clone()
+    let controls = engine.j_opt_bool(args, "controls", false)
+    let editable = engine.j_opt_bool(args, "editable", false)
+    let visible = engine.j_opt_bool(args, "visible", false)
+    let width = std.num.min(std.num.max(engine.j_opt_u64(args, "width", 1280u64)?, 320u64), 16384u64)
+    let height = std.num.min(std.num.max(engine.j_opt_u64(args, "height", 720u64)?, 240u64), 16384u64)
+    let idle_ms = std.num.min(std.num.max(engine.j_opt_u64(args, "idleMs", 1800000u64)?, 60000u64), 86400000u64)
+
+    // Resolve the same managed stack as browser previews, including the exact
+    // Playwright and Chromium entries. A clean installation has no node on PATH.
+    let runtime = engine.discover_browser_preview_runtime(home)
+    let node_bin = match runtime {
+        .Some(browser) => browser.node_bin.clone()
+        .None => {
+            if std.sys.Env.var("PE_INSTALLED_TOOLCHAIN") is .Some(dir) && !dir.is_empty() {
+                return .Err(engine.EngineFault.new("browser_unavailable", "The Studio browser runtime is unavailable. Run pe browser verify."))
+            }
+            discover_live_node_bin()?
+        }
+    }
+    let host_script = "${home}/tools/live/host.mjs"
+    if !(std.sys.Fs.exists(host_script) catch { _ => false }) {
+        return .Err(engine.EngineFault.new("browser_unavailable", "live host script missing at '${host_script}'"))
+    }
+
+    let instance = "game_${new_random_hex()?}"
+    let channel = "local_${new_random_hex()?}"
+    let parent = if std.os.target() is .Windows { pe_script.temp_dir() } else { "/tmp" }
+    let sock_dir = "${parent}/pe-live-${new_random_hex()?}"
+    std.sys.Fs.create_dir_mode(sock_dir, 448u32) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot create live runtime dir '${sock_dir}'"))
+    }
+    let sock_path = "${sock_dir}/game"
+    let cfg_path = "${sock_dir}/config.json"
+    defer { let _ = try std.sys.Fs.remove(cfg_path) }
+    let log_dir = "${project_root}/.engine"
+    let _ = try std.sys.Fs.make_dir_all(log_dir)
+    let log_path = "${log_dir}/${instance}.log"
+    let engine_bin: Option<str> = match (try std.sys.Process.self_path()) { .Ok(p) => .Some(p), .Err(_) => .None }
+
+    let rec = LiveGameDiskRecord {
+        instance: instance.clone()
+        actor: svc.actor.clone()
+        owner: sess.id.clone()
+        build: build_id.clone()
+        revision: rev.clone()
+        socket: sock_path.clone()
+        channel: channel.clone()
+        controls
+        editable
+        state: "starting"
+        checked: Vec.new<str>()
+        created: svc.jobs.now
+    }
+
+    let cfg_json = engine.build_live_launch_config_json(
+        build_root,
+        build_id,
+        instance,
+        rev,
+        controls,
+        editable,
+        project_root,
+        sess.id,
+        svc.actor,
+        engine_bin,
+        sock_path,
+        channel,
+        width,
+        height,
+        visible,
+        profile_opt,
+        idle_ms,
+    )
+    if editable && controls && svc.live.broker_service is .Some(endpoint) {
+        let cfg = engine.parse_json_obj(cfg_json)?
+        cli_set_member(mut cfg, "service", engine.parse_json_obj(endpoint)?)
+        cfg_json = live_encoded(cfg)
+    }
+    std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_json)) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot write '${cfg_path}'"))
+    }
+
+    // A retry can discover this reservation even during a slow first frame.
+    // It must never launch a second editor, including after launch failure.
+    write_live_game_record(project_root, rec)?
+    let reserved = live_save_result(mut svc, "runtime.open", key, rhash, live_game_info_obj(rec))?
+    let held = direct_db is .Some(_)
+    live_unlock(mut direct_db, mut svc)?
+    let launched = live_launch_browser(rec, snapshot, node_bin, host_script, sock_dir, cfg_path, log_path, move runtime)
+    if held { reacquire_direct_db(pdir, mut direct_db, mut svc)? }
+    if launched is .Ok(_) {
+        rec.state = "running"
+        rec.checked.push(rec.build.clone())
+    } else {
+        rec.state = "failed"
+    }
+    write_live_game_record(project_root, rec)?
+    let detail = std.json.object()
+    detail.push("instance", cli_text(rec.instance))
+    detail.push("state", cli_text(rec.state))
+    detail.push("build", cli_text(rec.build))
+    detail.push("controls", .Bool { value: rec.controls })
+    let _ = svc.store.emit_event("runtime.open", svc.actor, live_encoded(detail.finish()))
+    if save_changes(direct_db, mut svc) is .Some(f) { return .Err(f) }
+    let status = launched?
+    let out = engine.parse_json_obj(reserved)?
+    cli_set_member(mut out, "status", move status)
+    cli_set_member(mut out, "state", cli_text(rec.state))
+    .Ok(live_encoded(out))
+}
+
+priv fn live_launch_browser(
+    rec: LiveGameDiskRecord, snapshot: LiveSnapshot, node_bin: str, host_script: str,
+    sock_dir: str, cfg_path: str, log_path: str,
+    move runtime: Option<engine.BrowserPreviewRuntime>,
+) -> Result<std.json.Value, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, pe.ffi.codecs.CodecsRaw } {
+    // Windows has no /bin/sh. Pass each path as a separate argument,
+    // including the host's private diagnostic log.
+    let windows = std.os.target() is .Windows
+    let cmd = std.sys.command(if windows { node_bin.clone() } else { "/bin/sh" })
+    if move runtime is .Some(browser) { cmd.env = .Some(move browser.child_env) }
+    if !windows {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "exec \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>\"$4\"")
+        std.sys.arg(mut cmd, "_")
+        std.sys.arg(mut cmd, node_bin)
+    }
+    std.sys.arg(mut cmd, host_script)
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, log_path)
+    let sopts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, sopts) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove_tree(sock_dir)
+            return .Err(engine.EngineFault.new("runtime_launch", "Could not spawn live WebGPU host '${node_bin}'"))
+        }
+    }
+
+    let deadline_ns = std.perf.now_ns() + 165_000_000_000u64
+    let checked = live_verify_whole(snapshot, false, .None)
+    let ready_status: Option<std.json.Value> = .None
+    loop {
+        if (std.sys.Fs.exists(rec.socket) catch { _ => false }) {
+            if live_request(rec, "status", "{}", 3000u64) is .Ok(st) {
+                ready_status = .Some(move st)
+                break
+            }
+        }
+        if (child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }) is .Some(_) {
+            child.abort()
+            let raw_log = std.sys.Fs.read_text(log_path) catch { _ => "" }
+            let clean_log = engine.short_digest(engine.redact_channel_token(raw_log, rec.channel), 6000u64)
+            let _ = try std.sys.Fs.remove_tree(sock_dir)
+            return .Err(engine.EngineFault.new("runtime_launch", "WebGPU host ended before becoming ready: ${clean_log}"))
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            child.abort()
+            let _ = try std.sys.Fs.remove_tree(sock_dir)
+            return .Err(engine.EngineFault.new("runtime_timeout", "Development browser did not become ready within 165 seconds"))
+        }
+        std.sys.Clock.sleep(std.time.millis(60i64))
+    }
+
+    if checked is .Err(problem) {
+        let _ = live_request(rec, "close", "{}", 20000u64)
+        child.abort()
+        let _ = try std.sys.Fs.remove_tree(sock_dir)
+        return .Err(engine.EngineFault.new(problem.code, "build ${snapshot.id} is damaged on the drive: ${problem.message}"))
+    }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(de) => {
+            let std.sys.IoDetachError { child: back, error: _ } = move de
+            back.abort()
+            let _ = try std.sys.Fs.remove_tree(sock_dir)
+            return .Err(engine.EngineFault.new("runtime_launch", "failed detaching live WebGPU host"))
+        }
+    }
+
+    match move ready_status {
+        .Some(status) => .Ok(move status)
+        .None => .Err(engine.EngineFault.new("runtime_launch", "No status from development browser"))
+    }
+}

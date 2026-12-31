@@ -1,0 +1,584 @@
+/// Authoring preview worker multi-frame clip audio synthesis and mixing.
+namespace pe_player_desktop
+
+/// Renders a clip's deterministic 48 kHz stereo PCM16 WAV soundtrack (`mix.wav`) + `audioReport`
+/// matching `origin/main:crates/desktop/src/preview_worker/audio_mix.rs` 1:1.
+fn pwe_render_clip_audio(
+    root: str,
+    req: std.json.Value,
+    clip_tick: u32,
+    frames: u32,
+    fps: u32,
+    out_dir: str,
+    worker_dir: str,
+) -> Result<PweClipAudioOut, str> needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let safe_fps = if fps > 0u32 { fps.to_u64() } else { 24u64 }
+    let default_samples = (frames.to_u64() * 48000u64 + (safe_fps / 2u64)) / safe_fps
+    let audio_samples = pwe_j_u64(req, "audioSamples", default_samples)
+    if audio_samples == 0u64 || audio_samples > 48000u64 * 600u64 {
+        return .Err("Invalid audio sample count")
+    }
+    let wav_path = pwe_j_str(req, "audioOut") ?? (if !worker_dir.is_empty() { "${worker_dir}/mix.wav" } else { "${out_dir}/mix.wav" })
+
+    let (read, raw_texts) = pwe_read_project_with_texts(root, pe_script.named_packages(.None))
+    let proj_raw = read.project.clone_project()
+    let proj = move read.project
+    let audio_json = pwe_extract_play_audio_json(raw_texts.game)
+    let audio_val = std.json.Value.parse(audio_json) catch { _ => std.json.Value.Null }
+
+    let preroll_ticks: u32 = if clip_tick <= 1800u32 { clip_tick } else { 300u32 }
+    let base_tick: u32 = clip_tick - preroll_ticks
+    let offset: u64 = preroll_ticks.to_u64() * sound.SAMPLES_PER_TICK
+    let total_samples: u64 = offset + audio_samples
+    let target_end_tick: u32 = clip_tick + ((audio_samples + sound.SAMPLES_PER_TICK - 1u64) / sound.SAMPLES_PER_TICK).to_u32()
+    let rec_ticks_opt: Option<u32> = match pwe_j_get(req, "recording") {
+        .Some(rv) if rv.is_object() => {
+            match pwe_j_get(rv, "ticks") {
+                .Some(tv) => match tv.as_f64() { .Some(f) if f >= 0.0 => .Some(f.to_u32()), _ => .None }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+    let max_tick: u32 = match rec_ticks_opt {
+        .Some(rt) => if rt < target_end_tick { rt } else { target_end_tick }
+        .None => target_end_tick
+    }
+
+    // Start deterministic simulation run at tick 0 with recording/commands and seek to `base_tick`.
+    let seed = match pwe_j_get(req, "recording") {
+        .Some(rv) if rv.is_object() => pwe_j_u32(rv, "seed", proj.game.seed)
+        _ => pwe_j_u32(req, "seed", proj.game.seed)
+    }
+    let run = PweRun.open(proj, seed, req, .None, base_tick, root)?
+    defer { run.close() }
+    if run.state().tick < base_tick {
+        let _ = run.play(base_tick)?
+    }
+
+    // Initialize BOTH `sound.OfflineMixer` (ambient beds/tension, music, presets, WAV cues, non-spatial graphs, named sounds)
+    // AND `sound.GraphBank` + `sound.BankStream` (continuous graphs, `graphMix.spatial` HRTF/pan, moving rooms, wall occlusion)!
+    let dsp_provider = desktop_dsp_library_provider()
+    let om = sound.OfflineMixer.new_with_provider(audio_json, 48000.0f64, dsp_provider)?
+    let bank = match move sound.GraphBank.compile_with_provider(audio_json, dsp_provider) {
+        .Ok(b) => move b
+        .Err(_) => sound.GraphBank.empty()
+    }
+    if !bank.routing.zones.is_empty() {
+        // Match `origin/main` (`WebSoundBank.impulse_pcm` / `bank_zone_impulse`: 96,000 frames, room=0.42, damp=0.45)
+        // bit-for-bit so `film_audio.py::room()` native & browser reverb tails match within < 1%!
+        om.mixer.enter_zone(sound.zone_room(48000.0f64, sound.bank_zone_impulse().view_of()))
+    }
+    let loaded_files = Vec.new<str>()
+    let asset_keys = proj_raw.assets.keys_cloned()
+    for ai in 0u64..asset_keys.len() {
+        let aid = asset_keys[ai]
+        let .Some(asset) = proj_raw.assets.get_view(aid) else { continue }
+        if asset.format != "audio" && asset.format != "wav" && asset.format != "flac" && asset.format != "adpcm" { continue }
+        if pwe_read_blob_bytes(root, asset.digest, asset.source) is .Some(bytes) {
+            let bound = false
+            if om.load_file(aid, bytes.view_of()) is .Ok(_) { bound = true }
+            if bank.bind_sample(aid, bytes.view_of()) is .Ok(_) { bound = true }
+            if bound { loaded_files.push(aid.clone()) }
+        }
+    }
+
+    let stream = sound.BankStream.new(bank)
+    stream.sync_zones(bank)
+    let is_wide = !stream.scene.is_empty()
+    let use_stream = bank.has_streams() || (is_wide && !bank.plans.is_empty())
+    if use_stream {
+        for pi in 0u64..bank.plans.len() {
+            if !bank.plans[pi].continuous {
+                let _ = bank.ensure_clip(bank.plans[pi].id)
+            }
+        }
+    }
+    let occ_cfg = pwe_parse_occlusion_cfg(audio_val)
+    let has_entity_zones = false
+    for zi in 0u64..bank.routing.zones.len() {
+        if bank.routing.zones[zi].entity is .Some(_) { has_entity_zones = true; break }
+    }
+    let prev_zone_pos = Vec.filled<Option<[f32; 3]>>(bank.routing.zones.len(), .None)
+    let prev_om_zone_send: Option<f64> = .None
+    let tracked = Vec.new<PweTrackedAudioVoice>()
+    let next_voice_id = 0u64
+
+    om.start(base_tick, sound.GUARD_SAMPLES)
+
+    // Event mappings from `play.audio.events`
+    let mapped_events = pwe_j_get(audio_val, "events")
+    let mapped_last = pe_codec.SortedMap.new<i64>()
+
+    // Advance event cursor past ticks prior to `base_tick`.
+    let event_cursor = 0u64
+    if base_tick > 0u32 {
+        while event_cursor < run.events().len() && run.events()[event_cursor].tick < base_tick {
+            event_cursor += 1u64
+        }
+    }
+
+    let cam_spec = pwe_j_get(req, "camera")
+    let need_frames = sound.GUARD_SAMPLES + total_samples
+    let window_start = sound.GUARD_SAMPLES + offset
+    let window_end = window_start + audio_samples
+    let output_pcm = Vec.with_capacity<f32>(audio_samples * 2u64)
+    let rendered_frames = 0u64
+    let listener_count = 0u64
+    let stream_event_count = 0u64
+    let stream_cue_count = 0u64
+    let stream_late_count = 0u64
+    let stream_max_drift: Option<u64> = .None
+
+    let drain_chunk = |step_n: u64,
+                       mut om_ref: sound.OfflineMixer,
+                       mut st_ref: sound.BankStream,
+                       b_ref: sound.GraphBank,
+                       use_st: bool,
+                       mut rend: u64,
+                       mut out_pcm: Vec<f32>| -> Result<(), str> {
+        if step_n == 0u64 { return .Ok(()) }
+        let om_buf = om_ref.render_frames(step_n)
+        let st_buf: Vec<f32> = if use_st {
+            st_ref.render(b_ref, step_n, false)?
+        } else {
+            Vec.new<f32>()
+        }
+        let seg_start = rend
+        let seg_end = seg_start + step_n
+        let copy_lo = if seg_start > window_start { seg_start } else { window_start }
+        let copy_hi = if seg_end < window_end { seg_end } else { window_end }
+        if copy_hi > copy_lo {
+            let from_f = copy_lo - seg_start
+            let to_f = copy_hi - seg_start
+            for fi in from_f..to_f {
+                let idx = fi * 2u64
+                let l = om_buf[idx] + (if use_st { st_buf[idx] * PWE_AUDIO_MASTER_VOL } else { 0.0f32 })
+                let r = om_buf[idx + 1u64] + (if use_st { st_buf[idx + 1u64] * PWE_AUDIO_MASTER_VOL } else { 0.0f32 })
+                out_pcm.push(l)
+                out_pcm.push(r)
+            }
+        }
+        rend = seg_end
+        .Ok(())
+    }
+
+    for t in base_tick..=max_tick {
+        note_work(.Replay)
+        if t > base_tick {
+            let _ = run.step()?
+            if run.state().tick != t { break }
+        }
+        let tick_sample = (t - base_tick).to_u64() * sound.SAMPLES_PER_TICK
+        let event_frame = sound.GUARD_SAMPLES + tick_sample
+
+        let shift = run.state().play.effect_frame()
+        let (eye_loc, tgt_loc, roll_radians, cam_cut, up) = pwe_resolve_audio_lens(proj_raw, run, cam_spec.clone())
+        let eye_w: [f64; 3] = [eye_loc[0u64] + shift[0u64], eye_loc[1u64] + shift[1u64], eye_loc[2u64] + shift[2u64]]
+        let tgt_w: [f64; 3] = [tgt_loc[0u64] + shift[0u64], tgt_loc[1u64] + shift[1u64], tgt_loc[2u64] + shift[2u64]]
+        let is_cut = (t == base_tick) || (t == 1u32) || cam_cut
+        let tension = pwe_read_ui_tension(run.state().play.ui_json)
+        let ear = sound.Ear { eye: eye_w, target: tgt_w, up, roll: roll_radians }
+
+        // Build stream event batch for tick `t` (order: rooms -> listener -> starts/moves/stops -> obstructions).
+        let st_ev = sound.SoundJson.with_capacity(512u64)
+        st_ev.byte(91u8)
+        let st_first = true
+
+        if use_stream {
+            // 1. Dynamic entity-tied reverb rooms (`tests/e2e/film_audio.py::room`)
+            if is_wide && has_entity_zones {
+                if !st_first { st_ev.byte(44u8) }
+                st_first = false
+                st_ev.raw("{\"sample\":"); st_ev.u64_val(event_frame)
+                st_ev.raw(",\"cut\":"); st_ev.bool_val(is_cut)
+                st_ev.raw(",\"rooms\":[")
+                let rf = true
+                for zi in 0u64..bank.routing.zones.len() {
+                    let z = bank.routing.zones[zi]
+                    let .Some(ent_id) = z.entity else { continue }
+                    let .Some((pos, rot)) = pwe_find_entity_world_pose(proj_raw, run, ent_id, shift) else {
+                        prev_zone_pos[zi] = .None
+                        continue
+                    }
+                    let vel: [f32; 3] = match prev_zone_pos[zi] {
+                        .Some(prev) if !is_cut => [
+                            (pos[0u64] - prev[0u64]) * 60.0f32,
+                            (pos[1u64] - prev[1u64]) * 60.0f32,
+                            (pos[2u64] - prev[2u64]) * 60.0f32,
+                        ]
+                        _ => [0.0f32, 0.0f32, 0.0f32]
+                    }
+                    prev_zone_pos[zi] = .Some(pos)
+                    if !rf { st_ev.byte(44u8) }
+                    rf = false
+                    st_ev.raw("{\"zone\":"); st_ev.str_val(z.id)
+                    st_ev.raw(",\"at\":"); pwe_push_f32_3(mut st_ev, pos)
+                    st_ev.raw(",\"rotation\":"); pwe_push_f32_4(mut st_ev, rot)
+                    st_ev.raw(",\"velocity\":"); pwe_push_f32_3(mut st_ev, vel)
+                    st_ev.raw(",\"level\":1}")
+                }
+                st_ev.raw("]}")
+            }
+
+            // 2. Listener pose for tick `t`
+            if !st_first { st_ev.byte(44u8) }
+            st_first = false
+            st_ev.raw("{\"sample\":"); st_ev.u64_val(event_frame)
+            st_ev.raw(",\"listener\":{\"eye\":"); pwe_push_f64_3(mut st_ev, eye_w)
+            st_ev.raw(",\"target\":"); pwe_push_f64_3(mut st_ev, tgt_w)
+            if up is .Some(axis) { st_ev.raw(",\"up\":"); pwe_push_f64_3(mut st_ev,axis) }
+            st_ev.raw(",\"roll\":"); st_ev.f64_val(roll_radians)
+            st_ev.raw(",\"cut\":"); st_ev.bool_val(is_cut)
+            st_ev.raw("}}")
+        }
+
+        // 3. Collect new simulation events on tick `t` and route between `BankStream` and `OfflineMixer`.
+        let om_news = Vec.new<sound.SoundNews>()
+        while event_cursor < run.events().len() {
+            let (ev_kind, ev_tick, ev_detail) = {
+                let evs = run.events()
+                let ev: view world.SimEvent = evs[event_cursor]
+                (ev.kind.clone(), ev.tick, ev.detail.clone())
+            }
+            event_cursor += 1u64
+
+            // Check whether this event is an audio packet or mapped event
+            let pkt_opt: Option<std.json.Value> = if ev_kind == "audio" {
+                match try std.json.Value.parse(ev_detail) {
+                    .Ok(v) if v.is_object() => .Some(move v)
+                    _ => .None
+                }
+            } else if mapped_events is .Some(me) && me.is_object() {
+                match pwe_j_get(me, ev_kind) {
+                    .Some(.Str { value: mc }) => {
+                        let ob = std.json.object()
+                        ob.push("cue", std.json.Value.Str { value: mc.clone() })
+                        .Some(ob.finish())
+                    }
+                    .Some(mv) if mv.is_object() => {
+                        let spacing = pwe_j_f32(mv, "minTicks", 0.0f32).to_i64()
+                        let skip_cd = false
+                        if spacing > 0i64 {
+                            if mapped_last.get_cloned(ev_kind) is .Some(prev_t) {
+                                if ev_tick.to_i64() >= prev_t && (ev_tick.to_i64() - prev_t) < spacing {
+                                    skip_cd = true
+                                }
+                            }
+                        }
+                        if skip_cd {
+                            .None
+                        } else {
+                            if spacing > 0i64 { let _ = mapped_last.insert(ev_kind.clone(), ev_tick.to_i64()) }
+                            .Some(move mv)
+                        }
+                    }
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+
+            let .Some(pkt) = pkt_opt else { continue }
+            let is_cursor = !(pwe_j_get(pkt, "cursor") is .None)
+            let cue_opt = pwe_j_str(pkt, "cue")
+            let move_opt = pwe_j_str(pkt, "move")
+            let stop_opt = pwe_j_str(pkt, "stop")
+            let param_opt = pwe_j_str(pkt, "parameter")
+            let at_opt = pwe_j_vec3_opt(pkt, "at")
+            let vel_opt = pwe_j_vec3_opt(pkt, "velocity")
+            let off_s = pwe_j_u64(pkt, "offsetSamples", 0u64)
+            let delta = if off_s < sound.SAMPLES_PER_TICK { off_s } else { 0u64 }
+            let ev_sample = event_frame + delta
+
+            let route_to_stream = false
+            if use_stream && !is_cursor {
+                if !(move_opt is .None) || !(stop_opt is .None) || !(param_opt is .None) {
+                    route_to_stream = true
+                } else if cue_opt is .Some(cname) {
+                    if bank.is_continuous(cname) {
+                        route_to_stream = true
+                    } else if is_wide && !(at_opt is .None) && !(bank.find_binding(cname) is .None) {
+                        route_to_stream = true
+                    }
+                }
+            }
+
+            if !route_to_stream {
+                om_news.push(sound.SoundNews { tick: ev_tick.to_i64(), kind: ev_kind, detail: ev_detail })
+                continue
+            }
+
+            stream_event_count += 1u64
+            if ev_tick < t {
+                stream_late_count += 1u64
+                let dr = (t - ev_tick).to_u64() * sound.SAMPLES_PER_TICK
+                let prev_d = stream_max_drift ?? 0u64
+                stream_max_drift = .Some(if dr > prev_d { dr } else { prev_d })
+            } else if stream_max_drift is .None {
+                stream_max_drift = .Some(0u64)
+            }
+
+            // The world records sound events in the opening frame before
+            // rebasing. Only listener, room and named cursor poses are local.
+            let at_world_opt: Option<[f32; 3]> = match at_opt {
+                .Some(p) => .Some(p.to_array())
+                .None => .None
+            }
+            let vel_arr: [f32; 3] = match vel_opt {
+                .Some(v) => v.to_array()
+                .None => [0.0f32, 0.0f32, 0.0f32]
+            }
+
+            // Track positional voices for occlusion probing and assign unique `voice` name
+            let assigned_voice: Option<str> = .None
+            if move_opt is .Some(mid) {
+                for vi in 0u64..tracked.len() {
+                    if tracked[vi].name == mid && !tracked[vi].replaced {
+                        let dt = (if ev_sample > tracked[vi].epoch { ev_sample - tracked[vi].epoch } else { 0u64 }).to_f32() / 48000.0f32
+                        let cur_p: [f32; 3] = [
+                            tracked[vi].at[0u64] + tracked[vi].velocity[0u64] * dt,
+                            tracked[vi].at[1u64] + tracked[vi].velocity[1u64] * dt,
+                            tracked[vi].at[2u64] + tracked[vi].velocity[2u64] * dt,
+                        ]
+                        tracked[vi].at = at_world_opt ?? cur_p
+                        tracked[vi].velocity = vel_arr
+                        tracked[vi].epoch = ev_sample
+                    }
+                }
+            } else if stop_opt is .Some(sid) {
+                for vi in 0u64..tracked.len() {
+                    if tracked[vi].name == sid && !tracked[vi].replaced {
+                        tracked[vi].stopped = true
+                        let rel_end = ev_sample + 48000u64
+                        if rel_end < tracked[vi].end { tracked[vi].end = rel_end }
+                    }
+                }
+            } else if cue_opt is .Some(cname) {
+                stream_cue_count += 1u64
+                if at_world_opt is .Some(aw) {
+                    let vid = "v${next_voice_id}"
+                    next_voice_id += 1u64
+                    assigned_voice = .Some(vid.clone())
+                    if is_wide && occ_cfg.enabled {
+                        let is_c = bank.is_continuous(cname)
+                        let vname = if is_c { pwe_j_str(pkt, "instance") ?? cname.clone() } else { vid.clone() }
+                        if is_c {
+                            for vi in 0u64..tracked.len() {
+                                if tracked[vi].name == vname {
+                                    tracked[vi].replaced = true
+                                    if !tracked[vi].stopped && ev_sample < tracked[vi].end {
+                                        tracked[vi].end = ev_sample
+                                    }
+                                }
+                            }
+                        }
+                        let vend: u64 = if is_c {
+                            0x7fff_ffff_ffff_ffffu64
+                        } else {
+                            let dur_s = match bank.find_binding(cname) {
+                                .Some(bi) => match bank.find_plan(bank.bindings[bi].graph) {
+                                    .Some(pi) => bank.plans[pi].samples.to_u64() * 2u64 + 800u64
+                                    .None => 48000u64
+                                }
+                                .None => 48000u64
+                            }
+                            ev_sample + dur_s
+                        }
+                        tracked.push(PweTrackedAudioVoice {
+                            name: vname, voice: vid, is_continuous: is_c, replaced: false, stopped: false
+                            start: ev_sample, end: vend, at: aw, velocity: vel_arr, epoch: ev_sample
+                        })
+                    }
+                }
+            }
+
+            // Serialize stream command JSON preserving all sound fields + shifted `at` + assigned `voice`.
+            if !st_first { st_ev.byte(44u8) }
+            st_first = false
+            st_ev.raw("{\"sample\":"); st_ev.u64_val(ev_sample)
+            if cue_opt is .Some(cname) { st_ev.raw(",\"cue\":"); st_ev.str_val(cname) }
+            if move_opt is .Some(mid) { st_ev.raw(",\"move\":"); st_ev.str_val(mid) }
+            if stop_opt is .Some(sid) { st_ev.raw(",\"stop\":"); st_ev.str_val(sid) }
+            if param_opt is .Some(pname) {
+                st_ev.raw(",\"parameter\":"); st_ev.str_val(pname)
+                if pwe_j_get(pkt, "value") is .Some(pv) {
+                    st_ev.raw(",\"value\":"); st_ev.raw(pv.encode())
+                }
+            }
+            if pwe_j_str(pkt, "instance") is .Some(inst) { st_ev.raw(",\"instance\":"); st_ev.str_val(inst) }
+            if assigned_voice is .Some(vid) { st_ev.raw(",\"voice\":"); st_ev.str_val(vid) }
+            if at_world_opt is .Some(aw) { st_ev.raw(",\"at\":"); pwe_push_f32_3(mut st_ev, aw) }
+            if !(vel_opt is .None) { st_ev.raw(",\"velocity\":"); pwe_push_f32_3(mut st_ev, vel_arr) }
+            if pwe_j_get(pkt, "gain") is .Some(gv) { st_ev.raw(",\"gain\":"); st_ev.raw(gv.encode()) }
+            if pwe_j_get(pkt, "pitch") is .Some(pv) { st_ev.raw(",\"pitch\":"); st_ev.raw(pv.encode()) }
+            if pwe_j_get(pkt, "range") is .Some(rv) { st_ev.raw(",\"range\":"); st_ev.raw(rv.encode()) }
+            if pwe_j_get(pkt, "priority") is .Some(prv) { st_ev.raw(",\"priority\":"); st_ev.raw(prv.encode()) }
+            if pwe_j_str(pkt, "bus") is .Some(bv) { st_ev.raw(",\"bus\":"); st_ev.str_val(bv) }
+            if pwe_j_get(pkt, "spatial") is .Some(sv) && sv.is_object() { st_ev.raw(",\"spatial\":"); st_ev.raw(sv.encode()) }
+            st_ev.byte(125u8)
+        }
+
+        // 4. Measure physics collider wall occlusion for all active tracked positional voices (`tests/e2e/film_audio.py::wall`)
+        if use_stream && is_wide && occ_cfg.enabled && !tracked.is_empty() {
+            let next_tick_sample = event_frame + sound.SAMPLES_PER_TICK
+            let eye_local_v = pe_math.Vec3.new(eye_loc[0u64].to_f32(), eye_loc[1u64].to_f32(), eye_loc[2u64].to_f32())
+            for vi in 0u64..tracked.len() {
+                let tv = tracked[vi]
+                let smp = if event_frame > tv.start { event_frame } else { tv.start }
+                if tv.start >= next_tick_sample || tv.end <= smp { continue }
+                let dt = (if smp > tv.epoch { smp - tv.epoch } else { 0u64 }).to_f32() / 48000.0f32
+                let src_w = pe_math.Vec3.new(
+                    tv.at[0u64] + tv.velocity[0u64] * dt,
+                    tv.at[1u64] + tv.velocity[1u64] * dt,
+                    tv.at[2u64] + tv.velocity[2u64] * dt,
+                )
+                let src_local = pe_math.Vec3.new(
+                    (src_w.x.to_f64() - shift[0u64]).to_f32(),
+                    (src_w.y.to_f64() - shift[1u64]).to_f32(),
+                    (src_w.z.to_f64() - shift[2u64]).to_f32(),
+                )
+                let obs = pwe_measure_ray_path(occ_cfg, run.state().play.physics, run.state().play.terrain, eye_local_v, src_local)
+                if !st_first { st_ev.byte(44u8) }
+                st_first = false
+                st_ev.raw("{\"sample\":"); st_ev.u64_val(smp)
+                st_ev.raw(",\"voice\":"); st_ev.str_val(tv.voice)
+                st_ev.raw(",\"obstruction\":[")
+                st_ev.f32_val(obs.transmission); st_ev.byte(44u8)
+                st_ev.f32_val(obs.lowpass); st_ev.raw(",1,20000]}")
+            }
+            // Prune finished tracked voices
+            let kept = Vec.with_capacity<PweTrackedAudioVoice>(tracked.len())
+            for vi in 0u64..tracked.len() {
+                if tracked[vi].end > event_frame {
+                    let tv = tracked[vi]
+                    kept.push(PweTrackedAudioVoice {
+                        name: tv.name.clone(), voice: tv.voice.clone(), is_continuous: tv.is_continuous
+                        replaced: tv.replaced, stopped: tv.stopped, start: tv.start, end: tv.end
+                        at: tv.at, velocity: tv.velocity, epoch: tv.epoch
+                    })
+                }
+            }
+            tracked = move kept
+        }
+
+        st_ev.byte(93u8)
+        if use_stream {
+            stream.schedule_json(mut bank, st_ev.into_str())?
+        }
+
+        let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0f64; 6], tension }
+        let named = listener_cursors(run.state().play)
+        om.tick(t, event_frame, scene, om_news.view_of(), move named, is_cut)
+        // Exact `origin/main` offline zone reverb send (`Graphs::listener_offline`):
+        // evaluates BOTH static and entity-tied zones at `eye_w` and ramps `.Zone` linearly to `event_frame`.
+        if !bank.routing.zones.is_empty() {
+            let best_send = 0.0f64
+            let eye_f32: [f32; 3] = [eye_w[0u64].to_f32(), eye_w[1u64].to_f32(), eye_w[2u64].to_f32()]
+            for zi in 0u64..bank.routing.zones.len() {
+                let z = bank.routing.zones[zi]
+                let z_amt: f32 = match z.entity {
+                    .Some(ent_id) => match pwe_find_entity_world_pose(proj_raw, run, ent_id, shift) {
+                        .Some((pos, rot)) => {
+                            let dx = eye_f32[0u64] - pos[0u64]
+                            let dy = eye_f32[1u64] - pos[1u64]
+                            let dz = eye_f32[2u64] - pos[2u64]
+                            let qx = -rot[0u64]
+                            let qy = -rot[1u64]
+                            let qz = -rot[2u64]
+                            let qw = rot[3u64]
+                            let tx = 2.0f32 * (qy * dz - qz * dy)
+                            let ty = 2.0f32 * (qz * dx - qx * dz)
+                            let tz = 2.0f32 * (qx * dy - qy * dx)
+                            let lx = dx + qw * tx + (qy * tz - qz * ty)
+                            let ly = dy + qw * ty + (qz * tx - qx * tz)
+                            let lz = dz + qw * tz + (qx * ty - qy * tx)
+                            z.amount([lx, ly, lz])
+                        }
+                        .None => 0.0f32
+                    }
+                    .None => z.amount(eye_f32)
+                }
+                if z_amt.to_f64() > best_send { best_send = z_amt.to_f64() }
+            }
+            om.mixer.turn(.Zone, om.mixer.frame, sound.Turn.Cancel)
+            if is_cut {
+                om.mixer.turn(.Zone, event_frame, sound.Turn.Set { level: best_send.to_f32() })
+            } else if prev_om_zone_send != .Some(best_send) {
+                om.mixer.turn(.Zone, om.mixer.frame, sound.Turn.Line { level: best_send.to_f32(), end: event_frame })
+            }
+            prev_om_zone_send = .Some(best_send)
+        }
+        listener_count += 1u64
+
+        let rem = if need_frames > rendered_frames { need_frames - rendered_frames } else { 0u64 }
+        let step_n = if sound.SAMPLES_PER_TICK < rem { sound.SAMPLES_PER_TICK } else { rem }
+        drain_chunk(step_n, mut om, mut stream, bank, use_stream, mut rendered_frames, mut output_pcm)?
+    }
+
+    while rendered_frames < need_frames {
+        let rem = need_frames - rendered_frames
+        let chunk = if rem < sound.BANK_STREAM_MAX_BLOCK { rem } else { sound.BANK_STREAM_MAX_BLOCK }
+        drain_chunk(chunk, mut om, mut stream, bank, use_stream, mut rendered_frames, mut output_pcm)?
+    }
+
+    if output_pcm.len() != audio_samples * 2u64 {
+        return .Err("Incomplete audio mix: ${output_pcm.len() * 2u64} vs ${audio_samples * 4u64}")
+    }
+    let enc = sound.encode_wav_pcm16(output_pcm.view_of())?
+    if (try std.sys.Fs.write(wav_path, enc.wav)).is_err() {
+        return .Err("failed writing '${wav_path}'")
+    }
+
+    let om_rep = om.report(.None)
+    let total_events = om_rep.events + stream_event_count
+    let total_cues = om_rep.cues + stream_cue_count
+    let total_dropped = om_rep.dropped + stream.dropped
+    let total_stolen = om.conductor.counts.stolen + stream.stolen
+    let total_late = om_rep.late + stream_late_count
+    let max_drift: Option<u64> = match (om_rep.max_drift_samples, stream_max_drift) {
+        (.Some(a), .Some(b)) => .Some(if a > b { a } else { b })
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+
+    let rj = sound.SoundJson.with_capacity(1024u64)
+    rj.raw("{\"rate\":"); rj.u32_val(PWE_AUDIO_RATE)
+    rj.raw(",\"samples\":"); rj.u64_val(audio_samples)
+    rj.raw(",\"offset\":"); rj.u64_val(offset)
+    rj.raw(",\"channels\":2,\"layout\":\"L R\",\"bits\":16,\"peak\":"); rj.f64_val(enc.peak)
+    rj.raw(",\"clipped\":"); rj.u64_val(enc.clipped)
+    rj.raw(",\"rms\":"); rj.f64_val(enc.rms)
+    rj.raw(",\"events\":"); rj.u64_val(total_events)
+    rj.raw(",\"cues\":"); rj.u64_val(total_cues)
+    rj.raw(",\"beats\":0,\"voices\":"); rj.u64_val(total_cues)
+    rj.raw(",\"dropped\":"); rj.u64_val(total_dropped)
+    rj.raw(",\"duplicates\":"); rj.u64_val(om.conductor.counts.duplicates)
+    rj.raw(",\"stolen\":"); rj.u64_val(total_stolen)
+    rj.raw(",\"late\":"); rj.u64_val(total_late)
+    rj.raw(",\"maxDriftSamples\":")
+    match max_drift { .Some(d) => rj.u64_val(d), .None => rj.raw("null") }
+    rj.raw(",\"continuous\":")
+    if use_stream {
+        rj.raw("{\"ready\":true,\"state\":")
+        rj.raw(stream.report_json(bank))
+        rj.raw(",\"deviceRate\":48000,\"late\":0,\"listenerLeadSamples\":0,\"cursor\":")
+        rj.u64_val(stream.cursor)
+        rj.byte(125u8)
+    } else {
+        rj.raw("null")
+    }
+    rj.raw(",\"eventCount\":"); rj.u64_val(total_events)
+    rj.raw(",\"listenerCount\":"); rj.u64_val(listener_count)
+    rj.raw(",\"prerollTicks\":"); rj.u64_val(preroll_ticks.to_u64())
+    rj.raw(",\"files\":[")
+    for fi in 0u64..loaded_files.len() {
+        if fi > 0u64 { rj.byte(44u8) }
+        rj.str_val(loaded_files[fi])
+    }
+    rj.raw("],\"stem\":\"mix\"}")
+
+    .Ok(PweClipAudioOut { wav_path, report_json: rj.into_str() })
+}
+

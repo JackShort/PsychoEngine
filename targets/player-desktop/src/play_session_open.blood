@@ -1,0 +1,412 @@
+/// Desktop `PlaySession` definition, project opening, compiled guest attach, and dev reload.
+namespace pe_player_desktop
+
+/// Complete live runtime session for playing a project from disk with:
+/// - Live `world.Run` backed by `world.VenomScriptModule` and ALL 14 runtime `pe_stock.DesktopPluginSet` plugins
+/// - Real compiled native `pe_script.GameLibrary` execution for typed `pe.Frame` games
+/// - Persistent `Saves` + sidecar `.state` + `CrashJournal` + `ProgressKeeper`
+/// - `PlayerSettings` + `PlayerUi` (HUD, Pause Menu, Settings, TextEntry, Clipboard, Accessibility)
+/// - `GpuRecovery` (3-losses-within-60-seconds circuit breaker).
+pub struct PlaySession {
+    view_state: DesktopViewValue = DesktopViewValue {}
+    legacy_hud: DesktopViewValue = DesktopViewValue {}
+    ticks: DesktopTicks = DesktopTicks {}
+    description: str = ""
+    changed_preferences: bool = false
+    caption: std.json.Value = .Null
+    caption_until_ms:f64 = 0.0f64
+    look: DesktopLook = DesktopLook {}
+    other_saves: Vec<pe_stage.OtherSave> = Vec.new<pe_stage.OtherSave>()
+    cameras: std.json.Value = .Null
+    default_camera: std.json.Value = .Null
+    selected_camera: std.json.Value = .Null
+    menu_camera: Option<world.PresentationLens> = .None
+    view_camera: Option<world.PresentationLens> = .None
+    follows_default: bool = true
+    camera_cut: bool = true
+    /// A new run may reuse the stage at the same level and tick.
+    stage_replaced: bool = false
+    /// The requested destination while the current menu is still live.
+    loading_level: str = ""
+    // Empty unless the desktop window retained an inactive discrete stage.
+    keep_opening: bool = false
+    parked_key: str = ""
+    parked_opening: Vec<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = []
+    /// Most recently presented listener. Simulation and saves retain the authored camera.
+    arm_listener: Option<world.Lens> = .None
+    pub root: str
+    pub name: str
+    pub game_id: str
+    pub build: str
+    pub icon: str
+    pub data_dir: str
+    pub run: Option<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>>
+    /// 0 elements when running `world.VenomScriptModule`, 1 element when executing compiled `pe_script.GameLibrary`.
+    pub compiled: Vec<DesktopCompiledBridge>
+    old_guests: Vec<DesktopCompiledBridge> = Vec.new<DesktopCompiledBridge>()
+    opening: Vec<DesktopOpening> = Vec.new<DesktopOpening>()
+    waiting: Vec<PlatformOp> = Vec.new<PlatformOp>()
+    replay_until: u32 = 0u32
+    import_replay: bool = false
+    drop_parts: Vec<u8> = Vec.new<u8>()
+    pub stops: Vec<str>
+    /// The saves of this edition, and what writes them and the crash journal while the game goes on
+    pub saving: Saving<pe_stock.DesktopPluginSet>
+    /// Unsaved slots belonging to a different live script edition.
+    pub live_saves: Vec<Saves>
+    pub progress: ProgressKeeper
+    pub journal: CrashJournal
+    pub settings: PlayerSettings
+    pub ui: PlayerUi
+    pub gpu_recovery: GpuRecovery
+    pub log: LogReader
+    pub phase: sound.SoundPhase
+    pub mode: str
+    pub paused: bool
+    pub carry: i64
+    pub fault: str
+    pub told: str
+    pub next_input_id: u64
+    pub resumed_from: Option<u64>
+    pub played_any: bool
+    pub returned_on_load: bool
+    pub recovered_from_journal: bool
+    pub pending_recovery: Option<Recovery>
+    pub slot_available: bool
+    pub last_saved_tick: Option<u64>
+    pub persistence: std.json.Value
+    pub device_trace: Vec<std.json.Value>
+    pub errors: Vec<str>
+    pub level_id: str
+    pub ops: Vec<PlatformOp>
+    launch_seed: LaunchSeed = LaunchSeed {}
+    speed: f64 = 1.0f64
+    /// Opt-in `--live-stdin` & `--script` build/param swap state, rollback/redo history (up to 16), and reload flag (ER-112).
+    pub live_current: LiveBuildSnapshot
+    pub live_history: Vec<LiveBuildSnapshot>
+    pub live_redo: Vec<LiveBuildSnapshot>
+    pub live_param_history: Vec<LiveParamSnapshot>
+    pub live_param_redo: Vec<LiveParamSnapshot>
+    pub live_preview_under: pe_codec.SortedMap<world.ParamValue>
+    pub live_transfer: pe_render.VirtualTransferStats
+    pub last_live_swap: std.json.Value
+    pub live_errors: u64
+    pub scene_reload_needed: bool
+    pub live_format: Option<art.BlockFormat>
+    pub live_scene: Option<LiveSealedScene>
+    /// Opt-in development multi-package manifest (`PE_DEV_GAME` / `--dev-game`) and last-seen digests.
+    pub dev_game: Option<str> = .None
+    pub dev_game_digest: str = ""
+    pub dev_menu_digest: str = ""
+    dev_failed_digest: str = ""
+    dev_last_poll_ns: u64 = 0u64
+    /// Audio asset load diagnostics.
+    pub audio_errors: Vec<str>
+    // #if pe-network
+    /// Opt-in desktop multiplayer client rollback predictor + 48 kHz Opus Spatial VOIP state.
+    pub multiplayer: Option<DesktopMultiplayerClient> = .None
+    /// Optional live SDL3 48 kHz mono microphone capture handle for multiplayer VOIP (`.None` when off/headless).
+    pub voip_mic: Option<pe.ffi.sdl3.AudioMic> = .None
+    /// True when live SDL3 microphone capture is enabled for this multiplayer session.
+    pub voip_mic_enabled: bool = false
+    /// Tracks whether lazy `AudioMic.open_48k()` was already attempted for this session.
+    voip_mic_tried: bool = false
+    // #endif pe-network
+}
+
+/// Opens a project session with disk saves, progress store, crash journal recovery, and settings.
+pub fn PlaySession.open(
+    root: str,
+    read: world.Reading,
+    data_dir: str,
+    build: str,
+    now_ns: u64,
+    home: Option<str> = .None,
+    dev_game: Option<str> = .None,
+) -> PlaySession needs { std.sys.Fs } {
+    let name = read.project.game.name.clone()
+    let game_id = if read.project.game.id.is_empty() { "game" } else { read.project.game.id.clone() }
+    let icon = detect_content_icon(root)
+    let initial_level = match read.project.game.play {
+        .Some(pl) => match pl.levels {
+            .Some(plan) if !plan.initial.is_empty() => plan.initial.clone()
+            _ => read.project.game.scene.clone()
+        }
+        .None => read.project.game.scene.clone()
+    }
+    let ui = PlayerUi.new(read.project)
+    let folder = SaveFolder.new(data_dir)
+    let settings = PlayerSettings.load(folder, game_id, interface.j_get(desktop_presentation(root, read.project), "display"))
+
+    let project_for_snap = read.project.clone_project()
+    let root_is_sealed = std.sys.Fs.exists("${root}/manifest.json") catch { _ => false }
+    let dev_link: Option<pe_script.DevLink> = match desktop_discover_dev_link(root, project_for_snap, dev_game, root_is_sealed) {
+        .Ok(found) => move found
+        .Err(_) => .None
+    }
+    let dev_game_digest = match dev_link { .Some(l) => l.game_digest.clone(), .None => "" }
+    let dev_menu_digest = match dev_link {
+        .Some(l) if !l.menu_digest.is_empty() => l.menu_digest.clone()
+        _ => match desktop_discover_dev_menu_link(root, project_for_snap, dev_game, root_is_sealed) {
+            .Ok(.Some(ml)) => ml.menu_digest.clone()
+            _ => ""
+        }
+    }
+    let stops = Vec.new<str>()
+    let script_src = session_load_script_source(root, build, read.project)
+    let raw_play_issues = pe_project.playable_issues(read)
+    let play_issues = Vec.new<world.Issue>()
+    let rules_issue_path = "scripts/${project_for_snap.game.rules}"
+    for i in 0u64..raw_play_issues.len() {
+        let iss = raw_play_issues[i]
+        // A bare `// @linked` stub or `pub fn enter_recorded` entry is valid when discovered via `DevLink`.
+        if dev_link is .Some(_) && iss.path == rules_issue_path && iss.message.contains("pub fn step") {
+            continue
+        }
+        play_issues.push(world.Issue { path: iss.path.clone(), message: iss.message.clone() })
+    }
+    let run_opt: Option<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = if !play_issues.is_empty() {
+        stops = issue_lines(play_issues)
+        .None
+    } else {
+        let module = world.VenomScriptModule.for_script(script_src, project_for_snap.game.rules)
+        match move world.Run.start_with(read.project, script_src, move module, pe_stock.DesktopPluginSet.new(), project_for_snap.game.seed) {
+            .Ok(r) => {
+                match desktop_navigation(root, project_for_snap) {
+                    .Ok(bytes) => { if !bytes.is_empty() { let _ = r.install_navigation(bytes.view_of()) } }
+                    .Err(why) => { stops.push(why.clone()) }
+                }
+                if pe_script.project_needs_frame(project_for_snap) || (dev_link is .Some(_)) {
+                    r.simulation = pe_script.program_simulation(project_for_snap, dev_link)
+                }
+                if stops.is_empty() { .Some(move r) } else { .None }
+            }
+            .Err(issues) => {
+                for ii in 0u64..issues.len() { stops.push("${issues[ii].path}: ${issues[ii].message}") }
+                .None
+            }
+        }
+    }
+    let sim = match run_opt { .Some(r) => r.simulation.clone(), .None => "unplayable" }
+    let live_current = snapshot_for_opened_root(root, build, project_for_snap, sim, home, dev_game)
+    let active_build = live_current.build.clone()
+    let saves = Saves.new(game_id, active_build, sim, SaveFolder.new(data_dir))
+    let journal = CrashJournal.new(saves.journal_path(), active_build, now_ns)
+    // Promote any journal left by a previous crash into the `recovery` save before starting play!
+    let recovered_from_journal = journal.take(mut saves)
+    if recovered_from_journal {
+        ui.notice = "Recovered unsaved progress from previous session"
+    }
+    let pending_recovery = saves.recovery()
+    let other_saves = saves.others()
+    let (slot_available, last_saved_tick, persistence): (bool, Option<u64>, std.json.Value) = match saves.open("local") {
+        .Some(saved) => (
+            true,
+            Option<u64>.Some(saved.played.tick),
+            persistence_json_kept("local", saved.played.tick, saved.place, saved.recovered),
+        )
+        .None => (false, Option<u64>.None, persistence_json_none())
+    }
+
+    let saving = Saving.new<pe_stock.DesktopPluginSet>(move saves)
+    let progress = ProgressKeeper.new(active_build)
+    let now_ms = now_ns / 1_000_000u64
+    if run_opt.take() is .Some(r) {
+        let _ = progress.attach_run(saving, mut r, false, false, now_ms)
+        run_opt = .Some(move r)
+    }
+
+    let opened=PlaySession {
+        description:project_for_snap.game.description.clone()
+        other_saves: move other_saves
+        root: root.clone()
+        name: move name
+        game_id: move game_id
+        build: active_build
+        icon: move icon
+        data_dir: data_dir.clone()
+        run: move run_opt
+        compiled: Vec.new<DesktopCompiledBridge>()
+        stops: move stops
+        saving: move saving
+        live_saves: Vec.new<Saves>()
+        progress: move progress
+        journal: move journal
+        settings: move settings
+        ui: move ui
+        gpu_recovery: GpuRecovery.new()
+        log: LogReader { told: 0u64 }
+        phase: .Menu
+        mode: "playing"
+        paused: false
+        carry: 0i64
+        fault: ""
+        told: ""
+        next_input_id: 1u64
+        resumed_from: .None
+        played_any: false
+        returned_on_load: false
+        recovered_from_journal
+        pending_recovery: move pending_recovery
+        slot_available
+        last_saved_tick
+        persistence: move persistence
+        device_trace: Vec.new<std.json.Value>()
+        errors: Vec.new<str>()
+        level_id: move initial_level
+        ops: Vec.new<PlatformOp>()
+        live_current: move live_current
+        live_history: Vec.new<LiveBuildSnapshot>()
+        live_redo: Vec.new<LiveBuildSnapshot>()
+        live_param_history: Vec.new<LiveParamSnapshot>()
+        live_param_redo: Vec.new<LiveParamSnapshot>()
+        live_preview_under: pe_codec.SortedMap.new<world.ParamValue>()
+        live_transfer: pe_render.VirtualTransferStats { limit:desktop_transfer_limit(project_for_snap) }
+        last_live_swap: std.json.Value.Null
+        live_errors: 0u64
+        scene_reload_needed: false
+        live_format: .None
+        live_scene: .None
+        dev_game: dev_game.clone()
+        dev_game_digest: move dev_game_digest
+        dev_menu_digest: move dev_menu_digest
+        audio_errors: Vec.new<str>()
+    }
+    opened.refresh_cameras(project_for_snap,desktop_presentation(root,project_for_snap))
+    move opened
+}
+
+/// Compiles and attaches a live native `pe_script.GameLibrary` onto `s` when the project uses typed
+/// `pe.Frame` scripts, `enter_recorded`, or discovered packages (returning `.Ok(true)` if attached, `.Ok(false)` for legacy scripts).
+pub fn PlaySession.attach_compiled_game(mut s: PlaySession) -> Result<bool, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let dev_path = pe_script.named_packages(s.dev_game)
+    let sealed = s.live_current.sealed
+    let .Some(run) = s.run.take() else { return .Ok(false) }
+    let opened: Result<Vec<DesktopCompiledBridge>,str> = match run.template() {
+        .Some(proj) => open_desktop_guest(mut run,proj,dev_path,s.root,sealed)
+        .None => .Ok(Vec.new<DesktopCompiledBridge>())
+    }
+    let dev_link: Result<Option<pe_script.DevLink>,str> = match run.template() {
+        .Some(proj) => desktop_uses_dev_game(s.root,proj,dev_path,sealed)
+        .None => .Ok(.None)
+    }
+    s.run = .Some(move run)
+    let guests = opened?
+    if guests.is_empty() { return .Ok(false) }
+    close_desktop_guests(mut s.compiled)
+    s.compiled = move guests
+    if dev_link? is .Some(link) {
+        s.dev_game_digest = link.game_digest.clone()
+        if !link.menu_digest.is_empty() {
+            s.dev_menu_digest = link.menu_digest.clone()
+        }
+        s.dev_failed_digest = ""
+        let sim = s.compiled[0u64].simulation.clone()
+        adopt_live_edition(mut s, sim)
+    }
+    .Ok(true)
+}
+
+/// Installs an opening `interface.pui`, compiling and binding any discovered dynamic `venom:<pkg>`
+/// menu `cdylib` automatically when declared and not statically linked.
+pub fn PlaySession.attach_dev_ui(mut s: PlaySession, pui_bytes: [u8]) -> Result<(), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let sealed = s.live_current.sealed
+    let menu_libs = match s.run {
+        .Some(r) => match r.template() {
+            .Some(proj) => {
+                let libs = desktop_load_dev_menu(s.root, proj, pui_bytes, s.dev_game, sealed)?
+                if !libs.is_empty() && s.dev_menu_digest.is_empty() {
+                    if desktop_discover_dev_menu_link(s.root, proj, pe_script.named_packages(s.dev_game), sealed) is .Ok(.Some(ml)) {
+                        s.dev_menu_digest = ml.menu_digest.clone()
+                    }
+                }
+                move libs
+            }
+            .None => Vec.new<pe_script.MenuLibrary>()
+        }
+        .None => Vec.new<pe_script.MenuLibrary>()
+    }
+    s.ui.install_pui_with_menu(pui_bytes, true, move menu_libs)
+}
+
+/// Lightweight check whether any discovered `.venom`, `.blood`, `package.blood`, or `link.json`
+/// source in the project changed (including newly added or removed script files) since last load/reload.
+pub fn PlaySession.dev_reload_pending(s: PlaySession) -> bool needs { std.sys.Env, std.sys.Fs, pe_script.GameDlRaw } {
+    if pe_script.linked_native_game() is .Ok(.Some(_)) { return false }
+    if !s.compiled.is_empty() && s.compiled[0u64].module.run.program.is_built_in() { return false }
+    let explicit = pe_script.named_packages(s.dev_game)
+    let allow_local = !s.live_current.sealed
+    if !allow_local && (explicit is .None) { return false }
+    match pe_script.dev_project_digests(s.root, explicit, allow_local) {
+        .Ok(.Some((g_dig, m_dig))) => {
+            if g_dig == s.dev_game_digest && m_dig == s.dev_menu_digest { return false }
+            let combined = "${g_dig}:${m_dig}"
+            combined != s.dev_failed_digest
+        }
+        .Ok(.None) => false
+        .Err(why) => s.dev_failed_digest != "err:${why}"
+    }
+}
+
+/// Polls all discovered `.venom`, `.blood`, `package.blood`, and `link.json` sources and triggers
+/// selective atomic hot-reload of gameplay (in-place JSON state preservation or deterministic
+/// input-tape replay) and/or compiled `venom:<pkg>` menu without rebuilding the player.
+pub fn PlaySession.poll_dev_reload(mut s: PlaySession) -> Result<bool, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    if pe_script.linked_native_game()? is .Some(_) { return .Ok(false) }
+    if !s.compiled.is_empty() && s.compiled[0u64].module.run.program.is_built_in() { return .Ok(false) }
+    let explicit = pe_script.named_packages(s.dev_game)
+    let allow_local = !s.live_current.sealed
+    if !allow_local && (explicit is .None) { return .Ok(false) }
+    let (g_dig, m_dig) = match pe_script.dev_project_digests(s.root, explicit, allow_local) {
+        .Ok(.Some(pair)) => move pair
+        .Ok(.None) => return .Ok(false)
+        .Err(why) => {
+            let err_sig = "err:${why}"
+            if err_sig == s.dev_failed_digest { return .Ok(false) }
+            s.dev_failed_digest = move err_sig
+            return .Err(why)
+        }
+    }
+    if g_dig == s.dev_game_digest && m_dig == s.dev_menu_digest {
+        return .Ok(false)
+    }
+    let combined = "${g_dig}:${m_dig}"
+    if combined == s.dev_failed_digest {
+        return .Ok(false)
+    }
+    match s.apply_script_swap(s.root.clone(), .None) {
+        .Ok(_) => {
+            s.dev_game_digest = move g_dig
+            s.dev_menu_digest = move m_dig
+            s.dev_failed_digest = ""
+            .Ok(true)
+        }
+        .Err(why) => {
+            s.dev_failed_digest = move combined
+            .Err(why)
+        }
+    }
+}
+
+/// Opens a `PlaySession` and compiles/loads its native `pe_script.GameLibrary` for typed `pe.Frame`
+/// or `PE_DEV_GAME` projects.
+pub fn PlaySession.open_compiled(
+    root: str,
+    read: world.Reading,
+    data_dir: str,
+    build: str,
+    now_ns: u64,
+    dev_game: Option<str> = .None,
+) -> PlaySession
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let effective_dev = pe_script.named_packages(dev_game)
+    let s = PlaySession.open(root, read, data_dir, build, now_ns, std.sys.Env.var("ENGINE_HOME"), effective_dev)
+    if s.attach_compiled_game() is .Err(why) {
+        s.stops.push("compiled script: ${why}")
+    }
+    s
+}
+

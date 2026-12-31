@@ -1,0 +1,446 @@
+/// Movie Render Graph (MRG) frame post-processing, checkpoint reporting, and render
+/// manifest/response builders extracted from `execute_render_in_ctx`.
+namespace pe_cinema
+
+struct MrgExecState {
+    exr_entries: pe_codec.SortedMap<std.json.Value>
+    halton_digests: pe_codec.SortedMap<str>
+    burn_in_texts: pe_codec.SortedMap<str>
+    aovs_extracted: u64
+    burn_ins_stamped: u64
+    halton_subframes_acc: u64
+    ckpt_hasher: pe_codec.Blake3Hasher
+}
+
+fn MrgExecState.new(plan_id: str) -> MrgExecState {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("mrg-exec-v2:${plan_id}:")
+    MrgExecState {
+        exr_entries: pe_codec.SortedMap.new<std.json.Value>()
+        halton_digests: pe_codec.SortedMap.new<str>()
+        burn_in_texts: pe_codec.SortedMap.new<str>()
+        aovs_extracted: 0u64
+        burn_ins_stamped: 0u64
+        halton_subframes_acc: 0u64
+        ckpt_hasher: move h
+    }
+}
+
+struct MrgExecConfig {
+    seed: u32
+    burn_tmpl: Option<str>
+    cg_on: bool
+    cg_exp: f64
+    cg_con: f64
+    cg_sat: f64
+    has_aov: bool
+}
+
+fn process_frame_mrg_outputs(
+    mut ctx: pe_plugin.AuthorCtx,
+    mrg: MovieRenderGraph,
+    mrg_sched: MrgSchedule,
+    mrg_cfg: MrgExecConfig,
+    plan: PlanRecord,
+    mut d: Director,
+    cfg: PlanSettings,
+    frame: u32,
+    fk: str,
+    f6: str,
+    need_contact_rgb: bool,
+    sample: std.json.Value,
+    fresp: std.json.Value,
+    fetched: pe_codec.SortedMap<Vec<u8>>,
+    mut decoded_planes: pe_codec.SortedMap<Vec<[f32; 4]>>,
+    move beauty_rgb_opt: Option<Vec<u8>>,
+    beauty_png_digest_str: str,
+    mut f_files: JObj,
+    mut manifest_files: JObj,
+    mut frame_rgbs: pe_codec.SortedMap<Vec<u8>>,
+    mut mrg_state: MrgExecState,
+) fails { pe_plugin.PluginError } {
+    let first_shot = if !plan.sequence.shots.is_empty() { plan.sequence.shots[0u64].id.clone() } else { "shot1" }
+    let bshot = match plan.sequence.dominant_view(frame) {
+        .Some(dv) => plan.sequence.shots[dv.shot_index].id.clone()
+        .None => first_shot.clone()
+    }
+    let bfocal: f64 = match plan.sequence.dominant_view(frame) {
+        .Some(dv) => match (try d.camera(plan.sequence.shots[dv.shot_index], frame.to_f64())) {
+            .Ok(bc) => bc.focal
+            .Err(_) => 35.0
+        }
+        .None => 35.0
+    }
+    let burn_str = match mrg_cfg.burn_tmpl {
+        .Some(bt) => mrg_format_burn_in(bt, bshot, frame, plan.sequence.fps, cfg.width, cfg.height, bfocal)
+        .None => ""
+    }
+    if !burn_str.is_empty() {
+        let _ = mrg_state.burn_in_texts.insert(fk.clone(), burn_str.clone())
+    }
+    let sub_samples = mrg_generate_frame_subframes(
+        frame, mrg_sched.temporal_samples, mrg_sched.spatial_samples,
+        mrg_sched.shutter_angle_deg, mrg_sched.shutter_mode, mrg_sched.shutter_profile, mrg_cfg.seed,
+    )
+    let halton_dig = mrg_halton_samples_digest(sub_samples.view_of())
+    mrg_state.halton_subframes_acc += sub_samples.len()
+    let _ = mrg_state.halton_digests.insert(fk.clone(), halton_dig.clone())
+
+    if jget(fresp, "subframes") is .Some(.List { items: sfs }) && sfs.len() > 0u64 {
+        let sub_bufs = Vec.with_capacity<Vec<[f32; 4]>>(sfs.len())
+        for sfi in 0u64..sfs.len() {
+            let sdig = jread_str(sfs[sfi], "digest", "", "gpu.subframe") catch { _ => "" }
+            if fetched.get_view(sdig) is .Some(raw) {
+                if (try decode_rgba32f_le(raw.view_of(), cfg.width, cfg.height)) is .Ok(lin) {
+                    sub_bufs.push(move lin)
+                }
+            }
+        }
+        if !sub_bufs.is_empty() {
+            let (acc_lin, _, acc_dig) = mrg_accumulate_subframes(
+                cfg.width, cfg.height, sub_bufs.view_of(), sub_samples.view_of(),
+            ) catch { e => fail to_plugin_err(e) }
+            halton_dig = acc_dig.clone()
+            let _ = mrg_state.halton_digests.insert(fk.clone(), acc_dig)
+            let _ = decoded_planes.insert("beauty", move acc_lin)
+        }
+    }
+
+    let worker_graded = jread_bool(fresp, "colorGradeApplied", false, "gpu") catch { _ => false }
+    if mrg_cfg.cg_on && !worker_graded {
+        if decoded_planes.remove("beauty") is .Some(b_lin) {
+            mrg_apply_color_grade_linear(mut b_lin, mrg_cfg.cg_exp, mrg_cfg.cg_con, mrg_cfg.cg_sat)
+            let _ = decoded_planes.insert("beauty", move b_lin)
+        }
+    }
+
+    let worker_stamped = jread_bool(fresp, "burnInStamped", false, "gpu") catch { _ => false }
+    if !burn_str.is_empty() {
+        if worker_stamped {
+            mrg_state.burn_ins_stamped += 1u64
+        } else if cfg.has("png") {
+            let rgb_to_stamp: Option<Vec<u8>> = match move beauty_rgb_opt {
+                .Some(v) => .Some(move v)
+                .None => if !beauty_png_digest_str.is_empty() {
+                    match fetched.get_view(beauty_png_digest_str) {
+                        .Some(pb) => match (try decode_png_rgb8(pb.view_of())) {
+                            .Ok((_, _, dec_rgb)) => .Some(move dec_rgb)
+                            .Err(_) => .None
+                        }
+                        .None => .None
+                    }
+                } else { .None }
+            }
+            if rgb_to_stamp is .Some(stamped_rgb) {
+                mrg_stamp_burn_in_rgb8(mut stamped_rgb, cfg.width, cfg.height, burn_str)
+                let stamped_png = encode_rgb8_png(cfg.width, cfg.height, stamped_rgb.view_of()) catch { e => fail to_plugin_err(e) }
+                let spc = Vec.with_capacity<u8>(stamped_png.len())
+                for k in 0u64..stamped_png.len() { spc.push(stamped_png[k]) }
+                let sp_dig = ctx.keep("png", move spc)
+                let pp = "png/${f6}.png"
+                let sent = blob_meta_entry(pp.clone(), sp_dig, "png", stamped_png.view_of())
+                f_files.put(pp.clone(), jclone(sent))
+                manifest_files.put(pp, move sent)
+                if need_contact_rgb {
+                    let _ = frame_rgbs.insert(fk.clone(), move stamped_rgb)
+                }
+                mrg_state.burn_ins_stamped += 1u64
+            }
+        }
+    }
+
+    if mrg_cfg.has_aov {
+        let mp = "mrg/${f6}.exr"
+        if jget(fresp, "multilayerExr") is .Some(ml_meta) && ml_meta.is_object() {
+            let ml_ent = gpu_meta_entry(mp.clone(), "exr", ml_meta)?
+            let ml_dig = jread_str(ml_ent, "digest", "", "mrg.exr") catch { _ => "" }
+            f_files.put(mp.clone(), jclone(ml_ent))
+            manifest_files.put(mp, jclone(ml_ent))
+            let _ = mrg_state.exr_entries.insert(fk.clone(), move ml_ent)
+            mrg_state.aovs_extracted += mrg_sched.active_aovs.len()
+            mrg_state.ckpt_hasher.update_u32_le(frame)
+            mrg_state.ckpt_hasher.update_str(ml_dig)
+            mrg_state.ckpt_hasher.update_str(halton_dig)
+        } else {
+            let aov_layers = Vec.with_capacity<MrgAovLayer>(mrg_sched.active_aovs.len())
+            for ai in 0u64..mrg_sched.active_aovs.len() {
+                let ch = mrg_sched.active_aovs[ai]
+                let cpname = ch.cinema_pass_name()
+                if decoded_planes.remove(cpname) is .Some(lpx) {
+                    aov_layers.push(MrgAovLayer { channel: ch, pixels: move lpx })
+                }
+            }
+            if !aov_layers.is_empty() {
+                let layer_count = aov_layers.len()
+                let ml_meta = MrgExrMetadata {
+                    graph_name: mrg.name.clone()
+                    schedule_digest: mrg_sched.schedule_digest.clone()
+                    burn_in: burn_str.clone()
+                    halton_digest: halton_dig.clone()
+                    temporal_samples: mrg_sched.temporal_samples
+                    spatial_samples: mrg_sched.spatial_samples
+                    shutter_angle_deg: mrg_sched.shutter_angle_deg
+                }
+                let ml_exr = encode_mrg_multilayer_exr(
+                    "mrg", frame, cfg.width, cfg.height, plan.sequence.fps,
+                    aov_layers.view_of(), sample, ml_meta,
+                ) catch { e => fail to_plugin_err(e) }
+                let ml_copy = Vec.with_capacity<u8>(ml_exr.len())
+                for k in 0u64..ml_exr.len() { ml_copy.push(ml_exr[k]) }
+                let ml_dig = ctx.keep("exr", move ml_copy)
+                let ml_ent = blob_meta_entry(mp.clone(), ml_dig.clone(), "exr", ml_exr.view_of())
+                f_files.put(mp.clone(), jclone(ml_ent))
+                manifest_files.put(mp, jclone(ml_ent))
+                let _ = mrg_state.exr_entries.insert(fk.clone(), move ml_ent)
+                mrg_state.aovs_extracted += layer_count
+                mrg_state.ckpt_hasher.update_u32_le(frame)
+                mrg_state.ckpt_hasher.update_str(ml_dig)
+                mrg_state.ckpt_hasher.update_str(halton_dig)
+                mrg_state.ckpt_hasher.update_u64_le(layer_count)
+            }
+        }
+    }
+}
+
+fn build_mrg_final_report(
+    mrg_opt: Option<MovieRenderGraph>,
+    mrg_sched_opt: Option<MrgSchedule>,
+    mrg_cfg: MrgExecConfig,
+    plan: PlanRecord,
+    mut d: Director,
+    cfg: PlanSettings,
+    mut mrg_state: MrgExecState,
+) -> Option<std.json.Value> {
+    let .Some(mrg) = mrg_opt else { return .None }
+    let first_shot = if !plan.sequence.shots.is_empty() { plan.sequence.shots[0u64].id.clone() } else { "shot1" }
+    let .Ok(msum) = (try mrg.summary_json(first_shot.clone(), cfg.range[0u64], cfg.range[1u64], plan.sequence.fps, mrg_cfg.seed)) else {
+        return .None
+    }
+    let rep = jclone(msum)
+    let burn_o = JObj.new()
+    let has_burns = false
+    if mrg_cfg.burn_tmpl is .Some(bt) {
+        has_burns = true
+        for bi in 0u64..cfg.frames.len() {
+            let bf = cfg.frames[bi]
+            let bfk = "${bf}"
+            let btext: str = match mrg_state.burn_in_texts.get_view(bfk) {
+                .Some(existing) => existing.to_owned()
+                .None => {
+                    let bshot = match plan.sequence.dominant_view(bf) {
+                        .Some(dv) => plan.sequence.shots[dv.shot_index].id.clone()
+                        .None => first_shot.clone()
+                    }
+                    let bfocal: f64 = match plan.sequence.dominant_view(bf) {
+                        .Some(dv) => match (try d.camera(plan.sequence.shots[dv.shot_index], bf.to_f64())) {
+                            .Ok(bc) => bc.focal
+                            .Err(_) => 35.0
+                        }
+                        .None => 35.0
+                    }
+                    mrg_format_burn_in(bt, bshot, bf, plan.sequence.fps, cfg.width, cfg.height, bfocal)
+                }
+            }
+            burn_o.put(bfk, jstr(btext))
+        }
+    }
+    let ml_exrs_o = JObj.new()
+    for ei in 0u64..mrg_state.exr_entries.len() {
+        if mrg_state.exr_entries.key_at(ei) is .Some(ek) && mrg_state.exr_entries.val_at_view(ei) is .Some(ev) {
+            ml_exrs_o.put(ek.to_owned(), jclone(ev))
+        }
+    }
+    let hd_o = JObj.new()
+    for hi in 0u64..mrg_state.halton_digests.len() {
+        if mrg_state.halton_digests.key_at(hi) is .Some(hk) && mrg_state.halton_digests.val_at_view(hi) is .Some(hv) {
+            hd_o.put(hk.to_owned(), jstr(hv.to_owned()))
+        }
+    }
+    mrg_state.ckpt_hasher.update_u64_le(cfg.frames.len())
+    mrg_state.ckpt_hasher.update_u64_le(mrg_state.aovs_extracted)
+    mrg_state.ckpt_hasher.update_u64_le(mrg_state.burn_ins_stamped)
+    let ckpt_digest = mrg_state.ckpt_hasher.finish_hex()
+    let sub_per_frame: u64 = match mrg_sched_opt {
+        .Some(ms) => ms.temporal_samples.to_u64() * ms.spatial_samples.to_u64()
+        .None => cfg.temporal.to_u64() * cfg.spatial.to_u64()
+    }
+    let total_subs = if mrg_state.halton_subframes_acc > 0u64 {
+        mrg_state.halton_subframes_acc
+    } else {
+        cfg.frames.len() * sub_per_frame
+    }
+    jset(mut rep, "executionMode", jstr("gpu_mrg_exr"))
+    jset(mut rep, "checkpointDigest", jstr(ckpt_digest))
+    jset(mut rep, "completedFrames", ju32(cfg.frames.len().to_u32()))
+    jset(mut rep, "completedSubframes", ju64(total_subs))
+    jset(mut rep, "status", jstr("completed"))
+    jset(mut rep, "multilayerExrs", ml_exrs_o.build())
+    jset(mut rep, "aovsExtracted", ju64(mrg_state.aovs_extracted))
+    jset(mut rep, "burnInsStamped", ju64(mrg_state.burn_ins_stamped))
+    jset(mut rep, "haltonDigests", hd_o.build())
+    if has_burns {
+        jset(mut rep, "burnIns", burn_o.build())
+    }
+    .Some(move rep)
+}
+
+struct RenderGpuStats {
+    readback_bytes: u64
+    browser_batches: u64
+    player_restarts: u64
+    gpu_peak: u64
+    wasm_peak: u64
+    seconds: f64
+    backend: str
+    adapter: str
+    tier: str
+    rendered_frames: u64
+    reused_frames: u64
+    rendered_passes: u64
+    reused_passes: u64
+}
+
+fn build_render_manifest_and_response(
+    mut ctx: pe_plugin.AuthorCtx,
+    plan: PlanRecord,
+    cfg: PlanSettings,
+    planes: [str],
+    stats: RenderGpuStats,
+    audio_reused: bool,
+    audio_receipt: std.json.Value,
+    mix_ledger: std.json.Value,
+    move manifest_files_v: std.json.Value,
+    move frame_receipts_v: std.json.Value,
+    contact_digest: Option<str>,
+    move contact_map: std.json.Value,
+    move inspection: std.json.Value,
+    mrg_report_opt: Option<std.json.Value>,
+    trace_summary: WriterDone,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let man = JObj.new()
+    man.put("plan", jstr(plan.id))
+    man.put("build", jstr(plan.build))
+    man.put("buildSeal", jstr(plan.seal))
+    man.put("take", jstr(plan.take_integrity))
+    man.put("width", ju32(cfg.width))
+    man.put("height", ju32(cfg.height))
+    man.put("fps", ju32_pair(plan.sequence.fps[0u64], plan.sequence.fps[1u64]))
+    man.put("frames", ju32_list(cfg.frames.view_of()))
+    man.put("range", ju32_pair(cfg.range[0u64], cfg.range[1u64]))
+    man.put("files", move manifest_files_v)
+    man.put("frameReceipts", move frame_receipts_v)
+    man.put("contactSheet", jclone(contact_map))
+    man.put("inspection", jclone(inspection))
+    if !stats.backend.is_empty() { man.put("backend", jstr(stats.backend)) }
+    if !stats.adapter.is_empty() { man.put("adapter", jstr(stats.adapter)) }
+    if !stats.tier.is_empty() { man.put("tier", jstr(stats.tier)) }
+    if !audio_receipt.is_null() { man.put("audio", jclone(audio_receipt)) }
+    if !mix_ledger.is_null() { man.put("mixLedger", jclone(mix_ledger)) }
+
+    let root_dir = ".engine/films/${plan.id}"
+    let manifest_rel = "${root_dir}/manifest.json"
+    let fp = if plan.id.starts_with("film_") { plan.id[5u64..plan.id.len()].clone() } else { plan.id.clone() }
+    let readback_bytes = if stats.readback_bytes > 0u64 {
+        stats.readback_bytes
+    } else {
+        stats.rendered_frames * planes.len() * cfg.width.to_u64() * cfg.height.to_u64() * 16u64
+    }
+    let peak_gpu = cfg.width.to_u64() * cfg.height.to_u64() * 62u64 + cfg.shadows.to_u64() * cfg.shadows.to_u64() * 8u64
+    let prof = JObj.new()
+    prof.put("readbackBytes", ju64(readback_bytes))
+    prof.put("browserBatches", ju64(stats.browser_batches))
+    prof.put("peakGpuBytesEstimate", ju64(if stats.gpu_peak > 0u64 { stats.gpu_peak } else { peak_gpu }))
+    prof.put("peakWasmBytes", ju64(stats.wasm_peak))
+    prof.put("seconds", jf64(stats.seconds))
+    prof.put("playerRestarts", ju64(stats.player_restarts))
+    let prof_v = prof.build()
+    man.put("profile", jclone(prof_v))
+    if mrg_report_opt is .Some(mr) { man.put("renderGraph", jclone(mr)) }
+    let man_v = man.build()
+    ctx.write(manifest_doc_path(plan.id), jencode_canonical(man_v))
+
+    let res_obj = JObj.new()
+    res_obj.put("plan", jstr(plan.id))
+    if cfg.path_trace_json is .Some(settings) {
+        let trace = JObj.new()
+        trace.put("settings", parse_json_str(settings) catch { e => fail to_plugin_err(e) })
+        trace.put("notTraced", jstr_list(trace_summary.not_traced.view_of()))
+        res_obj.put("pathTrace", trace.build())
+    }
+    res_obj.put("build", jstr(plan.build))
+    res_obj.put("fingerprint", jstr(fp))
+    res_obj.put("root", jstr(root_dir))
+    res_obj.put("manifest", jstr(manifest_rel))
+    res_obj.put("complete", jbool(true))
+    res_obj.put("seconds", jf64(stats.seconds))
+    res_obj.put("frames", ju64(cfg.frames.len()))
+    res_obj.put("renderedFrames", ju64(stats.rendered_frames))
+    res_obj.put("reusedFrames", ju64(stats.reused_frames))
+    res_obj.put("recoveredFrames", ju64(0u64))
+    res_obj.put("totalPasses", ju64(cfg.frames.len() * planes.len()))
+    res_obj.put("passesProcessed", ju64(stats.rendered_passes + stats.reused_passes))
+    res_obj.put("renderedPasses", ju64(stats.rendered_passes))
+    res_obj.put("reusedPasses", ju64(stats.reused_passes))
+    res_obj.put("audioReused", jbool(audio_reused))
+    res_obj.put("reusedAudio", jbool(audio_reused))
+    if !stats.backend.is_empty() { res_obj.put("backend", jstr(stats.backend)) }
+    if !stats.adapter.is_empty() { res_obj.put("adapter", jstr(stats.adapter)) }
+    if !stats.tier.is_empty() { res_obj.put("tier", jstr(stats.tier)) }
+    res_obj.put("profile", jclone(prof_v))
+    if contact_digest is .Some(cd) {
+        res_obj.put("artifact", jstr(cd))
+        res_obj.put("contactSheet", jclone(contact_map))
+    }
+    if cfg.has("png") && !cfg.frames.is_empty() {
+        res_obj.put("imagePath", jstr("${root_dir}/png/${pad_u32(cfg.frames[0u64], 6u64)}.png"))
+    }
+    if cfg.has("wav") {
+        res_obj.put("audioPath", jstr("${root_dir}/mix.wav"))
+    }
+    res_obj.put("inspection", jclone(inspection))
+    if mrg_report_opt is .Some(mr) { res_obj.put("renderGraph", jclone(mr)) }
+    res_obj.put("verified", jbool(true))
+    res_obj.put("errors", jlist(Vec.new<std.json.Value>()))
+    let res_val = res_obj.build()
+
+    let out = JObj.new()
+    out.put("id", jstr("job_${plan.id}"))
+    out.put("plan", jstr(plan.id))
+    out.put("build", jstr(plan.build))
+    out.put("fingerprint", jstr(fp))
+    out.put("root", jstr(root_dir))
+    out.put("manifest", jstr(manifest_rel))
+    out.put("state", jstr("succeeded"))
+    out.put("complete", jbool(true))
+    out.put("seconds", jf64(stats.seconds))
+    out.put("frames", ju64(cfg.frames.len()))
+    out.put("renderedFrames", ju64(stats.rendered_frames))
+    out.put("reusedFrames", ju64(stats.reused_frames))
+    out.put("recoveredFrames", ju64(0u64))
+    out.put("totalPasses", ju64(cfg.frames.len() * planes.len()))
+    out.put("passesProcessed", ju64(stats.rendered_passes + stats.reused_passes))
+    out.put("renderedPasses", ju64(stats.rendered_passes))
+    out.put("reusedPasses", ju64(stats.reused_passes))
+    out.put("audioReused", jbool(audio_reused))
+    out.put("reusedAudio", jbool(audio_reused))
+    if !stats.backend.is_empty() { out.put("backend", jstr(stats.backend)) }
+    if !stats.adapter.is_empty() { out.put("adapter", jstr(stats.adapter)) }
+    if !stats.tier.is_empty() { out.put("tier", jstr(stats.tier)) }
+    out.put("profile", move prof_v)
+    if contact_digest is .Some(cd) {
+        out.put("artifact", jstr(cd))
+        out.put("contactSheet", move contact_map)
+    }
+    if cfg.has("png") && !cfg.frames.is_empty() {
+        out.put("imagePath", jstr("${root_dir}/png/${pad_u32(cfg.frames[0u64], 6u64)}.png"))
+    }
+    if cfg.has("wav") {
+        out.put("audioPath", jstr("${root_dir}/mix.wav"))
+    }
+    out.put("inspection", move inspection)
+    if mrg_report_opt is .Some(mr) { out.put("renderGraph", jclone(mr)) }
+    out.put("verified", jbool(true))
+    out.put("errors", jlist(Vec.new<std.json.Value>()))
+    out.put("result", move res_val)
+    out.build()
+}

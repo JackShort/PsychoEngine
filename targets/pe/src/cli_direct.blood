@@ -1,0 +1,280 @@
+/// CLI resident forwarding, dev.route, direct SQLite opening, and non-plugin command dispatch.
+namespace pe
+
+/// Returns `true` when the project referenced by `payload_json` (via `project` or `session`)
+/// uses typed `pe.Frame` scripts (`play.sdk.libraries`/`behaviors` or `pe_script.is_typed_pe_game_script`).
+fn cli_payload_uses_compiled_pe_frame(
+    svc: engine.EngineService,
+    payload_json: str,
+) -> bool needs { engine.Errands, std.sys.Fs } {
+    let .Ok(pv) = engine.parse_json_obj(payload_json) else { return false }
+    let pdir_opt: Option<str> = match engine.j_opt_str(pv, "project") {
+        .Some(p) if !p.is_empty() => match engine.Errands.whole_path(p) { .Ok(full) => .Some(full), .Err(_) => .Some(p) }
+        _ => match engine.j_opt_str(pv, "session") {
+            .Some(sid) if !sid.is_empty() => match engine.read_session_note(svc.library.home, sid) {
+                .Ok(.Some(note)) => if note.actor == svc.actor { .Some(note.project) } else { .None }
+                _ => .None
+            }
+            _ => .None
+        }
+    }
+    let .Some(pdir) = pdir_opt else { return false }
+    let game_raw = std.sys.Fs.read_text("${pdir}/game.json") catch { _ => return false }
+    let .Ok(gv) = engine.parse_json_obj(game_raw) else { return false }
+    let rules = engine.j_opt_str(gv, "rules") ?? "game"
+    let scripts = pe_codec.SortedMap.new<str>()
+    if !rules.is_empty() && world.valid_id(rules) {
+        let body = std.sys.Fs.read_text("${pdir}/scripts/${rules}.venom") catch { _ => "" }
+        if !body.is_empty() {
+            let _ = scripts.insert(rules.clone(), move body)
+        }
+    }
+    let sdk = "{}"
+    if gv.get_view("play") is .Some(pl) && pl.get_view("sdk") is .Some(v) {
+        sdk = std.json.encode<std.json.Value>(v.to_owned())
+        if world.ScriptConfig.parse(sdk) is .Ok(cfg) {
+            for m in cfg.modules {
+                if !world.valid_id(m.script) || scripts.contains(m.script) { continue }
+                let body = std.sys.Fs.read_text("${pdir}/scripts/${m.script}.venom") catch { _ => "" }
+                if !body.is_empty() {
+                    let _ = scripts.insert(m.script.clone(), move body)
+                }
+            }
+        }
+    }
+    engine.scripts_need_frame(rules, scripts, sdk)
+}
+
+/// Sends a single stay-alive resident RPC request (`origin/main:transport/resident.rs::ask`)
+/// over `address`. Returns `.None` if no resident is listening, the resident exited before
+/// replying, or it returned `invalid_request` (so the caller seamlessly runs the op directly).
+fn try_ask_resident(
+    address: str,
+    actor: str,
+    grants: pe_plugin.GrantSet,
+    scope: str,
+    state_dir: str,
+    op: str,
+    payload_json: str,
+    pretty: bool,
+) -> Option<CliOutcome>
+needs { engine.Errands, std.sys.Unix, std.sys.Net, pe.ffi.pipe.PipeRaw } {
+    let whole_state = if state_dir.is_empty() {
+        ""
+    } else {
+        match engine.Errands.whole_path(state_dir) { .Ok(p) => p, .Err(_) => state_dir.clone() }
+    }
+    let whole_root = if scope.is_empty() {
+        ""
+    } else {
+        match engine.Errands.whole_path(scope) { .Ok(p) => p, .Err(_) => scope.clone() }
+    }
+    let gnames = engine.grant_set_names(grants)
+    let jb = engine.JsonOut.with_capacity(payload_json.len() + 256u64)
+    jb.push_raw("{\"api\":"); jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":\"run\",\"schema\":"); jb.push_str(engine.registry_schema_digest())
+    jb.push_raw(",\"op\":"); jb.push_str(op)
+    jb.push_raw(",\"args\":"); jb.push_raw(payload_json)
+    jb.push_raw(",\"actor\":"); jb.push_str(actor)
+    jb.push_raw(",\"grants\":"); jb.push_str_list(gnames.view_of())
+    jb.push_raw(",\"root\":")
+    if whole_root.is_empty() { jb.push_raw("null") } else { jb.push_str(whole_root) }
+    jb.push_raw(",\"state\":"); jb.push_str(whole_state)
+    jb.push_byte(125u8)
+
+    let raw_reply = match ask_over_channel(address, jb.into_str()) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    let rv = match engine.parse_json_obj(raw_reply) {
+        .Ok(v) => move v
+        .Err(_) => return .None
+    }
+    if rv.get_view("error") is .Some(err_v) && !(err_v is .Null) {
+        if engine.j_opt_str(err_v, "code") == .Some("invalid_request") {
+            return .None
+        }
+        if err_v is .Object { .. } {
+            return .Some(CliOutcome {
+                exit_code: 1u8
+                output_json: .Some(std.json.encode<std.json.Value>(err_v))
+                output_text: .None
+                pretty
+            })
+        }
+        return .None
+    }
+    if rv.get_view("result") is .Some(res_v) {
+        return .Some(CliOutcome {
+            exit_code: 0u8
+            output_json: .Some(std.json.encode<std.json.Value>(res_v))
+            output_text: .None
+            pretty
+        })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Direct CLI `network.*` Background Worker Coordinator (zero network-plugin refs
+// so custom `pe` builds pruning `pe-network` compile without changes!)
+// ---------------------------------------------------------------------------
+
+fn cli_handle_dev_route(
+    mut svc: engine.EngineService,
+    actor: str,
+    home: str,
+    args: [str],
+    pretty: bool,
+    run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
+) -> CliOutcome needs { std.sys.Fs } {
+    let proj_dir = match extract_flag_value(args, "project") {
+        .Some(p) => p
+        .None => {
+            let found = "."
+            let idx: u64 = 1u64
+            while idx < args.len() {
+                let tok = args[idx]
+                if tok.starts_with("--") {
+                    if !tok.contains("=") && tok != "--pretty" && tok != "--json" { idx += 2u64 } else { idx += 1u64 }
+                    continue
+                }
+                found = tok.clone()
+                break
+            }
+            found
+        }
+    }
+    let proj = match engine.read_project_dir(proj_dir) {
+        .Ok(p) => move p
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dev.route")), output_text: .None, pretty }
+    }
+    let route_name: str = match extract_flag_value(args, "route") {
+        .Some(r) => r
+        .None => if proj.routes.len() == 1u64 {
+            match proj.routes.key_at(0u64) { .Some(k) => k.to_owned(), .None => "" }
+        } else {
+            ""
+        }
+    }
+    if route_name.is_empty() {
+        let f = engine.EngineFault.new("invalid_request", "dev.route requires --route <NAME>")
+        return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dev.route")), output_text: .None, pretty }
+    }
+    svc.store = engine.ProjectStore.open_in_memory(proj_dir, proj, actor)
+    let open_r = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"execute\"]}") {
+        .Ok(j) => j
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dev.route")), output_text: .None, pretty }
+    }
+    let sid = match engine.parse_json_obj(open_r) {
+        .Ok(v) => engine.j_opt_str(v, "session") ?? ""
+        .Err(_) => ""
+    }
+    let jb = engine.JsonOut.with_capacity(192u64)
+    jb.push_raw("{\"session\":"); jb.push_str(sid)
+    jb.push_raw(",\"route\":"); jb.push_str(route_name)
+    jb.push_raw(",\"requestKey\":\"dev-route\"}")
+    match run_compiled_op(mut svc, home, "route.play", jb.into_str()) {
+        .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("dev.route")), output_text: .None, pretty }
+    }
+}
+
+fn cli_open_direct_db(
+    mut svc: engine.EngineService,
+    op: str,
+    payload_json: str,
+) -> Result<(Option<engine.SqliteProjectStore>, str), engine.EngineFault>
+needs { engine.Errands, std.sys.Fs, std.sys.Clock, std.sys.Random, pe.ffi.sqlite.SqliteRaw } {
+    let direct_db: Option<engine.SqliteProjectStore> = .None
+    let direct_proj_dir = ""
+    if op != "project.create" && engine.parse_json_obj(payload_json) is .Ok(pv) {
+        let open_dir_opt: Option<str> = match engine.j_opt_str(pv, "project") {
+            .Some(p) if !p.is_empty() => match engine.Errands.whole_path(p) { .Ok(full) => .Some(full), .Err(_) => .Some(p) }
+            _ => match engine.j_opt_str(pv, "session") {
+                .Some(sid) if !sid.is_empty() => match engine.read_session_note(svc.library.home, sid) {
+                    .Ok(.Some(note)) => if note.actor == svc.actor { .Some(note.project) } else { .None }
+                    _ => .None
+                }
+                _ => .None
+            }
+        }
+        if open_dir_opt is .Some(pdir) {
+            let has_proj = engine.has_history(pdir) || (std.sys.Fs.exists("${pdir}/game.json") catch { std.sys.IoError { .. } => false })
+            if has_proj {
+                let db = open_project_database_waiting(pdir, mut svc, 20_000u64)?
+                svc.jobs.seed = match new_random_hex() { .Ok(s) => s, .Err(_) => "0000000000000000" }
+                tell_time(mut svc)
+                direct_proj_dir = pdir
+                direct_db = .Some(move db)
+            }
+        }
+    }
+    .Ok((move direct_db, direct_proj_dir))
+}
+
+fn cli_try_direct_non_plugin_op(
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    direct_proj_dir: str,
+    home: str,
+    op: str,
+    payload_json: str,
+    is_direct_bg: bool,
+    is_direct_waitms: bool,
+    run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
+) -> Option<Result<str, engine.EngineFault>>
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw } {
+    if op == "run.sweep" && direct_db is .Some(_) {
+        let sweep = run_compiled_op(mut svc, home, op, payload_json)
+        return .Some(submit_checked_sweep(direct_proj_dir, mut svc, mut direct_db, home, move sweep))
+    }
+    if is_direct_bg {
+        return .Some(execute_direct_cli_background_job_unlocked(direct_proj_dir, mut svc, mut direct_db, home, op, payload_json))
+    }
+    if is_direct_waitms {
+        return .Some(execute_direct_cli_waitms_job_unlocked(direct_proj_dir, mut svc, mut direct_db, home, op, payload_json))
+    }
+    if op == "job.cancel" && direct_db is .Some(_) {
+        return .Some(execute_direct_cli_job_cancel_unlocked(direct_proj_dir, mut svc, mut direct_db, payload_json))
+    }
+    if op == "job.wait" && direct_db is .Some(_) {
+        return .Some(execute_direct_cli_job_wait_unlocked(direct_proj_dir, mut svc, mut direct_db, payload_json))
+    }
+    if op == "build.verify" && direct_db is .Some(_) {
+        return .Some(execute_host_build_verify(svc, payload_json))
+    }
+    if op == "export.web" && direct_db is .Some(_) {
+        return .Some(execute_host_export_web(mut svc, home, payload_json))
+    }
+    if op == "export.native" && direct_db is .Some(_) {
+        return .Some(execute_host_export_native(mut svc, home, payload_json))
+    }
+    if op == "export.zip" && direct_db is .Some(_) {
+        return .Some(svc.export_zip_with_host(payload_json))
+    }
+    if op == "runtime.draft" && direct_db is .Some(_) {
+        refresh_named_builds_for_draft("runtime.draft ${payload_json}", home, mut svc)
+        return .Some(svc.run(op, payload_json))
+    }
+    if browser_game_operation(svc, op, payload_json) && direct_db is .Some(_) {
+        return .Some(execute_host_runtime_op_unlocked(direct_proj_dir, mut svc, mut direct_db, home, op, payload_json))
+    }
+    if op == "render.capture" { return .Some(host_execute_render_capture(mut svc, home, payload_json)) }
+    if op == "view.diagnose" { return .Some(host_execute_view_diagnose(mut svc, home, payload_json)) }
+    if op == "render.sweep" { return .Some(host_execute_render_sweep(mut svc, home, payload_json)) }
+    if op == "render.export" { return .Some(engine.execute_render_export(mut svc, payload_json)) }
+    if op == "render.close" {
+        host_close_session_preview_worker(svc, payload_json)
+        return .Some(engine.execute_render_close(mut svc, payload_json))
+    }
+    if op == "session.close" {
+        host_close_session_preview_worker(svc, payload_json)
+        return .Some(svc.run(op, payload_json))
+    }
+    if op == "kit.generate" { return .Some(svc.kit_generate(payload_json)) }
+    if op == "sdk.invoke" { return .Some(svc.sdk_invoke_native(payload_json)) }
+    if op == "asset.import" { return .Some(import_model_asset_host(mut svc, payload_json)) }
+    if engine.is_compiled_run_op(op) { return .Some(run_compiled_op(mut svc, home, op, payload_json)) }
+    .None
+}

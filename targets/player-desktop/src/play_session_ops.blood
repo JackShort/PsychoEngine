@@ -1,0 +1,334 @@
+/// Desktop `PlaySession` runtime queries, focus/pause handling, and tick-turn settling.
+namespace pe_player_desktop
+
+pub fn PlaySession.has_started(s: PlaySession) -> bool { s.run is .Some(_) }
+
+pub fn PlaySession.is_running(s: PlaySession) -> bool {
+    let .Some(r) = s.run else { return false }
+    s.fault.is_empty() && r.state.result is .None
+}
+
+fn PlaySession.can_retry_fault(s: PlaySession) -> bool {
+    let mp_idle = true
+    // #if pe-network
+    mp_idle = s.multiplayer is .None
+    // #endif pe-network
+    !s.fault.is_empty() && (s.mode == "playing" || s.mode == "paused")
+        && s.run is .Some(_) && mp_idle && s.replay_until == 0u32
+}
+
+/// A failed tick cannot dispatch a game's own restart action. Retry from
+/// the original seed and seat through the same reset path as the menu.
+fn PlaySession.retry_fault(mut s: PlaySession, ev: pe.ffi.sdl3.PeSdlEvent) -> bool {
+    if ev.kind != pe.ffi.sdl3.EV_KEY_DOWN || ev.id_b != 0i64 || !s.can_retry_fault() { return false }
+    if event_flags(ev).bits != 0u32 { return false }
+    if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) != .Some("KeyR") { return false }
+    for op in s.ops {
+        if op is .Reset { return true }
+    }
+    let .Some(r) = s.run else { return false }
+    s.ops.push(.Reset { seed: r.initial.seed, seat: r.initial.player, menu: false, level: "" })
+    true
+}
+
+pub fn PlaySession.is_playing(s: PlaySession) -> bool {
+    s.opening.is_empty() && s.is_running() && !s.paused && (s.mode == "playing" || s.mode == "replay")
+}
+
+fn PlaySession.game_input(s: PlaySession) -> bool {
+    s.is_playing() && !s.ui.is_menu_open()
+}
+
+pub fn PlaySession.tick(s: PlaySession) -> u32 {
+    match s.run { .Some(r) => r.state.tick, .None => 0u32 }
+}
+
+pub fn PlaySession.digest(s: PlaySession) -> str {
+    match s.run { .Some(r) => r.digest(), .None => "" }
+}
+
+pub fn PlaySession.presentation_clock(s: PlaySession) -> (f64, f64) {
+    let carry_ticks = s.carry.to_f64() / PLAY_SECOND_NS.to_f64()
+    presentation_clock(s.tick(), carry_ticks, s.is_playing())
+}
+
+pub fn PlaySession.alpha(s: PlaySession) -> f32 {
+    let (a, _) = s.presentation_clock()
+    a.to_f32()
+}
+
+pub fn PlaySession.phase_now(s: PlaySession) -> sound.SoundPhase {
+    if !s.has_started() || s.mode == "menu" { return .Menu }
+    if s.mode == "replay" && !s.paused { return .Replay }
+    if s.is_playing() { return .Playing }
+    if s.paused || s.mode == "paused" { return .Paused }
+    if s.fault.is_empty() { .Over } else { .Paused }
+}
+
+pub fn PlaySession.camera_json(s: PlaySession) -> str {
+    let .Some(r) = s.run else { return "null" }
+    let cam = match s.listener_lens() {
+        .Some(l) => l
+        .None => {
+            let base = r.state.play.camera
+            if desktop_cinema_rig_camera(r.plugins) is .Some((c_eye, c_target, c_fov, c_roll)) {
+                base.eye = c_eye
+                base.target = c_target
+                base.fov = c_fov
+                base.roll = c_roll
+                base.arm = .None
+            }
+            base
+        }
+    }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    world.push_lens_json(mut jb, cam)
+    jb.into_str()
+}
+
+pub fn PlaySession.begin_sound(mut s: PlaySession, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let .Some(r) = s.run else { return }
+    speaker.set_seed(r.state.seed)
+    let _ = s.log.news(r.events.view_of())
+    speaker.set_named(listener_cursors(r.state.play))
+    speaker.tick(r.state.tick, heard_from_arcade(r.state.play), [], true)
+    let now = s.phase_now()
+    s.phase = now
+    speaker.phase(now, r.state.tick)
+}
+
+fn PlaySession.tell_phase(mut s: PlaySession, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let now = s.phase_now()
+    if now == s.phase { return }
+    s.phase = now
+    speaker.phase(now, s.tick())
+}
+
+/// Cancel on the focus event itself. A gain can be queued in the same frame, so
+/// waiting for the next display would keep a temporary capture and its pressed button.
+fn PlaySession.lose_focus(mut session: PlaySession, window: u64, mut devices: DeviceInput, mut hold: MouseHold) needs { pe.ffi.sdl3.Sdl3Raw } {
+    devices.focused = false
+    if hold.pause_on_loss() && session.mode == "playing" {
+        if session.ui.script_rt.active {
+            session.mode = "paused"
+            session.paused = true
+            session.carry = 0i64
+        } else {
+            let _ = session.pause(mut devices)
+        }
+    }
+    let _ = hold.sync(window,false)
+    devices.stop_rumble()
+    devices.let_go()
+    session.ui.rebinding = .None
+    session.ui.text_entry.composing = false
+    session.ui.text_entry.parts.clear()
+    let blur = std.json.object()
+    blur.push("kind",interface.j_str("blur"))
+    blur.push("owner",interface.j_str("platform"))
+    session.device_trace.push(blur.finish())
+}
+
+/// The platform owns Escape during capture, even for a temporary drag
+/// or when another key is held. Do not also send it to the pause menu.
+fn PlaySession.escape_capture(mut session: PlaySession, window: u64, mut devices: DeviceInput, mut hold: MouseHold, now: u64) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !hold.locked {
+        if hold.released_at is .Some(last) && now >= last && now - last < 150000000u64 { return true }
+        return false
+    }
+    hold.released_at = .Some(now)
+    let _ = hold.sync(window,false)
+    devices.menu.clear()
+    devices.stop_rumble()
+    devices.let_go()
+    session.mode = "paused"
+    session.paused = true
+    session.carry = 0i64
+    true
+}
+
+/// Pauses the game, opens the interactive pause menu, releases held controls, and silences rumble.
+pub fn PlaySession.pause(mut s: PlaySession, mut devices: DeviceInput) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !s.is_playing() { return false }
+    s.paused = true
+    s.ui.open_pause()
+    devices.menu.clear()
+    devices.let_go()
+    devices.stop_rumble()
+    true
+}
+
+/// Resumes gameplay from pause and closes the pause/settings menu.
+pub fn PlaySession.resume_play(mut s: PlaySession) {
+    s.paused = false
+    s.ui.close_menu()
+}
+
+priv fn session_held_sig(offer: world.InputOffer, first: bool, voters: [u32]) -> str {
+    let all = offer.held.clone_map()
+    if first {
+        for i in 0u64..offer.once.len() {
+            let .Some(name) = offer.once.key_at(i) else { continue }
+            let _ = all.insert(name.to_owned(), offer.once.get_cloned(name) ?? 0.0)
+        }
+    }
+    let out = ""
+    for i in 0u64..all.len() {
+        let .Some(name) = all.key_at(i) else { continue }
+        let q = std.f64.round((all.get_cloned(name) ?? 0.0) * 1000.0).to_i64()
+        if q != 0i64 { out = "${out}${name} ${q} " }
+    }
+    if voters.len() > 1u64 {
+        out = "${out}|v:"
+        for vi in 0u64..voters.len() { out = "${out}${voters[vi]}," }
+    }
+    out
+}
+
+fn session_input_json_with_voters(
+    offer: world.InputOffer, first: bool, voters: [u32], include_voters: bool, stamps: pe_codec.SortedMap<f64>,
+) -> str {
+    let all = offer.held.clone_map()
+    if first {
+        for i in 0u64..offer.once.len() {
+            let .Some(name) = offer.once.key_at(i) else { continue }
+            let _ = all.insert(name.to_owned(), offer.once.get_cloned(name) ?? 0.0)
+        }
+    }
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    let written = 0u64
+    for i in 0u64..all.len() {
+        let .Some(name) = all.key_at(i) else { continue }
+        let v = all.get_cloned(name) ?? 0.0
+        if written > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(name)
+        if std.f64.is_finite(v) && std.f64.trunc(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
+            jb.push_i64(v.to_i64())
+        } else {
+            jb.push_f64(v)
+        }
+        written += 1u64
+    }
+    if first && stamps.len() > 0u64 {
+        if written > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("\"subtick\":{")
+        for i in 0u64..stamps.len() {
+            let .Some(name) = stamps.key_at(i) else { continue }
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_key(name)
+            let at = stamps.get_cloned(name) ?? 0.0
+            if at == 0.0 { jb.push_u32(0u32) } else { jb.push_f64(at) }
+        }
+        jb.push_byte(125u8)
+        written += 1u64
+    }
+    if include_voters && !voters.is_empty() {
+        if written > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("\"voters\":[")
+        for i in 0u64..voters.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_u32(voters[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Steps all due ticks for one frame turn, feeding controls into `world.Run`, audio news/tension/gains
+/// into `SoundOutput`, progress into `ProgressKeeper`, checkpoints into `CrashJournal`, and per-seat
+/// haptic cues into `DeviceInput.deliver_haptic_cue`.
+pub fn PlaySession.step_turn(
+    mut s: PlaySession,
+    passed_ns: u64,
+    mut devices: DeviceInput,
+    locked: bool,
+    mut speaker: SoundOutput,
+    now_ns: u64,
+) -> u32 needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    s.step_with_worker(passed_ns, mut devices, locked, mut speaker, now_ns, .None)
+}
+
+fn PlaySession.offer_tick(
+    mut s: PlaySession, mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    devices: DeviceInput, offer: world.InputOffer, voters: [u32], multi_seat: bool, after: u32, first: bool,
+) {
+    let sig = session_held_sig(offer, first, voters)
+    let seq_active = run.state.play.runtime.sequences.is_active()
+    let pulse = first && devices.menu.pending()
+    let stamps = if first && devices.focused && !s.ui.is_menu_open() {
+        devices.input.queue.subticks()
+    } else { pe_codec.SortedMap.new<f64>() }
+    let timed = stamps.len() > 0u64
+    if s.mode!="replay" && (pulse || timed || sig != s.told || (multi_seat && seq_active)) {
+        s.next_input_id += 1u64
+        let levels = session_input_json_with_voters(offer, first, voters, multi_seat, stamps)
+        let inp_json = if pulse { devices.menu.with_levels(levels, offer.once) } else { move levels }
+        if run.control_after(after, inp_json) is .Err(why) { s.fault = why.clone() }
+        if s.fault.is_empty() { s.told = if pulse || timed { "input pulse" } else { move sig } }
+    }
+}
+
+/// Mutable game operations see every tick whose controls have been accepted.
+/// Subtract even an early completion from the clock so the next pictures wait
+/// for its presentation time. Retire the old simulation before applying edits.
+fn PlaySession.settle_ticks(
+    mut s: PlaySession, worker: DesktopTickWorker, mut speaker: SoundOutput,
+) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !s.ticks.active { return }
+    if s.run.take() is .Some(run) {
+        while !s.ticks.pending.is_empty() && s.fault.is_empty() {
+            match s.ticks.take(worker, mut run, true, mut s.compiled) {
+                .Err(why) => { s.fault = why.clone(); break }
+                .Ok(false) => break
+                .Ok(true) => {}
+            }
+            if !s.compiled.is_empty() && !s.compiled[0].module.recording_only() {
+                s.compiled[0u64].last_save = desktop_guest_save(run.state.play)
+                s.compiled[0u64].refresh_before_step = true
+            }
+            s.carry -= PLAY_SECOND_NS.to_i64()
+            s.hear_committed(run, mut speaker)
+        }
+        s.run = .Some(move run)
+    }
+    s.ticks.forget(mut s.compiled)
+    worker.cancel()
+}
+
+fn PlaySession.hear_committed(
+    mut s: PlaySession,
+    run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut speaker: SoundOutput,
+) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.played_any = true
+    let news = s.log.news(run.events.view_of())
+    let scene_audio = heard_from_view(mut s.legacy_hud,run.state.play)
+    scene_audio.listener_cut = run.state.play.listener_jumps(run.state.tick)
+    if s.listener_lens() is .Some(viewpoint) && (s.view_camera is .Some(_) || (run.state.play.camera.arm is .Some(_) && !run.state.play.camera.cut)) {
+        scene_audio.ear = .Some(listener_ear(viewpoint,sound_origin(run.state.play)))
+        if s.view_camera is .Some(_) { scene_audio.listener_cut = viewpoint.cut }
+    } else if desktop_cinema_rig_camera(run.plugins) is .Some((c_eye, c_target, c_fov, c_roll)) {
+        let rig_lens = run.state.play.camera
+        rig_lens.eye = c_eye
+        rig_lens.target = c_target
+        rig_lens.fov = c_fov
+        rig_lens.roll = c_roll
+        scene_audio.ear = .Some(listener_ear(rig_lens, sound_origin(run.state.play)))
+    }
+    // #if pe-audio
+    if !run.plugins.slots.is_empty() {
+        if run.plugins.slots[0u64].audio is .Some(acow) {
+            let av: view pe_audio.SimState = acow.view()
+            if av.audio.ray_acoustics is .Some(ra_cow) {
+                let rv: view pe_audio.RayAcousticsProbeState = ra_cow.view()
+                speaker.set_ray_acoustics_probe(rv)
+            }
+        }
+    }
+    // #endif pe-audio
+    speaker.set_named(listener_cursors(run.state.play))
+    speaker.tick_world(run.state.tick, scene_audio, news.view_of(), run.state.play)
+}
+

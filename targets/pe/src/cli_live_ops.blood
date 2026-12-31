@@ -1,0 +1,547 @@
+/// CLI live runtime list/attach/close, manifest verification, and host runtime operations.
+namespace pe
+
+priv fn live_host_runtime_list(
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    args: std.json.Value,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let sess = svc.session_with(args, .Read)?
+    let project_root = match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+    release_direct_db(mut direct_db, mut svc)
+    let dir = live_games_dir(project_root)
+    let newest = pe_codec.SortedMap.new<LiveGameDiskRecord>()
+    if (std.sys.Fs.exists(dir) catch { _ => false }) {
+        let entries = std.sys.Fs.list(dir) catch { _ => Vec.new<std.sys.DirEntry>() }
+        for i in 0u64..entries.len() {
+            let name = entries[i].name
+            if !name.ends_with(".json") { continue }
+            let nb: [u8] = name
+            let inst_id = std.text.from_utf8_lossy(nb[0u64..(nb.len() - 5u64)])
+            if read_live_game_record(project_root, svc.actor, inst_id) is .Ok(rec) {
+                if rec.state != "running" && rec.state != "starting" { continue }
+                let sequence = "${rec.created}"
+                let digits = "${sequence.len()+10u64}"
+                let _ = newest.insert("${digits}:${sequence}:${inst_id}",move rec)
+            }
+        }
+    }
+    let rows = Vec.new<std.json.Value>()
+    // A named service can run revision-based native players and editable
+    // sealed builds at the same time. Preserve the native players' order.
+    if !svc.live.games.games.is_empty() {
+        let native = engine.parse_json_obj(svc.live.games.list_json())?
+        if native.get_view("instances") is .Some(.List { items }) {
+            for i in 0u64..items.len() { rows.push(items[i].clone()) }
+        }
+    }
+    for i in 0u64..std.num.min(64u64,newest.len()) {
+        let rec = newest.val(newest.len()-1u64-i)
+        let obj = live_game_info_obj(rec)
+        cli_set_member(mut obj,"owner",.Bool { value: sess.id == rec.owner })
+        match live_request(rec,"status","{}",3000u64) {
+            .Ok(st) => cli_set_member(mut obj,"status",move st)
+            .Err(_) if rec.state == "starting" => {}
+            .Err(_) => cli_set_member(mut obj,"state",cli_text("unavailable"))
+        }
+        rows.push(move obj)
+    }
+    let out = cli_empty_obj()
+    cli_set_member(mut out, "instances", cli_list_value(move rows))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+priv fn live_host_runtime_attach(
+    pdir: str,
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let sess = svc.session_with(args, .Read)?
+    let key = engine.extract_request_key(args)?
+    let rhash = engine.request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, "runtime.attach", key, rhash)? is .Some(prev) {
+        return .Ok(prev)
+    }
+    let project_root = match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+    let inst_id = engine.j_req_str(args, "instance")?
+    let rec = read_live_game_record(project_root, svc.actor, inst_id)?
+    if rec.state != "running" {
+        return .Err(engine.EngineFault.new("live_closed", "Development game is no longer running"))
+    }
+    let access = engine.j_opt_str(args, "access") ?? "read"
+    if access != "read" && access != "control" {
+        return .Err(engine.EngineFault.new("invalid_request", "access should be read or control"))
+    }
+    if access == "control" {
+        sess.require_grant(.Execute)?
+        if !rec.controls {
+            return .Err(engine.EngineFault.new("runtime_read_only", "The host owner did not enable control at launch"))
+        }
+    }
+    let held = direct_db is .Some(_)
+    live_unlock(mut direct_db, mut svc)?
+    let first = live_request(rec, "status", "{}", 3000u64)
+    let status = if first is .Err(e) && e.code == "runtime_timeout" {
+        live_request(rec, "status", "{}", 3000u64)?
+    } else {
+        first?
+    }
+    if held { reacquire_direct_db(pdir, mut direct_db, mut svc)? }
+    let _ = svc.session_with(args, .Read)?
+    if svc.store.check_receipt(svc.actor, "runtime.attach", key, rhash)? is .Some(prev) { return .Ok(prev) }
+    if read_live_game_record(project_root, svc.actor, inst_id)?.state != "running" {
+        return .Err(engine.EngineFault.new("live_closed", "Development game is no longer running"))
+    }
+    let rnd = new_random_hex()?
+    let att_id = "watch_${rnd}"
+    write_live_link_record(project_root, LiveLinkDiskRecord {
+        attachment: att_id.clone()
+        game: rec.instance.clone()
+        client: sess.id.clone()
+        access: access.clone()
+        watching: false
+    })?
+    let out = live_game_info_obj(rec)
+    cli_set_member(mut out, "access", cli_text(access))
+    cli_set_member(mut out, "attachment", cli_text(att_id))
+    cli_set_member(mut out, "status", move status)
+    let _ = svc.store.emit_event("runtime.attach", svc.actor, "{\"session\":${encode_str_json(sess.id)},\"instance\":${encode_str_json(rec.instance)},\"attachment\":${encode_str_json(att_id)},\"access\":${encode_str_json(access)}}")
+    live_save_result(mut svc, "runtime.attach", key, rhash, move out)
+}
+
+priv fn live_host_runtime_close(
+    pdir: str,
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let sess = svc.session_with(args, .Execute)?
+    let key = engine.extract_request_key(args)?
+    let rhash = engine.request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, "runtime.close", key, rhash)? is .Some(prev) {
+        return .Ok(prev)
+    }
+    let project_root = match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+    let inst_id = engine.j_req_str(args, "instance")?
+    let rec = read_live_game_record(project_root, svc.actor, inst_id)?
+    let owner_active = match svc.store.sessions.get_view(rec.owner) {
+        .Some(os) => os.active
+        .None => false
+    }
+    if rec.owner != sess.id && owner_active {
+        return .Err(engine.EngineFault.new("forbidden", "only the owning session may close a game"))
+    }
+    if rec.state == "starting" { return .Err(engine.EngineFault.new("runtime_starting", "host is still starting")) }
+    if rec.state != "closed" && (std.sys.Fs.exists(rec.socket) catch { _ => false }) {
+        let _ = live_send_unlocked(pdir, mut svc, mut direct_db, rec, "close", "{}", 20000u64)?
+    }
+    rec.state = "closed"
+    rec.checked = Vec.new<str>()
+    write_live_game_record(project_root, rec)?
+    // Remove links attached to this game
+    let ldir = live_links_dir(project_root)
+    if (std.sys.Fs.exists(ldir) catch { _ => false }) {
+        let entries = std.sys.Fs.list(ldir) catch { _ => Vec.new<std.sys.DirEntry>() }
+        for i in 0u64..entries.len() {
+            let p = "${ldir}/${entries[i].name}"
+            let raw = std.sys.Fs.read_text(p) catch { _ => continue }
+            if engine.parse_json_obj(raw) is .Ok(row) && engine.j_opt_str(row, "game") == .Some(rec.instance.clone()) {
+                let _ = try std.sys.Fs.remove(p)
+            }
+        }
+    }
+    let out = "{\"instance\":${encode_str_json(rec.instance)},\"build\":${encode_str_json(rec.build)},\"closed\":true}"
+    let _ = svc.store.emit_event("runtime.close", svc.actor, "{\"instance\":${encode_str_json(rec.instance)}}")
+    live_save_result(mut svc, "runtime.close", key, rhash, engine.parse_json_obj(out)?)
+}
+
+/// Resolves a live-host build directory, checking sealed `.engine/builds/<id>` first
+/// and falling back to `.engine/drafts/<id>` produced by `runtime.draft` (`origin/main` 1:1).
+/// Returns `(dir, is_draft)`.
+fn live_host_resolve_build_dir(project_root: str, build_id: str) -> Result<(str, bool), engine.EngineFault> needs { std.sys.Fs } {
+    if !engine.is_valid_build_id(build_id) || engine.ascii_lower(build_id) != build_id {
+        return .Err(engine.EngineFault.new("unknown_build", "malformed build ID"))
+    }
+    let sealed = engine.build_place(project_root, build_id)
+    if (std.sys.Fs.exists("${sealed}/manifest.json") catch { _ => false }) {
+        return .Ok((sealed, false))
+    }
+    let draft = "${project_root}/.engine/drafts/${build_id}"
+    if (std.sys.Fs.exists("${draft}/manifest.json") catch { _ => false }) {
+        return .Ok((draft, true))
+    }
+    .Err(engine.EngineFault.new("unknown_build", "build '${build_id}' not found in .engine/builds or .engine/drafts"))
+}
+
+fn live_host_manifest_bundle(
+    project_root: str,
+    build_id: str,
+) -> Result<(str, bool, str, std.json.Value), engine.EngineFault> needs { std.sys.Fs } {
+    let (dir, is_draft) = live_host_resolve_build_dir(project_root, build_id)?
+    let raw = std.sys.Fs.read_text("${dir}/manifest.json") catch {
+        _ => return .Err(engine.EngineFault.new("unknown_build", "build '${build_id}' not found in .engine/builds or .engine/drafts"))
+    }
+    let sha = pe_codec.sha256_str(raw)
+    let mv = engine.parse_json_obj(raw)?
+    .Ok((dir, is_draft, sha, move mv))
+}
+
+fn live_manifest_file_field(mv: std.json.Value, file_name: str, field: str) -> Option<str> {
+    if mv.get_view("files") is .Some(files) {
+        if files.get_view(file_name) is .Some(entry) {
+            return engine.j_opt_str(entry, field)
+        }
+    }
+    .None
+}
+
+/// Resolves the on-disk path for logical file `file_name` in a sealed or draft build.
+fn live_host_resolve_manifest_file_path(
+    project_root: str,
+    build_root: str,
+    is_draft: bool,
+    mv: std.json.Value,
+    file_name: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(name) = engine.sanitize_rel_path(file_name) else { return .None }
+    if is_draft && name != "world.json" {
+        let .Some(base) = engine.j_opt_str(mv, "base") else { return .None }
+        if !engine.is_valid_build_id(base) { return .None }
+        return .Some("${project_root}/.engine/builds/${base}/app-${base}/${name}")
+    }
+    if live_manifest_file_field(mv, name, "path") is .Some(rel) {
+        let .Ok(path) = engine.resolve_project_path(build_root, rel) else { return .None }
+        return .Some(path)
+    }
+    if engine.j_opt_str(mv, "build") is .Some(build) && engine.is_valid_build_id(build) {
+        let local = "${build_root}/app-${build}/${name}"
+        if (std.sys.Fs.exists(local) catch { _ => false }) { return .Some(local) }
+    }
+    .Some("${build_root}/${name}")
+}
+
+/// Verifies on-disk SHA-256 digests (and byte lengths) of all files in `to_m` that changed relative
+/// to `from_m` (plus `world.json` of any draft build), matching `origin/main` `Snapshot::next` +
+/// `pack::verify_beside` 1:1. Unchanged files are skipped so they remain checked at game load.
+fn live_host_verify_changed_files(
+    project_root: str,
+    from_m: std.json.Value,
+    to_root: str,
+    to_is_draft: bool,
+    to_m: std.json.Value,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let .Some(.Object { keys, values }) = to_m.get_view("files") else { return .Ok(()) }
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        let entry = values[i]
+        let expected_sha = engine.j_opt_str(entry, "sha256") ?? ""
+        if expected_sha.is_empty() { continue }
+        let old_sha = live_manifest_file_field(from_m, name, "sha256")
+        let changed = old_sha != .Some(expected_sha.clone())
+        let must_check = changed || (to_is_draft && name == "world.json")
+        if !must_check { continue }
+        let label = if to_is_draft && name == "world.json" { "world.json of a draft" } else { name.clone() }
+        let .Some(disk_path) = live_host_resolve_manifest_file_path(project_root, to_root, to_is_draft, to_m, name) else {
+            return .Err(engine.EngineFault.new("digest_mismatch", "digest mismatch: ${label}"))
+        }
+        let bytes = std.sys.Fs.read(disk_path) catch {
+            _ => return .Err(engine.EngineFault.new("digest_mismatch", "digest mismatch: ${label}"))
+        }
+        if entry.get_view("bytes") is .Some(_) {
+            if engine.j_opt_u64(entry, "bytes", 0u64) is .Ok(exp_bytes) && bytes.len() != exp_bytes {
+                return .Err(engine.EngineFault.new("digest_mismatch", "digest mismatch: ${label}"))
+            }
+        }
+        if pe_codec.sha256(bytes.view_of()) != expected_sha {
+            return .Err(engine.EngineFault.new("digest_mismatch", "digest mismatch: ${label}"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn live_host_read_world_json(
+    project_root: str,
+    build_root: str,
+    is_draft: bool,
+    mv: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(path) = live_host_resolve_manifest_file_path(project_root, build_root, is_draft, mv, "world.json") else {
+        return .None
+    }
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .None }
+    match engine.parse_json_obj(raw) {
+        .Ok(v) => .Some(move v)
+        .Err(_) => .None
+    }
+}
+
+struct LivePlannedStep {
+    summary: std.json.Value
+    kind: str
+    param_values: Option<std.json.Value>
+    param_preview: bool
+    param_clear: Vec<str>
+}
+
+fn live_host_plan_steps(
+    project_root: str,
+    from_build: str,
+    to_build: str,
+    args: std.json.Value,
+) -> Result<(Vec<LivePlannedStep>, str, str), engine.EngineFault> needs { std.sys.Fs } {
+    let old = live_disk_snapshot(project_root, from_build)?
+    let next = live_disk_snapshot(project_root, to_build)?
+    live_host_verify_changed_files(project_root, old.manifest, next.root, next.draft, next.manifest)?
+    old.doc = live_host_read_world_json(project_root, old.root, old.draft, old.manifest) ?? .Null
+    next.doc = live_host_read_world_json(project_root, next.root, next.draft, next.manifest) ?? .Null
+    let plan = live_plan(project_root, old, next, args)?
+    .Ok((plan.steps, old.seal, next.seal))
+}
+
+fn live_host_build_rollback_json(
+    att_id: str,
+    from_build: str,
+    to_build: str,
+    keep_collider: bool,
+    preview: bool,
+    applied_kinds: [str],
+    applied_results: [std.json.Value],
+) -> std.json.Value {
+    let out = cli_empty_obj()
+    cli_set_member(mut out, "attachment", cli_text(att_id))
+    cli_set_member(mut out, "fromBuild", cli_text(to_build))
+    cli_set_member(mut out, "build", cli_text(from_build))
+    cli_set_member(mut out, "keepCollider", std.json.Value.Bool { value: keep_collider })
+    let had_scene = false
+    let had_param = false
+    let rb_params = cli_empty_obj()
+    let rb_params_count: u64 = 0u64
+    let rb_clear = Vec.new<std.json.Value>()
+    for i in 0u64..applied_kinds.len() {
+        if applied_kinds[i] == "sceneSwap" { had_scene = true }
+        if applied_kinds[i] == "paramSwap" {
+            had_param = true
+            let res = applied_results[i]
+            let step_clear = Vec.new<str>()
+            if res.get_view("clearPreview") is .Some(.List { items }) {
+                for ci in 0u64..items.len() {
+                    if items[ci] is .Str { value } {
+                        step_clear.push(value.clone())
+                        rb_clear.push(cli_text(value.clone()))
+                    }
+                }
+            }
+            if res.get_view("rollback") is .Some(.Object { keys, values }) {
+                for pi in 0u64..keys.len() {
+                    let k = keys[pi]
+                    let in_clear = false
+                    if preview {
+                        for ci in 0u64..step_clear.len() {
+                            if step_clear[ci] == k { in_clear = true; break }
+                        }
+                    }
+                    if !in_clear {
+                        cli_set_member(mut rb_params, k.clone(), values[pi].clone())
+                        rb_params_count += 1u64
+                    }
+                }
+            }
+        }
+    }
+    if had_scene {
+        cli_set_member(mut out, "poseMode", cli_text("preserve"))
+    }
+    if had_param {
+        if rb_params_count > 0u64 {
+            cli_set_member(mut out, "params", move rb_params)
+        }
+        cli_set_member(mut out, "preview", std.json.Value.Bool { value: preview })
+    }
+    if !rb_clear.is_empty() {
+        cli_set_member(mut out, "clearPreview", cli_list_value(move rb_clear))
+    }
+    out
+}
+
+fn live_elapsed_ms(start: u64) -> std.json.Value needs { std.sys.Clock } {
+    std.json.Value.from_u64((std.sys.Clock.now() - start) / 1000000u64)
+}
+
+priv fn live_host_runtime_preflight(
+    svc: engine.EngineService,
+    args: std.json.Value,
+    models: bool,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.codecs.CodecsRaw } {
+    let _ = svc.session_with(args, .Read)?
+    let root = live_build_root(svc)
+    let (old, next) = live_snapshot_pair(svc, args)?
+    if models { return .Ok(live_encoded(live_model_preflight(root, old, next, args)?)) }
+    let started = std.sys.Clock.now()
+    let plan = live_plan(root, old, next, args)?
+    cli_set_member(mut plan.report, "elapsedMs", live_elapsed_ms(started))
+    .Ok(live_encoded(plan.report))
+}
+
+fn execute_host_runtime_op(
+    mut svc: engine.EngineService,
+    home: str,
+    op: str,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+    let no_db: Option<engine.SqliteProjectStore> = .None
+    execute_host_runtime_op_unlocked("", mut svc, mut no_db, home, op, args_json)
+}
+
+fn execute_host_runtime_op_unlocked(
+    pdir: str,
+    mut svc: engine.EngineService,
+    mut direct_db: Option<engine.SqliteProjectStore>,
+    home: str,
+    op: str,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+    let args = engine.parse_json_obj(args_json)?
+    if op == "runtime.open" { return live_host_runtime_open(pdir, mut svc, mut direct_db, home, args, args_json) }
+    if op == "runtime.list" { return live_host_runtime_list(mut svc, mut direct_db, args) }
+    if op == "runtime.attach" { return live_host_runtime_attach(pdir, mut svc, mut direct_db, args, args_json) }
+    if op == "runtime.close" { return live_host_runtime_close(pdir, mut svc, mut direct_db, args, args_json) }
+    if op == "runtime.preflight" || op == "models.preflight" { return live_host_runtime_preflight(svc, args, op == "models.preflight") }
+    if op == "runtime.apply" { return live_host_runtime_apply(pdir, mut svc, mut direct_db, args, args_json) }
+    if op == "models.swap" || op == "ui.reload" {
+        return live_plugin_publish(pdir, mut svc, mut direct_db, args, op == "ui.reload")
+    }
+
+    let sess = svc.session_with(args, .Read)?
+    if !op.starts_with("runtime.") { return .Err(live_bad("unknown runtime operation")) }
+    let sub = op[8u64..op.len()].clone()
+    let needs_key = sub == "detach" || sub == "input" || sub == "subscribe" || sub == "capture" || sub == "trace"
+    let optional_key = sub == "graphics" && (args.get_view("requestKey") is .Some(_) || args.get_view("key") is .Some(_))
+    let key = if needs_key || optional_key { engine.extract_request_key(args)? } else { "" }
+    let hash = if key.is_empty() { "" } else { engine.request_hash(args_json) }
+    if needs_key && svc.store.check_receipt(svc.actor, op, key, hash)? is .Some(prev) { return .Ok(prev) }
+    let root = live_build_root(svc)
+    let link = read_live_link_record(root, sess.id, engine.j_req_str(args, "attachment")?)?
+    let rec = read_live_game_record(root, svc.actor, link.game)?
+    if sub == "subscribe" || sub == "detach" {
+        if sub == "subscribe" { live_check_watch(args)? }
+        return live_watch(pdir, mut svc, mut direct_db, rec, move link, sub, args_json, key, hash)
+    }
+    if sub == "graphics" || sub == "input" {
+        return live_action(pdir, mut svc, mut direct_db, rec, link, sub, args, key, hash)
+    }
+    if sub == "edit" || sub == "selection" {
+        return live_read_editor(pdir, mut svc, mut direct_db, rec, link, sub, args, args_json, sess.branch)
+    }
+    if sub == "audio" || sub == "audioCapture" || sub == "audition" {
+        return live_dispatch_audio(pdir,mut svc,mut direct_db,home,rec,link,sub,args)
+    }
+    match sub {
+        "query" | "ui" | "poll" | "feel" | "window" | "capture" | "trace" => live_check_observation(sub, args, link.watching)?
+        _ => return .Err(live_bad("unknown runtime operation"))
+    }
+    if sub == "capture" {
+        let result = if live_path_requested(args)? {
+            live_path_capture(pdir, mut svc, mut direct_db, home, rec, args)?
+        } else if live_clip_request(args)? is .Some(cfg) {
+            live_clip_capture(pdir, mut svc, mut direct_db, home, rec, args, cfg)?
+        } else {
+            let frame = live_send_unlocked(pdir, mut svc, mut direct_db, rec, "capture", args_json, 90000u64)?
+            live_retain_frame(mut svc, rec, .None, mut frame)?
+            move frame
+        }
+        return live_save_result(mut svc, op, key, hash, move result)
+    }
+    if sub == "trace" {
+        let result = live_send_unlocked(pdir, mut svc, mut direct_db, rec, sub, args_json, 20000u64)?
+        live_trace(mut svc, rec, mut result)?
+        return live_save_result(mut svc, op, key, hash, move result)
+    }
+    release_direct_db(mut direct_db, mut svc)
+    .Ok(live_encoded(live_request(rec, sub, args_json, 20000u64)?))
+}
+
+fn mcp_stdio_tool_reply_with_thumbs(
+    svc: engine.EngineService,
+    id_json: str,
+    value_json: str,
+    is_error: bool,
+) -> str {
+    let jb = engine.JsonOut.with_capacity(value_json.len() + 256u64)
+    jb.push_raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    jb.push_raw(id_json)
+    jb.push_raw(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    jb.push_str(value_json)
+    jb.push_byte(125u8)
+    if !is_error {
+        if engine.parse_json_obj(value_json) is .Ok(vv) {
+            let thumbs = engine.j_opt_str_list(vv, "thumbnails")
+            for i in 0u64..thumbs.len() {
+                if svc.evidence.descriptors.get_view(thumbs[i]) is .Some(desc) && desc.kind == "image/jpeg" {
+                    if svc.evidence.blobs.get_view(desc.digest) is .Some(bytes) {
+                        jb.push_raw(",{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":")
+                        jb.push_str(pe_codec.base64_encode(bytes.view_of()))
+                        jb.push_byte(125u8)
+                    }
+                }
+            }
+        }
+    }
+    jb.push_raw("],\"isError\":")
+    jb.push_bool(is_error)
+    if !is_error {
+        jb.push_raw(",\"structuredContent\":")
+        jb.push_raw(value_json)
+    }
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+/// Model swaps use the same sealed builds and Studio host as runtime.apply.
+/// Keep the importers plugin boundary intact in custom builds.
+fn host_live_operation(svc: engine.EngineService, op: str) -> bool {
+    (op.starts_with("runtime.") && op != "runtime.draft")
+        || ((op == "models.preflight" || op == "models.swap" || op == "ui.reload") && svc.plugins.commands.contains(op))
+}
+
+/// A game that runs a revision belongs to the desktop player of a service
+/// (`live_host.blood`). Build IDs and browser attachments belong to the real
+/// WebGPU host, and so does what only a page can show. Every way in asks here
+/// before dispatch, so a rejected sealed request cannot open an unrelated game
+/// as a fallback, and the same request never opens another kind of game.
+fn browser_game_operation(svc: engine.EngineService, op: str, payload: str) -> bool {
+    if svc.folder is .None || !host_live_operation(svc, op) { return false }
+    if op == "models.preflight" || op == "models.swap" || op == "ui.reload" || op == "runtime.list" { return true }
+    let .Ok(args) = engine.parse_json_obj(payload) else { return true }
+    if op == "runtime.open" {
+        return args.get_view("build") is .Some(_) || engine.j_opt_bool(args, "editable", false)
+            || engine.j_opt_bool(args, "visible", false) || args.get_view("profile") is .Some(_)
+    }
+    if op == "runtime.preflight" {
+        return args.get_view("fromBuild") is .Some(_) || args.get_view("build") is .Some(_)
+    }
+    if engine.j_opt_str(args, "instance") is .Some(id) {
+        if id.starts_with("live_") { return false }
+    }
+    if engine.j_opt_str(args, "attachment") is .Some(id) {
+        if id.starts_with("watch_h_") { return false }
+        for link in svc.live.games.attachments { if link.id == id { return false } }
+    }
+    true
+}

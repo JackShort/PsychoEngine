@@ -1,0 +1,303 @@
+/// AuthorPlugin command handlers for sequence.* and film.{plan,preview,direct,render,resume}.
+namespace pe_cinema
+
+fn cmd_sequence_create_or_patch(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let sid = jread_req_str(args, "sequence", cmd) catch { e => fail to_plugin_err(e) }
+    if !pe_plugin.valid_id(sid) {
+        fail pe_plugin.PluginError.InvalidId { id: sid }
+    }
+    let rpath = seq_route_path(sid)
+    let existing = ctx.record(rpath)?
+    if cmd == "sequence.create" && existing is .Some(_) {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "sequence ${sid} already exists" }
+    }
+    if cmd == "sequence.patch" && existing is .None {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "unknown sequence ${sid}" }
+    }
+    let (scene, _) = load_project_scene(mut ctx, .None)?
+    let tl: std.json.Value = if jget(args, "timeline") is .Some(t) {
+        move t
+    } else if cmd == "sequence.patch" {
+        let .Some(raw_prev) = existing else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "unknown sequence ${sid}" }
+        }
+        let prev_doc = parse_json_str(raw_prev) catch { e => fail to_plugin_err(e) }
+        let prev_tl = match jget(prev_doc, "timeline") { .Some(v) => move v, .None => move prev_doc }
+        apply_targeted_sequence_patch(prev_tl, args)?
+    } else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "missing timeline object" }
+    }
+    let seq = Sequence.from_json(jclone(tl)) catch { e => fail to_plugin_err(e) }
+    seq.validate(scene) catch { e => fail to_plugin_err(e) }
+    let route_doc = JObj.new()
+    route_doc.put("kind", jstr("film"))
+    route_doc.put("id", jstr("film.${sid}"))
+    route_doc.put("timeline", jclone(tl))
+    let encoded_doc = jencode_canonical(route_doc.build())
+    let digest = pe_codec.digest_str(jencode_canonical(tl))
+    ctx.write(rpath.clone(), encoded_doc)
+    let out = JObj.new()
+    out.put("sequence", jstr(sid))
+    out.put("path", jstr(rpath))
+    out.put("shots", ju64(seq.shots.len()))
+    out.put("frames", ju32(seq.end()))
+    out.put("digest", jstr(digest))
+    return jencode_canonical(out.build())
+}
+
+fn cmd_sequence_read(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let sid = jread_req_str(args, "sequence", cmd) catch { e => fail to_plugin_err(e) }
+    let tl = load_stored_sequence(mut ctx, sid)?
+    let out = JObj.new()
+    out.put("sequence", jstr(sid))
+    out.put("revision", jstr(ctx.revision))
+    out.put("timeline", move tl)
+    return jencode_canonical(out.build())
+}
+
+fn cmd_sequence_validate(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let (scene, _) = load_project_scene(mut ctx, .None)?
+    let (seq, _) = load_seq_from_args(mut ctx, args)?
+    seq.validate(scene) catch { e => fail to_plugin_err(e) }
+    let asp = match seq.aspect { .Some(a) => a, .None => [16u32, 9u32] }
+    let fw = 1920u32 / asp[0u64]
+    let fh = 1080u32 / asp[1u64]
+    let factor_raw = if fw < fh { fw } else { fh }
+    let factor = if factor_raw < 1u32 { 1u32 } else { factor_raw }
+    let width = jread_u32(args, "width", asp[0u64] * factor, cmd) catch { e => fail to_plugin_err(e) }
+    let height = jread_u32(args, "height", asp[1u64] * factor, cmd) catch { e => fail to_plugin_err(e) }
+    if width < 1u32 || width > 16384u32 || height < 1u32 || height > 16384u32 {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "viewport must be 1–16384 pixels on each axis" }
+    }
+    let _ = viewport_json(seq, width, height) catch { e => fail to_plugin_err(e) }
+    let take = load_take_from_args(mut ctx, scene.clone_scene(), seq.clone_seq(), args)?
+    let d = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width, height }
+    d.check() catch { e => fail to_plugin_err(e) }
+    let cuts = Vec.with_capacity<u32>(d.seq.shots.len())
+    for i in 0u64..d.seq.shots.len() { cuts.push(d.seq.shots[i].range[0u64]) }
+    let out = JObj.new()
+    out.put("valid", jbool(true))
+    out.put("revision", jstr(ctx.revision))
+    out.put("version", ju32(d.seq.version))
+    out.put("fps", ju32_pair(d.seq.fps[0u64], d.seq.fps[1u64]))
+    out.put("duration", jf64(d.seq.ticks(d.seq.end().to_f64()) / 60.0))
+    out.put("frames", ju32(d.seq.end()))
+    out.put("cuts", ju32_list(cuts.view_of()))
+    out.put("samples", ju64(d.seq.sample(d.seq.end())))
+    out.put("take", jstr(d.take.integrity))
+    out.put("ticks", ju32(d.take.ticks))
+    out.put("state", jstr(if !d.take.hashes.is_empty() { d.take.hashes[d.take.hashes.len() - 1u64].clone() } else { "" }))
+    out.put("events", jstr(d.take.event_hash))
+    return jencode_canonical(out.build())
+}
+
+fn cmd_sequence_sample(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let (scene, _) = load_project_scene(mut ctx, .None)?
+    let (seq, _) = load_seq_from_args(mut ctx, args)?
+    seq.validate(scene) catch { e => fail to_plugin_err(e) }
+    let asp = match seq.aspect { .Some(a) => a, .None => [16u32, 9u32] }
+    let fw = 1920u32 / asp[0u64]
+    let fh = 1080u32 / asp[1u64]
+    let factor_raw = if fw < fh { fw } else { fh }
+    let factor = if factor_raw < 1u32 { 1u32 } else { factor_raw }
+    let width = jread_u32(args, "width", asp[0u64] * factor, cmd) catch { e => fail to_plugin_err(e) }
+    let height = jread_u32(args, "height", asp[1u64] * factor, cmd) catch { e => fail to_plugin_err(e) }
+    if width < 1u32 || width > 16384u32 || height < 1u32 || height > 16384u32 {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "viewport must be 1–16384 pixels on each axis" }
+    }
+    let vp = viewport_json(seq, width, height) catch { e => fail to_plugin_err(e) }
+    let review = ReviewConfig.from_args(args) catch { e => fail to_plugin_err(e) }
+    let (range, frames) = if !jhas(args, "frame") && !jhas(args, "frames") && !jhas(args, "shot") && !jhas(args, "range") && !jhas(args, "stride") {
+        let fs = Vec.with_capacity<u32>(1u64)
+        fs.push(0u32)
+        ([0u32, seq.end()], move fs)
+    } else {
+        select_frames(seq, args, true) catch { e => fail to_plugin_err(e) }
+    }
+    let take = load_take_from_args(mut ctx, scene.clone_scene(), seq.clone_seq(), args)?
+    let d = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width, height }
+    let inspector = Inspector.new(mut d, review) catch { e => fail to_plugin_err(e) }
+    let summary = InspectionSummary.new()
+    let rows = Vec.with_capacity<std.json.Value>(frames.len())
+    for i in 0u64..frames.len() {
+        let row = inspector.sample(mut d, frames[i]) catch { e => fail to_plugin_err(e) }
+        summary.accept(frames[i], row, review)
+        rows.push(move row)
+    }
+    let res = summary.finish(d.seq, review, range, frames.len())
+    jset(mut res, "revision", jstr(ctx.revision))
+    jset(mut res, "take", jstr(d.take.integrity))
+    jset(mut res, "stateHash", jstr(compute_take_state_hash(d.take)))
+    jset(mut res, "eventHash", jstr(d.take.event_hash))
+    let build_opt = jread_opt_str(args, "build", cmd) catch { e => fail to_plugin_err(e) }
+    jset(mut res, "build", match build_opt { .Some(b) => jstr(b), .None => jnull() })
+    jset(mut res, "viewport", move vp)
+    if frames.len() == 1u64 {
+        if rows[0u64] is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for k in 0u64..n { jset(mut res, keys[k], jclone(values[k])) }
+        }
+    }
+    jset(mut res, "rows", jlist(move rows))
+    return jencode_canonical(res)
+}
+
+fn cmd_film_plan(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let (scene, scene_seal) = load_project_scene(mut ctx, .None)?
+    let (seq, seq_id) = load_seq_from_args(mut ctx, args)?
+    let plan = build_and_store_plan(mut ctx, scene.clone_scene(), scene_seal, seq, seq_id, args, false)?
+    ctx.lean = true
+    let out = plan.summary()
+    jset(mut out, "channels", channels_metadata_json(plan.settings))
+    jset(mut out, "ids", ids_metadata_json(scene))
+    return jencode_canonical(out)
+}
+
+fn cmd_film_preview(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let (scene, scene_seal) = load_project_scene(mut ctx, .None)?
+    let (seq, seq_id) = load_seq_from_args(mut ctx, args)?
+    let plan = build_and_store_plan(mut ctx, scene.clone_scene(), scene_seal, seq, seq_id, args, true)?
+    let rendered = execute_render_in_ctx(mut ctx, scene, plan, args, false)?
+    ctx.lean = true
+    jset(mut rendered, "mode", jstr("preview"))
+    jset(mut rendered, "ready", jbool(true))
+    return jencode_canonical(rendered)
+}
+
+fn cmd_film_direct(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let action = jread_str(args, "action", "render", cmd) catch { e => fail to_plugin_err(e) }
+    if action != "preview" && action != "estimate" && action != "render" && action != "still" {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "use preview, estimate, still or render" }
+    }
+    if jhas(args, "waitMs") && !(jget(args, "waitMs") is .Some(.Null)) {
+        let wait_ms = jread_u64(args, "waitMs", 0u64, cmd) catch { e => fail to_plugin_err(e) }
+        if wait_ms > 3_600_000u64 {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "waitMs must be at most 3600000" }
+        }
+    }
+    if jread_bool(args, "benchmark", false, cmd) catch { _ => false } {
+        if action != "estimate" {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "benchmark is only valid with action estimate" }
+        }
+    }
+    let mrg_direct_opt: Option<MovieRenderGraph> = match jget(args, "renderGraph") {
+        .None | .Some(.Null) => .None
+        .Some(rgv) => .Some(MovieRenderGraph.from_spec_json(rgv) catch { e => fail to_plugin_err(e) })
+    }
+    let def_fmt: str = if action == "render" {
+        match mrg_direct_opt {
+            .Some(g) => match g.preferred_format() { .Some(pf) => pf, .None => "webm" }
+            .None => "webm"
+        }
+    } else { "png" }
+    let fmt = jread_str(args, "format", def_fmt, cmd) catch { e => fail to_plugin_err(e) }
+    if fmt != "png" && fmt != "mp4" && fmt != "webm" {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "format must be png, mp4 or webm" }
+    }
+    let quality = jread_str(args, "quality", if action == "preview" { "preview" } else { "review" }, cmd) catch { e => fail to_plugin_err(e) }
+    let size = direct_resolution(args, quality) catch { e => fail to_plugin_err(e) }
+    let (scene, scene_seal) = load_project_scene(mut ctx, .None)?
+
+    let seq_id: str = "direct"
+    let from_prev_opt = jread_opt_str(args, "fromPreview", cmd) catch { e => fail to_plugin_err(e) }
+    let seq: Sequence = if from_prev_opt is .Some(prev_id) {
+        let prev_plan = load_plan_record(mut ctx, prev_id)?
+        seq_id = prev_plan.sequence_id.clone()
+        prev_plan.sequence
+    } else if jhas(args, "sequence") {
+        let (s, sid) = load_seq_from_args(mut ctx, args)?
+        seq_id = sid
+        move s
+    } else {
+        let seq_json = direct_compile_sequence(args, action == "still", size) catch { e => fail to_plugin_err(e) }
+        Sequence.from_json(seq_json) catch { e => fail to_plugin_err(e) }
+    }
+    seq.validate(scene) catch { e => fail to_plugin_err(e) }
+
+    let plan_args = jclone(args)
+    jset(mut plan_args, "preset", jstr(quality))
+    jset(mut plan_args, "width", ju32(size[0u64]))
+    jset(mut plan_args, "height", ju32(size[1u64]))
+    let is_preview = action == "preview"
+    let want_audio = jread_bool(args, "audio", action == "render", cmd) catch { _ => false }
+    let mrg_wants_exr = match mrg_direct_opt { .Some(g) => g.has_aov_export(), .None => false }
+    let outs = Vec.new<str>()
+    outs.push("png")
+    if (quality == "master" && action == "render") || (mrg_wants_exr && !is_preview && action != "still") { outs.push("exr") }
+    if want_audio && !is_preview && action != "still" { outs.push("wav") }
+    jset(mut plan_args, "outputs", jstr_list(outs.view_of()))
+
+    if action == "estimate" {
+        let settings = PlanSettings.from_args(plan_args, seq, false) catch { e => fail to_plugin_err(e) }
+        let take = load_take_from_args(mut ctx, scene.clone_scene(), seq.clone_seq(), args)?
+        let renderer = default_renderer_profile()
+        let build_id = jread_str(args, "build", "workspace", cmd) catch { _ => "workspace" }
+        let pid = PlanRecord.compute_id(seq, settings, take.integrity, build_id, renderer)
+        let out = JObj.new()
+        out.put("id", jstr(pid))
+        out.put("plan", jstr(pid))
+        out.put("build", jstr(build_id))
+        out.put("action", jstr(action))
+        out.put("format", jstr(fmt))
+        out.put("quality", jstr(quality))
+        out.put("width", ju32(size[0u64]))
+        out.put("height", ju32(size[1u64]))
+        out.put("frames", ju32(seq.end()))
+        out.put("estimate", settings.estimate_json(seq))
+        if mrg_direct_opt is .Some(g) {
+            let first_shot = if !seq.shots.is_empty() { seq.shots[0u64].id.clone() } else { "shot1" }
+            let mseed = match settings.sampling_seed { .Some(sv) => sv, .None => scene.seed }
+            let msum = g.summary_json(first_shot, settings.range[0u64], settings.range[1u64], seq.fps, mseed) catch { e => fail to_plugin_err(e) }
+            out.put("renderGraph", move msum)
+        }
+        out.put("ready", jbool(true))
+        if from_prev_opt is .Some(prev_id) { out.put("fromPreview", jstr(prev_id)) }
+        return jencode_canonical(out.build())
+    }
+
+    let plan = build_and_store_plan(mut ctx, scene.clone_scene(), scene_seal, seq, seq_id, plan_args, is_preview)?
+    let est = plan.settings.estimate_json(plan.sequence)
+    let job_id = "job_${plan.id}"
+    let rendered = execute_render_in_ctx(mut ctx, scene, plan, args, false)?
+    ctx.lean = true
+    jset(mut rendered, "job", jstr(job_id))
+    jset(mut rendered, "action", jstr(action))
+    jset(mut rendered, "format", jstr(fmt))
+    jset(mut rendered, "quality", jstr(quality))
+    jset(mut rendered, "width", ju32(size[0u64]))
+    jset(mut rendered, "height", ju32(size[1u64]))
+    jset(mut rendered, "estimate", move est)
+    jset(mut rendered, "ready", jbool(true))
+    if from_prev_opt is .Some(prev_id) { jset(mut rendered, "fromPreview", jstr(prev_id)) }
+    return jencode_canonical(rendered)
+}
+
+fn cmd_film_render_or_resume(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let plan_id = jread_req_str(args, "plan", cmd) catch { e => fail to_plugin_err(e) }
+    let plan = load_plan_record(mut ctx, plan_id)?
+    if plan.settings.preview {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "a preview cannot be queued or resumed as a master, make a new film.plan" }
+    }
+    if jget(args, "renderGraph") is .Some(rgv) && !rgv.is_null() {
+        let mrg = MovieRenderGraph.from_spec_json(rgv) catch { e => fail to_plugin_err(e) }
+        let sched = mrg.compile_schedule() catch { e => fail to_plugin_err(e) }
+        plan.settings.render_graph_json = .Some(jencode_canonical(mrg.to_json()))
+        plan.settings.temporal = sched.temporal_samples
+        plan.settings.spatial = sched.spatial_samples
+        plan.settings.warmup = sched.warmup_frames
+        for ai in 0u64..sched.active_aovs.len() {
+            let pn = sched.active_aovs[ai].cinema_pass_name()
+            if pn != "beauty" && !str_vec_contains(plan.settings.passes.view_of(), pn) {
+                plan.settings.passes.push(pn)
+            }
+        }
+        if mrg.has_aov_export() && !plan.settings.has("exr") {
+            plan.settings.outputs.push("exr")
+        }
+    }
+    let (scene, _) = load_project_scene(mut ctx, .None)?
+    let res = execute_render_in_ctx(mut ctx, scene, plan, args, cmd == "film.resume")?
+    ctx.lean = true
+    return jencode_canonical(res)
+}
+

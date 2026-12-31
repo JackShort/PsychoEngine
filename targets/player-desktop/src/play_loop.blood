@@ -1,0 +1,756 @@
+/// Desktop main interactive event, simulation, automation, and frame presentation loop.
+namespace pe_player_desktop
+
+/// The main live desktop play loop with UI overlay, scripted automation, closing/quit flow,
+/// single-instance front focus, window placement, sleep/keep-awake, NSAccessibility, saves/journal, and GPU recovery.
+fn play_until_closed_session(
+    cli: DesktopCli,
+    project: world.Project,
+    started_ns: u64,
+    mut window: GameWindow,
+    mut backend: NativeGpuBackend,
+    mut shown: LiveWindowPicture,
+    mut devices: DeviceInput,
+    mut hold: MouseHold,
+    mut session: PlaySession,
+    mut speaker: SoundOutput,
+    mut placement: WindowPlacement,
+    mut mode_keeper: WindowModeKeeper,
+    mut instance_hold: SingleInstance,
+    mut script_opt: Option<DesktopScript>,
+    editor: Option<LiveStdinEditor>,
+    tick_worker: Option<DesktopTickWorker>,
+) -> Result<u8, str>
+needs {
+    std.sys.Env,
+    std.sys.Process,
+    pe_script.GameDlRaw,
+    std.Unsafe,
+    std.sys.Fs,
+    std.sys.Threads,
+    std.sys.Stdio,
+    std.sys.Clock,
+    pe.ffi.sdl3.Sdl3Raw,
+    pe.ffi.wgpu.WgpuRaw,
+    pe.ffi.wgpu.MetalVramObjc,
+    objc.ObjcArc,
+    pe.ffi.crash.CrashRaw,
+    // #if pe-network
+    pe.ffi.net_tls.NetTlsRaw,
+    // #endif pe-network
+} {
+    let events: [pe.ffi.sdl3.PeSdlEvent; 64] = [zero_sdl_event(); 64]
+    let times = FrameTimesTracker.new()
+    let gpu_rows = Vec.new<f32>()
+    let measuring_gpu = false
+    let clock = FrameClock.start(std.perf.now_ns())
+    let last = std.perf.now_ns()
+    let closing = Closing.new()
+    let screen = DisplayScreen.new(last)
+    let sleep_watch = SleepWatch.new()
+    let scripted = script_opt is .Some(_)
+    let warm = MenuPreload {}
+    // Anonymous scripts or another window must never share a scratch file.
+    warm.archive.owns_slot=instance_hold.is_held()
+    if warm.archive.owns_slot && session.can_archive_menu() { warm.archive.clear_stale(session.data_dir) }
+    defer { MenuPreload.close(move warm) }
+    hold.simulated = scripted
+    let drawn = true
+    let turns: u32 = 0u32
+    let pictures: u32 = 0u32
+    let running = true
+    let mode_error = ""
+    let fault_told = false
+    let pause_told = false
+    let crash_triggered = false
+    let a11y_buf: [u8; 64] = [0u8; 64]
+
+    while running {
+        let frame_start_ns = std.perf.now_ns()
+        turns += 1u32
+        let wait_ms = if drawn { 0i32 } else if scripted { 8i32 } else { WINDOW_HIDDEN_WAIT_MS }
+        let count = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, wait_ms)
+        let now = std.perf.now_ns()
+        clock.mark(CPU_EVENT_WAIT, now)
+        let elapsed_ms = ((now - started_ns).to_f64() / 1_000_000.0f64).to_f32()
+        session.ui.surface.advance_opening_clock(elapsed_ms)
+
+        // 1. OS-level macOS Cmd+Q / Dock Quit / Session Logout & system sleep checks.
+        let sys_ending = pe.ffi.sdl3.Sdl3Raw.is_system_ending() != 0u32
+        let mac_quit = pe.ffi.sdl3.Sdl3Raw.poll_mac_quit() != 0u32
+        if sys_ending {
+            closing.request(now, false)
+        } else if mac_quit {
+            closing.request(now, true)
+        }
+        if sleep_watch.noticed() {
+            let sev = std.json.object()
+            sev.push("kind", interface.j_str("sleep"))
+            sev.push("owner", interface.j_str("platform"))
+            session.device_trace.push(sev.finish())
+            session.carry = 0i64
+            devices.stop_rumble()
+            devices.let_go()
+            if session.mode == "playing" || session.mode == "replay" {
+                devices.menu.clear()
+                session.mode = "paused"
+                session.paused = true
+            }
+        }
+
+        // 2. Second-instance `show.request` polling.
+        if instance_hold.asked(std.sys.Clock.now()) {
+            pe.ffi.sdl3.Sdl3Raw.window_focus(window.id)
+            let fev = std.json.object()
+            fev.push("kind", interface.j_str("front"))
+            fev.push("owner", interface.j_str("platform"))
+            session.device_trace.push(fev.finish())
+        }
+
+        // 3. SDL window & input events (scripted runs ignore desktop keyboard/mouse/focus/occlusion).
+        for i in 0u64..count.to_u64() {
+            let ev = events[i]
+            if ev.kind==pe.ffi.sdl3.EV_DROP_FILE { session.drop_event(ev);continue }
+            speaker.hear(ev)
+            if ev.kind == pe.ffi.sdl3.EV_WIN_RESIZED
+                || ev.kind == pe.ffi.sdl3.EV_WIN_SCALE_CHANGED
+                || ev.kind == pe.ffi.sdl3.EV_WIN_DISPLAY_CHANGED
+            {
+                placement.moved(now)
+            }
+            if ev.kind == pe.ffi.sdl3.EV_TERMINATING {
+                closing.request(now, false)
+                continue
+            }
+            if ev.kind == pe.ffi.sdl3.EV_QUIT || ev.kind == pe.ffi.sdl3.EV_WIN_CLOSE {
+                closing.request(now, !sys_ending)
+                continue
+            }
+            if scripted {
+                continue
+            }
+            screen.used(now, false)
+            if ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_LOST {
+                let _ = window.modes.shortcut(ev)
+                session.lose_focus(window.id,mut devices,mut hold)
+                if session.ui.script_rt.active {
+                    let after = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
+                    let cmds = session.route_ui(script_event("cancel",world.Modifiers.none()),after)
+                    for cmd in cmds {
+                        dispatch_desktop_command(cmd,mut session,mut closing,mut window,mut devices,mut speaker,mut hold,mut shown.pools,now)
+                    }
+                }
+                continue
+            }
+            if session.retry_fault(ev) { continue }
+            if session.ui.script_rt.active && session.ui.listen_key(mut devices,ev) {continue}
+            if session.ui.script_rt.active && is_leave_key(ev) && session.escape_capture(window.id,mut devices,mut hold,now) { continue }
+            let game_owns = session.game_input() && session.mode!="replay" && devices.is_bound(ev)
+            if !game_owns && window.takes(ev, now) { continue }
+            if session.ui.script_rt.active {
+                let model_now = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
+                let is_mouse_ev = ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION || ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN || ev.kind == pe.ffi.sdl3.EV_MOUSE_UP
+                let drag_routed = false
+                if is_mouse_ev {
+                    let mkind = if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION { "pointermove" } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN { "pointerdown" } else { "pointerup" }
+                    let mbtn = if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION { -1i64 } else { ev.id_b }
+                    hold.observe(mkind, mbtn, ev.id_a, ev.x, ev.y, .Some(event_flags(ev)))
+                    if ev.kind == pe.ffi.sdl3.EV_MOUSE_UP {
+                        let (end_opt, end_sdl) = hold.end_drag(ev.id_b)
+                        let _ = hold.apply_mode(window.id, end_sdl)
+                        if end_opt is .Some(d) {
+                            let packet = script_event("pointerup", event_flags(ev), .Some(d))
+                            let cmds = session.route_ui(packet, model_now)
+                            session.ui.sync_input(mut devices, mut hold, window.id)
+                            for ci in 0u64..cmds.len() {
+                                dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
+                            }
+                            continue
+                        }
+                    } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION && hold.locked && session.game_input() {
+                        if hold.drag_by(ev.dx, ev.dy) is .Some(d) {
+                            let packet = script_event("pointermove", d.mods, .Some(d))
+                            let cmds = session.route_ui(packet, model_now)
+                            session.ui.sync_input(mut devices, mut hold, window.id)
+                            for ci in 0u64..cmds.len() {
+                                dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
+                            }
+                            drag_routed = true
+                        }
+                    }
+                }
+                if drag_routed { continue }
+                let (consumed,ui_ev) = session.ui.script_input(ev,window.seen,game_owns,hold.locked)
+                if ui_ev is .Some(ue) {
+                    let (blocked, cmds) = session.route_ui_input(ue, model_now)
+                    session.ui.sync_input(mut devices, mut hold, window.id)
+                    if blocked { consumed = true }
+                    for ci in 0u64..cmds.len() {
+                        dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
+                    }
+                }
+                session.ui.sync_ime(window.id)
+                if consumed { continue }
+            } else {
+                // Built-in pause/settings overlay for unsealed projects without interface.pui.
+                if is_leave_key(ev) && ev.id_b == 0i64 && (session.ui.rebinding is .None) {
+                    if session.ui.menu == "settings" {
+                        session.ui.open_pause()
+                    } else if !session.pause(mut devices) {
+                        running = false
+                    }
+                    continue
+                }
+                let (ui_took, ui_acts) = session.ui.hear(ev, window.seen, mut devices, mut session.settings)
+                if apply_ui_actions(ui_acts.view_of(), mut session, mut devices, mut speaker, now) { running = false }
+                if ui_took { continue }
+            }
+            devices.hear(ev, window.seen, session.game_input(), hold.locked)
+        }
+
+        if closing.due(now) || !running { break }
+
+        // 4. Window state, mode persistence & debounced outer placement tracking.
+        window.look(now)
+        if mode_keeper.sync(window.modes) {
+            placement.moved(now)
+        }
+        let settled_win = (window.modes.pending() is .None) && window.modes.mode == .Windowed
+        let win_min = (window.seen.flags & pe.ffi.sdl3.SEEN_MINIMIZED) != 0u32
+        placement.update(window.id, settled_win, window.modes.pending() is .Some(_), win_min, now)
+        if window.modes.error != mode_error {
+            mode_error = window.modes.error.clone()
+            if !mode_error.is_empty() { std.sys.Stdio.eprintln("player-desktop: ${mode_error}") }
+        }
+
+        // 5. Drain macOS NSAccessibility element press actions (e.g. VoiceOver / desktop_lifecycle::read).
+        loop {
+            let plen = pe.ffi.sdl3.Sdl3Raw.a11y_take_press(mut a11y_buf)
+            if plen == 0u64 { break }
+            let pid = std.text.from_utf8_lossy(a11y_buf[0u64..std.num.min<u64>(plen, 64u64)])
+            screen.used(now, false)
+            let act_ev = std.json.object()
+            act_ev.push("type", interface.j_str("activate"))
+            act_ev.push("node", interface.j_str(pid))
+            let model_now = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
+            let cmds = session.route_ui(act_ev.finish(), model_now)
+            session.ui.sync_input(mut devices, mut hold, window.id)
+            for ci in 0u64..cmds.len() {
+                dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
+            }
+        }
+
+        // 6. Flush queued platform ops (Start/Save/Load/Menu) before ticking & UI evaluation.
+        shown.prepare_menu(mut warm, backend, mut session, picture_size(window.seen), scripted)
+        if !session.ops.is_empty() && tick_worker is .Some(worker) {
+            session.settle_ticks(worker, mut speaker)
+        }
+        flush_desktop_ops(mut session, project, mut devices, mut speaker, now, false)
+        {
+            let cur_level_op = match session.run {
+                .Some(r) => desktop_active_level_id(project, .Some(r.state.play))
+                .None => desktop_active_level_id(project, .None)
+            }
+            let launched = session.stage_replaced
+            session.sync_replacement(mut shown.scene, cur_level_op == shown.shown_level)
+            if launched && cur_level_op != shown.shown_level {
+                shown.measure_transfer(mut session)
+                if shown.select_resident(mut backend, session, cur_level_op, picture_size(window.seen), mut warm) {
+                    session.level_id = cur_level_op.clone()
+                    session.live_transfer = session.live_transfer.next_generation()
+                    shown.begin_transfer(session.live_transfer)
+                }
+            }
+            if cur_level_op != shown.shown_level {
+                let a_view_op: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
+                session.level_id = cur_level_op.clone()
+                let sz_op = picture_size(window.seen)
+                let saved_pretend = shown.pools.pretend_mib
+                let saved_limit = shown.pools.frame_limit_hz
+                let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(backend.wgpu_ctx, 0u64, 50u32)
+                let active_proj_op = session.launch_template(project)
+                let plugins_op: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
+                // A healthy CPU pack remains usable if the two stages
+                // cannot coexist. Keep the normal one-stage GPU budget.
+                let rebuilt_op = if session.ui.surface.package.config.plane is .None &&
+                    warm.key == session.live_current.picture_key() && a_view_op is .Some(a) &&
+                    warm.take_level(cur_level_op) is .Some(prepared) {
+                    let source=if session.live_current.sealed { "" } else { session.root.clone() }
+                    LiveWindowPicture.open_sealed(move prepared, mut backend, a, sz_op, session.wish(), saved_pretend, scripted,
+                        plugins_op, source, pe_stage.shared_level_forward(active_proj_op))
+                } else {
+                    LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.wish(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_op)
+                }
+                match move rebuilt_op {
+                    .Ok(rebuilt) => {
+                        let OpenedWindowPicture { picture: next_pic, lacks: op_lacks } = move rebuilt
+                        for li in 0u64..op_lacks.len() {
+                            if op_lacks[li].starts_with("sealed stage fallback:") {
+                                std.sys.Stdio.eprintln("player-desktop: level '${cur_level_op}': ${op_lacks[li]}")
+                            }
+                        }
+                        next_pic.pools.frame_limit_hz = saved_limit
+                        shown.measure_transfer(mut session)
+                        session.live_transfer = session.live_transfer.next_generation()
+                        next_pic.begin_transfer(session.live_transfer)
+                        let old_pic = std.mem.replace(mut shown, move next_pic)
+                        LiveWindowPicture.close(move old_pic)
+                        shown.scene.reset_cut()
+                    }
+                    .Err(why) => {
+                        std.sys.Stdio.eprintln("player-desktop: failed switching to level '${cur_level_op}': ${why}")
+                    }
+                }
+            }
+        }
+
+        if !scripted {
+            if window.is_hidden() { speaker.pause() } else { speaker.resume() }
+        }
+        let fixed = script_opt is .Some(sc) && sc.fixed_step
+        let capture_audio = fixed && speaker.mode == .File
+        if !capture_audio { speaker.tend(now) }
+        session.ui.sync_ime(window.id)
+        session.ui.sync_input(mut devices, mut hold, window.id)
+
+        // 7. Gamepad polling (skipped in favor of script-owned pads when --script is active).
+        let script_owns_pads = match script_opt { .Some(sc) => sc.pads_overridden, .None => false }
+        if !scripted {
+            let news = devices.read_pads(!session.game_input())
+            if news.lost {
+                if session.ui.script_rt.active {
+                    if session.mode == "playing" {
+                        devices.menu.clear()
+                        session.mode = "paused"
+                        session.paused = true
+                        session.carry = 0i64
+                        devices.let_go()
+                        devices.stop_rumble()
+                    }
+                } else {
+                    let _ = session.pause(mut devices)
+                }
+            }
+            if session.ui.script_rt.active {
+                for key in news.keys {
+                    let model = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
+                    let event = interface.j_obj_kv([("type",interface.j_str("gamepad")),("key",interface.j_str(key)),("source",interface.j_str("device"))])
+                    let cmds = session.route_ui(event,model)
+                    session.ui.sync_input(mut devices, mut hold, window.id)
+                    for cmd in cmds {
+                        dispatch_desktop_command(cmd,mut session,mut closing,mut window,mut devices,mut speaker,mut hold,mut shown.pools,now)
+                    }
+                }
+            } else {
+                if session.ui.is_menu_open() {
+                    let pad_acts = session.ui.hear_pad_keys(news.keys.view_of(), mut session.settings)
+                    if apply_ui_actions(pad_acts.view_of(), mut session, mut devices, mut speaker, now) { running = false }
+                } else {
+                    for k in 0u64..news.keys.len() {
+                        if news.keys[k] == "Back" { let _ = session.pause(mut devices) }
+                    }
+                }
+            }
+        } else if script_owns_pads {
+            if script_opt is .Some(sc) {
+                if devices.focused && any_pad_held(sc.scripted_pads.view_of()) {
+                    screen.used(now, true)
+                }
+                let news = devices.take_pads(sc.scripted_pads.view_of(), !session.game_input())
+                if news.lost && session.mode == "playing" {
+                    devices.menu.clear()
+                    session.mode = "paused"
+                    session.paused = true
+                    session.carry = 0i64
+                    devices.let_go()
+                    devices.stop_rumble()
+                }
+            }
+        }
+
+        if !scripted && window.is_hidden() && cli.max_frames == 0u32 {
+            closing.hidden()
+            if session.ui.script_rt.active {
+                if session.mode == "playing" || session.mode == "replay" {
+                    session.mode = "paused"
+                    session.paused = true
+                    session.carry = 0i64
+                    devices.stop_rumble()
+                    devices.let_go()
+                }
+            } else { let _ = session.pause(mut devices) }
+        }
+        let win_hidden_eff = match script_opt { .Some(sc) => sc.hidden, .None => window.is_hidden() }
+        let has_mouse = !cli.script_hidden && session.game_input() && devices.focused && !win_hidden_eff && window.modes.pending() is .None
+        if hold.sync(window.id, has_mouse) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
+        hold.point(window.id, session.ui.surface.pointer_shape())
+        if session.fault.is_empty() && !session.ui.script_rt.active && session.paused != pause_told {
+            pause_told = session.paused
+            let own = play_title(session.name, [])
+            window.set_title(if session.paused { "${own} - paused" } else { own })
+        }
+        clock.mark(CPU_EVENTS, std.perf.now_ns())
+
+        // 8. Display keep-awake check (`display.keptOn`).
+        let watched_now = devices.focused && !win_hidden_eff && screen.watched(now, session.mode)
+        if watched_now && screen.due(now) {
+            let _ = pe.ffi.sdl3.Sdl3Raw.awake_touch()
+        }
+
+        // 9. Simulation ticks (paused/menu do not advance carry!).
+        let wall_ns = if now >= last { now - last } else { 0u64 }
+        let dt_ns = capture_step_ns(fixed, wall_ns, session.carry)
+        // Only the ticks below can change this run before we compare its
+        // destination. A load, retry or editor swap may name the same cells
+        // in a different world and must take the full open_project path.
+        let here: Option<u32> = if !session.scene_reload_needed && shown.scene.is_staged()
+            && session.run is .Some(current) && current.state.play.runtime.levels is .Some(levels)
+            && levels.stream is .Some(_) && levels.active_level == shown.shown_level {
+            .Some(levels.transitions)
+        } else { .None }
+        let ticks_played = if tick_worker is .Some(worker) {
+            session.step_with_worker(dt_ns, mut devices, hold.locked, mut speaker, now, .Some(worker))
+        } else {
+            session.step_turn(dt_ns, mut devices, hold.locked, mut speaker, now)
+        }
+        // #if pe-network
+        if session.multiplayer is .Some(_) {
+            let mp_now_ms = ((now - started_ns) / 1_000_000u64).to_u32()
+            let _ = session.pump_multiplayer_transport(mut speaker, mp_now_ms)
+        }
+        // #endif pe-network
+        let switched_level = false
+        if ticks_played > 0u32 {
+            let a_view_lvl: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
+            let cur_level = desktop_active_level_id(project, a_view_lvl)
+            if here is .Some(before) && a_view_lvl is .Some(a)
+                && a.runtime.levels is .Some(lv) && lv.stream is .Some(_)
+                && lv.transitions != before {
+                shown.scene.relocate(a, session.tick())
+                shown.shown_level = cur_level.clone()
+                session.level_id = cur_level.clone()
+                switched_level = true
+            }
+            if cur_level != shown.shown_level {
+                session.level_id = cur_level.clone()
+                let sz_lvl = picture_size(window.seen)
+                let saved_pretend = shown.pools.pretend_mib
+                let saved_limit = shown.pools.frame_limit_hz
+                let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(backend.wgpu_ctx, 0u64, 50u32)
+                let active_proj_lvl = session.launch_template(project)
+                let plugins_lvl: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
+                match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.wish(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_lvl) {
+                    .Ok(rebuilt) => {
+                        let OpenedWindowPicture { picture: next_pic, lacks: lvl_lacks } = move rebuilt
+                        for li in 0u64..lvl_lacks.len() {
+                            if lvl_lacks[li].starts_with("sealed stage fallback:") {
+                                std.sys.Stdio.eprintln("player-desktop: level '${cur_level}': ${lvl_lacks[li]}")
+                            }
+                        }
+                        next_pic.pools.frame_limit_hz = saved_limit
+                        shown.measure_transfer(mut session)
+                        session.live_transfer = session.live_transfer.next_generation()
+                        next_pic.begin_transfer(session.live_transfer)
+                        let old_pic = std.mem.replace(mut shown, move next_pic)
+                        LiveWindowPicture.close(move old_pic)
+                        shown.scene.reset_cut()
+                        switched_level = true
+                    }
+                    .Err(why) => {
+                        std.sys.Stdio.eprintln("player-desktop: failed switching to level '${cur_level}': ${why}")
+                    }
+                }
+            }
+            if !switched_level {
+                if session.run is .Some(r) {
+                    if ticks_played > 0u32 { shown.scene.tick(r.state.play, ticks_played) }
+                }
+            }
+        }
+        session.take_captions(mut speaker,now)
+        last = now
+        if fault_told && session.fault.is_empty() {
+            fault_told = false
+            window.set_title(play_title(session.name, []))
+            shown.scene.reset_cut()
+        }
+        if !fault_told && !session.fault.is_empty() {
+            fault_told = true
+            let why = "stopped at tick ${session.tick()}: ${session.fault}"
+            std.sys.Stdio.eprintln("player-desktop: '${session.name}' ${why}")
+            let hint = if session.can_retry_fault() { "Press R to restart - " } else { "" }
+            window.set_title("${session.name} - ${hint}${why}")
+        }
+        clock.mark(CPU_UPDATE, std.perf.now_ns())
+
+        // 10. Opt-in `--live-stdin` editor poll between frames.
+        if editor is .Some(ed) && ed.receive_live_request() is .Some(req) {
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
+            shown.measure_transfer(mut session)
+            let reply = handle_live_stdin_request(req,mut session,times)
+            if shown.reload_live(mut session,project,mut backend,picture_size(window.seen),scripted) is .Err(why) {
+                let failure = "Live picture failed: ${why}"
+                ed.reply_live(handle_live_stdin_request(.Err(failure.clone()),mut session,times))
+                record_session_failure(mut session,mut devices,failure,pictures,now)
+                let _ = hold.sync(window.id,false)
+                return .Ok(1u8)
+            }
+            if session.run is .Some(rr) && rr.template() is .Some(rp) {
+                sync_desktop_device_controls(mut devices, session.root, rp)
+            }
+            ed.reply_live(reply)
+        }
+
+        // 10b. Automatic Venom script / package / compiled menu hot-reload polling (250 ms cadence).
+        if !scripted && now >= session.dev_last_poll_ns + 250_000_000u64 {
+            session.dev_last_poll_ns = now
+            if session.dev_reload_pending() {
+                if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
+                match session.poll_dev_reload() {
+                    .Ok(true) => {
+                        if session.run is .Some(rr) && rr.template() is .Some(rp) {
+                            sync_desktop_device_controls(mut devices, session.root, rp)
+                        }
+                        session.ui.notice = "Hot-reloaded Venom scripts"
+                    }
+                    .Ok(false) => {}
+                    .Err(why) => {
+                        let msg = "Venom reload failed: ${why}"
+                        std.sys.Stdio.eprintln("player-desktop: ${msg}")
+                        session.ui.notice = move msg
+                    }
+                }
+            }
+        }
+
+        // 11. Evaluate `interface.pui` `view(u)` (in logical points), apply view commands, notify `closing.seen()`, and sync macOS NSAccessibility!
+        if session.ui.script_rt.active {
+            let closing_asked = closing.requested()
+            let ui_model = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
+            let log_w = if window.seen.logical_w > 0u32 { window.seen.logical_w } else { window.seen.pixel_w }
+            let log_h = if window.seen.logical_h > 0u32 { window.seen.logical_h } else { window.seen.pixel_h }
+            let density = desktop_ui_pixel_ratio(window.seen)
+            let updated = match session.prepare_plane(log_w,log_h,density) {
+                .Ok(_) => session.ui.update_scripted(move ui_model, session.settings, log_w, log_h, density, elapsed_ms)
+                .Err(e) => Result<Vec<std.json.Value>,str>.Err(e)
+            }
+            match updated {
+                .Ok(view_cmds) => {
+                    session.ui.sync_input(mut devices, mut hold, window.id)
+                    for ci in 0u64..view_cmds.len() {
+                        dispatch_desktop_command(view_cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
+                    }
+                }
+                .Err(why) => {
+                    let msg = "UI update failed: ${why}"
+                    if session.ui.notice != msg { std.sys.Stdio.eprintln(msg) }
+                    session.ui.notice = move msg
+                }
+            }
+            if closing_asked {
+                closing.seen()
+            }
+            let sem = session.ui.accessibility_semantics()
+            let a11y_nodes = build_a11y_nodes(sem.view_of(), session.ui.surface.router.input.focus)
+            pe.ffi.sdl3.Sdl3Raw.a11y_set_nodes(a11y_nodes.view_of())
+            if closing.due(now) { break }
+        } else if closing.requested() {
+            closing.seen()
+            if closing.due(now) { break }
+        }
+
+        // 12. Render frame + optional `--script` PNG capture.
+        let pending_cap_path: Option<str> = .None
+        if !win_hidden_eff {
+            if script_opt.take() is .Some(sc) {
+                pending_cap_path = sc.pending_capture.take()
+                script_opt = .Some(move sc)
+            }
+        }
+        let capture_now = pending_cap_path is .Some(_)
+        drawn = if win_hidden_eff {
+            false
+        } else {
+            match shown.show(mut backend, window.seen, mut session, devices, elapsed_ms, capture_now, scripted, mut clock) {
+                .Ok(did) => did
+                .Err(err) => {
+                    backend.defer_present(false)
+                    let tick_now = session.tick()
+                    let choices = std.mem.replace(mut backend.choices, BackendChoices {})
+                    let said = if err.contains("the graphics card refused the picture") {
+                        choices.refused(backend.selected, err)
+                        err.clone()
+                    } else {
+                        session.gpu_recovery.check_loss(err, tick_now, pictures, std.perf.now_ns())?
+                    }
+                    let _ = hold.sync(window.id, false)
+                    devices.stop_rumble()
+                    devices.let_go()
+                    let saved_ray_switch = backend.ray_switch
+                    backend.close()
+                    let sz = picture_size(window.seen)
+                    let a_view: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
+                    let reopened = match move open_window_graphics(
+                        move choices, window.surface, saved_ray_switch, session.root, project, a_view,
+                        sz, session.wish(), shown.pools.pretend_mib, scripted,
+                        session.ui.surface.package.config.plane is .Some(_),
+                    ) {
+                        .Ok(value) => move value
+                        .Err(e) => return .Err(GpuRecovery.failed_reopen(said, e))
+                    }
+                    let OpenedBackend { gpu: next_gpu, opened: next_opened } = move reopened
+                    next_gpu.launch = backend.launch
+                    backend = move next_gpu
+                    times.restart_gpu()
+                    gpu_rows.clear()
+                    if measuring_gpu && !backend.measure_gpu(true) {
+                        session.ui.notice = "This graphics card cannot time work between passes"
+                    }
+                    session.live_format = .Some(backend.texture_format())
+                    gpu_rows.clear()
+                    let OpenedWindowPicture { picture: next_pic, lacks: _ } = move next_opened
+                    shown.measure_transfer(mut session)
+                    session.live_transfer = session.live_transfer.next_generation()
+                    next_pic.begin_transfer(session.live_transfer)
+                    let old_pic = std.mem.replace(mut shown, move next_pic)
+                    LiveWindowPicture.close(move old_pic)
+                    shown.scene.reset_cut()
+                    session.gpu_recovery.note_recovered(tick_now, pictures)
+                    std.sys.Stdio.eprintln("player-desktop: recovered graphics device at tick ${tick_now}: ${said}")
+                    false
+                }
+            }
+        }
+        if drawn {
+            let (alpha, _) = session.presentation_clock()
+            devices.presented(session.mode == "playing" && session.is_playing(), now, alpha)
+            pictures += 1u32
+            if capture_audio { speaker.tend(now, PLAY_TICKS_PER_SEC) }
+            shown.scene.note_resizes(shown.keeper, pictures)
+            times.record_measured_tick(.Some(pictures), session.tick(), frame_target_ms(window.seen.refresh_hz), clock)
+            if backend.launch.first is .None { backend.launch.presented(std.perf.now_ns()) }
+            drain_and_record_gpu_timings(backend, mut times, mut gpu_rows)
+            shown.scene.screen_timings(backend)
+            session.settings.video.feedback(pictures, wall_ns, window.seen.refresh_hz, gpu_rows, (backend.features & pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY) != 0u32, shown)
+            // Fulfill pending `--script` `{"capture": "..."}` PNG screenshot.
+            if script_opt.take() is .Some(sc) {
+                sc.frames += 1u64
+                if pending_cap_path.take() is .Some(cap_path) {
+                    let sz = picture_size(window.seen)
+                    match backend.take_window_capture(sz) {
+                        .Ok(rgba) => {
+                            if !sc.pending_passes.is_empty() {
+                                capture_scene_passes(backend.wgpu_ctx, mut shown.keeper, shown.scene, cap_path, sc.pending_passes.view_of())?
+                                write_capture_png(cap_path, sz, rgba.view_of())?
+                                sc.pending_passes.clear()
+                            } else if encode_rgba8_png(sz[0u64], sz[1u64], rgba.view_of()) is .Ok(png) {
+                                let _ = try std.sys.Fs.write(cap_path, png)
+                            }
+                        }
+                        .Err(why) => {
+                            // The legacy fallback can draw again. A pass set must have exactly one source frame.
+                            if !sc.pending_passes.is_empty() { return .Err("capture failed for ${cap_path}: ${why}") }
+                            if !shown.scene.swapchain_present && shown.scene.request_readback(mut shown.keeper).is_ok() {
+                                if send_and_wait(backend.wgpu_ctx, mut shown.keeper).is_ok() {
+                                    if picture_rows(backend.wgpu_ctx, sz) is .Ok(rgba) {
+                                        if encode_rgba8_png(sz[0u64], sz[1u64], rgba.view_of()) is .Ok(png) {
+                                            let _ = try std.sys.Fs.write(cap_path, png)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                script_opt = .Some(move sc)
+            }
+            // Windowed `--crash-test` triggers after the first presented frame.
+            if !crash_triggered {
+                if cli.crash_test is .Some(kind) {
+                    crash_triggered = true
+                    let trial_code = pe.ffi.crash.parse_trial_flag(kind)
+                    if trial_code != pe.ffi.crash.TRIAL_NONE && trial_code != pe.ffi.crash.TRIAL_DEVICE {
+                        pe.ffi.crash.CrashRaw.run_trial(trial_code)
+                    }
+                }
+            }
+        } else if pending_cap_path.take() is .Some(cap_path) {
+            if script_opt.take() is .Some(sc) {
+                sc.pending_capture = .Some(move cap_path)
+                script_opt = .Some(move sc)
+            }
+        }
+
+        // 13. Advance `--script` steps after frame presentation.
+        let step_now = std.perf.now_ns()
+        if warm.pending.is_empty() && script_opt.take() is .Some(sc) {
+            if drawn { clock.mark(CPU_AFTER, step_now) }
+            drain_and_record_gpu_timings(backend, mut times, mut gpu_rows)
+            shown.scene.screen_timings(backend)
+            let watched_script = devices.focused && screen.watched(step_now, session.mode)
+            shown.measure_transfer(mut session)
+            let page_resizing = shown.scene.page_resizing()
+            let scene: view ShownScene = shown.scene
+            let step_res = step_desktop_script(
+                mut sc, mut session, mut closing, mut window, mode_keeper, backend, shown.keeper, scene, mut shown.pools, gpu_rows, page_resizing,
+                mut devices, mut speaker, mut hold, mut screen, watched_script, mut times, pictures, step_now, tick_worker,
+            )
+            script_opt = .Some(move sc)
+            match step_res {
+                .Ok(keep_going) => {
+                    if !keep_going { running = false }
+                }
+                .Err(reason) => {
+                    record_session_failure(mut session, mut devices, reason, pictures, step_now)
+                    let _ = hold.sync(window.id, false)
+                    return .Ok(1u8)
+                }
+            }
+        }
+        // Ordinary UI events and script commands share this transition.
+        if session.scene_reload_needed {
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
+            if shown.reload_live(mut session,project,mut backend,picture_size(window.seen),scripted) is .Err(why) {
+                record_session_failure(mut session,mut devices,"Live picture failed: ${why}",pictures,step_now)
+                let _ = hold.sync(window.id,false)
+                return .Ok(1u8)
+            }
+            if session.run is .Some(rr) && rr.template() is .Some(rp) {
+                sync_desktop_device_controls(mut devices, session.root, rp)
+            }
+        }
+        if scripted {
+            if shown.pools.measure_gpu.take() is .Some(on) {
+                measuring_gpu = on
+                if !backend.measure_gpu(on) && on {
+                    session.ui.notice = "This graphics card cannot time work between passes"
+                }
+            }
+            if shown.pools.force_poll {
+                let _ = shown.follow_memory(backend, std.perf.now_ns())
+            }
+            if closing.due(step_now) { break }
+        }
+
+        if drawn { clock.mark(if scripted { CPU_SCRIPT } else { CPU_AFTER }, std.perf.now_ns()) }
+        let active = session.is_playing()
+        let pause_ms = session.settings.video.cadence.wait_ms(frame_start_ns.to_f64() * 0.000001f64, std.perf.now_ns().to_f64() * 0.000001f64, active)
+        if pause_ms > 0i64 { std.sys.Clock.sleep(std.time.millis(pause_ms)) }
+
+        let returned_ns = std.perf.now_ns()
+        if drawn {
+            clock.mark(if pause_ms > 0i64 { CPU_EVENT_WAIT } else { CPU_AFTER }, returned_ns)
+            times.finish_frame(pictures, clock, !shown.scene.swapchain_present)
+        }
+        clock = FrameClock.start(returned_ns)
+        if cli.max_frames > 0u32 && turns >= cli.max_frames { break }
+    }
+    let _ = hold.sync(window.id, false)
+    if !cli.live_stdin && !scripted {
+        let _ = try std.sys.Stdio.write_out(
+            "windowed_frames=${pictures} tick=${session.tick()} digest=${session.digest()} sound=${speaker.state} frame_times=${times.report_json()}\n",
+        )
+    }
+    .Ok(0u8)
+}
+

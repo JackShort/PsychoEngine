@@ -1,0 +1,619 @@
+/// CLI pack/serve commands, fork management, install/pin/rollback, browser, and skill handlers.
+namespace pe
+
+/// Says that an export starts with a build of minutes, so that nobody takes it for a stopped one.
+fn tell_linked_build(kind: engine.LinkedKind, home: str, project_dir: str, p: engine.Project)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if engine.builds_linked_player(kind, .Some(home.clone()), project_dir, p) {
+        std.sys.Stdio.eprintln("Building the player of '${p.game.id}' first, with its packages as they are now. This takes a few minutes and is kept for the next export.")
+    }
+}
+
+/// Packs a project (or blank demo project) into `output_dir` with live Brotli + Gzip + BLAKE3
+/// dedup + optional deterministic PKZIP archive, then verifies every emitted file.
+/// For a real `--project` directory, uses `engine.export_web_project` with the exact same
+/// options as `build.create` so `pe pack` and `build.create` produce identical build IDs and manifests.
+pub fn run_pack_command(
+    project_dir: Option<str>,
+    output_dir: str,
+    profile: str,
+    compressed_only: bool,
+    zip_out: Option<str>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let opts = engine.ExportOptions.from_profile(profile, compressed_only, .None)?
+    if project_dir is .Some(pdir) {
+        let proj = engine.read_project_dir(pdir)?
+        let home = engine.discover_engine_home(.None)
+        let include_frontend = engine.has_linked_rules(proj) || worker_has_web_frontend(home)
+        let req = engine.WebExportRequest {
+            project_dir: pdir.clone()
+            output_dir: output_dir.clone()
+            engine_home: .Some(home)
+            options: opts
+            previous_dir: .None
+            reuse_mode: .DevImmutable
+            debug_draw: false
+            zip_output: match zip_out { .Some(z) => .Some(z.clone()), .None => .None }
+            include_frontend
+        }
+        let rep = engine.export_web_project(proj, req, exchange_reader())?
+        let jb = engine.JsonOut.with_capacity(384u64)
+        jb.push_raw("{\"ok\":true,\"build\":")
+        jb.push_str(rep.build_id)
+        jb.push_raw(",\"project\":")
+        jb.push_str(rep.project_id)
+        jb.push_raw(",\"output\":")
+        jb.push_str(output_dir)
+        jb.push_raw(",\"wire\":")
+        jb.push_str(engine.WIRE_FORMAT)
+        jb.push_raw(",\"manifestSha256\":")
+        jb.push_str(rep.manifest_sha256)
+        jb.push_raw(",\"verifiedEntries\":")
+        jb.push_u64(rep.file_count)
+        jb.push_raw(",\"emittedFiles\":")
+        jb.push_u64(rep.file_count)
+        if rep.zip_path is .Some(zp) {
+            jb.push_raw(",\"zip\":")
+            jb.push_str(zp)
+            jb.push_raw(",\"zipBytes\":")
+            jb.push_u64(rep.zip_bytes)
+        }
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    let proj = engine.Project.blank("pe-bundle", "PsychoEngine Bundle")
+    let extra = pe_codec.SortedMap.new<Vec<u8>>()
+    let bundle = engine.pack_project_bundle(proj, extra, opts, exchange_reader())?
+    let verified = engine.verify_packed_bundle(bundle)?
+
+    let _ = bundle.write_dir(output_dir)?
+
+    let zip_bytes: u64 = 0u64
+    if zip_out is .Some(zpath) {
+        let zdata = engine.write_zip_archive(bundle.files)
+        zip_bytes = zdata.len()
+        if (try std.sys.Fs.write(zpath, zdata)).is_err() {
+            return .Err(engine.EngineFault.new("io_error", "failed to write zip '${zpath}'"))
+        }
+    }
+
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"ok\":true,\"build\":")
+    jb.push_str(bundle.build_id)
+    jb.push_raw(",\"project\":")
+    jb.push_str(bundle.project_id)
+    jb.push_raw(",\"output\":")
+    jb.push_str(output_dir)
+    jb.push_raw(",\"wire\":")
+    jb.push_str(bundle.wire_format)
+    jb.push_raw(",\"manifestSha256\":")
+    jb.push_str(bundle.manifest_sha256)
+    jb.push_raw(",\"verifiedEntries\":")
+    jb.push_u64(verified)
+    jb.push_raw(",\"emittedFiles\":")
+    jb.push_u64(bundle.files.len())
+    if zip_out is .Some(zp) {
+        jb.push_raw(",\"zip\":")
+        jb.push_str(zp)
+        jb.push_raw(",\"zipBytes\":")
+        jb.push_u64(zip_bytes)
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+pub struct ServeOptions {
+    pub dir: str
+    pub port: u16
+    pub once: bool
+    pub self_test: bool
+}
+
+/// Serves a static folder over local loopback HTTP/1.1 via `std.sys.Net`.
+/// In `--self-test` mode, binds an ephemeral loopback port (`0`), connects to itself, executes
+/// a live HTTP/1.1 `GET /manifest.json` (or `/index.html`) request, verifies `200 OK`, and exits!
+pub fn run_serve_command(
+    opts_in: ServeOptions,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let dir = opts_in.dir
+    let bind_port: u16 = if opts_in.self_test { 0u16 } else { opts_in.port }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, bind_port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32, v6_only: .None }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { .. } => return .Err(engine.EngineFault.new("net_error", "failed to bind 127.0.0.1:${bind_port}"))
+    }
+    let actual_port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => bind_port }
+
+    if opts_in.self_test {
+        // Connect loopback client to verify listener + HTTP/1.1 framing end-to-end
+        let dial_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, actual_port)
+        let client = std.sys.Net.connect(dial_addr, .None) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move listener)
+                return .Err(engine.EngineFault.new("net_error", "self-test loopback connect failed"))
+            }
+        }
+        let target_path = if (std.sys.Fs.exists("${dir}/manifest.json") catch { std.sys.IoError { .. } => false }) { "/manifest.json" } else { "/index.html" }
+        let req_wire = "GET ${target_path} HTTP/1.1\r\nHost: 127.0.0.1:${actual_port}\r\n\r\n"
+        std.sys.Net.send(client, req_wire) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                return .Err(engine.EngineFault.new("net_error", "self-test client send failed"))
+            }
+        }
+
+        let peer = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                return .Err(engine.EngineFault.new("net_error", "self-test accept failed"))
+            }
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = std.sys.Net.recv(peer, mut req_buf) catch { std.sys.IoError { .. } => 0u64 }
+        let resp_wire = serve_one_http_request(dir, std.text.from_utf8_lossy(req_buf.view_of()))
+        std.sys.Net.send(peer, resp_wire.view_of()) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move peer)
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                return .Err(engine.EngineFault.new("net_error", "self-test server send failed"))
+            }
+        }
+        std.sys.Net.close_quiet(move peer)
+
+        let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Net.recv(client, mut resp_buf) catch { std.sys.IoError { .. } => 0u64 }
+        let resp_txt = std.text.from_utf8_lossy(resp_buf.view_of())
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move listener)
+
+        let ok200 = resp_txt.starts_with("HTTP/1.1 200 OK")
+        return .Ok("{\"ok\":${if ok200 { "true" } else { "false" }},\"url\":\"http://127.0.0.1:${actual_port}\",\"path\":\"${target_path}\",\"status\":${if ok200 { "200" } else { "404" }},\"bytes\":${resp_txt.len()}}")
+    }
+
+    std.sys.Stdio.write_out("{\"serving\":\"http://127.0.0.1:${actual_port}\",\"dir\":\"${dir}\"}\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("pe serve: stdout write failed")
+    }
+    let served: u64 = 0u64
+    loop {
+        let peer = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        let req_buf = std.bytes.Bytes.with_capacity(4096u64)
+        let n = std.sys.Net.recv(peer, mut req_buf) catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0u64 {
+            let wire = serve_one_http_request(dir, std.text.from_utf8_lossy(req_buf.view_of()))
+            std.sys.Net.send(peer, wire.view_of()) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("pe serve: peer write failed")
+            }
+        }
+        std.sys.Net.close_quiet(move peer)
+        served += 1u64
+        if opts_in.once { break }
+    }
+    std.sys.Net.close_quiet(move listener)
+    .Ok("{\"ok\":true,\"served\":${served},\"port\":${actual_port}}")
+}
+
+fn serve_one_http_request(dir: str, raw_http: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let req = match engine.parse_http_request(raw_http) {
+        .Ok(r) => move r
+        .Err(_) => return engine.encode_http_binary_response(
+            engine.http_text_response(400u32, "Bad Request", "text/plain", "bad request"),
+            false,
+        )
+    }
+    let head_only = req.method == "HEAD"
+    let rel = match engine.sanitize_web_static_rel_path(req.path) {
+        .Ok(r) => r
+        .Err(no) => return engine.encode_http_binary_response(
+            engine.http_text_response(no.status, no.reason, "application/json; charset=utf-8", no.fault.to_envelope_json("http")),
+            head_only,
+        )
+    }
+    let full = match engine.resolve_web_static_file(dir, req.path) {
+        .Ok(p) => p
+        .Err(no) => return engine.encode_http_binary_response(
+            engine.http_text_response(no.status, no.reason, "text/plain", no.fault.message),
+            head_only,
+        )
+    }
+    let body = std.sys.Fs.read(full) catch {
+        std.sys.IoError { .. } => return engine.encode_http_binary_response(
+            engine.http_text_response(404u32, "Not Found", "text/plain", "not found"),
+            head_only,
+        )
+    }
+    let mime = engine.mime_type_for_path(rel)
+    engine.encode_http_binary_response(engine.HttpBinaryResponse {
+        status: 200u32
+        reason: "OK"
+        content_type: mime
+        extra_headers: ""
+        body: move body
+    }, head_only)
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level CLI Execution Router (`execute_cli`)
+// ---------------------------------------------------------------------------
+
+fn cli_handle_pack(args: [str], pretty: bool) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, pe.ffi.codecs.CodecsRaw } {
+    let out_dir = match extract_flag_value(args, "output") { .Some(o) => o, .None => "dist/web" }
+    let profile = match extract_flag_value(args, "profile") { .Some(p) => p, .None => "portable" }
+    let comp_only = has_flag(args, "--compressed-only")
+    let zip_out = extract_flag_value(args, "zip")
+    let proj_dir: Option<str> = if has_flag(args, "--blank") {
+        .None
+    } else {
+        extract_flag_value(args, "project")
+    }
+    match run_pack_command(proj_dir, out_dir, profile, comp_only, zip_out) {
+        .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("pack")), output_text: .None, pretty }
+    }
+}
+
+fn cli_handle_fork(op: str, args: [str], home: str, pretty: bool) -> CliOutcome
+needs { std.sys.Env, std.sys.Fs } {
+    let sub = if op == "fork" {
+        if args.len() > 1u64 { args[1u64].clone() } else { "" }
+    } else {
+        let ob: [u8] = op
+        std.text.from_utf8_lossy(ob[5u64..ob.len()])
+    }
+    let path_opt = extract_flag_value(args, "path")
+    let res: Result<str, engine.EngineFault> = if sub == "init" {
+        match (path_opt, extract_flag_value(args, "project")) {
+            (.Some(fdir), .Some(pdir)) => {
+                let up = match extract_flag_value(args, "upstream") { .Some(u) => u, .None => home.clone() }
+                let pname = match extract_flag_value(args, "name") { .Some(n) => n, .None => "fork-game" }
+                match ForkWorkspace.init(ForkInitParams {
+                    fork_dir: fdir
+                    upstream_src_dir: up
+                    project_dir: pdir
+                    project_name: pname
+                }) {
+                    .Ok(ws) => ws.status_json()
+                    .Err(e) => .Err(e)
+                }
+            }
+            _ => .Err(engine.EngineFault.new("invalid_request", "fork init requires --path <DIR> --project <DIR>"))
+        }
+    } else if sub == "status" {
+        match path_opt {
+            .Some(fdir) => match ForkWorkspace.open(fdir) { .Ok(ws) => ws.status_json(), .Err(e) => .Err(e) }
+            .None => .Err(engine.EngineFault.new("invalid_request", "fork status requires --path <DIR>"))
+        }
+    } else if sub == "record-revision" {
+        match (path_opt, extract_flag_value(args, "build")) {
+            (.Some(fdir), .Some(bid)) => match ForkWorkspace.open(fdir) {
+                .Ok(ws) => match hash_directory_tree("${ws.dir}/edit", false) {
+                    .Ok(ed) => match ws.record_revision(seal_file_tree(ed), bid) {
+                        .Ok(id) => .Ok("{\"id\":\"${id}\"}")
+                        .Err(e) => .Err(e)
+                    }
+                    .Err(e) => .Err(e)
+                }
+                .Err(e) => .Err(e)
+            }
+            _ => .Err(engine.EngineFault.new("invalid_request", "fork record-revision requires --path <DIR> --build <ID>"))
+        }
+    } else if sub == "qualify" {
+        match (path_opt, extract_flag_value(args, "reference"), extract_flag_value(args, "candidate")) {
+            (.Some(fdir), .Some(ref_id), .Some(cand_id)) => match ForkWorkspace.open(fdir) {
+                .Ok(ws) => {
+                    let data_j = match extract_flag_value(args, "delta") { .Some(s) => s, .None => "{}" }
+                    let trials_j = match extract_flag_value(args, "trials") { .Some(s) => s, .None => "[]" }
+                    let lim_opt: Option<f64> = match extract_flag_value(args, "max-regression") {
+                        .Some(s) => match engine.parse_json_obj("{\"maxRegression\":${s}}") {
+                            .Ok(v) => match parse_max_regression(v) { .Ok(l) => l, .Err(_) => .None }
+                            .Err(_) => .None
+                        }
+                        .None => .None
+                    }
+                    let judged: JudgeTime = match (engine.parse_json_obj(data_j), try std.json.Value.parse(trials_j)) {
+                        (.Ok(dv), .Ok(tv)) => judge_abba_timing(dv, tv, lim_opt)
+                        _ => .Within
+                    }
+                    let within = judged.within_opt()
+                    let eligible = within == .Some(true)
+                    match ws.record_qualification(ref_id, cand_id, eligible, within) {
+                        .Ok(pid) => .Ok("{\"proof\":\"${pid}\",\"eligible\":${if eligible { "true" } else { "false" }}}")
+                        .Err(e) => .Err(e)
+                    }
+                }
+                .Err(e) => .Err(e)
+            }
+            _ => .Err(engine.EngineFault.new("invalid_request", "fork qualify requires --path <DIR> --reference <64-hex> --candidate <64-hex>"))
+        }
+    } else if sub == "verify" {
+        match (path_opt, extract_flag_value(args, "id")) {
+            (.Some(fdir), .Some(id)) => match ForkWorkspace.open(fdir) {
+                .Ok(ws) => match ws.verify_revision(id) {
+                    .Ok(v) => .Ok(std.json.encode<std.json.Value>(v))
+                    .Err(e) => .Err(e)
+                }
+                .Err(e) => .Err(e)
+            }
+            _ => .Err(engine.EngineFault.new("invalid_request", "fork verify requires --path <DIR> --id <64-hex>"))
+        }
+    } else if sub == "pin" || sub == "rollback" {
+        let gen_val: u64 = match extract_flag_value(args, "generation") {
+            .Some(g) => std.num.parse_u64(g) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+            .None => 0u64
+        }
+        match path_opt {
+            .Some(fdir) => match ForkWorkspace.open(fdir) {
+                .Ok(ws) => match ws.select_pin(
+                    gen_val,
+                    extract_flag_value(args, "id"),
+                    extract_flag_value(args, "proof"),
+                    sub == "rollback",
+                ) {
+                    .Ok(st) => .Ok(st.to_json())
+                    .Err(e) => .Err(e)
+                }
+                .Err(e) => .Err(e)
+            }
+            .None => .Err(engine.EngineFault.new("invalid_request", "fork ${sub} requires --path <DIR>"))
+        }
+    } else if sub == "remap" {
+        let cache = match path_opt { .Some(p) => "${p}/cache", .None => "/tmp/pe-fork/cache" }
+        match build_remap_rules(cache, std.sys.Env.var("HOME"), std.sys.Env.var("BLOOD_STD_STORE")) {
+            .Ok(rules) => {
+                if extract_flag_value(args, "verify-artifact") is .Some(art_path) {
+                    let raw_b = std.sys.Fs.read(art_path) catch {
+                        std.sys.IoError { .. } => return CliOutcome {
+                            exit_code: 1u8
+                            output_json: .Some(engine.EngineFault.new("io_error", "failed to read '${art_path}'").to_envelope_json("fork.remap"))
+                            output_text: .None
+                            pretty
+                        }
+                    }
+                    if verify_no_leaked_paths(rules.view_of(), raw_b.view_of()) is .Err(e) {
+                        return CliOutcome { exit_code: 1u8, output_json: .Some(e.to_envelope_json("fork.remap")), output_text: .None, pretty }
+                    }
+                }
+                let flags = encode_remap_flags(rules.view_of())
+                let jb = engine.JsonOut.with_capacity(256u64)
+                jb.push_raw("{\"count\":")
+                jb.push_u64(rules.len())
+                jb.push_raw(",\"encoded\":")
+                jb.push_str(flags)
+                jb.push_byte(125u8)
+                .Ok(jb.into_str())
+            }
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Err(engine.EngineFault.new("invalid_request", "choose fork init, status, record-revision, qualify, verify, pin, rollback, or remap"))
+    }
+    match res {
+        .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("fork.${sub}")), output_text: .None, pretty }
+    }
+}
+
+enum ServeCliPlan {
+    Immediate { outcome: CliOutcome }
+    RunDaemon { opts: DaemonOptions }
+}
+
+fn parse_serve_cli(
+    op: str, args: [str], socket_opt: Option<str>, home: str, pretty: bool,
+) -> ServeCliPlan needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Process } {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        return .Immediate { outcome: CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CLI_HELP), pretty: false } }
+    }
+    let sock_opt: Option<str> = match extract_flag_value(args, "socket") {
+        .Some(s) => .Some(s)
+        .None => match socket_opt { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+    if op == "daemon" && sock_opt is .None {
+        match std.sys.Env.var("ENGINE_SOCKET") {
+            .Some(s) => { if !s.is_empty() { sock_opt = .Some(s) } }
+            .None => {}
+        }
+        if sock_opt is .None {
+            let fault = engine.EngineFault.new("missing_argument", "pe daemon needs --socket with the full path of its socket, or the name of its pipe on Windows. pe serve answers over HTTP without one")
+            return .Immediate { outcome: CliOutcome { exit_code: 1u8, output_json: .Some(fault.to_envelope_json(op)), output_text: .None, pretty } }
+        }
+    }
+    let http_flag = extract_flag_value(args, "http")
+    let port_flag = extract_flag_value(args, "port")
+    let proj_opt = extract_flag_value(args, "project")
+    let serve_dir = match extract_flag_value(args, "path") {
+        .Some(d) => d
+        .None => match extract_flag_value(args, "dir") {
+            .Some(d) => d
+            .None => {
+                let found = "."
+                let idx: u64 = 1u64
+                while idx < args.len() {
+                    let tok = args[idx]
+                    if tok.starts_with("--") {
+                        if !tok.contains("=") && tok != "--once" && tok != "--self-test" && tok != "--pretty" && tok != "--json" && tok != "--quiet" {
+                            idx += 2u64
+                        } else {
+                            idx += 1u64
+                        }
+                        continue
+                    }
+                    found = tok.clone()
+                    break
+                }
+                found
+            }
+        }
+    }
+    if has_flag(args, "--self-test") && (sock_opt is .None) {
+        let p_u64: u64 = match http_flag {
+            .Some(s) => std.num.parse_u64(s) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+            .None => match port_flag {
+                .Some(s) => std.num.parse_u64(s) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+                .None => 0u64
+            }
+        }
+        let outcome = match run_serve_command(ServeOptions {
+            dir: serve_dir
+            port: p_u64.to_u16()
+            once: true
+            self_test: true
+        }) {
+            .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+        }
+        return .Immediate { outcome }
+    }
+    let http_port_opt: Option<u16> = match http_flag {
+        .Some(s) => .Some((std.num.parse_u64(s) catch { std.Malformed => 0u64, std.Overflow => 0u64 }).to_u16())
+        .None => match port_flag {
+            .Some(s) => .Some((std.num.parse_u64(s) catch { std.Malformed => 4178u64, std.Overflow => 4178u64 }).to_u16())
+            .None => if sock_opt is .None { .Some(4178u16) } else { .None }
+        }
+    }
+    .RunDaemon {
+        opts: DaemonOptions {
+            socket_path: sock_opt
+            http_port: http_port_opt
+            serve_dir
+            repo_root: home.clone()
+            project_dir: proj_opt
+            root: extract_flag_value(args, "root")
+            once: has_flag(args, "--once")
+            self_test: has_flag(args, "--self-test")
+            quiet: has_flag(args, "--quiet")
+            job_worker: own_worker()
+        }
+    }
+}
+
+fn cli_handle_stay(args: [str], home: str, actor: str, grants: pe_plugin.GrantSet, pretty: bool) -> CliOutcome
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.pipe.PipeRaw } {
+    let scope = extract_flag_value(args, "root") ?? ""
+    let addr = match resident_channel_address_for_process(home, channel_is_pipe()) {
+        .Ok(a) => a
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("__stay")), output_text: .None, pretty }
+    }
+    let offer = match build_stay_offer_json_for_address(addr, home, actor, grants, scope) {
+        .Ok(o) => o
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("__stay")), output_text: .None, pretty }
+    }
+    if offer != "null" && !has_flag(args, "--no-spawn") {
+        let proj_opt = extract_flag_value(args, "project")
+        let _ = ensure_stay_service_with(addr, .None, proj_opt, 1500u64)
+    }
+    CliOutcome { exit_code: 0u8, output_json: .Some(offer), output_text: .None, pretty }
+}
+
+fn cli_handle_install_cmd(op: str, args: [str], home: str, pretty: bool) -> CliOutcome
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let prefix_res = resolve_managed_prefix(home)
+    let res: Result<str, engine.EngineFault> = if op == "pin" {
+        let ver_arg = ""
+        for i in 1u64..args.len() {
+            if !args[i].starts_with("-") { ver_arg = args[i].clone(); break }
+        }
+        let proj_dir = match extract_flag_value(args, "project") {
+            .Some(p) => p
+            .None => match find_project_root(.None) {
+                .Some(p) => p
+                .None => std.sys.Env.var("PWD") ?? home.clone()
+            }
+        }
+        match write_pin_file(proj_dir, ver_arg) {
+            .Ok(v) => {
+                let jb = engine.JsonOut.with_capacity(128u64)
+                jb.push_raw("{\"project\":")
+                jb.push_str(proj_dir)
+                jb.push_raw(",\"pin\":")
+                jb.push_str(v)
+                jb.push_byte(125u8)
+                .Ok(jb.into_str())
+            }
+            .Err(e) => .Err(e)
+        }
+    } else if op == "unpin" {
+        let proj_dir = match extract_flag_value(args, "project") {
+            .Some(p) => p
+            .None => match find_project_root(.None) {
+                .Some(p) => p
+                .None => std.sys.Env.var("PWD") ?? home.clone()
+            }
+        }
+        match remove_pin_file(proj_dir) {
+            .Ok(()) => {
+                let jb = engine.JsonOut.with_capacity(128u64)
+                jb.push_raw("{\"project\":")
+                jb.push_str(proj_dir)
+                jb.push_raw(",\"pin\":null}")
+                .Ok(jb.into_str())
+            }
+            .Err(e) => .Err(e)
+        }
+    } else if op == "install" {
+        let ver_opt: Option<str> = .None
+        for i in 1u64..args.len() {
+            if !args[i].starts_with("-") { ver_opt = .Some(args[i].clone()); break }
+        }
+        match move prefix_res {
+            .Ok(prefix) => match ver_opt {
+                .Some(v) => install_release_version(home, prefix, v)
+                .None => .Err(engine.EngineFault.new("invalid_request", "usage: pe install <version>"))
+            }
+            .Err(e) => .Err(e)
+        }
+    } else if op == "update" {
+        match move prefix_res {
+            .Ok(prefix) => install_release_version(home, prefix, "latest")
+            .Err(e) => .Err(e)
+        }
+    } else if op == "versions" {
+        match move prefix_res {
+            .Ok(prefix) => installed_versions_json(prefix)
+            .Err(e) => .Err(e)
+        }
+    } else {
+        match move prefix_res {
+            .Ok(prefix) => rollback_installation_json(prefix, engine.ENGINE_VERSION, .None)
+            .Err(e) => .Err(e)
+        }
+    }
+    match res {
+        .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+    }
+}
+
+fn cli_handle_browser(args: [str], pretty: bool) -> CliOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sub = "status"
+    for i in 1u64..args.len() {
+        if !args[i].starts_with("-") { sub = args[i].clone(); break }
+    }
+    let cache_ovr = extract_flag_value(args, "cache")
+    let browser_ovr = extract_flag_value(args, "browser")
+    match browser_manage(sub, cache_ovr, browser_ovr) {
+        .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("browser")), output_text: .None, pretty }
+    }
+}
+
+fn cli_handle_skill(home: str, pretty: bool) -> CliOutcome needs { std.sys.Fs } {
+    let candidates: [str; 3] = [
+        "${home}/skills/psychoengine/SKILL.md",
+        "${home}/.agents/skills/psychoengine/SKILL.md",
+        "${home}/packages/engine/skills/psychoengine/SKILL.md",
+    ]
+    for i in 0u64..3u64 {
+        if (std.sys.Fs.exists(candidates[i]) catch { std.sys.IoError { .. } => false }) {
+            let jb = engine.JsonOut.with_capacity(128u64)
+            jb.push_raw("{\"name\":\"psychoengine\",\"path\":")
+            jb.push_str(candidates[i])
+            jb.push_byte(125u8)
+            return CliOutcome { exit_code: 0u8, output_json: .Some(jb.into_str()), output_text: .None, pretty }
+        }
+    }
+    let f = engine.EngineFault.new("not_found", "the psychoengine skill is missing")
+    CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("skill")), output_text: .None, pretty }
+}

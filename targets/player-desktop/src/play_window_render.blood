@@ -1,0 +1,703 @@
+/// Desktop ray-query setup, window graphics open, sealed/live project loading, and frame presentation.
+namespace pe_player_desktop
+
+/// Mirrors `pe_stage/opening.blood` to build `TracedScene` from `pack` without mutating `pack`,
+/// giving accurate `meshTracing.scene` telemetry and `TraceMesh` geometry for hardware `RayScene`.
+priv fn build_traced_scene_from_pack(
+    pack: pe_stage.ScenePack,
+    binding: u64,
+    traces: bool,
+) -> pe_render.TracedScene {
+    if !traces { return pe_render.TracedScene.none() }
+    if pack.catalogue.models.is_empty() {
+        let traced = pe_render.TracedScene.over(pack.base, pe_render.TraceLibrary.new(0u64), pack.catalogue.traced)
+        traced.colour(pack.textures)
+        return traced
+    }
+    let layers = std.Map.new<str, u32>()
+    for m in pack.catalogue.scene.materials {
+        if layers.lookup(m.id) is .None { let _ = layers.insert(m.id.clone(), m.slot) }
+    }
+    let layer_of = |id: str| layers.lookup(id) ?? world.NO_SURFACE_LAYER
+    let looks = pe_render.MaterialBook.of(pack.catalogue.scene.materials)
+    let screen_slot: u32 = 0u32
+    for ei in 0u64..pack.project.scene.entities.len() {
+        if pack.project.scene.entities[ei].has_render_target {
+            looks.know_screen(pack.project.scene.entities[ei].id, screen_slot)
+            screen_slot += 1u32
+        }
+    }
+    let table = pe_render.GameMaterialTable.of_scene(pack.library, pack.project.game.terrain_or_default(), binding, pe_render.MaterialMoves {}, layer_of)
+    table.teach(pack.library, mut looks, layer_of)
+    let tracks = world.RigTracks {
+        exact: [rk for rk in pack.base.visuals.keys]
+        packed: [w for w in pack.base.visuals.packed]
+    }
+    let models = [pe_render.ShownModel.of(pack.catalogue.models[i].clone(), pack.base.visuals) for i in 0u64..pack.catalogue.models.len()]
+    let place = 0u64
+    let cast = match pe_render.SceneCast.of(pack.project, models, looks, |_: world.VisualSpec| {
+        let own: Option<u32> = if place < pack.catalogue.slots.len() { .Some(pack.catalogue.slots[place]) } else { .None }
+        place += 1u64
+        own
+    }) {
+        .Ok(c) => move c
+        .Err(_) => {
+            let fallback = pe_render.TracedScene.over(pack.base, pe_render.TraceLibrary.new(0u64), pack.catalogue.traced)
+            fallback.colour(pack.textures)
+            return fallback
+        }
+    }
+    let sources = [m.ray_source(tracks) for m in models]
+    let (library, _) = pe_render.trace_parts(cast.ray_roots(), sources, pack.catalogue.traced, pack.base.visuals, art.RAY_MODEL_ROWS)
+    let traced = pe_render.TracedScene.over(pack.base, library, pack.catalogue.traced)
+    traced.colour(pack.textures)
+    traced
+}
+
+priv fn release_ray_scene_now(ctx: u64, mut k: pe_render.Keeper, move rs: pe_render.RayScene) needs { pe.ffi.wgpu.WgpuRaw } {
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    rs.release(mut k, mut enc)
+    let _ = try k.submit(enc)
+    let _ = send_stream(ctx, mut k)
+}
+
+/// Prepares `meshTracing` telemetry and optional hardware ray-query structures (`RayScene` + probe
+/// shader hook) for `traced`. Forced or real pipeline/build failures gracefully fall back to the
+/// software walk without polluting session errors, matching `origin/main:crates/render/src/ray_query.rs`.
+fn prepare_ray_queries(
+    mut b: NativeGpuBackend,
+    mut k: pe_render.Keeper,
+    traced: pe_render.TracedScene,
+    without: Option<str>,
+) -> (bool, Option<str>, Option<pe_render.RayScene>) needs { pe.ffi.wgpu.WgpuRaw } {
+    let enabled = without is .None && traced.rows > 0u64 && traced.mesh.tree > 0u32
+    let scene_json: Option<str> = .Some(traced.mesh.summary(traced.rows, traced.capacity, !(without is .None), without, traced.refits))
+    if !b.ray_choice.probes() || without is .Some(_) {
+        return (enabled, scene_json, .None)
+    }
+    // 1. Validate hardware ray-query probe shader (also exercises `PSYCHOENGINE_RAY_QUERY=fail-pipeline`).
+    let hw_wgsl = match try b.ray_choice.probe_text(pe_render.WGSL_PROBES) {
+        .Ok(text) => text
+        .Err(e) => {
+            b.ray_choice.pipeline_failed("hardware probe shader could not be linked: ${e}")
+            return (enabled, scene_json, .None)
+        }
+    }
+    if pe.ffi.wgpu.WgpuRaw.compile_wgsl(b.wgpu_ctx, std.bytes.of_str("probe traversal"), std.bytes.of_str(hw_wgsl)) != 0i32 {
+        let why = last_words(b.wgpu_ctx)
+        b.ray_choice.pipeline_failed(if why.is_empty() { "hardware probe shader failed to compile" } else { why })
+        return (enabled, scene_json, .None)
+    }
+    if !enabled {
+        if b.ray_switch == .FailBuild {
+            b.ray_choice.build_failed("forced acceleration-structure build failure (no traced triangles)")
+        }
+        return (enabled, scene_json, .None)
+    }
+    // 2. Build BLAS/TLAS in an isolated submission (also exercises `PSYCHOENGINE_RAY_QUERY=fail-build`).
+    let rs_res: Result<pe_render.RayScene, str> = try {
+        Result<pe_render.RayScene, str>.Ok(pe_render.RayScene.new(mut k, traced.rows, b.max_tlas_instances(), traced.mesh)?)
+    } catch {
+        pe_render.KeepError.Full { label, wanted, left } => .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        pe_render.KeepError.Format { label, format } => .Err("${label} has format ${format}")
+        e => .Err("${e}")
+    }
+    let rs = match move rs_res {
+        .Ok(made) => move made
+        .Err(e) => {
+            b.ray_choice.build_failed("ray-query structures could not be allocated: ${e}")
+            return (enabled, scene_json, .None)
+        }
+    }
+    if rs.failed is .Some(why) {
+        b.ray_choice.build_failed(why)
+        release_ray_scene_now(b.wgpu_ctx, mut k, move rs)
+        return (enabled, scene_json, .None)
+    }
+    rs.fail_on_purpose = (b.ray_switch == .FailBuild)
+    let (st1, rep1) = send_stream(b.wgpu_ctx, mut k)
+    if st1 != 0i32 || rep1.validation_errors != 0u32 {
+        let why = last_words(b.wgpu_ctx)
+        let reason = if why.is_empty() { "ray-query resource creation failed" } else { why }
+        rs.fail(reason)
+        b.ray_choice.build_failed(reason)
+        release_ray_scene_now(b.wgpu_ctx, mut k, move rs)
+        return (enabled, scene_json, .None)
+    }
+    let build_enc = pe_gpu_abi.CommandEncoder.new()
+    let built = rs.build(mut k, mut build_enc)
+    if !built {
+        let why = rs.failed ?? "ray-query structures failed to stage"
+        b.ray_choice.build_failed(why)
+        release_ray_scene_now(b.wgpu_ctx, mut k, move rs)
+        return (enabled, scene_json, .None)
+    }
+    let _ = try k.submit(build_enc)
+    let (st2, rep2) = send_stream(b.wgpu_ctx, mut k)
+    if st2 != 0i32 || rep2.validation_errors != 0u32 {
+        let why = last_words(b.wgpu_ctx)
+        let reason = if why.is_empty() { "acceleration-structure build failed" } else { why }
+        rs.fail(reason)
+        b.ray_choice.build_failed(reason)
+        release_ray_scene_now(b.wgpu_ctx, mut k, move rs)
+        return (enabled, scene_json, .None)
+    }
+    // 3. Arm `pe-wgpu` stream hook so `Bounce.new` compiles hardware probes & binds TLAS/rows.
+    let hook_lbl = "__pe_ray_probes:${rs.tlas.id}:${rs.rows.id}"
+    if pe.ffi.wgpu.WgpuRaw.compile_wgsl(b.wgpu_ctx, std.bytes.of_str(hook_lbl), std.bytes.of_str(hw_wgsl)) != 0i32 {
+        let why = last_words(b.wgpu_ctx)
+        b.ray_choice.pipeline_failed(if why.is_empty() { "hardware probe hook failed" } else { why })
+        release_ray_scene_now(b.wgpu_ctx, mut k, move rs)
+        return (enabled, scene_json, .None)
+    }
+    (enabled, scene_json, .Some(move rs))
+}
+
+/// Drains completed GPU pass timestamps into `times` and the rolling 12-float `gpu_rows` buffer.
+fn drain_and_record_gpu_timings(
+    b: NativeGpuBackend,
+    mut times: FrameTimesTracker,
+    mut gpu_rows: Vec<f32>,
+) needs { pe.ffi.wgpu.WgpuRaw } {
+    times.timing_available = (b.features & pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY) != 0u32
+    let drained = b.drain_gpu_timings()
+    for d in move drained {
+        let DecodedGpuFrame { frame, total_ms, core_ms, parts_row } = move d
+        parts_row.frame = times.gpu_origin + frame
+        gpu_rows.push(parts_row.frame.to_f32())
+        gpu_rows.push(total_ms)
+        for c in 0u64..10u64 { gpu_rows.push(core_ms[c]) }
+        times.attach_gpu_row(move parts_row)
+    }
+    let max_floats: u64 = 64u64 * 12u64
+    if gpu_rows.len() > max_floats {
+        let drop = gpu_rows.len() - max_floats
+        let kept = Vec.with_capacity<f32>(max_floats)
+        for k in drop..gpu_rows.len() { kept.push(gpu_rows[k]) }
+        gpu_rows = move kept
+    }
+}
+
+priv linear struct OpenedBackend {
+    gpu: NativeGpuBackend
+    opened: OpenedWindowPicture
+}
+
+/// Keep a bad shader or driver on one backend from taking the whole game
+/// down. A malformed scene belongs to the project and is never retried.
+fn open_window_graphics(
+    move choices: BackendChoices, surf: pe.ffi.sdl3.PeSdlSurfaceHandles,
+    ray_switch: pe_render.RaySwitch, root: str, project: world.Project,
+    a: Option<view world.Arcade>, size: [u32; 2], wish: PictureWish,
+    pretend_mib: Option<u32>, scripted: bool, planar: bool,
+    plugins: Option<view pe_stock.DesktopPluginSet> = .None,
+) -> Result<OpenedBackend, str> needs {
+    std.sys.Fs, std.sys.Threads, std.sys.Env, std.sys.Process, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw,
+    pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc,
+} {
+    while choices.next() is .Some(attempt) {
+        let dxc = match attempt.compiler() {
+            .Ok(path) => move path
+            .Err(why) => { choices.refused(attempt, why); continue }
+        }
+        let b = match NativeGpuBackend.open_on(surf, pretend_mib, ray_switch, attempt, dxc) {
+            .Ok(card) => move card
+            .Err(why) => { choices.refused(attempt, why); continue }
+        }
+        // The regression switch exercises the driver's real WGSL validation.
+        if (choices.sabotage & attempt.bit) != 0u32 &&
+            !b.compile_wgsl_shader("backend startup", std.bytes.of_str("@compute @workgroup_size(1) fn main() { let x = missing; }")) {
+            let why = last_words(b.wgpu_ctx)
+            b.close()
+            choices.refused(attempt, why)
+            continue
+        }
+        b.launch.device = std.perf.now_ns()
+        let pair = match move LiveWindowPicture.open_project(root, project, mut b, a, size, wish, pretend_mib, scripted, planar, plugins) {
+            .Ok(value) => move value
+            .Err(why) => {
+                b.close()
+                if why.contains("the graphics card refused") || why.contains("the graphics card was lost") {
+                    choices.refused(attempt, why)
+                    continue
+                }
+                return .Err(move why)
+            }
+        }
+        // Submitting here includes the pipelines in the backend attempt.
+        // Later passes can still encounter a real device loss and reopen.
+        b.launch.scene = std.perf.now_ns()
+        if send_and_wait(b.wgpu_ctx, mut pair.picture.keeper) is .Err(why) {
+            let OpenedWindowPicture { picture, lacks: _ } = move pair
+            LiveWindowPicture.close(move picture)
+            b.close()
+            choices.refused(attempt, why)
+            continue
+        }
+        b.launch.pipelines = std.perf.now_ns()
+        b.choices = move choices
+        return .Ok(OpenedBackend { gpu: move b, opened: move pair })
+    }
+    .Err(choices.verdict())
+}
+
+
+fn LiveWindowPicture.open_sealed(
+    move prepared: LiveSealedScene,
+    mut backend: NativeGpuBackend,
+    a: world.Arcade,
+    size: [u32; 2],
+    wish: PictureWish,
+    pretend_mib: Option<u32>,
+    scripted: bool,
+    plugins: Option<view pe_stock.DesktopPluginSet> = .None,
+    source_root: str = "",
+    shared_forward: u32 = 0u32,
+) -> Result<OpenedWindowPicture,str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
+    let LiveSealedScene { manifest, pack, level } = move prepared
+    let rp = resolve_desktop_pools(backend, pack.project, wish, scripted)
+    let limits = rp.limits
+    let pools = DesktopPoolControl.new(rp.asked, rp.live, .Some(move rp.card), pretend_mib)
+    pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
+    let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
+    let _ = keeper.dev.set_allocation_group(1u32)
+    let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), rp.traces)
+    let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.untraced)
+    let hair_assets = pe_codec.SortedMap.new<Vec<u8>>()
+    // #if pe-hair
+    hair_assets = if source_root.is_empty() {
+        pe_hair.load_hair_assets_from_manifest(pack.project, manifest, pack.prefix)
+    } else {
+        desktop_load_project_hair_assets(source_root, pack.project)
+    }
+    // #endif pe-hair
+    let _ = source_root
+    let opts = pe_stage.SceneOptions {
+        gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
+        pages: .Some(rp.live.geometry_budget),
+        notes: backend.material_notes(), traces: rp.traces,
+        shared_forward,
+    }
+    let pack_lacks = issue_lines(pack.issues)
+    match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins, move hair_assets) {
+        .Ok(scene) => {
+            scene.mesh_tracing_enabled = mt_enabled
+            scene.mesh_tracing_scene_json = move mt_scene_json
+            scene.ray_scene = move ray_scene_opt
+            scene.enable_swapchain_present(mut keeper)?
+            match live_window_copy_of(mut keeper, scene) {
+                .Ok(copy) => {
+                    let sf = LiveStageFiles.open(art.PackFiles.new(move manifest))
+                    return .Ok(OpenedWindowPicture {
+                        picture: LiveWindowPicture {
+                            limits, pools: move pools, keeper: move keeper, scene: move scene, stage_files: .Some(move sf),
+                            copy, size: SizeWatch.of(size), shown_level: move level,
+                        }
+                        lacks: move pack_lacks
+                    })
+                }
+                .Err(e) => return .Err(e)
+            }
+        }
+        .Err(e) => return .Err(e)
+    }
+}
+
+/// Complete an editor, menu or scripted picture transition using the same
+/// checked scene and retaining pool settings.
+fn LiveWindowPicture.reload_live(
+    mut shown: LiveWindowPicture,
+    mut session: PlaySession,
+    project: world.Project,
+    mut backend: NativeGpuBackend,
+    size: [u32; 2],
+    scripted: bool,
+) -> Result<(),str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
+    if !session.scene_reload_needed { return .Ok(()) }
+    let staged = session.live_scene.take()
+    if session.ui.surface.package.config.plane is .Some(_) { staged=.None }
+    let active: Option<view world.Arcade> = match session.run {
+        .Some(r) => .Some(r.state.play), .None => .None
+    }
+    let plugins_opt: Option<view pe_stock.DesktopPluginSet> = match session.run {
+        .Some(r) => .Some(r.plugins), .None => .None
+    }
+    let wish = session.wish()
+    let pretend = shown.pools.pretend_mib
+    let rebuilt = match move staged {
+        .Some(pack) => {
+            let .Some(a) = active else { return .Err("No active game for the new scene") }
+            LiveWindowPicture.open_sealed(move pack,mut backend,a,size,wish,pretend,scripted,plugins_opt,
+                "",pe_stage.shared_level_forward(session.launch_template(project)))?
+        }
+        .None => {
+            let proj = session.launch_template(project)
+            LiveWindowPicture.open_project(session.root,proj,mut backend,active,size,wish,pretend,scripted,session.ui.surface.package.config.plane is .Some(_),plugins_opt)?
+        }
+    }
+    let OpenedWindowPicture { picture: next_pic, lacks: _ } = move rebuilt
+    next_pic.pools.frame_limit_hz = shown.pools.frame_limit_hz
+    next_pic.begin_transfer(session.live_transfer)
+    let old_pic = std.mem.replace(mut shown, move next_pic)
+    LiveWindowPicture.close(move old_pic)
+    shown.scene.reset_cut()
+    session.scene_reload_needed = false
+    .Ok(())
+}
+
+// A failed stage can otherwise look like a running game with all its actors stuck in the
+// initial pose. The cook notes identify the source asset even for a generic stage error.
+fn live_stage_error(why: str, notes: Vec<str>) -> str {
+    let detail = if notes.is_empty() { "" } else { "\n${std.text.join(notes, "\n")}" }
+    "could not open live scene: ${why}${detail}"
+}
+
+fn LiveWindowPicture.open_project(
+    root: str,
+    project: world.Project,
+    mut backend: NativeGpuBackend,
+    a_opt: Option<view world.Arcade>,
+    size: [u32; 2],
+    wish: PictureWish,
+    pretend_mib: Option<u32>,
+    scripted: bool,
+    planar: bool,
+    plugins: Option<view pe_stock.DesktopPluginSet> = .None,
+) -> Result<OpenedWindowPicture, str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
+    let active_level = desktop_active_level_id(project, a_opt)
+    if planar {
+        let rp=resolve_desktop_pools(backend,project,wish,scripted)
+        let limits=rp.limits
+        let pools=DesktopPoolControl.new(rp.asked,rp.live,.Some(move rp.card),pretend_mib)
+        pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
+        let keeper=backend.open_keeper(size[0u64],size[1u64],limits)
+        return .Ok(OpenedWindowPicture {
+            picture:LiveWindowPicture {
+                limits,pools:move pools,keeper:move keeper,scene:ShownScene.open_plane()
+                stage_files:.None,copy:.None,size:SizeWatch.of(size),shown_level:move active_level
+            }
+            lacks:[]
+        })
+    }
+    // 1. Sealed build with `manifest.json`: open pre-cooked `pe_stage.ScenePack` + `art.PackFiles` directly
+    // for the active level (`""` or `levels/<20hex>/` from `levels.json`) so cooked scenery, 2K detail
+    // arrays, 4K virtual tiles, cloth, and hair stream from disk without re-cooking.
+    let manifest_raw = text_or("${root}/manifest.json", "")
+    if !manifest_raw.is_empty() && (a_opt is .Some(a)) {
+        let sealed_err = ""
+        match move prepare_live_sealed_scene(root, project, a_opt, backend.texture_format()) {
+            .Ok(prepared) => {
+                match move LiveWindowPicture.open_sealed(move prepared, mut backend, a, size, wish, pretend_mib, scripted,
+                    plugins, "", pe_stage.shared_level_forward(project)) {
+                    .Ok(opened) => return .Ok(move opened)
+                    .Err(why) => sealed_err = why
+                }
+            }
+            .Err(why) => sealed_err = why
+        }
+        // Only fall through to unsealed `read_folder` when a `game.json` project actually exists beside it.
+        let has_project_json = std.sys.Fs.exists("${root}/game.json") catch { _ => false }
+        if !has_project_json {
+            let scoped = project.clone_project()
+            let world_txt = desktop_world_text(root)
+            desktop_scope_project_for_level(mut scoped, a_opt, world_txt, active_level, true)
+            let rp = resolve_desktop_pools(backend, scoped, wish, scripted)
+            let (picture, _, lacks) = opening_picture(root, scoped, backend, rp.choice.tier, size[0u64], size[1u64])
+            picture.traces = rp.traces
+            if !sealed_err.is_empty() { lacks.push("sealed stage fallback: ${sealed_err}") }
+            let limits = rp.limits
+            let pools = DesktopPoolControl.new(rp.asked, rp.live, .Some(move rp.card), pretend_mib)
+            pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
+            let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
+            let traced_fb1 = if rp.traces { pe_render.TracedScene.new(picture.scenery, picture.models) } else { pe_render.TracedScene.none() }
+            let (mt_en1, mt_sc1, mt_rq1) = prepare_ray_queries(mut backend, mut keeper, traced_fb1, rp.untraced)
+            let scene = ShownScene.open(mut keeper, move picture)?
+            scene.mesh_tracing_enabled = mt_en1
+            scene.mesh_tracing_scene_json = move mt_sc1
+            scene.ray_scene = move mt_rq1
+            scene.enable_swapchain_present(mut keeper)?
+            let copy = live_window_copy_of(mut keeper, scene)?
+            return .Ok(OpenedWindowPicture {
+                picture: LiveWindowPicture {
+                    limits, pools: move pools, keeper: move keeper, scene: move scene, stage_files: .None,
+                    copy, size: SizeWatch.of(size), shown_level: active_level.clone(),
+                }
+                lacks: move lacks
+            })
+        }
+    }
+
+    // 2. Unsealed project folder: cook in memory via `cooked_scene` -> `pe_stage.RunningScene`.
+    let read = read_folder(root)
+    let raw_game = text_or("${root}/game.json", "")
+    desktop_scope_project_for_level(mut read.project, a_opt, raw_game, active_level, true)
+    if a_opt is .Some(a) {
+        match move cooked_scene(root, move read, backend.texture_format()) {
+            .Ok((pack, files, lacks)) => {
+                let rp = resolve_desktop_pools(backend, pack.project, wish, scripted)
+                let limits = rp.limits
+                let pools = DesktopPoolControl.new(rp.asked, rp.live, .Some(move rp.card), pretend_mib)
+                pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
+                let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
+                let _ = keeper.dev.set_allocation_group(1u32)
+                let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), rp.traces)
+                let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.untraced)
+                let hair_assets = pe_codec.SortedMap.new<Vec<u8>>()
+                // #if pe-hair
+                hair_assets = desktop_load_project_hair_assets(root, pack.project)
+                // #endif pe-hair
+                let opts = pe_stage.SceneOptions {
+                    gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
+                    pages: .Some(rp.live.geometry_budget),
+                    notes: backend.material_notes(), traces: rp.traces,
+                    shared_forward: pe_stage.shared_level_forward(project),
+                }
+                match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins, move hair_assets) {
+                    .Ok(scene) => {
+                        scene.mesh_tracing_enabled = mt_enabled
+                        scene.mesh_tracing_scene_json = move mt_scene_json
+                        scene.ray_scene = move ray_scene_opt
+                        if scene.enable_swapchain_present(mut keeper) is .Err(e) {
+                            art.PackFiles.close(move files)
+                            return .Err(e)
+                        }
+                        match live_window_copy_of(mut keeper, scene) {
+                            .Ok(copy) => {
+                                let sf = LiveStageFiles.open(move files)
+                                return .Ok(OpenedWindowPicture {
+                                    picture: LiveWindowPicture {
+                                        limits, pools: move pools, keeper: move keeper, scene: move scene, stage_files: .Some(move sf),
+                                        copy, size: SizeWatch.of(size), shown_level: active_level.clone(),
+                                    }
+                                    lacks: move lacks
+                                })
+                            }
+                            .Err(e) => {
+                                art.PackFiles.close(move files)
+                                return .Err(e)
+                            }
+                        }
+                    }
+                    .Err(why) => {
+                        art.PackFiles.close(move files)
+                        return .Err(live_stage_error(why, lacks))
+                    }
+                }
+            }
+            .Err(why) => return .Err("could not cook live scene: ${why}")
+        }
+    }
+    // A static opening picture suffices only when there is no running simulation.
+    let scoped_fb = project.clone_project()
+    desktop_scope_project_for_level(mut scoped_fb, a_opt, raw_game, active_level, true)
+    let rp = resolve_desktop_pools(backend, scoped_fb, wish, scripted)
+    let (picture, _, lacks) = opening_picture(root, scoped_fb, backend, rp.choice.tier, size[0u64], size[1u64])
+    picture.traces = rp.traces
+    let limits = rp.limits
+    let pools = DesktopPoolControl.new(rp.asked, rp.live, .Some(move rp.card), pretend_mib)
+    pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
+    let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
+    let traced_fb2 = if rp.traces { pe_render.TracedScene.new(picture.scenery, picture.models) } else { pe_render.TracedScene.none() }
+    let (mt_en2, mt_sc2, mt_rq2) = prepare_ray_queries(mut backend, mut keeper, traced_fb2, rp.untraced)
+    let scene = ShownScene.open(mut keeper, move picture)?
+    scene.mesh_tracing_enabled = mt_en2
+    scene.mesh_tracing_scene_json = move mt_sc2
+    scene.ray_scene = move mt_rq2
+    scene.enable_swapchain_present(mut keeper)?
+    let copy = live_window_copy_of(mut keeper, scene)?
+    .Ok(OpenedWindowPicture {
+        picture: LiveWindowPicture {
+            limits, pools: move pools, keeper: move keeper, scene: move scene, stage_files: .None,
+            copy, size: SizeWatch.of(size), shown_level: active_level.clone(),
+        }
+        lacks: move lacks
+    })
+}
+
+/// Polls graphics memory once per second (or immediately after `graphicsMemory`), resizing pools on cuts/raises.
+fn LiveWindowPicture.follow_memory(
+    mut g: LiveWindowPicture,
+    b: NativeGpuBackend,
+    now_ns: u64,
+) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    if !g.pools.force_poll && g.pools.polled_ns != 0u64 && now_ns < g.pools.polled_ns + 1_000_000_000u64 {
+        return .Ok(())
+    }
+    let card = match read_card_memory(b.wgpu_ctx, g.pools.pretend_mib) {
+        .Some(m) => graphics_card(m)
+        .None => b.graphics_card()
+    }
+    if g.pools.poll_now(card, now_ns) is .Some(next) {
+        let c1: Option<pe_render.GpuCard> = match g.pools.card {
+            .Some(c) => .Some(pe_render.GpuCard { kind: c.kind, total: c.total, budget: c.budget, used: c.used, source: c.source.clone() })
+            .None => .None
+        }
+        let c2: Option<pe_render.GpuCard> = match g.pools.card {
+            .Some(c) => .Some(pe_render.GpuCard { kind: c.kind, total: c.total, budget: c.budget, used: c.used, source: c.source.clone() })
+            .None => .None
+        }
+        let next_lim = pe_render.PoolLimits.of(next, c1)
+        g.limits = pe_render.PoolLimits { card: std.num.max(g.limits.card, next_lim.card), ..next_lim }
+        let _ = g.scene.resize_pools(mut g.keeper, next, c2)?
+    }
+    .Ok(())
+}
+
+fn LiveWindowPicture.show(
+    mut g: LiveWindowPicture,
+    mut b: NativeGpuBackend,
+    seen: pe.ffi.sdl3.PeSdlWindowState,
+    mut session: PlaySession,
+    devices: DeviceInput,
+    elapsed_ms: f32,
+    capture_now: bool,
+    scripted: bool,
+    mut clock: FrameClock,
+) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    hear_from_card(b.wgpu_ctx, mut g.keeper)
+    wait_for_card_room(b.wgpu_ctx, mut g.keeper, MAX_CARD_FLIGHTS)
+    let now_frame = std.perf.now_ns()
+    let size = picture_size(seen)
+    let _ = g.size.is_due(size, now_frame)
+    let prior = g.scene.last_shown
+    if g.scene.planar {
+        // Orthographic atlas colors are authored in SDR. Keep the user's
+        // spatial output preference intact across visits and renderer swaps.
+        let previous=std.mem.replace(mut session.settings.video.requested_output,"sdr")
+        let configured=b.configure_display(mut session.settings.video)
+        session.settings.video.requested_output=move previous
+        configured?
+    } else { b.configure_display(mut session.settings.video)? }
+    let budget = g.pools.live.gpu_budget_mib
+    if !g.scene.stage.is_empty() { g.scene.stage[0u64].picture.gpu_budget_mib = .Some(budget) }
+    else if !g.scene.picture.is_empty() { g.scene.picture[0u64].gpu_budget_mib = .Some(budget) }
+    g.scene.video(mut g.keeper, mut session.settings.video, g.size.made, seen.scale)?
+    if !g.scene.swapchain_present && prior != g.scene.last_shown {
+        g.copy = live_window_copy_of(mut g.keeper, g.scene)?
+    }
+    g.follow_memory(b, now_frame)?
+    // The two painters share one allocation lifetime. Reopening just the
+    // active stage safely releases all leases on a resize or memory cut.
+    if g.parked is .Some(held) && (held.size != g.size.made || held.budgets != g.pools.live ||
+        !room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, false)) {
+        session.scene_reload_needed = true
+    }
+    // Submit a direct single-view scene before asking for the drawable
+    // if the previous frame made it to the window without interruption.
+    clock.mark(CPU_UPDATE, std.perf.now_ns())
+    let ready = b.begin_window(seen.pixel_w, seen.pixel_h, g.scene.swapchain_present && g.scene.presented_views.len() < 2u64, scripted)?
+    clock.mark(CPU_ACQUIRE, std.perf.now_ns())
+    if !ready { return .Ok(false) }
+    // Deliver any ready GPU readbacks without stalling.
+    let waits = g.scene.awaits()
+    for i in 0u64..waits.len() {
+        let request = waits[i].0
+        let nbytes = waits[i].1
+        let bytes = Vec.filled<u8>(nbytes, 0u8)
+        let got = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, request, mut bytes.items.slice_mut(0u64, nbytes))
+        if got == -3i64 { continue }
+        let whole = if got == nbytes.to_i64() { nbytes } else { 0u64 }
+        g.scene.hear(request, bytes[0u64..whole])
+    }
+    match move g.stage_files.take() {
+        .Some(sf) => {
+            sf.pump()
+            if !g.scene.stage.is_empty() && session.run is .Some(run) {
+                g.scene.cells.live(mut sf.files, mut g.scene.stage[0u64], run, [g.scene.last_eye])
+            }
+            let streamed = g.scene.stream_stage(mut g.keeper, mut sf.files)
+            if !g.scene.stage.is_empty() {
+                g.scene.cells.model_status(g.scene.stage[0u64])
+                g.scene.streaming = g.scene.cells.waiting || g.scene.cells.loading_models || g.scene.stage[0u64].is_loading(sf.files)
+            }
+            let prev = std.mem.replace(mut g.stage_files, .Some(move sf))
+            match move prev {
+                .Some(old) => LiveStageFiles.close(move old)
+                .None => {}
+            }
+            streamed?
+        }
+        .None => g.scene.stream(mut g.keeper)?
+    }
+
+    let ui_json = ""
+    match session.run {
+        .Some(r) => {
+            ui_json = r.state.play.ui_json.clone()
+        }
+        .None => {}
+    }
+    if !session.ui.script_rt.active {
+        if session.ui.is_menu_open() || !session.ui.notice.is_empty() || session.ui.quad_count > 0u64 {
+            let _ = session.ui.update(
+                session.name, ui_json, session.settings, devices,
+                if seen.logical_w > 0u32 { seen.logical_w } else { size[0u64] },
+                if seen.logical_h > 0u32 { seen.logical_h } else { size[1u64] },
+                desktop_ui_pixel_ratio(seen), elapsed_ms,
+            )
+        }
+    }
+    g.scene.keep_interface_depth(session.ui.surface.tree.has_spatial())
+
+    g.scene.menu = session.mode == "menu"
+    if session.camera_cut {g.scene.reset_cut();session.camera_cut=false}
+    if session.run is .Some(r) {
+        let _ = g.scene.sync_arcade_videos(b.wgpu_ctx, mut g.keeper, session.root, r.state.play, r.state.tick)
+        if !g.scene.video_tracks.is_empty() {
+            let _ = g.scene.tick_and_present_videos(mut g.keeper, r.state.tick, size, g.scene.planar)
+        }
+    }
+    if g.scene.prepares_later() && session.run is .Some(r) {
+        let wishes = g.scene.wishes ?? LaterWishes.of(r)
+        g.scene.prepare_later(mut g.keeper, wishes)?
+    }
+    let before=g.scene.apply_view(session.presentation_lens())
+    let reduce=!g.scene.menu && interface.j_get_flag(session.ui.viewport_preferences,"reducedMotion")
+    let draw=if g.scene.planar { Result<(),str>.Ok(()) } else { match session.run {
+        .Some(r) => {
+            if g.scene.frame_cut(r.state.play) {session.look.previous=[0.0f64;2]}
+            g.scene.draw(mut g.keeper, r.state.play, session.alpha(), session.look, reduce, .Some(r.plugins))
+        }
+        .None => g.scene.still(mut g.keeper)
+    } }
+    g.scene.restore_view(before)
+    draw?
+    session.arm_listener = if g.scene.menu { .None } else { g.scene.arm.listener }
+    let sample: Option<view interface.PlaneBatch> = match session.ui.plane { .Some(p)=>.Some(p), .None=>.None }
+    let _ = g.scene.draw_ui(mut g.keeper,mut session.ui.surface,mut session.ui.atlas,size,sample)?
+
+    clock.mark(CPU_ENCODE, std.perf.now_ns())
+    if g.scene.swapchain_present {
+        if capture_now { b.arm_window_capture() }
+        g.send(b)?
+        clock.mark(CPU_SUBMIT, std.perf.now_ns())
+    } else {
+        g.send(b, false)?
+        clock.mark(CPU_SUBMIT, std.perf.now_ns())
+        let .Some(copy)=g.copy else { return .Err("missing offscreen window pass") }
+        let _ = copy.record(mut g.keeper) catch { e => return .Err("the pass into the window could not be prepared: ${e}") }
+        if capture_now { b.arm_window_capture() }
+        g.send(b)?
+    }
+    clock.mark(CPU_PRESENT, std.perf.now_ns())
+    if !b.end_window(mut clock)? { return .Ok(false) }
+    b.total_frames += 1u32
+    .Ok(true)
+}
+
+fn LiveWindowPicture.send(mut g: LiveWindowPicture, b: NativeGpuBackend, display: bool = true) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let ctx = b.wgpu_ctx
+    // `send_stream` overlaps queued pipeline creations ahead of auto-layout bind groups
+    // across startup (`open_window_graphics`), frame 0, captures, and level transitions.
+    // Target retirement, page moves and split views may all submit before the
+    // finished picture. Submit serials start at one, so zero keeps an offscreen
+    // batch off the surface until its separate window copy.
+    let last = if display { g.keeper.dev.submit_serial } else { 0u32 }
+    let (status, report) = send_stream(ctx, mut g.keeper, .Some(last))
+    g.scene.compiling = report.pipelines_open
+    if g.scene.frames_drawn > 1u32 { g.scene.programs_awaited += report.pipelines_awaited }
+    if status == 0i32 && report.validation_errors == 0u32 { return .Ok(()) }
+    if b.is_device_lost() { return .Err("the graphics card was lost: ${last_words(ctx)}") }
+    .Err("the graphics card refused the picture (status ${status}, ${report.validation_errors} errors): ${last_words(ctx)}")
+}
+
