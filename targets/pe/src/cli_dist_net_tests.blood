@@ -257,6 +257,16 @@ test "cli_dist_net_distribution_doctor_rollback_dispatcher_and_lock" {
         assert doc_ok.contains("\"verified\":true")
         assert doc_ok.contains("\"ready\":true")
 
+        // The browser player is ready when its files are there, and not when only its sources are
+        let checkout = "${prefix}/checkout"
+        for folder in ["targets/player-web", "target/client", "web"] { assert (try std.sys.Fs.make_dir_all("${checkout}/${folder}")).is_ok() }
+        for (file, ready) in [("targets/player-web/package.blood", false), ("web/runtime.mjs", false), ("target/client/player.js", false), ("target/client/player_bg.wasm", true)] {
+            assert (try std.sys.Fs.write("${checkout}/${file}", std.bytes.of_str("x"))).is_ok()
+            let (told, _) = run_doctor_with_status(checkout, "${checkout}/pe", reg)
+            assert told.contains("\"player\":{\"ready\":${if ready { "true" } else { "false" }}") && told.contains("\"nativePlayer\":{\"ready\":")
+            assert told.contains("\"action\":\"Run ./scripts/wasm.sh web\"") == !ready
+        }
+
         // Mutating docs/sdk.md causes "incorrect size" AND non-zero doctor exit!
         let orig_cur_sdk = std.sys.Fs.read_text("${v_cur}/docs/sdk.md") catch { _ => "" }
         assert (try std.sys.Fs.write("${v_cur}/docs/sdk.md", std.bytes.of_str("# mutated with extra bytes!\n"))).is_ok()
