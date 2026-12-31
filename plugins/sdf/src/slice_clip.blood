@@ -179,6 +179,64 @@ fn slice_double(v: [f32; 3]) -> pe_math.DVec3 {
     pe_math.DVec3.new(v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64())
 }
 
+fn validate_cap_chart(r: view SculptSlice, chart: SliceProjection) -> Result<(), str> {
+    let u = slice_double(chart.u)
+    let v = slice_double(chart.v)
+    let axis = u.normalize_or_zero().cross(v.normalize_or_zero())
+    if r.cap == SCULPT_NONE || !slice_double(chart.origin).is_finite() ||
+        !u.is_finite() || !v.is_finite() || axis.length_squared() <= 1e-14 {
+        return .Err("sdf: capChart requires a cap, a finite origin and independent texture gradients")
+    }
+    // A finite tip uses the actual fan faces, not its cutter normals.
+    if r.tip.is_none() {
+        if std.f64.abs(axis.dot(slice_double(r.normal).normalize_or_zero())) <= 1e-7 {
+            return .Err("sdf: capChart collapses the initial plane")
+        }
+        for p in r.planes {
+            if std.f64.abs(axis.dot(slice_double(p.normal).normalize_or_zero())) <= 1e-7 {
+                return .Err("sdf: capChart collapses an additional plane")
+            }
+        }
+    }
+    .Ok(())
+}
+
+// Sample the final snapped vertices once, including old walls shortened
+// by a later cut. Equal seam positions then get identical UVs, despite
+// having independent normals, tangents and source edges on each side.
+priv fn project_cap_chart(mut vertices: Vec<art.ModelVertex>, chart: SliceProjection) -> Result<(), str> {
+    let origin = slice_double(chart.origin)
+    let u = slice_double(chart.u)
+    let v = slice_double(chart.v)
+    let axis = u.normalize_or_zero().cross(v.normalize_or_zero())
+    let last = [0i8; 4]
+    let tangent = [0i8; 4]
+    for i in 0u64..vertices.len() {
+        let row = vertices[i].normal
+        if i == 0u64 || row != last {
+            let n = slice_double(slice_direction(row).to_array())
+            let det = axis.dot(n)
+            if std.f64.abs(det) <= 1e-7 { return .Err("sdf: capChart collapses a packed wall") }
+            // At fixed V, dP/dU follows V x N with the determinant sign.
+            // Reversing N keeps U fixed and reverses the bitangent sign.
+            let t = v.cross(n).normalize_or_zero()
+            tangent = if det > 0.0 { slice_axis(t.as_vec3(), 127i8) }
+                else { slice_axis(t.neg().as_vec3(), -127i8) }
+            last = row
+        }
+        let p = slice_double(vertices[i].pos).sub(origin)
+        let uv = [(0.5 + p.dot(u)).to_f32(), (0.5 + p.dot(v)).to_f32()]
+        for x in uv {
+            if !std.f32.is_finite(x) || std.f32.abs(x) > std.f32.MAX * 0.5f32 {
+                return .Err("sdf: capChart exceeds the packed texture range")
+            }
+        }
+        vertices[i].uv = uv
+        vertices[i].tangent = tangent
+    }
+    .Ok(())
+}
+
 /// Clip the fitted triangles, then weld just the boundary on the actual
 /// GPU packing lattice. Both complementary sections derive their extent
 /// from the entire source, so a long piece and its short end still meet.
@@ -197,6 +255,7 @@ fn SliceSource.clip_subset(src: view SliceSource, r: view SculptSlice, subset: [
         return .Err("sdf: expected a finite cutting plane and positive cap scale")
     }
     if !r.planes.is_empty() || r.tip is .Some(_) { validate_slice_planes(r)? }
+    if r.cap_chart is .Some(chart) { validate_cap_chart(r, chart)? }
     let skin = slice_palette(r.joint_pose.view_of(), src.palette)?
     if !r.target_pose.is_empty() && skin.is_empty() { return .Err("sdf: targetPose requires jointPose") }
     let target = slice_palette(r.target_pose.view_of(), r.target_pose.len())?
@@ -279,6 +338,7 @@ fn SliceSource.clip_subset(src: view SliceSource, r: view SculptSlice, subset: [
     // Stay in this posed frame until all cuts are complete. Bind the
     // resulting sections to their final skin exactly once.
     if !r.planes.is_empty() && r.tip.is_none() { slice_series(mut clip, mut cap, r, extent)? }
+    if r.cap_chart is .Some(chart) { project_cap_chart(mut cap.vertices, chart)? }
     if !skin.is_empty() {
         slice_publish_pose(mut clip.shell.vertices, mut cap.vertices, clip.kept.view_of(),
             distances.view_of(), fitted.view_of(), skin.view_of(), target.view_of(), r.joints.view_of())?

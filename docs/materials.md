@@ -574,13 +574,26 @@ On an exterior slice, put additional cuts in `planes` in the order they occurred
 
 To separate a new piece, give two outputs the same cut history and reverse the last normal on one of them. Keep the output pieces and any cap slots distinct. Send the entire history on each edit. The indexed source stays intact. The game still supplies the new collision shapes, mass and motion.
 
+### Match texture detail across cut faces
+
+Each face normally has a separate UV origin and scale. To keep the
+same growth rings on successive cuts through a branch, set the same
+`capChart` on every capped output, including the detached pieces.
+For a branch growing along Y, try
+`"capChart":{"origin":[0,0.31,0],"u":[4,0,0],"v":[0,0,4]}`.
+This puts the centre of the texture at the chosen origin and advances
+one tile per 25 cm along X and Z. The vectors are UV gradients in the
+coordinate space of the cutting planes. Choose independent gradients
+whose projection gives every cap triangle a nonzero area. For example,
+if one cut runs along the branch, tilt the projection to cover it.
+
 ### Stop a cut inside a solid
 
 Use `"tip":{}` to lift a tapered fragment out of a single skin patch.
 Choose an interior `point` and repeat that exact value for all the entries
 in `planes`. Supply three to eight outward normals in total, counting
-the first `normal`. For example, to remove the corner pointing up and
-to the right of a block, use three axis-aligned normals pointing left,
+the first `normal`. For example, to remove the upper front right
+corner of a block, use three axis-aligned normals pointing left,
 down and back from a point just inside its corner.
 
 Give the remaining surface the same planes and `"tip":{"keepOutside":true}`.
