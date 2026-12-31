@@ -334,6 +334,25 @@ pub fn compute_linear_beauty_report(linear: [[f32; 4]], width: u32, height: u32,
     o.build()
 }
 
+/// The revision of the build that a request names, as the host found it. Without a build it is the one of
+/// the project.
+fn film_build_revision(ctx: pe_plugin.AuthorCtx) -> str {
+    ctx.plugin_configs.get_cloned("cinema.buildRevision") ?? ctx.revision.clone()
+}
+
+/// Checks that everything a sequence names is also in the build that draws it, which can be older than
+/// the sequence.
+fn check_in_build(mut ctx: pe_plugin.AuthorCtx, seq: Sequence) fails { pe_plugin.PluginError } {
+    if film_build_revision(ctx) == ctx.revision { return }
+    let game_text = ctx.script("cinema.build", "game.json", "")?
+    let game = parse_json_str(game_text) catch { e => fail to_plugin_err(e) }
+    let level = jread_str(game, "scene", "main", "game") catch { _ => "main" }
+    let placed_text = ctx.script("cinema.build", "scenes/${level}.scene.json", "")?
+    let placed = parse_json_str(placed_text) catch { e => fail to_plugin_err(e) }
+    let scene = CinemaScene.from_project_json(game, placed) catch { e => fail to_plugin_err(e) }
+    seq.validate(scene) catch { e => fail pe_plugin.refused("not_in_build", "The build is older than the sequence and does not have all that it names: ${e.message}", "{}") }
+}
+
 fn build_and_store_plan(
     mut ctx: pe_plugin.AuthorCtx,
     scene: CinemaScene,
@@ -344,6 +363,7 @@ fn build_and_store_plan(
     preview: bool,
 ) -> PlanRecord fails { pe_plugin.PluginError } {
     seq.validate(scene) catch { e => fail to_plugin_err(e) }
+    check_in_build(mut ctx, seq)?
     let settings = PlanSettings.from_args(args, seq, preview) catch { e => fail to_plugin_err(e) }
     let take = load_take_from_args(mut ctx, scene.clone_scene(), seq.clone_seq(), args)?
     let d = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width: settings.width, height: settings.height }
@@ -388,6 +408,7 @@ fn build_and_store_plan(
         revision: ctx.revision.clone()
         sequence_id: seq_id.clone()
         build: build_id
+        build_revision: film_build_revision(ctx)
         seal: scene_seal.clone()
         state_hash
         event_hash: d.take.event_hash.clone()

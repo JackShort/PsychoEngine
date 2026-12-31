@@ -56,7 +56,7 @@ pe --session "$SID" film.preview --build "$BUILD" --recording "$RECORDING" --seq
 
 This example assumes a take spanning at least two seconds and a subject near the origin. The first shot requires a scripted game and uses its recorded camera. Adapt the second shot's coordinates to the game. For a camera-only test, call `sequence.sample` with the same source and frame list. It runs on the CPU and does not open a GPU worker.
 
-Pin `revision` alongside `build` when reopening a project. With no explicit revision, the sequence and named take come from the current session head. The engine checks actor, lamp and camera references against that source and the sealed build. A reference that exists in the build alone can fail validation on a different branch. A camera-only revision may be newer than the game build.
+Pin `revision` alongside `build` when reopening a project. With no explicit revision, the sequence and named take come from the current session head. The engine checks actor, lamp and camera references against that source and the sealed build. A reference that exists in the build alone can fail validation on a different branch. A camera-only revision may be newer than the game build. The answers name both as `sourceRevision` and `buildRevision`. If the sequence names something that the build does not have, the engine answers `not_in_build`. A build that does not exist is `unknown_build`.
 
 The command line accepts a JSON object on standard input, including the session and source. For example, `pe sequence.sample - < sample.json`. A stored sequence can be referenced by its name and revision instead of an inline object. Use `sequence.create` with `base`, `sequence`, `timeline` and a stable `requestKey`. Read it with `sequence.read`. Change it through `sequence.patch` on a new base revision. Keep the source revision explicit when comparing alternatives.
 
@@ -65,6 +65,18 @@ A multiplayer authority can provide the same film source. Ask `network.recording
 ### Select a build
 
 `film.direct` and `film.preview` use the current revision of the session unless you name a `revision` or a `build`. Later scene edits therefore change what the next call shows. To keep several calls on one state of the scene, give all of them the same `build`. `render.capture` and `render.sweep` follow the same rule for explicit builds.
+
+### Learn how long a film takes
+
+`film.direct` with `action: "estimate"` counts frames, passes and storage without drawing. Add `benchmark: true` to draw the first two frames with the planned settings as well. The answer then has `estimate.timing`:
+
+| Field | Meaning |
+| --- | --- |
+| `firstFrameSeconds` | The first frame, with the start of the player |
+| `frameSeconds` | The second frame, which is what each further one costs |
+| `projectedRenderSeconds` | The first frame plus `frameSeconds` for all others |
+
+Sound, video encoding and changes in how much a scene shows are not in it. Nothing that a benchmark draws is kept.
 
 ## Time and tracks
 

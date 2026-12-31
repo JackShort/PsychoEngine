@@ -59,6 +59,7 @@ fn cmd_sequence_validate(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.
     let (scene, _) = load_project_scene(mut ctx, .None)?
     let (seq, _) = load_seq_from_args(mut ctx, args)?
     seq.validate(scene) catch { e => fail to_plugin_err(e) }
+    check_in_build(mut ctx, seq)?
     let asp = match seq.aspect { .Some(a) => a, .None => [16u32, 9u32] }
     let fw = 1920u32 / asp[0u64]
     let fh = 1080u32 / asp[1u64]
@@ -95,6 +96,7 @@ fn cmd_sequence_sample(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Va
     let (scene, _) = load_project_scene(mut ctx, .None)?
     let (seq, _) = load_seq_from_args(mut ctx, args)?
     seq.validate(scene) catch { e => fail to_plugin_err(e) }
+    check_in_build(mut ctx, seq)?
     let asp = match seq.aspect { .Some(a) => a, .None => [16u32, 9u32] }
     let fw = 1920u32 / asp[0u64]
     let fh = 1080u32 / asp[1u64]
@@ -164,6 +166,54 @@ fn cmd_film_preview(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str f
     return jencode_canonical(rendered)
 }
 
+/// Draws the first two frames of a film as they would be drawn for real, and tells from them how long all
+/// take. The first one includes the start of the player, the second one shows what each further frame costs.
+/// Nothing of it is kept.
+fn film_timing(
+    mut ctx: pe_plugin.AuthorCtx, scene: CinemaScene, scene_seal: str, seq: Sequence, seq_id: str,
+    plan_args: std.json.Value, settings: PlanSettings,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let args = JObj.new()
+    if plan_args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if str_vec_contains(["frame", "frames", "range", "stride", "shot", "contactSheet", "outputs"], keys[i]) { continue }
+            args.put(keys[i], jclone(values[i]))
+        }
+    }
+    let sampled = Vec.new<u32>()
+    for i in 0u64..std.num.min(settings.frames.len(), 2u64) { sampled.push(settings.frames[i]) }
+    args.put("frames", ju32_list(sampled.view_of()))
+    let outputs = Vec.new<str>()
+    outputs.push("png")
+    if settings.has("exr") { outputs.push("exr") }
+    args.put("outputs", jstr_list(outputs.view_of()))
+    let sample_args = args.build()
+    let (changed, kept) = (ctx.changed.len(), ctx.kept.len())
+    let plan = build_and_store_plan(mut ctx, scene.clone_scene(), scene_seal, seq, seq_id, sample_args, false)?
+    let drawn = execute_render_in_ctx(mut ctx, scene, plan, sample_args, false)?
+    ctx.changed.truncate(changed)
+    ctx.kept.truncate(kept)
+    let profile = jget(drawn, "profile") ?? jobj_empty()
+    let all = jread_f64(profile, "seconds", 0.0, "profile") catch { _ => 0.0 }
+    let first = jread_f64(profile, "firstFrameSeconds", all, "profile") catch { _ => all }
+    let total = settings.frames.len()
+    let o = JObj.new()
+    o.put("sampleFrames", ju32_list(sampled.view_of()))
+    o.put("firstFrameSeconds", jf64(first))
+    let projected = first
+    if sampled.len() > 1u64 {
+        let further = pe_math.f64_max(all - first, 0.0)
+        o.put("frameSeconds", jf64(further))
+        projected = first + further * (total - 1u64).to_f64()
+    }
+    o.put("projectedRenderSeconds", jf64(projected))
+    for field in ["backend", "adapter", "tier"] {
+        if jget(drawn, field) is .Some(told) { o.put(field, move told) }
+    }
+    o.put("basis", jstr("The first two frames, drawn as planned. The first one includes the start of the player. Sound, video encoding and changes in how much a scene shows are not in it."))
+    o.build()
+}
+
 fn cmd_film_direct(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
     let action = jread_str(args, "action", "render", cmd) catch { e => fail to_plugin_err(e) }
     if action != "preview" && action != "estimate" && action != "render" && action != "still" {
@@ -175,7 +225,8 @@ fn cmd_film_direct(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value)
             fail pe_plugin.PluginError.ValidationFailed { reason: "waitMs must be at most 3600000" }
         }
     }
-    if jread_bool(args, "benchmark", false, cmd) catch { _ => false } {
+    let benchmark = jread_bool(args, "benchmark", false, cmd) catch { e => fail to_plugin_err(e) }
+    if benchmark {
         if action != "estimate" {
             fail pe_plugin.PluginError.ValidationFailed { reason: "benchmark is only valid with action estimate" }
         }
@@ -228,6 +279,7 @@ fn cmd_film_direct(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value)
     jset(mut plan_args, "outputs", jstr_list(outs.view_of()))
 
     if action == "estimate" {
+        check_in_build(mut ctx, seq)?
         let settings = PlanSettings.from_args(plan_args, seq, false) catch { e => fail to_plugin_err(e) }
         let take = load_take_from_args(mut ctx, scene.clone_scene(), seq.clone_seq(), args)?
         let renderer = default_renderer_profile()
@@ -243,7 +295,13 @@ fn cmd_film_direct(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value)
         out.put("width", ju32(size[0u64]))
         out.put("height", ju32(size[1u64]))
         out.put("frames", ju32(seq.end()))
-        out.put("estimate", settings.estimate_json(seq))
+        out.put("sourceRevision", jstr(ctx.revision))
+        out.put("buildRevision", jstr(film_build_revision(ctx)))
+        let estimate = settings.estimate_json(seq)
+        if benchmark {
+            jset(mut estimate, "timing", film_timing(mut ctx, scene.clone_scene(), scene_seal, seq.clone_seq(), seq_id, plan_args, settings)?)
+        }
+        out.put("estimate", move estimate)
         if mrg_direct_opt is .Some(g) {
             let first_shot = if !seq.shots.is_empty() { seq.shots[0u64].id.clone() } else { "shot1" }
             let mseed = match settings.sampling_seed { .Some(sv) => sv, .None => scene.seed }

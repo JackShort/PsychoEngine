@@ -497,6 +497,15 @@ test "e2e_mrg_film_plan_direct_render_schedule_and_parity" {
     //    auto-selects mp4 format & exr output, and rejects cyclic MRG DAGs!
     let dir_est = parse_json_str(host.call(plugin, reg, "film.direct", "{\"requestKey\":\"d_est\",\"action\":\"estimate\",\"camera\":\"camera\",\"duration\":0.25,\"fps\":24,\"resolution\":[128,72],\"renderGraph\":${mrg_spec}}") catch { _ => { assert false; return } })?
     assert jhas(dir_est, "renderGraph")
+    // A benchmark draws two frames, tells from them how long all six take, and keeps nothing
+    let before = (host.rev_num, host.records.len())
+    let timed = parse_json_str(host.call(plugin, reg, "film.direct", "{\"requestKey\":\"d_time\",\"action\":\"estimate\",\"benchmark\":true,\"camera\":\"camera\",\"duration\":0.25,\"fps\":24,\"resolution\":[128,72]}") catch { _ => { assert false; return } })?
+    let .Some(timing) = jget(jget(timed, "estimate") ?? jnull(), "timing") else { assert false; return }
+    assert jread_u32(timed, "frames", 0u32, "timed")? == 6u32
+    assert jencode_canonical(jget(timing, "sampleFrames") ?? jnull()) == "[0,1]"
+    assert jread_f64(timing, "firstFrameSeconds", 0.0, "timing")? == 0.5 && jread_f64(timing, "frameSeconds", 0.0, "timing")? == 0.25
+    assert jread_f64(timing, "projectedRenderSeconds", 0.0, "timing")? == 1.75
+    assert host.rev_num == before.0 && host.records.len() == before.1
     let dir_ren = parse_json_str(host.call(plugin, reg, "film.direct", "{\"requestKey\":\"d_ren\",\"action\":\"render\",\"camera\":\"camera\",\"duration\":0.125,\"fps\":24,\"resolution\":[128,72],\"renderGraph\":\"cinema\"}") catch { _ => { assert false; return } })?
     assert jread_str(dir_ren, "state", "", "dr")? == "succeeded"
     assert jread_str(dir_ren, "format", "", "dr")? == "mp4"
