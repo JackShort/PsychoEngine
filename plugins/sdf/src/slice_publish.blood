@@ -1,23 +1,26 @@
-/// A changed command replaces the two marker sections of each slice.
+/// A changed command replaces each slice exterior and any requested cap.
 /// Retain the existing GPU registration and skin palette across edits.
 namespace pe_sdf
 
 fn validate_slices(recipe: view SculptRecipe) -> Result<(), str> {
-    if recipe.pieces.len() + 2u64 * recipe.slices.len() > 32u64 {
+    let count = recipe.pieces.len() + recipe.slices.len()
+    for r in recipe.slices { if r.cap != SCULPT_NONE { count += 1u64 } }
+    if count > 32u64 {
         return .Err("sculpt: at most 32 output pieces")
     }
     for i in 0u64..recipe.slices.len() {
         let s: view SculptSlice = recipe.slices[i]
-        if s.asset.is_empty() || s.cap == s.piece || !valid_sculpt_plane(s.point, s.normal) ||
+        if s.asset.is_empty() || s.piece == SCULPT_NONE || s.cap == s.piece || !valid_sculpt_plane(s.point, s.normal) ||
             s.normal == [0.0f32; 3] || !std.f32.is_finite(s.scale) || s.scale <= 0.0f32 {
             return .Err("sdf: invalid source, plane, output pair or cap scale on slice ${i}")
         }
         for p in recipe.pieces {
-            if p.piece == s.piece || p.piece == s.cap { return .Err("sdf: field and slice share an output") }
+            if p.piece == s.piece || (s.cap != SCULPT_NONE && p.piece == s.cap) { return .Err("sdf: field and slice share an output") }
         }
         for j in 0u64..i {
             let p: view SculptSlice = recipe.slices[j]
-            if p.piece == s.piece || p.piece == s.cap || p.cap == s.piece || p.cap == s.cap {
+            if p.piece == s.piece || p.cap == s.piece ||
+                (s.cap != SCULPT_NONE && (p.piece == s.cap || p.cap == s.cap)) {
                 return .Err("sdf: overlapping slice outputs")
             }
         }
@@ -56,13 +59,13 @@ fn sculpt_slices(sources: [SliceSource], mut painter: pe_render.Painter, mut k: 
         let mesh = slice_request(sources, r)?
         let SliceMesh { shell, cap, extent } = move mesh
         edits.push(pe_render.PatchReplacement { piece: r.piece, extent, mesh: move shell })
-        edits.push(pe_render.PatchReplacement { piece: r.cap, extent, mesh: move cap })
+        if r.cap != SCULPT_NONE { edits.push(pe_render.PatchReplacement { piece: r.cap, extent, mesh: move cap }) }
     }
     if prior is .Some(old) {
         let previous: view SculptRecipe = old.view()
         for r in previous.slices {
             if !slice_output(requests, r.piece) { edits.push(pe_render.PatchReplacement { piece: r.piece }) }
-            if !slice_output(requests, r.cap) { edits.push(pe_render.PatchReplacement { piece: r.cap }) }
+            if r.cap != SCULPT_NONE && !slice_output(requests, r.cap) { edits.push(pe_render.PatchReplacement { piece: r.cap }) }
         }
     }
     painter.replace_patch_pieces(mut k, actor, edits.view_of()) catch {

@@ -2617,17 +2617,8 @@ impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
         }
         if cmd == "cloth.configure" {
             ctx.require_grant(.Stage, cmd)?
-            let .Some(raw_val) = jget(args, "value") else {
-                fail pe_plugin.PluginError.ValidationFailed { reason: "cloth.configure requires value: object" }
-            }
-            let cfg = ClothConfig.from_json(raw_val) catch {
-                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
-            }
-            cfg.validate() catch {
-                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
-            }
+            let (cfg, cfg_val) = checked_authored_cloth(args)?
             let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
-            let cfg_val = cfg.to_json_norm0()
             let serialized = jencode_canonical(jclone(cfg_val))
             let game_rec = ctx.record("game.json")?
             if game_rec is .Some(game_text) {
@@ -2710,7 +2701,8 @@ impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
             let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
             let game_rec = ctx.record("game.json")?
             let configured = false
-            let cfg = ClothConfig.default()
+            let presentation_only = false
+            let cfg_val = ClothConfig.default().to_json_norm0()
             let scene_name = "main"
             let fabrics = 0u64
             let surfaces = 0u64
@@ -2739,7 +2731,9 @@ impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
                 if jget(game, "pluginConfigs") is .Some(pcfgs) {
                     if jget(pcfgs, PLUGIN_ID) is .Some(raw_cfg) {
                         configured = true
-                        cfg = ClothConfig.from_json(raw_cfg) catch { ClothError { .. } => ClothConfig.default() }
+                        let cfg = ClothConfig.from_json(raw_cfg) catch { ClothError { .. } => ClothConfig.default() }
+                        cfg_val = authored_cloth_config(cfg,raw_cfg)
+                        presentation_only = only_presentation_cloth(raw_cfg)
                     }
                 }
                 if ctx.record("scenes/${scene_name}.scene.json")? is .Some(scene_text) {
@@ -2759,9 +2753,11 @@ impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
             } else if ctx.plugin_configs.get_cloned(PLUGIN_ID) is .Some(s) {
                 configured = true
                 let v = std.json.Value.parse(s) catch { std.json.Bad { .. } => jobj_empty() }
-                cfg = ClothConfig.from_json(v) catch { ClothError { .. } => ClothConfig.default() }
+                let cfg = ClothConfig.from_json(v) catch { ClothError { .. } => ClothConfig.default() }
+                cfg_val = authored_cloth_config(cfg,v)
+                presentation_only = only_presentation_cloth(v)
             }
-            let active = configured || fabrics > 0u64 || surfaces > 0u64 || garments > 0u64 || wardrobes > 0u64
+            let active = (configured && !presentation_only) || fabrics > 0u64 || surfaces > 0u64 || garments > 0u64 || wardrobes > 0u64
             let lim = JObj.new()
             lim.put("maxPanels", ju64(SAFE_MAX_COUNT))
             lim.put("maxSheets", ju64(SAFE_MAX_COUNT))
@@ -2781,7 +2777,7 @@ impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
             out.put("revision", jstr(ctx.revision))
             out.put("configured", jbool(configured))
             out.put("active", jbool(active))
-            out.put("config", cfg.to_json_norm0())
+            out.put("config", move cfg_val)
             out.put("entities", ent_counts.build())
             out.put("limits", lim.build())
             return jencode_canonical(out.build())

@@ -96,6 +96,8 @@ struct ClothPatternGpu {
 struct ClothMesh {
     seats: pe_gpu_abi.Buffer
     count: u32
+    /// An anchored pattern index, distinct from the streamed fine pages.
+    pattern: Option<u64> = .None
     /// The wrap of a fine page
     slot: Option<u64>
     /// Who wears it at most. Each can take two rows, see `ClothMesh.wear`.
@@ -221,16 +223,21 @@ fn ClothStorage.pattern(mut r: ClothStorage, mut k: pe_render.Keeper, wrap: Clot
     ClothPatternGpu { triangles,seats,count:wrap.len().to_u32() }
 }
 
+priv fn ClothStorage.anchored_pattern(mut r: ClothStorage, mut k: pe_render.Keeper, seat: view ClothSeat,
+    wraps: [ClothWrap], slot: u64) -> ClothPatternGpu fails { pe_render.KeepError,pe_gpu_abi.AbiError } {
+    if slot >= wraps.len() || wraps[slot].nodes != seat.count.to_u64() { fail pe_gpu_abi.AbiError.InvalidLayout }
+    if r.patterns[slot] is .Some(cached) { return cached }
+    let fresh = r.pattern(mut k,wraps[slot],seat)?
+    r.patterns[slot] = .Some(fresh)
+    fresh
+}
+
 /// The wrap of a garment. Those that look alike share one, whatever model page or placement they come from.
 priv fn ClothStorage.worn(mut r: ClothStorage, mut k: pe_render.Keeper, seat: view ClothSeat,
     fabric: [FabricMotion], wraps: [ClothWrap]) -> ClothPatternGpu fails { pe_render.KeepError,pe_gpu_abi.AbiError } {
     let e: view FabricMotion = fabric[seat.fabric]
     if e.anchored_wrap is .Some(slot) {
-        if slot >= wraps.len() || wraps[slot].nodes != seat.count.to_u64() { fail pe_gpu_abi.AbiError.InvalidLayout }
-        if r.patterns[slot] is .Some(cached) { return cached }
-        let fresh = r.pattern(mut k,wraps[slot],seat)?
-        r.patterns[slot] = .Some(fresh)
-        return fresh
+        return r.anchored_pattern(mut k,seat,wraps,slot)?
     }
     for i in 0u64..r.own.len() {
         let (first,pattern) = r.own[i]
@@ -242,8 +249,40 @@ priv fn ClothStorage.worn(mut r: ClothStorage, mut k: pe_render.Keeper, seat: vi
     fresh
 }
 
+fn ClothCrew.pattern_mesh(c: ClothCrew, pattern: u64) -> Option<u64> {
+    for i in 0u64..c.meshes.len() {
+        if c.meshes[i].pattern == .Some(pattern) { return .Some(i) }
+    }
+    .None
+}
+
+/// One immutable wrap per garment variant, even if no initial resident
+/// wears that cut. Only the small wearer lists are private to a crew.
+priv fn ClothStorage.bind_pool(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: ClothPrograms,
+    mut c: ClothCrew, tables: ClothTables, fabric: [FabricMotion], deltas: pe_gpu_abi.Buffer,
+    wraps: [ClothWrap], anchors: [AnchorPattern]) fails { pe_render.KeepError,pe_gpu_abi.AbiError } {
+    for seat in tables.seats {
+        let .Some(p) = fabric[seat.fabric].anchored_wrap else { continue }
+        if p >= anchors.len() { continue }
+        let group = anchors[p].bank_group
+        if anchors[group].members.len() < 2u64 || c.pattern_mesh(p) is .Some(_) { continue }
+        let most = 0u64
+        for other in tables.seats {
+            if fabric[other.fabric].anchored_wrap is .Some(q) && q < anchors.len()
+                && anchors[q].bank_group == group { most += 1u64 }
+        }
+        for slot in anchors[group].members {
+            let w = r.anchored_pattern(mut k,seat,wraps,slot)?
+            let mesh = r.mesh(mut k,pipes,c.shared,w.triangles,w.seats,w.count,.None,most,deltas)?
+            mesh.pattern = .Some(slot)
+            c.meshes.push(move mesh)
+        }
+    }
+}
+
 fn ClothStorage.attach(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: ClothPrograms,
-    tables: ClothTables, fabric: [FabricMotion], deltas: pe_gpu_abi.Buffer, wraps: [ClothWrap]) -> ClothCrew fails {
+    tables: ClothTables, fabric: [FabricMotion], deltas: pe_gpu_abi.Buffer, wraps: [ClothWrap],
+    anchors: [AnchorPattern] = []) -> ClothCrew fails {
         pe_render.KeepError,pe_gpu_abi.AbiError
     } {
     let nodes = r.upload(mut k,"cloth nodes",std.pod.vec_as_bytes<SimNodeGpu>(tables.nodes))?
@@ -316,6 +355,7 @@ fn ClothStorage.attach(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: Clot
         room:tables.colliders.to_u64()
         revisions:Vec.filled<ClothRevision>(n,ClothRevision {})
     }
+    if !anchors.is_empty() { r.bind_pool(mut k,pipes,mut crew,tables,fabric,deltas,wraps,anchors)? }
     // Who wears the same goes into one list.
     let worn = Vec.with_capacity<ClothPatternGpu>(n)
     for seat in tables.seats { worn.push(r.worn(mut k,seat,fabric,wraps)?) }

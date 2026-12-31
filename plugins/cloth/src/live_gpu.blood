@@ -27,10 +27,11 @@ fn ClothStorage.commit(move r: ClothStorage, mut living: pe_render.LivingModels)
 }
 
 fn ClothDevice.build(mut d: ClothDevice, mut r: ClothStorage, mut k: pe_render.Keeper,
-    rows: [FabricMotion], deltas: pe_gpu_abi.Buffer, wraps: [ClothWrap] = []) fails { pe_render.KeepError,pe_gpu_abi.AbiError } {
+    rows: [FabricMotion], deltas: pe_gpu_abi.Buffer, wraps: [ClothWrap] = [], anchors: [AnchorPattern] = []) fails { pe_render.KeepError,pe_gpu_abi.AbiError } {
     r.patterns = Vec.filled<Option<ClothPatternGpu>>(wraps.len(),.None)
     let tables = ClothTables {}
     for i in 0u64..rows.len() {
+        if rows[i].standby { continue }
         let sim: view XpbdClothSim = rows[i].surface.sim
         if sim.params.max_stretch_ratio is .Some(_) || sim.triangles.len() > GPU_CLOTH_TRIANGLES { continue }
         // This bound keeps every shared table under the WebGPU minimum
@@ -39,16 +40,19 @@ fn ClothDevice.build(mut d: ClothDevice, mut r: ClothStorage, mut k: pe_render.K
         if d.programs is .None { d.programs = .Some(r.programs(mut k)?) }
         if rows[i].anchored { d.refit.reserve(sim) }
         let local = rows[i].local.len()+rows[i].limbs.len()
+        if rows[i].anchored_wrap is .Some(p) && p < anchors.len() {
+            local = std.num.max(local,anchors[anchors[p].bank_group].contacts)
+        }
         tables.append(i,sim,local,rows[i].anchored)
         if tables.seats.len() == GPU_CLOTH_BATCH && d.programs is .Some(pipes) {
             tables.finalize(rows)
-            d.crews.push(r.attach(mut k,pipes,tables,rows,deltas,wraps)?)
+            d.crews.push(r.attach(mut k,pipes,tables,rows,deltas,wraps,anchors)?)
             tables = ClothTables {}
         }
     }
     if !tables.seats.is_empty() && d.programs is .Some(pipes) {
         tables.finalize(rows)
-        d.crews.push(r.attach(mut k,pipes,tables,rows,deltas,wraps)?)
+        d.crews.push(r.attach(mut k,pipes,tables,rows,deltas,wraps,anchors)?)
     }
 }
 
@@ -58,16 +62,18 @@ pub fn LiveSurfaces.attach_gpu(mut m: LiveSurfaces, mut living: pe_render.Living
     if m.fabric.is_empty() || m.device.programs is .Some(_) || m.device.failed { return }
     let r = ClothStorage {}
     let d = ClothDevice {}
-    d.build(mut r,mut k,m.fabric,living.motion_buffer(),m.wraps) catch {
+    d.build(mut r,mut k,m.fabric,living.motion_buffer(),m.wraps,m.anchors) catch {
         _ => {
             r.leave(mut k)
             m.device.failed = true
             return
         }
     }
-    for crew in d.crews {
-        for g in crew.garments {
-            m.fabric[g.seat.fabric].accelerated = true
+    for ci in 0u64..d.crews.len() {
+        for gi in 0u64..d.crews[ci].garments.len() {
+            let i = d.crews[ci].garments[gi].seat.fabric
+            m.fabric[i].accelerated = true
+            m.fabric[i].gpu_seat = .Some((ci,gi))
             d.attachments += 1u64
         }
     }
@@ -136,7 +142,10 @@ fn LiveSurfaces.install_fittings(mut m: LiveSurfaces, mut living: pe_render.Livi
             // The CPU already owns these same bindings. Reset onto it
             // without losing high detail if a streamed fitting cannot fit.
             r.leave(mut k)
-            for i in 0u64..m.fabric.len() { m.fabric[i].accelerated = false }
+            for i in 0u64..m.fabric.len() {
+                m.fabric[i].accelerated = false
+                m.fabric[i].gpu_seat = .None
+            }
             m.device.programs = .None
             m.device.crews.clear()
             m.device.attachments = 0u64

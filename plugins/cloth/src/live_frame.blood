@@ -147,6 +147,10 @@ priv fn prepare_fabric(mut rows: [FabricMotion], wraps: [ClothWrap], anchors: [A
     living: pe_render.LivingModels, clock: PresentationTime, dt: f32, gust: pe_math.Vec3, reset: bool) {
     pe_codec.PreparePool.par_chunks_mut<FabricMotion>(mut rows, 1u64, |_: u64, mut set: [FabricMotion]| {
         for i in 0u64..set.len() {
+            if set[i].standby {
+                set[i].active = false
+                continue
+            }
             let .Some(root) = living.motion_root(set[i].index) else {
                 set[i].active = false
                 continue
@@ -197,6 +201,7 @@ pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingMod
     if !m.active() { return .Ok(()) }
     living.vertex_jobs.clear()
     m.device.pending = false
+    if !m.standby.is_empty() { m.claim_anchors(mut living)? }
     let shift = clock.origin.sub(m.origin)
     m.rebase(clock.origin)
     m.device.active = 0u64
@@ -216,6 +221,7 @@ pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingMod
     // Vertex banks and commands belong to the render owner. Publish the
     // completed displacements in discovery order, including retirements.
     for i in 0u64..m.fabric.len() {
+        if m.fabric[i].standby { continue }
         let index = m.fabric[i].index
         // A replaced page may have a different base or span. Its first
         // sample must never refer to the retired page's previous bank.
@@ -315,6 +321,7 @@ pub fn LiveSurfaces.write_report(m: LiveSurfaces, mut w: std.json.Writer) {
         w.begin_array()
         for issue in m.anchor_issues { w.str(issue) }
         for c in m.fabric {
+            if c.waiting { w.str("${c.owner}: insufficient simultaneous anchored cloth capacity") }
             if c.invalid_anchor { w.str("${c.owner}: invalid skin, body fit or non-unit anchored cloth placement") }
             if c.active && c.proxy_failure { w.str("${c.owner}: unavailable fitted collider, retained world contacts") }
         }
@@ -344,7 +351,7 @@ pub fn LiveSurfaces.write_report(m: LiveSurfaces, mut w: std.json.Writer) {
 /// Offline consumers sample the exact banks rendered by the camera.
 pub fn LiveSurfaces.samples(m: LiveSurfaces, index: u64) -> Option<view Vec<[f32;4]>> from { m } {
     for i in 0u64..m.fabric.len() {
-        if !m.fabric[i].active || m.fabric[i].computed { continue }
+        if !m.fabric[i].active || m.fabric[i].computed || m.fabric[i].pending_cut { continue }
         if m.fabric[i].index == index { return .Some(m.fabric[i].samples) }
         if m.fabric[i].fine == .Some(index) && !m.fabric[i].fine_samples.is_empty() { return .Some(m.fabric[i].fine_samples) }
     }

@@ -1604,10 +1604,10 @@ priv fn open_running_scene_boxed(
     // #if pe-deformer
     opts.discover_skin_streams = pack_box.view_of()[0u64].project.plugin_enabled("deformer")
     // #endif pe-deformer
-    // #if pe-sdf
-    opts.mesh_patches = pack_box.view_of()[0u64].project.plugin_enabled("sdf")
-    // #endif pe-sdf
     let packs = pack_box.view_of_mut()
+    // #if pe-sdf
+    opts.mesh_patches = effects.sculpts.prepare(packs[0u64].project, packs[0u64].catalogue, packs[0u64].base.visuals)?
+    // #endif pe-sdf
     packs[0u64].terrain_in_water(compact, move shore)
     // #if pe-cloth
     let cloth_host = pe_cloth.LiveClothHost.new()
@@ -1634,14 +1634,9 @@ priv fn open_running_scene_boxed(
         },
     )?
     // #if pe-cloth
-    {
-        let rsl = built.view_of_mut()
-        if gpu_cloth && !cloth_host.is_empty() && !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].living.is_empty() {
-            cloth_host.attach_gpu(mut rsl[0u64].painter.scene[0u64].living[0u64], mut keeper)
-        }
-        web_sync_cloth_report(cloth_host, mut rsl[0u64])
-    }
     effects.surface.cloth = move cloth_host
+    let stage = built.view_of_mut()
+    effects.surface.queue_cloth(mut keeper, mut stage[0u64], gpu_cloth)
     // #endif pe-cloth
     // #if pe-deformer
     effects.surface.softbodies = move sb_bridge
@@ -2067,24 +2062,27 @@ pub fn WebScenePainter.open(
 pub fn WebScenePainter.begin_stream(mut sp: WebScenePainter) {
     if sp.pending_setup {
         sp.pending_setup = false
-        return
+    } else {
+        sp.submit_seq += 1u64
+        sp.keeper.sent(sp.submit_seq)
+        if sp.submit_seq >= 2u64 { sp.keeper.finished(sp.submit_seq - 1u64) }
     }
-    sp.submit_seq += 1u64
-    sp.keeper.sent(sp.submit_seq)
-    if sp.submit_seq >= 2u64 {
-        sp.keeper.finished(sp.submit_seq - 1u64)
+    // #if pe-cloth
+    if sp.effects.surface.pending_cloth {
+        let stage = sp.running.view_of_mut()
+        sp.effects.surface.install_cloth(mut sp.keeper, mut stage[0u64])
     }
+    // #endif pe-cloth
 }
 
-
 pub fn WebScenePainter.later_surface(sp: WebScenePainter) -> u32 {
-    if sp.pending_setup { return 0xffffffffu32 }
+    if sp.setup_waiting() { return 0xffffffffu32 }
     if sp.later is .Some(p) { return p.kind }
     sp.running.view_of()[0u64].painter.next_surface_program(sp.switching_levels, sp.can_coat) ?? 0xffffffffu32
 }
 
 pub fn WebScenePainter.prepare_later(mut sp: WebScenePainter, kind: u32) -> Result<pe_gpu_abi.FrameHeader, str> {
-    if sp.pending_setup || sp.later is .Some(_) { return .Err("A surface program is already pending") }
+    if sp.setup_waiting() || sp.later is .Some(_) { return .Err("A surface program is already pending") }
     sp.begin_stream()
     let rs = sp.running.view_of()
     let staged = rs[0u64].painter.prepare_surface_program(mut sp.keeper, kind) catch { _ => return .Err("Cannot prepare a WebGPU surface pipeline") }

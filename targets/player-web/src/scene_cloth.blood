@@ -1,0 +1,51 @@
+namespace pe_player_web
+
+/// A background prewarm record can only contain its own program.
+@inline(always)
+fn WebScenePainter.setup_waiting(sp: view WebScenePainter) -> bool {
+    // #if pe-cloth
+    if sp.effects.surface.pending_cloth { return true }
+    // #endif pe-cloth
+    sp.pending_setup
+}
+
+// #if pe-cloth
+/// The scene packet already contains geometry, materials and morph data.
+/// A large clothing upload here would reallocate that contiguous payload
+/// while the original remains live. Send the same tables after submission
+/// retires that packet, before any new surface commands are recorded.
+fn WebStageSurface.queue_cloth(mut s: WebStageSurface, mut k: pe_render.Keeper,
+    mut rs: pe_stage.RunningScene, gpu: bool) {
+    if s.cloth.is_empty() { return }
+    if gpu && !rs.painter.scene.is_empty() && !rs.painter.scene[0u64].living.is_empty() {
+        s.pending_cloth = true
+        if k.dev.stream.payload.len() < pe_gpu_abi.PAYLOAD_LARGE {
+            s.install_cloth(mut k, mut rs)
+            return
+        }
+    }
+    web_sync_cloth_report(s.cloth, mut rs)
+}
+
+fn WebStageSurface.install_cloth(mut s: WebStageSurface, mut k: pe_render.Keeper, mut rs: pe_stage.RunningScene) {
+    s.pending_cloth = false
+    s.cloth.attach_gpu(mut rs.painter.scene[0u64].living[0u64], mut k)
+    web_sync_cloth_report(s.cloth, mut rs)
+}
+
+fn web_sync_cloth_report(h: view pe_cloth.LiveClothHost, mut rs: pe_stage.RunningScene) {
+    if h.is_empty() { return }
+    let s = h.summary()
+    rs.motion.set_external_surface(pe_stage.StageExternalSurfaceReport {
+        present: s.present, active_cloth: s.active_cloth, active_grooms: s.active_grooms
+        cloth_count: s.cloth_count, groom_count: s.groom_count, vertices: s.vertices
+        fine_vertices: s.fine_vertices, limbs: s.limbs, tears: s.tears, limit: s.limit
+        bank_bytes: s.bank_bytes, gpu_bytes: s.gpu_bytes, gpu_cloth: s.gpu_cloth
+        gpu_attachments: s.gpu_attachments, gpu_dispatches: s.gpu_dispatches
+        gpu_fallback: s.gpu_fallback, skipped: s.skipped, has_anchored: s.has_anchored
+        anchored_patterns: s.anchored_patterns, active_anchored: s.active_anchored
+        active_controls: s.active_controls, active_body_replacements: s.active_body_replacements
+        anchor_issues: move s.anchor_issues
+    })
+}
+// #endif pe-cloth

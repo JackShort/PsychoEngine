@@ -174,6 +174,7 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     pack.terrain_in_water(prep.picture.tier.is_compact(), move shoreline)
     // #if pe-sdf
     let mesh_patches = pack.project.plugin_enabled("sdf")
+    let sculpts = pe_sdf.SculptSurfaces.for_scene(pack.project, pack.catalogue, pack.base.visuals)?
     // #endif pe-sdf
     // #if pe-vegetation
     pe_vegetation.install_contacts(mut keeper, pack.project)
@@ -201,10 +202,56 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let draw = PweClipDraw {
         keeper: move keeper, rs: move rs, skin: move skin, pack_prefix: move pack_prefix,
         // #if pe-sdf
-        sculpts: pe_sdf.SculptSurfaces {}
+        sculpts: move sculpts
         // #endif pe-sdf
     }
     .Ok((move draw, move manifest, move a, move fluids))
+}
+
+/// A resident clip has one lighting, motion and TAA update for every presented
+/// frame. Drain the completed draw's texture feedback without advancing the
+/// simulation or taking more pictures. The next frame reopens its own readers.
+priv fn pwe_feed_clip_tiles(
+    ctx: u64, mut k: pe_render.Keeper, mut rs: pe_stage.RunningScene,
+    mut files: art.PackFiles, maps: art.PackReader, tiles: art.PackReader, first: bool,
+) -> Result<(), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !rs.painter.wear.has_tiles() { return .Ok(()) }
+    let words = rs.painter.wear.tiles.state.words.to_u64()
+    // If even the rounded-up tile count fits, a camera turn can expose
+    // any texel immediately. Use only the existing texture pool.
+    let addresses = words * 32u64
+    let all_fit = addresses <= rs.painter.wear.tiles.state.owner.len()
+    let complete = all_fit && rs.painter.wear.tiles.state.resident.len() == addresses
+    let fill = first && all_fit && !complete
+    if !all_fit {
+        // Include every pixel of this view, including the phases that the
+        // real-time stride normally covers over several presented frames.
+        rs.painter.film_tiles(mut k, 6u32, true, true)?
+        let _ = pwe_sent_and_heard(ctx, mut k, mut rs)?
+    }
+    for step in 0u32..1024u32 {
+        // When every tile is present the next picture already consumes
+        // the feedback. Rank ordinary maps here but do not advance the
+        // texture frame twice or revisit all the resident tile keys.
+        if !complete || step > 0u32 {
+            rs.painter.film_tiles(mut k, 7u32, false, false)?
+        }
+        // stream() on step zero ranks the just-drawn translucent surfaces.
+        // Apply their pending demand before prefetching, or it could
+        // replace this request after only the first batch of file reads.
+        if fill && step == 1u32 {
+            let bits = Vec.filled<u32>(words, std.u32.MAX)
+            rs.painter.wear.tiles.state.consume(bits.view_of())
+        }
+        rs.stream(mut k, mut files)?
+        let got = read_wanted(tiles) + read_wanted(maps)
+        if !k.dev.stream.cmds.is_empty() {
+            let _ = pwe_sent_and_heard(ctx, mut k, mut rs)?
+        }
+        if fill && step == 0u32 { continue }
+        if got == 0u64 && !rs.is_loading(files) && rs.painter.wear.tiles.report().staged == 0u64 { break }
+    }
+    .Ok(())
 }
 
 fn pwe_render_stage_views_once(
@@ -386,7 +433,17 @@ fn pwe_render_stage_views_once(
             })
         }
 
-        if settle_tiles(ctx, mut skin, mut keeper, mut rs, a, prep.alpha, mut pack_files, maps_reader, tiles_reader)? is .Some(row) { virtual_tiles.push(row) }
+        // A still settles by drawing until its tile requests stop, then
+        // cuts history. Repeating that for consecutive pictures advances
+        // the probe field at least six times per tick and erases motion.
+        // For a discontinuous camera move, the preceding view cannot
+        // predict the right pages in an atlas smaller than the scene.
+        let cut_needs_tiles = continuing && rs.painter.wear.has_tiles()
+            && rs.painter.wear.tiles.state.resident.len() < rs.painter.wear.tiles.state.words.to_u64() * 32u64
+            && rs.camera_jump(a, false, lens_cam.cut)
+        if !continuing || cut_needs_tiles {
+            if settle_tiles(ctx, mut skin, mut keeper, mut rs, a, prep.alpha, mut pack_files, maps_reader, tiles_reader)? is .Some(row) { virtual_tiles.push(row) }
+        }
 
         // Let bounced light (and any remaining textures/sky) settle before visible draws.
         let need_light = rs.is_loading(pack_files) || still.warmup >= LIGHT_WARMUP
@@ -507,6 +564,9 @@ fn pwe_render_stage_views_once(
         }
         let report = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
         let rgba = picture_rows(ctx, size)?
+        if retain && !paged {
+            pwe_feed_clip_tiles(ctx, mut keeper, mut rs, mut pack_files, maps_reader, tiles_reader, !continuing)?
+        }
         if views.len() == 1u64 && !passes.is_empty() {
             frame_meta = .Some(pwe_frame_camera(rs.painter))
             if prep.film is .Some(_) {

@@ -20,6 +20,9 @@ struct FabricMotion {
     reset_contacts: bool = false
     pending_cut: bool = false
     accelerated: bool = false
+    gpu_seat: Option<(u64,u64)> = .None
+    standby: bool = false
+    waiting: bool = false
     computed: bool = false
     gpu_time: f32 = 0.0f32
     coarse_word: u32 = 0u32
@@ -65,6 +68,9 @@ pub struct LiveSurfaces {
     pub bindings: Vec<pe_render.VertexMotion> = []
     fabric: Vec<FabricMotion> = []
     anchors: Vec<AnchorPattern> = []
+    /// Descriptor-only placements. Their solver and motion banks belong
+    /// to a resident of the same pattern or an explicitly compatible one.
+    standby: Vec<u64> = []
     pub anchor_issues: Vec<str> = []
     /// One immutable fitting per loaded model piece. Each wearer has its own pose.
     wraps: Vec<ClothWrap> = []
@@ -162,7 +168,7 @@ priv fn live_asset(p: world.Project, m: art.Model, slot: u64, stream: art.Visual
 }
 
 /// Account for all non-simulation addresses in binding 26 before reserving
-/// either bank. Earlier placements keep their space when a device is full.
+/// either bank. A fitted mesh can have many mutually exclusive placements.
 pub fn LiveSurfaces.discover(project: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue,
                               stream: art.VisualStream, budget: u64) -> LiveSurfaces {
     let out = LiveSurfaces { budget: std.num.min(268435456u64,budget) }
@@ -173,6 +179,7 @@ pub fn LiveSurfaces.discover(project: world.Project, cast: pe_render.SceneCast, 
     for slot in 0u64..cat.models.len() {
         config.push(live_asset(project,cat.models[slot],slot,stream,clusters,mut out))
     }
+    let limit = out.anchor_capacity(project)
     let tied = std.Map.new<(u64,u64),u64>()
     for actor in 0u64..cast.actors.len() {
         let root: view pe_render.SceneActor = cast.actors[actor]
@@ -230,6 +237,7 @@ pub fn LiveSurfaces.discover(project: world.Project, cast: pe_render.SceneCast, 
         }
     }
     out.find_limbs(project,cast,cat,stream,config,clusters)
+    out.fund_anchors(limit)
     out.reserve_fine(cat)
     move out
 }

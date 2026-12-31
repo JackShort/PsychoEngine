@@ -22,6 +22,11 @@ struct AnchorPoint {
 /// One shared immutable pattern per selected piece. Its display wrap
 /// occupies the same slot in LiveSurfaces.wraps for all placements.
 struct AnchorPattern {
+    bank_group: u64 = 0u64
+    members: Vec<u64> = []
+    prototype: Option<XpbdClothSim> = .None
+    slots: Vec<u64> = []
+    contacts: u64 = 0u64
     first: u32
     count: u32
     skin: u64
@@ -100,15 +105,13 @@ priv fn AnchorPattern.targets(mut pat: AnchorPattern, rig: world.Rig, p: art.Pie
 /// uses to measure the pattern. The model's fit mask is common to all its
 /// placements, but each placement still supplies its own pose and weights.
 fn LiveSurfaces.add_charts(m: view LiveSurfaces, mut setup: pe_render.VertexSetup) {
-    for i in 0u64..m.fabric.len() {
-        let row: view FabricMotion = m.fabric[i]
-        let .Some(pattern) = row.anchored_wrap else { continue }
-        if pattern >= m.anchors.len() || row.index >= m.bindings.len() { continue }
-        let piece = m.bindings[row.index].piece
+    for pattern in 0u64..m.anchors.len() {
+        if m.anchors[m.anchors[pattern].bank_group].slots.is_empty() { continue }
+        let (model,piece) = m.wrap_keys[pattern]
         let fit: view Vec<bool> = m.anchors[pattern].fit
         for j in 0u64..fit.len() {
             if fit[j] { continue }
-            setup.charts.push(pe_render.VertexChart { model: row.model, piece, fit: fit.to_owned() })
+            setup.charts.push(pe_render.VertexChart { model,piece,fit:fit.to_owned() })
             break
         }
     }
@@ -306,6 +309,7 @@ priv fn LiveSurfaces.load_pattern(mut live: LiveSurfaces, model: art.Model,
     // Discovery precedes streamed detail, which appends only to wraps.
     // The prefix containing anchored wraps and patterns has identical keys.
     let pos = live.anchors.len()
+    pat.bank_group = pos
     live.anchors.push(move pat)
     live.wraps.push(move wrap)
     live.wrap_keys.push((slot,piece))
@@ -364,20 +368,24 @@ fn LiveSurfaces.place_surface(mut m: LiveSurfaces, project: world.Project, actor
     let spec = key
     spec.anchored = true
     spec.first = m.anchors[pattern].first
-    spec.count = m.anchors[pattern].count
+    // Keep a stable header and pose address even for hidden, alternate
+    // panels. Allocate physical banks together once all copies are known.
+    spec.count = 0u32
     spec.travel = m.anchors[pattern].travel
-    let .Some(index) = m.register(spec) else {
-        m.anchor_issues.push("${actor}: insufficient motion buffer for anchored cloth")
+    if m.budget-m.allocated < 32u64 {
+        m.skipped += 1u64
+        m.anchor_issues.push("${actor}: insufficient motion buffer for anchored cloth descriptor")
         return
     }
+    let index = m.bindings.len()
+    m.allocated += 32u64
+    m.bindings.push(spec)
+    let group = m.anchors[pattern].bank_group
+    m.anchors[group].slots.push(m.fabric.len())
     let pat: view AnchorPattern = m.anchors[pattern]
-    let n = pat.points.len()
-    let rest = [point.bind for point in pat.points]
-    let pins = [limit == 0.0f32 for limit in pat.limits]
-    let triangles = m.wraps[pattern].triangles.clone()
-    let topo = ClothTopology.from_mesh(move rest,move triangles,pins,pat.params)
-    let sim = XpbdClothSim.new(move topo,pat.params)
-    sim.max_travel = pat.limits.clone()
+    let sim = if pat.prototype is .Some(_) { vacant_solver(pat.params) }
+        else { pat.solver(m.wraps[pattern]) }
+    let n = sim.positions.len()
     let local = pat.local.clone()
     let owner = actor.clone()
     let driver = limb_wearer(project,owner)
@@ -389,7 +397,7 @@ fn LiveSurfaces.place_surface(mut m: LiveSurfaces, project: world.Project, actor
         m.anchor_issues.push("${actor}: unresolved fitted cloth body, retained world contacts")
         0u64
     }
-    sim.colliders = local.clone()
+    if n > 0u64 { sim.colliders = local.clone() }
     let reach = Reach.new(sim.rest_positions,sim.inv_masses)
     let stand_in = StandIn.new(sim.rest_positions,sim.triangles,sim.inv_masses)
     let wrap = ClothWrap { triangles:[], nodes:0u64, free:[], seats:[] }
@@ -401,4 +409,122 @@ fn LiveSurfaces.place_surface(mut m: LiveSurfaces, project: world.Project, actor
         index,model:slot,owners:move owners,owner:move owner,driver:move driver,reach,stand_in:move stand_in,
         wind:pat.params.wind,local:move local,replacements,allow_limbs:pat.limbs,surface:move surface
     })
+}
+
+/// A game with an outfit or damage pool can declare its largest simultaneous
+/// cast per fitted mesh or pool. Absent a cap, every placement that fits is backed.
+fn LiveSurfaces.anchor_capacity(mut m: LiveSurfaces, project: world.Project) -> u64 {
+    if m.anchors.is_empty() { return std.u64.MAX }
+    let .Some(raw) = project.game.plugin_configs.get_view(PLUGIN_ID) else { return std.u64.MAX }
+    let config = jparse(raw) catch { _ => return std.u64.MAX }
+    let pooled = anchor_number(config,ANCHOR_POOL) ?? 0u64
+    if pooled != 0u64 {
+        m.pool_anchors()
+        return pooled
+    }
+    let copies = anchor_number(config,ANCHORED_COPIES) ?? 0u64
+    if copies == 0u64 { std.u64.MAX } else { copies }
+}
+
+/// Allocate in rounds so a long list of copies cannot starve later
+/// patterns. Every resident pair has two full resolution banks. The
+/// fitted skin, limb proxies and film history belong to each placement.
+fn LiveSurfaces.fund_anchors(mut m: LiveSurfaces, limit: u64) {
+    if m.anchors.is_empty() { return }
+    let depth = 0u64
+    while depth < limit {
+        let added = false
+        for p in 0u64..m.anchors.len() {
+            if depth >= m.anchors[p].slots.len() { continue }
+            let count = m.anchors[p].count
+            let size = count.to_u64()*64u64
+            if size > m.budget-m.allocated { continue }
+            let i = m.anchors[p].slots[depth]
+            let index = m.fabric[i].index
+            m.bindings[index].count = count
+            m.allocated += size
+            added = true
+        }
+        if !added { break }
+        depth += 1u64
+    }
+    for p in 0u64..m.anchors.len() {
+        let funded = 0u64
+        let contacts = 0u64
+        for i in m.anchors[p].slots {
+            contacts = std.num.max(contacts,m.fabric[i].local.len()+m.fabric[i].limbs.len())
+            if m.bindings[m.fabric[i].index].count > 0u32 {
+                if m.fabric[i].anchored_wrap is .Some(pattern) {
+                    m.fabric[i].materialize(m.anchors[pattern])
+                }
+                funded += 1u64
+            } else {
+                m.fabric[i].standby = true
+                m.standby.push(i)
+            }
+        }
+        m.anchors[p].slots.truncate(funded)
+        m.anchors[p].contacts = contacts
+    }
+}
+
+/// Claim a retired bank before any jobs or draw lists are generated.
+/// motion_pose accounts for visibility and the current section mask, not
+/// camera occlusion. A shadow-only wearer therefore retains its slot.
+fn LiveSurfaces.claim_anchors(mut m: LiveSurfaces, mut living: pe_render.LivingModels) -> Result<(),str> {
+    for j in 0u64..m.standby.len() {
+        let to = m.standby[j]
+        let dst = m.fabric[to].index
+        if m.fabric[to].waiting {
+            m.fabric[to].waiting = false
+            m.skipped -= 1u64
+        }
+        if living.motion_pose(dst) is .None { continue }
+        let .Some(pattern) = m.fabric[to].anchored_wrap else { return .Err("invalid cloth standby descriptor") }
+        let p = m.anchors[pattern].bank_group
+        let slot = 0u64
+        while slot < m.anchors[p].slots.len() {
+            let i = m.anchors[p].slots[slot]
+            if living.motion_pose(m.fabric[i].index) is .None { break }
+            slot += 1u64
+        }
+        if slot == m.anchors[p].slots.len() {
+            // Only an actual simultaneous capacity miss is a skip. Retry
+            // on later pictures as soon as any wearer leaves the scene.
+            m.fabric[to].waiting = true
+            m.skipped += 1u64
+            continue
+        }
+        let from = m.anchors[p].slots[slot]
+        let src = m.fabric[from].index
+        let owner = m.fabric[from].gpu_seat
+        let coarse: Option<u64> = .None
+        if owner is .Some((crew,_)) && m.fabric[from].anchored_wrap != .Some(pattern) {
+            coarse = m.device.crews[crew].pattern_mesh(pattern)
+            if coarse is .None { return .Err("unbound wrap in fitted cloth pool") }
+        }
+        if !living.transfer_motion_bank(src,dst) { return .Err("failed to reclaim retired cloth bank") }
+        m.transfer_solver(from,to,pattern)
+        m.bindings[src].count = 0u32
+        m.bindings[dst].count = m.anchors[p].count
+        m.standby[j] = from
+        m.anchors[p].slots[slot] = to
+        m.fabric[from].standby = true
+        m.fabric[to].standby = false
+        m.fabric[to].pending_cut = true
+        m.fabric[to].coarse_frame = 0u32
+        if owner is .Some((crew,seat)) {
+            if coarse is .Some(mesh) { m.device.crews[crew].garments[seat].coarse = mesh }
+            m.device.crews[crew].garments[seat].seat.fabric = to
+            // Revisions are relative to a single pose. Preserve the
+            // actual layer-enable bit but force a fresh fit and palette.
+            m.device.crews[crew].revisions[seat].fit = 0u64
+            m.device.crews[crew].revisions[seat].pose = 0u64
+            m.fabric[from].accelerated = false
+            m.fabric[from].gpu_seat = .None
+            m.fabric[to].accelerated = true
+            m.fabric[to].gpu_seat = .Some((crew,seat))
+        }
+    }
+    .Ok(())
 }

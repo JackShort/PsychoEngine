@@ -48,6 +48,8 @@ pub struct VertexMotion {
     pub part: u64
     pub piece: u64
     pub first: u32
+    /// A fixed descriptor with zero capacity can receive a retired pair
+    /// of displacement banks through transfer_motion_bank.
     pub count: u32
     pub travel: f32
     pub fine: bool = false
@@ -528,6 +530,36 @@ pub fn LivingModels.retire_motion(mut l: LivingModels, index: u64) {
     let fine = l.motion[index].binding.fine
     l.motion[index].sent = false
     l.posed.pieces[piece].remove_stream(fine)
+}
+
+/// Reassign both banks of an absent stream before this picture's jobs
+/// are published. Only the storage moves. The piece, descriptor, paint,
+/// bounds and pose address stay with their respective owners. A zero
+/// capacity descriptor cannot publish until it receives another pair.
+@budget(max_heap_allocs: 0)
+pub fn LivingModels.transfer_motion_bank(mut l: LivingModels, from: u64, to: u64) -> bool {
+    if from == to || from >= l.motion.len() || to >= l.motion.len() { return false }
+    let donor = l.motion[from].binding
+    let next = l.motion[to].binding
+    if donor.replace_skin || next.replace_skin || donor.anchored != next.anchored ||
+        donor.fine != next.fine || donor.count == 0u32 || next.count != 0u32 ||
+        l.motion[to].bank != 0u32 || l.motion[to].sent || l.motion[from].piece == l.motion[to].piece ||
+        l.motion_pose(from) is .Some(_) { return false }
+    let bank = l.motion[from].bank
+    let start = l.motion[from].start
+    if bank.to_u64() != donor.count.to_u64()*motion_bank_stride(donor).to_u64() ||
+        start.to_u64()+2u64*bank.to_u64() > l.table.buffer.size { return false }
+    l.retire_motion(from)
+    l.motion[from].bank = 0u32
+    l.motion[from].start = 0u32
+    l.motion[from].binding.count = 0u32
+    l.motion[to].start = start
+    l.motion[to].bank = bank
+    l.motion[to].binding.count = donor.count
+    // sent=false makes the first publication its own previous sample.
+    l.motion[to].parity = 0u32
+    l.motion[to].submitted = 0u32
+    true
 }
 
 @budget(max_heap_allocs: 0)

@@ -306,10 +306,13 @@ function guardWasmCall(fn) {
   } catch (err) {
     if (err instanceof WebAssembly.RuntimeError) {
       poisoned = true
-      activeWasm?.exports?.pe_prepare_stopped?.()
+      // A runtime allocation failure can leave the allocator locked. Preserve
+      // the first trap even if notifying the worker pool fails.
       const trap = readLastTrap()
+      try { activeWasm?.exports?.pe_prepare_stopped?.() } catch {}
       if (trap) {
-        throw new Error(`Venom Wasm trap (kind=${trap.kind}, expr=${trap.exprId}, fn=${trap.fnName}): ${err.message}`)
+        const reason = trap.kind === 7 ? 'out of memory' : err.message
+        throw new Error(`Venom Wasm trap (kind=${trap.kind}, expr=${trap.exprId}, fn=${trap.fnName}): ${reason}`, { cause: err })
       }
     }
     throw err
@@ -324,6 +327,9 @@ function allocBytes(e, len, align = 16) {
 }
 
 function freeBytes(e, ptr, cap) {
+  // The poisoned instance must be replaced. Re-entering from a finally
+  // block can mask the original failure with another trap in blood_free.
+  if (poisoned && e === activeWasm?.exports) return
   if (ptr && cap > 0) e.blood_free(ptr, cap)
 }
 
